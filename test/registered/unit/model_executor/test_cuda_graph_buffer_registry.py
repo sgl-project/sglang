@@ -16,8 +16,11 @@ context.
 
 import dataclasses
 import unittest
+import unittest.mock
+from collections import OrderedDict
 from types import SimpleNamespace
 from typing import Optional
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -310,6 +313,185 @@ class TestFillFromAndExtract(unittest.TestCase):
         # Template itself NOT mutated (replace returns a new instance).
         self.assertEqual(fb.batch_size, 2)
         self.assertIsNot(fb_view, fb)
+
+    def test_fill_skips_a_source_that_is_the_slots_own_view(self):
+        # A source written in place (e.g. by the previous graph into this graph's
+        # buffer) is not copied onto itself; the other slots still are.
+        r = self._build_registry()
+        ids = r.get_slot("input_ids").buffer
+        ids[:4] = torch.tensor([7, 8, 9, 10])
+        fb = _MiniForwardBatch(
+            batch_size=2,
+            input_ids=ids[:4],
+            req_pool_indices=torch.tensor([3, 1], dtype=torch.int64),
+            seq_lens=torch.tensor([10, 11], dtype=torch.int32),
+            out_cache_loc=torch.arange(4, dtype=torch.int64) + 100,
+            positions=torch.arange(4, dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([10, 11], dtype=torch.int32),
+        )
+        copied = []
+        real_copy = torch.Tensor.copy_
+
+        def copy_(dst, src, *args, **kwargs):
+            copied.append(dst.data_ptr())
+            return real_copy(dst, src, *args, **kwargs)
+
+        with unittest.mock.patch.object(torch.Tensor, "copy_", copy_):
+            r.fill_from(
+                fb, raw_bs=2, padded_bs=2, raw_num_tokens=4, padded_num_tokens=4
+            )
+        self.assertNotIn(ids.data_ptr(), copied)
+        self.assertIn(r.get_slot("positions").buffer.data_ptr(), copied)
+        self.assertTrue(torch.equal(ids[:4], torch.tensor([7, 8, 9, 10])))
+        self.assertTrue(
+            torch.equal(
+                r.get_slot("out_cache_loc").buffer[:4],
+                torch.arange(4, dtype=torch.int64) + 100,
+            )
+        )
+
+
+class TestFieldCopyPlan(unittest.TestCase):
+    def test_one_plan_per_destination_layout(self):
+        from sglang.kernels.ops.memory import small_field_copy
+
+        dst, other = torch.zeros(4), torch.zeros(4)
+        src = torch.ones(4)
+        plans = []
+
+        def make_plan():
+            plans.append(Mock(return_value=True))
+            return plans[-1]
+
+        with (
+            patch.object(small_field_copy, "_KERNEL_OK", True),
+            patch.object(small_field_copy, "_PLANS", OrderedDict()),
+            patch.object(small_field_copy, "SmallFieldCopyPlan", make_plan),
+        ):
+            for dsts in ([dst], [dst], [other], [dst, other]):
+                self.assertTrue(small_field_copy.cached_small_field_copy(dsts, [src]))
+        self.assertEqual(len(plans), 3)
+        self.assertEqual(plans[0].call_count, 2)
+
+    def test_least_recently_used_plan_is_evicted(self):
+        """Eager fills with new layouts evict the coldest plan, not a layout in use."""
+        from sglang.kernels.ops.memory import small_field_copy
+
+        stable = torch.zeros(4)
+        eager = [torch.zeros(n) for n in range(1, 8)]
+        made = []
+
+        def make_plan():
+            made.append(Mock(return_value=True))
+            return made[-1]
+
+        with (
+            patch.object(small_field_copy, "_KERNEL_OK", True),
+            patch.object(small_field_copy, "_PLANS", OrderedDict()),
+            patch.object(small_field_copy, "_MAX_PLANS", 3),
+            patch.object(small_field_copy, "SmallFieldCopyPlan", make_plan),
+        ):
+            for dst in eager:
+                small_field_copy.cached_small_field_copy([stable], [stable])
+                small_field_copy.cached_small_field_copy([dst], [dst])
+        self.assertEqual(len(made), 1 + len(eager))
+        self.assertEqual(made[0].call_count, len(eager))
+
+    def test_non_cuda_build_keeps_the_stock_copy(self):
+        from sglang.kernels.ops.memory import small_field_copy
+
+        with (
+            patch.object(small_field_copy, "_CUDA_BUILD", False),
+            patch.object(small_field_copy, "_KERNEL_OK", None),
+            patch.object(small_field_copy, "_jit_small_field_copy_module") as build,
+            patch.object(small_field_copy, "SmallFieldCopyPlan") as plan,
+        ):
+            self.assertFalse(
+                small_field_copy.cached_small_field_copy(
+                    [torch.zeros(4)], [torch.ones(4)]
+                )
+            )
+        build.assert_not_called()
+        plan.assert_not_called()
+
+    def test_failed_kernel_build_keeps_the_stock_copy(self):
+        """A build failure warns once and is not retried; every call keeps the stock copy."""
+        from sglang.kernels.ops.memory import small_field_copy
+
+        with (
+            patch.object(small_field_copy, "_CUDA_BUILD", True),
+            patch.object(small_field_copy, "_KERNEL_OK", None),
+            patch.object(
+                small_field_copy,
+                "_jit_small_field_copy_module",
+                side_effect=RuntimeError("nvcc not found"),
+            ) as build,
+            patch.object(small_field_copy, "SmallFieldCopyPlan") as plan,
+            self.assertLogs(small_field_copy.logger, "WARNING") as logs,
+        ):
+            for _ in range(3):
+                self.assertFalse(
+                    small_field_copy.cached_small_field_copy(
+                        [torch.zeros(4)], [torch.ones(4)]
+                    )
+                )
+        build.assert_called_once()
+        plan.assert_not_called()
+        self.assertEqual(len(logs.records), 1)
+
+    def test_large_or_many_fields_keep_the_stock_copy(self):
+        from sglang.kernels.ops.memory import small_field_copy
+
+        large = [torch.zeros(8193)]
+        many = [torch.zeros(1) for _ in range(17)]
+        with (
+            patch.object(small_field_copy, "_KERNEL_OK", True),
+            patch.object(small_field_copy, "_PLANS", OrderedDict()),
+            patch.object(small_field_copy, "SmallFieldCopyPlan") as plan,
+        ):
+            for dsts in (large, large, many):
+                self.assertFalse(small_field_copy.cached_small_field_copy(dsts, dsts))
+        plan.assert_not_called()
+
+    def test_grouped_copy_tries_the_plan_before_the_small_copy(self):
+        from sglang.srt.model_executor import cuda_graph_buffer_registry as registry
+        from sglang.srt.model_executor.runner_utils import buffers
+
+        dst = SimpleNamespace(is_cuda=True)
+        for module in (registry, buffers):
+            for planned in (True, False):
+                with (
+                    self.subTest(module=module.__name__, planned=planned),
+                    patch(
+                        "sglang.kernels.ops.memory.small_field_copy."
+                        "cached_small_field_copy",
+                        return_value=planned,
+                    ) as plan,
+                    patch(
+                        "sglang.kernels.ops.memory.small_copy.try_small_copy",
+                        return_value=True,
+                    ) as small_copy,
+                ):
+                    module._grouped_foreach_copy_([dst], [object()])
+                self.assertEqual(plan.call_count, 1)
+                self.assertEqual(small_copy.call_count, int(not planned))
+
+    def test_fill_fast_path_wins_for_one_dense_int_pair(self):
+        from sglang.srt.model_executor import cuda_graph_buffer_registry as registry
+
+        dst = SimpleNamespace(is_cuda=True)
+        with (
+            envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.override(True),
+            patch.object(registry, "_has_foreach_copy", True),
+            patch.object(registry, "_one_dense_int_pair", return_value=True),
+            patch.object(torch, "_foreach_copy_") as foreach,
+            patch(
+                "sglang.kernels.ops.memory.small_field_copy.cached_small_field_copy"
+            ) as plan,
+        ):
+            registry._grouped_foreach_copy_([dst], [object()])
+        foreach.assert_called_once()
+        plan.assert_not_called()
 
 
 class TestMissingAndOptionalSlots(unittest.TestCase):
