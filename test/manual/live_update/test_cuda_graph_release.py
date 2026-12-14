@@ -9,6 +9,7 @@ import gc
 import os
 import unittest
 import uuid
+from types import SimpleNamespace
 
 os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
@@ -35,6 +36,7 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphUpdateRefused,
     LaunchOverride,
 )
+from sglang.srt.live_update.kernels import KernelBuild  # noqa: E402
 from sglang.srt.live_update.plan import Level, Plan  # noqa: E402
 from sglang.srt.live_update.recorder import Stage  # noqa: E402
 
@@ -180,6 +182,53 @@ class TestCudaGraphRelease(unittest.TestCase):
         self._commit(back, GraphAction.PATCH)
         self.step.retire()
         self.assertTrue(self.step.release([swap.new], self.build.unload))
+        self.assertTrue(torch.equal(self._run(), self.base))
+
+    def test_finalize_releases_only_after_last_rollback(self):
+        swap = self._swap(pdl_safe=True)
+        tag = self.build.tag
+        build = KernelBuild(name="silu", family="jit", path=tag + ".so", digest=tag)
+        baseline = KernelBuild(
+            name="silu", family="jit", path="", digest="base", is_baseline=True
+        )
+
+        def unload(builds):
+            self.assertEqual(builds, [build])
+            self.assertTrue(self.build.unload())
+            return builds
+
+        adapter = SimpleNamespace(
+            family="jit",
+            graph_kernels=lambda builds: [
+                swap.old if builds == [baseline] else swap.new
+            ],
+            release=unload,
+        )
+        self._commit(swap, GraphAction.PATCH)
+        # A live graph alone prevents unloading even when eager dispatch is back on baseline.
+        args = dict(adapters=[adapter], loaded={build: None}, active=[baseline])
+        result = self.step.finalize(**args, keep=0, max_builds=0)
+        self.assertEqual(result.remaining, (build,))
+        self.assertTrue(result.restart_reasons)
+        self.assertTrue(self.build.mapped())
+
+        back = self._swap(pdl_safe=True, back=True)
+        for rollback in (True, False):
+            self.step.decide(plan=PLAN, swaps=[back])
+            self.step.rebuild(previous_builds=[build])
+            result = self.step.finalize(**args, keep=1, max_builds=1)
+            self.assertEqual((result.pending, result.released), (1, ()))
+            self.assertFalse(result.restart_reasons)
+            self.assertTrue(self.build.mapped())
+            if rollback:
+                self.assertEqual(self.step.undo().previous_builds, (build,))
+                self.assertTrue(torch.equal(self._run(), self.base))
+        result = self.step.finalize(**args, keep=0, max_builds=0, max_bytes=0)
+        self.assertEqual((result.retired, result.pending), (1, 0))
+        self.assertEqual(result.released, (build,))
+        self.assertEqual(result.loaded_bytes, 0)
+        self.assertFalse(result.restart_reasons)
+        self.assertFalse(self.build.mapped())
         self.assertTrue(torch.equal(self._run(), self.base))
 
     def test_retired_reinstantiate_keeps_torch_executable_referenced(self):

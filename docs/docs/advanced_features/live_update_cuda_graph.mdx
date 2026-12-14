@@ -96,6 +96,38 @@ an affected module without a mapping prevents reuse. This is a module-level
 check: the adapter still owns source and header dependency discovery. Direct
 operator probes do not by themselves establish source coverage.
 
-Keep both builds loaded until rollback is no longer possible. Retire old receipts
-before calling `release_builds`; a shadowed executable may still need the previous
-library. Never unload a library while a graph or undo operation can launch it.
+## Finalize a verified update
+
+Pass the bindings returned by `adapter.activate` to `step.rebuild` even on
+`KEEP`: an eager-only binding can be needed for rollback without appearing in a
+graph. After **all ranks** verify the commit, while the engine is still idle,
+finalize on each rank with the same rollback depth:
+
+```python
+step.rebuild(previous_builds=previous)
+# After the verification barrier:
+result = step.finalize(
+    adapters=adapters,
+    loaded=loaded,  # complete rank-local mapping: KernelBuild -> resident bytes or None
+    active=active,  # all current bindings, including eager-only kernels
+    keep=1,
+    max_builds=8,
+    max_bytes=512 * 1024**2,
+)
+```
+
+`keep` counts the newest undo receipts, including compactions. Retiring older
+receipts is irreversible. The adapter must identify all modules of each build
+and unload only the build requested. Do not include staged builds still needed
+by another transaction as release candidates: pin them in `active`. Report
+deferred builds again in the next inventory. A hidden PyTorch executable can
+still reference a library after its last undo receipt is retired.
+
+Limits apply **after** cleanup to non-baseline builds. The byte limit uses
+adapter-reported sizes, not total GPU memory or `.so` file sizes. Unknown sizes
+under a byte limit or an exceeded limit produce `result.restart_reasons`; they
+never shorten rollback history. The parent must collect every rank's result and
+warm-restart the group on any restart request or finalization failure. This
+rank API does not itself restart workers. The development `retire` RPC checks
+the ranks' history depths but has no adapter inventory; its demo libraries still
+require explicit `release`.

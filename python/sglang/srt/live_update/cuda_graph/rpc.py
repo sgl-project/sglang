@@ -360,9 +360,15 @@ def _bench(step: GraphStep, p: dict) -> dict:
 
 def _retire(step: GraphStep, p: dict) -> dict:
     """Make all but the newest ``keep`` commits permanent; their call sites stay switched."""
-    n = step.retire(keep=p.get("keep", 0))
-    del _SITES[:n]
-    return dict(retired=n, pending=len(_SITES))
+    keep = p.get("keep", 0)
+    states = _gather((step.pending, len(_SITES), keep))
+    if step.pending != len(_SITES) or any(state != states[0] for state in states):
+        raise GraphUpdateRefused("ranks disagree on graph rollback history")
+    # The demo switches Python call sites, not KernelAdapter builds. Its
+    # libraries still require explicit release; never infer ownership from a symbol.
+    result = step.finalize(adapters=(), loaded={}, active=(), keep=keep)
+    del _SITES[: result.retired]
+    return dict(retired=result.retired, pending=result.pending)
 
 
 def _references(step: GraphStep, p: dict) -> dict:

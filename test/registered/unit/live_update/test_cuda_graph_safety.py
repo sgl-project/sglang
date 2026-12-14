@@ -206,6 +206,66 @@ class TestGraphSafety(CustomTestCase):
         adapter.graph_kernels.return_value = []
         self.assertIsNone(graph_swaps([adapter], [old], [new]))
 
+    def test_finalize_pins_eager_bindings_and_checks_budget_after_release(self):
+        old = KernelBuild(name="act", family="jit", path="a.so", digest="a")
+        new = msgspec.structs.replace(old, path="b.so", digest="b")
+        # No graph references either binding. Only the receipt protects eager undo.
+        self.step.graph_plan = GraphPlan(action=GraphAction.KEEP)
+        self.step.rebuild(previous_builds=[old])
+        adapter = SimpleNamespace(
+            family="jit",
+            graph_kernels=Mock(return_value=[self.swap.new]),
+            release=Mock(side_effect=lambda builds: builds),
+        )
+        args = dict(adapters=[adapter], active=[new], loaded={old: 10, new: 20})
+        with self.assertRaises(ValueError):
+            self.step.finalize(**args, keep=-1)
+        with self.assertRaises(ValueError):
+            self.step.finalize(**args, keep=0, max_bytes=-1)
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            self.step.finalize(**dict(args, loaded={new: 20}), keep=0)
+        result = self.step.finalize(**args, max_builds=1, max_bytes=29)
+        self.assertEqual((result.pending, result.loaded_bytes), (1, 30))
+        self.assertEqual(len(result.restart_reasons), 2)
+        adapter.graph_kernels.assert_not_called()
+        with self.assertRaisesRegex(GraphUpdateRefused, "rollback"):
+            self.step.release([self.swap.new], adapter.release)
+        adapter.release.assert_not_called()
+        self.assertEqual(self.step.undo().previous_builds, (old,))
+
+        # Independently named builds aliasing the same module cannot be unloaded.
+        result = self.step.finalize(**args, keep=0)
+        self.assertFalse(result.released)
+        adapter.release.assert_not_called()
+        args.update(active=[], loaded={new: None})
+        adapter.graph_kernels.return_value = []
+        self.assertTrue(self.step.finalize(**args, max_bytes=20).restart_reasons)
+        adapter.release.assert_not_called()
+        adapter.graph_kernels.return_value = [self.swap.new]
+        g, _, _ = self.capture(3)
+        with patch.object(driver, "node_kind", return_value="child"):
+            self.assertFalse(self.step.finalize(**args).released)
+        # Sibling kernels in one module must also block release.
+        self.assertFalse(self.step.finalize(**args).released)
+        adapter.release.assert_not_called()
+        g.reset()
+        result = self.step.finalize(**args, max_builds=0, max_bytes=0)
+        self.assertEqual(result.released, (new,))
+        self.assertFalse(result.restart_reasons)
+        adapter.release.assert_called_once_with([new])
+
+    def test_retire_rejects_rank_history_mismatch_before_mutation(self):
+        self.capture(3)
+        result = rpc._swap(self.step, PARAMS)
+        self.assertTrue(result["applied"])
+        try:
+            with patch.object(rpc, "_gather", return_value=[(1, 1, 0), (0, 0, 0)]):
+                with self.assertRaisesRegex(GraphUpdateRefused, "rollback history"):
+                    rpc._retire(self.step, {"keep": 0})
+            self.assertEqual(self.step.pending, 1)
+        finally:
+            rpc._undo(self.step, {})
+
     def test_full_replay_and_atomic_rollback(self):
         graphs = [self.capture(rows) for rows in (2, 5)]
         checks = {

@@ -9,10 +9,10 @@
                             release_graphs=gp.release_graphs)
                         swap.apply(...); previous = adapter.activate(builds); resets.run_resets(); s.flush_cache()
     REBUILD_AND_VERIFY  stages.rebuild(scheduler=s, rerun=graphs.stage_rerun(plan), baseline_signature=baseline)
-                        graphs.rebuild(scheduler=s)      # PATCH / REINSTANTIATE / KEEP; nothing after RECAPTURE
-    FINALIZE            the receipt stays for the rollback of this commit; once the commit can no longer roll back:
-                        graphs.retire(keep=...)                   # frees what only undo needed
-                        release_builds(graphs, adapters, superseded)  # unloads builds no graph can launch
+                        graphs.rebuild(scheduler=s, previous_builds=previous)
+    FINALIZE            after every rank verified the commit, while ingress is still closed:
+                        result = graphs.finalize(adapters=adapters, loaded=loaded, active=active, keep=1)
+                        # The parent must warm-restart the group if any rank reports restart_reasons.
     UNDO                graphs.undo() when the graphs were never released; after RECAPTURE the ranks
                         warm-restart from the old tree, as before
 
@@ -128,6 +128,22 @@ def graph_swaps(
     return swaps
 
 
+class FinalizeResult(msgspec.Struct, frozen=True, kw_only=True):
+    """Rank-local inventory after cleanup. None means at least one size was unknown."""
+
+    retired: int
+    pending: int
+    released: tuple[KernelBuild, ...]
+    remaining: tuple[KernelBuild, ...]
+    loaded_bytes: Optional[int]
+    restart_reasons: tuple[str, ...]
+
+
+def _check_limit(name: str, value: int) -> None:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+
+
 class GraphStep:
     def __init__(self, updater: Optional[CudaGraphUpdater] = None):
         self.updater = updater or CudaGraphUpdater()
@@ -179,11 +195,14 @@ class GraphStep:
         scheduler: Optional[RankScheduler] = None,
         op_impls: Optional[Mapping[str, Callable]] = None,
         replay_checks: Optional[Mapping[torch.cuda.CUDAGraph, ReplayCheck]] = None,
+        previous_builds: Sequence[KernelBuild] = (),
     ) -> GraphReceipt:
         """Optionally compare every affected graph with eager before accepting the transaction."""
+        previous = tuple(previous_builds)
         receipt = self.updater.apply(
             self.graph_plan, op_impls=op_impls, replay_checks=replay_checks
         )
+        receipt.previous_builds = previous
         if scheduler is not None and self.graph_plan.action is not GraphAction.KEEP:
             scheduler.invalidate_cuda_graph_archive()
         self._receipts.append(receipt)
@@ -196,35 +215,111 @@ class GraphStep:
         return receipt
 
     def undo(self) -> GraphReceipt:
-        receipt = self._receipts.pop()
+        receipt = self._receipts[-1]
         self.updater.undo(receipt)
-        return receipt
+        return self._receipts.pop()
+
+    @property
+    def pending(self) -> int:
+        return len(self._receipts)
+
+    def rollback_builds(self) -> set[KernelBuild]:
+        return {b for receipt in self._receipts for b in receipt.previous_builds}
 
     def retire(self, *, keep: int = 0) -> int:
         """Make all but the newest ``keep`` receipts permanent (they can no longer be undone); returns how many."""
+        _check_limit("keep", keep)
         n = max(len(self._receipts) - keep, 0)
         for receipt in self._receipts[:n]:
             self.updater.retire(receipt)
         del self._receipts[:n]
         return n
 
+    def finalize(
+        self,
+        *,
+        adapters: Sequence[KernelAdapter],
+        loaded: Mapping[KernelBuild, Optional[int]],
+        active: Sequence[KernelBuild],
+        keep: int = 1,
+        max_builds: Optional[int] = None,
+        max_bytes: Optional[int] = None,
+    ) -> FinalizeResult:
+        """Finalize a verified commit on an idle rank. Never trim rollback to fit a budget.
+
+        ``loaded`` is the complete adapter inventory (build -> resident bytes or None),
+        including previously deferred releases. Baseline bindings are never unloadable
+        and do not count toward the extra-build budget. ``active`` includes eager paths.
+        """
+        for name, limit in (("max_builds", max_builds), ("max_bytes", max_bytes)):
+            if limit is not None:
+                _check_limit(name, limit)
+        inventory = dict(loaded)
+        for size in inventory.values():
+            if size is not None:
+                _check_limit("build bytes", size)
+        # Validate before the irreversible retirement, including the oldest receipt.
+        bound = set(active) | self.rollback_builds()
+        if any(not b.is_baseline and b not in inventory for b in bound):
+            raise ValueError("incomplete loaded build inventory")
+
+        retired = self.retire(keep=keep)
+        released = release_builds(self, adapters, list(inventory), active=active)
+        for build in released:
+            del inventory[build]
+        remaining = tuple(b for b in inventory if not b.is_baseline)
+        sizes = [
+            size
+            for b, size in inventory.items()
+            if not b.is_baseline and size is not None
+        ]
+        total = sum(sizes) if len(sizes) == len(remaining) else None
+        reasons = []
+        if max_builds is not None and len(remaining) > max_builds:
+            reasons.append(f"{len(remaining)} loaded builds exceed limit {max_builds}")
+        if max_bytes is not None:
+            if total is None:
+                reasons.append("unknown loaded build size under a byte limit")
+            elif total > max_bytes:
+                reasons.append(f"{total} loaded bytes exceed limit {max_bytes}")
+        return FinalizeResult(
+            retired=retired,
+            pending=self.pending,
+            released=tuple(released),
+            remaining=remaining,
+            loaded_bytes=total,
+            restart_reasons=tuple(reasons),
+        )
+
     def references(self) -> collections.Counter:
         """CUfunction handle -> graph nodes that can still launch it, pending undos included."""
         return self.updater.references(self._receipts)
 
+    def _module_refs(self) -> dict[int, collections.Counter]:
+        """One snapshot for the entire release pass, valid only on this idle rank."""
+        reasons = self.updater.registry.unpatchable()
+        if reasons:
+            raise GraphUpdateRefused("; ".join(reasons))
+        gc.collect()  # discard graphs held only by garbage before scanning templates
+        modules = collections.defaultdict(collections.Counter)
+        for func, n in self.references().items():
+            modules[driver.func_module(func)][func] += n
+        return modules
+
     def release_blockers(self, kernels: Sequence[KernelRef]) -> tuple[str, ...]:
         """Why the modules ``kernels`` were loaded from cannot be unloaded yet; empty when no registered graph,
         executable shadowed by an installed one, or pending undo can launch any function of those modules."""
-        reasons = list(self.updater.registry.unpatchable())
-        if any(not k.func for k in kernels):
-            reasons.append("a kernel to release has no CUfunction handle")
-        if reasons:
-            return tuple(reasons)
-        gc.collect()  # graphs only garbage still holds release their executables and entries
-        modules = {driver.func_module(k.func) for k in kernels}
+        if not kernels or any(not k.func for k in kernels):
+            return ("a kernel to release has no CUfunction handle",)
+        if self.rollback_builds():
+            return ("use finalize to check adapter bindings retained for rollback",)
+        try:
+            references = self._module_refs()
+        except GraphUpdateRefused as exc:
+            return (str(exc),)
         held: collections.Counter = collections.Counter()
-        for func, n in self.references().items():
-            if driver.func_module(func) in modules:
+        for module in {driver.func_module(k.func) for k in kernels}:
+            for func, n in references.get(module, {}).items():
                 held[driver.func_name(func)] += n
         return tuple(
             f"{n} graph nodes can still launch {name}" for name, n in held.items()
@@ -235,29 +330,69 @@ class GraphStep:
         reasons = self.release_blockers(kernels)
         if reasons:
             raise GraphUpdateRefused("; ".join(reasons))
-        torch.cuda.synchronize()  # replays in flight may still run the module's kernels
-        try:
-            return unload()
-        finally:
-            driver.forget_functions()
+        return _unload(unload)
+
+
+def _unload(unload: Callable[[], T]) -> T:
+    torch.cuda.synchronize()  # replays in flight may still run the module's kernels
+    try:
+        return unload()
+    finally:
+        driver.forget_functions()
 
 
 def release_builds(
     step: GraphStep,
     adapters: Sequence[KernelAdapter],
     builds: Sequence[KernelBuild],
+    *,
+    active: Sequence[KernelBuild] = (),
 ) -> list[KernelBuild]:
-    """Unload ``builds`` (neither bound nor kept for rollback) that no captured graph can launch; returns the
-    builds released. Builds of an adapter that cannot name their kernels stay loaded until a warm restart."""
-    released: list[KernelBuild] = []
-    for adapter in adapters:
-        mine = [b for b in builds if _owns(adapter, b)]
-        if not mine or not isinstance(adapter, ReleasableKernelAdapter):
+    """Release only independently owned libraries. Retry deferred builds on a later FINALIZE."""
+    pinned = set(active) | step.rollback_builds()
+    candidates = dict.fromkeys(
+        b for b in builds if not b.is_baseline and b not in pinned
+    )
+    if not candidates:
+        return []
+
+    # Snapshot every handle before the first unload. A build may share a .so
+    # or a CUmodule with an eager-only binding that graph references cannot see.
+    inventory = set(builds) | pinned
+    paths = collections.Counter(b.path for b in inventory if b.path)
+    modules, owners = {}, {}
+    for b in inventory:
+        matches = [a for a in adapters if _owns(a, b)]
+        if len(matches) != 1 or not isinstance(matches[0], ReleasableKernelAdapter):
             continue
         try:
-            released += step.release(
-                adapter.graph_kernels(mine), lambda: adapter.release(mine)
-            )
+            refs = matches[0].graph_kernels([b])
         except GraphUpdateRefused:
             continue
+        if not refs or any(not ref.func for ref in refs):
+            continue
+        modules[b] = {driver.func_module(ref.func) for ref in refs}
+        owners[b] = matches[0]
+    # An unidentified pinned module might alias a candidate under another name.
+    if not modules or any(b not in modules for b in pinned):
+        return []
+    shared = collections.Counter(m for group in modules.values() for m in group)
+    try:
+        held = step._module_refs()
+    except GraphUpdateRefused:
+        return []
+    released = []
+    for b in candidates:
+        if b not in modules or not b.path or paths[b.path] != 1:
+            continue
+        if any(shared[m] != 1 or m in held for m in modules[b]):
+            continue
+        try:
+            result = _unload(lambda b=b: owners[b].release([b]))
+        except GraphUpdateRefused:
+            continue
+        if result:
+            if result != [b]:
+                raise RuntimeError("adapter reported an unexpected released build")
+            released.append(b)
     return released

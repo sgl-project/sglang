@@ -126,6 +126,7 @@ class TestCudaGraphTensorParallel(unittest.TestCase):
             )
             patched = self._gen()
             self.assertGreaterEqual(sum(a != b for a, b in zip(patched, self.base)), 12)
+            self.assertEqual(self._rpc(op="retire", keep=1), dict(retired=0, pending=1))
         finally:
             self._rpc(op="undo")
         self._assert_untouched()

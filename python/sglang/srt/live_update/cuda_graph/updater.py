@@ -57,6 +57,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     RegionSwap,
     TopologyEdit,
 )
+from sglang.srt.live_update.kernels import KernelBuild
 from sglang.srt.live_update.plan import Plan
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,8 @@ class GraphReceipt:
     scratch_bytes: int = 0
     native_batches: int = 0
     retired: bool = False  # made permanent: what only its undo needed is freed, and it cannot be undone
+    # An eager binding may be needed by rollback even if no graph ever launched it.
+    previous_builds: tuple[KernelBuild, ...] = ()
     _patched: list = field(default_factory=list, repr=False)
     _installs: list = field(default_factory=list, repr=False)
     _keep: list = field(
@@ -820,7 +823,13 @@ class CudaGraphUpdater:
         refs: collections.Counter = collections.Counter()
 
         def count(template) -> None:
-            refs.update(k.func for k in driver.kernel_nodes(template))
+            for node in driver.nodes(template):
+                kind = driver.node_kind(node)
+                if kind == "kernel":
+                    refs[driver.kernel_node_at(node).func] += 1
+                elif kind not in ("memset", "memcpy", "sync", "host"):
+                    # A top-level kernel scan would miss nested/conditional launches.
+                    raise GraphUpdateRefused(f"cannot check references of {kind} node")
 
         for e in self.registry.entries():
             count(e.template)
