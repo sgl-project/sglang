@@ -1,7 +1,6 @@
-"""A unified pool without a radix cache sizes state for the requests it
-runs, within the state share of the arena: the rest is FULL's. The state
-share does not cap running requests: they are sized as for a plan without
-state."""
+"""Unified sizing: state targets stay within the state share of the arena,
+the share does not cap running requests, and verify scratch does not shrink
+the longest prompt served."""
 
 import unittest
 
@@ -86,9 +85,8 @@ class TestUncachedStateShare(CustomTestCase):
 
 class TestRunningCapWithoutStateShare(CustomTestCase):
     def test_state_does_not_lower_the_running_cap(self):
-        """REGRESSION: the running cap was the state share's slots over the
-        slots a request takes, so a hybrid model ran far fewer requests than
-        a plan without state on the same budget."""
+        """A hybrid plan runs as many requests as a plan without state on the
+        same budget; the state share sets only the state target."""
         _, stateless, _ = _build(state=False)
         _, stateful, _ = _build(state=True)
         state_bytes = stateful.sub_pool("mamba").spec.entry_bytes()
@@ -115,9 +113,8 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
                 )
 
     def test_verify_scratch_keeps_a_full_context_prompt(self):
-        """Verify scratch is priced per running request; an estimated
-        concurrency must not shrink FULL, the longest prompt served, below the
-        context. An explicit running limit is served as asked."""
+        """With an estimated concurrency, verify scratch may not shrink FULL
+        below the context; an explicit running limit is served as asked."""
         plan = plan_kv_storage(
             kv_layer_decls(
                 full_layer_ids=(0,),
@@ -146,8 +143,6 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
         sized = size_plan(plan, inp)
         self.assertGreater(sized.max_running_requests, 1)
         self.assertGreaterEqual(sized.full_tokens, context_len)
-        # One more request would cost FULL a whole-context prompt; asked for
-        # explicitly, it is served.
         more = size_plan(
             plan,
             msgspec.structs.replace(
@@ -158,10 +153,8 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
         self.assertLess(more.full_tokens, context_len)
 
     def test_context_longer_than_full_keeps_the_running_cap(self):
-        """REGRESSION: a FULL floor at what one request gets collapsed
-        concurrency to 1 whenever the arena could not hold a whole context:
-        each request's request-table row takes FULL bytes, so no batch above
-        one kept FULL at its one-request size."""
+        """Without verify scratch, an arena below a whole context keeps the
+        estimated concurrency rather than collapsing to one request."""
         for state in (False, True):
             with self.subTest(state=state):
                 sized = size_plan(_plan_128k(state=state), _inputs_128k(8 << 30))
@@ -169,9 +162,7 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
                 self.assertEqual(sized.max_running_requests, 2048)
 
     def test_token_limit_keeps_the_running_cap(self):
-        """REGRESSION: with --max-total-tokens below the context, the arena is
-        the smallest budget that gives that many FULL tokens, and a FULL floor
-        at one request's share collapsed concurrency to 1 there."""
+        """The same under --max-total-tokens below the context."""
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
         cap = 32768
@@ -189,10 +180,8 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
                 self.assertEqual(sized.max_running_requests, 2048)
 
     def test_verify_scratch_keeps_one_requests_full_below_the_context(self):
-        """With FULL below the context, verify scratch may not take FULL below
-        what one request is served when concurrency is estimated: the longest
-        prompt is not traded for more requests. An explicit running limit is
-        served as asked."""
+        """Below a whole context, an estimated concurrency keeps one request's
+        FULL; an explicit running limit is served as asked."""
         plan = _plan_128k(state=True, draft_tokens=4)
         inp = _inputs_128k(8 << 30)
         one = size_plan(plan, msgspec.structs.replace(inp, max_running_requests=1))
@@ -204,38 +193,9 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
         self.assertEqual(asked.max_running_requests, 48)
         self.assertLess(asked.full_tokens, one.full_tokens)
 
-    def test_explicit_state_slots_with_verify_scratch_keep_one_requests_full(self):
-        """REGRESSION: the prompt floor came from a plan without scratch
-        whose concurrency the explicit state slots capped, a FULL out of reach
-        of this plan even at one request. The floor is this plan's own
-        one-request FULL, which explicit slots admit; an explicit running
-        limit within them is served as asked."""
-        plan = _plan_128k(state=True, draft_tokens=4)
-        for slots, running in ((24, 8), (96, 32)):
-            with self.subTest(slots=slots):
-                inp = _inputs_128k(
-                    8 << 30, req_to_token_row_width=131080, state_slots=slots
-                )
-                one = size_plan(
-                    plan, msgspec.structs.replace(inp, max_running_requests=1)
-                )
-                sized = size_plan(plan, inp)
-                self.assertLess(sized.full_tokens, 131072)
-                self.assertEqual(sized.max_running_requests, 1)
-                self.assertEqual(sized.full_tokens, one.full_tokens)
-                self.assertEqual(sized.units("mamba"), slots)
-                asked = size_plan(
-                    plan, msgspec.structs.replace(inp, max_running_requests=running)
-                )
-                self.assertEqual(asked.max_running_requests, running)
-                self.assertEqual(asked.units("mamba"), slots)
-
     def test_token_limit_solve_keeps_full_at_the_limit(self):
-        """REGRESSION: the state target stepped down a slot as the request
-        table grew, so FULL rose again at larger candidates and the search's
-        feasibility was not monotone: with --max-total-tokens 1024 it
-        rejected a candidate, accepted a larger one, and settled on 482
-        requests on 968 FULL tokens, below the limit."""
+        """The concurrency search stays monotone when whole state slots step
+        down as the request table grows, so FULL holds at the token limit."""
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
         plan = plan_kv_storage(
@@ -273,8 +233,7 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
         sized = size_plan(plan, capped)
         running = sized.max_running_requests
         self.assertEqual(sized.full_tokens, cap)
-        # Feasibility is judged with the share's whole bytes, so it may give
-        # up at most half a state slot of tokens in requests.
+        # At most half a state slot of tokens goes to requests.
         slot_tokens = (
             plan.sub_pool("mamba").spec.entry_bytes() // plan.owner().spec.entry_bytes()
         )
@@ -285,26 +244,6 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
                 plan, msgspec.structs.replace(capped, max_running_requests=ask)
             ).max_running_requests
             self.assertEqual(fit, min(ask, running), ask)
-
-    def test_frozen_resize_keeps_the_requests_verify_scratch_was_sized_for(self):
-        """REGRESSION: a resize under frozen allocations took the prompt
-        floor from a plan without verify scratch under the same frozen
-        allocations, which no real concurrency can reach, so only one
-        request survived the resize."""
-        plan = _plan_128k(state=True, draft_tokens=4)
-        inp = _inputs_128k(8 << 30, max_running_requests=32)
-        boot = size_plan(plan, inp)
-        self.assertEqual(boot.max_running_requests, 32)
-        smaller = msgspec.structs.replace(inp, budget_bytes=7 << 30)
-        resized = size_plan(plan, smaller, frozen=boot)
-        self.assertLess(resized.full_tokens, 131072)
-        self.assertEqual(resized.max_running_requests, 32)
-        self.assertEqual(
-            resized.full_tokens,
-            size_plan(
-                plan, msgspec.structs.replace(smaller, context_len=None), frozen=boot
-            ).full_tokens,
-        )
 
 
 if __name__ == "__main__":

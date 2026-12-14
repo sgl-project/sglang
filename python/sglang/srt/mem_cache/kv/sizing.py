@@ -47,9 +47,8 @@ class KVSizingInputs(msgspec.Struct, frozen=True, kw_only=True):
     window_ratio: float = 1.0
     window_request_cap: bool = False
     max_running_requests: Optional[int] = None
-    # A bound sizing itself imposes (pipeline stages agree on the smallest
-    # concurrency); unlike max_running_requests it keeps the state targets an
-    # estimated concurrency gets.
+    # The concurrency pipeline stages agree on; unlike max_running_requests
+    # it keeps the state targets of an estimated concurrency.
     running_cap: Optional[int] = None
     max_total_tokens: Optional[int] = None
     pre_alloc_rows: int = 0
@@ -314,15 +313,11 @@ def size_plan(
     )
     if frozen is not None:
         running = min(running, frozen.max_running_requests)
-    # Concurrency is bounded by FULL, as for a plan without state: state
-    # units are boot targets the arena may exceed at runtime, and admission
-    # prices each request's state slots by demand, so the state share does
-    # not cap running requests; an explicit state slot count still does.
-    # Request units (verify scratch) are priced per running request, so an
-    # estimated concurrency may not shrink FULL, the longest prompt served,
-    # below the context length or below what one request is served, whichever
-    # is less; an explicit running limit is served as asked. The floor is read
-    # from this solve's own inputs at one request, which every limit admits.
+    # FULL bounds concurrency as for a plan without state: admission prices
+    # state slots by demand, so only an explicit state slot count caps it.
+    # Verify scratch is priced per running request, so an estimated
+    # concurrency may not shrink FULL below min(context, one request's FULL);
+    # an explicit running limit is served as asked.
     # Capture freezes addresses/extents, not the number of active requests.
     longest = None
     if (
@@ -349,8 +344,8 @@ def size_plan(
             explicit_chain,
             frozen,
         )
-        # Feasibility must be monotone for the search: judge FULL with the
-        # state share's whole bytes, not its rounding to slots.
+        # Judge FULL with the state share's whole bytes, not its rounding to
+        # slots, so feasibility is monotone for the search.
         remainder = _share_remainder(inp, chain, units, states, frozen)
         if remainder:
             full = _token_targets(
