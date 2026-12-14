@@ -98,6 +98,45 @@ class TestAFD(unittest.TestCase):
             with self.assertRaises(ValueError):
                 replace(self.cfg, expert_quant=bad)
 
+    def test_camp2p(self):
+        sync = replace(self.cfg, attention=1, transport="camp2p", executor="layered")
+        for options in (
+            {"attention": 2},
+            {"graph": True},
+            {"executor": "mega", "expert_quant": "w4a8"},
+            {"elastic_dir": "/tmp/ctrl", "model_id": "test"},
+        ):
+            with self.assertRaisesRegex(ValueError, "CAMP2P"):
+                replace(sync, **options)
+
+    def test_bf16_greedy_router(self):
+        cfg = replace(self.cfg, transport="camp2p", attention=1, expert_quant="bf16")
+        model = SimpleNamespace(
+            **(
+                vars(self.model)
+                | dict(
+                    model_type="deepseek_v2",
+                    num_hidden_layers=27,
+                    first_k_dense_replace=1,
+                    moe_layer_freq=1,
+                    norm_topk_prob=False,
+                    topk_method="greedy",
+                    routed_scaling_factor=1.0,
+                    scoring_func="softmax",
+                    swiglu_limit=None,
+                )
+            )
+        )
+        shape = Shape.from_model(model, cfg)
+        self.assertEqual((shape.dense, shape.layers), (1, 26))
+        with self.assertRaises(ValueError):
+            replace(cfg, draft_layers=1)
+        with self.assertRaises(ValueError):
+            replace(cfg, transport="async")
+        model.topk_method = "group_limited_greedy"
+        with self.assertRaises(ValueError):
+            Shape.from_model(model, cfg)
+
     def test_bounded_submission(self):
         graph = replace(self.cfg, executor="layered", graph=True, submit_batch_size=8)
         for size in (False, 0, -1, 1.5, 65):

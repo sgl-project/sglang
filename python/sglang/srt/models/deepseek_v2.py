@@ -875,7 +875,11 @@ class DeepseekV2MoE(nn.Module):
         num_redundant_experts = (
             get_exec().moe.ep_num_redundant_experts if uses_expert_location else 0
         )
-        self.afd = _is_npu and is_deepseek_v4 and get_disagg().afd_config is not None
+        self.afd = (
+            _is_npu
+            and get_disagg().afd_config is not None
+            and (is_deepseek_v4 or config.model_type == "deepseek_v2")
+        )
         if self.afd:
             from sglang.srt.hardware_backend.npu.afd.attention import RemoteExperts
 
@@ -3365,6 +3369,7 @@ class DeepseekV2DecoderLayer(nn.Module):
 
         if (
             isinstance(self.mlp, DeepseekV2MoE)
+            and not self.mlp.afd
             and not self.mlp.experts.moe_runner_config.inplace
             and not torch.compiler.is_compiling()
             # A deferred MoE finalize handoff from the previous layer is no buffer.
@@ -4006,6 +4011,8 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         return self.model.end_layer
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
+        if _is_npu and get_disagg().afd_config is not None:
+            weights = ((k, v) for k, v in weights if ".mlp.experts." not in k)
         self.do_load_weights(weights, is_nextn)
 
     def get_embed_and_head(self):

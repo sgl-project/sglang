@@ -21,6 +21,7 @@ class AFDConfig:
     expert_quant: str = "w8a8"
     fused_activation: bool = False
     submit_batch_size: int = 1
+    transport: str = "async"
 
     @classmethod
     def parse(cls, raw):
@@ -35,8 +36,23 @@ class AFDConfig:
                 raise TypeError(f"{name} must be a string")
         if self.executor not in ("grouped", "layered", "mega"):
             raise ValueError("executor must be grouped, layered or mega")
-        if self.expert_quant not in ("w8a8", "w4a8"):
-            raise ValueError("expert_quant must be w8a8 or w4a8")
+        if self.transport not in ("async", "camp2p"):
+            raise ValueError("transport must be async or camp2p")
+        if self.transport == "camp2p" and (
+            self.attention != 1
+            or self.graph
+            or self.elastic_dir
+            or self.executor == "mega"
+        ):
+            raise ValueError("CAMP2P requires one source and a static eager FFN")
+        if self.expert_quant not in ("w8a8", "w4a8", "bf16"):
+            raise ValueError("expert_quant must be w8a8, w4a8 or bf16")
+        if self.expert_quant == "bf16" and (
+            self.transport != "camp2p"
+            or self.executor != "grouped"
+            or self.draft_layers
+        ):
+            raise ValueError("BF16 experts require grouped CAMP2P without draft layers")
         if self.expert_quant == "w4a8" and self.executor == "grouped":
             raise ValueError("Packed W4A8 requires layered or mega")
         if self.executor == "mega" and (
@@ -112,11 +128,29 @@ class Shape:
     topk: int
     layers: int
     limit: float
+    dense: int = 0
+    renormalize: bool = False
 
     @classmethod
     def from_model(cls, model, cfg):
-        if model.model_type != "deepseek_v4" or model.hidden_act != "silu":
-            raise ValueError("AFD requires DeepSeek-V4 with SiLU")
+        if model.hidden_act != "silu":
+            raise ValueError("Expected SiLU experts")
+        dense = 0
+        if cfg.expert_quant == "bf16":
+            if (
+                model.model_type != "deepseek_v2"
+                or model.moe_layer_freq != 1
+                or model.scoring_func != "softmax"
+                or model.topk_method != "greedy"
+                or model.routed_scaling_factor != 1
+                or not 0 <= model.first_k_dense_replace < model.num_hidden_layers
+            ):
+                raise ValueError(
+                    "BF16 requires DeepSeek-V2 with greedy softmax routing and scale 1"
+                )
+            dense = model.first_k_dense_replace
+        elif model.model_type != "deepseek_v4":
+            raise ValueError("ModelSlim AFD requires DeepSeek-V4")
         if model.n_routed_experts <= 0 or model.n_routed_experts % cfg.ffn:
             raise ValueError("static EP must divide n_routed_experts")
         if not 0 < model.num_experts_per_tok <= model.n_routed_experts:
@@ -136,8 +170,10 @@ class Shape:
             model.moe_intermediate_size,
             model.n_routed_experts,
             model.num_experts_per_tok,
-            model.num_hidden_layers,
+            model.num_hidden_layers - dense,
             float(getattr(model, "swiglu_limit", 0) or 0),
+            dense,
+            cfg.expert_quant == "bf16" and model.norm_topk_prob,
         )
 
     def layer_key(self, index):
@@ -148,16 +184,21 @@ class Shape:
 
 def validate_attention(args, model):
     cfg = AFDConfig.parse(args.afd_config)
-    if args.device != "npu" or args.quantization != "modelslim":
-        raise ValueError("AFD requires --device npu --quantization modelslim")
+    bf16 = cfg.expert_quant == "bf16"
+    if args.device != "npu" or args.quantization != (None if bf16 else "modelslim"):
+        raise ValueError("AFD needs NPU with unquantized BF16 V2 or ModelSlim V4")
+    if bf16 and (
+        args.enable_two_batch_overlap or args.speculative_algorithm is not None
+    ):
+        raise ValueError("V2 CAMP2P requires non-speculative attention without overlap")
     shape = Shape.from_model(model, cfg)
     if (
-        shape.limit <= 0
+        (not bf16 and shape.limit <= 0)
         or args.moe_a2a_backend != "none"
         or not args.disable_shared_experts_fusion
     ):
         raise ValueError(
-            "Use a clipped V4 checkpoint, --moe-a2a-backend none and --disable-shared-experts-fusion"
+            "Check V4 clipping, --moe-a2a-backend none and --disable-shared-experts-fusion"
         )
     if (
         args.enable_eplb
@@ -167,10 +208,10 @@ def validate_attention(args, model):
         or getattr(args, "dcp_size", 1) != 1
     ):
         raise ValueError("AFD uses static expert placement with PP=CP=DCP=1")
-    if (cfg.elastic_dir or cfg.executor == "mega") and not (
-        args.disable_decode_cuda_graph and args.disable_prefill_cuda_graph
-    ):
-        raise ValueError("Online resize and Mega require eager attention")
+    if (
+        cfg.elastic_dir or cfg.executor == "mega" or cfg.transport == "camp2p"
+    ) and not (args.disable_decode_cuda_graph and args.disable_prefill_cuda_graph):
+        raise ValueError("Online resize, CAMP2P and Mega require eager attention")
     if getattr(args, "enable_two_batch_overlap", False) and (
         args.tp_size != 1
         or args.speculative_algorithm is not None

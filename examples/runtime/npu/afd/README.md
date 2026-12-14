@@ -1,7 +1,10 @@
-# DeepSeek-V4 attention/FFN disaggregation on Ascend A3
+# DeepSeek attention/FFN disaggregation on Ascend A3
 
-The SGLang worker runs attention, hash or learned routing and shared experts.
-The standalone FFN workers own only routed expert weights. One CAM source is
+The SGLang worker runs attention and shared experts. A standalone FFN
+pool owns routed experts. V4 computes hash or learned routing on attention.
+The BF16 V2 path computes greedy routing on the FFN workers.
+
+For the default V4 Async CAM layout, one CAM source is
 assigned to each attention rank, with a disjoint offset per SGLang process
 group. The FFN world comes last. For one prefill worker and one decode worker
 sharing eight shards, ranks 0 and 1 are the sources. Ranks 2 through 9 each
@@ -90,7 +93,8 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_CAM_TOKENS` | 128 | Maximum rows sent by one attention rank per transaction. |
 | `AFD_HCCL_BUFFSIZE` | 256 | HCCL buffer size in MiB. |
 | `AFD_CHUNK_SIZE` | 128 × DP | Global SGLang prefill chunk size. Keep the per-DP size divisible by 128. |
-| `AFD_EXPERT_QUANT` | w8a8 | Use `w4a8` for packed symmetric ModelSlim W4A8 routed weights. |
+| `AFD_EXPERT_QUANT` | w8a8 | Use `w4a8` for packed symmetric ModelSlim W4A8 or `bf16` for V2. |
+| `AFD_TRANSPORT` | async | Use `camp2p` with `AFD_FFN_GRAPH=0` for a synchronous single-source deployment. |
 | `AFD_EXECUTOR` | layered | Use `grouped` for eager W8A8 or `mega` for the experimental packed W4A8 Pull path. |
 | `AFD_FFN_GRAPH` | 1 | Set to 0 to run the layered FFN eagerly. |
 | `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require static layered execution. |
@@ -109,7 +113,8 @@ The fused activation requires Triton-Ascend (tested with
 on every replay. It skips unused capacity, including uninitialized NaNs.
 The fast path takes contiguous BF16 gate/up rows of width 4096 and up to
 256 contiguous integer counts. Other shapes use SGLang's reference path.
-Small floating-point differences in per-token scales are possible.
+The kernel multiplies by the FP32 reciprocal of 127 to match torch-npu's
+scalar division. Check both the quantized values and the scales on new stacks.
 
 FFN graph submission batches are independent of model forwards. After the
 first eager transaction, a single stream queues the configured number of
@@ -122,6 +127,44 @@ The layered path uses Push CAM and two grouped projections. Mega uses
 Pull CAM and a fused FFN transaction. It requires static EP, eager attention
 and W4A8. The pinned Mega kernel applies the V4 SwiGLU clamp only to its
 INT4 plan. Leave W8A8 on the layered or grouped path to keep clipping.
+
+### Synchronous CAMP2P
+
+For the mixed example, set `AFD_TRANSPORT=camp2p AFD_FFN_GRAPH=0` in
+both shells and keep attention eager. Use a single TP1 attention worker
+with a fixed FFN pool. For V4, A2E carries BF16
+hidden states, expert IDs and FP32 weights to FFN shard 0. In this
+two-rank channel the FFN endpoint has native rank 0 and attention rank 1.
+Shard 0 broadcasts those tensors on a separate FFN group. Each shard
+quantizes and groups its local routes, computes the two projections and
+applies the local weights. The sum across shards returns through E2A.
+Layer IDs and row counts travel over the control store. This implementation
+does not handle synchronous P/D sharing, multi-source batching or MXFP8
+transport. Use the default async transport for P/D and graphs.
+
+For DeepSeek-Coder-V2-Lite-Instruct BF16, set these variables in both
+shells. The launcher selects grouped CAMP2P and disables FFN graphs.
+The dense prefix and shared experts stay on attention. Only BF16 hidden
+states cross A2E. The FFN shards each compute greedy softmax routing
+using a replicated router, then run their own BF16 grouped projections.
+
+```bash
+export MODEL_PATH=/path/to/DeepSeek-Coder-V2-Lite-Instruct
+export AFD_EXPERT_QUANT=bf16 AFD_FFN=2 AFD_CHUNK_SIZE=512
+export AFD_CAM_TOKENS=512 AFD_HCCL_BUFFSIZE=512
+# FFN shell
+ASCEND_RT_VISIBLE_DEVICES=8,9 bash examples/runtime/npu/afd/launch.sh f-mixed
+# Attention shell
+ASCEND_RT_VISIBLE_DEVICES=7 bash examples/runtime/npu/afd/launch.sh mixed
+```
+
+To check routing and the first two MoE layers on a single free device,
+run `python test/manual/npu/afd/test_bf16.py --model-path "$MODEL_PATH"`.
+V2 needs a sharded BF16 safetensors checkpoint, one MoE per layer after
+the dense prefix, greedy softmax routing, SiLU and a routed scale of 1.
+Speculation and two-batch overlap are disabled for V2.
+
+### Multiple hosts
 
 For an FFN group spanning multiple nodes, set `AFD_FFN` to the total
 number of shards, `AFD_FFN_NODES` to the number of FFN hosts and
@@ -255,8 +298,13 @@ with `--graph` and once without.
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=6,7,8 torchrun --nproc-per-node 3 --master-port 29650 \
-  test/manual/npu/afd/test_mega.py --model-path "$MODEL_PATH" --graph
+  test/manual/npu/afd/test_transport.py --model-path "$MODEL_PATH" --graph
 ```
+
+To compare CAMP2P against Push, use the same command with `--camp2p`
+and set `--expert-quant` to `w8a8` or `w4a8`. The W8A8 test uses 32
+experts and includes a transaction where one shard has no local routes.
+With `--graph` only the Push side of this comparison uses an FFN graph.
 
 ## Serving benchmark
 
@@ -294,7 +342,7 @@ divide total tokens by total measured time across repeats.
 
 ## Limits
 
-* ModelSlim symmetric per-channel W8A8 or packed W4A8 with a positive
+* V4 requires ModelSlim symmetric per-channel W8A8 or packed W4A8 with a positive
   SwiGLU limit, a sharded safetensors index and a quantization description.
   W4A8 requires FP32 scales and compensation, group size zero and a layered
   or Mega FFN. Use `test_experts.py --expert-quant w4a8 --experts-per-shard 8`

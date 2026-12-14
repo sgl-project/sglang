@@ -54,7 +54,7 @@ class Disagg(msgspec.Struct):
     # -------------------------------------------------------------------------
     afd_config: A[
         Optional[str],
-        "JSON configuration for DeepSeek-V4 NPU attention/FFN disaggregation.",
+        "JSON configuration for DeepSeek-V2/V4 NPU attention/FFN disaggregation.",
     ] = None
     disaggregation_mode: A[
         Literal["null", "prefill", "decode"],

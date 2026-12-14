@@ -25,7 +25,7 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
     if status is not None:
         status.phase = "serving"
     print(
-        f"FFN ready shard={shard} layers={len(bank.up.weights)} submit_batch_size={cfg.submit_batch_size}",
+        f"FFN ready shard={shard} layers={len(bank)} submit_batch_size={cfg.submit_batch_size}",
         flush=True,
     )
     with torch.npu.stream(stream):
@@ -99,7 +99,12 @@ def main():
     try:
         torch.npu.set_device(local_rank)
         shape = checkpoint_shape(args.model_path, cfg)
-        bank = ExpertBank(args.model_path, cfg, shape, shard)
+        if cfg.expert_quant == "bf16":
+            from .bf16 import BF16ExpertBank
+
+            bank = BF16ExpertBank(args.model_path, cfg, shape, shard)
+        else:
+            bank = ExpertBank(args.model_path, cfg, shape, shard)
         serve_cam(cfg, shape, shard, bank, args.steps, status)
         del bank
     except BaseException:

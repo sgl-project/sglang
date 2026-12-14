@@ -25,6 +25,10 @@ def load_ops():
 
 
 def open_cam(cfg, shape, rank):
+    if cfg.transport == "camp2p":
+        from .camp2p import SyncCAM
+
+        return SyncCAM(cfg, shape, rank)
     if cfg.executor == "mega":
         from .mega import MegaCAM
 
@@ -82,18 +86,7 @@ class CAM:
                 raise ValueError(f"Incompatible CAM config on rank {peer}")
         # This world crosses independent SGLang and FFN processes. A subgroup
         # of the SGLang default world cannot include ranks from another job.
-        self.pg, _ = c10d._new_process_group_helper(
-            size,
-            rank,
-            [],
-            dist.Backend("hccl"),
-            store,
-            group_name=f"sglang_afd_{port}",
-            timeout=timeout,
-        )
-        c10d._world.pg_group_ranks[self.pg] = {i: i for i in range(size)}
-        backend = self.pg._get_backend(torch.device("npu"))
-        self.name = backend.get_hccl_comm_name(rank, init_comm=True)
+        self._connect(store, port, timeout)
         self.anchor = torch.zeros(1, dtype=torch.bfloat16, device="npu")
         self.args = torch.empty(1, dtype=torch.float16, device="npu")
         self.common = (
@@ -108,6 +101,31 @@ class CAM:
         self._barrier = store
         self.fence("initialized")
         self._warmup()
+
+    @staticmethod
+    def _group(store, size, rank, name, timeout):
+        group, _ = c10d._new_process_group_helper(
+            size,
+            rank,
+            [],
+            dist.Backend("hccl"),
+            store,
+            group_name=name,
+            timeout=timeout,
+        )
+        c10d._world.pg_group_ranks[group] = {i: i for i in range(size)}
+        return group
+
+    def _connect(self, store, port, timeout):
+        self.pg = self._group(
+            store,
+            self.cfg.attention + self.cfg.ffn,
+            self.rank,
+            f"sglang_afd_{port}",
+            timeout,
+        )
+        backend = self.pg._get_backend(torch.device("npu"))
+        self.name = backend.get_hccl_comm_name(self.rank, init_comm=True)
 
     def _warmup(self):
         # The first MC2 launch materializes windows on every peer. P cannot

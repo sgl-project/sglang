@@ -2,7 +2,7 @@
 # A3 reference launch with single-host defaults. Use one shell per role.
 set -eu
 source "$(dirname "$0")/env.sh"
-: "${MODEL_PATH:?Set MODEL_PATH to a ModelSlim DeepSeek-V4 checkpoint}"
+: "${MODEL_PATH:?Set MODEL_PATH to a supported DeepSeek checkpoint}"
 : "${ASCEND_RT_VISIBLE_DEVICES:?Select the unoccupied devices for this role}"
 role=${1:?Use f-mixed, mixed, f-pd, prefill or decode}
 shift
@@ -12,6 +12,12 @@ ffn=${AFD_FFN:-8}
 a=$tp
 offset=0
 args=()
+model_args=(--quantization modelslim --kv-cache-dtype bfloat16 --attention-backend dsv4)
+if [[ ${AFD_EXPERT_QUANT:-w8a8} == bf16 ]]; then
+    export AFD_TRANSPORT=${AFD_TRANSPORT:-camp2p} AFD_EXECUTOR=${AFD_EXECUTOR:-grouped}
+    export AFD_FFN_GRAPH=${AFD_FFN_GRAPH:-0}
+    model_args=(--dtype bfloat16 --attention-backend ascend)
+fi
 case "$role" in
     mixed|f-mixed) port=32616 ;;
     f-pd|prefill|decode)
@@ -60,6 +66,7 @@ print(json.dumps(dict(
     expert_quant=os.getenv("AFD_EXPERT_QUANT", "w8a8"),
     fused_activation=os.getenv("AFD_FUSED_ACTIVATION", "0") == "1",
     submit_batch_size=int(os.getenv("AFD_SUBMIT_BATCH_SIZE", "1")),
+    transport=os.getenv("AFD_TRANSPORT", "async"),
     elastic_dir=os.getenv("AFD_ELASTIC_DIR", ""),
 )))
 PY
@@ -102,8 +109,8 @@ if [[ ${AFD_DBO:-0} == 1 ]]; then
 fi
 exec python -m sglang.launch_server --model-path "$MODEL_PATH" \
     --device npu --tp-size "$tp" --model-loader-extra-config '{"enable_multithread_load":false}' \
-    --max-total-tokens 32768 --trust-remote-code --quantization modelslim \
-    --kv-cache-dtype bfloat16 --watchdog-timeout 1800 --attention-backend dsv4 --page-size 128 \
+    --max-total-tokens 32768 --trust-remote-code "${model_args[@]}" \
+    --watchdog-timeout 1800 --page-size 128 \
     --disable-shared-experts-fusion --moe-a2a-backend none \
     --disable-prefill-cuda-graph --disable-overlap-schedule \
     --context-length 4096 --max-running-requests 4 --chunked-prefill-size "$chunk" \

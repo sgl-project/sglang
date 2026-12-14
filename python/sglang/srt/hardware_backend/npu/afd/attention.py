@@ -1,4 +1,4 @@
-"""SGLang owns routing, shared experts and final scaling. F owns routed weights."""
+"""Attention owns shared experts and scaling. V2 routes remotely, V4 locally."""
 
 from functools import lru_cache
 
@@ -43,7 +43,7 @@ class RemoteExperts(torch.nn.Module):
         self.cfg = cfg
         self.shape = Shape.from_model(moe.config, cfg)
         self.rank = cfg.source_rank(p.tp_rank, p.tp_size)
-        self.layer = moe.layer_id
+        self.layer = moe.layer_id - self.shape.dense
         if moe.is_nextn:
             if not 0 <= self.layer < cfg.draft_layers:
                 raise ValueError("Reserve the draft stages in afd_config.draft_layers")
@@ -61,18 +61,22 @@ class RemoteExperts(torch.nn.Module):
         if not len(x):
             return [x], None, None
         link = self.link
-        logits = moe.gate(x, forward_batch=batch)
-        kwargs = {"input_ids": input_ids} if moe.is_hash else {}
-        topk = moe.topk(x, logits, **kwargs)
-        ids = topk.topk_ids.int().contiguous()
-        weights = topk.topk_weights.float().contiguous()
+        if self.cfg.expert_quant != "bf16":
+            logits = moe.gate(x, forward_batch=batch)
+            kwargs = {"input_ids": input_ids} if moe.is_hash else {}
+            topk = moe.topk(x, logits, **kwargs)
+            ids = topk.topk_ids.int().contiguous()
+            weights = topk.topk_weights.float().contiguous()
         parts = []
         pending = None
         for start in range(0, len(x), self.cfg.max_tokens):
             if pending is not None:
                 parts.append(link.combine(pending))
             rows = slice(start, start + self.cfg.max_tokens)
-            pending = link.dispatch(self.layer, x[rows], ids[rows], weights[rows])
+            if self.cfg.expert_quant == "bf16":
+                pending = link.dispatch(self.layer, x[rows], None, None)
+            else:
+                pending = link.dispatch(self.layer, x[rows], ids[rows], weights[rows])
             if not start:
                 shared = moe._forward_shared_experts(x)
         return parts, pending, shared

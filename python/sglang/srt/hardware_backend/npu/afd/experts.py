@@ -15,7 +15,7 @@ from .config import Shape
 def checkpoint_shape(path, cfg):
     model = SimpleNamespace(**json.loads((Path(path) / "config.json").read_text()))
     shape = Shape.from_model(model, cfg)
-    if shape.limit <= 0:
+    if cfg.expert_quant != "bf16" and shape.limit <= 0:
         raise ValueError("Expected a positive DeepSeek-V4 swiglu_limit")
     return shape
 
@@ -165,6 +165,9 @@ class ExpertBank:
                 if not layer % 8:
                     print(f"shard={shard} loaded {prefix}", flush=True)
         torch.npu.empty_cache()
+
+    def __len__(self):
+        return len(self.up.weights)
 
     def __call__(self, x, scale, counts, info):
         layer = info[2:3].clone() if self.layered else int(info[2].item())
