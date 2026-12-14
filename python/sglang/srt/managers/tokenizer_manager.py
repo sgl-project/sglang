@@ -75,7 +75,7 @@ from sglang.srt.configs.nemotron_decision import (
     nemotron_decision_packing_error,
     validate_packed_decision_request,
 )
-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
@@ -990,6 +990,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def init_running_status(self):
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
+        # Probe rids minted and not yet admitted; the only rids allowed the prefix.
+        self._health_check_rids: Set[str] = set()
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
@@ -1236,6 +1238,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
+        self._admit_rids(obj)
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
@@ -1326,6 +1329,33 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         finally:
             for state in request_states.values():
                 self._release_unsent(state)
+
+    def create_health_check_rid(self) -> str:
+        # The scheduler reads the prefix as a probe; only a rid minted here is
+        # admitted with it, so no client request can be handled as one.
+        rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+        self._health_check_rids.add(rid)
+        return rid
+
+    def finish_health_check(self, rid: str) -> None:
+        # A probe cancelled before admission is still minted; drop both.
+        self._health_check_rids.discard(rid)
+        self.rid_to_state.pop(rid, None)
+
+    def _admit_rids(self, obj: Union[GenerateReqInput, EmbeddingReqInput]) -> None:
+        rids = obj.rid if isinstance(obj.rid, list) else [obj.rid]
+        for rid in rids:
+            if not is_health_check_request(rid):
+                continue
+            if rid in self._health_check_rids:
+                self._health_check_rids.discard(rid)
+                continue
+            # A probe is skipped while busy, acknowledged instead of answered,
+            # and never removed from rid_to_state.
+            raise ValueError(
+                f"The rid must not start with the reserved prefix "
+                f"{HEALTH_CHECK_RID_PREFIX!r}."
+            )
 
     def _count_unsent(self, states: Iterable[ReqState]) -> None:
         """Count the newly accepted requests ``states`` in ``unsent_to_ranks``
