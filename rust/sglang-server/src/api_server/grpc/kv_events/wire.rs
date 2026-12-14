@@ -103,10 +103,11 @@ struct BlockRemoved {
     medium: Option<String>,
 }
 
-/// Token IDs, or `[token, next token]` pairs on EAGLE pages.
+/// Token IDs, or `[token, next token]` pairs on EAGLE pages, flattened as
+/// `TokenIdPairList` sends them.
 enum TokenIds {
     Single(Vec<u64>),
-    Pairs(Vec<(u64, u64)>),
+    Pairs(Vec<u64>),
 }
 
 /// The first element picks the form, in one pass; `#[serde(untagged)]` would
@@ -135,11 +136,11 @@ impl<'de> Deserialize<'de> for TokenIds {
                         }
                         Ok(TokenIds::Single(ids))
                     }
-                    Some(TokenId::Pair(first)) => {
-                        let mut pairs = Vec::with_capacity(capacity);
-                        pairs.push(first);
-                        while let Some(pair) = seq.next_element()? {
-                            pairs.push(pair);
+                    Some(TokenId::Pair((token, next))) => {
+                        let mut pairs = Vec::with_capacity(2 * capacity);
+                        pairs.extend([token, next]);
+                        while let Some((token, next)) = seq.next_element::<(u64, u64)>()? {
+                            pairs.extend([token, next]);
                         }
                         Ok(TokenIds::Pairs(pairs))
                     }
@@ -203,12 +204,9 @@ impl BlockStored {
             TokenIds::Single(token_ids) => {
                 pb::block_stored::TokenIds::Single(pb::TokenIdList { token_ids })
             }
-            TokenIds::Pairs(pairs) => pb::block_stored::TokenIds::Pairs(pb::TokenIdPairList {
-                token_ids: pairs
-                    .into_iter()
-                    .flat_map(|(token, next)| [token, next])
-                    .collect(),
-            }),
+            TokenIds::Pairs(token_ids) => {
+                pb::block_stored::TokenIds::Pairs(pb::TokenIdPairList { token_ids })
+            }
         };
         let mm_routing_spans = self.mm_routing_spans.unwrap_or_default().into_iter();
         pb::BlockStored {

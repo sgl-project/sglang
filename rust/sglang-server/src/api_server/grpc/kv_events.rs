@@ -41,8 +41,9 @@ impl KvEvents for KvEventsService {
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
         let relay = self.relay.as_ref().ok_or_else(|| {
             Status::failed_precondition(
-                "this server's scheduler publishes no KV cache events over ZMQ; enable them \
-                 with --kv-events-config and the zmq publisher",
+                "this server relays no KV cache events: either the scheduler publishes none \
+                 over ZMQ (enable them with --kv-events-config and the zmq publisher), or its \
+                 relay socket could not be set up (see the scheduler log)",
             )
         })?;
         let reader = relay

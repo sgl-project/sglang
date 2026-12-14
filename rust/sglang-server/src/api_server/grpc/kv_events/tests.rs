@@ -239,3 +239,66 @@ async fn an_undecodable_batch_is_a_gap() {
     let batch = next_batch(&mut stream).await.unwrap();
     assert_eq!(batch.sequence_number, 2);
 }
+
+#[tokio::test]
+async fn a_batch_decoded_off_the_runtime_keeps_its_place() {
+    #[derive(serde::Serialize)]
+    struct BlockStored {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        block_hashes: [i64; 1],
+        token_ids: Vec<(u64, u64)>,
+        block_size: u32,
+    }
+
+    let mut publisher = Publisher::bind().await;
+    let (service, _stop) = service(&publisher);
+    let mut stream = subscribe(&service).await.unwrap();
+    publish_until_received(&mut publisher, 0, &mut stream).await;
+
+    // 4k EAGLE pairs of 5-byte ids: well above the inline-decode limit.
+    let pairs: Vec<(u64, u64)> = (0..4096).map(|i| (100_000 + i, 100_001 + i)).collect();
+    let event = BlockStored {
+        kind: "BlockStored",
+        block_hashes: [1],
+        token_ids: pairs.clone(),
+        block_size: 4096,
+    };
+    let large: Bytes = rmp_serde::to_vec_named(&(0.5, [event], 0)).unwrap().into();
+    assert!(large.len() >= 16 * 1024, "{}", large.len());
+
+    publisher.publish(1, empty_batch()).await;
+    publisher.publish(2, large).await;
+    publisher.publish(3, empty_batch()).await;
+    let mut received = Vec::new();
+    for _ in 1..=3 {
+        received.push(next_batch(&mut stream).await.unwrap());
+    }
+    let numbers: Vec<u64> = received.iter().map(|batch| batch.sequence_number).collect();
+    assert_eq!(numbers, [1, 2, 3]);
+    let Some(pb::kv_cache_event::Event::BlockStored(stored)) = &received[1].events[0].event else {
+        panic!("{:?}", received[1]);
+    };
+    let flat: Vec<u64> = pairs
+        .iter()
+        .flat_map(|&(token, next)| [token, next])
+        .collect();
+    let expected = pb::block_stored::TokenIds::Pairs(pb::TokenIdPairList { token_ids: flat });
+    assert_eq!(stored.token_ids, Some(expected));
+}
+
+#[tokio::test]
+async fn a_stopped_relay_ends_open_streams_and_refuses_new_ones() {
+    let mut publisher = Publisher::bind().await;
+    let (_stop, stopped) = watch::channel(false);
+    let (relay, follower) = KvEventRelay::spawn(&publisher.endpoint);
+    let service = KvEventsService::new(Some(relay), stopped);
+    let mut open = subscribe(&service).await.unwrap();
+    publish_until_received(&mut publisher, 0, &mut open).await;
+
+    follower.abort();
+    let status = next_batch(&mut open).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+    let status = subscribe(&service).await.err().expect("a status");
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+}

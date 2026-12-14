@@ -1722,10 +1722,10 @@ pub mod kv_cache_event {
         AllBlocksCleared(super::AllBlocksCleared),
     }
 }
-/// Block hashes are uniformly random 64-bit values, so fixed width is smaller
-/// and cheaper to encode than a varint.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BlockStored {
+    /// Block hashes are uniformly random 64-bit values, so fixed width is smaller
+    /// and cheaper to encode than a varint.
     #[prost(sfixed64, repeated, tag = "1")]
     pub block_hashes: ::prost::alloc::vec::Vec<i64>,
     /// unset for a root block
@@ -1773,6 +1773,7 @@ pub struct TokenIdPairList {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BlockRemoved {
+    /// fixed width, as in BlockStored
     #[prost(sfixed64, repeated, tag = "1")]
     pub block_hashes: ::prost::alloc::vec::Vec<i64>,
     #[prost(string, optional, tag = "2")]

@@ -5197,7 +5197,8 @@ pub mod kv_events_client {
         /// Each batch is one message, however large; raise the client's receive
         /// limit above gRPC's default 4 MiB for long prompts.
         ///
-        /// FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ.
+        /// FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ,
+        /// or its relay socket could not be set up (see the scheduler log).
         /// UNAVAILABLE: the relay stopped, or the server is shutting down.
         pub async fn subscribe_kv_events(
             &mut self,
@@ -5249,7 +5250,8 @@ pub mod kv_events_server {
         /// Each batch is one message, however large; raise the client's receive
         /// limit above gRPC's default 4 MiB for long prompts.
         ///
-        /// FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ.
+        /// FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ,
+        /// or its relay socket could not be set up (see the scheduler log).
         /// UNAVAILABLE: the relay stopped, or the server is shutting down.
         async fn subscribe_kv_events(
             &self,

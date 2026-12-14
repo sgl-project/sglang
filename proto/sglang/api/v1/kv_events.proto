@@ -24,9 +24,9 @@ message KvCacheEvent {
   }
 }
 
-// Block hashes are uniformly random 64-bit values, so fixed width is smaller
-// and cheaper to encode than a varint.
 message BlockStored {
+  // Block hashes are uniformly random 64-bit values, so fixed width is smaller
+  // and cheaper to encode than a varint.
   repeated sfixed64 block_hashes = 1;
   optional sfixed64 parent_block_hash = 2; // unset for a root block
   oneof token_ids {                        // flat across all blocks in the event
@@ -46,7 +46,7 @@ message TokenIdList { repeated uint64 token_ids = 1; }
 message TokenIdPairList { repeated uint64 token_ids = 1; }
 
 message BlockRemoved {
-  repeated sfixed64 block_hashes = 1;
+  repeated sfixed64 block_hashes = 1;  // fixed width, as in BlockStored
   optional string medium = 2;
 }
 

@@ -4,7 +4,7 @@
 //! and its client sees the gap in the sequence numbers.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use sglang_api_types::api::v1 as pb;
@@ -21,6 +21,8 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Smaller payloads decode inline: below about 1k tokens, the hop to the
 /// blocking pool costs more than the decode. Measured; re-tune with the decoder.
 const INLINE_DECODE_BYTES: usize = 16 * 1024;
+/// Least time between two warnings about dropped batches. Arbitrary.
+const DROP_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(crate) struct KvEventRelay {
     /// Weak: `follow` holds the only sender, so the streams end if it stops.
@@ -30,10 +32,15 @@ pub(crate) struct KvEventRelay {
 impl KvEventRelay {
     /// Follow the publisher until the runtime stops.
     pub(crate) fn start(endpoint: &str) -> Self {
+        Self::spawn(endpoint).0
+    }
+
+    /// The relay, and the task that follows the publisher for it.
+    pub(super) fn spawn(endpoint: &str) -> (Self, tokio::task::JoinHandle<()>) {
         let (live, _) = broadcast::channel(LIVE_CAPACITY);
         let weak = live.downgrade();
-        tokio::spawn(follow(endpoint.to_owned(), live));
-        Self { live: weak }
+        let follower = tokio::spawn(follow(endpoint.to_owned(), live));
+        (Self { live: weak }, follower)
     }
 
     /// A reader of the batches forwarded from now on; `None` once the relay
@@ -96,22 +103,32 @@ async fn decode(sequence_number: u64, payload: Bytes) -> Result<pb::KvEventBatch
     }
 }
 
-/// Warns about dropped batches at the 1st, 2nd, 4th, 8th, ... one, so a stream
-/// of bad batches cannot flood the log.
+/// Warns about dropped batches at most once per `DROP_WARN_INTERVAL`, with the
+/// count since the last warning, so a stream of bad batches cannot flood the log.
 #[derive(Default)]
-struct DroppedBatches(u64);
+struct DroppedBatches {
+    since_warning: u64,
+    last_warning: Option<Instant>,
+}
 
 impl DroppedBatches {
     fn warn(&mut self, sequence_number: Option<u64>, error: &str) {
-        self.0 += 1;
-        if self.0.is_power_of_two() {
-            tracing::warn!(
-                sequence_number,
-                error,
-                dropped = self.0,
-                "dropping KV event batches the relay cannot read"
-            );
+        self.since_warning += 1;
+        let now = Instant::now();
+        if self
+            .last_warning
+            .is_some_and(|last| now.duration_since(last) < DROP_WARN_INTERVAL)
+        {
+            return;
         }
+        tracing::warn!(
+            sequence_number,
+            error,
+            dropped = self.since_warning,
+            "dropping KV event batches the relay cannot read"
+        );
+        self.since_warning = 0;
+        self.last_warning = Some(now);
     }
 }
 
