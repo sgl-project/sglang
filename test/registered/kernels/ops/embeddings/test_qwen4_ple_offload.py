@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
+from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -122,7 +122,8 @@ def test_qwen4_ple_pinned_gather_tp1(input_dtype, embedding_dim):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer():
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer(weight_dtype):
     embedding_dim = 13
     source = _make_source_embedding(
         embedding_dim=embedding_dim,
@@ -130,11 +131,15 @@ def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer():
         vocab_end=8,
         org_vocab_size=8,
         tp_size=2,
+        dtype=weight_dtype,
     )
     offloaded = Qwen4ExpPinnedHostEmbedding(source)
-    rows = torch.arange(8 * embedding_dim, dtype=torch.bfloat16, device=DEVICE).reshape(
-        8, embedding_dim
+    values = torch.tensor(
+        [-448, -256, -1, -0.5, -(2**-9), -0.0, 0, 2**-9, 0.5, 1, 128, 256, 448],
+        dtype=torch.float32,
+        device=DEVICE,
     )
+    rows = torch.stack([values.roll(index) for index in range(8)]).to(weight_dtype)
     _load_rows(offloaded, rows)
 
     ids = torch.tensor([[-1, 3, 4], [7, 8, 100]], device=DEVICE)
@@ -146,11 +151,48 @@ def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer():
     )
     actual = offloaded.gather(ids, out=output)
     expected = torch.zeros_like(output)
-    expected[0, 2] = rows[4]
-    expected[1, 0] = rows[7]
+    expected[0, 2] = rows[4].to(torch.bfloat16)
+    expected[1, 0] = rows[7].to(torch.bfloat16)
 
     assert actual.data_ptr() == output.data_ptr()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    if DEVICE == "cuda":
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = offloaded.gather(ids, out=output)
+
+        ids.copy_(torch.tensor([[7, 4, 3], [4, -1, 8]], device="cuda"))
+        output.fill_(torch.nan)
+        graph.replay()
+        expected.zero_()
+        expected[0, 0] = rows[7].to(torch.bfloat16)
+        expected[0, 1] = rows[4].to(torch.bfloat16)
+        expected[1, 0] = rows[4].to(torch.bfloat16)
+        assert captured.data_ptr() == output.data_ptr()
+        torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+def test_qwen4_ple_pinned_gather_all_fp8_encodings():
+    rows = (
+        torch.arange(256, dtype=torch.int16, device=DEVICE)
+        .to(torch.uint8)
+        .view(torch.float8_e4m3fn)
+        .reshape(8, 32)
+    )
+    offloaded = Qwen4ExpPinnedHostEmbedding(
+        _make_source_embedding(embedding_dim=32, dtype=torch.float8_e4m3fn)
+    )
+    _load_rows(offloaded, rows)
+    ids = torch.arange(8, device=DEVICE)
+    actual = offloaded.gather(ids)
+    expected = rows.to(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    zero_mask = expected == 0
+    torch.testing.assert_close(
+        actual.signbit()[zero_mask], expected.signbit()[zero_mask]
+    )
 
 
 def test_qwen4_ple_pinned_gather_empty_input():
@@ -266,6 +308,35 @@ def test_qwen4_ple_offload_avoids_device_table(single_rank_runtime_context):
     assert emb.weight.device.type == "cpu" and emb.weight.is_pinned()
     assert emb.weight_scale.device.type == DEVICE
     assert not any(t.is_meta for t in (*layer.parameters(), *layer.buffers()))
+
+
+def test_qwen4_encoder_only_post_load_precompile(single_rank_runtime_context):
+    from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+        maybe_precompile_model_kernels_after_loading,
+    )
+
+    config = Qwen4ExpConfig(
+        text_config={"hidden_size": 16, "num_attention_heads": 2, "vocab_size": 64},
+        vision_config={
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "depth": 1,
+            "out_hidden_size": 16,
+            "deepstack_visual_indexes": [],
+        },
+    )
+    config.encoder_only = True
+    with (
+        get_parallel().override(
+            pp_group=SimpleNamespace(
+                is_first_rank=True, is_last_rank=True, world_size=1
+            )
+        ),
+        torch.device(DEVICE),
+    ):
+        model = qwen4_exp_module.Qwen4ExpForConditionalGeneration(config)
+    maybe_precompile_model_kernels_after_loading(model, DEVICE)
 
 
 def _file_backend_supported() -> bool:
