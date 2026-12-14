@@ -651,14 +651,18 @@ def fuse_scale_shift_kernel(
         else:
             sh_sb = sh_sl = sh_sc = 0
 
-        # If both scalars and both zero, copy fast-path
-        if need_scale_scalar and need_shift_scalar:
-            if not (
-                scale_blc.any().to("cpu", non_blocking=True)
-                or shift_blc.any().to("cpu", non_blocking=True)
-            ):
-                output.copy_(x)
-                return output
+        # If both scalars and both zero, copy fast-path. Only valid when the
+        # constant term is 1: the formula is x * (scale_constant + scale) + shift,
+        # so with scale_constant == 0 the result is 0, not x.
+        if (
+            need_scale_scalar
+            and need_shift_scalar
+            and float(scale_constant) == 1.0
+            and float(scale_blc.item()) == 0.0
+            and float(shift_blc.item()) == 0.0
+        ):
+            output.copy_(x)
+            return output
 
         # NVIDIA: rows of up to 1024 channels, 4096 elements per program, 1.5-1.65x
         # the 128x128 tile on B300 from ~10M elements up (same bytes)
@@ -801,6 +805,18 @@ def fuse_layernorm_scale_shift_gate_select01_kernel(
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
     num_warps, num_stages = 4, 4
 
+    # Materialise the modulation tensors once and take the strides from those
+    # copies. Callers pass strided views (e.g. `mod.chunk(3, dim=-1)`), so using
+    # the pre-`contiguous()` strides with the compact buffer reads out of bounds
+    # for batch_idx >= 1.
+    scale0_c = scale0.contiguous()
+    shift0_c = shift0.contiguous()
+    gate0_c = gate0.contiguous()
+    scale1_c = scale1.contiguous()
+    shift1_c = shift1.contiguous()
+    gate1_c = gate1.contiguous()
+    index_c = index.contiguous()
+
     grid = (B * L,)
     _fused_layernorm_scale_shift_gate_select01_kernel[grid](
         output_2d,
@@ -808,13 +824,13 @@ def fuse_layernorm_scale_shift_gate_select01_kernel(
         x_2d,
         weight,
         bias,
-        scale0.contiguous(),
-        shift0.contiguous(),
-        gate0.contiguous(),
-        scale1.contiguous(),
-        shift1.contiguous(),
-        gate1.contiguous(),
-        index.contiguous(),
+        scale0_c,
+        shift0_c,
+        gate0_c,
+        scale1_c,
+        shift1_c,
+        gate1_c,
+        index_c,
         C,
         L,
         x_2d.stride(0),
@@ -822,20 +838,20 @@ def fuse_layernorm_scale_shift_gate_select01_kernel(
         gate_out_2d.stride(0),
         weight.stride(0) if weight.dim() == 1 else 0,
         bias.stride(0) if bias.dim() == 1 else 0,
-        scale0.stride(0),
-        scale0.stride(1),
-        shift0.stride(0),
-        shift0.stride(1),
-        gate0.stride(0),
-        gate0.stride(1),
-        scale1.stride(0),
-        scale1.stride(1),
-        shift1.stride(0),
-        shift1.stride(1),
-        gate1.stride(0),
-        gate1.stride(1),
-        index.stride(0),
-        index.stride(1),
+        scale0_c.stride(0),
+        scale0_c.stride(1),
+        shift0_c.stride(0),
+        shift0_c.stride(1),
+        gate0_c.stride(0),
+        gate0_c.stride(1),
+        scale1_c.stride(0),
+        scale1_c.stride(1),
+        shift1_c.stride(0),
+        shift1_c.stride(1),
+        gate1_c.stride(0),
+        gate1_c.stride(1),
+        index_c.stride(0),
+        index_c.stride(1),
         eps,
         HAS_WEIGHT=weight is not x_2d,
         HAS_BIAS=bias is not x_2d,
@@ -905,6 +921,16 @@ def fuse_residual_layernorm_scale_shift_gate_select01_kernel(
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
     num_warps, num_stages = 4, 4
 
+    # See the note in `fuse_layernorm_scale_shift_gate_select01_kernel`: strides
+    # must come from the contiguous copies, not from the input views.
+    scale0_c = scale0.contiguous()
+    shift0_c = shift0.contiguous()
+    gate0_c = gate0.contiguous()
+    scale1_c = scale1.contiguous()
+    shift1_c = shift1.contiguous()
+    gate1_c = gate1.contiguous()
+    index_c = index.contiguous()
+
     grid = (B * L,)
     _fused_residual_layernorm_scale_shift_gate_select01_kernel[grid](
         output_2d,
@@ -915,13 +941,13 @@ def fuse_residual_layernorm_scale_shift_gate_select01_kernel(
         residual_gate_2d,
         weight,
         bias,
-        scale0.contiguous(),
-        shift0.contiguous(),
-        gate0.contiguous(),
-        scale1.contiguous(),
-        shift1.contiguous(),
-        gate1.contiguous(),
-        index.contiguous(),
+        scale0_c,
+        shift0_c,
+        gate0_c,
+        scale1_c,
+        shift1_c,
+        gate1_c,
+        index_c,
         C,
         L,
         x_2d.stride(0),
@@ -932,20 +958,20 @@ def fuse_residual_layernorm_scale_shift_gate_select01_kernel(
         gate_out_2d.stride(0),
         weight.stride(0) if weight.dim() == 1 else 0,
         bias.stride(0) if bias.dim() == 1 else 0,
-        scale0.stride(0),
-        scale0.stride(1),
-        shift0.stride(0),
-        shift0.stride(1),
-        gate0.stride(0),
-        gate0.stride(1),
-        scale1.stride(0),
-        scale1.stride(1),
-        shift1.stride(0),
-        shift1.stride(1),
-        gate1.stride(0),
-        gate1.stride(1),
-        index.stride(0),
-        index.stride(1),
+        scale0_c.stride(0),
+        scale0_c.stride(1),
+        shift0_c.stride(0),
+        shift0_c.stride(1),
+        gate0_c.stride(0),
+        gate0_c.stride(1),
+        scale1_c.stride(0),
+        scale1_c.stride(1),
+        shift1_c.stride(0),
+        shift1_c.stride(1),
+        gate1_c.stride(0),
+        gate1_c.stride(1),
+        index_c.stride(0),
+        index_c.stride(1),
         eps,
         HAS_WEIGHT=weight is not x_2d,
         HAS_BIAS=bias is not x_2d,
