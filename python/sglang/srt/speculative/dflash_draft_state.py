@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import torch
 
+from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.speculative.dflash_kda_forward import FusedKDAForwardHelper
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -25,7 +27,9 @@ class DFlashDraftState:
     ) -> None:
         self._runner = draft_runner
         self._kda_layers = kda_layers
+        # Weights can load and state pools are built after the worker's init.
         self._helper: Optional[FusedKDAForwardHelper] = None
+        self._verify_state: Optional[Dict[str, torch.Tensor]] = None
 
     def prepare_prefill_state_forward(
         self, batch: ScheduleBatch, iteration_ids: IterationIds
@@ -54,6 +58,21 @@ class DFlashDraftState:
             self._helper = FusedKDAForwardHelper(
                 [layer.self_attn for layer in self._kda_layers]
             )
+            self._verify_state = self._fused_verify_state()
+        if (
+            self._verify_state is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.ragged_verify_layout is None
+        ):
+            backend = self._runner.attn_backend.linear_attn_backend
+            self._helper.verify(
+                ctx_hidden,
+                draft_token_num=forward_batch.spec_info.draft_token_num,
+                cache_indices=backend.forward_metadata.mamba_cache_indices,
+                step_indices=backend.verify_intermediate_state_indices,
+                **self._verify_state,
+            )
+            return
         with forward_context(ForwardContext(attn_backend=self._runner.attn_backend)):
             for layer, mixed_qkv, forget_gate, beta in zip(
                 self._kda_layers, *self._helper.project(ctx_hidden)
@@ -64,6 +83,34 @@ class DFlashDraftState:
                     forget_gate=forget_gate,
                     beta=beta,
                 )
+
+    def _fused_verify_state(self) -> Optional[Dict[str, torch.Tensor]]:
+        backend = self._runner.attn_backend.linear_attn_backend
+        if (
+            not is_cuda()
+            or not backend.fuses_chain_verify
+            or pp_spec_stable_rows_enabled()
+        ):
+            return None
+        router = self._runner.token_to_kv_pool.layer_router
+        rows = [
+            router.layer(layer.self_attn.attn.layer_id, STATE_PART).view_layer_id
+            for layer in self._kda_layers
+        ]
+        state = self._state_pool().get_speculative_mamba2_params_all_layers()
+        if (
+            rows != list(range(rows[0], rows[0] + len(rows)))
+            or state.intermediate_ssm is None
+            or state.temporal.dtype != torch.float32
+        ):
+            return None
+        layers = slice(rows[0], rows[-1] + 1)
+        return dict(
+            conv_states=state.conv[0][layers].transpose(-1, -2),
+            ssm_states=state.temporal[layers],
+            conv_windows=state.intermediate_conv_window[0][layers].transpose(-1, -2),
+            ssm_steps=state.intermediate_ssm[layers],
+        )
 
     def _init_state_metadata(self, forward_batch: ForwardBatch) -> None:
         self._runner.attn_backend.linear_attn_backend.init_forward_metadata(
