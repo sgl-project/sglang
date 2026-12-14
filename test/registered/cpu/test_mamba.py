@@ -771,5 +771,177 @@ def test_fused_gdn_recurrent_verify_preserves_existing_numerics():
     torch.testing.assert_close(state, committed, atol=0, rtol=0)
 
 
+def test_fused_kda_recurrent_verify_oversized_indices():
+    q, k, v, a, b, A_log, dt_bias, state, state_indices, cu_seqlens = _make_kda_inputs(
+        num_seqs=2, steps=3, num_heads=4
+    )
+    committed = state.clone()
+    oversized_state_indices = torch.cat(
+        [state_indices, torch.tensor([0, 1, 2, 3], dtype=torch.int32)]
+    )
+    oversized_scratch_indices = torch.tensor([3, 1, 0, 2, 4, 5], dtype=torch.int32)
+    scratch = torch.zeros(4, 3, 4, 128, 128, dtype=torch.float32)
+    scratch_ref = torch.zeros_like(scratch)
+    output_ref = _kda_recurrent_reference(
+        q,
+        k,
+        v,
+        a,
+        dt_bias,
+        b,
+        A_log,
+        state.clone(),
+        oversized_state_indices[:2],
+        cu_seqlens,
+        lower_bound=-5.0,
+        use_qk_l2norm_in_kernel=True,
+        intermediate_states=scratch_ref,
+        intermediate_state_indices=oversized_scratch_indices[:2],
+    )
+    output = torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=state,
+        initial_state_indices=oversized_state_indices,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+        is_kda=True,
+        lower_bound=-5.0,
+        disable_state_update=True,
+        intermediate_states_buffer=scratch,
+        intermediate_state_indices=oversized_scratch_indices,
+        cache_steps=3,
+    )
+    torch.testing.assert_close(output, output_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(scratch, scratch_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(state, committed, atol=0, rtol=0)
+
+
+def _conv1d_verify_reference(
+    x,
+    conv_states,
+    weight,
+    bias,
+    conv_state_indices,
+    intermediate_conv_window,
+    intermediate_state_indices,
+    retrieve_next_token=None,
+    retrieve_next_sibling=None,
+    silu_activation=True,
+):
+    batch, dim, seqlen = x.shape
+    width = weight.shape[1]
+    state_len = width - 1
+    out = torch.empty_like(x)
+    for bs in range(batch):
+        cs_idx = int(conv_state_indices[bs])
+        inter_idx = int(intermediate_state_indices[bs])
+        hist = conv_states[cs_idx].clone().float()
+        x_seq = x[bs].float()
+
+        # Shift conv_states left by seqlen
+        combined = torch.cat([hist, x_seq], dim=1)
+        conv_states[cs_idx].copy_(combined[:, -state_len:].to(conv_states.dtype))
+
+        parents = [t - 1 for t in range(seqlen)]
+        if retrieve_next_token is not None:
+            parents = [0] * seqlen
+            for t in range(seqlen):
+                nt = int(retrieve_next_token[bs, t])
+                if 0 <= nt < seqlen:
+                    parents[nt] = t
+                st = int(retrieve_next_sibling[bs, t])
+                if 0 <= st < seqlen:
+                    parents[st] = parents[t]
+
+        for t in range(seqlen):
+            acc = bias.float().clone() if bias is not None else torch.zeros(dim)
+            cur = t
+            for j in range(width):
+                if cur >= 0:
+                    tap = x_seq[:, cur]
+                elif state_len + cur >= 0:
+                    tap = hist[:, state_len + cur]
+                else:
+                    tap = torch.zeros(dim)
+                if width - 2 - j >= 0:
+                    intermediate_conv_window[inter_idx, t, :, width - 2 - j].copy_(
+                        tap.to(intermediate_conv_window.dtype)
+                    )
+                acc = acc + tap * weight[:, width - 1 - j].float()
+                cur = parents[cur] if cur > 0 else cur - 1
+            if silu_activation:
+                acc = torch.nn.functional.silu(acc)
+            out[bs, :, t].copy_(acc.to(x.dtype))
+    return out
+
+
+@pytest.mark.parametrize("use_tree", [False, True])
+def test_causal_conv1d_update_cpu_verify(use_tree):
+    from sgl_kernel.mamba import causal_conv1d_update_cpu
+
+    torch.manual_seed(101)
+    batch, dim, seqlen, width = 2, 128, 4, 4
+    num_slots = 6
+    x = torch.randn(batch, seqlen, dim, dtype=torch.bfloat16).transpose(1, 2)
+    conv_states = torch.randn(num_slots, width - 1, dim, dtype=torch.bfloat16).transpose(
+        -1, -2
+    )
+    weight = torch.randn(dim, width, dtype=torch.bfloat16)
+    packed_weight = torch.ops.sgl_kernel.causal_conv1d_weight_pack(weight)
+    bias = torch.randn(dim, dtype=torch.bfloat16)
+    conv_state_indices = torch.tensor([3, 1], dtype=torch.int32)
+    inter_indices = torch.tensor([2, 0, 4, 5], dtype=torch.int32)
+    inter_window = torch.zeros(
+        4, seqlen, width - 1, dim, dtype=torch.bfloat16
+    ).transpose(-1, -2)
+
+    retrieve_next_token = None
+    retrieve_next_sibling = None
+    if use_tree:
+        retrieve_next_token = torch.tensor(
+            [[1, 2, -1, -1], [1, -1, -1, -1]], dtype=torch.int32
+        )
+        retrieve_next_sibling = torch.tensor(
+            [[-1, 3, -1, -1], [-1, 2, 3, -1]], dtype=torch.int32
+        )
+
+    conv_states_ref = conv_states.clone()
+    inter_window_ref = inter_window.clone()
+    out_ref = _conv1d_verify_reference(
+        x,
+        conv_states_ref,
+        weight,
+        bias,
+        conv_state_indices,
+        inter_window_ref,
+        inter_indices[:batch],
+        retrieve_next_token=retrieve_next_token,
+        retrieve_next_sibling=retrieve_next_sibling,
+        silu_activation=True,
+    )
+    out = causal_conv1d_update_cpu(
+        x,
+        conv_states,
+        packed_weight,
+        bias,
+        activation="silu",
+        conv_state_indices=conv_state_indices,
+        intermediate_conv_window=inter_window,
+        intermediate_state_indices=inter_indices[:batch],
+        retrieve_next_token=retrieve_next_token,
+        retrieve_next_sibling=retrieve_next_sibling,
+    )
+    assert out.shape == x.shape
+    torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(conv_states, conv_states_ref, atol=0, rtol=0)
+    torch.testing.assert_close(inter_window, inter_window_ref, atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

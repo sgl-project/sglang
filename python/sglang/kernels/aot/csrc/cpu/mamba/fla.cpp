@@ -1831,7 +1831,10 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
   TORCH_CHECK(B == 1 || T == 1, __func__, ": expect packed tokens on one axis (B == 1 or T == 1)");
   CHECK_INPUT_SHAPE_DTYPE<true>(k, {B, T, H, D}, q.scalar_type());
   CHECK_INPUT_SHAPE_DTYPE<true>(v, {B, T, Hv, Dv}, q.scalar_type());
-  CHECK_INPUT_SHAPE_DTYPE<true>(initial_state_indices, {num_seqs}, at::kInt);
+  CHECK_DIM(1, initial_state_indices);
+  CHECK_EQ(initial_state_indices.scalar_type(), at::kInt);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(initial_state_indices);
+  CHECK_GE(initial_state_indices.size(0), num_seqs);
   CHECK_INPUT_SHAPE_DTYPE<true>(cu_seqlens, {num_seqs + 1}, at::kInt);
   CHECK_INPUT_SHAPE_DTYPE<true>(initial_state_source, {initial_state_source.size(0), Hv, D, Dv}, at::kFloat);
   CHECK_EQ(Hv % H, 0);
@@ -1865,7 +1868,10 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
     CHECK_EQ(buffer.size(2), Hv);
     CHECK_EQ(buffer.size(3), D);
     CHECK_EQ(buffer.size(4), Dv);
-    CHECK_INPUT_SHAPE_DTYPE<true>(buffer_indices, {num_seqs}, at::kInt);
+    CHECK_DIM(1, buffer_indices);
+    CHECK_EQ(buffer_indices.scalar_type(), at::kInt);
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(buffer_indices);
+    CHECK_GE(buffer_indices.size(0), num_seqs);
     intermediate_ptr = buffer.data_ptr<float>();
     intermediate_slot_stride = buffer.stride(0);
     intermediate_step_stride = buffer.stride(1);
