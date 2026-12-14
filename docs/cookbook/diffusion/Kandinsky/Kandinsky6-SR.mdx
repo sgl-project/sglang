@@ -280,8 +280,7 @@ memory demand. Request scale and tile batching do not require restarting the ser
   renamed local checkpoint, pass
   `--model-id Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers` to retain SR routing.
 
-See the [compatibility matrix](/docs/sglang-diffusion/compatibility_matrix) for
-other model families. The opt-in server regression is
+The opt-in server regression is
 `python/sglang/multimodal_gen/test/server/test_server_kandinsky6_sr.py`; it covers
 uploads, JSON, all three scales, source audio and repeated requests, not official
 pipeline parity.

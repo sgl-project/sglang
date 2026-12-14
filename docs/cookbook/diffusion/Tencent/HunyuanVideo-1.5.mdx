@@ -6,15 +6,13 @@ metatags:
 modalities: [video]
 use_cases: [video-generation]
 capabilities: [t2v, i2v]
+highlights: ["8.3B DiT", "480p / 720p", "in-video text rendering"]
 ---
 
-<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a></div>
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>8.3B DiT</span><span>480p / 720p</span><span>in-video text rendering</span></div>
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/tencent/hunyuanvideo-1.5.jsx';
-
-<DiffusionModelTags tags={["video", "text-to-video", "image-to-video", "in-video text rendering", "8.3B DiT, 480p / 720p"]} />
 
 ## 1. Quick start
 
