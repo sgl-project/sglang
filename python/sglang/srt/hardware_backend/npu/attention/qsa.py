@@ -26,7 +26,7 @@ from sglang.srt.utils.common import round_up
 # Path selection (token counts).
 _ROPE_LOOKUP_MAX_ROWS = 128
 _GBSA_PREFILL_MIN_PREFIX_TOKENS = 24 * 1024
-_MAX_TESTED_DIRECT_VERIFY_TOKENS = 4
+_MAX_TESTED_DIRECT_VERIFY_TOKENS = 8
 
 # FIA mask workspace. Each row may also update one incomplete tail block.
 _FIA_MAX_ROWS = 4096
@@ -403,9 +403,8 @@ class NPUQSAIndexerMetadata:
     """NPU inputs for writing index keys and selecting blocks."""
 
     def __init__(self, is_graph, mode, spec_info):
-        # Multi-token verify relies on the pool sizing the ring for the whole verify window.
-        # With the old 4-slot ring, writing token 104 overwrote key 100 before
-        # keys 100..103 were pooled. Verifying 4 tokens now needs 8 slots per request.
+        # The ring holds the unfinished block and the whole verify window.
+        # For example, 3 pending keys plus 8 new keys fit in 16 slots.
         self.direct_ring_store = is_graph and (
             mode.is_decode()
             or (

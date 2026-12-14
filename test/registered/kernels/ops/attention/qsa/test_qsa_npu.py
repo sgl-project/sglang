@@ -166,59 +166,85 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
     )
 
 
-def test_qsa_verify_ring_preserves_previous_key():
+@pytest.mark.parametrize("width", [4, 5, 6, 7, 8])
+def test_qsa_verify_ring_preserves_previous_key(width):
+    from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAIndexerMetadata
     from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
     from sglang.srt.layers.attention.qsa.metadata import build_group_ring_slots
 
     def rows(*shape):
         return torch.empty(shape, dtype=torch.int32, device="npu")
 
-    # Four verify rows for request 1, then four padding rows.
+    # The graph has one real request and one padded request, each with width rows.
+    num_rows = 2 * width
+    prefix = 101 if width == 4 else 103
     indexer = SimpleNamespace(
         compress_ratio=4,
-        graph_compressed_page_table=rows(8, 2),
-        graph_compressed_lengths=rows(8),
-        graph_write_locs=rows(8),
-        graph_prefix_lengths=rows(8),
-        decode_logical_positions=rows(8),
-        pending_ring_slots=rows(8),
-        graph_ring_group_locs=rows(8, 4),
+        graph_compressed_page_table=rows(num_rows, 2),
+        graph_compressed_lengths=rows(num_rows),
+        graph_write_locs=rows(num_rows),
+        graph_prefix_lengths=rows(num_rows),
+        decode_logical_positions=rows(num_rows),
+        pending_ring_slots=rows(num_rows),
+        graph_ring_group_locs=rows(num_rows, 4),
     )
     metadata = SimpleNamespace(
-        indexer_metadata=indexer, sequence_lengths=rows(8), row_req_pool_indices=rows(8)
+        indexer_metadata=indexer,
+        sequence_lengths=rows(num_rows),
+        row_req_pool_indices=rows(num_rows),
     )
     requests = torch.tensor([1, 0], device="npu", dtype=torch.int32)
     table = torch.arange(512, device="npu", dtype=torch.int32).view(2, 256)
-    ring_size = qsa_pending_ring_size(4, 4)
+    ring_size = qsa_pending_ring_size(indexer.compress_ratio, width)
     launch_graph_metadata(
         mode=1,  # target verify
         bs=2,
-        num_rows=8,
-        seq_lens=torch.tensor([101, 0], device="npu", dtype=torch.int32),
+        num_rows=num_rows,
+        seq_lens=requests.new_tensor([prefix, 0]),
         req_pool_indices=requests,
         extend_lens=None,
-        extend_len=4,
+        extend_len=width,
         num_padding=1,
         metadata=metadata,
         req_to_token=table,
         pool=SimpleNamespace(qsa_compressed_page_size=32, qsa_ring_size=ring_size),
     )
 
-    # Store 101..104 together. The group ending at 103 must still read key 100.
-    ring = torch.full((2 * ring_size,), -1, device="npu")
-    ring[ring_size + 100 % ring_size] = 100
-    ring[indexer.pending_ring_slots[:4].long()] = torch.arange(101, 105, device="npu")
-    members = indexer.graph_ring_group_locs[2].long()
-    assert ring[members].tolist() == [100, 101, 102, 103]
-    assert indexer.pending_ring_slots[4:].tolist() == [0] * 4
+    # W4 writes 101..104. W5..8 start at 103 and complete two blocks.
+    # Writing token 108 must not overwrite the pending key at 100.
+    plan = NPUQSAIndexerMetadata(
+        True, ForwardMode.TARGET_VERIFY, SimpleNamespace(draft_token_num=width)
+    )
+    assert plan.direct_ring_store
+    keys = torch.full((2 * ring_size, 1, 128), -1, dtype=torch.bfloat16, device="npu")
+    rope = torch.full((2 * ring_size, 3), -1, dtype=torch.long, device="npu")
+    pool = SimpleNamespace(
+        get_qsa_key_state_buffer=lambda _: keys, qsa_rope_position_buffer=rope
+    )
+    for pos in range(100, prefix):
+        slot = ring_size + pos % ring_size
+        keys[slot].fill_(pos)
+        rope[slot].fill_(pos)
+    positions = torch.arange(prefix, prefix + num_rows, device="npu")
+    token_k = positions.bfloat16().view(-1, 1, 1).expand(-1, 1, 128).contiguous()
+    plan.store_ring(pool, 0, indexer.pending_ring_slots, token_k, positions)
+    assert indexer.pending_ring_slots[width:].tolist() == [0] * width
+    # Check every complete block, including the one that started before verify.
+    expected = [[100, 101, 102, 103]]
+    if width > 4:
+        expected.append([104, 105, 106, 107])
+    ends = requests.new_tensor([block[-1] for block in expected])
+    members = indexer.graph_ring_group_locs[(ends - prefix).long()].long()
+    assert keys[members, 0, 0].tolist() == expected
+    assert rope[members, 0].tolist() == expected
     eager = build_group_ring_slots(
         req_pool_indices=requests,
-        sequence_ids=requests.new_zeros(1),
-        group_end_positions=requests.new_tensor([103]),
-        compress_ratio=4,
+        sequence_ids=requests.new_zeros(ends.numel()),
+        group_end_positions=ends,
+        compress_ratio=indexer.compress_ratio,
         ring_size=ring_size,
     )
-    torch.testing.assert_close(members, eager[0])
+    torch.testing.assert_close(members, eager)
 
 
 @pytest.mark.parametrize(
