@@ -638,18 +638,34 @@ class TieredExpertStore(HostExpertStore):
 
     # -- device-planned moves (captured decode) -----------------------------------------
 
-    def gather(self, src, dst, count) -> None:
+    def gather(
+        self,
+        src,
+        dst,
+        count,
+        blocks: int = 256,
+        *,
+        rows: Optional[torch.Tensor] = None,
+    ) -> None:
         """Copy each planned expert ``src[i]`` (``i < count[0]``) from its host row into slot
         ``dst[i]`` (the slot's old expert is dropped); experts only on disk are flagged for the
-        host. In a captured step the maps and the missing flags go first, then the layer's row
-        is published (the host starts reading the disk), then the host-row hits are copied
-        while it reads, and the step waits for its reads (``await_reads``). The host never
-        reads into a row these copies read: ``plan`` skips the rows stamped with the published
-        clock. Outside a capture the host pages them in after the step (``resolve_pending``)."""
+        host. With ``rows`` already resolved by ``paged_experts_precopy_plan``, copy only those
+        host-row hits at ``blocks`` beside compute. Otherwise, in a captured step the maps and
+        the missing flags go first, then the layer's row is published (the host starts reading
+        the disk), then the host-row hits are copied while it reads, and the step waits for its
+        reads (``await_reads``). The host never reads into a row these copies read: ``plan``
+        skips the rows stamped with the published clock. Outside a capture the host pages them in
+        after the step (``resolve_pending``)."""
         from sglang.kernels.ops.moe.paged_experts import (
             paged_experts_rows_to_slots,
             paged_experts_tiered_plan,
         )
+
+        if rows is not None:
+            paged_experts_rows_to_slots(
+                *self._gather_args, rows, dst, count, blocks=blocks
+            )
+            return
 
         capturing = torch.cuda.is_current_stream_capturing()
         publish = self._device_state.publish(self) if capturing else None
@@ -665,7 +681,9 @@ class TieredExpertStore(HostExpertStore):
             self.rows_out,
             *(publish or ()),
         )
-        paged_experts_rows_to_slots(*self._gather_args, self.rows_out, dst, count)
+        paged_experts_rows_to_slots(
+            *self._gather_args, self.rows_out, dst, count, blocks=blocks
+        )
         if capturing:
             self._device_state.await_reads(self)
 

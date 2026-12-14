@@ -155,7 +155,7 @@ class DeviceExecutor:
         self.residency = residency
         self.contract = contract
         self.routed_scaling_factor = routed_scaling_factor
-        # The next MoE layer's pre-copy, launched after this layer's gather; set by
+        # The next MoE layer's pre-copy (planned during gather, copied beside compute); set by
         # ``precopy.install``.
         self.precopy_next = None
 
@@ -182,17 +182,21 @@ class DeviceExecutor:
             run_ids.view(-1),
             run_w.view(-1),
         )
+        pre = (
+            self.precopy_next
+            if self.precopy_next is not None
+            and dispatch_output.hidden_states.shape[0] > 0
+            and not is_in_breakable_cuda_graph()
+            else None
+        )
+        if pre is not None:
+            pre.plan(dispatch_output.hidden_states)
         self.store.gather(src=r.src, dst=r.dst, count=r.count)
         if not torch.cuda.is_current_stream_capturing():
             # Not a graph replay: page in what the gather left on disk before the GEMM.
             self.store.resolve_pending()
-        pre = self.precopy_next
-        if (
-            pre is not None
-            and dispatch_output.hidden_states.shape[0] > 0
-            and not is_in_breakable_cuda_graph()
-        ):
-            pre.launch(dispatch_output.hidden_states)
+        if pre is not None:
+            pre.copy()
         # Every routed expert is now resident; padding got slot 0 and weight 0.
         wave_output = dispatch_output._replace(
             topk_output=topk_output._replace(

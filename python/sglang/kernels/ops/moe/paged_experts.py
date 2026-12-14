@@ -6,7 +6,7 @@ sync and can be captured in a CUDA graph. All index tensors are int32 on the GPU
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -96,6 +96,12 @@ def paged_experts_gather(
     )
 
 
+_PRECOPY_SCORING_MODES = {
+    "softmax": 0,
+    "sigmoid": 1,
+}
+
+
 def paged_experts_precopy_plan(
     logits: torch.Tensor,
     top_k: int,
@@ -111,19 +117,33 @@ def paged_experts_precopy_plan(
     last: torch.Tensor,
     last_stamp: torch.Tensor,
     counts: torch.Tensor,
+    *,
+    scoring_func: str = "softmax",
+    correction_bias: Optional[torch.Tensor] = None,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+    expert_row: Optional[torch.Tensor] = None,
+    row_stamp: Optional[torch.Tensor] = None,
+    clock: Optional[torch.Tensor] = None,
+    rows_out: Optional[torch.Tensor] = None,
 ) -> None:
     """Plan the pre-copy into a layer from its predicted routing (one block, ``E <= 1024``).
 
-    ``logits`` ``[E]`` bfloat16: the layer's softmax router on the previous layer's input. Its top
-    ``top_k + 1``, each one's margin in softmax probability over the ``(top_k + 1)``-th; best first, each predicted expert whose margin
-    beats ``margin`` and that is in none of the layer's slots, at most ``max_copies``, gets the least
-    recently used slot holding no predicted expert. The layer's residency (``step``, ``slot_expert``,
-    ``expert_slot``, ``slot_lastuse``, as ``paged_experts_decide``) moves in place, the slot stamped
-    with ``step`` as it is; the copy plan goes to ``src``/``dst`` ``[K]`` and ``count`` ``[1]`` for
-    ``paged_experts_gather``. ``last`` ``[K]`` / ``last_stamp`` ``[1]`` hold the previous plan, tallied
-    into ``counts`` ``[4]`` int32 (planned, used, wasted, below the margin or resident) before this
-    one.
+    ``logits`` ``[E]`` or ``[M, E]`` (``bfloat16`` or ``float32``): the layer's router on up to
+    ``M`` rows of the previous layer's input. Supports ``softmax`` and ``sigmoid`` scoring and
+    optional ``correction_bias`` ``[E]`` float32. Across active tokens (bounded on the device by
+    ``num_token_non_padded`` ``[1]`` int32 when provided), every predicted top-k expert's slot is
+    protected from eviction, and missing predicted experts above ``margin`` get the least recently
+    used non-predicted slots, up to ``max_copies``.
+
+    On a tiered store (``expert_row`` ``[E]`` provided with ``row_stamp`` ``[R]``, ``clock`` ``[1]``
+    and ``rows_out`` ``[K]``), only host-row hits move ``DeviceResidency`` and populate
+    ``rows_out``; disk-only predicted experts leave residency untouched for ``tiered_plan``.
     """
+    if logits.ndim == 1:
+        logits = logits.unsqueeze(0)
+    scoring_mode = _PRECOPY_SCORING_MODES.get(scoring_func)
+    if scoring_mode is None:
+        raise ValueError(f"Unsupported precopy scoring_func: {scoring_func!r}")
     _jit_module().paged_experts_precopy_plan(
         logits,
         int(top_k),
@@ -139,6 +159,13 @@ def paged_experts_precopy_plan(
         last,
         last_stamp,
         counts,
+        int(scoring_mode),
+        correction_bias,
+        num_token_non_padded,
+        expert_row,
+        row_stamp,
+        clock,
+        rows_out,
     )
 
 
@@ -149,12 +176,13 @@ def paged_experts_rows_to_slots(
     rows: torch.Tensor,
     slots: torch.Tensor,
     count: torch.Tensor,
+    blocks: int = 256,
 ) -> None:
     """Copy host row ``rows[i]`` into GPU slot ``slots[i]`` for ``i < count[0]``, for every
     paged tensor, one way: the row keeps its expert (inclusive host rows). Entries with a
     negative ``rows`` are skipped. Arguments as for ``paged_experts_gather``."""
     _jit_module().paged_experts_rows_to_slots(
-        hosts, gpus, row_bytes, rows, slots, count
+        hosts, gpus, row_bytes, rows, slots, count, int(blocks)
     )
 
 

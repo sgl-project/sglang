@@ -171,13 +171,17 @@ each request.
 - a second kernel copies the planned experts of every paged tensor from the pinned host store
   into their slots, reading the host memory directly through its unified address and the count
   on the device, so each graph replay moves exactly the experts it decided on;
-- pre-copy: after a layer's copy, a side stream applies the next MoE layer's router to this
-  layer's input and copies up to 3 of its predicted experts that are in none of its slots into
-  its least recently used slots (never one holding a predicted expert), with a narrow grid beside
-  this layer's compute; the next layer waits for it before it decides, so a right prediction takes
-  a copy off the critical path. On for layers that route by plain softmax top-k (e.g. Qwen3-Next,
-  Qwen3 MoE); others are skipped, logged at startup. It changes which experts are resident, not
-  what is computed.
+- pre-copy: while a layer pages its own misses, a side stream applies the next MoE layer's router
+  to up to 16 active rows of this layer's input and plans up to 3 missing host-resident experts
+  (up to 2 above a confidence margin for sigmoid, biased, or multi-token steps) into its least
+  recently used slots, protecting every predicted expert's slot across the active batch; once this
+  layer's copy finishes, the side stream copies them with a narrow grid beside this layer's
+  compute, and the next layer waits for it before it decides. On for consecutive paged MoE layers
+  (`mlp` or `block_sparse_moe`) whose target routes by ungrouped `softmax` or `sigmoid` top-k (with
+  optional static `correction_bias`, e.g. Qwen3-Next, Qwen3 MoE, Granite MoE, GLM-4.7-Flash) on a
+  host or CUDA disk-tier store (where host-row hits pre-copy and disk-only predictions are left to
+  the tier's plan); others are skipped, logged at startup. It changes which experts are resident,
+  not what is computed.
 
 The graph batch cap is `K // (top_k * rows_per_request)`. Ordinary decode uses one row.
 Qwen4 NEXTN uses `--speculative-num-draft-tokens` rows. Larger batches run without a graph.
