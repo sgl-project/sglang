@@ -779,6 +779,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             )
 
         out = LogitsProcessorOutput(
+            draft_top1_token_ids=(
+                None if out.draft_top1_token_ids is None else out.draft_top1_token_ids[:raw_bs]
+            ),
             # None when the megakernel's draft_extend kept the logits
             next_token_logits=(
                 None

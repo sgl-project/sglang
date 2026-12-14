@@ -3,13 +3,14 @@
 import unittest
 
 import torch
-
 from sglang.srt.distributed.device_communicators.vocab_exchange import (
     gather_full_logits,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
+    _npu_sharded_target_tokens,
+    declares_npu_sharded_output,
     key_splits,
     keys_to_tokens,
     shard_keys,
@@ -26,11 +27,74 @@ VOCAB = 248320
 class _FakeGroup:
     """all_gather_into_tensor over shards held on one device, rank order."""
 
-    def __init__(self, shards):
+    def __init__(self, shards, rank=None):
         self.shards, self.world_size = shards, len(shards)
+        self.rank = rank
 
     def all_gather_into_tensor(self, output, input):
+        if self.rank is not None:
+            torch.testing.assert_close(
+                input, self.shards[self.rank].reshape(-1), equal_nan=True
+            )
         output.copy_(torch.cat([s.reshape(-1) for s in self.shards]))
+
+
+class TestNpuShardedGreedy(CustomTestCase):
+    def test_model_declares_output_contract(self):
+        class GenericTarget:
+            supports_npu_sharded_verify = True
+
+        class GenericDraft:
+            supports_npu_sharded_draft_top1 = True
+
+        class UndeclaredSubclass(GenericTarget):
+            pass
+
+        self.assertTrue(declares_npu_sharded_output(GenericTarget(), draft=False))
+        self.assertFalse(declares_npu_sharded_output(GenericTarget(), draft=True))
+        self.assertTrue(declares_npu_sharded_output(GenericDraft(), draft=True))
+        self.assertFalse(declares_npu_sharded_output(GenericDraft(), draft=False))
+        self.assertFalse(declares_npu_sharded_output(UndeclaredSubclass(), draft=False))
+
+    def test_matches_argmax_with_ties_and_padding(self):
+        inputs = [
+            [0, 2, 2, 2, 0],
+            [-2, -1, -3, -4, 8],
+            [-0.0, 0.0, 0.0, -0.0, 0.0],
+            [0, float("nan"), 1, float("nan"), 2],
+            [0, float("inf"), 1, float("inf"), 2],
+        ]
+        for dtype in (torch.float32, torch.bfloat16):
+            full_input = torch.tensor(inputs, dtype=dtype)
+            for tp in (2, 4, 8, 16):
+                with self.subTest(dtype=dtype, tp=tp):
+                    width = 4
+                    vocab = width * tp - 1
+                    full = torch.nn.functional.pad(
+                        full_input, (0, vocab - full_input.shape[1]), value=-10
+                    )
+                    padded = torch.nn.functional.pad(full, (0, 1), value=100)
+                    shards = list(padded.split(width, dim=-1))
+                    candidates = []
+                    metadata = []
+                    for rank, logits in enumerate(shards):
+                        start = rank * width
+                        valid = min(width, vocab - start)
+                        local = logits[:, :valid].float().max(dim=-1, keepdim=True)
+                        candidates.append(
+                            torch.cat(
+                                (local.values, (local.indices + start).float()), -1
+                            )
+                        )
+                        metadata.append(
+                            VocabShard(start=start, valid=valid, vocab_size=vocab)
+                        )
+                    expected = torch.argmax(full.float(), dim=-1)
+                    for rank, logits in enumerate(shards):
+                        result = _npu_sharded_target_tokens(
+                            logits, metadata[rank], _FakeGroup(candidates, rank)
+                        )
+                        torch.testing.assert_close(result, expected)
 
 
 def _sharded_tokens(full, tp, split=False):

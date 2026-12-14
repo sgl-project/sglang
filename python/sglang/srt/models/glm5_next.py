@@ -1673,6 +1673,8 @@ class Glm5NextModel(nn.Module):
 
 
 class Glm5NextForConditionalGeneration(nn.Module):
+    # The forward path returns LogitsProcessorOutput without modifying logits.
+    supports_npu_sharded_verify = True
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
             "model.visual": "visual",

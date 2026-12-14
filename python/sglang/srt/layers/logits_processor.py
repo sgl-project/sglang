@@ -145,6 +145,8 @@ _autotune_run_lm_head: Optional[bool] = None
 
 
 def _runtime_optimized_vocab_shards_enabled() -> bool:
+    if _is_npu:
+        return envs.SGLANG_NPU_SHARDED_GREEDY_VERIFY.get()
     return envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
 
 
@@ -336,6 +338,9 @@ class LogitsProcessorOutput:
 
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
+
+    # Selected sharded draft proposal IDs, shape [rows, 1].
+    draft_top1_token_ids: Optional[torch.Tensor] = None
 
     def replace_next_token_logits(
         self,
@@ -721,6 +726,7 @@ class LogitsProcessor(nn.Module):
         # UNO, DSpark, and out-of-tree consumers otherwise retain the stock
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
+        self.npu_sharded_draft_top1 = False
         self._sharded_verify_temperature_keys = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
@@ -958,6 +964,17 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
+            draft_tokens = self._npu_sharded_draft_tokens(
+                pruned_states, lm_head, logits_metadata
+            )
+            if draft_tokens is not None:
+                return LogitsProcessorOutput(
+                    next_token_logits=None,
+                    draft_top1_token_ids=draft_tokens,
+                    hidden_states=hidden_states_to_store,
+                    last_hidden_states=last_hidden_states_to_store,
+                    mm_input_embeds=logits_metadata.mm_input_embeds,
+                )
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
@@ -1029,6 +1046,41 @@ class LogitsProcessor(nn.Module):
         logprobs_result.write_input_to(logits_output)
         return logits_output
 
+    def _npu_sharded_draft_tokens(self, hidden_states, lm_head, metadata):
+        if not (
+            self.npu_sharded_draft_top1
+            and hidden_states.shape[0] > 0
+            and (
+                metadata.forward_mode.is_decode()
+                or metadata.forward_mode.is_draft_extend_v2()
+            )
+            and self.final_logit_softcapping is None
+            and self.do_tensor_parallel_all_gather
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.use_attn_tp_group
+            and not self.use_tp_lm_head_all_to_all
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.shard_indices.num_added_elements_padded == 0
+        ):
+            return None
+
+        from sglang.srt.speculative.sharded_verify import (
+            VocabShard,
+            sharded_target_tokens,
+        )
+        from sglang.srt.utils.async_probe import maybe_detect_inf, maybe_detect_nan
+
+        indices = lm_head.shard_indices
+        shard = VocabShard(
+            indices.org_vocab_start_index, indices.num_org_elements, self.vocab_size
+        )
+        logits = self._get_shard_logits(hidden_states, lm_head, metadata)
+        maybe_detect_nan(logits, "NPU draft vocab-shard logits")
+        maybe_detect_inf(logits, "NPU draft vocab-shard logits")
+        return sharded_target_tokens(logits, shard, get_parallel().tp_group).unsqueeze(
+            -1
+        )
+
     def _is_lm_head_vp(self, lm_head: VocabParallelEmbedding) -> bool:
         return (
             self._lm_head_vp_group is not None
@@ -1065,9 +1117,13 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
     ) -> torch.Tensor:
-        out = self._borrow_logits_buffer_storage(
-            hidden_states, lm_head, logits_metadata.next_token_logits_buffer
-        )
+        # Match the stock Ascend LM head call so this path only changes the
+        # vocabulary gather and argmax.
+        out = None
+        if not _is_npu:
+            out = self._borrow_logits_buffer_storage(
+                hidden_states, lm_head, logits_metadata.next_token_logits_buffer
+            )
         logits = self._compute_lm_head(hidden_states, lm_head, out=out)
         return apply_logit_scale(logits, self.logit_scale)
 

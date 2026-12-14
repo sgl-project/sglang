@@ -297,6 +297,27 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if not self.target_embed_and_head_shared:
             self._share_target_embed_and_head()
         self._init_draft_probs_vocab_scatter()
+        draft_model = self.draft_runner.model
+        from sglang.srt.speculative.sharded_verify import declares_npu_sharded_output
+
+        if (
+            _is_npu
+            and self.topk == 1
+            and not get_spec().speculative_use_rejection_sampling
+            and get_parallel().tp_size > 1
+            and get_parallel().attn_dp_size == 1
+            and get_parallel().pp_size == 1
+            and self.hot_token_id is None
+            and self.draft_runner.canary_manager is None
+            and declares_npu_sharded_output(draft_model, draft=True)
+            and getattr(draft_model, "logits_processor", None) is not None
+            and (
+                envs.SGLANG_NPU_SHARDED_DRAFT_TOP1.get()
+                or envs.SGLANG_NPU_GLM_SHARDED_DRAFT_TOP1.get()
+            )
+        ):
+            draft_model.logits_processor.npu_sharded_draft_top1 = True
+            logger.info("Draft uses vocabulary-sharded top-1 proposals")
         # The draft samples over its own logits: a hot-token map narrows them below the
         # target vocabulary, to widths the fused kernel may not take.
         self.use_fused_draft_sample = (
@@ -976,7 +997,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
-                if needs_draft_probs:
+                if logits_output.draft_top1_token_ids is not None:
+                    topk_index = logits_output.draft_top1_token_ids
+                    topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+                    forward_batch.positions.add_(1)
+                elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -1020,11 +1045,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
+                vocab_width = (
+                    self.draft_probs_vocab_size
+                    if logits_output.next_token_logits is None
+                    else logits_output.next_token_logits.shape[-1]
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    vocab_width,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={vocab_width}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1511,9 +1541,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
-            draft_logits_output.next_token_logits = (
-                draft_logits_output.next_token_logits[select_index]
-            )
+            if draft_logits_output.draft_top1_token_ids is not None:
+                draft_logits_output.draft_top1_token_ids = (
+                    draft_logits_output.draft_top1_token_ids[select_index]
+                )
+            else:
+                draft_logits_output.next_token_logits = (
+                    draft_logits_output.next_token_logits[select_index]
+                )
             if draft_logits_output.hidden_states is not None:
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                     select_index
@@ -1522,6 +1557,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The always-present strategy returns captured top-1 or invokes this
         # unchanged selected-row stock sampler.
         def stock_extend_tokens():
+            if draft_logits_output.draft_top1_token_ids is not None:
+                indices = draft_logits_output.draft_top1_token_ids
+                return None, torch.ones_like(indices, dtype=torch.float32), indices
             if get_spec().speculative_use_rejection_sampling:
                 return sample_draft_proposal(
                     draft_logits_output.next_token_logits,

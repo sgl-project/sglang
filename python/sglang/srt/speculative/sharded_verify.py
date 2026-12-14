@@ -27,6 +27,16 @@ logger = logging.getLogger(__name__)
 VocabShard = VocabShardView
 
 
+def declares_npu_sharded_output(model, *, draft: bool) -> bool:
+    """The outer forward returns the processor output without consuming logits.
+
+    Require a direct declaration so subclasses with a different forward cannot
+    inherit the contract accidentally. Undeclared models keep the native path.
+    """
+    name = "supports_npu_sharded_draft_top1" if draft else "supports_npu_sharded_verify"
+    return type(model).__dict__.get(name, False) is True
+
+
 def spec_allows_vocab_shards(spec) -> bool:
     """Whether the server's verify rule can accept or reject on shard keys."""
     return (
@@ -602,12 +612,30 @@ def _ll_keys(keys: torch.Tensor, tp_group) -> Optional[torch.Tensor]:
     return tokens
 
 
+def _npu_sharded_target_tokens(
+    logits: torch.Tensor, shard: VocabShard, tp_group
+) -> torch.Tensor:
+    # Both global token IDs and the LM head's scores fit exactly in FP32.
+    # Gather in rank order so argmax's first-winner rule preserves vocabulary
+    # order on ties, including ties across shards. Exclude padded columns.
+    valid_logits = logits[:, : shard.valid]
+    local_ids = valid_logits.argmax(dim=-1, keepdim=True)
+    local_scores = valid_logits.gather(-1, local_ids).float()
+    local = torch.cat((local_scores, (local_ids + shard.start).float()), dim=-1)
+    gathered = local.new_empty((tp_group.world_size, *local.shape))
+    tp_group.all_gather_into_tensor(gathered.view(-1), local.view(-1))
+    winners = gathered[..., 0].argmax(dim=0, keepdim=True)
+    return gathered[..., 1].gather(0, winners).squeeze(0).long()
+
+
 def sharded_target_tokens(
     logits: torch.Tensor,
     shard: VocabShard,
     tp_group,
 ) -> torch.Tensor:
     """[rows] token ids over the whole vocabulary from every rank's logits shard."""
+    if logits.device.type == "npu":
+        return _npu_sharded_target_tokens(logits, shard, tp_group)
     # The final TP rank may have fewer valid vocabulary columns than its padded
     # local LM-head output.  Every rank must nevertheless enter the collective
     # with the same key shape, so derive the split count from the rank-uniform
