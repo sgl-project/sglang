@@ -358,6 +358,9 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         scheduler.release_prefill_sender = partial(
             SchedulerDisaggregationPrefillMixin.release_prefill_sender, scheduler
         )
+        scheduler._wait_sends_drained = partial(
+            SchedulerDisaggregationPrefillMixin._wait_sends_drained, scheduler
+        )
 
         with (
             envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
@@ -921,7 +924,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.draft_worker = None
         scheduler.max_running_requests = 1
         scheduler.future_map = MagicMock()
-        scheduler.policy = MagicMock()
+        scheduler.schedule_planner = MagicMock()
         scheduler.schedule_stream = MagicMock()
         scheduler.forward_stream = MagicMock()
         scheduler.ngram_embedding_manager = MagicMock()
