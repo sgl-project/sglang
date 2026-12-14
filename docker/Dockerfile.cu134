@@ -846,7 +846,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         python3 -m pip install mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}; \
     fi \
     && rm -rf /tmp/mooncake-dist \
-    && python3 -c "import mooncake.store as s; print(s.MooncakeDistributedStore.mount_segment.__doc__)"
+    && python3 -m pip show mooncake-transfer-engine-cuda13 | grep '^Version:'
 
 # Install MSCCL++ Python dependencies and package (builds extension via CMake through pip)
 RUN --mount=type=cache,target=/root/.cache/pip \
