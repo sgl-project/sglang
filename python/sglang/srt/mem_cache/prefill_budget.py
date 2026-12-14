@@ -19,6 +19,7 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
+import math
 from contextlib import nullcontext
 from types import MappingProxyType
 from typing import (
@@ -102,6 +103,51 @@ class DecodingRequest(NamedTuple):
     # The tree nodes its lock holds, (node, tokens), root first. A node several
     # requests hold is counted once and freed when its last user finishes.
     prefix_path: Tuple[Tuple[Hashable, int], ...] = ()
+    # Whether the request is newly admitted in this pass. Prefill emits its
+    # first token (at most ``tokens_left - 1`` decode KV writes), and its
+    # prompt charge in ``paged_input`` / ``current_offset`` already includes
+    # one spare page (``per_req_token_overhead >= page_size``).
+    is_admitted: bool = False
+
+
+def paged_decode_growth(
+    elapsed_tokens: float,
+    *,
+    tokens_left: float,
+    reserve_tokens: int,
+    page_size: int = 1,
+    is_admitted: bool = False,
+) -> float:
+    """Worst-case additional physical KV slots after ``elapsed_tokens`` decode
+    steps for one active request, beyond its already-charged prompt pages.
+
+    Under ``page_size > 1``, a running request whose current KV length lands on
+    a page boundary allocates a full page on its first decode KV write and every
+    ``page_size`` writes thereafter, adding up to
+    ``ceil(elapsed_tokens / page_size) * page_size`` physical slots.
+
+    A newly admitted request (``is_admitted=True``) emits its first token during
+    prefill (writing at most ``d = min(elapsed_tokens, max(0, tokens_left - 1))``
+    decode KV slots) and has already paid one spare page in ``paged_input`` /
+    ``current_offset``. Because ``ceil((prefix + extend + d) / P) - ceil(prefix / P)
+    <= ceil(extend / P) + ceil(d / P)``, that prepaid spare page absorbs the
+    first decode page, leaving ``max(0, ceil(d / P) * P - P)`` additional decode
+    slots beyond the prompt charge.
+    """
+    if elapsed_tokens <= 0:
+        return 0
+    if page_size <= 1:
+        return elapsed_tokens + reserve_tokens
+    if is_admitted:
+        decode_kv_tokens = min(elapsed_tokens, max(0, tokens_left - 1))
+        paged_growth = (
+            max(0, math.ceil(decode_kv_tokens / page_size) * page_size - page_size)
+            if decode_kv_tokens > 0
+            else 0
+        )
+        return paged_growth + reserve_tokens
+    paged_growth = math.ceil(elapsed_tokens / page_size) * page_size
+    return paged_growth + reserve_tokens
 
 
 class DecodeProjection(NamedTuple):
@@ -119,6 +165,7 @@ class DecodeProjection(NamedTuple):
     reserve_tokens: int
     upfront_tokens: float = 0
     headroom: float = 1.0
+    page_size: int = 1
 
     @classmethod
     def at_once(
@@ -128,16 +175,17 @@ class DecodeProjection(NamedTuple):
         paged_input: int,
         reserve_tokens: int,
         headroom: float = 1.0,
+        page_size: int = 1,
     ) -> "DecodeProjection":
         """Every decode charged upfront: ``decode_tokens`` sums each exact
-        request's tokens left and reserve, and the upfront tokens. No
+        request's paged decode growth and reserve, and the upfront tokens. No
         projection of those requests at the same headroom peaks higher."""
-        return cls([], paged_input, reserve_tokens, decode_tokens, headroom)
+        return cls([], paged_input, reserve_tokens, decode_tokens, headroom, page_size)
 
     def peak_tokens(self) -> float:
-        """The most tokens the decodes add beyond what is held now, reserve
-        included, times ``headroom``; requests finish fewest tokens left
-        first."""
+        """The most tokens the decodes add beyond what is held now, reserve and
+        page rounding included, times ``headroom``; requests finish fewest
+        tokens left first."""
         finishes = sorted(
             (r for r in self.requests if r.tokens_left > 0),
             key=lambda r: r.tokens_left,
@@ -158,12 +206,65 @@ class DecodeProjection(NamedTuple):
         for i, tokens in last_user.values():
             released[i] += tokens
         peak, freed = 0, 0
-        for i, r in enumerate(finishes):
-            # tokens_left is conservative: the last token is never stored.
-            num_decoding = len(finishes) - i
-            stage = (r.tokens_left + self.reserve_tokens) * num_decoding - freed
+        i, n = 0, len(finishes)
+        if self.page_size <= 1:
+            while i < n:
+                t = finishes[i].tokens_left
+                j = i
+                group_freed = 0
+                while j < n and finishes[j].tokens_left == t:
+                    group_freed += finishes[j].private_tokens + released[j]
+                    j += 1
+                # tokens_left is conservative: the last token is never stored.
+                stage = (t + self.reserve_tokens) * (n - i) - freed
+                peak = max(peak, stage)
+                freed += group_freed
+                i = j
+            return self.headroom * (self.upfront_tokens + peak)
+
+        page_size = self.page_size
+        reserve = self.reserve_tokens
+        n_adm_rem = sum(1 for r in finishes if r.is_admitted)
+        n_run_rem = n - n_adm_rem
+        # Monotone pointer splitting active newly-admitted requests across
+        # ``cutoff = (ceil(t / page_size) - 1) * page_size + 1`` so the sweep
+        # stays O(N) while matching per-request ``paged_decode_growth`` exactly.
+        k = 0
+        n_adm_k = 0
+        n_adm_i = 0
+        while i < n:
+            t = finishes[i].tokens_left
+            j = i
+            n_adm_group = 0
+            group_freed = 0
+            while j < n and finishes[j].tokens_left == t:
+                if finishes[j].is_admitted:
+                    n_adm_group += 1
+                group_freed += finishes[j].private_tokens + released[j]
+                j += 1
+            q = math.ceil(t / page_size)
+            cutoff = (q - 1) * page_size + 1
+            while k < n and finishes[k].tokens_left <= cutoff:
+                if finishes[k].is_admitted:
+                    n_adm_k += 1
+                k += 1
+            n_adm_below = max(0, n_adm_k - n_adm_i)
+            n_adm_above = n_adm_rem - n_adm_below
+            g_run = q * page_size + reserve
+            g_adm_above = (q - 1) * page_size + reserve
+            g_adm_below = max(0, q - 2) * page_size + reserve
+            growth = (
+                n_run_rem * g_run
+                + n_adm_above * g_adm_above
+                + n_adm_below * g_adm_below
+            )
+            stage = growth - freed
             peak = max(peak, stage)
-            freed += r.private_tokens + released[i]
+            freed += group_freed
+            n_adm_i += n_adm_group
+            n_adm_rem -= n_adm_group
+            n_run_rem -= (j - i) - n_adm_group
+            i = j
         return self.headroom * (self.upfront_tokens + peak)
 
 
@@ -352,7 +453,9 @@ class PrefillBudget:
                 total_tokens + state_slots * self.state_slot_cost < self.remaining_total
             )
         return (
-            decode_projection.paged_input + decode_projection.peak_tokens()
+            decode_projection.paged_input
+            + decode_projection.peak_tokens()
+            + state_slots * self.state_slot_cost
             < self.remaining_current
         )
 
