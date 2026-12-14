@@ -6,79 +6,69 @@ everything a particular algorithm does lives behind them.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Optional, Protocol, Sequence
 
 from torch import Tensor
 
 if TYPE_CHECKING:
-    import torch
-
     from sglang.srt.arg_groups.fields.exec_ import ExecFeatures
     from sglang.srt.arg_groups.model_override_base import ResolvingConfig
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_params import SamplingParams
+    from sglang.srt.sampling.verify_accept import VerifyAccept
+    from sglang.srt.sampling.verify_rows import VerifyRows
 
 
 class WatermarkRows(Protocol):
-    """One batch's per-row watermark policy.
+    """One step's per-row watermark policy, built by the scheduler from the
+    step's rows of ``SamplingParamsPool``. A running batch's decode launches
+    share one (``DecodeRows``), so it holds no per-launch state and its tensors
+    are never edited in place.
 
     Exists only if at least one row is a candidate (enabled and top_k > 1); the
-    batch carries None otherwise. Immutable: an overlapped forward may still read
-    the old object, so filter and concat return new objects.
+    batch carries None otherwise. Only the algorithm's own engine reads its
+    fields; other code only checks it for None.
     """
-
-    def filter(
-        self, keep_indices: list[int], keep_indices_device: Tensor
-    ) -> Optional[WatermarkRows]:
-        """The kept rows, or None when no candidate row is kept."""
-        ...
-
-    def concat(
-        self, other: Optional[WatermarkRows], self_len: int, other_len: int
-    ) -> WatermarkRows:
-        """These rows followed by ``other``'s, or by ``other_len`` off rows."""
-        ...
-
-    def prepend_off(self, num_rows: int) -> WatermarkRows: ...
-
-
-def merge_watermark_rows(
-    a: Optional[WatermarkRows],
-    b: Optional[WatermarkRows],
-    a_len: int,
-    b_len: int,
-) -> Optional[WatermarkRows]:
-    if a is None:
-        return None if b is None else b.prepend_off(a_len)
-    return a.concat(b, a_len, b_len)
-
-
-@dataclass(frozen=True)
-class SampleStep:
-    # What the stock sampler must sample with.
-    sampling_info: SamplingBatchInfo
-    # The pre-watermark logits, iff the caller asked to keep them for logprobs.
-    logprob_logits: Optional[Tensor]
-    # Set when the algorithm already sampled. The stock sampler is then skipped
-    # whole: no logprobs, no sampling masks, no grammar or TP token all-reduce;
-    # these become the algorithm's job. commit() still runs on these tokens,
-    # so an algorithm must not also commit them inside apply().
-    token_ids: Optional[Tensor] = None
 
 
 class SampleWatermark(Protocol):
-    """One ordinary sampling step's watermark, bound to its forward batch."""
+    """One ordinary sampling step's watermark, bound to its forward batch.
 
-    def apply(self, logits: Tensor, *, keep_logits: bool) -> SampleStep: ...
+    ``apply`` edits logits only and leaves the draw to the pipeline;
+    ``sample_if_fused`` is a fast path that runs the stage and the draw in one
+    kernel. An algorithm subclasses this and overrides what it has.
+    """
+
+    # Batch rows whose request top-p and min-p the stage already applied, which
+    # the stock sampler draws with top_p=1 and min_p=0; None when there are none.
+    request_filtered_rows: Optional[Tensor] = None
+
+    def sample_if_fused(self, logits: Tensor, *, keep_logits: bool) -> Optional[Tensor]:
+        """The step's token ids, from the stage and the draw in one kernel; None
+        when the algorithm has no such kernel for this step, and the pipeline
+        runs ``apply`` and the stock sampler instead. With token ids the stock
+        sampler is skipped whole: no logprobs, no sampling masks, no grammar or
+        TP token all-reduce; ``commit`` still runs on them, so this must not
+        commit them."""
+        return None
+
+    def apply(self, logits: Tensor, *, keep_logits: bool) -> Optional[Tensor]:
+        """Watermark ``logits`` in place; returns the pre-watermark logits iff
+        ``keep_logits``, for the logprobs."""
+        ...
 
     def commit(self, token_ids: Tensor) -> None: ...
 
 
 class VerifyWatermark(Protocol):
-    """One speculative verify's watermark, bound to its batch rows."""
+    """One speculative verify's watermark, bound to its batch rows. An algorithm
+    subclasses this."""
+
+    # As in ``SampleWatermark``; the accept draws these rows with top_p=1 and
+    # min_p=0.
+    request_filtered_rows: Optional[Tensor] = None
 
     def apply(
         self,
@@ -86,67 +76,38 @@ class VerifyWatermark(Protocol):
         *,
         sampling_info: SamplingBatchInfo,
         req_pool_indices: Tensor,
-        draft_tokens: Tensor,
-        positions: Tensor,
-        draft_token_num: int,
-        custom_mask: Optional[Tensor],
+        verify_rows: VerifyRows,
         keep_logits: bool,
-    ) -> tuple[Tensor, SamplingBatchInfo]:
-        """The logits to verify against and the sampling info to verify with.
-
-        Callers accept with the returned sampling info, not the one passed in.
-        The NV mega runtime path (SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION)
-        builds the provider's ``VerifySamplingView`` from the sampling info
-        before any apply (``make_post_verify_io``), and a provider forces
-        through the bound object's ABI v2 methods instead of apply, so an
-        algorithm that changes the sampling info must refuse that path in its
-        ``check_server_args``.
-
-        ``custom_mask`` None means a chain draft: ``draft_tokens`` and
-        ``positions`` are [batch, draft_token_num].
-        """
+    ) -> Tensor:
+        """The logits to verify against: ``logits`` watermarked in place, or a
+        watermarked copy when ``keep_logits``."""
         ...
 
-    def record(self, accept_index: Optional[Tensor], accept_lens: Tensor) -> None:
-        """Record the accepted positions; ``accept_index`` None after a chain
-        apply, where each row accepts a prefix of its draft positions."""
+    def commit(self, accept: VerifyAccept) -> None:
+        """Commit the applied verify's accepted tokens to the watermark state."""
         ...
+
+
+class WatermarkPrefill(Protocol):
+    """One step's prefill rows, built by the scheduler at each launch from the
+    step's requests: the seed of each row whose prefill completes, which starts
+    its request's state, and the rows of unfinished chunks, whose sampled tokens
+    are dropped, so they commit nothing.
+
+    Only the algorithm's own engine reads its fields.
+    """
 
 
 class WatermarkEngine(Protocol):
     """Per-server device state, owned by the target ModelRunner (``model_runner.watermark``)."""
 
-    def seed_payload(self, batch: ScheduleBatch) -> Optional[Any]:
-        """Host-side state the next sample seeds from (``ForwardBatch.watermark_seed``)."""
-        ...
-
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[SampleWatermark]:
         """The batch's sampling watermark, or None when it has no watermark rows."""
         ...
 
-    def bind_verify(
-        self, rows: Optional[WatermarkRows], *, full_mask: bool
-    ) -> Optional[VerifyWatermark]:
+    def bind_verify(self, rows: Optional[WatermarkRows]) -> Optional[VerifyWatermark]:
         """The verify's watermark, or None when the batch has no watermark rows."""
         ...
-
-    def append_accept_tokens(
-        self,
-        rows: WatermarkRows,
-        req_pool_indices: Tensor,
-        accept_tokens: Tensor,
-        accept_lens: Tensor,
-    ) -> None: ...
-
-
-# Provider ABI v2 (``VerifySamplingView.watermark_*``) fields of a batch without
-# watermark rows.
-NO_WATERMARK_VIEW_FIELDS: dict[str, Any] = {
-    "watermark_keys": None,
-    "watermark_context_windows": None,
-    "watermark_enabled": None,
-    "has_watermark_candidates": False,
-}
 
 
 class WatermarkAdapter(Protocol):
@@ -162,14 +123,32 @@ class WatermarkAdapter(Protocol):
         device: str,
     ) -> WatermarkEngine: ...
 
-    def build_rows(
+    # How many int32 fields of `SamplingParamsTable` the algorithm keeps per request.
+    NUM_POOL_FIELDS: int
+
+    def pool_values(
+        self, request: Req, *, features: ExecFeatures
+    ) -> tuple[bool, Sequence[int]]:
+        """Whether the request is a candidate (enabled and top_k > 1), and its
+        NUM_POOL_FIELDS int32 values, written to the pool at admission."""
+        ...
+
+    def build_rows(self, values: Tensor, candidates_host: list[bool]) -> WatermarkRows:
+        """The batch's rows from its gathered [NUM_POOL_FIELDS, bs] values;
+        called only when some row is a candidate."""
+        ...
+
+    def build_prefill(
         self,
-        requests: Sequence[Req],
+        rows: WatermarkRows,
+        reqs: Sequence[Req],
+        num_prefill_rows: int,
         *,
         features: ExecFeatures,
-        device: torch.device | str,
-    ) -> Optional[WatermarkRows]:
-        """The batch's rows, or None when no request is a candidate."""
+    ) -> Optional[WatermarkPrefill]:
+        """The step's prefill rows, from its requests, of which the first
+        ``num_prefill_rows`` prefill; None when no row seeds and every row
+        commits. Called only when some row is a candidate and some row prefills."""
         ...
 
     def request_enabled(
@@ -181,8 +160,4 @@ class WatermarkAdapter(Protocol):
 
     def check_server_args(self, cfg: ResolvingConfig) -> None:
         """Server-argument checks; runs only with --enable-watermark."""
-        ...
-
-    def watermark_view_fields(self, rows: WatermarkRows) -> dict[str, Any]:
-        """The provider ABI v2 ``VerifySamplingView.watermark_*`` fields."""
         ...

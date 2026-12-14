@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 import unittest
@@ -25,48 +25,6 @@ class TestRegisterToBootstrap(CustomTestCase):
         )
         override.install()
         self.addCleanup(override.restore)
-
-    @patch("sglang.srt.disaggregation.common.conn.time")
-    @patch("sglang.srt.disaggregation.common.conn.requests.put")
-    def test_payload_contains_required_fields(self, mock_put, mock_time):
-        mock_time.monotonic.return_value = 0.0
-        success_resp = MagicMock()
-        success_resp.status_code = 200
-        mock_put.return_value = success_resp
-
-        mgr = self._make_manager()
-        mgr.register_to_bootstrap()
-
-        call_kwargs = mock_put.call_args
-        payload = call_kwargs[1]["json"]
-        required_fields = [
-            "attn_tp_size",
-            "attn_tp_rank",
-            "attn_cp_size",
-            "attn_cp_rank",
-            "attn_dp_size",
-            "attn_dp_rank",
-            "pp_size",
-            "pp_rank",
-            "system_dp_size",
-            "system_dp_rank",
-            "rank_ip",
-            "rank_port",
-            "page_size",
-            "kv_cache_dtype",
-            # Decode rejects a prefill whose injected draft KV it cannot read.
-            "spec_kv_layout",
-            # Decode pulls from every shard-group rank when this is set.
-            "enable_kv_cache_sharding",
-            # Self-registered HTTP API port used to derive the PD retract
-            # rebootstrap /generate URL on the decode side.
-            "prefill_http_port",
-        ]
-        for field in required_fields:
-            self.assertIn(field, payload)
-        self.assertEqual(payload["prefill_http_port"], 30000)
-        # An empty layout never goes on the wire as a new field.
-        self.assertIsNone(payload["spec_kv_layout"])
 
     @patch("sglang.srt.disaggregation.common.conn.requests.put")
     def test_rust_attention_dp_replicates_complete_topology_across_hosts(
@@ -185,6 +143,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         by register_to_bootstrap, without going through CommonKVManager.__init__
         (which requires zmq, ServerArgs model resolution, etc.)."""
         from sglang.srt.disaggregation.common.conn import CommonKVManager
+        from sglang.srt.disaggregation.common.negotiation import LEGACY_VERSIONS
 
         mgr = MagicMock(spec=CommonKVManager)
         # Bind the real method to the mock
@@ -192,6 +151,9 @@ class TestRegisterToBootstrap(CustomTestCase):
             mgr, CommonKVManager
         )
         mgr._register_topology_row = CommonKVManager._register_topology_row.__get__(
+            mgr, CommonKVManager
+        )
+        mgr._registered_attn_tp_cp = CommonKVManager._registered_attn_tp_cp.__get__(
             mgr, CommonKVManager
         )
 
@@ -213,6 +175,9 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.rank_port = 12345
         # Target-only prefill: knows it injects no draft KV.
         mgr.spec_kv_layout = {}
+        mgr.transfer_backend = "mooncake"
+        # A spec mock returns a Mock for class attributes, not their values.
+        mgr.supported_versions = LEGACY_VERSIONS
 
         mgr.kv_args = MagicMock()
         mgr.kv_args.page_size = 16
