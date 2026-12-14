@@ -363,10 +363,11 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                 "repetition_penalty must be in (0, 2] (1.0 = no penalty), "
                 f"got {self.repetition_penalty}."
             )
-        if not 0 <= self.min_new_tokens:
+        # PenaltyStatePool stores the minimum generation length in an int32 row.
+        if type(self.min_new_tokens) is not int or not 0 <= self.min_new_tokens < 2**31:
             raise ValueError(
-                f"min_new_tokens must be in [0, max_new_tokens], got "
-                f"{self.min_new_tokens}."
+                "min_new_tokens must be a nonnegative int32, "
+                f"got {self.min_new_tokens!r}."
             )
         if self.max_new_tokens is not None:
             if self.max_new_tokens < 0:
