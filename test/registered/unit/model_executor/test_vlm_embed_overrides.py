@@ -68,6 +68,13 @@ def _runner(*, first_rank=True, **model_flags):
 
 
 class TestVLMEmbedOverrides(CustomTestCase):
+    def test_plain_token_batch_skips_pipeline_rank_lookup(self):
+        runner = _runner()
+        del runner.pp_group
+        batch = SimpleNamespace(input_embeds=None, replace_embeds=None)
+
+        self.assertEqual(runner._extend_forward_kwargs(batch, None), {})
+
     def test_text_only_input_embeds_reach_language_model(self):
         language_model = Mock(return_value="hidden")
         model = _qwen3_vl(language_model)

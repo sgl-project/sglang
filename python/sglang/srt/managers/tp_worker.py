@@ -182,21 +182,18 @@ class BaseTpWorker(ABC):
     def init_weights_send_group_for_remote_instance(
         self, recv_req: InitWeightsSendGroupForRemoteInstanceReqInput
     ):
-        if recv_req.weight_layouts is not None:
-            return self.model_runner.weight_exporter.check_remote_weight_layout(
-                recv_req.weight_layouts
-            )
-        success, message = (
-            self.model_runner.weight_exporter.init_weights_send_group_for_remote_instance(
-                recv_req.master_address,
-                recv_req.ports,
-                recv_req.group_rank,
-                recv_req.world_size,
-                recv_req.group_name,
-                recv_req.backend,
-            )
+        exporter = self.model_runner.weight_exporter
+        group = dict(
+            master_address=recv_req.master_address,
+            ports=recv_req.ports,
+            group_rank=recv_req.group_rank,
+            world_size=recv_req.world_size,
+            group_name=recv_req.group_name,
+            backend=recv_req.backend,
         )
-        return success, message
+        if recv_req.weight_layouts is not None:
+            return exporter.check_remote_weight_layout(recv_req.weight_layouts, **group)
+        return exporter.init_weights_send_group_for_remote_instance(**group)
 
     def send_weights_to_remote_instance(
         self, recv_req: SendWeightsToRemoteInstanceReqInput

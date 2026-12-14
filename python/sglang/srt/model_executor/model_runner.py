@@ -2194,7 +2194,10 @@ class ModelRunner:
         input_embeds / replace_embeds overrides + get_embedding), shared by the
         prefill cuda-graph path and the EagerRunner's eager extend path."""
         kwargs = self._pp_kwargs(pp_proxy_tensors)
-        if self.pp_group.is_first_rank:
+        if (
+            forward_batch.input_embeds is not None
+            or forward_batch.replace_embeds is not None
+        ) and self.pp_group.is_first_rank:
             input_embeds = prepare_extend_input_embeds(
                 self.model, forward_batch, self.dtype
             )

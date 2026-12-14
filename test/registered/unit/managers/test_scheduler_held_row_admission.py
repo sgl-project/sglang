@@ -152,13 +152,19 @@ class TestHeldRowAdmission(CustomTestCase):
         return s
 
     def test_input_embeds_and_token_requests_use_separate_prefill_batches(self):
-        for first_embeds, resumed in ((True, False), (False, False), (True, True)):
+        for first_embeds, resumed in (
+            (True, False),
+            (False, False),
+            (True, True),
+            (False, True),
+        ):
             with self.subTest(first_embeds=first_embeds, resumed=resumed):
                 first = _Req(
                     holds_row=resumed,
                     rid="first",
                     input_len=1 if first_embeds else 4,
                     input_embeds=[[0.1, 0.2]] if first_embeds else None,
+                    bidir_prefix_len=2 if resumed and not first_embeds else -1,
                 )
                 second = _Req(
                     holds_row=False,
@@ -171,6 +177,7 @@ class TestHeldRowAdmission(CustomTestCase):
                     rid="third",
                     input_len=1 if first_embeds else 4,
                     input_embeds=[[0.5, 0.6]] if first_embeds else None,
+                    bidir_prefix_len=2 if not resumed and not first_embeds else -1,
                 )
                 s = self._scheduler(
                     running=[],
@@ -180,8 +187,8 @@ class TestHeldRowAdmission(CustomTestCase):
                 if not resumed:
                     move(items=[first], dst=s.waiting_queue, at=0)
 
-                def capture(can_run_list, *_args, **_kwargs):
-                    raise _BatchBuilt([r.rid for r in can_run_list])
+                def capture(can_run_list, *_args, has_bidir_reqs, **_kwargs):
+                    raise _BatchBuilt([r.rid for r in can_run_list], has_bidir_reqs)
 
                 with (
                     get_context().override_server_args(
@@ -195,7 +202,9 @@ class TestHeldRowAdmission(CustomTestCase):
                             prefill_delayer_single_pass=None,
                             running_batch=ScheduleBatch(reqs=[]),
                         )
-                self.assertEqual(built.exception.args[0], ["first", "third"])
+                self.assertEqual(
+                    built.exception.args, (["first", "third"], not first_embeds)
+                )
                 self.assertEqual(list(s.waiting_queue), [second])
 
 
