@@ -402,7 +402,13 @@ class PageInterleaveKVPoolMixin:
         # ONE cyclic rotation run (graft-declined inserts + per-request
         # bases), so a rank owns at most ceil(K_i / N) of its pages, and the
         # cross-request dedup below only shrinks per-rank counts.
-        empty = torch.empty((0,), dtype=torch.int64, device=self.device)
+        # Gather only page starts in one batch. Indexing a row with a single
+        # device scalar would synchronize the forward stream per request.
+        if isinstance(seq_lens_cpu, torch.Tensor):
+            seq_lens_cpu = seq_lens_cpu.tolist()
+        max_len = max(seq_lens_cpu, default=0)
+        pages = req_to_token[req_pool_indices, :max_len:ps].long() // ps
+        empty = pages.new_empty(0)
         prefix_parts = []
         chunk_parts = []
         block_pages = 0
@@ -413,11 +419,11 @@ class PageInterleaveKVPoolMixin:
                 f"(the radix-tree match quantum), got prefix_len="
                 f"{prefix_len}, page_size={ps}"
             )
-            row = req_to_token[req_pool_indices[i]]
+            prefix_end = prefix_len // ps
             if prefix_len:
-                pages_i = row[:prefix_len:ps].long() // ps
+                pages_i = pages[i, :prefix_end]
                 prefix_parts.append(pages_i)
-                block_pages += ceil_div(prefix_len // ps, shard_size)
+                block_pages += ceil_div(prefix_end, shard_size)
                 if self._debug_plan_checks:
                     # Owner-congruence: each request's prefix owners must be
                     # exactly cyclic — the block bound above relies on it. A
@@ -437,18 +443,17 @@ class PageInterleaveKVPoolMixin:
                         f"(owners[:16]={owners[:16].tolist()})"
                     )
             if seq_len > prefix_len:
-                chunk_parts.append(row[prefix_len:seq_len:ps].long() // ps)
+                chunk_parts.append(pages[i, prefix_end : ceil_div(seq_len, ps)])
 
-        # A prefix page shared by several requests gathers into ONE scratch
-        # slot (torch.unique sorts — deterministic, mirrored); chunk pages
-        # are per-request fresh allocations, disjoint by construction.
-        prefix_pages = torch.unique(torch.cat(prefix_parts)) if prefix_parts else empty
+        # Keep shared prefix pages until the owner-major sort below. Chunk
+        # pages are fresh allocations, disjoint by construction.
+        prefix_pages = torch.cat(prefix_parts) if prefix_parts else empty
         chunk_pages = torch.cat(chunk_parts) if chunk_parts else empty
         n_prefix = prefix_pages.numel()
         n_chunk = chunk_pages.numel()
         n_prefix_slots = shard_size * block_pages
         assert n_prefix_slots * ps <= spec.max_prefix_tokens, (
-            f"prefix ({n_prefix} pages, padded gather span "
+            f"prefix ({n_prefix} samples, padded gather span "
             f"{n_prefix_slots * ps} tokens) exceeds the scratch prefix "
             f"capacity ({spec.max_prefix_tokens}) — the PrefillAdder scratch "
             f"reservation should have deferred this batch"
@@ -460,21 +465,24 @@ class PageInterleaveKVPoolMixin:
 
         self._page_pos.fill_(self._trash_base // ps)
         if n_prefix:
-            # Owner-major slot assignment: sort the batch's unique pages by
+            # Owner-major slot assignment: sort the batch's sampled pages by
             # (owner, local page) so rank r's pages are contiguous at
             # r * block_pages in local-page order — the same order rank r
             # packs its send block below, on every rank (mirrored).
             owners = prefix_pages % shard_size
             local_pages = prefix_pages // shard_size
-            order = torch.argsort(owners * self._local_page_stride + local_pages)
+            keys, order = torch.sort(owners * self._local_page_stride + local_pages)
             sorted_pages = prefix_pages[order]
             sorted_owners = owners[order]
-            counts = torch.bincount(sorted_owners, minlength=shard_size)
+            # Only the first copy advances the slot. All copies write the
+            # same slot, without reading a unique-page count back to the host.
+            first = torch.ones_like(keys, dtype=torch.bool)
+            first[1:] = keys[1:] != keys[:-1]
+            counts = keys.new_zeros(shard_size)
+            counts.scatter_add_(0, sorted_owners, first.long())
+            torch._assert_async(counts.max() <= block_pages)
             starts = torch.cumsum(counts, 0) - counts
-            within = (
-                torch.arange(n_prefix, dtype=torch.int64, device=self.device)
-                - starts[sorted_owners]
-            )
+            within = torch.cumsum(first, 0) - 1 - starts[sorted_owners]
             self._page_pos[sorted_pages] = (sorted_owners * block_pages + within).to(
                 torch.int32
             )
@@ -495,18 +503,13 @@ class PageInterleaveKVPoolMixin:
             # logical page l is its local physical page l // N — padded to
             # the regular allgather block with the reserved trash page
             # (local page 0), whose rows the plan never references.
-            own_local = sorted_pages[sorted_owners == self.shard_rank] // shard_size
-            n_pad = block_pages - own_local.numel()
-            if n_pad:
-                own_local = torch.cat(
-                    [
-                        own_local,
-                        torch.zeros((n_pad,), dtype=torch.int64, device=self.device),
-                    ]
-                )
-            self._send_pages = own_local
+            owned = (sorted_owners == self.shard_rank) & first
+            indices = torch.nonzero_static(owned, size=block_pages).flatten()
+            self._send_pages = torch.where(
+                indices >= 0, sorted_pages[indices] // shard_size, 0
+            )
             self._send_rows = (
-                own_local[:, None] * ps
+                self._send_pages[:, None] * ps
                 + torch.arange(ps, dtype=torch.int64, device=self.device)
             ).reshape(-1)
             self._prefetch_layer(self.start_layer)

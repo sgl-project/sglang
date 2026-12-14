@@ -1487,6 +1487,48 @@ class TestBeginShardExtendPlan(CustomTestCase):
             )
         self.assertIn("cyclic", str(ctx.exception))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+    def test_plan_without_host_sync(self):
+        # Two requests share a prefix, one has no prefix. Rank 3 has
+        # nothing to send. Request order differs from the page table.
+        shared = _chain_pages(base=0, n_pages=2)
+        prefixes = [shared, [], shared]
+        chunks = [10 * N + 2, 11 * N, 12 * N + 2]
+        table = torch.zeros((4, 3 * PS), dtype=torch.int32)
+        ids = [2, 0, 3]
+        lengths = []
+        for row, prefix, chunk in zip(ids, prefixes, chunks):
+            length = len(prefix) * PS + 1
+            table[row, :length] = _chain_row(prefix + [chunk], length)
+            lengths.append(length)
+        table = table.cuda()
+        indices = torch.tensor(ids, device="cuda")
+        prefix_lens = [len(p) * PS for p in prefixes]
+        seq_lens = torch.tensor(lengths, device="cpu")
+        slots, block = _reference_prefix_slots(prefixes)
+        for rank in range(N):
+            stub = _make_pool_stub(_make_spec(), rank, debug=False)
+            stub.device = "cuda"
+            stub._page_pos = stub._page_pos.cuda()
+            previous = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                PageInterleaveKVPoolMixin.begin_shard_extend(
+                    stub, table, indices, prefix_lens, seq_lens
+                )
+            finally:
+                torch.cuda.set_sync_debug_mode(previous)
+            expected = torch.full_like(stub._page_pos, stub._trash_base // PS)
+            for page, slot in slots.items():
+                expected[page] = slot
+            for i, page in enumerate(chunks):
+                expected[page] = stub._chunk_base // PS + i
+            self.assertTrue(torch.equal(stub._page_pos, expected))
+            owned = [p // N for p in shared if p % N == rank]
+            self.assertEqual(
+                stub._send_pages.tolist(), owned + [0] * (block - len(owned))
+            )
+
 
 class TestScratchTranslation(CustomTestCase):
     def _plan(self, base=2, n_prefix=7, n_chunk=9, rank=1):
