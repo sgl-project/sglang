@@ -63,6 +63,7 @@ def _cpu_staging_environment(*, dcp_size=1, **memory_overrides):
         hicache_mem_layout="page_unified",
         hicache_ratio=2.0,
         hicache_size=0,
+        hicache_size_by_headroom=None,
         enable_hierarchical_cache=True,
         hicache_storage_key_scheme="unified",
         hicache_storage_head_partition=2,
@@ -297,6 +298,29 @@ class TestMHAPageFirstStaging(CustomTestCase):
             self.assertEqual(host.page_num, host_pages)
             self.assertEqual(host.staging_page_capacity, host_pages)
             self.assertEqual(host.staging_k_buffer.data_ptr(), prepared[0].data_ptr())
+
+    def test_headroom_sizes_bound_prepared_staging(self):
+        """--hicache-size-by-headroom can raise the host pool above the
+        --hicache-size fallback after staging is prepared, so the scratch is
+        bounded by the largest size it lists, not by the fallback."""
+        # 1 GB at 1 KiB per token holds more pages than one staging round,
+        # while the 1e-3 GB fallback holds fewer (976 tokens).
+        with _mha_page_first_environment(
+            hicache_size=1e-3, hicache_size_by_headroom="760:1"
+        ):
+            pool = _device_pool(is_mla=False)
+            kv_cache_builder.prepare_hicache_staging(tp_worker=_worker(pool))
+            info = pool.get_device_pool_infos()[0].buffer_info
+            full_round = mha.prepare_mha_write_back_staging(
+                info, layer_num=4, page_size=PAGE_SIZE
+            )
+            self.assertGreater(
+                full_round[0].shape[0], (976 // PAGE_SIZE + 1) * PAGE_SIZE
+            )
+            self.assertEqual(
+                [buf.shape for buf in pool.hicache_write_back_staging],
+                [buf.shape for buf in full_round],
+            )
 
     def test_strided_device_rows_do_not_reserve_staging(self):
         """Strided device rows (unified-pool views) bypass the staged kernel,
