@@ -18,7 +18,7 @@ BeamSearchSequence is the per-sequence payload of the beam_results carrier
 since io_struct pulls it into every IPC participant.
 """
 
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 import msgspec
 
@@ -33,3 +33,19 @@ class BeamSearchSequence(msgspec.Struct, omit_defaults=True):
     finish_reason: Optional[object] = None
     text: Optional[str] = None
     beam_score: Optional[float] = None  # length-normalized; the sort key
+
+
+class PackedBeamOutput(msgspec.Struct, omit_defaults=True):
+    """Columnar fixed-length beam payload for device-history groups.
+
+    Flat little-endian int32 tokens (num_beams, seq_len) and float64
+    length-normalized scores (num_beams,) avoid allocating and serializing
+    O(beam_width) BeamSearchSequence structs across IPC.
+    """
+
+    tokens_bytes: bytes
+    scores_bytes: bytes
+    num_beams: int
+    seq_len: int
+    finish_reason: Optional[Dict[str, Any]] = None
+    texts: Optional[List[str]] = None

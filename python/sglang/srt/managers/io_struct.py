@@ -52,7 +52,7 @@ import zmq
 import zmq.asyncio
 from pydantic import Discriminator, PlainValidator, StrictInt, Tag
 
-from sglang.srt.beam_search.types import BeamSearchSequence
+from sglang.srt.beam_search.types import BeamSearchSequence, PackedBeamOutput
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.embed_types import PositionalEmbeds
@@ -129,7 +129,8 @@ class MMInputsProcessError(msgspec.Struct, frozen=True):
 
 
 class BeamSearchOutput(BaseBatchReq, kw_only=True):
-    sequences: List[BeamSearchSequence]
+    sequences: List[BeamSearchSequence] = msgspec.field(default_factory=list)
+    packed: Optional[PackedBeamOutput] = None
 
 
 class PickleWrapper(msgspec.Struct, tag=True, array_like=True):

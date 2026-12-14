@@ -23,6 +23,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
+import numpy as np
+
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.io_struct import (
@@ -43,6 +45,12 @@ def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutput]:
     from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 
     group = req.beam_group
+    packed = getattr(group, "packed_final", None)
+    if packed is not None:
+        if packed.num_beams <= 0:
+            return None
+        packed.finish_reason = FINISH_LENGTH(length=packed.seq_len).to_json()
+        return BeamSearchOutput(packed=packed)
     results = getattr(group, "final_results", None)
     if not results:
         return None
@@ -67,6 +75,8 @@ def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutput]:
 def beam_completion_tokens(beam_output: BeamSearchOutput) -> int:
     """A group's completion_tokens: the total across its returned sequences
     (the leader row's output_ids is a length placeholder, not output)."""
+    if beam_output.packed is not None:
+        return beam_output.packed.num_beams * beam_output.packed.seq_len
     return sum(len(seq.tokens) for seq in beam_output.sequences)
 
 
@@ -85,41 +95,58 @@ def decode_beam_search_output(
     trim_matched_stop: Callable,
 ) -> None:
     """Fill each candidate sequence's `text` in place."""
-    if disable_batch_decode:
-        for i, beam_output in enumerate(recv_obj.beam_search_output):
-            header = headers[i]
-            if beam_output is None or header is None:
-                # A non-beam item of a mixed batch, or a row with no detokenize state.
+    # batch_decode takes scalar skip_special_tokens flags, so decode per
+    # request; batching all would apply request 0's flags to everyone.
+    for i, beam_output in enumerate(recv_obj.beam_search_output):
+        header = headers[i]
+        if beam_output is None or header is None:
+            # A non-beam item of a mixed batch, or a row with no detokenize state.
+            continue
+        if beam_output.packed is not None:
+            packed = beam_output.packed
+            if packed.num_beams <= 0:
+                packed.texts = []
                 continue
-            for beam in beam_output.sequences:
-                # A group's returned beams mix stop-finished and length-finished
-                # ones, so the leader's reason would trim the wrong ones.
-                trimmed_tokens = trim_matched_stop(
-                    beam.tokens,
-                    beam.finish_reason,
-                    header.no_stop_trim,
-                )
-                beam.text = tokenizer.decode(
-                    trimmed_tokens,
+            rows = (
+                np.frombuffer(packed.tokens_bytes, dtype="<i4")
+                .reshape(packed.num_beams, packed.seq_len)
+                .tolist()
+            )
+            if disable_batch_decode:
+                packed.texts = [
+                    tokenizer.decode(
+                        row,
+                        skip_special_tokens=header.skip_special_tokens,
+                        spaces_between_special_tokens=header.spaces_between_special_tokens,
+                    )
+                    for row in rows
+                ]
+            else:
+                packed.texts = tokenizer.batch_decode(
+                    rows,
                     skip_special_tokens=header.skip_special_tokens,
                     spaces_between_special_tokens=header.spaces_between_special_tokens,
                 )
-    else:
-        # batch_decode takes scalar skip_special_tokens flags, so decode per
-        # request; batching all would apply request 0's flags to everyone.
-        for i, beam_output in enumerate(recv_obj.beam_search_output):
-            header = headers[i]
-            if beam_output is None or header is None:
-                # A non-beam item of a mixed batch, or a row with no detokenize state.
-                continue
-            trimmed_tokens = [
-                trim_matched_stop(
-                    beam.tokens,
-                    beam.finish_reason,
-                    header.no_stop_trim,
+            continue
+
+        # A group's returned beams mix stop-finished and length-finished
+        # ones, so the leader's reason would trim the wrong ones.
+        trimmed_tokens = [
+            trim_matched_stop(
+                beam.tokens,
+                beam.finish_reason,
+                header.no_stop_trim,
+            )
+            for beam in beam_output.sequences
+        ]
+        if disable_batch_decode:
+            for beam, tokens in zip(beam_output.sequences, trimmed_tokens):
+                beam.text = tokenizer.decode(
+                    tokens,
+                    skip_special_tokens=header.skip_special_tokens,
+                    spaces_between_special_tokens=header.spaces_between_special_tokens,
                 )
-                for beam in beam_output.sequences
-            ]
+        else:
             beam_texts = tokenizer.batch_decode(
                 trimmed_tokens,
                 skip_special_tokens=header.skip_special_tokens,
@@ -163,10 +190,12 @@ def try_build_beam_search_out_dict(
         if recv_obj.beam_search_output and i < len(recv_obj.beam_search_output)
         else None
     )
-    has_beam_search = (
-        beam_search_output is not None
-        and hasattr(beam_search_output, "sequences")
-        and beam_search_output.sequences
+    has_beam_search = beam_search_output is not None and (
+        (
+            getattr(beam_search_output, "packed", None) is not None
+            and beam_search_output.packed.num_beams > 0
+        )
+        or bool(getattr(beam_search_output, "sequences", None))
     )
     if not has_beam_search or recv_obj.finished_reasons[i] is None:
         return None
@@ -180,8 +209,52 @@ def _build_beam_search_out_dict(
     recv_obj: Union[BatchStrOutput, BatchTokenIDOutput],
 ) -> dict:
     include_text = isinstance(recv_obj, BatchStrOutput)
-    beam_results = []
     total_completion_tokens = beam_completion_tokens(beam_search_output)
+    packed = getattr(beam_search_output, "packed", None)
+    if packed is not None:
+        k, seq_len = packed.num_beams, packed.seq_len
+        if k <= 0:
+            return {"beam_results": []}
+        tokens = (
+            np.frombuffer(packed.tokens_bytes, dtype="<i4").reshape(k, seq_len).tolist()
+        )
+        scores = np.frombuffer(packed.scores_bytes, dtype="<f8").tolist()
+        shared_fr = packed.finish_reason
+        first_meta = meta_info.copy()
+        first_meta["completion_tokens"] = total_completion_tokens
+        first_meta["finish_reason"] = shared_fr
+        first_meta["sequence_score"] = scores[0]
+        if include_text:
+            texts = packed.texts if packed.texts is not None else [""] * k
+            beam_results = [
+                {
+                    "output_ids": tokens[0],
+                    "text": texts[0] or "",
+                    "meta_info": first_meta,
+                },
+                *(
+                    {
+                        "output_ids": toks,
+                        "text": txt or "",
+                        "meta_info": {"finish_reason": shared_fr, "sequence_score": sc},
+                    }
+                    for toks, txt, sc in zip(tokens[1:], texts[1:], scores[1:])
+                ),
+            ]
+        else:
+            beam_results = [
+                {"output_ids": tokens[0], "meta_info": first_meta},
+                *(
+                    {
+                        "output_ids": toks,
+                        "meta_info": {"finish_reason": shared_fr, "sequence_score": sc},
+                    }
+                    for toks, sc in zip(tokens[1:], scores[1:])
+                ),
+            ]
+        return {"beam_results": beam_results}
+
+    beam_results = []
     for idx, beam_seq in enumerate(beam_search_output.sequences):
         beam_out_dict = {"output_ids": beam_seq.tokens.copy()}
         if include_text:
