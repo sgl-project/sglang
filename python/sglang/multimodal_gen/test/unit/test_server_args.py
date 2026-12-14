@@ -49,6 +49,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     FastH3PipelineConfig,
     MiniMaxH3PipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_vdn import (
+    VDNH3PipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
@@ -343,6 +346,9 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
             "/fake",
             "--allowed-media-domains",
             "Media.Example",
+            "--allowed-local-media-paths",
+            "/synthetic-media",
+            "--no-allow-local-media-files",
             "--allow-private-media-hosts",
             "--media-url-max-file-size-mb",
             "7",
@@ -361,7 +367,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
                 ServerArgs.from_cli_args(args, unknown_args)
                 self.assertEqual(
                     media_url_security_config(),
-                    (["media.example"], 7, 3.0, True, True),
+                    (["media.example"], 7, 3.0, False, True, ["/synthetic-media"]),
                 )
             finally:
                 configure_media_url_security()
@@ -1593,7 +1599,11 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             ),
             patch(
                 "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_component_sizes",
-                return_value=checkpoint_sizes,
+                (
+                    checkpoint_sizes
+                    if isinstance(checkpoint_sizes, Mock)
+                    else Mock(return_value=checkpoint_sizes)
+                ),
             ),
             patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.is_cpu",
@@ -2543,6 +2553,58 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertFalse(args.dit_cpu_offload)
         self.assertFalse(args.text_encoder_cpu_offload)
         self.assertEqual(set(self._residency(args).values()), {RESIDENT})
+
+    def test_auto_tier_preserves_explicit_encoder_placement(self):
+        for kwargs, expected in (
+            ({"text_encoder_cpu_offload": True}, COMPONENT_OFFLOAD),
+            (
+                {"component_residency": ["text_encoder=layerwise-offload"]},
+                LAYERWISE_OFFLOAD,
+            ),
+        ):
+            with self.subTest(kwargs=kwargs):
+                args = self._zimage_turbo(
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES, **kwargs
+                )
+                self.assertEqual(args.residency_mode("text_encoder"), expected)
+                self.assertEqual(args.residency_mode("vae"), RESIDENT)
+
+    def test_auto_tier_sizes_the_partition_the_pipeline_loads(self):
+        """MiniMax-H3 loads FL2VA unless a variant or subfolder picks another
+        partition, and reads its video VAE from source/: the sizer must see both,
+        or it sizes the repository root, over the Hub, on every start."""
+
+        def sizer_call(pipeline_config, **kwargs):
+            sizer = Mock(return_value=None)
+            self._from_dict_with_pipeline_config(
+                pipeline_config,
+                memory_gb=288,
+                available_memory_gb=280,
+                checkpoint_sizes=sizer,
+                kwargs={"performance_mode": "auto", **kwargs},
+            )
+            return sizer.call_args.kwargs
+
+        h3 = "MiniMaxAI/MiniMax-H3"
+        default = sizer_call(MiniMaxH3PipelineConfig(), model_path=h3)
+        self.assertEqual(default["subfolder"], "FL2VA")
+        select = default["select_vae_weight_files"]
+        self.assertEqual(
+            select("video_vae", []), ["video_vae/source/model.safetensors"]
+        )
+        self.assertEqual(
+            select("audio_vae", ["audio_vae/a.safetensors"]),
+            ["audio_vae/a.safetensors"],
+        )
+        for pipeline_config, kwargs, subfolder in (
+            (MiniMaxH3PipelineConfig(), {"model_variant": "ref2va"}, "Ref2VA"),
+            (MiniMaxH3PipelineConfig(), {"model_subfolder": "Ref2VA"}, "Ref2VA"),
+            # a derivative pipeline keeps its own default, not H3's FL2VA
+            (VDNH3PipelineConfig(), {"model_path": "openvdn/VDN-MiniMax-H3"}, None),
+        ):
+            with self.subTest(config=type(pipeline_config).__name__, **kwargs):
+                call = sizer_call(pipeline_config, **{"model_path": h3, **kwargs})
+                self.assertEqual(call["subfolder"], subfolder)
 
     def test_auto_tier_sizes_weights_in_their_serving_precision(self):
         # fits twice in 45 GiB at bf16; the fp32-stored bytes would not
@@ -5000,7 +5062,7 @@ class TestLayerwiseResidencyLifetime(unittest.TestCase):
             parser.parse_args(
                 ["--model-path", "/fake"]
             ).dit_layerwise_residency_lifetime,
-            "forward",
+            "stage",
         )
         with self.assertRaises(SystemExit):
             parser.parse_args(
@@ -5011,6 +5073,22 @@ class TestLayerwiseResidencyLifetime(unittest.TestCase):
                     "sometimes",
                 ]
             )
+
+    def test_forward_is_accepted_as_the_old_name_of_stage(self):
+        parser = FlexibleArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        parser.parse_args(
+            ["--model-path", "/fake", "--dit-layerwise-residency-lifetime", "forward"]
+        )
+        self.assertEqual(
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/data/my-model",
+                    "dit_layerwise_residency_lifetime": "forward",
+                }
+            ).dit_layerwise_residency_lifetime,
+            "stage",
+        )
 
     def test_python_api_rejects_an_unknown_lifetime(self):
         # argparse choices cover the CLI only; ServerArgs is also built directly.
@@ -5027,7 +5105,7 @@ class TestLayerwiseResidencyLifetime(unittest.TestCase):
         help_by_option = self._help_by_option()
         dit_help = help_by_option["--dit-layerwise-residency-lifetime"]
         for claim in (
-            "'forward' (default)",
+            "'stage' (default)",
             "'permanent'",
             "load time",
             "never released",
