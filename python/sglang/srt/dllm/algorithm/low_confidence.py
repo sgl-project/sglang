@@ -29,7 +29,7 @@ class LowConfidence(DllmAlgorithm):
                 or req.extend_end > len(req.origin_input_ids)
             ):
                 return None
-            block = req.get_fill_ids()[req.prefix_len :]
+            block = req.get_extend_ids()
             if len(block) != self.block_size or self.mask_id in block:
                 return None
             blocks.append(list(block))
