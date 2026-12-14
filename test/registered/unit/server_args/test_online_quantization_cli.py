@@ -313,7 +313,13 @@ class TestOnlineQuantizationServerArgsResolution(CustomTestCase):
         sa_nvfp4 = ServerArgs(model_path="dummy", online_quantization="nvfp4")
         with (
             patch("sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"),
-            override_platform(is_cuda=True, is_sm100=True),
+            override_platform(
+                is_cuda=True,
+                is_sm100=True,
+                is_npu=False,
+                is_xpu=False,
+                is_hip=False,
+            ),
         ):
             handle_missing_default_values(sa_nvfp4)
             handle_moe_kernel_config(sa_nvfp4)
@@ -324,7 +330,13 @@ class TestOnlineQuantizationServerArgsResolution(CustomTestCase):
         sa_mxfp8 = ServerArgs(model_path="dummy", online_quantization="mxfp8")
         with (
             patch("sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"),
-            override_platform(is_cuda=True, is_sm100=True),
+            override_platform(
+                is_cuda=True,
+                is_sm100=True,
+                is_npu=False,
+                is_xpu=False,
+                is_hip=False,
+            ),
         ):
             handle_missing_default_values(sa_mxfp8)
             handle_moe_kernel_config(sa_mxfp8)
@@ -383,7 +395,13 @@ class TestOnlineQuantizationServerArgsResolution(CustomTestCase):
                     "sglang.srt.arg_groups.serving_hook.get_device",
                     return_value="cuda",
                 ),
-                override_platform(is_cuda=True, is_sm100=True),
+                override_platform(
+                    is_cuda=True,
+                    is_sm100=True,
+                    is_npu=False,
+                    is_xpu=False,
+                    is_hip=False,
+                ),
                 self.assertLogs("sglang.srt.utils.log_utils", level="WARNING") as logs,
             ):
                 sa = prepare_server_args(
@@ -1921,12 +1939,22 @@ class TestModelConfigOnlineProvenanceAndContract(CustomTestCase):
                 online_quantization="mlx_q4",
                 speculative_draft_model_online_quantization="mlx_q8",
             )
-            with patch(
-                "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
+            with (
+                patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="cuda",
+                ),
+                patch.dict(
+                    QUANTIZATION_METHODS,
+                    {
+                        "mlx_q4": MlxQuantizationConfig,
+                        "mlx_q8": MlxQuantizationConfig,
+                    },
+                ),
             ):
                 handle_missing_default_values(sa_mlx)
-            mc_target = ModelConfig.from_server_args(sa_mlx, is_draft_model=False)
-            mc_draft = ModelConfig.from_server_args(sa_mlx, is_draft_model=True)
+                mc_target = ModelConfig.from_server_args(sa_mlx, is_draft_model=False)
+                mc_draft = ModelConfig.from_server_args(sa_mlx, is_draft_model=True)
 
             override = get_context().override_server_args(
                 model_path=bf16_dir,
