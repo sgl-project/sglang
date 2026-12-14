@@ -374,6 +374,11 @@ class TestImagePromptTokenization(CustomTestCase):
             image_token=IMAGE_TOKEN,
             image_token_regex=re.compile(re.escape(IMAGE_TOKEN) + "|<image>"),
         )
+        processor._sentinel_mm_tokens = processor.mm_tokens
+        processor._native_mm_tokens = SimpleNamespace(
+            image_token=IMAGE_TOKEN,
+            image_token_regex=re.compile(re.escape(IMAGE_TOKEN)),
+        )
         processor.io_executor = ThreadPoolExecutor(max_workers=1)
         return processor
 
@@ -479,6 +484,24 @@ class TestImagePromptTokenization(CustomTestCase):
         self.assertIsNot(encode_threads[0], loop_threads[0])
         self.assertEqual(encoded_during_image_work, [True])
         self.assertEqual(composed_prompts, [[7, 8, 9]])
+
+    def test_caller_image_text_is_not_an_image_slot_next_to_a_native_one(self):
+        """A chat prompt renders the native placeholder for each image, so an <image>
+        the caller wrote (code, docs) must stay text: counted as a slot, the request
+        failed with more image placeholders than images."""
+        processor = self._make(lambda text: [7])
+        prompt = f"Note: <image> is a tag. {IMAGE_TOKEN} What is this?"
+        self.assertEqual(
+            processor._normalize_prompt_for_fast_path(prompt, expected_image_count=1),
+            prompt,
+        )
+        # /generate prompts without a native placeholder still use the sentinel.
+        self.assertEqual(
+            processor._normalize_prompt_for_fast_path(
+                "look <image>", expected_image_count=1
+            ),
+            f"look {IMAGE_TOKEN}",
+        )
 
 
 if __name__ == "__main__":
