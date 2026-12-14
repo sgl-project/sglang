@@ -17,6 +17,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     VIDEO_MAX_PIXELS,
     VIDEO_MIN_PIXELS,
     VIDEO_TOTAL_PIXELS,
+    normalize_qwen_chat_messages,
     preprocess_video_sync,
     qwen3_vl_video_gpu_chunk_frames,
     qwen3_vl_video_gpu_chunks,
@@ -75,6 +76,9 @@ class QwenTokenSpaceServingSpec(TokenSpaceServingSpec):
         if hf_config.model_type == "qwen3_omni_moe":
             # Legacy Omni sits outside the Qwen tuning branch and keeps the default.
             self.auto_mm_io_worker_num = TokenSpaceServingSpec.auto_mm_io_worker_num
+
+    def normalize_chat_messages(self, processor, messages, template_kwargs):
+        return normalize_qwen_chat_messages(processor, messages, template_kwargs)
 
     def build_mm_tokens(self, processor):
         # Serving-only: the trainer imports this module without the serving base.
