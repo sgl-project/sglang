@@ -151,7 +151,7 @@ class LoRAAdapter(nn.Module):
 
         # Get normalized target modules for filtering
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
+            self.config.target_modules, base_model=self.base_model
         )
         for name, loaded_weight in loader._get_weights_iterator(
             DefaultModelLoader.Source(
@@ -164,7 +164,7 @@ class LoRAAdapter(nn.Module):
 
     def initialize_weights_from_tensors(self, tensors: Dict[str, torch.Tensor]):
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
+            self.config.target_modules, base_model=self.base_model
         )
         for name, tensor in tensors.items():
             self._process_weight(name, tensor, normalized_target_modules)
@@ -285,6 +285,10 @@ class LoRAAdapter(nn.Module):
             if "qkv_proj" in weight_name:
                 target_module.add("qkv_proj")
         if len(target_module) == 0:
+            return
+        # Standalone q_proj models (e.g. Mistral Large 4 MLA without q_lora_rank)
+        # have no k_proj/v_proj to fuse into qkv_proj.
+        if target_module == {"q_proj"}:
             return
 
         for weight_name in weight_names:

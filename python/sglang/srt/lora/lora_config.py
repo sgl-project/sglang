@@ -15,7 +15,8 @@
 import json
 import logging
 import os
-from typing import Dict, Iterable, Optional, Union
+import re
+from typing import Dict, Iterable, Optional, Tuple, Union
 
 from huggingface_hub import snapshot_download
 
@@ -112,8 +113,81 @@ class LoRAConfig:
 PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
 
 
+def _model_has_standalone_targets(base_model) -> Tuple[bool, bool]:
+    """Return ``(has_standalone_q_proj, has_standalone_kv_a)`` by checking the model."""
+    if base_model is None:
+        return False, False
+    has_q_proj = has_qkv_proj = False
+    has_kv_a = has_fused_qkv_a = False
+    should_apply = getattr(base_model, "should_apply_lora", None)
+    for name, _ in base_model.named_modules():
+        if should_apply is not None and not should_apply(name):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        if leaf == "q_proj":
+            has_q_proj = True
+        elif leaf == "qkv_proj":
+            has_qkv_proj = True
+        elif leaf == "kv_a_proj_with_mqa":
+            has_kv_a = True
+        elif leaf == "fused_qkv_a_proj_with_mqa":
+            has_fused_qkv_a = True
+    return (has_q_proj and not has_qkv_proj), (has_kv_a and not has_fused_qkv_a)
+
+
+def resolve_regex_target_modules(
+    pattern: str, base_model
+) -> Tuple[set[str], bool]:
+    """Match a PEFT regex ``target_modules`` string against ``base_model``.
+
+    Returns ``(normalized_target_modules, targets_routed_moe)``.
+    """
+    from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from sglang.srt.lora.layers import unwrap_lora_layer
+
+    regex = re.compile(pattern)
+    should_apply = getattr(base_model, "should_apply_lora", None)
+    matched_raw: set[str] = set()
+    targets_routed_moe = False
+
+    def _matches(mod_name: str) -> bool:
+        if regex.fullmatch(mod_name) is not None or regex.search(mod_name) is not None:
+            return True
+        if mod_name.startswith("language_model."):
+            stripped = mod_name[len("language_model.") :]
+            if regex.fullmatch(stripped) is not None or regex.search(stripped) is not None:
+                return True
+        return False
+
+    for name, module in base_model.named_modules():
+        if should_apply is not None and not should_apply(name):
+            continue
+        unwrapped = unwrap_lora_layer(module)
+        if isinstance(unwrapped, FusedMoE):
+            for proj in ("gate_proj", "up_proj", "down_proj", "gate_up_proj"):
+                if _matches(f"{name}.0.{proj}") or _matches(f"{name}.{proj}"):
+                    targets_routed_moe = True
+                    matched_raw.add(proj)
+            continue
+        if not isinstance(unwrapped, LinearBase):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        if _matches(name):
+            matched_raw.add(".".join(name.split(".")[-2:]) if ".".join(name.split(".")[-2:]) in PRESERVED_LORA_TARGET_NAMES else leaf)
+        elif leaf == "gate_up_proj":
+            prefix = name.rsplit(".", 1)[0]
+            for virtual in ("gate_proj", "up_proj"):
+                if _matches(f"{prefix}.{virtual}"):
+                    matched_raw.add(virtual)
+
+    return get_normalized_target_modules(matched_raw, base_model=base_model), targets_routed_moe
+
+
 def get_normalized_target_modules(
     target_modules: Union[str, Iterable[str]],
+    *,
+    base_model=None,
 ) -> set[str]:
     """
     Mapping a list of target module name to names of the normalized LoRA weights.
@@ -123,21 +197,25 @@ def get_normalized_target_modules(
     maps only to the MLP/MoE gate_up_proj.
 
     Also handles PEFT shorthand strings like "all-linear" or "all" by returning
-    {"all"} as a sentinel value.  Callers that need a concrete module set
-    should use :func:`auto_detect_lora_target_modules` to resolve the shorthand
-    against the loaded base model.
+    {"all"} as a sentinel value, and PEFT regex strings when ``base_model`` is
+    provided.
     """
     # Handle PEFT shorthand strings — return {"all"} as sentinel.
     # Callers can resolve to concrete names via auto_detect_lora_target_modules().
     if isinstance(target_modules, str):
-        if target_modules not in ["all", "all-linear"]:
-            raise ValueError(
-                "Only 'all' or 'all-linear' can be used as the string for target module"
-            )
-        return {"all"}
+        if target_modules in ["all", "all-linear"]:
+            return {"all"}
+        if base_model is not None:
+            resolved, _ = resolve_regex_target_modules(target_modules, base_model)
+            if resolved:
+                return resolved
+        raise ValueError(
+            "Only 'all' or 'all-linear' can be used as the string for target module"
+        )
 
+    standalone_q, standalone_kv_a = _model_has_standalone_targets(base_model)
     params_mapping = {
-        "q_proj": "qkv_proj",
+        "q_proj": "q_proj" if standalone_q else "qkv_proj",
         "k_proj": "qkv_proj",
         "v_proj": "qkv_proj",
         "gate_proj": "gate_up_proj",
@@ -151,7 +229,9 @@ def get_normalized_target_modules(
         "output": "lm_head",
         "unembed_tokens": "lm_head",
         "q_a_proj": "fused_qkv_a_proj_with_mqa",
-        "kv_a_proj_with_mqa": "fused_qkv_a_proj_with_mqa",
+        "kv_a_proj_with_mqa": (
+            "kv_a_proj_with_mqa" if standalone_kv_a else "fused_qkv_a_proj_with_mqa"
+        ),
         # DSA indexer projections are qualified with their parent module name
         # because the bare leaf names collide with unrelated modules in other
         # models (e.g. DeepSeek-V4 attention `wq_b`, Pixtral vision `wk`).

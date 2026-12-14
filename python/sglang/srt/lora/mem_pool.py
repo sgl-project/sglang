@@ -258,7 +258,9 @@ class LoRAMemoryPool:
                 return False
             if config.lora_added_tokens_size > self.lora_added_tokens_size:
                 return False
-            target_module_names = get_normalized_target_modules(config.target_modules)
+            target_module_names = get_normalized_target_modules(
+                config.target_modules, base_model=self.base_model
+            )
             if "all" in target_module_names:
                 return True
             return target_module_names.issubset(self.target_modules)
@@ -613,7 +615,8 @@ class LoRAMemoryPool:
         self._num_experts_local: int = self._get_num_local_experts(base_model)
         dense_layer_ids = {
             name: self._get_dense_module_layer_ids(base_model, name)
-            for name in self.target_modules & {"gate_up_proj", "down_proj"}
+            for name in self.target_modules
+            & {"gate_up_proj", "down_proj", "kv_a_proj_with_mqa"}
         }
 
         def alloc_per_layer(
@@ -649,7 +652,12 @@ class LoRAMemoryPool:
                 hasattr(cfg, "shared_expert_intermediate_size")
                 and cfg.shared_expert_intermediate_size > 0
             ) or (getattr(cfg, "n_shared_experts", 0) or 0) > 0
+            from sglang.srt.lora.layers import FusedMoEWithLoRA
+
             has_moe = self._has_moe_module(base_model)
+            has_wrapped_moe = any(
+                isinstance(m, FusedMoEWithLoRA) for m in base_model.modules()
+            )
 
             # Shape functions automatically handle both 3D (standard) and 4D (MoE)
             target_modules = target_modules - set(EMBEDDING_NAMES)
@@ -666,9 +674,10 @@ class LoRAMemoryPool:
                             module_name, get_lora_shape_fn, layer_ids
                         )
 
-                    # MoE expert version (4D)
-                    moe_key = f"{module_name}_moe"
-                    buffer[moe_key] = alloc_per_layer(moe_key, get_lora_shape_fn)
+                    # MoE expert version (4D): only allocate when routed experts are wrapped.
+                    if has_wrapped_moe:
+                        moe_key = f"{module_name}_moe"
+                        buffer[moe_key] = alloc_per_layer(moe_key, get_lora_shape_fn)
 
                     # Shared-expert MoE version (4D, separate sink namespace).
                     if self._has_shared_fused_moe(base_model):
@@ -676,6 +685,11 @@ class LoRAMemoryPool:
                         buffer[shared_moe_key] = alloc_per_layer(
                             shared_moe_key, get_lora_shape_fn
                         )
+                elif module_name in dense_layer_ids:
+                    # Layer-sparse modules (e.g. ML4 kv_a_proj_with_mqa skipped on KV-sharing consumers).
+                    buffer[module_name] = alloc_per_layer(
+                        module_name, get_lora_shape_fn, dense_layer_ids[module_name]
+                    )
                 else:
                     # Standard allocation for unambiguous modules
                     buffer[module_name] = alloc_per_layer(

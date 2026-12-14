@@ -244,6 +244,20 @@ def get_default_hidden_dim(
             if moe_inter is not None and n_shared is not None:
                 inter = moe_inter * n_shared
         return inter, config.hidden_size
+    elif module_name == "q_proj":
+        qk_nope = getattr(config, "qk_nope_head_dim", None)
+        qk_rope = getattr(config, "qk_rope_head_dim", None)
+        qk_dim = (qk_nope + qk_rope) if (qk_nope is not None and qk_rope is not None) else head_dim
+        return config.hidden_size, config.num_attention_heads * qk_dim
+    elif module_name == "kv_a_proj_with_mqa":
+        nope_flags = getattr(config, "nope_layer_flags", None)
+        if nope_flags is not None:
+            is_nope = bool(nope_flags[layer_idx])
+        else:
+            no_rope_layers = getattr(config, "no_rope_layers", None)
+            is_nope = (not bool(no_rope_layers[layer_idx])) if no_rope_layers is not None else False
+        out_dim = config.kv_lora_rank if is_nope else config.kv_lora_rank + config.qk_rope_head_dim
+        return config.hidden_size, out_dim
     elif module_name == "fused_qkv_a_proj_with_mqa":
         q_lora_rank = getattr(config, "q_lora_rank", None) or 0
         kv_lora_rank = config.kv_lora_rank
@@ -259,9 +273,20 @@ def get_default_hidden_dim(
             * (config.qk_nope_head_dim + config.qk_rope_head_dim),
         )
     elif module_name == "kv_b_proj":
+        nope_flags = getattr(config, "nope_layer_flags", None)
+        if nope_flags is not None:
+            is_nope = bool(nope_flags[layer_idx])
+        else:
+            no_rope_layers = getattr(config, "no_rope_layers", None)
+            is_nope = (not bool(no_rope_layers[layer_idx])) if no_rope_layers is not None else False
+        qk_nope = (
+            config.qk_nope_head_dim + config.qk_rope_head_dim
+            if is_nope
+            else config.qk_nope_head_dim
+        )
         return (
             config.kv_lora_rank,
-            config.num_attention_heads * (config.qk_nope_head_dim + config.v_head_dim),
+            config.num_attention_heads * (qk_nope + config.v_head_dim),
         )
     elif module_name in DSA_INDEXER_LORA_NAMES:
         from sglang.srt.configs.model_config import (
@@ -356,6 +381,7 @@ DSA_INDEXER_LORA_NAMES = frozenset(
     {"indexer.wq_b", "indexer.wk", "indexer.weights_proj"}
 )
 REPLICATED_LINEAR_LORA_NAMES = [
+    "kv_a_proj_with_mqa",
     "fused_qkv_a_proj_with_mqa",
     "fc1_latent_proj",
     "fc2_latent_proj",
@@ -368,6 +394,7 @@ REPLICATED_LINEAR_LORA_NAMES = [
 # qwen3_5.py take tp_size/tp_rank from attn_tp when dp attention is enabled).
 ATTN_TP_LORA_MODULE_NAMES = frozenset(
     {
+        "q_proj",
         "qkv_proj",
         "qkvr",
         "q_b_proj",
@@ -385,6 +412,7 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
 # (i.e. get_hidden_dim, init_buffers, and init_lora_modules can handle them).
 _KNOWN_LORA_TARGET_MODULES = frozenset(
     {
+        "q_proj",
         "qkv_proj",
         "qkvr",
         "o_proj",
@@ -399,6 +427,7 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "fc2_latent_proj",
         "embed_tokens",
         "lm_head",
+        "kv_a_proj_with_mqa",
         "fused_qkv_a_proj_with_mqa",
         "q_b_proj",
         "kv_b_proj",
@@ -427,7 +456,10 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
     dsa_indexer_leaf_names = {
         target_name.split(".")[-1] for target_name in DSA_INDEXER_LORA_NAMES
     }
+    should_apply_lora = getattr(model, "should_apply_lora", None)
     for name, module in model.named_modules():
+        if should_apply_lora is not None and not should_apply_lora(name):
+            continue
         if isinstance(module, FusedMoE):
             raw_names.add("gate_up_proj")
             raw_names.add("down_proj")
@@ -451,7 +483,7 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
             else:
                 raw_names.add(leaf_name)
 
-    normalized = get_normalized_target_modules(raw_names)
+    normalized = get_normalized_target_modules(raw_names, base_model=model)
     result = normalized & _KNOWN_LORA_TARGET_MODULES
 
     # Allow models to declare additional LoRA-compatible modules that

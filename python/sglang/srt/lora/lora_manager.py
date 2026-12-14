@@ -34,7 +34,11 @@ from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.backend.lora_registry import get_backend_from_name
 from sglang.srt.lora.layers import BaseLayerWithLoRA, FusedMoEWithLoRA, get_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
+from sglang.srt.lora.lora_config import (
+    LoRAConfig,
+    get_normalized_target_modules,
+    resolve_regex_target_modules,
+)
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import (
@@ -782,6 +786,7 @@ class LoRAManager:
         )
         self._validate_replicated_q_targets(self.target_modules)
 
+        self.target_routed_moe: bool = True
         if self._experts_shared_outer_override is not None:
             self.experts_shared_outer_loras = self._experts_shared_outer_override
         else:
@@ -791,6 +796,35 @@ class LoRAManager:
                 "Shared outer LoRA mode enabled: gate_up lora_A and "
                 "down lora_B will be shared across experts (expert_dim=1)."
             )
+        if self.loras and not (
+            self.moe_lora_runner_backend is not None
+            and self.moe_lora_runner_backend.is_lora()
+        ):
+            self.target_routed_moe = self._detect_routed_moe_loras()
+            if not self.target_routed_moe:
+                logger.info(
+                    "No loaded LoRA adapter targets routed MoE experts; "
+                    "preserving native FusedMoE execution."
+                )
+        elif (
+            not self.loras
+            and isinstance(target_modules, str)
+            and target_modules not in ("all", "all-linear")
+            and not (
+                self.moe_lora_runner_backend is not None
+                and self.moe_lora_runner_backend.is_lora()
+            )
+        ):
+            _, matched_routed_moe = resolve_regex_target_modules(
+                target_modules, self.base_model
+            )
+            self.target_routed_moe = matched_routed_moe
+            if not self.target_routed_moe:
+                logger.info(
+                    "Regex target_modules '%s' does not match routed MoE experts; "
+                    "preserving native FusedMoE execution.",
+                    target_modules,
+                )
 
         self.init_lora_modules()
         self.init_memory_pool()
@@ -816,6 +850,17 @@ class LoRAManager:
                     raise RuntimeError(
                         f"Failed to load LoRA adapter {lora_ref.lora_name}: {result.error_message}"
                     )
+
+    def _detect_routed_moe_loras(self) -> bool:
+        """Return True iff at least one loaded adapter contains routed MoE expert weights."""
+        for adapter in self.loras.values():
+            for layer in adapter.layers:
+                for name, weight in layer.weights.items():
+                    if weight.dim() == 3 and "shared_experts." not in name:
+                        return True
+                    if re.search(r"(?:^|\.)experts\.", name) and "shared_experts." not in name:
+                        return True
+        return False
 
     def _detect_shared_outer_loras(self) -> bool:
         """Auto-detect shared outer LoRA format from loaded adapter weights.
@@ -870,12 +915,14 @@ class LoRAManager:
             )
             target_modules = self.target_modules
         elif target_modules:
-            self.target_modules = get_normalized_target_modules(target_modules)
+            self.target_modules = get_normalized_target_modules(
+                target_modules, base_model=self.base_model
+            )
         else:
             self.target_modules = set()
 
         for lora_id, config in self.configs.items():
-            # Handle PEFT shorthand strings like "all-linear" or "all".
+            # Handle PEFT shorthand strings ("all-linear", "all") and regex strings.
             if isinstance(config.target_modules, str):
                 if config.target_modules in ("all-linear", "all"):
                     if target_modules is not None:
@@ -898,12 +945,29 @@ class LoRAManager:
                         self.target_modules.update(adapter_target_modules)
                         continue
                 else:
-                    raise ValueError(
-                        f"SGLang does not recognize target_modules="
-                        f"'{config.target_modules}'. Please use a list of module "
-                        "name suffixes in the adapter's PEFT config, or explicitly "
-                        "specify --lora-target-modules during server startup."
+                    adapter_target_modules, _ = resolve_regex_target_modules(
+                        config.target_modules, self.base_model
                     )
+                    if not adapter_target_modules:
+                        raise ValueError(
+                            f"SGLang does not recognize target_modules="
+                            f"'{config.target_modules}' (matched no modules on base model). "
+                            "Please use a list of module name suffixes in the adapter's PEFT "
+                            "config, or explicitly specify --lora-target-modules during server startup."
+                        )
+                    if target_modules is not None:
+                        if not adapter_target_modules.issubset(self.target_modules):
+                            unsupported_modules = (
+                                adapter_target_modules - self.target_modules
+                            )
+                            lora_name = self.lora_refs[lora_id].lora_name
+                            raise ValueError(
+                                f"LoRA adapter '{lora_name}' contains target modules {sorted(unsupported_modules)} "
+                                f"that are not included in the specified --lora-target-modules {sorted(self.target_modules)}."
+                            )
+                    else:
+                        self.target_modules.update(adapter_target_modules)
+                    continue
 
             if not isinstance(config.target_modules, list):
                 raise ValueError(
@@ -914,7 +978,7 @@ class LoRAManager:
                 )
 
             adapter_target_modules = get_normalized_target_modules(
-                config.target_modules
+                config.target_modules, base_model=self.base_model
             )
 
             if target_modules is not None:
@@ -1230,8 +1294,10 @@ class LoRAManager:
                 )
                 continue
 
-            if isinstance(module, (FusedMoE, InklingBatchDenseMLP)) and all(
-                x in self.target_modules for x in ["gate_up_proj", "down_proj"]
+            if (
+                getattr(self, "target_routed_moe", True)
+                and isinstance(module, (FusedMoE, InklingBatchDenseMLP))
+                and all(x in self.target_modules for x in ["gate_up_proj", "down_proj"])
             ):
                 layer_id = get_layer_id(module_name)
                 if layer_id is None:

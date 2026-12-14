@@ -85,6 +85,9 @@ def _fused_moe_text_config(hf_config):
 
 
 class PixtralForConditionalGeneration(nn.Module):
+    def should_apply_lora(self, module_name: str) -> bool:
+        return module_name.startswith("language_model.")
+
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         if getattr(hf_config.text_config, "model_type", "") == "mistral_large_4":

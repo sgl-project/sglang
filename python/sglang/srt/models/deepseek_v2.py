@@ -387,12 +387,14 @@ class DeepseekV2MLP(nn.Module):
 
     @cached_property
     def _can_fuse_silu_fp8_down(self) -> bool:
+        from sglang.srt.lora.layers import BaseLayerWithLoRA
+
         if (
             not self._enable_silu_fp8_down_fusion
             or not _is_cuda
             or self.swiglu_limit is not None
-            or get_lora().enable_lora
-            or get_lora().lora_paths
+            or isinstance(self.gate_up_proj, BaseLayerWithLoRA)
+            or isinstance(self.down_proj, BaseLayerWithLoRA)
             or get_exec().deterministic.enable_deterministic_inference
         ):
             return False
