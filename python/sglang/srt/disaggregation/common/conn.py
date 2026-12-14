@@ -62,8 +62,10 @@ from sglang.srt.disaggregation.common.messages import (
     StagingRsp,
     Watermark,
     WireChunkReady,
+    WireError,
     WireStagingReq,
     WireStagingRsp,
+    WireTransfer,
     WireWatermark,
 )
 from sglang.srt.disaggregation.common.negotiation import (
@@ -265,6 +267,9 @@ class CommonKVManager(BaseKVManager):
     # Prefill only: the version each decode rank (host, port) last spoke, which
     # replies to it use. Created on first use.
     _peer_wire_versions: Optional[Dict[Tuple[str, int], WireVersion]] = None
+    # Set by a backend's teardown to end its control-message loops; a backend
+    # without teardown never flips it.
+    _stopped: bool = False
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
@@ -980,6 +985,62 @@ class CommonKVManager(BaseKVManager):
         except ValueError as e:
             logger.error("Dropping a PD control message: %s", e)
             return None
+
+    def _serve_control_messages(self, recv, parse, handle) -> None:
+        """Parse and handle each control message until teardown."""
+        while not self._stopped:
+            msg = recv()
+            if msg is None:
+                continue
+            try:
+                parsed = parse(msg)
+            except ValueError as e:
+                # WireError, msgspec.DecodeError, and the UnicodeDecodeError
+                # msgspec before 0.23 raises for a str field that is not
+                # UTF-8. Only the parse is guarded, so a handler's own
+                # ValueError still surfaces.
+                logger.error("Dropping a PD control message: %s", e)
+                continue
+            if parsed is None:
+                continue
+            try:
+                handle(parsed)
+            except WireError as e:
+                logger.error("Dropping a PD control message: %s", e)
+
+    def drop_from_unregistered(self, body) -> None:
+        """Drops an hv1 message from a decode rank this prefill has no REGISTER
+        from; a TRANSFER also fails its room, which no transfer can serve."""
+        if not isinstance(body, WireTransfer):
+            logger.warning(
+                "Dropping %s from unregistered decode rank %s:%s",
+                type(body).__name__,
+                body.host,
+                body.port,
+            )
+            return
+        room = body.room
+        reason = f"Prefill has no registration from decode rank {body.host}:{body.port}"
+        logger.error("Failing room %s: %s", room, reason)
+        target = (body.host, body.port)
+        targets = self._room_notify_targets(room)
+        if target not in targets:
+            targets.append(target)
+        if (
+            self.conclude_failure(
+                bootstrap_room=room,
+                failure_reason=reason,
+                targets=targets,
+            )
+            is None
+        ):
+            self.transfer_infos.pop(room, None)
+            self.send_kv_status_message(
+                targets=targets,
+                bootstrap_room=room,
+                status=KVPoll.Failed,
+                failure_reason=reason,
+            )
 
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         """This rank's REGISTER in ``version``; legacy-only backends ignore it."""
@@ -1754,10 +1815,10 @@ class CommonKVManager(BaseKVManager):
         ``AbortReq``.
         """
         with kv_receiver._lifecycle_lock:
-            if self.defer_decode_allocation and (
-                not kv_receiver._owns_bootstrap_room
-                or kv_receiver.conclude_state == KVPoll.Success
+            if (
+                kv_receiver.conclude_state == KVPoll.Success
                 or self.request_status.get(kv_receiver.bootstrap_room) == KVPoll.Success
+                or not kv_receiver._owns_bootstrap_room
             ):
                 # The HTTP response can arrive after KV transfer has succeeded.
                 # Serialize errors with polling/retirement so an old callback
@@ -1970,8 +2031,9 @@ class CommonKVManager(BaseKVManager):
                 "the same speculative algorithm and draft KV layout."
             )
 
-        # Every send path rejects head-sharded MXFP8 block scales across
-        # attention TP sizes, so each request would fail at its first transfer.
+        # Every send path rejects head-sharded KV block scales (MXFP8, FP4)
+        # across attention TP sizes, so each request would fail at its first
+        # transfer.
         if (
             info.attn_tp_size != self.attn_tp_size
             and not self.is_mla_backend
@@ -1985,7 +2047,7 @@ class CommonKVManager(BaseKVManager):
             if block_scale_states:
                 raise RuntimeError(
                     "PD Disaggregation does NOT support different attention TP "
-                    "sizes with MXFP8 KV cache: prefill attn_tp_size="
+                    "sizes with a block-scaled (MXFP8/FP4) KV cache: prefill attn_tp_size="
                     f"{info.attn_tp_size}, decode attn_tp_size={self.attn_tp_size}, "
                     f"state types {[st.value for st in block_scale_states]}."
                 )
@@ -2301,9 +2363,18 @@ class CommonKVManager(BaseKVManager):
             sock.send_multipart(parts)
 
     def get_mha_kv_ptrs_with_pp(
-        self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int]
+        self,
+        src_kv_ptrs: List[int],
+        dst_kv_ptrs: List[int],
+        state_type: Optional[StateType] = None,
     ) -> Tuple[List[int], List[int], List[int], List[int], int]:
-        start_layer = self.kv_args.prefill_start_layer
+        # Sliding-window state lists the window layers only, counted on their own.
+        swa_list = state_type in (StateType.SWA, StateType.BLOCK_SCALE_SWA)
+        start_layer = (
+            self.kv_args.prefill_swa_start_layer
+            if swa_list
+            else self.kv_args.prefill_start_layer
+        )
         num_kv_layers = len(src_kv_ptrs) // 2
         end_layer = start_layer + num_kv_layers
         dst_num_total_layers = len(dst_kv_ptrs) // 2
@@ -2312,23 +2383,26 @@ class CommonKVManager(BaseKVManager):
         if num_kv_layers == dst_num_total_layers:
             dst_k_ptrs = dst_kv_ptrs[:dst_num_total_layers]
             dst_v_ptrs = dst_kv_ptrs[dst_num_total_layers:]
-        elif (
-            num_kv_layers < dst_num_total_layers
-            and dst_num_total_layers % num_kv_layers != 0
-        ):
-            # Case: Decode has draft model KV while Prefill is deployed without speculative decoding
-            # dst_kv_ptrs layout: [K_main..., V_main..., draft_K..., draft_V...]
-            multiplier_ratio = dst_num_total_layers // num_kv_layers
+        else:
+            # Decode pp size should be equal to prefill pp size or 1. At 1 its layout is
+            # [K_main..., V_main..., draft_K..., draft_V...]: V_main starts after the
+            # model's layers, which a PP stage cannot count from its own entries.
+            if self.pp_size == 1:
+                num_main_layers = num_kv_layers
+            else:
+                # Each list of an SWA hybrid holds one kind of layer, fewer than
+                # the model has: V_main starts after the model's layers of it.
+                num_main_layers = (
+                    self.kv_args.hidden_swa_kv_layers
+                    if swa_list
+                    else self.kv_args.hidden_full_kv_layers
+                )
+                if num_main_layers is None:
+                    num_main_layers = self.kv_args.hidden_kv_layers
+            v_ptr_offset = min(num_main_layers, dst_num_total_layers)
             dst_k_ptrs = dst_kv_ptrs[start_layer:end_layer]
-            v_ptr_offset = num_kv_layers * multiplier_ratio
             dst_v_ptrs = dst_kv_ptrs[
                 v_ptr_offset + start_layer : v_ptr_offset + end_layer
-            ]
-        else:
-            # Decode pp size should be equal to prefill pp size or 1
-            dst_k_ptrs = dst_kv_ptrs[start_layer:end_layer]
-            dst_v_ptrs = dst_kv_ptrs[
-                dst_num_total_layers + start_layer : dst_num_total_layers + end_layer
             ]
         layers_current_pp_stage = len(src_k_ptrs)
         return src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage
@@ -2344,8 +2418,8 @@ class CommonKVManager(BaseKVManager):
         dst_attn_tp_size: int,
         dst_tp_rank: int,
     ) -> List[Tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], int]]:
-        # SWA state has no layer ids and its pool starts every PP stage at layer
-        # 0, so a prefill stage's entries cannot be paired with the decode layers.
+        # The pairing below places both lists by the KV list's stage offset, which
+        # misplaces sliding-window state, and no PP prefill has run this path.
         if self.pp_size > 1:
             raise RuntimeError(
                 "PD Disaggregation does NOT support PD different TP sizes for "
@@ -3152,7 +3226,6 @@ class CommonKVReceiver(BaseKVReceiver):
     prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
-    _lifecycle_lock = nullcontext()
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3169,8 +3242,8 @@ class CommonKVReceiver(BaseKVReceiver):
         self.bootstrap_room = bootstrap_room
         self.bootstrap_addr = bootstrap_addr
         self.kv_mgr = mgr
-        if mgr.defer_decode_allocation:
-            self._lifecycle_lock = threading.RLock()
+        # Serializes the rebootstrap error callback with poll() and clear().
+        self._lifecycle_lock = threading.RLock()
         self.conclude_state: Optional[KVPoll] = None
         self.require_staging: bool = False
         # Filled by send_metadata; staging cleanup can run before it under overlap.
@@ -4110,7 +4183,12 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             self._runner = web.AppRunner(self.app, access_log=access_log)
             self._loop.run_until_complete(self._runner.setup())
 
-            site = web.TCPSite(self._runner, host=self.host, port=self.port)
+            site = web.TCPSite(
+                self._runner,
+                host=self.host,
+                port=self.port,
+                backlog=envs.SGLANG_DISAGGREGATION_BOOTSTRAP_LISTEN_BACKLOG.get(),
+            )
             self._loop.run_until_complete(site.start())
             logger.info(
                 f"CommonKVBootstrapServer started successfully on {self.host}:{self.port}"

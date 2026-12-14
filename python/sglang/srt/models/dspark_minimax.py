@@ -165,8 +165,12 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
             next_token_logits=None, hidden_states=hidden_states
         )
 
+    @property
+    def target_hidden_width(self) -> int:
+        return int(self.fc.input_size)
+
     def project_target_hidden(self, target_hidden):
-        if target_hidden.shape[-1] != self.fc.input_size:
+        if target_hidden.shape[-1] != self.target_hidden_width:
             raise ValueError(
                 "DSpark target hidden features do not match checkpoint projection"
             )
