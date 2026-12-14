@@ -1834,6 +1834,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             q_stride=q_stride,
             q_mode=q_mode,
             skip_page_table=unified or ring,
+            **(
+                {"page_parallel": True}
+                if envs.SGLANG_OPT_TRTLLM_MHA_META_PAGE_PARALLEL.get()
+                else {}
+            ),
         )
         if ring:
             self._fill_ring_page_table(req_pool_indices, metadata.page_table)

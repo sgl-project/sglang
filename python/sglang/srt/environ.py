@@ -1756,6 +1756,11 @@ class Envs:
     # a call is uncovered (falls back, or raises under
     # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT).
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS = EnvBool(False)
+    # CUDA-graph metadata update (update_trtllm_mha_graph_metadata): rebuild each
+    # row's page table with one program per 512-page chunk instead of one program
+    # looping over the row (identical values; at batch 1 and 100K+ contexts the
+    # serial loop of dependent gathers costs tens of us per graph replay).
+    SGLANG_OPT_TRTLLM_MHA_META_PAGE_PARALLEL = EnvBool(False)
     # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
     # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,
