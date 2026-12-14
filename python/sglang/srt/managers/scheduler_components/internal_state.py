@@ -17,7 +17,13 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
-from sglang.srt.runtime_context import get_context, get_exec, get_flags, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_flags,
+    get_lora,
+    get_parallel,
+)
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
@@ -62,6 +68,7 @@ class SchedulerInternalStateController:
             self._add_disaggregation,
             self._add_elastic_ep,
             self._add_speculative,
+            self._add_lora,
             self._add_step_times,
             self._add_rust_server,
             self._add_env_vars,
@@ -161,6 +168,15 @@ class SchedulerInternalStateController:
             sparse_verify_ct = draft_worker.sparse_verify_ct
             if sparse_verify_ct is not None:
                 state["dflash_sparse_verify_ct"] = sparse_verify_ct
+
+    def _add_lora(self, state: Dict[str, Any]) -> None:
+        if not get_lora().enable_lora:
+            return
+        lora_manager = self.scheduler.tp_worker.model_runner.lora_manager
+        state["loaded_lora_ids"] = {
+            lora_ref.lora_name: lora_id
+            for lora_id, lora_ref in lora_manager.lora_refs.items()
+        }
 
     def _add_step_times(self, state: Dict[str, Any]) -> None:
         if self.record_step_time:
