@@ -30,11 +30,9 @@ from sglang.srt.disaggregation.mooncake.conn import (
 )
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.nixl.conn import (
-    KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
-)
-from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
 )
+from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.runtime_context import get_context
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
@@ -149,12 +147,10 @@ class TestReceiverControlMessages(CustomTestCase):
         if stub is not None:
             stub.start()
             cls.addClassCleanup(stub.stop)
-        from sglang.srt.disaggregation.mori.conn import (
-            KVArgsRegisterInfo,
-            MoriKVManager,
-        )
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+        from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
 
-        cls.mori_registration_type = KVArgsRegisterInfo
+        cls.mori_legacy = mori_legacy
         cls.backends = {
             "mooncake": MooncakeKVManager,
             "nixl": NixlKVManager,
@@ -220,12 +216,9 @@ class TestReceiverControlMessages(CustomTestCase):
         return receiver, sent
 
     def _parse_mori_registration(self, frames):
-        mori_conn = "sglang.srt.disaggregation.mori.conn"
-        with (
-            patch(f"{mori_conn}.EngineDesc.unpack", create=True),
-            patch(f"{mori_conn}.MemoryDesc.unpack", create=True),
-        ):
-            return self.mori_registration_type.from_zmq(frames[1:])
+        fake_engine = SimpleNamespace(unpack=lambda b: SimpleNamespace(key=b.decode()))
+        with patch.object(self.mori_legacy, "EngineDesc", fake_engine):
+            return self.mori_legacy.parse_register(frames[1:])
 
     def test_mori_validates_aux_layout_once_per_peer(self):
         sender, _ = self._make_receiver("mori")
@@ -243,6 +236,8 @@ class TestReceiverControlMessages(CustomTestCase):
         def register_peer(width):
             receiver, _ = self._make_receiver("mori")
             decode = receiver.kv_mgr
+            decode.transport.engine_key = f"mori-peer-{width}"
+            decode.transport.engine_desc_blob = f"mori-peer-{width}".encode("ascii")
             decode.kv_args.aux_item_lens = [width]
             info = self._parse_mori_registration(
                 decode.build_receiver_registration_message()
@@ -404,7 +399,7 @@ class TestReceiverControlMessages(CustomTestCase):
                     continue
                 if backend == "nixl":
                     frames = frames[1:]
-                    parse_register = NixlKVArgsRegisterInfo.from_zmq
+                    parse_register = nixl_legacy.parse_register
                 else:
                     parse_register = mooncake_legacy.parse_register
                 info = parse_register(frames)
