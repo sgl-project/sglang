@@ -62,9 +62,6 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         stack.enter_context(
             patch.object(megakernel, "model_config_of", return_value=self.model)
         )
-        self.load_plugins = stack.enter_context(
-            patch.object(megakernel, "load_plugins")
-        )
         stack.enter_context(patch.dict(registry._REGISTRY, clear=True))
         stack.enter_context(
             patch.dict(sys.modules, {"fake_oot_megakernel": self.provider})
@@ -135,12 +132,6 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             ValueError, f"no provider is registered.*{ARCH}.*{TARGET}"
         ):
             self.select()
-
-    def test_launcher_loads_plugins_before_looking_up_registrations(self):
-        self.load_plugins.side_effect = self.register_provider
-        self.assertEqual(
-            megakernel.get_oot_megakernel_selection(self.select()).path, PATH
-        )
 
     def test_legacy_flag_is_a_warned_explicit_request_on_opted_in_platforms(self):
         self.platform.capabilities = PlatformCapabilities(

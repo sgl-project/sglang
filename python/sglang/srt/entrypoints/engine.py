@@ -214,9 +214,6 @@ def init_tokenizer_manager(
     port_args: PortArgs,
     TokenizerManagerClass: Optional[TokenizerManager] = None,
 ) -> Tuple[TokenizerManager, TemplateManager]:
-    from sglang.srt.kernel_plugins.megakernel import load_selected_oot_megakernel
-
-    load_selected_oot_megakernel(server_args)
     # Launch tokenizer process
     TokenizerManagerClass = TokenizerManagerClass or TokenizerManager
     tokenizer_manager = TokenizerManagerClass(server_args, port_args)
@@ -1211,15 +1208,14 @@ class Engine(EngineScoreMixin, EngineBase):
         """
         startup_tic = time.perf_counter()
 
+        # Direct launch callers may not have loaded plugins through the CLI or Engine.
+        load_plugins()
+
         # Configure global environment
         configure_logger(server_args)
         server_args.resolve_once()
 
         _set_envs_and_config(server_args)
-
-        # Defensive: ensure plugins loaded (may already be loaded by
-        # Engine.__init__ or CLI entry).
-        load_plugins()
 
         # Not read-only: the LoRA checks normalize adapter paths through late
         # resolution, which a published config refuses. Hence before publish --
