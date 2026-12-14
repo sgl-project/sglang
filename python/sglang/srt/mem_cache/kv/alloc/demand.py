@@ -129,11 +129,13 @@ def _decode_window_rows(
     new_prompt_rows: int,
     max_new_tokens: int,
     shares_prefixes: bool,
+    held: int = 0,
     reprefill_tail_tokens: int = 0,
 ) -> int:
     """The most window rows a decode keeps, in whole pages: its own rows past
     the retirement cursor and, with ``shares_prefixes``, the prompt rows this
-    request wrote that the tree keeps locked.
+    request wrote that the tree keeps locked. ``held`` are the rows past the
+    cursor the request holds already.
 
     Decode retires (`ScheduleBatch.maybe_evict_swa`) once the frontier is
     ``retention`` rows past the cursor plus the window, to a page floor a kept
@@ -154,10 +156,13 @@ def _decode_window_rows(
     if not shares_prefixes:
         return own
     # Rows below the page the prompt ends in belong to the tree; the request
-    # owns at most the rest of that page and what it allocates past it.
+    # owns at most the rest of that page, the rows it holds past its cursor
+    # already, and what it allocates past them.
     own = min(
         own,
-        ceil_align(prompt_end % page_size + max_new_tokens - 1 + ahead, page_size),
+        ceil_align(
+            prompt_end % page_size + held + max_new_tokens - 1 + ahead, page_size
+        ),
     )
     # The tree keeps whole pages of the prompt rows this request wrote locked,
     # at most two retained windows less a page (see `request_demand`); a cached
@@ -293,6 +298,7 @@ def request_demand(
                     new_prompt_rows=input_tokens,
                     max_new_tokens=max_new_tokens,
                     shares_prefixes=shares_prefixes,
+                    held=own,
                     reprefill_tail_tokens=reprefill_tail_tokens,
                 )
                 - own
@@ -430,20 +436,19 @@ class RunningWindowPricing(msgspec.Struct, frozen=True):
         page = self.page_size
         decodes = max_new_tokens > 0
         ahead = self.decode_retire_lag if decodes else 0
-        # With prefix sharing, the decode's own length caps what it keeps.
-        decode_cap = (
-            ceil_align(max_new_tokens - 1 + ahead, page)
-            if decodes and self.shares_prefixes
-            else None
-        )
+        # With prefix sharing, the rows it holds and the decode's own length
+        # cap what it keeps.
+        capped = decodes and self.shares_prefixes
         for w in self.windows:
             held = max_new_tokens + ahead
             if w.window is not None and w.window > 0:
                 own = held_window_tokens.get(w.name, 0)
                 if decodes:
                     kept = w.decode_kept
-                    if decode_cap is not None:
-                        kept = min(kept, decode_cap)
+                    if capped:
+                        kept = min(
+                            kept, ceil_align(own + max_new_tokens - 1 + ahead, page)
+                        )
                     held = min(
                         held, max(0, w.prefill_decoding - own, kept - own - page)
                     )
