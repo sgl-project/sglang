@@ -14,7 +14,6 @@ from sglang.srt.dllm.prefill import (
     can_use_kv_only_prefill,
     supports_kv_only_prefill,
 )
-from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -78,7 +77,6 @@ def make_batch():
 
 class TestKvOnlyPrefillEligibility(CustomTestCase):
     def setUp(self):
-        self.enterContext(envs.SGLANG_ENABLE_DLLM_KV_ONLY_PREFILL.override(True))
         self.enterContext(patch.object(torch.version, "hip", None))
         self.runner = make_runner()
         self.forward_batch = make_batch()
@@ -88,11 +86,11 @@ class TestKvOnlyPrefillEligibility(CustomTestCase):
             ]
         )
 
-    def test_opt_in_and_model_capability(self):
+    def test_eligible_model_enables_kv_only_automatically(self):
         self.assertTrue(supports_kv_only_prefill(self.runner))
-        with envs.SGLANG_ENABLE_DLLM_KV_ONLY_PREFILL.override(False):
-            self.assertFalse(supports_kv_only_prefill(self.runner))
         self.runner.model.supports_dllm_kv_only_prefill = False
+        self.assertFalse(supports_kv_only_prefill(self.runner))
+        del self.runner.model.supports_dllm_kv_only_prefill
         self.assertFalse(supports_kv_only_prefill(self.runner))
 
     def test_omitted_attention_backend_uses_resolved_runner_backend(self):
@@ -209,35 +207,42 @@ class TestKvOnlyPrefillEligibility(CustomTestCase):
 
 class TestKvOnlyModelExits(CustomTestCase):
     def test_only_last_block_skips_ffn_after_attention(self):
-        hidden = torch.ones(4, 8)
-        for is_last in (False, True):
+        config = SimpleNamespace(
+            num_hidden_layers=4,
+            hidden_size=8,
+            rms_norm_eps=1e-6,
+            num_experts=2,
+            first_k_dense_replace=1,
+        )
+        hidden = torch.ones(4, config.hidden_size)
+        last = config.num_hidden_layers - 1
+        for layer_id in (last - 1, last):
             for enabled in (False, True):
-                with self.subTest(is_last=is_last, enabled=enabled):
-                    block = LLaDA2MoeBlock.__new__(LLaDA2MoeBlock)
-                    nn.Module.__init__(block)
-                    block.is_last_layer = is_last
-                    block.attn_boundary = SimpleNamespace(
-                        prepare=Mock(return_value=hidden),
-                        finish=Mock(return_value=hidden),
-                    )
-                    block.attention = Mock(return_value=hidden)
-                    block.ffn_boundary = SimpleNamespace(
-                        prepare=Mock(return_value=hidden),
-                        finish=Mock(return_value=hidden),
-                    )
-                    block.mlp = Mock(return_value=hidden)
+                with (
+                    self.subTest(layer_id=layer_id, enabled=enabled),
+                    patch("sglang.srt.models.llada2.RMSNorm"),
+                    patch("sglang.srt.models.llada2.LLaDA2MoeAttention"),
+                    patch("sglang.srt.models.llada2.LLaDA2MoeSparseMoeBlock"),
+                    patch(
+                        "sglang.srt.models.llada2.append_stages",
+                        return_value=(Mock(), Mock()),
+                    ),
+                ):
+                    block = LLaDA2MoeBlock(config, layer_id=layer_id)
                     fb = SimpleNamespace(dllm_kv_only_prefill=enabled)
                     out = block(torch.arange(4), hidden, fb)
-                    self.assertIs(out, hidden)
                     block.attention.assert_called_once()
-                    block.attn_boundary.finish.assert_called_once()
-                    self.assertEqual(
-                        block.mlp.call_count, int(not (is_last and enabled))
+                    block.attn_boundary.finish.assert_called_once_with(
+                        block.attention.return_value, fb
                     )
-                    self.assertEqual(
-                        block.ffn_boundary.prepare.call_count,
-                        int(not (is_last and enabled)),
-                    )
+                    if layer_id == last and enabled:
+                        block.ffn_boundary.prepare.assert_not_called()
+                        block.mlp.assert_not_called()
+                        self.assertIs(out, block.attn_boundary.finish.return_value)
+                    else:
+                        block.ffn_boundary.prepare.assert_called_once()
+                        block.mlp.assert_called_once()
+                        self.assertIs(out, block.ffn_boundary.finish.return_value)
 
     def test_backbone_releases_residual_without_final_norm(self):
         model = LLaDA2MoeModel.__new__(LLaDA2MoeModel)
