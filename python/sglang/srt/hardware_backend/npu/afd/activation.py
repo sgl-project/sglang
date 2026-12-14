@@ -33,7 +33,10 @@ def _clipped_quant(
             gate = tl.minimum(tl.load(row).to(tl.float32), Limit)
             up = tl.maximum(tl.minimum(tl.load(row + W).to(tl.float32), Limit), -Limit)
             y = (gate / (1.0 + tl.exp(-gate))) * up
-            scale = tl.maximum(tl.max(tl.abs(y), 0) / 127.0, 1e-30)
+            # torch-npu implements division by the scalar 127 as FP32
+            # reciprocal multiplication. A vector divide here changes
+            # scale rounding and can move INT8 values across a half-step.
+            scale = tl.maximum(tl.max(tl.abs(y), 0) * (1.0 / 127.0), 1e-30)
             q = tl.floor(y / scale + 0.5)
             tl.store(
                 Q + i * W + col, tl.maximum(-128.0, tl.minimum(127.0, q)).to(tl.int8)

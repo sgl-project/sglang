@@ -14,7 +14,7 @@ from sglang.srt.hardware_backend.npu.moe.activation import _clipped_swiglu_quant
 def check(reference, actual, active):
     expected, scales = (t.cpu() for t in reference)
     q, s = (t.cpu() for t in actual)
-    torch.testing.assert_close(s, scales, rtol=2e-6, atol=1e-30)
+    torch.testing.assert_close(s, scales, rtol=0, atol=0)
     assert not q[active:].count_nonzero()
     torch.testing.assert_close(q, expected, rtol=0, atol=0)
     return (s - scales).abs().max().item() if s.numel() else 0.0
@@ -70,6 +70,24 @@ def capture(fn, x, counts):
     return graph, result
 
 
+def check_rounding():
+    # At high amplitudes most rows saturate at the same value. Include
+    # unsaturated data to distinguish vector division from scalar scaling.
+    torch.manual_seed(9931)
+    x = torch.zeros((1024, 4096), device="npu", dtype=torch.bfloat16)
+    counts = torch.full((32,), 32, device="npu", dtype=torch.int64)
+    baseline, expected = capture(_clipped_swiglu_quant, x, counts)
+    fused, actual = capture(clipped_swiglu_quant, x, counts)
+    for amplitude in (0.12, 0.5, 1.0, 2.0, 5.0, 12.0):
+        for _ in range(12):
+            x.copy_(torch.randn(x.shape, device="npu") * amplitude)
+            baseline.replay()
+            fused.replay()
+            for reference, result in zip(expected, actual):
+                torch.testing.assert_close(result, reference, rtol=0, atol=0)
+        print(f"PASS exact rounding {amplitude=}")
+
+
 def time_us(graph):
     for _ in range(10):
         graph.replay()
@@ -118,4 +136,5 @@ if __name__ == "__main__":
     eager()
     for rows in (1024, 4096):
         replay(rows, args.benchmark)
+    check_rounding()
     print("PASS eager and graph replay")
