@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -13,6 +14,49 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestVerifyCandidateGraph(CustomTestCase):
+    def test_compact_verify_does_not_count_the_window_twice(self):
+        from sglang.srt.layers.attention.graph_variants import (
+            DSV41_CANDIDATE_FILTERED,
+            Dsv41CandidateGraphVariants,
+        )
+        from sglang.srt.speculative.dspark_components.dspark_verify import (
+            TargetVerifyExecutor,
+        )
+        from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+
+        variants = Dsv41CandidateGraphVariants(
+            graph_limits=(("candidate_unfiltered", 64),),
+            capture_labels=("candidate_unfiltered", DSV41_CANDIDATE_FILTERED),
+            verify_extra_tokens=6,
+        )
+        # A DeepSeek backend adds the verify rows itself.
+        executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
+        executor.verify_num_draft_tokens = 6
+        executor._verify_backend_self_adds_seq_lens_cache = True
+        batch = SimpleNamespace(seq_lens_cpu=torch.tensor([58, 10]), seq_lens_sum=68)
+        layout = RaggedVerifyLayout.from_verify_lens(
+            verify_lens_cpu=[6, 3], device="cpu", grid=[6, 12]
+        )
+        packed = torch.zeros(9, dtype=torch.int64)
+        window = SimpleNamespace(
+            verify_ids=packed,
+            positions=packed,
+            verify_cache_loc=packed,
+            window_index=None,
+        )
+
+        def select_graph(*, batch, **kwargs):
+            return variants.select(batch), batch.seq_lens_sum
+
+        with patch.object(
+            executor, "_forward_prepared_verify", side_effect=select_graph
+        ):
+            selected = executor._run_ragged(
+                batch=batch, layout=layout, ragged_window=window, iteration_ids=None
+            )
+
+        self.assertEqual(selected, ("candidate_unfiltered", 68))
+
     def test_hip_verify_shortcut_bounds_all_draft_positions(self):
         """A verify row whose last draft position passes the candidate span must not take the shortcut."""
         from sglang.srt.layers.attention.dsv4.low_ratio_backend_hip import (
