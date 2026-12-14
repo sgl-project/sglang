@@ -13,7 +13,7 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_cuda_ci(est_time=1800, stage="extra-b", runner_config="8-gpu-h200")
+register_cuda_ci(est_time=617, stage="extra-b", runner_config="8-gpu-h200")
 
 
 class TestGlmCpFp8Transport(GSM8KMixin, CustomTestCase):

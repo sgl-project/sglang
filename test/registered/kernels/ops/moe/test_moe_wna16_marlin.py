@@ -31,7 +31,7 @@ from sglang.test.test_marlin_utils import (
 )
 
 # A cold SM90 run takes about 25 minutes to build and exercise these variants.
-register_cuda_ci(est_time=1500, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=49, stage="extra-a", runner_config="1-gpu-large")
 
 
 def stack_and_dev(tensors: list[torch.Tensor]):

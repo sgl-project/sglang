@@ -15,7 +15,7 @@ from sglang.test.test_utils import (
 )
 from sglang.test.vlm_utils import IMAGE_MAN_IRONING_URL
 
-register_cuda_ci(est_time=100, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=99, stage="base-b", runner_config="1-gpu-large")
 
 
 class TestNemotron35Rerank(CustomTestCase):

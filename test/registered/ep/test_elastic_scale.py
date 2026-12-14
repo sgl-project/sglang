@@ -44,7 +44,7 @@ os.environ.setdefault("SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "1024")
 
 ib_devices = get_rdma_devices_args()
 
-register_cuda_ci(est_time=320, stage="extra-b", runner_config="8-gpu-h200")
+register_cuda_ci(est_time=347, stage="extra-b", runner_config="8-gpu-h200")
 
 _SKIP_NONREPRESENTATIVE_CI = unittest.skipIf(
     is_in_ci(),

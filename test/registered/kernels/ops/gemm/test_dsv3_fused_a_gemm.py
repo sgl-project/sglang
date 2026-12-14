@@ -18,7 +18,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=60, stage="base-c", runner_config="4-gpu-gb300")
+register_cuda_ci(est_time=35, stage="base-c", runner_config="4-gpu-gb300")
 
 # hd_in must be a multiple of 256; 2048/6144/7168 cover the real fused-A shapes
 # (2048 is q_b_proj TP4/TP8, 6144/7168 are qkv_a).

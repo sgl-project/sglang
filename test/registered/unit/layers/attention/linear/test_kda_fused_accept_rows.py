@@ -29,7 +29,7 @@ from sglang.test.test_utils import CustomTestCase
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "mem_cache" / "kv"))
 from test_declared_parts import _build  # noqa: E402
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _HLA = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
 _DRAFT_TOKENS = 3

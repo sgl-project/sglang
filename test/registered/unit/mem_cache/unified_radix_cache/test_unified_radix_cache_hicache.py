@@ -49,7 +49,7 @@ from sglang.test.kits.unified_radix_cache.hicache import (
 from sglang.test.mem_cache_utils import finish_req
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=39, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=12, suite="base-b-test-1-gpu-small-amd")
 
 

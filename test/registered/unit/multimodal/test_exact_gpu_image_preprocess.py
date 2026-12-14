@@ -29,7 +29,7 @@ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=38, stage="base-b", runner_config="1-gpu-small")
 
 _CONFIGS = {
     # Qwen3.5/3.6: patch 16, mean/std 0.5.

@@ -19,7 +19,7 @@ from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config impor
     try_get_optimal_moe_config,
 )
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 UP_CONFIG = {
     "BLOCK_SIZE_M": 16,
