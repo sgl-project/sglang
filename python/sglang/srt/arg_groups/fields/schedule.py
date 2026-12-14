@@ -116,7 +116,6 @@ class Schedule(msgspec.Struct):
                 "fcfs",
                 "dfs-weight",
                 "lof",
-                "priority",
                 "routing-key",
                 "hrrn",
                 "shortest-prefill-first",
@@ -138,7 +137,7 @@ class Schedule(msgspec.Struct):
     ] = False
     enable_priority_scheduling: A[
         bool,
-        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof and lpm.",
+        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof, lpm, and shortest-prefill-first.",
     ] = False
     disable_priority_preemption: A[
         bool,
