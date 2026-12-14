@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -979,6 +980,31 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
             for host in (full_host, swa_host):
                 with self.subTest(page_size=page_size, pool=host.pool_label):
                     self._check_envelope_copy_dispatch(host)
+
+    def test_token_row_copy_ignores_nonpositive_block_quota(self):
+        """A zero or negative SGLANG_HICACHE_BLOCK_QUOTA falls back to the default
+        row-copy quota; the copy launcher divides by the quota."""
+        page_size = 4
+        full_host, swa_host = _build_unified_host_pair(
+            _build_unified_swa_pool(page_size, total_bytes=4096 * page_size)
+        )
+        self.addCleanup(full_host.destroy)
+        self.addCleanup(swa_host.destroy)
+        pages = torch.zeros(2, full_host.item_bytes, dtype=torch.uint8)
+        rows = torch.arange(2 * page_size)
+        quotas = []
+        with patch.object(
+            unified_host,
+            "transfer_kv_per_layer_mla",
+            lambda **kwargs: quotas.append(kwargs["block_quota"]),
+            create=True,
+        ):
+            for override in (0, -1, 8):
+                with envs.SGLANG_HICACHE_BLOCK_QUOTA.override(override):
+                    full_host._transfer_token_rows(
+                        src=pages, dst=pages.clone(), src_indices=rows, dst_indices=rows
+                    )
+        self.assertEqual(quotas, [2, 2, 8])
 
     def test_token_row_copies_need_packed_token_entries(self):
         """Hybrid-SWA MHA envelopes, with or without fused draft, copy token rows."""

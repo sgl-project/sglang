@@ -402,7 +402,8 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
                 f"got {num_items} indices for page_size={self.page_size}."
             )
         block_quota = envs.SGLANG_HICACHE_BLOCK_QUOTA.get()
-        if block_quota is None:
+        # The launcher divides by the quota, so a nonpositive one would crash.
+        if block_quota is None or block_quota <= 0:
             block_quota = min(
                 _MAX_TRANSFER_BLOCKS, max(2, -(-num_items // _ITEMS_PER_BLOCK))
             )
