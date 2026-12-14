@@ -300,6 +300,24 @@ class InternalError(MMError):
         super().__init__(message, code=HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
+def _image_patch_ranges(patches: List[int], budget: int) -> List[range]:
+    """Plan all forwards before launching any. Never split a single image."""
+    batches = []
+    start = used = 0
+    for index, count in enumerate(patches):
+        if count <= 0 or count > budget:
+            raise BadRequestError(
+                f"Image {index} has {count} patches, expected 1 to {budget}"
+            )
+        if used + count > budget:
+            batches.append(range(start, index))
+            start, used = index, 0
+        used += count
+    if used:
+        batches.append(range(start, len(patches)))
+    return batches
+
+
 class EncodeContext(msgspec.Struct):
     """One flattened encode batch; a single request is the N=1 case."""
 
@@ -1717,6 +1735,26 @@ class MMEncoder:
 
         return None
 
+    @torch.inference_mode()
+    def _encode_image_ranges(self, ctx: EncodeContext, batches: List[range]):
+        # Reuse the existing per-index feature and grid selection. Keep only
+        # one group's activations and projected rows on the device at a time.
+        outputs = []
+        for indices in batches:
+            items = self._build_model_mm_items(
+                ctx.mm_feature, ctx.preprocess_result, list(indices), ctx.modality
+            )
+            rows = ctx.get_feature_fn(items).cpu()
+            rows = rows.reshape(-1, rows.shape[-1])
+            expected = sum(ctx.preprocess_result.token_counts[i] for i in indices)
+            if rows.shape[0] != expected:
+                raise InternalError(
+                    f"Image batch produced {rows.shape[0]} rows, expected {expected}"
+                )
+            outputs.append(rows)
+            del items
+        return torch.cat(outputs, dim=0)
+
     async def _compute_direct_embedding(
         self,
         ctx: EncodeContext,
@@ -1729,6 +1767,32 @@ class MMEncoder:
         try:
             mm_embedding = None
             mm_hash = None
+
+            budget = envs.SGLANG_ENCODER_MAX_IMAGE_PATCHES_PER_FORWARD.get()
+            if (
+                budget > 0
+                and modality == Modality.IMAGE
+                and not keep_on_gpu
+                and not ctx.is_health_check
+                and not get_mm().enable_prefix_mm_cache
+                and get_parallel().tp_size == 1
+            ):
+                batches = _image_patch_ranges(
+                    [
+                        self.preprocessor.get_num_patches(grid, modality)
+                        for grid in ctx.preprocess_result.grid_thw
+                    ],
+                    budget,
+                )
+                if len(batches) > 1:
+                    start = time.perf_counter()
+                    result = self._encode_image_ranges(ctx, batches)
+                    if encoder_metrics_collector is not None:
+                        encoder_metrics_collector.observe_model_forward(
+                            time.perf_counter() - start, modality=modality_str
+                        )
+                    self._validate_embedding_token_count(ctx, result)
+                    return result
 
             mm_items = self._build_model_mm_items(
                 ctx.mm_feature,

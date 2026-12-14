@@ -184,6 +184,32 @@ class TestGrpcSend(CustomTestCase):
         servicer.encoder.release_request.assert_not_called()
 
 
+class TestEncoderImageBudget(CustomTestCase):
+    def test_patch_budget_preflights_whole_images(self):
+        plan = encoder_server._image_patch_ranges
+        self.assertEqual(plan([3, 5, 4, 6], 8), [range(2), range(2, 3), range(3, 4)])
+        with self.assertRaises(encoder_server.BadRequestError):
+            plan([3, 5, 9], 8)
+
+    def test_batches_keep_item_order_and_row_counts(self):
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder._build_model_mm_items = Mock(side_effect=lambda f, p, ids, m: ids)
+        forward = Mock(side_effect=lambda ids: torch.tensor(ids).reshape(-1, 1))
+        ctx = SimpleNamespace(
+            modality=Modality.IMAGE,
+            mm_feature=None,
+            preprocess_result=SimpleNamespace(token_counts=[1, 1, 1]),
+            get_feature_fn=forward,
+        )
+        batches = encoder_server._image_patch_ranges([3, 5, 4], 8)
+        result = encoder._encode_image_ranges(ctx, batches)
+        self.assertEqual(result.flatten().tolist(), [0, 1, 2])
+        self.assertEqual(forward.call_count, 2)
+        ctx.preprocess_result.token_counts = [1, 2, 1]
+        with self.assertRaises(encoder_server.InternalError):
+            encoder._encode_image_ranges(ctx, batches)
+
+
 class TestEncoderCacheIdentity(CustomTestCase):
     def test_direct_embedding_reuses_combined_identity(self):
         """A prefix-cache hit returns the embedding without re-encoding or rebuilding its key."""
