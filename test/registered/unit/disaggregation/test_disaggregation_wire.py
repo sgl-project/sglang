@@ -83,7 +83,6 @@ from sglang.srt.disaggregation.nixl.wire.v1 import (
 )
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
-    _apply_metadata_gate,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     get_qsa_pending_state_indices,
@@ -3945,8 +3944,8 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         """A prefill sends AUX_DATA in the version its decode peer last spoke."""
         manager = self._manager()
         sent = []
-        manager._connect_threadsafe = lambda endpoint, is_ipv6=False: SimpleNamespace(
-            send_multipart=sent.append
+        manager._send_multipart_locked = lambda endpoint, parts, is_ipv6=False: (
+            sent.append(parts)
         )
         auxes = []
         for version in (LEGACY_WIRE, self.HV1_TV1):
@@ -3974,8 +3973,8 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         alone does not catch a change to when both of its ends move together."""
         manager = self._manager()
         sent = []
-        manager._connect_threadsafe = lambda endpoint, is_ipv6=False: SimpleNamespace(
-            send_multipart=sent.append
+        manager._send_multipart_locked = lambda endpoint, parts, is_ipv6=False: (
+            sent.append(parts)
         )
         manager.note_peer_wire_version("10.0.0.3", 7100, self.HV1_TV1)
         manager._send_aux_data_to_endpoint(
@@ -4697,25 +4696,6 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
             self.assertEqual(pool.get_kv_layer_ids(), [])
 
 
-class TestMetadataGateDroppedAuxRow(CustomTestCase):
-    def test_gate_fails_a_room_whose_aux_row_was_dropped(self):
-        buffers = SimpleNamespace(bootstrap_room=torch.tensor([[9], [1], [0]]))
-        decode_reqs = [
-            SimpleNamespace(
-                req=SimpleNamespace(bootstrap_host="127.0.0.1"),
-                metadata_buffer_index=i,
-                kv_receiver=Mock(dropped_aux_row=Mock(return_value=dropped)),
-            )
-            for i, dropped in enumerate((False, True, False))
-        ]
-        polls = [int(KVPoll.Success)] * len(decode_reqs)
-        _apply_metadata_gate(polls, decode_reqs, buffers)
-        self.assertEqual(
-            polls,
-            [int(KVPoll.Success), int(KVPoll.Failed), int(KVPoll.Transferring)],
-        )
-
-
 class TestTcpDroppedAuxRow(CustomTestCase):
     def test_mori(self):
         stub = mori_stub()
@@ -4737,11 +4717,6 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         self.check_room_lifecycle(MooncakeKVManager, MooncakeKVReceiver, deliver)
 
     def check_room_lifecycle(self, manager_type, receiver_type, deliver):
-        config = get_context().override_server_args(
-            disaggregation_enable_kv_checksum=False
-        )
-        config.install()
-        self.addCleanup(config.restore)
         rows, markers = (ctypes.c_uint64 * 3)(), (ctypes.c_uint64 * 3)()
         manager = manager_type.__new__(manager_type)
         manager.kv_args = SimpleNamespace(
@@ -4773,7 +4748,7 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         # Cache Success before the dropped TCP rows arrive.
         self.assertEqual(receiver.poll(), KVPoll.Success)
         self.assertEqual(marker_receiver.poll(), KVPoll.Success)
-        self.assertFalse(other.dropped_aux_row())
+        self.assertFalse(other._dropped_aux_row())
 
         def receive(room, buffer_index, aux_index, data):
             deliver(
@@ -4817,11 +4792,11 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         self.assertIn("out of range", manager.failure_records[17])
         self.assertNotIn(9, manager.failure_records)
         self.assertEqual((list(rows), list(markers)), ([0, 0, 5], [0, 11, 0]))
-        self.assertTrue(receiver.dropped_aux_row())
+        self.assertTrue(receiver._dropped_aux_row())
         with self.assertRaisesRegex(KVTransferError, "AUX_DATA rejected"):
             receiver.failure_exception()
         replacement = receiver_type(manager, "prefill:8998", 0)
-        self.assertFalse(replacement.dropped_aux_row())
+        self.assertFalse(replacement._dropped_aux_row())
         self.assertNotIn(0, manager.failure_records)
 
 

@@ -1,8 +1,10 @@
 """Mori's legacy (pre-negotiation) REGISTER, TRANSFER and AUX_DATA frames.
 
-Frozen: build and parse them byte for byte as releases before the versioned
-wire format did. Parsers return what the handlers use (KVArgsRegisterInfo,
-TransferInfo, AuxData); encoders take the sender's values.
+Frames 0..16 are frozen byte for byte to match releases before the versioned
+wire format; REGISTER appends optional trailing frame 17 (dst_aux_item_lens),
+which older peers ignore and parse_register treats as optional. Parsers return
+what the handlers use (KVArgsRegisterInfo, TransferInfo, AuxData); encoders
+take the sender's values.
 """
 
 from __future__ import annotations

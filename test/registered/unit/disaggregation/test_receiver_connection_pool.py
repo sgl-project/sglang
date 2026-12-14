@@ -5,6 +5,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+import ctypes
 import struct
 import threading
 import unittest
@@ -285,17 +286,57 @@ class TestReceiverControlMessages(CustomTestCase):
         self.assertEqual(copy.ranges.tolist(), [[128, 384, 64]])
 
         # Legacy decode omitting dst_aux_item_lens falls back to TCP rather than
-        # guessing prefill's stride.
+        # guessing prefill's stride, and sends all AUX_DATA rows (including a
+        # trailing checksum) over the same locked socket ahead of Success.
+        from sglang.srt.disaggregation.mori.buffers import BufferKeys
+
+        marker = (ctypes.c_uint64 * 1)(17)
+        checksum = (ctypes.c_uint64 * 2)(0x1234, 0x5678)
+        prefill.kv_args.aux_data_ptrs = [
+            ctypes.addressof(marker),
+            ctypes.addressof(checksum),
+        ]
+        prefill.kv_args.aux_item_lens = [8, 16]
+        prefill._local_keys = BufferKeys.for_buffers(
+            [0x1000], prefill.kv_args.aux_data_ptrs, [[0x3000]]
+        )
+        prefill.attn_tp_rank = prefill.pp_rank = prefill.attn_cp_rank = 0
+        prefill.pp_size = prefill.attn_cp_size = 1
         legacy_info = self._parse_mori_registration(
             decode.build_receiver_registration_message()[:-1]
         )
-        prefill.send_aux_tcp = Mock(return_value=[])
+        legacy_info.dst_aux_mem_descs = [b"aux-0", b"aux-1"]
+        sent = []
+        prefill._send_multipart_locked = lambda endpoint, parts, is_ipv6=False: (
+            sent.append((endpoint, parts))
+        )
         prefill.transport.write_all.reset_mock()
         prefill.send_aux_rdma(
-            legacy_info, prefill_aux_index=2, dst_aux_index=3, room=17
+            legacy_info, prefill_aux_index=0, dst_aux_index=3, room=17
         )
-        prefill.send_aux_tcp.assert_called_once_with(legacy_info, 2, 3, 17)
+        prefill.send_kv_status_message(
+            targets=[(legacy_info.endpoint, legacy_info.dst_port)],
+            bootstrap_room=17,
+            status=KVPoll.Success,
+        )
         prefill.transport.write_all.assert_not_called()
+        self.assertEqual([ep for ep, _ in sent], ["tcp://127.0.0.1:5000"] * 3)
+        self.assertEqual(
+            self.mori_legacy.parse_aux_data(sent[0][1]),
+            self.mori_legacy.AuxData(
+                room=17, buffer_index=0, aux_index=3, data=bytes(marker)
+            ),
+        )
+        self.assertEqual(
+            self.mori_legacy.parse_aux_data(sent[1][1]),
+            self.mori_legacy.AuxData(
+                room=17, buffer_index=1, aux_index=3, data=bytes(checksum)
+            ),
+        )
+        status = prefill.parse_legacy_kv_status(sent[2][1])
+        self.assertIsNotNone(status)
+        self.assertEqual(status.room, 17)
+        self.assertEqual(status.status, int(KVPoll.Success))
 
     def test_registration_wire_is_preserved_for_all_peers(self):
         """Registration refactors must preserve each backend's legacy frame layout."""

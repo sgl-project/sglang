@@ -3419,7 +3419,7 @@ class CommonKVReceiver(BaseKVReceiver):
         except zmq.ZMQError:
             self.abort()
 
-    def dropped_aux_row(self) -> bool:
+    def _dropped_aux_row(self) -> bool:
         rooms = self.kv_mgr._dropped_aux_rooms
         return rooms is not None and self.bootstrap_room in rooms
 
@@ -3429,11 +3429,11 @@ class CommonKVReceiver(BaseKVReceiver):
 
     def _poll(self) -> KVPoll:
         if self.conclude_state is not None:
-            if self.conclude_state == KVPoll.Success and self.dropped_aux_row():
+            if self.conclude_state == KVPoll.Success and self._dropped_aux_row():
                 self.conclude_state = KVPoll.Failed
             return self.conclude_state
         status = self.kv_mgr.check_status(self.bootstrap_room)
-        if status == KVPoll.Success and self.dropped_aux_row():
+        if status == KVPoll.Success and self._dropped_aux_row():
             status = KVPoll.Failed
         if status in (KVPoll.Success, KVPoll.Failed):
             self.conclude_state = status
