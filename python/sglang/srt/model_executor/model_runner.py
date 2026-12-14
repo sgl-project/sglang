@@ -217,6 +217,7 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     reserve_rope_cache_for_long_sequences,
     resolve_sliding_window_size,
     sync_after_load,
+    sync_before_load,
 )
 from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
     check_quantized_moe_compatibility,
@@ -1606,6 +1607,7 @@ class ModelRunner:
                 self.model_config, self.load_config, get_parallel().tp_size
             )
 
+        sync_before_load(model_config=self.model_config, load_config=self.load_config)
         maybe_trigger_remote_instance_nccl_send_group(
             tp_rank=get_parallel().tp_rank,
             load_format=draft_load_format,

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import TYPE_CHECKING, Optional, TypeVar
 
@@ -35,7 +37,10 @@ def decode_payloads(messages: list[RankMessage], payload_type: type[T]) -> list[
 
 
 def sync_ranks(
-    *, group: Optional[GroupCoordinator], message: RankMessage
+    *,
+    group: Optional[GroupCoordinator],
+    message: RankMessage,
+    timeout: timedelta = _LOAD_TIMEOUT,
 ) -> list[RankMessage]:
     """A barrier, then one gather of every rank's message, in rank order.
 
@@ -54,7 +59,7 @@ def sync_ranks(
             group.barrier()  # Mooncake has no monitored barrier.
         else:
             dist.monitored_barrier(
-                group=group.cpu_group, timeout=_LOAD_TIMEOUT, wait_all_ranks=True
+                group=group.cpu_group, timeout=timeout, wait_all_ranks=True
             )
         messages = group.all_gather_object(message)
 
@@ -76,3 +81,18 @@ def sync_ranks(
     if problems:
         raise RuntimeError("Model load failed:\n" + "\n".join(problems))
     return messages
+
+
+@contextmanager
+def sync_result(*, group: Optional[GroupCoordinator]) -> Iterator[None]:
+    """Report a local step's result before peers can enter the next collective."""
+    if group is None or group.world_size == 1:
+        yield
+        return
+    try:
+        yield
+    except Exception as exc:
+        sync_ranks(group=group, message=RankMessage(error=repr(exc)))
+        raise
+    else:
+        sync_ranks(group=group, message=RankMessage())

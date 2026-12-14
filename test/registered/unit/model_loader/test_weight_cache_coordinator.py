@@ -13,6 +13,7 @@ import torch.multiprocessing as mp
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -77,7 +78,7 @@ def _run_rank(rank, init_method):
         dist.destroy_process_group()
 
 
-class TestWeightCacheCoordinator(unittest.TestCase):
+class TestWeightCacheCoordinator(CustomTestCase):
     def test_subgroup_agrees_or_reports_the_same_global_ranks(self):
         with TemporaryDirectory() as directory:
             init_method = (Path(directory) / "gloo-init").as_uri()

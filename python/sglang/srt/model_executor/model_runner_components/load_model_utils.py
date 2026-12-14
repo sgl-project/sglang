@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import socket
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, nullcontext
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -44,7 +45,9 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
-from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks
+from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks, sync_result
+from sglang.srt.weight_cache.protocol import compute_env_stamp
+from sglang.srt.weight_cache.utils import load_format_identity, resolve_load_group
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -139,6 +142,46 @@ def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
         model_config.dtype = torch.float16
         if torch.cuda.get_device_capability()[1] < 5:
             raise RuntimeError("SGLang only supports sm75 and above.")
+
+
+def sync_before_load(*, model_config: ModelConfig, load_config: LoadConfig) -> None:
+    """Agree on the load before any loader-specific communication can start."""
+    moe = get_exec().moe
+    if moe.elastic_ep_backend == "mooncake" and moe.is_ep_joiner:
+        return
+    group = resolve_load_group(load_config.load_group)
+    if group is None or group.world_size == 1:
+        return
+
+    # Even a raw load can enter collectives. Use the requested checkpoint,
+    # since remote loaders stage their config in a process-local directory.
+    try:
+        draft = model_config.is_draft_model
+        path = (
+            get_spec().speculative_draft_model_path if draft else get_model().model_path
+        )
+        identity = (
+            load_format_identity(load_config.load_format),
+            load_format_identity(load_config.fallback_load_format),
+            load_config.remote_instance_weight_loader_backend,
+            load_config.weight_cache_mode,
+            get_model().is_startup_weight_load_overlap,
+            draft,
+            load_config.draft_model_idx,
+            path,
+            model_config.revision,
+            str(model_config.dtype),
+            model_config.quantization,
+            compute_env_stamp(),
+        )
+        # Keep paths and remote URLs out of the gathered report.
+        digest = hashlib.sha256(msgspec.msgpack.encode(identity)).hexdigest()
+        message = RankMessage(agree=f"load settings {digest}".encode())
+    except Exception as exc:
+        message = RankMessage(error=repr(exc))
+    # No weights have moved yet. A missing peer here need not wait out the
+    # full post-processing timeout.
+    sync_ranks(group=group, message=message, timeout=timedelta(seconds=120))
 
 
 def maybe_trigger_remote_instance_nccl_send_group(
@@ -480,8 +523,9 @@ def load_model_with_memory_saver(
     )
 
 
-@contextmanager
-def sync_after_load(*, load_group: LoadGroup, deferred: bool = False) -> Iterator[None]:
+def sync_after_load(
+    *, load_group: LoadGroup, deferred: bool = False
+) -> AbstractContextManager[None]:
     """Report local startup checks together, once the real weights are in place.
 
     Keep loaders that run their own collectives outside this scope. On failure
@@ -490,8 +534,7 @@ def sync_after_load(*, load_group: LoadGroup, deferred: bool = False) -> Iterato
     moe = get_exec().moe
     if deferred or (moe.elastic_ep_backend == "mooncake" and moe.is_ep_joiner):
         # Overlap syncs at commit. A joiner's peers are already serving.
-        yield
-        return
+        return nullcontext()
 
     # Keep the runner's TP barrier group even for independent checkpoint reads.
     # PP drafts supply the stage group captured before changing the TP topology.
@@ -500,10 +543,4 @@ def sync_after_load(*, load_group: LoadGroup, deferred: bool = False) -> Iterato
         if load_group is _DEFAULT_LOAD_GROUP or load_group is None
         else load_group
     )
-    try:
-        yield
-    except Exception as exc:
-        sync_ranks(group=group, message=RankMessage(error=repr(exc)))
-        raise
-    else:
-        sync_ranks(group=group, message=RankMessage())
+    return sync_result(group=group)

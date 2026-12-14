@@ -3,12 +3,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 from torch.overrides import TorchFunctionMode
 
-from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
+from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadFormat, LoadGroup
 from sglang.srt.runtime_context import get_model, get_parallel
 
 if TYPE_CHECKING:
@@ -38,6 +38,15 @@ def shares_weights(loader: Optional[BaseModelLoader]) -> bool:
     EPLB rebalancing, releasing or restoring weight memory).
     """
     return bool(getattr(loader, "has_shared_weights", False))
+
+
+def load_format_identity(fmt: Any) -> tuple[str, str]:
+    """Canonical identity of a load format, including custom loader classes."""
+    if isinstance(fmt, str):
+        return ("format", LoadFormat(fmt.lower()).value)
+    if isinstance(fmt, type):
+        return ("class", f"{fmt.__module__}.{fmt.__qualname__}")
+    raise ValueError(f"Unsupported load format {fmt!r}")
 
 
 def resolve_load_group(load_group: LoadGroup) -> Optional[GroupCoordinator]:

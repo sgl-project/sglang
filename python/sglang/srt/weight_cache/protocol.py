@@ -210,7 +210,9 @@ def check_protocol_version(version: Any) -> None:
     )
 
 
-def handshake_with_daemon(sock) -> Optional[str]:
+def handshake_with_daemon(
+    sock, *, expected_publication: Optional[str] = None
+) -> Optional[str]:
     """Check the daemon's protocol before any config or weight request."""
     send_msg(sock, {"type": "handshake", "protocol_version": PROTOCOL_VERSION})
     response = recv_msg(sock)
@@ -221,6 +223,11 @@ def handshake_with_daemon(sock) -> Optional[str]:
         raise RuntimeError(
             f"Weight cache handshake failed: {response.get('message', response)}"
         )
+    if (
+        expected_publication is not None
+        and response.get("publication_id") != expected_publication
+    ):
+        raise RuntimeError("Weight cache daemon changed between lookup and fetch")
     transport = response.get("transport_backend")
     if transport is not None and not isinstance(transport, str):
         raise RuntimeError("Invalid weight cache handshake transport.")

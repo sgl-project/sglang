@@ -32,6 +32,7 @@ from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import initialize_capture_safe_weights
 from sglang.srt.runtime_context import get_exec, get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.weight_cache import coordinator
 from sglang.srt.weight_cache.coordinator import RankMessage
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -503,17 +504,53 @@ class TestStartupWeightLoadManager(CustomTestCase):
         self.assertEqual(trace.count("start_prefetch"), 1)
 
 
-class TestPostLoadSync(CustomTestCase):
+class TestLoadSync(CustomTestCase):
     def setUp(self):
         reset_context()
         self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        publish(ServerArgs(model_path="dummy", tp_size=2), role="tokenizer")
+
+    def test_preflight_checks_resolved_settings_before_loader_collectives(self):
+        group = Mock(world_size=2, ranks=[4, 5])
+        config = LoadConfig(load_group=group, tp_rank=0)
+        model = _make_model_config(is_draft_model=False, revision="v1")
+
+        def check():
+            load_model_utils.sync_before_load(model_config=model, load_config=config)
+
+        with (
+            patch.object(torch.distributed, "get_backend", return_value="gloo"),
+            patch.object(torch.distributed, "monitored_barrier") as barrier,
+        ):
+            group.all_gather_object.side_effect = lambda local: [local, local]
+            check()
+            peer = group.all_gather_object.call_args.args[0]
+            self.assertLess(barrier.call_args.kwargs["timeout"].total_seconds(), 480)
+            group.all_gather_object.side_effect = lambda local: [peer, local]
+            config.tp_rank = 1
+            check()  # rank-local settings are allowed to differ
+            for target, key, value in (
+                (model, "dtype", torch.float32),
+                (model, "revision", "v2"),
+                (config, "load_format", LoadFormat.IPC_CACHE),
+            ):
+                with (
+                    self.subTest(key=key),
+                    patch.object(target, key, value),
+                    self.assertRaisesRegex(RuntimeError, "conflicting agreement"),
+                ):
+                    check()
+            with (
+                patch.object(load_model_utils, "compute_env_stamp", return_value={}),
+                self.assertRaisesRegex(RuntimeError, "conflicting agreement"),
+            ):
+                check()
 
     def test_draft_uses_the_captured_stage_group(self):
-        stage, tp = object(), object()
+        stage, tp = Mock(world_size=2), Mock(world_size=2)
         with (
             get_parallel().override(tp_group=tp),
-            patch.object(load_model_utils, "sync_ranks") as sync,
+            patch.object(coordinator, "sync_ranks") as sync,
         ):
             for group in (_DEFAULT_LOAD_GROUP, None, stage):
                 with load_model_utils.sync_after_load(load_group=group):
@@ -524,7 +561,10 @@ class TestPostLoadSync(CustomTestCase):
         )
 
     def test_sentinels_and_mooncake_joiners_do_not_report_readiness(self):
-        with patch.object(load_model_utils, "sync_ranks") as sync:
+        with (
+            get_parallel().override(tp_group=Mock(world_size=2)),
+            patch.object(coordinator, "sync_ranks") as sync,
+        ):
             with load_model_utils.sync_after_load(load_group=None, deferred=True):
                 pass
             with (

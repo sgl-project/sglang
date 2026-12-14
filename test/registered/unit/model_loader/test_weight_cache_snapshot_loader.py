@@ -641,6 +641,20 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertFalse(source.commits)
                 self.assertFalse(source.staged)
 
+    def test_placement_change_before_publication_rejects_stale_expert_rows(self):
+        source = _Source(_load_config(), owner=True)
+        transport = _MemoryTransport()
+        source.publish_transport = transport
+        with self._owner_parts(), _topology():
+            source.load_model(model_config=_model_config(), device_config=_CPU)
+            with (
+                mock.patch.object(config, "_expert_placement", return_value="changed"),
+                self.assertRaisesRegex(RuntimeError, "Expert placement changed"),
+            ):
+                source.publish_snapshot()
+        self.assertFalse(transport.published)
+        self.assertFalse(source.commits)
+
     def test_peer_stage_error_prevents_even_a_transient_announcement(self):
         group = mock.Mock(rank_in_group=0, world_size=2, ranks=[4, 5])
         transport = _MemoryTransport()
@@ -1056,7 +1070,7 @@ class TestSnapshotLoader(CustomTestCase):
             mock.patch.object(
                 snapshot_loader,
                 "sync_ranks",
-                _sync_failing_at(None, b"\xc1", peer_payload_at=2),
+                _sync_failing_at(None, b"\xc1", peer_payload_at=3),  # raw result
             ),
         ):
             with self.assertRaises(msgspec.DecodeError):
@@ -1224,8 +1238,8 @@ class TestSnapshotLoader(CustomTestCase):
                     loader.load_model(model_config=_model_config(), device_config=_CPU)
             with _topology(0, 2), self.assertRaisesRegex(RuntimeError, "refused"):
                 failing.load_model(model_config=_model_config(), device_config=_CPU)
-        # Each miss runs 2 syncs (pre-load + result); the failing load stops at sync 1.
-        pre_load_messages = [messages[0], messages[2], messages[4], messages[6]]
+        # A miss agrees on the spec, checks fallback, then reports the raw result.
+        pre_load_messages = messages[::3]
         self.assertEqual(pre_load_messages[0].agree, pre_load_messages[1].agree)
         self.assertNotEqual(pre_load_messages[2].agree, pre_load_messages[0].agree)
         self.assertIn("daemon refused", pre_load_messages[3].error)
@@ -1265,17 +1279,7 @@ class TestSnapshotLoader(CustomTestCase):
                 _Source(_load_config(), owner=False).load_model(
                     model_config=_model_config(), device_config=_CPU
                 )
-        # First message of each of the 3 loads (2 syncs per miss load).
-        self.assertEqual(
-            len(
-                {
-                    role_messages[0].agree,
-                    role_messages[2].agree,
-                    role_messages[4].agree,
-                }
-            ),
-            3,
-        )
+        self.assertEqual(len({message.agree for message in role_messages[::3]}), 3)
 
         # When the ranks reject the lookup, a rank that found a snapshot releases it.
         transport = _MemoryTransport()
@@ -1367,8 +1371,8 @@ class TestSnapshotLoader(CustomTestCase):
                 model, calls = self._load_as_rank_1(source, peer_lookup=peer)
                 self.assertIs(source.origin, snapshot_loader.WeightsOrigin.RAW)
                 self.assertTrue(model.post_processed)
-                # version, lookup (falls back), load result — no skeleton sync.
-                self.assertEqual(len(calls), 3)
+                # Version, lookup, fallback check, raw result.
+                self.assertEqual(len(calls), 4)
                 self.assertEqual(transport.closed, bool(staged))
 
     def test_ranks_that_find_the_version_through_different_sources_stop(self):
@@ -1614,19 +1618,45 @@ class TestSnapshotLoader(CustomTestCase):
                 )
         self.assertEqual(len(sync.calls), 1)  # it synced, so no peer waits
 
-    def test_a_refused_load_asks_the_source_before_going_raw(self):
+    def test_source_can_veto_any_raw_fallback_before_loading(self):
+        for refusal, marker in (("unsupported", None), (None, None), (None, "gone")):
+            source = _Source(_load_config())
+            source._read_marker = mock.Mock(return_value=marker)
+            source._check_raw_fallback = mock.Mock(
+                side_effect=RuntimeError("the daemon holds this GPU's weights")
+            )
+            sync = _sync_failing_at()
+            with (
+                self.subTest(refusal=refusal, marker=marker),
+                _topology(),
+                mock.patch.object(
+                    snapshot_loader, "snapshot_support", return_value=refusal
+                ),
+                mock.patch.object(snapshot_loader, "sync_ranks", sync),
+                mock.patch.object(source, "_load_raw") as raw,
+                self.assertRaisesRegex(RuntimeError, "holds this GPU"),
+            ):
+                source.load_model(model_config=_model_config(), device_config=_CPU)
+            self.assertIn("holds this GPU", sync.calls[-1].error)
+            raw.assert_not_called()
+
+    def test_raw_loader_failure_exits_without_a_result_sync(self):
+        # A peer may still be in a collective inside its raw loader.
         source = _Source(_load_config())
-        source._check_raw_fallback = mock.Mock(
-            side_effect=RuntimeError("the daemon holds this GPU's weights")
-        )
+        sync = _sync_failing_at()
         with (
             _topology(),
-            get_context().override_server_args(elastic_ep_backend="mooncake"),
-            mock.patch.object(snapshot_loader, "sync_ranks", _sync_failing_at()),
+            self._owner_parts(sync_ranks=sync),
+            mock.patch.object(
+                loader_mod.DefaultModelLoader,
+                "load_weights",
+                side_effect=OSError("bad shard"),
+            ),
+            self.assertRaisesRegex(OSError, "bad shard"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "holds this GPU"):
-                source.load_model(model_config=_model_config(), device_config=_CPU)
-        source._check_raw_fallback.assert_called_once()
+            source.load_model(model_config=_model_config(), device_config=_CPU)
+        self.assertEqual(len(sync.calls), 2)  # version and fallback only
+        self.assertIsNone(source.origin)
 
     def test_an_unverified_load_is_raw_on_every_rank_and_never_publishes(self):
         source = _Source(_load_config(), owner=True)

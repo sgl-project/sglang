@@ -189,6 +189,12 @@ def _expert_placement() -> str:
     return digest.hexdigest()
 
 
+def check_export_placement(spec: LoadSpec) -> None:
+    """Only publish rows that still match the expert placement agreed before loading."""
+    if _expert_placement() != spec.expert_placement:
+        raise RuntimeError("Expert placement changed during weight loading")
+
+
 def build_load_spec(
     model_config: ModelConfig,
     *,
