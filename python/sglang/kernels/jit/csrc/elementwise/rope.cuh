@@ -34,6 +34,10 @@ struct FusedRopeStoreParams {
   const void* __restrict__ out_loc;
   int64_t v_stride_bytes;
   int64_t cache_stride_bytes;
+  // KV-cache row reserved as the sink for padded tokens (slot 0 of the
+  // zero-initialized padding row); writes targeting it are skipped. -1
+  // disables skipping so every location is written.
+  int64_t reserved_skip_index;
 };
 
 constexpr uint32_t kBlockSize = 128;
@@ -183,7 +187,9 @@ __global__ void fused_rope_store_kernel(const __grid_constant__ FusedRopeStorePa
   static_assert(kRopeDim == kDimPerThread * kWorkThreads);
   static_assert(sizeof(QDType) == sizeof(DType), "q/k must be same-size dtypes");
 
-  const auto& [base_params, v_ptr, k_cache, v_cache, out_loc, v_stride_bytes, cache_stride_bytes] = params;
+  const auto& [
+    base_params, v_ptr, k_cache, v_cache, out_loc, v_stride_bytes, cache_stride_bytes, reserved_skip_index
+  ] = params;
   const auto &[
     q, k, cos_sin_cache_ptr, positions, // pointers
     q_stride_bytes, k_stride_bytes, head_stride_bytes,  // strides
@@ -211,7 +217,7 @@ __global__ void fused_rope_store_kernel(const __grid_constant__ FusedRopeStorePa
     const int64_t token_id = idx / num_q_and_k_heads;
     const int64_t head_id = idx % num_q_and_k_heads;
     const auto pos = static_cast<const IdType*>(positions)[token_id];
-    const auto loc = static_cast<const IdType*>(out_loc)[token_id];
+    const int64_t loc = static_cast<int64_t>(static_cast<const IdType*>(out_loc)[token_id]);
     const auto load_q = head_id < num_qo_heads;
     const auto input_ = load_q ? pointer::offset(q, token_id * q_stride_bytes)  //
                                : pointer::offset(k, token_id * k_stride_bytes);
@@ -222,7 +228,11 @@ __global__ void fused_rope_store_kernel(const __grid_constant__ FusedRopeStorePa
       // q rotates in place only (no cache store); may be a different dtype.
       rope_rotate_head<QDType, kIsNeox, kRopeDim, kVecSize>(input, cos_ptr, sin_ptr, lane_id);
     } else {
-      const auto k_out = pointer::offset(k_cache, loc * cache_stride_bytes, head_id * head_stride_bytes);
+      // Padded tokens (loc == reserved_skip_index) still rotate k in place, but
+      // must not clobber the reserved zero-initialized padding row.
+      const auto k_out = (loc != reserved_skip_index)
+                             ? pointer::offset(k_cache, loc * cache_stride_bytes, head_id * head_stride_bytes)
+                             : nullptr;
       rope_rotate_head<DType, kIsNeox, kRopeDim, kVecSize>(input, cos_ptr, sin_ptr, lane_id, k_out);
     }
   }
@@ -233,11 +243,13 @@ __global__ void fused_rope_store_kernel(const __grid_constant__ FusedRopeStorePa
     using VStorage = AlignedVector<DType, kRopeDim / kWorkThreads>;
     const int64_t token_id = idx / num_kv_heads;
     const int64_t head_id = idx % num_kv_heads;
-    const auto loc = static_cast<const IdType*>(out_loc)[token_id];
-    const auto input = pointer::offset(v_ptr, token_id * v_stride_bytes, head_id * head_stride_bytes);
-    const auto input_vec = load_as<VStorage>(input, lane_id);
-    const auto output = pointer::offset(v_cache, loc * cache_stride_bytes, head_id * head_stride_bytes);
-    store_as<VStorage>(output, input_vec, lane_id);
+    const int64_t loc = static_cast<int64_t>(static_cast<const IdType*>(out_loc)[token_id]);
+    if (loc != reserved_skip_index) {
+      const auto input = pointer::offset(v_ptr, token_id * v_stride_bytes, head_id * head_stride_bytes);
+      const auto input_vec = load_as<VStorage>(input, lane_id);
+      const auto output = pointer::offset(v_cache, loc * cache_stride_bytes, head_id * head_stride_bytes);
+      store_as<VStorage>(output, input_vec, lane_id);
+    }
   }
   PDLTriggerSecondary<kUsePDL>();
 }
@@ -345,9 +357,11 @@ struct FusedRopeKernel {
       const tvm::ffi::TensorView v_cache,
       const tvm::ffi::TensorView cos_sin_cache,
       const tvm::ffi::TensorView positions,
-      const tvm::ffi::TensorView out_loc) {
+      const tvm::ffi::TensorView out_loc,
+      const int64_t reserved_skip_index) {
     if constexpr (kSupportFused) {
-      return _run_fused_impl(q, k, v, k_cache, v_cache, cos_sin_cache, positions, out_loc);
+      return _run_fused_impl(
+          q, k, v, k_cache, v_cache, cos_sin_cache, positions, out_loc, reserved_skip_index);
     } else {
       host::Panic("Fused rope + store is not supported for rope_dim ", kRopeDim);
     }
@@ -361,7 +375,8 @@ struct FusedRopeKernel {
       const tvm::ffi::TensorView v_cache,
       const tvm::ffi::TensorView cos_sin_cache,
       const tvm::ffi::TensorView positions,
-      const tvm::ffi::TensorView out_loc) {
+      const tvm::ffi::TensorView out_loc,
+      const int64_t reserved_skip_index) {
     using namespace host;
 
     auto N = SymbolicSize{"num_tokens"};
@@ -447,6 +462,7 @@ struct FusedRopeKernel {
         .out_loc = out_loc.data_ptr(),
         .v_stride_bytes = v_stride_bytes,
         .cache_stride_bytes = cache_stride_bytes,
+        .reserved_skip_index = reserved_skip_index,
     };
 
     const auto is_int32 = id_type.is_type<int32_t>();

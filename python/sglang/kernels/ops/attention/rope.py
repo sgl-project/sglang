@@ -184,6 +184,7 @@ def apply_rope_inplace_with_kvcache(
     *,
     is_neox: bool,
     rope_dim: int = 0,
+    reserved_skip_index: int = 0,
 ) -> None:
     """
     Fused inplace RoPE + KV cache store.
@@ -202,11 +203,24 @@ def apply_rope_inplace_with_kvcache(
         out_loc: Cache write locations of shape [num_tokens], same dtype as positions.
         is_neox: Whether to use GPT-NeoX style (True) or GPT-J interleaved (False).
         rope_dim: Rotary embedding dimension. Defaults to cos_sin_cache.size(-1).
+        reserved_skip_index: KV-cache location reserved for padded tokens. Writes
+            targeting it are skipped while q/k still rotate in place. Defaults to
+            the reserved CUDA-graph padding slot 0; pass -1 to disable skipping.
     """
     rope_dim = rope_dim or cos_sin_cache.size(-1)
     v = v.view_as(k)
     module = _jit_fused_rope_module(is_neox, rope_dim, k.dtype, q.dtype)
-    module.run_rope_store(q, k, v, k_cache, v_cache, cos_sin_cache, positions, out_loc)
+    module.run_rope_store(
+        q,
+        k,
+        v,
+        k_cache,
+        v_cache,
+        cos_sin_cache,
+        positions,
+        out_loc,
+        reserved_skip_index,
+    )
 
 
 # NOTE: this name is intentionally set as the old kernel in `sgl_kernel`
