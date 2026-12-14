@@ -84,6 +84,9 @@ policy on both sides.
 With `--enable-pd-role-switch`, `POST /pd_role_switch` changes an idle engine's role between prefill and decode. The opt-in extensions below, each off by default, widen what such an engine may be. They are set with environment variables, listed under [PD Role Switch](../references/environment_variables#pd-role-switch).
 
 - **Same shape, both roles ready** (`SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE=1`). The engine keeps what it needs for the other role: a decode engine builds its prefix tree, which stays out of use until it is a prefill engine, and an engine with speculative decoding may switch.
+- **Two MoE shapes** (also `SGLANG_PD_ROLE_SWITCH_SHAPES` and `SGLANG_PD_ROLE_SWITCH_WEIGHTS`). The prefill and decode roles may run different expert-parallel layouts, for example EP on prefill and TP on decode. A switch then runs in phases on every rank (prepare, stage, commit, or abort after a failed stage): the MoE weights are resharded in place between the engine's GPUs, checked against the checksum an engine launched in that shape wrote, and only then is the role changed. A failed stage is rolled back and leaves the engine in its old role. `target_shape` in the request lets a prefill engine take either shape.
+
+**Limitations.** A two-shape switch needs the Python front end: the Rust front end (`SGLANG_RUST_SERVER=1`) does not forward its phases on `/pd_role_switch`.
 
 ## Profiling in PD Disaggregation Mode
 

@@ -1333,6 +1333,12 @@ class Scheduler(
             self.tp_worker.start_startup_weight_load()
         self.maybe_init_draft_worker()
 
+        # A dual-shape engine moves its MoE weights into slots once (disaggregation/role_shape.py): now, before the
+        # KV pool is sized from what is left and before any graph records where the weights are.
+        from sglang.srt.disaggregation import role_shape
+
+        role_shape.install(self)
+
         # Prepare KV cache pools for all workers
         tic = time.perf_counter()
         self.init_memory_pools()

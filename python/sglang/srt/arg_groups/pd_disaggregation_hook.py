@@ -205,14 +205,15 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
         if cfg.enable_pd_role_switch:
             view = resolved_view(server_args)
             unsupported = []
+            # disaggregation/role_shape.py keeps both roles' MoE shape and swaps them at the switch
             from sglang.srt.disaggregation import role_shape
 
-            # An engine that keeps what it needs for the other role keeps its draft model through the
-            # switch (disaggregation/role_shape.py): speculative decoding is no reason to refuse.
-            keeps_draft = role_shape.enabled()
-            if view.ep_size > 1:
+            # two shapes: role_shape.py swaps the MoE shape with the role. One shape: only what does not depend on
+            # the shape is lifted (speculative decoding).
+            dual_shape, keeps_draft = role_shape.dual(), role_shape.enabled()
+            if view.ep_size > 1 and not dual_shape:
                 unsupported.append(f"expert parallelism (--ep-size {view.ep_size})")
-            if view.moe_a2a_backend != "none":
+            if view.moe_a2a_backend != "none" and not dual_shape:
                 unsupported.append(
                     f"MoE all-to-all (--moe-a2a-backend {view.moe_a2a_backend})"
                 )
