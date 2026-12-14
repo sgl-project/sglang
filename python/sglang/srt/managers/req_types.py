@@ -756,6 +756,18 @@ class MultimodalInputs:
             finally:
                 item.feature = None
 
+    def offload_embedding_pool_views(self) -> None:
+        """Copy pool-backed embeddings to host and free their EmbeddingPool slots."""
+        for item in self.mm_items:
+            if item.get_embedding_pool_lease() is None:
+                continue
+            precomputed = item.precomputed_embeddings
+            if isinstance(precomputed, torch.Tensor):
+                # Synchronous copy, so the slot is freed only after the bytes left it.
+                item.precomputed_embeddings = precomputed.to("cpu", copy=True)
+            item.keep_device_embedding = False
+            item.clear_embedding_pool_lease()
+
     @staticmethod
     def from_processor_output(
         obj: MultimodalProcessorOutput, *, requires_mm_token_modalities: bool = False

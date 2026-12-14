@@ -486,6 +486,38 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         gc.collect()
         self.assertNotIn(slot1, pool._inflight)
 
+    def test_session_retained_items_leave_the_pool_at_request_finish(self):
+        """A session keeps its mm_items after the request finishes; the pool slot must
+        be freed anyway, and the retained embeddings must survive segment reuse."""
+        pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
+        req1, addr1, slot1 = _make_rdma_waiting_req(pool, fill_val=13)
+        self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
+        mm_inputs1 = MultimodalInputs.from_processor_output(
+            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
+        )
+        req1.recv_req.mm_inputs = None
+        del req1
+        gc.collect()
+
+        session_req = SimpleNamespace(
+            multimodal_inputs=mm_inputs1, session=object(), finished_reason=None
+        )
+        Scheduler._release_mm_inputs(None, session_req)
+        gc.collect()
+        self.assertIs(session_req.multimodal_inputs, mm_inputs1)
+        self.assertNotIn(slot1, pool._inflight)
+        item = mm_inputs1.mm_items[0]
+        self.assertIsNone(item.get_embedding_pool_lease())
+        self.assertFalse(item.keep_device_embedding)
+
+        view2, addr2, slot2 = pool.alloc(64 * 128 * 2)
+        self.assertEqual(addr2, addr1)
+        view2.fill_(29)
+        self.assertEqual(
+            item.precomputed_embeddings.view(torch.uint8).unique().tolist(), [13]
+        )
+        pool.release(slot2)
+
     def test_abort_before_scheduler_releases_slot_immediately(self):
         pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
         req1, _, slot1 = _make_rdma_waiting_req(pool, fill_val=11)
