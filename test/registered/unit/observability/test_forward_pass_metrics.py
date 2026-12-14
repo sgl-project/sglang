@@ -1000,6 +1000,40 @@ class TestIdleMetrics(CustomTestCase):
             ),
         )
 
+    def test_idle_refreshes_routing_key_metrics(self):
+        """Idle and paused reports must not retain the previous batch's keys."""
+        self.reporter.current_scheduler_metrics_enabled = True
+        lists = self.scheduler.request_lists()
+        self.scheduler.request_lists = lambda: lists
+        for running, waiting, running_counts, all_counts in [
+            ([], [], [], []),
+            ([], ["queued", None], [], [1]),
+            ([None], [], [], []),
+            (["shared"], ["shared", "other"], [1], [2, 1]),
+        ]:
+            with self.subTest(running=running, waiting=waiting):
+                self.scheduler.running_batch.reqs = [
+                    SimpleNamespace(routing_key=k) for k in running
+                ]
+                lists[ListKind.WAITING] = [
+                    SimpleNamespace(routing_key=k) for k in waiting
+                ]
+                stats = self.reporter.stats
+                stats.num_running_reqs = QueueCount(total=2)
+                stats.num_unique_running_routing_keys = 1
+                stats.routing_key_running_req_counts = [2]
+                stats.routing_key_all_req_counts = [2]
+
+                self.reporter.metrics_collector.log_stats = Mock()
+                self.reporter._maybe_log_idle_metrics()
+
+                self.reporter.metrics_collector.log_stats.assert_called_once_with(stats)
+                self.assertEqual(
+                    stats.num_unique_running_routing_keys, len(running_counts)
+                )
+                self.assertEqual(stats.routing_key_running_req_counts, running_counts)
+                self.assertEqual(stats.routing_key_all_req_counts, all_counts)
+
     def test_idle_publishes_refreshed_kv_metrics(self):
         self.reporter.current_scheduler_metrics_enabled = True
         self.scheduler.disagg_decode_prealloc_queue = types.SimpleNamespace(
