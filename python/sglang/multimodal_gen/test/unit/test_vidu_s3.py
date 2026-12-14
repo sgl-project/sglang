@@ -433,7 +433,8 @@ def test_adapter_events_become_half_second_chunks():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph replay")
-def test_editing_graph_reuses_kv_only_within_one_window(monkeypatch):
+@pytest.mark.parametrize("reuse_source", [False, True])
+def test_editing_graph_reuses_kv_only_within_one_window(monkeypatch, reuse_source):
     from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import mini
 
     class TinyBackbone(mini.ViduS3DenseBackbone):
@@ -442,13 +443,14 @@ def test_editing_graph_reuses_kv_only_within_one_window(monkeypatch):
             self.device = torch.device("cuda")
             self.dtype = torch.float32
             self.timesteps = (0.0, 0.5, 1.0)
-            self.reuse_editing_source_kv = True
+            self.reuse_editing_source_kv = reuse_source
 
         def editing_step(
             self, video, source, step, pos, cache, *, step_kv, conditions, **kwargs
         ):
             # The second step must see the first step's input, even though
             # the Euler update has already changed video.
+            assert (source is None) == (reuse_source and step == 1)
             if not step_kv:
                 step_kv.append(mini.StepKV(video + conditions[0], source, 0, 1))
             kv = step_kv[0]

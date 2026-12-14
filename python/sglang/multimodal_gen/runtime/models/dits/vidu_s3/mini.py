@@ -472,11 +472,10 @@ class DenseAttention(nn.Module):
         pos: EditingPositions,
         *,
         cache_sink: bool,
-        source_kv: KV | None,
         step_kv: StepKV | None = None,
         return_kv: bool = True,
     ):
-        """Returns (target out, source out, current video KV, source KV, step KV).
+        """Returns (target out, source out, current video KV, step KV).
 
         Pass the returned ``step_kv`` back on the window's later steps: only the
         target rows (and the source rows when the source is recomputed) change.
@@ -488,7 +487,7 @@ class DenseAttention(nn.Module):
         )
         fused = fused_ops(self, xqkv)
 
-        if source_kv is None:
+        if source is not None:
             nqkv = sequence_to_heads(
                 self.x_qkv(source).unflatten(-1, shape), counts, self.cp_group
             )
@@ -508,12 +507,16 @@ class DenseAttention(nn.Module):
             # R1 uses a full-head segment rotation in the activation dtype.
             nq = apply_rotary(nq, pos.source_segment, low_precision=True)
             nk = apply_rotary(nk, pos.source_segment, low_precision=True)
-            source_kv = KV(nk, nv)
+            if step_kv is not None:
+                step_kv.key[step_kv.end :].copy_(nk)
+                step_kv.value[step_kv.end :].copy_(nv)
             source_out = self.attn(nq[None], nk[None], nv[None])[0]
             source_out = self.x_proj(
                 heads_to_sequence(source_out, counts, self.cp_group).flatten(1)
             )
         else:
+            # Later steps can read the source rows already stored after the target.
+            assert step_kv is not None
             source_out = None
 
         def build(current: KV) -> StepKV:
@@ -524,16 +527,13 @@ class DenseAttention(nn.Module):
                 + [conditions.reference, conditions.caption]
             )
             start = sum(kv.key.shape[0] for kv in blocks)
-            key, value = concat_kv(blocks + [current, source_kv])
+            key, value = concat_kv(blocks + [current, KV(nk, nv)])
             return StepKV(key, value, start, start + current.key.shape[0])
 
         if fused:
             if step_kv is None:
                 empty = xqkv.new_empty(xqkv.shape[:2] + xqkv.shape[3:])
                 step_kv = build(KV(empty, empty))
-            elif source_out is not None:
-                step_kv.key[step_kv.end :].copy_(source_kv.key)
-                step_kv.value[step_kv.end :].copy_(source_kv.value)
             raw = return_kv and not cache_sink
             xq, raw_k = self._fused_qkv(xqkv, pos.video, step_kv, raw_k=raw)
             rows = slice(step_kv.start, step_kv.end)
@@ -554,16 +554,13 @@ class DenseAttention(nn.Module):
             else:
                 step_kv.key[step_kv.start : step_kv.end].copy_(xk)
                 step_kv.value[step_kv.start : step_kv.end].copy_(xv)
-                if source_out is not None:
-                    step_kv.key[step_kv.end :].copy_(source_kv.key)
-                    step_kv.value[step_kv.end :].copy_(source_kv.value)
             # Sink positions stay fixed; rolling keys are re-rotated after eviction.
             current_video = KV(xk, xv) if cache_sink else raw_video
         out = self.attn(xq[None], step_kv.key[None], step_kv.value[None])[0]
         target_out = self.x_proj(
             heads_to_sequence(out, counts, self.cp_group).flatten(1)
         )
-        return target_out, source_out, current_video, source_kv, step_kv
+        return target_out, source_out, current_video, step_kv
 
 
 class DenseBlock(ViduS3BackboneBlock):
@@ -742,20 +739,18 @@ class DenseBlock(ViduS3BackboneBlock):
         pos,
         *,
         cache_sink: bool,
-        source_kv: KV | None,
         step_kv: StepKV | None = None,
         return_kv: bool = True,
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         ns, ng, nms, nmg = self.x_modulation[0].unbind(0)
-        vx, nx, video_kv, source_kv, step_kv = self.self_attention.forward_editing(
+        vx, nx, video_kv, step_kv = self.self_attention.forward_editing(
             self._scaled(target, xs),
             self._scaled(source, ns) if source is not None else None,
             conditions,
             history,
             pos,
             cache_sink=cache_sink,
-            source_kv=source_kv,
             step_kv=step_kv,
             return_kv=return_kv,
         )
@@ -769,7 +764,7 @@ class DenseBlock(ViduS3BackboneBlock):
             ).split((len(target), len(source)))
             source = self._scaled(source_out, nmg, source)
         target = self._scaled(target_out, xmg, target)
-        return target, source, video_kv, source_kv, step_kv
+        return target, source, video_kv, step_kv
 
 
 class FinalLayer(nn.Module):
@@ -1373,20 +1368,15 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         cache_sink,
         write,
         conditions,
-        source_cache,
-        step_kv: list[StepKV] | None = None,
+        step_kv: list[StepKV],
     ):
         video = self.patch_embed(split_sequence(video, self.cp_group))
         reuse_step_kv = bool(step_kv)
-        reuse_source = bool(source_cache)
-        source = (
-            None
-            if reuse_source
-            else self.patch_embed(split_sequence(source, self.cp_group))
-        )
+        if source is not None:
+            source = self.patch_embed(split_sequence(source, self.cp_group))
         saved = []
         for i, block in enumerate(self.vidu_blocks):
-            video, source, video_kv, source_kv, layer_kv = block(
+            video, source, video_kv, layer_kv = block(
                 block.forward_editing,
                 video,
                 source,
@@ -1395,13 +1385,10 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                 [part[i] for part in cache],
                 pos,
                 cache_sink=cache_sink,
-                source_kv=source_cache[i] if reuse_source else None,
                 step_kv=step_kv[i] if reuse_step_kv else None,
                 return_kv=write,
             )
-            if source_cache is not None and not reuse_source:
-                source_cache.append(source_kv)
-            if step_kv is not None and not reuse_step_kv:
+            if not reuse_step_kv:
                 step_kv.append(layer_kv)
             if write:
                 saved.append(video_kv)
@@ -1440,7 +1427,6 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
     def _editing_window(
         self, *, video, source, pos, cache, cache_sink, conditions, reuse_source
     ):
-        source_cache: list[KV] | None = [] if reuse_source else None
         step_kv: list[StepKV] = []
         for step in range(len(self.timesteps) - 1, 0, -1):
             if step < len(self.timesteps) - 1:
@@ -1448,14 +1434,13 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             s, t = self.timesteps[step - 1], self.timesteps[step]
             velocity, current = self.editing_step(
                 video.to(self.dtype),
-                source,
+                None if reuse_source and step_kv else source,
                 step,
                 pos,
                 cache,
                 cache_sink=cache_sink,
                 write=step == 1,
                 conditions=conditions,
-                source_cache=source_cache,
                 step_kv=step_kv,
             )
             video = video + velocity * (s - t)
