@@ -1867,6 +1867,73 @@ def test_late_instruction_keeps_each_turn_media_in_place():
     assert [m["role"] for m in text_only] == ["system", "user"]
 
 
+def test_late_instruction_before_a_media_turn_keeps_the_image_in_its_own_turn():
+    """The reverse direction: a text-only user turn, an instruction, then a user turn
+    that carries an image. What decides the fold is the content being placed, and that
+    content has media, so the turns stay separate and the image keeps a placeholder of
+    its own after the earlier turn's text, rather than landing on one that turn already
+    had or in front of it. Folding here would move the image either way."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager(is_multimodal=True)
+    tokenizer_manager.tokenizer.chat_template = INLINE_SYSTEM_TEMPLATE
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    def image_urls(message):
+        content = message.get("content")
+        if not isinstance(content, list):
+            return []
+        return [
+            part["image_url"]["url"]
+            for part in content
+            if part.get("type") == "image_url"
+        ]
+
+    def with_first_turn(first_text):
+        return serving._construct_input_messages(
+            ResponsesRequest(
+                model="x",
+                instructions="Stable instructions",
+                input=[
+                    {"role": "user", "content": first_text},
+                    {"role": "developer", "content": "Prefer short answers"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": "http://x/b.png"},
+                            {"type": "input_text", "text": "What is this?"},
+                        ],
+                    },
+                ],
+            )
+        )
+
+    # A plain first turn, and one whose text already carries a placeholder of its own.
+    for first_text in ("Environment context", "Look <image>"):
+        merged = with_first_turn(first_text)
+        assert [m["role"] for m in merged] == ["system", "user", "user"]
+        assert merged[1]["content"] == first_text
+        assert image_urls(merged[1]) == []
+        assert image_urls(merged[2]) == ["http://x/b.png"]
+
+        # DeepSeek-VL2 places media at placeholders written in the text, so the
+        # rendered turns show where the image actually sits.
+        conv = generate_chat_conv(
+            ChatCompletionRequest(model="x", messages=merged), "deepseek-vl2"
+        )
+        assert [image.url for image in conv.image_data] == ["http://x/b.png"]
+        user_turns = [
+            content for role, content in conv.messages if role == conv.roles[0]
+        ]
+        assert len(user_turns) == 2
+        assert user_turns[0] == first_text
+        assert user_turns[1].count("<image>") == 1
+        assert user_turns[1].index("<image>") < user_turns[1].index("What is this?")
+
+
 def test_late_instruction_folds_into_a_user_turn_that_has_media():
     """An instruction carries no media of its own, so it folds into the user turn
     before it even when that turn has an image: the fold cannot move that image out of

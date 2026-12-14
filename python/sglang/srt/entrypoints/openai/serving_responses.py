@@ -2570,18 +2570,17 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         def _append_to_prev_or_new_user(content: Any, turn: Optional[dict]) -> None:
             """Place a user turn, folding it into the one before it when that is a
-            user turn too: templates that alternate roles reject two in a row. Two
-            turns that each carry media of their own stay separate, but content with
-            no media of its own cannot move an image into the other turn's
-            placeholder, so it folds and keeps the roles alternating."""
+            user turn too: templates that alternate roles reject two in a row. Only
+            content that carries no media of its own folds: an instruction never
+            does, so it folds even into a user turn that has an image, and the roles
+            keep alternating. Content that does carry media stays a turn of its own,
+            whichever turn before it had media, so its image keeps a placeholder of
+            its own instead of landing on the other turn's."""
             if (
                 other_msgs
                 and isinstance(other_msgs[-1], dict)
                 and other_msgs[-1].get("role") == "user"
-                and (
-                    not _has_media(content)
-                    or not _has_media(other_msgs[-1].get("content"))
-                )
+                and not _has_media(content)
             ):
                 prev = dict(other_msgs[-1])
                 prev["content"] = _merge_user_contents(prev.get("content"), content)
