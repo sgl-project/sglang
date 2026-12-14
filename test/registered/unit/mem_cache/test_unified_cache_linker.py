@@ -645,6 +645,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         for peer_pages, relookup, hit_tokens, reduced_sizes in (
             (2, [2, 3], 4, [5, 1]),
             (2, [], 0, [5, 1]),
+            (2, TimeoutError(), 0, [5, 1]),
             (3, None, 6, [5]),
         ):
             with self.subTest(peer_pages=peer_pages, relookup=relookup):
@@ -657,7 +658,10 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     pages = len(
                         next(t for t in transfers if t.name == PoolName.KV).keys
                     )
-                    hits = [p for p in next(results) if p <= pages]
+                    result = next(results)
+                    if isinstance(result, TimeoutError):
+                        raise result
+                    hits = [p for p in result if p <= pages]
                     leased.update(hits[-1:])
                     return hits
 
@@ -1058,6 +1062,89 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert full.session_ref(cache.tree_core.node_by_id(published)) == 0
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
+
+    def test_shorter_prefetch_lease_is_agreed_before_allocating_slots(self):
+        for asynchronous in (False, True):
+            with self.subTest(asynchronous=asynchronous):
+                cache, backend, req, allocator = self._fixture(
+                    async_lookup=asynchronous
+                )
+                backend.restorable = [1, 2]
+                free = allocator.available_size()
+
+                def peer_loses_lease(value, op):
+                    if value.numel() == 5:
+                        # The peer initially held three pages. Both ranks hit two.
+                        value[-1] = 0
+                    elif value.ndim == 0:
+                        value.zero_()
+
+                cache._all_reduce_attn_groups = peer_loses_lease
+                self._enqueue(cache, req)
+                backend.prefetch.assert_not_called()
+                assert req.cache_request_handle not in cache.linker.prefetches
+                assert allocator.available_size() == free
+
+    def test_admission_lookup_failure_participates_in_the_miss_vote(self):
+        cache, backend, req, _ = self._fixture(async_lookup=False)
+        backend.lookup.side_effect = TimeoutError()
+        reduced = []
+        cache._all_reduce_attn_groups = lambda value, op: reduced.append(value.numel())
+        self._enqueue(cache, req)
+        req.init_next_round_input(cache)
+        assert reduced == [5, 5]
+        assert req.host_hit_length == 0
+
+    def test_stopped_or_failed_load_recomputes_without_queueing_a_second_read(self):
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped):
+                cache, backend, req, allocator = self._fixture(
+                    async_lookup=False, policy="best_effort"
+                )
+                self._enqueue(cache, req)
+                future = backend.prefetch_futures[-1]
+                assert future.set_running_or_notify_cancel()
+                if not stopped:
+                    future.set_result(False)
+                    cache.check_hicache_events()
+                assert cache.check_prefetch_progress(req.cache_request_handle)
+                req.init_next_round_input(cache)
+                assert req.host_hit_length == 0
+                if stopped:
+                    future.set_result(True)
+                    cache.check_hicache_events()
+                    req.init_next_round_input(cache)
+                    assert req.host_hit_length == 0
+                assert backend.lookup.call_count == 1
+                assert allocator.available_size() == 32
+                cache.linker.release_request(req.cache_request_handle)
+                retry = self._request(attempt=1)
+                retry.init_next_round_input(cache)
+                assert retry.host_hit_length == 6
+
+    def test_refused_or_evicted_prefetch_loads_layer_wise_at_admission(self):
+        """A prefetch hit the backend refused or the tree evicted must still load layer-wise at admission."""
+        for unavailable in ("refused", "evicted"):
+            with self.subTest(unavailable=unavailable):
+                cache, backend, req, allocator = self._fixture(async_lookup=False)
+                if unavailable == "refused":
+                    with patch.object(backend, "prefetch", return_value=None):
+                        self._enqueue(cache, req)
+                else:
+                    self._enqueue(cache, req)
+                    backend.prefetch_futures[-1].set_result(True)
+                    cache.check_hicache_events()
+                    cache.evict(EvictParams(num_tokens=6))
+                assert backend.lookup.call_count == 1
+                assert cache.check_prefetch_progress(req.cache_request_handle)
+                req.init_next_round_input(cache)
+                assert backend.lookup.call_count == 2
+                assert req.prefix_len == 0 and req.host_hit_length == 6
+                assert cache.linker.load_back(req)[0] == 6
+                assert len(backend.queued_loads) == 1
+                assert allocator.available_size() == 26
+                assert cache.linker.finish_loads() == []
+                cache.sanity_check()
 
 
 class _InMemoryUnifiedCacheLinker(UnifiedCacheLinker):
