@@ -62,7 +62,11 @@ def _policy_of(hf_config: Any) -> _DeepEPv2ModelPolicy | None:
     policy = _DEEPEP_V2_MODELS.get(architectures[0])
     if policy is None and architectures[0] == "PixtralForConditionalGeneration":
         text_config = getattr(hf_config, "text_config", None)
-        text_archs = getattr(text_config, "architectures", None) or ()
+        text_archs = (
+            (getattr(text_config, "architectures", None) or ())
+            if text_config is not None
+            else ()
+        )
         if text_archs:
             policy = _DEEPEP_V2_MODELS.get(text_archs[0])
     return policy

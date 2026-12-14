@@ -924,17 +924,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         if not isinstance(self.q_input_norm, LayerNorm):
             return False
-        method = getattr(self.wq_b, "quant_method", None)
-        weight_scale = getattr(
-            self.wq_b, "weight_scale_inv", getattr(self.wq_b, "weight_scale", None)
-        )
+        method = self.wq_b.quant_method
         if not (
             type(method) is Fp8LinearMethod
             and method.weight_block_size == [128, 128]
             and method.quant_config.activation_scheme == "dynamic"
             and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
             and self.wq_b.bias is None
-            and weight_scale is not None
+            and self.wq_b.weight_scale_inv is not None
         ):
             return False
         backend = method.w8a8_block_fp8_linear
@@ -968,14 +965,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 norm.bias if norm.use_bias else None,
                 norm.variance_epsilon,
             )
-            weight_scale = getattr(
-                self.wq_b, "weight_scale_inv", getattr(self.wq_b, "weight_scale", None)
-            )
             return deepgemm_w8a8_block_fp8_linear_with_fallback(
                 q_fp8,
                 self.wq_b.weight,
                 [128, 128],
-                weight_scale,
+                self.wq_b.weight_scale_inv,
                 input_scale=x_scale,
             )
         q = self.wq_b(self._norm_q_lora(q_lora))[0]
