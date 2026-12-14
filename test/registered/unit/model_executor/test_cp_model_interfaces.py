@@ -176,6 +176,52 @@ class TestCPModelInterfaces(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "prepared tail metadata"):
                 model.prepare_cp_logits_inputs(batch.input_ids, batch)
 
+    def test_cp_bcg_skips_pre_norm_gather_when_aux_present(self):
+        for capture_aux in (False, True):
+            with self.subTest(capture_aux=capture_aux):
+                batch = make_batch()
+                hidden = torch.ones(6, 3)
+                pre = torch.full((6, 4), 2.0)
+                aux = torch.full((6, 5), 3.0)
+                local_output = ((hidden, pre), aux) if capture_aux else (hidden, pre)
+                model = NS(
+                    capture_aux_hidden_states=capture_aux,
+                    pp_group=NS(is_last_rank=True),
+                    lm_head=object(),
+                    logits_processor=Mock(return_value=NS()),
+                )
+                runner = NS(
+                    prefill_cp_bcg_input=NS(live_local_tokens=6),
+                    model_runner=NS(model=model),
+                    backend=NS(replay=Mock(return_value=local_output)),
+                    _prefill_forward_context=lambda *a, **kw: nullcontext(),
+                )
+                seen = []
+
+                def gather(x, *_args):
+                    seen.append(x)
+                    return x
+
+                with (
+                    patch(BCG + ".cp_gather_after_forward", side_effect=gather),
+                    patch(BCG + ".torch.cuda.current_stream", return_value=None),
+                ):
+                    execute_prefill_cp_bcg(runner, batch, batch, 6, 6)
+
+                args, kwargs = model.logits_processor.call_args
+                torch.testing.assert_close(args[1], hidden)
+                if capture_aux:
+                    self.assertEqual(len(seen), 2)
+                    self.assertTrue(torch.equal(seen[0], hidden))
+                    self.assertTrue(torch.equal(seen[1], aux))
+                    self.assertNotIn("hidden_states_before_norm", kwargs)
+                else:
+                    self.assertEqual(len(seen), 1)
+                    self.assertIsInstance(seen[0], tuple)
+                    self.assertTrue(torch.equal(seen[0][0], hidden))
+                    self.assertTrue(torch.equal(seen[0][1], pre))
+                    torch.testing.assert_close(kwargs["hidden_states_before_norm"], pre)
+
 
 if __name__ == "__main__":
     unittest.main()
