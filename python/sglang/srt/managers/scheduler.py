@@ -6284,6 +6284,9 @@ class Scheduler(
                         # FIXME(lsyin): maybe move this to forward_batch_generation
                         batch_result.copy_done = self.device_module.Event()
                         self._relay_forward_payload(batch, future_indices, batch_result)
+                        batch_result.release_transient_device_outputs(
+                            return_hidden_states=batch.return_hidden_states
+                        )
                         if _is_hip:
                             # Cross-stream sync costs more than the tiny D2H it
                             # overlaps.
@@ -6392,6 +6395,9 @@ class Scheduler(
                             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
                     batch.input_ids = None  # rebuilt next iter from draft_token
                     self.update_cache_from_scheduler(batch, batch_result)
+                    batch_result.release_transient_device_outputs(
+                        return_hidden_states=batch.return_hidden_states
+                    )
                     # Only the last PP rank owns real results requiring D2H; other ranks
                     # consume device tensors rebuilt from the output ring.
                     batch_result.copy_done = self.device_module.Event()
@@ -6424,6 +6430,9 @@ class Scheduler(
                     )
                     batch.input_ids = None
                 self.update_cache_from_scheduler(batch, batch_result)
+                batch_result.release_transient_device_outputs(
+                    return_hidden_states=batch.return_hidden_states
+                )
                 self._copy_auxiliary_output_to_cpu(batch, batch_result)
 
             if self.uocr_runtime is not None:

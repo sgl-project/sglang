@@ -842,6 +842,12 @@ class TpModelWorker(BaseTpWorker):
                         logits_output, forward_batch
                     )
 
+            # The sampler has consumed the logits; beam capture keeps its own
+            # views, so retain them for the scheduler-side joint selection.
+            if logits_output is not None and logits_output.beam is None:
+                logits_output.next_token_logits = None
+                logits_output.next_token_logits_layout = None
+
             self._maybe_finalize_elastic_cuda_graph_scale()
             return batch_result
         else:

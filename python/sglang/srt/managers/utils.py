@@ -235,6 +235,32 @@ class GenerationBatchResult:
         non-final prefill split)."""
         return isinstance(self.next_token_ids, torch.Tensor)
 
+    def release_transient_device_outputs(
+        self, *, return_hidden_states: bool = False
+    ) -> None:
+        """Drop the forward's large transient device tensors once consumed.
+
+        An overlap-scheduled result outlives its forward by ``inflight_steps``
+        iterations, so keeping these allocations alive would double the
+        transient HBM footprint across steps. The scheduler calls this after the
+        relay and before the result's D2H copy, the last consumers of the
+        cleared fields. ``hidden_states`` is the readback's input when the
+        caller asked for it, so only then is it preserved.
+        """
+        logits_output = self.logits_output
+        if logits_output is None:
+            return
+        logits_output.next_token_logits = None
+        logits_output.next_token_logits_layout = None
+        logits_output.beam = None
+        logits_output.beam_normalizer = None
+        logits_output.mm_input_embeds = None
+        logits_output.full_logits = None
+        logits_output.last_hidden_states = None
+        logits_output.hidden_states_token_indices = None
+        if not return_hidden_states:
+            logits_output.hidden_states = None
+
     def get_num_generated_tokens(self, batch_size: int) -> int:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
 
