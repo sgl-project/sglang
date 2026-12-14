@@ -2,7 +2,7 @@
 Kimi-K3 BF16 dense linears on ROCm; decode GEMMs there are weight-bandwidth bound.
 
 ``SGLANG_K3_TARGET_DENSE_FP8``: ``auto`` (default: ``qkvg`` on gfx95 without
-``--enable-amd-monokernel`` or ``--kda-dwdp-size``, ``off`` otherwise) | ``off`` |
+``--enable-amd-monokernel`` or ``--dense-dwdp-size``, ``off`` otherwise) | ``off`` |
 ``qkvg`` (KDA q/k/v/g) | ``front`` (merged MoE front) | ``wide`` (front + KDA
 q/k/v/g). The front scopes replace the fp32 front (exact router logits) with a
 bf16-output FP8 GEMM, so they are opt-in.
@@ -21,14 +21,16 @@ _FP8_MAX = torch.finfo(_FP8).max
 _SCOPES = ("off", "qkvg", "front", "wide")
 
 
-def resolve_scope(value: str, gfx95: bool, amd_monokernel: bool, kda_dwdp: bool) -> str:
+def resolve_scope(
+    value: str, gfx95: bool, amd_monokernel: bool, dense_dwdp: bool
+) -> str:
     """``auto`` enables ``qkvg`` only on gfx95, whose FP8 is the OCP E4M3 emitted
     here (gfx942 uses the fnuz variant), and only without the AMD monokernel or
-    KDA DWDP, which read and stream the KDA projections as bf16. The front scopes
+    dense DWDP, which read and stream the KDA projections as bf16. The front scopes
     stay opt-in."""
     value = value.lower()
     if value == "auto":
-        return "qkvg" if gfx95 and not (amd_monokernel or kda_dwdp) else "off"
+        return "qkvg" if gfx95 and not (amd_monokernel or dense_dwdp) else "off"
     if value not in _SCOPES:
         raise ValueError(
             f"SGLANG_K3_TARGET_DENSE_FP8={value!r}; expected auto|off|qkvg|front|wide"
@@ -42,7 +44,7 @@ def scope() -> str:
         value,
         gfx95=is_gfx95_supported(),
         amd_monokernel=bool(get_exec().kernel.enable_amd_monokernel),
-        kda_dwdp=get_parallel().kda_dwdp_size is not None,
+        dense_dwdp=get_parallel().dense_dwdp_size is not None,
     )
     print_info_once(
         f"Kimi-K3 static FP8 dense linears: {resolved} "

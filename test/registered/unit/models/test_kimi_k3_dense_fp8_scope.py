@@ -1,5 +1,5 @@
 """SGLANG_K3_TARGET_DENSE_FP8 resolves to an FP8 scope; auto is qkvg on gfx95
-only, and off with the AMD monokernel or KDA DWDP. The front scopes are never
+only, and off with the AMD monokernel or dense DWDP. The front scopes are never
 automatic."""
 
 import os
@@ -7,17 +7,19 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from sglang.srt.arg_groups.arg_utils import namespace_of
 from sglang.srt.environ import envs
 from sglang.srt.models.kimi_k3_amd import dense_fp8
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _resolve(value: str, gfx95: bool, amd_monokernel=False, kda_dwdp=False) -> str:
+def _resolve(value: str, gfx95: bool, amd_monokernel=False, dense_dwdp=False) -> str:
     return dense_fp8.resolve_scope(
-        value, gfx95=gfx95, amd_monokernel=amd_monokernel, kda_dwdp=kda_dwdp
+        value, gfx95=gfx95, amd_monokernel=amd_monokernel, dense_dwdp=dense_dwdp
     )
 
 
@@ -32,17 +34,17 @@ class TestResolveScope(CustomTestCase):
         # The monokernel reads the KDA projections as bf16.
         self.assertEqual(_resolve("auto", gfx95=True, amd_monokernel=True), "off")
 
-    def test_auto_is_off_with_kda_dwdp(self):
-        # KDA DWDP streams the bf16 fused_qkvg_proj weight.
-        self.assertEqual(_resolve("auto", gfx95=True, kda_dwdp=True), "off")
+    def test_auto_is_off_with_dense_dwdp(self):
+        # Dense DWDP streams the bf16 fused_qkvg_proj weight.
+        self.assertEqual(_resolve("auto", gfx95=True, dense_dwdp=True), "off")
 
     def test_explicit_values_pass_through(self):
         for value in ("off", "qkvg", "front", "wide"):
             for gfx95 in (True, False):
                 for amd_monokernel in (True, False):
-                    for kda_dwdp in (True, False):
+                    for dense_dwdp in (True, False):
                         self.assertEqual(
-                            _resolve(value, gfx95, amd_monokernel, kda_dwdp), value
+                            _resolve(value, gfx95, amd_monokernel, dense_dwdp), value
                         )
 
     def test_value_is_case_insensitive(self):
@@ -55,12 +57,12 @@ class TestResolveScope(CustomTestCase):
 
 class TestScopeFromEnv(CustomTestCase):
     def _scope(
-        self, gfx95: bool, amd_monokernel: bool = False, kda_dwdp_size=None
+        self, gfx95: bool, amd_monokernel: bool = False, dense_dwdp_size=None
     ) -> tuple[str, bool, bool]:
         exec_config = SimpleNamespace(
             kernel=SimpleNamespace(enable_amd_monokernel=amd_monokernel)
         )
-        parallel = SimpleNamespace(kda_dwdp_size=kda_dwdp_size)
+        parallel = SimpleNamespace(dense_dwdp_size=dense_dwdp_size)
         with (
             mock.patch.object(dense_fp8, "is_gfx95_supported", return_value=gfx95),
             mock.patch.object(dense_fp8, "get_exec", return_value=exec_config),
@@ -71,6 +73,11 @@ class TestScopeFromEnv(CustomTestCase):
                 dense_fp8.front_enabled(),
                 dense_fp8.qkvg_enabled(),
             )
+
+    def test_reads_published_parallel_fields(self):
+        # scope() reads get_parallel().dense_dwdp_size, which _scope mocks.
+        namespaces = namespace_of(ServerArgs)
+        self.assertEqual(namespaces["dense_dwdp_size"].split(".")[0], "parallel")
 
     def test_default_is_auto(self):
         self.assertEqual(envs.SGLANG_K3_TARGET_DENSE_FP8.default, "auto")
@@ -89,11 +96,11 @@ class TestScopeFromEnv(CustomTestCase):
                 self._scope(gfx95=True, amd_monokernel=True), ("off", False, False)
             )
 
-    def test_unset_is_off_with_kda_dwdp(self):
+    def test_unset_is_off_with_dense_dwdp(self):
         with mock.patch.dict(os.environ):
             os.environ.pop("SGLANG_K3_TARGET_DENSE_FP8", None)
             self.assertEqual(
-                self._scope(gfx95=True, kda_dwdp_size=8), ("off", False, False)
+                self._scope(gfx95=True, dense_dwdp_size=8), ("off", False, False)
             )
 
     def test_explicit_front_applies_with_the_amd_monokernel(self):

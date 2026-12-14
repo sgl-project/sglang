@@ -2534,10 +2534,10 @@ class KimiK3DeltaAttention(nn.Module):
             from sglang.srt.models.kimi_k3_amd import dense_fp8
 
             if dense_fp8.qkvg_enabled():
-                if self._kda_dwdp:
+                if self._dense_dwdp:
                     raise ValueError(
                         "SGLANG_K3_TARGET_DENSE_FP8=qkvg|wide is not supported with "
-                        "KDA DWDP, which streams the bf16 fused_qkvg_proj weight."
+                        "dense DWDP, which streams the bf16 fused_qkvg_proj weight."
                     )
                 # E4M3 q/k/v/g; f_a/b stay bf16, so the whole-in-proj merge
                 # below no longer applies (dtype mismatch).

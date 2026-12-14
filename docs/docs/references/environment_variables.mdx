@@ -2091,7 +2091,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_K3_TARGET_DENSE_FP8</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Kimi-K3 on ROCm: static per-tensor FP8 for BF16 dense linears. <code>qkvg</code> covers the KDA <code>[q,k,v,g]</code> projection, <code>front</code> the merged MoE front, <code>wide</code> both, <code>off</code> keeps BF16. The front scopes replace the fp32 front (exact router logits) with a BF16-output FP8 GEMM, so they are opt-in. <code>auto</code> is <code>qkvg</code> on gfx95 and <code>off</code> on other GPUs, with <code>--enable-amd-monokernel</code> (reads the KDA projections as BF16) or with <code>--kda-dwdp-size</code> (streams the BF16 KDA projection weight).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Kimi-K3 on ROCm: static per-tensor FP8 for BF16 dense linears. <code>qkvg</code> covers the KDA <code>[q,k,v,g]</code> projection, <code>front</code> the merged MoE front, <code>wide</code> both, <code>off</code> keeps BF16. The front scopes replace the fp32 front (exact router logits) with a BF16-output FP8 GEMM, so they are opt-in. <code>auto</code> is <code>qkvg</code> on gfx95 and <code>off</code> on other GPUs, with <code>--enable-amd-monokernel</code> (reads the KDA projections as BF16) or with <code>--dense-dwdp-size</code> (streams the BF16 KDA projection weight).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>auto</code></td>
     </tr>
     <tr>
