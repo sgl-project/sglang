@@ -602,7 +602,6 @@ class TritonLoRABackend(BaseLoRABackend):
 
         batch_info.expected_tokens = expected_tokens
 
-        # Copy to device asynchronously
         batch_info.lora_ranks[: self.max_device_loras].copy_(
             lora_ranks_tensor, non_blocking=True
         )

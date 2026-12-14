@@ -380,7 +380,6 @@ class LoRAPipeline(ComposedPipelineBase):
         self.lora_path = None
         self.lora_nickname = "default"
 
-        # Initialize from server_args
         self.device = get_local_torch_device()
         self.exclude_lora_layers = (
             self.server_args.pipeline_config.dit_config.arch_config.exclude_lora_layers

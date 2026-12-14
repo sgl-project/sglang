@@ -75,10 +75,8 @@ def check_lora_server_args(server_args: Any):
                 f"so --max-host-loras must be less than or equal to double --max-device-loras: {max_host_loras_limit}"
             )
 
-        # Validate compatibility with speculative decoding
         check_lora_speculative_compatibility(server_args)
 
-        # Parse lora_paths
         if isinstance(cfg.lora_paths, list):
             parsed_lora_paths = []
             for lora_path in cfg.lora_paths:
@@ -154,12 +152,10 @@ def check_lora_server_args(server_args: Any):
                     "If 'all' is specified in --lora-target-modules, it should be the only module specified."
                 )
 
-        # Ensure sufficient information is provided for LoRA initialization.
         assert cfg.lora_paths or (cfg.max_lora_rank and cfg.lora_target_modules), (
             "When no initial --lora-paths is provided, you need to specify both --max-lora-rank and --lora-target-modules for LoRA initialization."
         )
 
-        # Validate max_host_loras
         if cfg.max_host_loras is not None:
             assert cfg.max_host_loras >= cfg.max_device_loras, (
                 "max_host_loras should be greater than or equal to max_device_loras. "

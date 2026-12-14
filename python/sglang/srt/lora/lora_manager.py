@@ -131,7 +131,6 @@ class LoRAManager:
         self.lora_strict_loading: bool = get_lora().lora_strict_loading
         self.speculative_algorithm: Optional[str] = get_spec().speculative_algorithm
 
-        # LoRA backend for running sgemm kernels
         logger.info(f"Using {lora_backend} as backend of LoRA kernels.")
         backend_type = get_backend_from_name(lora_backend)
         self.lora_backend: BaseLoRABackend = backend_type(
@@ -144,7 +143,6 @@ class LoRAManager:
                 f"LoRA backend {lora_backend!r} does not support DP attention"
             )
 
-        # Initialize mutable internal state of the LoRAManager.
         self.init_state(
             max_lora_rank=max_lora_rank,
             target_modules=target_modules,
@@ -391,7 +389,6 @@ class LoRAManager:
                 f"Failed to load {lora_ref.lora_name} because LoRA serving currently doesn't support DoRA adapters"
             )
 
-        # Check if this LoRA adapter is already loaded
         for existing_lora_ref in self.lora_refs.values():
             if lora_ref.lora_name == existing_lora_ref.lora_name:
                 raise ValueError(
@@ -404,7 +401,6 @@ class LoRAManager:
                     f"but another copy is being loaded with name: {lora_ref.lora_name}"
                 )
 
-        # Check if the LoRA adapter shape is compatible with the current LoRA memory pool configuration.
         memory_pool = getattr(self, "memory_pool", None)
         incompatible = memory_pool and not memory_pool.can_support(lora_config)
         if incompatible:
@@ -473,11 +469,9 @@ class LoRAManager:
         if len(lora_ids) > self.max_device_loras:
             return False
 
-        # skip pinned LoRA check if no pinned LoRA adapters are loaded.
         if self.num_pinned_loras == 0:
             return True
 
-        # counting the number of pinned LoRA adapters in the batch.
         pinned_loras_in_batch = 0
         for lora_id in lora_ids:
             if lora_id is not None:
@@ -503,7 +497,6 @@ class LoRAManager:
         running_loras: set[Optional[str]] = set(),
         pp_loras: Optional[set[Optional[str]]] = None,
     ):
-        # Load active loras into lora memory pool
         cur_uids = new_loras | running_loras
         if pp_loras and self.validate_lora_batch(cur_uids | pp_loras):
             cur_uids |= pp_loras

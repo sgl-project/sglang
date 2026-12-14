@@ -201,7 +201,6 @@ class LoRAMemoryPool:
         # attn_tp-local rank, so the buffer shapes must match that shard.
         self.attn_tp_size: int = parallel.attn_tp_size
 
-        # Initialize eviction policy
         self.eviction_policy = get_eviction_policy(eviction_policy)
 
         # Both A_buffer and B_buffer maps lora weight names to its buffer space.
@@ -566,7 +565,6 @@ class LoRAMemoryPool:
                     module_name, output_dim, effective_tp_size
                 )
 
-        # Check if MoE module and return appropriate shape
         if self.is_moe_module(module_name):
             if self.is_shared_moe_module(module_name):
                 expert_dim = self._get_num_shared_experts(base_model)
@@ -797,7 +795,6 @@ class LoRAMemoryPool:
             for buffer_id in range(self.max_device_loras):
                 uid = self.buffer_id_to_uid[buffer_id]
 
-                # Skip if this adapter is needed by current batch
                 if uid in cur_uids:
                     continue
 
@@ -819,16 +816,12 @@ class LoRAMemoryPool:
             # and no other adapters can be evicted.
             non_none_candidates = candidates - {None}
             if non_none_candidates:
-                # Prioritize evicting actual LoRA adapters
                 candidates_to_use = non_none_candidates
             else:
-                # Only None is available for eviction (batch is all LoRA requests)
                 candidates_to_use = candidates
 
-            # Select victim using eviction policy
             victim_uid = self.eviction_policy.select_victim(candidates_to_use)
 
-            # Evict the selected victim
             victim_buffer_id = self.uid_to_buffer_id[victim_uid]
             self.uid_to_buffer_id.pop(victim_uid)
             self.eviction_policy.remove(victim_uid)

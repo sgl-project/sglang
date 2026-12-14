@@ -355,7 +355,6 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
             max_num_segments = batch_info.weight_indices.shape[0]
             has_unused_cuda_graph_segments = num_segments < max_num_segments
 
-        # Copy to device asynchronously
         batch_info.lora_ranks[: self.max_device_loras].copy_(
             lora_ranks_tensor, non_blocking=True
         )

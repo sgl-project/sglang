@@ -1250,7 +1250,6 @@ class SchedulerMetricsReporter:
             return
 
         try:
-            # Get LoRA memory pool stats
             lora_manager = self.scheduler.tp_worker.model_runner.lora_manager
             if lora_manager is None or lora_manager.memory_pool is None:
                 return
@@ -1275,11 +1274,9 @@ class SchedulerMetricsReporter:
                         if hasattr(req, "lora_id") and req.lora_id is not None:
                             active_lora_ids.add(req.lora_id)
 
-            # Count active adapters (excluding None for base model)
             slots_used = len(active_lora_ids)
             utilization = slots_used / slots_total if slots_total > 0 else 0.0
 
-            # Update stats
             self.stats.lora_pool_slots_used = slots_used
             self.stats.lora_pool_slots_total = slots_total
             self.stats.lora_pool_utilization = utilization

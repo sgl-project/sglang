@@ -904,9 +904,7 @@ class TestDrainerWithRadixCache(_RoutingTestCase):
 class TestOverlapLoadingWithDrainer(_RoutingTestCase):
     """B2. Overlap loading x drainer. Overlap loading stages weights on a side
     stream while the drainer concurrently displaces adapters, so a staged copy can
-    land in a slot the drainer has already reclaimed. This is the graph-OFF twin
-    of C5 in test_lora_comb_xpu.py -- if that fails and this passes, the fault is
-    graph capture rather than the interaction."""
+    land in a slot the drainer has already reclaimed."""
 
     SLOTS = [ADAPTER_A, ADAPTER_B, ADAPTER_C]
     MAX_DEVICE_LORAS = 2

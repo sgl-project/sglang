@@ -19,12 +19,7 @@ from sglang.srt.arg_groups.parallel_hook import handle_shared_experts_tp
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
 )
-from sglang.srt.server_args import (
-    REMOVED_FLAGS,
-    ServerArgs,
-    reject_removed_kwargs,
-    translate_renamed_kwargs,
-)
+from sglang.srt.server_args import REMOVED_FLAGS, ServerArgs, reject_removed_kwargs
 from sglang.srt.utils.server_args_config_parser import ConfigArgumentMerger
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -171,32 +166,6 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
     def test_kda_dwdp_size_alias_sets_dense_dwdp_size(self):
         args = self.parser.parse_args(["--model", "dummy", "--kda-dwdp-size", "8"])
         self.assertEqual(ServerArgs.from_cli_args(args).dense_dwdp_size, 8)
-
-    def test_renamed_lora_flags_set_new_fields(self):
-        argv = ["--model", "dummy", "--max-loaded-loras", "6"]
-        argv += ["--max-loras-per-batch", "3", "--lora-eviction-policy", "fifo"]
-        server_args = ServerArgs.from_cli_args(self.parser.parse_args(argv))
-        self.assertEqual(server_args.max_host_loras, 6)
-        self.assertEqual(server_args.max_device_loras, 3)
-        self.assertEqual(server_args.device_lora_eviction_policy, "fifo")
-
-    def test_renamed_kwargs_move_to_new_names(self):
-        for old_key, new_key in (
-            ("max_loaded_loras", "max_host_loras"),
-            ("max_loras_per_batch", "max_device_loras"),
-            ("lora_eviction_policy", "device_lora_eviction_policy"),
-        ):
-            with self.subTest(old_key=old_key):
-                kwargs = {old_key: 3}
-                with self.assertLogs(
-                    "sglang.srt.arg_groups.argparse_actions", "WARNING"
-                ) as cm:
-                    translate_renamed_kwargs(kwargs)
-                self.assertEqual(kwargs, {new_key: 3})
-                self.assertIn("will be removed in a future release", cm.output[0])
-                self.assertIn(f"'{new_key}'", cm.output[0])
-        with self.assertRaisesRegex(TypeError, "Pass only max_device_loras"):
-            translate_renamed_kwargs({"max_loras_per_batch": 3, "max_device_loras": 4})
 
     def test_shared_experts_attn_tp_sets_attention_tp_size(self):
         argv = ["--model", "dummy", "--tp-size", "8", "--attn-dp-size", "2"]

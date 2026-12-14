@@ -309,7 +309,6 @@ class AscendLoRABackend(BaseLoRABackend):
                 permutation=None,
             )
 
-        # Copy to device asynchronously
         batch_info.lora_ranks[: self.max_device_loras].copy_(
             lora_ranks_tensor, non_blocking=True
         )

@@ -774,7 +774,6 @@ class TokenizerControlMixin:
                 "Retry the unload before loading it again."
             )
 
-        # Generate new uniquely identifiable LoRARef object.
         new_adapter = LoRARef(
             lora_name=obj.lora_name,
             lora_path=lora_path,
