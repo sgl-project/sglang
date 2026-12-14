@@ -4,7 +4,10 @@ description: Serve Robbyant's LingBot-VLA-2.0 Base and RoboTwin action policies 
 tag: dVLA
 modalities: [action]
 use_cases: [robotics]
+capabilities: [moe]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=vla">VLA</a></div>
 
 ## 1. Model Introduction
 
