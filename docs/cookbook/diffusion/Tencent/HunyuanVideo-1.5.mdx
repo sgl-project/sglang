@@ -4,9 +4,11 @@ description: "Deploy HunyuanVideo-1.5 text-to-video and image-to-video with SGLa
 metatags:
     description: "Serve HunyuanVideo-1.5 480p and 720p text-to-video and image-to-video checkpoints with native SGLang Diffusion components."
 modalities: [video]
+use_cases: [video-generation]
+capabilities: [t2v, i2v]
 ---
 
-<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a></div>
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a></div>
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
 import { Deployment } from '/src/snippets/_deployment.jsx';
