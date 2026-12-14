@@ -1,12 +1,18 @@
 """Engram group_shards config checks and group-store slot claiming. CPU only."""
 
+import ctypes
 import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
+
+import torch
 
 from sglang.srt.arg_groups.engram_config import EngramConfig
+from sglang.srt.layers import engram
 from sglang.srt.layers.engram import _check_group_layout, _claim_group_slot
+from sglang.srt.mem_cache.pool_host import common as host_common
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -35,9 +41,7 @@ class TestEngramGroupStore(CustomTestCase):
         world = 4
         with tempfile.TemporaryDirectory() as store:
             with ThreadPoolExecutor(world) as pool:
-                slots = list(
-                    pool.map(_claim_group_slot, [store] * world, [world] * world)
-                )
+                slots = list(pool.map(_claim_group_slot, [store] * world, [world] * world))
             self.assertEqual(sorted(slots), list(range(world)))
             with self.assertRaisesRegex(RuntimeError, "slots are taken"):
                 _claim_group_slot(store, world)
@@ -64,6 +68,32 @@ class TestEngramGroupStore(CustomTestCase):
                 self.assertRaisesRegex(RuntimeError, "same Engram table"),
             ):
                 _check_group_layout(mine, peer, 1)
+
+
+class TestEngramHostTable(CustomTestCase):
+    def test_hip_gtt_shard_uses_the_owned_allocation_and_device_alias(self):
+        backing = (ctypes.c_uint8 * 13)()
+        ptr = ctypes.addressof(backing)
+        with (
+            mock.patch.object(engram, "_is_hip", True),
+            mock.patch.dict(
+                os.environ,
+                {"SGLANG_ENGRAM_HOST_GTT": "1", "HSA_USERPTR_FOR_PAGED_MEM": "0"},
+            ),
+            mock.patch.object(host_common, "_hip_host_malloc", return_value=ptr) as alloc,
+            mock.patch.object(host_common, "_hip_host_free"),
+            mock.patch.object(engram, "_registered_device_ptr", return_value=ptr + 4096) as alias,
+        ):
+            table = engram._HostTable("none", 13, "test", None)
+            table.bytes.copy_(torch.arange(13, dtype=torch.uint8))
+            table.dirty = True
+            table.finish_load("test")
+            self.assertEqual(list(backing), list(range(13)))
+            self.assertEqual(table.device_ptr, ptr + 4096)
+            self.assertFalse(table.dirty)
+            alloc.assert_called_once_with(13)
+            alias.assert_called_once_with(ptr)
+            del table
 
 
 if __name__ == "__main__":
