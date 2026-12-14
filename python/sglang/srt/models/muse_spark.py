@@ -1950,6 +1950,23 @@ class MuseSpark1xModel(nn.Module):
             return _pack_taps(aux_hidden_states)
         return [a.to(self.operator_dtype) for a in aux_hidden_states]
 
+    def prebuild_capture_state(self) -> dict[str, int]:
+        """Under CUDA graph persistence, before the first capture of a save or load
+        start: what the layers' first forward otherwise builds inside a captured graph."""
+        max_tokens = _largest_prefill_graph_tokens()
+        return {
+            "B SP symmetric-memory workspace": (
+                0
+                if max_tokens is None
+                else prebuild_sp_workspace(
+                    layers=self.layers,
+                    hopper_kernels=self.hopper_kernels,
+                    max_tokens=max_tokens,
+                )
+            ),
+            "verify attention layers": prebuild_verify_attention(self.layers),
+        }
+
     def _logits_rows(self, fb: ForwardBatch) -> Optional[torch.Tensor]:
         """Rows LogitsProcessor keeps, if nothing else reads the last layer's other rows."""
         if (
@@ -2450,12 +2467,59 @@ class MuseSparkTextForCausalLM(nn.Module):
         )
 
 
+def _largest_prefill_graph_tokens() -> Optional[int]:
+    """Tokens of the largest captured prefill shape; None without prefill graphs."""
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+    from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+        get_prefill_num_tokens_to_capture,
+    )
+
+    prefill = get_exec().graph.cuda_graph_config.prefill
+    # Without prefill graphs a prefill runs eagerly and grows the workspace itself.
+    if prefill.backend == Backend.DISABLED or not prefill.bs:
+        return None
+    return max(get_prefill_num_tokens_to_capture(prefill.bs))
+
+
 def bind_hopper_post_load_hook(model: nn.Module) -> None:
     """On the Hopper path, the runner's post-load kernel hook sizes the fused W4A16
     runtime; it runs after the quant hooks, whose staging contexts free the native
     experts. Without the hook, other GPUs load as on main."""
     if _hopper_kernels_enabled():
         model.precompile_kernels_after_loading = init_fused_w4a16_runtime
+
+
+def prebuild_sp_workspace(
+    *, layers: nn.Module, hopper_kernels: bool, max_tokens: int
+) -> int:
+    """Under CUDA graph persistence, before capture: the torch symmetric-memory
+    workspace the Hopper SP matmuls of a ``max_tokens`` prefill (the largest
+    captured shape) request; a plain start grows it in its first eager forward of
+    that shape. Returns the bytes requested (0 when SP or that path is off)."""
+    if not (
+        hopper_kernels
+        and layernorm_sp.layernorm_sp_enabled()
+        and layernorm_sp.runs_sp(ForwardMode.EXTEND, max_tokens)
+    ):
+        return 0
+    linears = [
+        module for module in layers.modules() if hasattr(module, "_sp_fused_min_tokens")
+    ]
+    return layernorm_sp.prebuild_torch_symm_mem_workspace(linears, max_tokens)
+
+
+def prebuild_verify_attention(layers) -> int:
+    """Under CUDA graph persistence, before capture: the Hopper DFlash verify
+    attention state its first call builds (module, frequency rows), when DFlash
+    verifies on this target. Returns the number of fused attention layers."""
+    from sglang.srt.runtime_context import get_spec
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if not SpeculativeAlgorithm.from_string(
+        get_spec().speculative_algorithm
+    ).is_dflash():
+        return 0
+    return glue.prebuild_verify_attention(layer.self_attn for layer in layers)
 
 
 # Preserve the CUDA implementation and its FlashInfer/JIT optimizations.
