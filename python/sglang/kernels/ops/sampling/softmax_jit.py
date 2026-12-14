@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 import torch
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils import arch as jit_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -95,8 +96,12 @@ def _jit_softmax_sample_module(
 
 
 def _vec_size() -> int:
-    # fp32 elements per vector; mirrors `kMaxVecBytes`
-    return current_arch().max_vec_bytes // 4
+    # Match device::kMaxVecBytes in utils.cuh. Blackwell's 32-byte
+    # vectors also require a CUDA 12.9+ toolkit at JIT compile time.
+    vec_bytes = current_arch().max_vec_bytes
+    if vec_bytes == 32 and jit_arch._jit_cuda_version() < (12, 9):
+        vec_bytes = 16
+    return vec_bytes // 4
 
 
 _INPUT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)

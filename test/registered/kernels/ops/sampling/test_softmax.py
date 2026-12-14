@@ -7,6 +7,8 @@ register_amd_ci(est_time=10, stage="base-b", runner_config="1-gpu-small-amd")
 
 import unittest
 from itertools import product
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -31,6 +33,31 @@ class TestTemperatureSoftmax(CustomTestCase):
 
         torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-7)
 
+    def test_jit_vocab_capacity_matches_compiled_vector_width(self):
+        from sglang.kernels.jit.utils import arch as jit_arch
+        from sglang.kernels.ops.sampling import softmax_jit
+
+        vocab_size = 248320
+        arch = SimpleNamespace(
+            max_vec_bytes=32, cuda=SimpleNamespace(supports_cluster=True)
+        )
+        for toolkit, width in [((12, 8), 4), ((12, 9), 8)]:
+            with (
+                self.subTest(toolkit=toolkit),
+                patch.object(softmax_jit, "current_arch", return_value=arch),
+                patch.object(jit_arch, "_jit_cuda_version", return_value=toolkit),
+                patch.object(softmax_jit, "_cluster_capacity", return_value=1),
+            ):
+                for threads in [
+                    softmax_jit._THREADS_OPTIONS,
+                    (softmax_jit._SAMPLE_THREADS,),
+                ]:
+                    for cfg in softmax_jit._candidates(vocab_size, threads):
+                        capacity = (
+                            cfg.cluster_size * cfg.threads * cfg.vecs_per_thread * width
+                        )
+                        self.assertGreaterEqual(capacity, vocab_size)
+
     def test_dense_logits(self):
         generator = torch.Generator(device="cuda").manual_seed(0)
         for rows, vocab_size in (
@@ -41,6 +68,7 @@ class TestTemperatureSoftmax(CustomTestCase):
             (1, 131072),
             (4, 154880),
             (64, 131072),
+            (1, 248320),
             (1, 262144),
             (7, 65537),
             (32, 128257),
