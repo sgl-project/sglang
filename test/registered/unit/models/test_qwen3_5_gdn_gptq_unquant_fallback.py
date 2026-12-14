@@ -18,6 +18,7 @@ from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
+from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.quantization.gptq.gptq import (
     GPTQConfig,
@@ -86,12 +87,14 @@ def _make_gptq_marlin_config(dynamic=None, packed_modules_mapping=None):
 
 
 def _make_dummy_loader_module(
-    proj_module, prefix="model.layers.0.linear_attn.in_proj_ba"
+    proj_module,
+    prefix="model.layers.0.linear_attn.in_proj_ba",
+    unused_checkpoint_weight=None,
 ):
     class _DummyModel(torch.nn.Module):
         # Reuse the production predicates called by the unbound loaders below.
         is_unused_checkpoint_weight = staticmethod(
-            Qwen3_5ForCausalLM.is_unused_checkpoint_weight
+            unused_checkpoint_weight or Qwen3_5ForCausalLM.is_unused_checkpoint_weight
         )
         _is_unused_checkpoint_weight = staticmethod(
             Qwen3NextForCausalLM._is_unused_checkpoint_weight
@@ -887,19 +890,18 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
                 "lm_head": False,
             }
         )
-        mock_moe = SimpleNamespace(
-            __class__=FusedMoE,
+        # Through the real entry point: ``FusedMoE.__init__`` resolves the quant
+        # method, so a field this config reads that the class does not set fails
+        # here instead of passing against a stand-in.
+        moe = FusedMoE(
             num_experts=1,
-            num_fused_shared_experts=0,
-            num_global_routed_experts=1,
+            hidden_size=256,
+            intermediate_size=256,
+            layer_id=0,
+            quant_config=autoround_cfg,
+            prefix="model.layers.0.mlp.experts",
         )
-        with patch(
-            "sglang.srt.layers.moe.fused_moe_triton.layer.FusedMoE", SimpleNamespace
-        ):
-            self.assertIsInstance(
-                autoround_cfg.get_quant_method(mock_moe, "model.layers.0.mlp.experts"),
-                MoeWNA16Method,
-            )
+        self.assertIsInstance(moe.quant_method, MoeWNA16Method)
 
         with patch(
             "sglang.srt.layers.quantization.moe_wna16.GPTQMarlinConfig.is_gptq_marlin_compatible",
@@ -1061,7 +1063,9 @@ class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
             with self.subTest(config=name):
                 moe = self._moe(cfg, "mtp.layers.0.mlp.experts")
                 module = _make_dummy_loader_module(
-                    moe, prefix="model.layers.0.mlp.experts"
+                    moe,
+                    prefix="model.layers.0.mlp.experts",
+                    unused_checkpoint_weight=Qwen3_5ForCausalLMMTP.is_unused_checkpoint_weight,
                 )
                 module.config.num_experts = 2
                 weights = [
@@ -1274,7 +1278,9 @@ class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
                 moe = self._moe(cfg, prefix)
                 self.assertIsInstance(moe.quant_method, UnquantizedFusedMoEMethod)
                 module = _make_dummy_loader_module(
-                    moe, prefix="model.layers.0.mlp.experts"
+                    moe,
+                    prefix="model.layers.0.mlp.experts",
+                    unused_checkpoint_weight=Qwen3_5ForCausalLMMTP.is_unused_checkpoint_weight,
                 )
                 module.config.num_experts = 2
                 Qwen3_5ForCausalLMMTP.load_weights(
@@ -1671,6 +1677,25 @@ class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
                     )
                     self.assertEqual(moe.num_global_routed_experts, 2)
                     self.assertIsInstance(moe.quant_method, UnquantizedFusedMoEMethod)
+
+    def test_layer_built_without_init_resolves_the_quant_method(self):
+        """A layer built with ``__new__`` resolves, off its runner config.
+
+        Upstream's CPU tests resolve a quant method on a ``FusedMoE`` built this
+        way (``test_marlin_router_weight_on_input.py``), which carries neither
+        ``num_global_routed_experts`` nor ``num_fused_shared_experts``.
+        """
+        for name, cfg, expected in (
+            ("marlin", _make_gptq_marlin_config(), GPTQMarlinMoEMethod),
+            ("moe_wna16", self._moe_wna16_gptq({}), MoeWNA16Method),
+        ):
+            with self.subTest(config=name):
+                layer = FusedMoE.__new__(FusedMoE)
+                torch.nn.Module.__init__(layer)
+                layer.moe_runner_config = MoeRunnerConfig(
+                    num_experts=2, num_local_experts=2
+                )
+                self.assertIsInstance(cfg.get_quant_method(layer, "experts"), expected)
 
 
 if __name__ == "__main__":

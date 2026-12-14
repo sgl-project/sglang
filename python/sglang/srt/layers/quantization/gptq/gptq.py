@@ -160,6 +160,22 @@ class _CheckpointTensorManifest:
         return None
 
 
+def fused_moe_expert_counts(layer: torch.nn.Module) -> tuple[int, int]:
+    """``(routed, fused shared)`` expert counts of a fused MoE ``layer``.
+
+    ``num_experts`` also counts a fused shared slot per rank when the backend
+    gives each rank its own, so the routed count is the layer's own
+    ``num_global_routed_experts``. ``FusedMoE.__init__`` sets both before it
+    resolves its quant method; a layer built without it carries the same counts
+    in its runner config, where they differ only once a shared expert is fused.
+    """
+    runner_config = layer.moe_runner_config
+    num_shared = runner_config.num_fused_shared_experts or 0
+    if num_shared:
+        return layer.num_global_routed_experts, num_shared
+    return runner_config.num_experts, 0
+
+
 class _GPTQCheckpointMixin:
     """Shared checkpoint-manifest & packed-shard resolution for GPTQ configs."""
 
@@ -839,13 +855,8 @@ class GPTQMarlinConfig(_GPTQCheckpointMixin, QuantizationConfig):
         )
 
         if isinstance(layer, FusedMoE):
-            # The layer's own global routed count: with per-rank fused shared
-            # slots, num_experts also holds one shared slot per rank.
-            if self.is_fused_moe_unquantized(
-                prefix,
-                layer.num_global_routed_experts,
-                layer.num_fused_shared_experts,
-            ):
+            num_routed, num_shared = fused_moe_expert_counts(layer)
+            if self.is_fused_moe_unquantized(prefix, num_routed, num_shared):
                 from sglang.srt.layers.quantization.unquant import (
                     UnquantizedFusedMoEMethod,
                 )
