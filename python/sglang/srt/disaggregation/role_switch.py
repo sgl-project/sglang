@@ -50,6 +50,8 @@ def handle_pd_role_switch(
 ) -> PdRoleSwitchReqOutput:
     """Flip the scheduler's disaggregation role at runtime. The instance must be
     idle; rebuild failure is fatal to the instance (no in-place rollback)."""
+    from sglang.srt.disaggregation import role_shape
+
     old_role = scheduler.disaggregation_mode.value
     new_role = (recv_req.new_role or "").lower()
 
@@ -95,6 +97,10 @@ def handle_pd_role_switch(
     will_capture_graphs = (
         new_role == "decode" and not scheduler.tp_worker.get_decode_cuda_graph_bs()
     )
+    if will_capture_graphs and required_graph_gb is None and role_shape.enabled():
+        # An engine that runs both roles without decode graphs (it was launched without them): the capture
+        # below would switch them ON. It happens only when the caller asks for it by giving the graphs' footprint.
+        will_capture_graphs = False
     if will_capture_graphs and required_graph_gb is None:
         return _fail(
             "decode_cuda_graph_memory_gb is required before capturing decode graphs",
@@ -143,6 +149,7 @@ def handle_pd_role_switch(
             teardown_disaggregation(scheduler)
             scheduler.gc_controller.on_cache_reset()
             get_context().override("role_switch.flip", disaggregation_mode=new_role)
+            role_shape.tree_follows_role(scheduler)
             scheduler.init_disaggregation()
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
@@ -157,7 +164,7 @@ def handle_pd_role_switch(
                 f"role switch failed; instance unhealthy, restart required: {e}"
             )
 
-        if new_role == "decode":
+        if new_role == "decode" and (will_capture_graphs or not role_shape.enabled()):
             # Best-effort deferred capture; a failure only degrades to eager.
             try:
                 scheduler.tp_worker.ensure_decode_cuda_graphs(
