@@ -28,6 +28,7 @@ import torch.distributed as dist
 import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once, get_ci_test_range
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+    MultimemDpRowGatherer,
     all_gather_inner,
     create_state,
     dp_rows_gather_inner,
@@ -305,6 +306,58 @@ def test_dp_rows_gather_writer_start_off_partition(writer_delay_ns: int) -> None
         gather()
     for it in range(DP_ROWS_SHIFTED_LOOP, 2 * DP_ROWS_SHIFTED_LOOP):
         check(it, graph.replay)
+
+
+@torch.inference_mode()
+def test_dp_row_gatherer_prebuild_serves_capture(monkeypatch) -> None:
+    """With CUDA graph persistence no eager forward precedes capture, so the gatherer is
+    prebuilt: its first call, made while capturing, must take the multimem gather, and
+    the replays must equal the all-reduce gather bit for bit."""
+    nccl_group = _init_nccl_group_once()
+    coord = ps._WORLD
+    monkeypatch.setattr(ps, "get_tp_group", lambda: coord)
+    world_size, rank = coord.world_size, coord.rank_in_group
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    gatherer = MultimemDpRowGatherer(DP_ROWS_MAX, enabled=True)
+    assert gatherer.prebuild_pending
+    if not gatherer.prebuild(hidden_size=DP_ROWS_HIDDEN, dtype=torch.bfloat16):
+        pytest.skip(f"multimem multicast unavailable for world_size={world_size}")
+    assert not gatherer.prebuild_pending
+    attn_tp, num_dp = 2, world_size // 2
+    dp, writes = rank // attn_tp, rank % attn_tp == 0
+    rows = DP_ROWS_SHIFTED_ROWS
+    local = torch.empty(rows, DP_ROWS_HIDDEN, dtype=torch.bfloat16, device=device)
+    out = torch.empty_like(local)
+    start = torch.zeros((), dtype=torch.int64, device=device)
+    num = torch.zeros((), dtype=torch.int64, device=device)
+    counts_gpu = torch.zeros(num_dp, dtype=torch.int64, device=device)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        took = gatherer.gather(
+            out, local, start=start, num=num, counts=counts_gpu, writes=writes
+        )
+    assert took
+
+    for it in range(DP_ROWS_SHIFTED_LOOP):
+        counts = _shifted_counts(num_dp, it)
+        starts = [sum(counts[:g]) for g in range(num_dp)]
+        gen = torch.Generator(device=device).manual_seed(1000 * it + dp)
+        local.copy_(torch.randn(local.shape, generator=gen, device=device))
+        expected = torch.zeros_like(out)
+        if writes:
+            expected[starts[dp] : starts[dp] + counts[dp]] = local[: counts[dp]]
+        dist.all_reduce(expected, group=nccl_group)
+        start.fill_(starts[dp])
+        num.fill_(counts[dp])
+        counts_gpu.copy_(torch.tensor(counts, dtype=torch.int64))
+        out.fill_(float(it))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), (
+            it,
+            counts,
+        )
 
 
 if __name__ == "__main__":
