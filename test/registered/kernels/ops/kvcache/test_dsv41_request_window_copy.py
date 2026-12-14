@@ -1,10 +1,12 @@
 """Request-window copies preserve data, scales, padding and graph addresses."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.kvcache.dsv4_request_window_copy import commit_packed_rows
 from sglang.srt.mem_cache.dsv41_request_window import (
     RequestWindowSpec,
     copy_packed_tokens,
@@ -97,6 +99,93 @@ class TestRequestWindowCopy(CustomTestCase):
             )
             graph.replay()
             torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+
+    def test_negative_locations_are_skipped(self):
+        """-1 marks "no row". It must neither read before src nor write before
+        dst; the other rows still copy."""
+        page, layout = 64, KVLayout.V41
+        width = layout.page_bytes(page)
+        src = torch.randint(0, 256, (4, width), dtype=torch.uint8)
+        dst = torch.full((4, width), 193, dtype=torch.uint8)
+        source = torch.tensor([3, -1, 70, 5, 9])
+        target = torch.tensor([10, 11, -1, 130, 200])
+        keep = (source >= 0) & (target >= 0)
+        expected = reference(src, dst, source[keep], target[keep], page, layout)
+        sg, dg = src.cuda(), dst.cuda()
+        copy_packed_tokens(
+            sg, dg, source.cuda(), target.cuda(), page_size=page, layout=layout
+        )
+        torch.testing.assert_close(dg.cpu(), expected, rtol=0, atol=0)
+
+    def test_commit_honors_metadata_and_tag_strides(self):
+        """copy_packed_rows honors location strides; commit_packed_rows must
+        too, for every metadata tensor and the tags row, and skip negative
+        sentinels the same way."""
+        page, capacity, layout = 64, 256, KVLayout.V41
+        width = layout.page_bytes(page)
+        rows = 37
+        src = torch.randint(0, 256, (4, width), dtype=torch.uint8, device="cuda")
+        req = torch.randint(0, 3, (rows,), device="cuda")
+        pos = torch.randperm(capacity, device="cuda")[:rows]
+        write_loc = torch.randperm(4 * page, device="cuda")[:rows].to(torch.int32)
+        keep = torch.rand(rows, device="cuda") < 0.8
+        req[5] = -1
+        write_loc[6] = -1
+
+        def strided(t):
+            backing = torch.zeros(rows * 3, dtype=t.dtype, device="cuda")
+            view = backing[::3]
+            view.copy_(t)
+            return view
+
+        def run(window, tags_view):
+            dst = torch.full(
+                (3 * capacity // page, width), 193, dtype=torch.uint8, device="cuda"
+            )
+            commit_packed_rows(
+                src,
+                dst,
+                tags_view,
+                window,
+                page_size=page,
+                capacity=capacity,
+                layout=layout,
+            )
+            return dst
+
+        contiguous = SimpleNamespace(
+            write_loc=write_loc, req=req, pos=pos, commit_mask=keep
+        )
+        tags = torch.full((3 * capacity,), -1, dtype=torch.int64, device="cuda")
+        expected_dst = run(contiguous, tags)
+
+        sliced = SimpleNamespace(
+            write_loc=strided(write_loc),
+            req=strided(req),
+            pos=strided(pos),
+            commit_mask=strided(keep),
+        )
+        tag_backing = torch.full(
+            (3 * capacity, 2), -1, dtype=torch.int64, device="cuda"
+        )
+        actual_dst = run(sliced, tag_backing[:, 0])
+
+        torch.testing.assert_close(actual_dst, expected_dst, rtol=0, atol=0)
+        torch.testing.assert_close(tag_backing[:, 0], tags, rtol=0, atol=0)
+        # The neighbouring tag column is never written.
+        self.assertTrue((tag_backing[:, 1] == -1).all())
+
+        # Sentinel rows (req -1, write_loc -1) commit nothing: same result as
+        # masking them out.
+        masked = keep.clone()
+        masked[5] = masked[6] = False
+        masked_tags = torch.full_like(tags, -1)
+        masked_dst = run(
+            SimpleNamespace(write_loc=write_loc, req=req, pos=pos, commit_mask=masked),
+            masked_tags,
+        )
+        torch.testing.assert_close(expected_dst, masked_dst, rtol=0, atol=0)
+        torch.testing.assert_close(tags, masked_tags, rtol=0, atol=0)
 
     def test_commit_retained_rows(self):
         for fmt in KVLayout:
