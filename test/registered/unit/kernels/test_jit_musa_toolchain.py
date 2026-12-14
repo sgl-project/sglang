@@ -1,4 +1,7 @@
+import sys
 from pathlib import Path
+
+import pytest
 
 from sglang.kernels.jit.utils import arch
 from sglang.kernels.jit.utils.compile import cache, toolchain
@@ -109,6 +112,8 @@ def test_musa_explicit_arch_wins_over_environment_and_cache_tag(monkeypatch):
     assert toolchain.target_flags() == ["--offload-arch=mp_31"]
     assert cache._target_tag.__wrapped__(explicit) == "mp_40a"
     assert cache._target_tag.__wrapped__() == "mp_31"
+    assert toolchain.target_flags(with_device=False) == []
+    assert cache._target_tag.__wrapped__(with_device=False) == "musa_host"
 
 
 def test_musa_checks_preserve_existing_platform_precedence(monkeypatch):
@@ -123,3 +128,7 @@ def test_musa_checks_preserve_existing_platform_precedence(monkeypatch):
         "-D__HIP_PLATFORM_AMD__=1",
         "-fno-gpu-rdc",
     ]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
