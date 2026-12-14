@@ -4,11 +4,12 @@ description: "Deploy FLUX diffusion models with SGLang - 12B/32B rectified flow 
 metatags:
     description: "Deploy FLUX diffusion models with SGLang - 12B/32B rectified flow transformers for high-quality text-to-image generation."
 modalities: [image]
+use_cases: [image-generation]
+capabilities: [t2i, image-editing]
+highlights: ["multi-reference", "rectified flow"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "image editing", "multi-reference", "rectified flow"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><a href="/cookbook/browse/by-modality?tag=i2i">I2I</a><a href="/cookbook/browse/by-modality?tag=image-editing">Image Editing</a><span>multi-reference</span><span>rectified flow</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/BlackForestLabs/flux.jsx';
@@ -79,7 +80,7 @@ CUDA_VISIBLE_DEVICES=0,1 sglang generate \
 
 Confirm `[Diffusion BCG] captured` in the log, then compare warmed request latency with eager execution on the same GPUs. Capture time and graph memory are additional startup costs. Add other served resolutions to `--warmup-resolutions`; a request with an uncaptured signature falls back to eager.
 
-FLUX.1-dev uses a fixed 512-token T5 conditioning sequence, so changing `--bcg-text-buckets` does not create additional prompt-length graphs. BCG captures graphs only at the quality level of the warmup request, which is the server's default request level (`lossless`) unless `--warmup-sampling-params '{"quality": "exact"}'` sets it, as in the command above. A request at any other level (for example `high`, which mounts request-gated DiT fusions) has no captured graph and runs eager. FLUX.2 and quantized transformer overrides require separate validation.
+FLUX.1-dev uses a fixed 512-token T5 conditioning sequence, so changing `--bcg-text-buckets` does not create additional prompt-length graphs. The command above warms only `quality=exact`; requests at other quality levels run eagerly with this configuration. FLUX.2 and quantized transformer overrides require separate validation.
 
 ## 4. API Usage
 

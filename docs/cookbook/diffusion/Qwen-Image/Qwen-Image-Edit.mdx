@@ -4,11 +4,12 @@ description: "Deploy Qwen-Image-Edit-2511 with SGLang - 20B image editing model 
 metatags:
     description: "Deploy Qwen-Image-Edit-2511 with SGLang - 20B image editing model with text rendering, character consistency, and geometric reasoning."
 modalities: [image]
+use_cases: [image-generation]
+capabilities: [image-editing]
+highlights: ["text replacement", "character consistency", "multi-person", "20B"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image editing", "text replacement", "character consistency", "multi-person", "20B"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=i2i">I2I</a><a href="/cookbook/browse/by-modality?tag=image-editing">Image Editing</a><span>text replacement</span><span>character consistency</span><span>multi-person</span><span>20B</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Qwen/qwen-image-edit.jsx';

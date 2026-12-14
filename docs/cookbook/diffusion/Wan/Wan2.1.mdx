@@ -4,11 +4,12 @@ description: "Deploy Wan2.1 video generation models with SGLang - community cont
 metatags:
     description: "Deploy Wan2.1 video generation models with SGLang - community contribution guide for Wan Video's diffusion models."
 modalities: [video]
+use_cases: [video-generation]
+capabilities: [t2v, i2v]
+highlights: ["1.3B / 14B", "bilingual text"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video", "text-to-video", "image-to-video", "1.3B / 14B", "bilingual text"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>1.3B / 14B</span><span>bilingual text</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Wan/wan21.jsx';

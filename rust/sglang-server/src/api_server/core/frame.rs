@@ -54,6 +54,7 @@ impl From<ChunkEvent> for CoreOutput {
             prompt_tokens,
             cached_tokens,
             reasoning_tokens,
+            spec_verify_ct: _,
             text,
             completion_tokens,
             stop_token_trimmed,
