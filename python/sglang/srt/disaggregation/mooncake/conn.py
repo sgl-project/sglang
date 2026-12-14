@@ -4173,9 +4173,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # NOTE(shangming): sharding according to the dst_infos to make sure
         # requests with the same dst_sessions will be added into the same
         # queue, which enables early abort with failed sessions.
-        dst_infos = self.transfer_infos[kv_chunk.room].keys()
-        session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
-        shard_idx = session_port_sum % len(self.transfer_queues)
+        if envs.SGLANG_DISAGGREGATION_SHARD_QUEUE_BY_ROOM.get():
+            # Every request of a single decode instance has the same sessions, so
+            # session sharding puts all of them on one worker, where a chunk
+            # waiting on its forward or a large send blocks every other room.
+            # A room's chunks still share one queue, which keeps them in order.
+            shard_idx = kv_chunk.room % len(self.transfer_queues)
+        else:
+            dst_infos = self.transfer_infos[kv_chunk.room].keys()
+            session_port_sum = sum(
+                int(session.rsplit(":", 1)[1]) for session in dst_infos
+            )
+            shard_idx = session_port_sum % len(self.transfer_queues)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):

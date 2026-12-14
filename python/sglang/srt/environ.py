@@ -889,6 +889,7 @@ class Envs:
     # computed dynamically at runtime based on cpu_count; see disaggregation backends.
     SGLANG_DISAGGREGATION_THREAD_POOL_SIZE = EnvInt(None)
     SGLANG_DISAGGREGATION_QUEUE_SIZE = EnvInt(4)
+    SGLANG_DISAGGREGATION_SHARD_QUEUE_BY_ROOM = EnvBool(False)
     # PD DCP pack: skip ordering each gather after the transfer worker's current
     # stream, which on the legacy default stream waits for the running forward.
     SGLANG_DCP_PACK_SKIP_PRODUCER_WAIT = EnvBool(False)
