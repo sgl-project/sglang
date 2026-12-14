@@ -12,7 +12,7 @@ from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
 )
-from sglang.srt.utils import set_weight_attrs
+from sglang.srt.layers.utils.common import set_weight_attrs
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,9 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
     load_up_proj_weight_first off layer.quant_method rather than off the scheme,
     so that order comes from the flag's default and must not be overridden here.
     """
+
+    # MXFP4 Marlin combines weighted routes without applying an output scale.
+    fuse_routed_scaling_factor_in_topk = True
 
     def __init__(self, has_input_global_scale: bool = False):
         # True for a w4a4 checkpoint being served weight-only.

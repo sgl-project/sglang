@@ -142,6 +142,9 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         _storage=None,
         forward_stream=None,
     ):
+        extra_config = dict(extra_config or {})
+        if extra_config.pop("load_mode", "layer_wise") != "layer_wise":
+            raise ValueError("UMBP linker does not implement prefetch loading.")
         self.forward_stream = forward_stream
         self.page_size = params.page_size
         # Group layers to amortize per-object RPC overhead; 8 is the measured default.
@@ -195,7 +198,6 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             raise ValueError(
                 f"UMBP pool mappings contain out-of-range logical layers: {invalid_layers}."
             )
-        extra_config = dict(extra_config or {})
         standalone_requested = bool(
             extra_config.get("standalone_address")
             or os.getenv("UMBP_STANDALONE_ADDRESS")
@@ -389,13 +391,11 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             page_keys, transfer
         )
         entry = self.pools[transfer.name]
-        # One key names one stored object, and a packed entry stores a whole
-        # page as one object regardless of how many components it has.
-        entries_per_page = 1 if entry.packed else len(entry.components)
-        if multiplier != entries_per_page:
+        # One key names one stored object.
+        if multiplier != entry.objects_per_page:
             raise ValueError(
                 f"UMBP pool {transfer.name} produced {multiplier} keys per page "
-                f"but its layout yields {entries_per_page} objects per page "
+                f"but its layout yields {entry.objects_per_page} objects per page "
                 f"(packed={entry.packed}, components={len(entry.components)})."
             )
         # No layer suffix: one object per page (or per page component) holds
@@ -403,8 +403,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         return component_keys, multiplier
 
     def _page_exists(self, page_keys: list[str], transfer: PoolTransfer) -> list[bool]:
-        entry = self.pools[transfer.name]
-        objects_per_page = 1 if entry.packed else len(entry.components)
+        objects_per_page = self.pools[transfer.name].objects_per_page
         max_objects = CHUNK_PAGES * self.num_layers
         pages_per_call = max(1, max_objects // objects_per_page)
 
@@ -475,6 +474,9 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             )
         return valid_pages
 
+    def prefetch(self, transfers: list[PoolTransfer]) -> None:
+        return None
+
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         # Lookup establishes a restorable boundary before insert de-duplicates
         # resident pages. The remaining transfer can therefore contain only a
@@ -527,25 +529,13 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         cpu_indices: dict[int, torch.Tensor] = {}
         for name, transfers in grouped.items():
             entry = self.pools[name]
-            entries_per_page = 1 if entry.packed else len(entry.components)
+            entries_per_page = entry.objects_per_page
             keys: list[str] = []
             locations: list[int] = []
             for transfer in transfers:
-                page_keys = list(transfer.keys or [])
-                transfer_keys, multiplier = self._object_keys_for_pages(
-                    page_keys, transfer
+                transfer_keys, _ = self._object_keys_for_pages(
+                    list(transfer.keys or []), transfer
                 )
-                if multiplier != entries_per_page:
-                    raise ValueError(
-                        f"UMBP pool {name} emits {multiplier} keys per page but "
-                        f"its layout yields {entries_per_page} objects per page "
-                        f"(packed={entry.packed})."
-                    )
-                if len(transfer_keys) != len(page_keys) * entries_per_page:
-                    raise ValueError(
-                        f"UMBP pool {name} key count mismatch: "
-                        f"keys={len(transfer_keys)} pages={len(page_keys)}."
-                    )
                 keys.extend(transfer_keys)
                 indices = transfer.host_indices
                 if indices is None:
@@ -733,15 +723,6 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         rows = np.asarray(plan.locations, dtype=np.int64)
         if not rows.size:
             return [], [], []
-        expected = len(rows) * plan.entries_per_page
-        if expected != len(plan.keys):
-            # One object per key, so a mismatch means pointers would be paired
-            # with the wrong objects rather than anything failing loudly.
-            raise ValueError(
-                f"UMBP pool {plan.name} has {len(plan.keys)} keys for "
-                f"{len(rows)} rows at {plan.entries_per_page} per page."
-            )
-
         if self.pools[plan.name].packed:
             # One object per page, its ranges running (layer, component).
             flat = [item for layer_items in items for item in layer_items]

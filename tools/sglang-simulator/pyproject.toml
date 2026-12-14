@@ -17,9 +17,12 @@ sglang-simulator-collect = "sglang_simulator.tools.collect_baseline.collect:main
 sglang-simulator-train = "sglang_simulator.tools.train_ml_time_predictor.train:main"
 
 [project.optional-dependencies]
-aic = [
-    "aiconfigurator==0.10.0",
-    # pyarrow 26 needs NumPy 2 at import, but aiconfigurator pins numpy 1.26.4;
-    # drop the cap once aiconfigurator allows NumPy 2.
-    "pyarrow<26",
+aisimulate = [
+    "aisimulate==0.13.0",
+]
+
+[tool.pytest.ini_options]
+markers = [
+    "gpu: tests requiring one or more CUDA GPUs (run in simulator-test-gpu)",
+    "pd_e2e: disaggregated PD end-to-end CPU tests requiring sgl-router",
 ]

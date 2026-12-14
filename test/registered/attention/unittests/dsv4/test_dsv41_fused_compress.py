@@ -11,8 +11,8 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=25, stage="stage-b", runner_config="1-gpu-small-amd-mi35x")
-register_cuda_ci(est_time=25, stage="base-b", runner_config="1-gpu-large")
+register_amd_ci(est_time=25, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
+register_cuda_ci(est_time=36, stage="base-b", runner_config="1-gpu-large")
 
 HIDDEN = 2048
 HEAD_DIM = 512
@@ -123,9 +123,11 @@ def _build(n: int, ratio: int, seed: int):
         k_norm=k_norm,
         rope_head_dim=ROPE_DIM,
         index_head_dim=INDEX_HEAD_DIM,
+        # ROCm never takes the tiny GEMM for wk (_tiny_gemm_max_m returns -1).
+        wk_small_max_m=-1,
     )
-    # The real method, bound to the stand-in: it reads only wk and
-    # index_head_dim, and it is what decides whether the in-tree GEMM serves wk.
+    # The real method, bound to the stand-in: it reads only wk, index_head_dim
+    # and wk_small_max_m, and it is what decides whether the in-tree GEMM serves wk.
     captured = {}
 
     def forward_wk(latent):
@@ -290,9 +292,9 @@ class TestFusedLowRatioCompress(CustomTestCase):
         override.install()
         cls.addClassCleanup(override.restore)
 
-    def _check_step(self, t, ratio: int):
+    def _check_step(self, t, ratio: int, compressor_ops=None):
         DeepseekV4AttnBackend._low_ratio_compress_fused(
-            t.backend, t.layer, t.x, t.req, t.pos
+            t.backend, t.layer, t.x, t.req, t.pos, compressor_ops=compressor_ops
         )
         ref_kv, ref_index = _reference(t, ratio)
         torch.cuda.synchronize()
@@ -318,6 +320,24 @@ class TestFusedLowRatioCompress(CustomTestCase):
         for ratio in (1, 2):
             with self.subTest(ratio=ratio):
                 self._check_step(_build(64, ratio, seed=164 + ratio), ratio)
+
+    def test_declined_plugin_store_matches_the_unfused_chain(self):
+        class DecliningOps:
+            def __init__(self, result):
+                self.result = result
+
+            def project(self, layer, x):
+                return None
+
+            def fused_compress_and_index_k(self, **kwargs):
+                return self.result
+
+        for ratio in (1, 2):
+            for result in (False, None):
+                with self.subTest(ratio=ratio, result=result):
+                    self._check_step(
+                        _build(32, ratio, seed=132 + ratio), ratio, DecliningOps(result)
+                    )
 
     def test_pair_state_survives_the_next_decode_step(self):
         t = _build(8, 2, seed=3000)

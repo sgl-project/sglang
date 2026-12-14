@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import pickle
+import socket
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,10 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibra
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs as sglang_envs
 from sglang.srt.utils import is_cuda, is_hip, is_musa
-from sglang.srt.utils.cuda_vmm_utils import _gpu_fabric_clique
+from sglang.srt.utils.cuda_vmm_utils import (
+    _gpu_fabric_clique,
+    resolve_physical_device_index,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -408,6 +412,10 @@ def is_one_nvlink_clique(
             "GPU fabric clique query failed (%r); custom-AR stays intra-node.", e
         )
         clique = None
+    if clique is not None and not any(clique[0]):
+        # A zero cluster UUID marks a fabric that ends at its node (an HGX
+        # NVSwitch baseboard), whose clique id repeats on every node.
+        clique = (*clique, socket.gethostname())
     # Always all-gather (every rank calls it once) so a failed query on any rank
     # resolves to a clean False rather than a collective mismatch.
     world_size = dist.get_world_size(group=group)
@@ -426,12 +434,11 @@ def is_weak_contiguous(inp: torch.Tensor):
 
 
 def can_p2p(rank: int, world_size: int) -> bool:
-    # SGLANG_SKIP_P2P_CHECK can be set to False in sglang
-    SGLANG_SKIP_P2P_CHECK = os.getenv("SGLANG_SKIP_P2P_CHECK", "0") == "1"
+    skip_p2p_check = sglang_envs.SGLANG_SKIP_P2P_CHECK.get()
     for i in range(world_size):
         if i == rank:
             continue
-        if SGLANG_SKIP_P2P_CHECK:
+        if skip_p2p_check:
             logger.info("Skipping P2P check and trusting the driver's P2P report.")
             return torch.cuda.can_device_access_peer(rank, i)
         if not gpu_p2p_access_check(rank, i):
@@ -445,12 +452,7 @@ def gather_physical_device_ids(
     """Every rank's physical GPU index (before CUDA_VISIBLE_DEVICES), gathered
     over a CPU group."""
     world_size = dist.get_world_size(group=group)
-    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", None)
-    if cuda_visible_devices:
-        device_ids = list(map(int, cuda_visible_devices.split(",")))
-    else:
-        device_ids = list(range(torch.cuda.device_count()))
-    physical_device_id = device_ids[device.index]
+    physical_device_id = resolve_physical_device_index(device)
     tensor = torch.tensor([physical_device_id], dtype=torch.int, device="cpu")
     gather_list = [
         torch.tensor([0], dtype=torch.int, device="cpu") for _ in range(world_size)
