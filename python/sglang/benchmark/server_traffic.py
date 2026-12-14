@@ -22,6 +22,7 @@ import warnings
 from argparse import ArgumentParser
 from dataclasses import asdict, replace
 from datetime import datetime
+from functools import partial
 from typing import (
     Any,
     AsyncGenerator,
@@ -253,6 +254,16 @@ async def benchmark(
         request_func = ASYNC_REQUEST_FUNCS[args.backend]
     else:
         raise ValueError(f"Unknown backend: {args.backend}")
+
+    # Native /generate sends either cumulative text or disjoint pieces.
+    # Resolve this once before warmup. Repeated text cannot identify the mode.
+    if args.backend in ("sglang", "sglang-native") and not args.disable_stream:
+        try:
+            info = await asyncio.to_thread(get_server_info, base_url, timeout=5)
+        except requests.RequestException:
+            info = {}
+        if info.get("incremental_streaming_output") is True:
+            request_func = partial(request_func, incremental=True)
 
     is_mooncake = args.dataset_name == "mooncake"
     # Multi-turn iff prompt[0] is a valid per-round payload. Single-shot

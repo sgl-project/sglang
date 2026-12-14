@@ -37,6 +37,15 @@ class _ServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/generate":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for i, text in enumerate(self.server.pieces, 1):
+                data = {"text": text, "meta_info": {"completion_tokens": i}}
+                self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         self.server.arrivals.append((body["messages"][0]["content"], arrival))
         message = {"role": "assistant", "content": "hi"}
         choice = {"index": 0, "message": message, "finish_reason": "length"}
@@ -79,7 +88,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
             use_trace_timestamps=use_trace_timestamps,
             warmup_requests=0,
             disable_tqdm=True,
-            disable_stream=True,
+            disable_stream=extra_args.pop("disable_stream", True),
             disable_ignore_eos=True,
             output_file=os.path.join(self.output_dir.name, "result.jsonl"),
             **extra_args,
@@ -88,9 +97,12 @@ class _BenchmarkRunTestCase(CustomTestCase):
 
     def _benchmark(self, rows, args):
         base_url = f"http://127.0.0.1:{self.server.server_port}"
+        endpoint = (
+            "/generate" if args and args.backend == "sglang" else "/v1/chat/completions"
+        )
         return asyncio.run(
             benchmark(
-                api_url=base_url + "/v1/chat/completions",
+                api_url=base_url + endpoint,
                 base_url=base_url,
                 model_id="dummy-model",
                 tokenizer=_Tokenizer(),
@@ -99,6 +111,28 @@ class _BenchmarkRunTestCase(CustomTestCase):
                 args=args,
             )
         )
+
+
+class TestNativeStream(_BenchmarkRunTestCase):
+    def test_repeated_text(self):
+        rows = [DatasetRow(prompt="p", prompt_len=1, output_len=3)]
+        for mode, pieces in [
+            (True, ["hi", "hi", "!"]),
+            (False, ["hi", "hihi", "hihi!"]),
+            (None, ["hi", "hihi", "hihi!"]),
+        ]:
+            self.server.pieces = pieces
+            info = {} if mode is None else {"incremental_streaming_output": mode}
+            with (
+                self.subTest(incremental=mode),
+                patch(
+                    "sglang.benchmark.server_traffic.get_server_info",
+                    return_value=info,
+                ),
+            ):
+                result = self._run(rows, backend="sglang", disable_stream=False)
+                self.assertEqual(result["generated_texts"], ["hihi!"])
+                self.assertEqual(result["output_lens"], [3])
 
 
 class TestServerTrafficTraceTimestamps(_BenchmarkRunTestCase):

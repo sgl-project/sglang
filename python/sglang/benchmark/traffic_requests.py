@@ -666,6 +666,8 @@ async def async_request_truss(
 async def async_request_sglang_generate(
     request_func_input: RequestFuncInput,
     pbar: Optional[tqdm] = None,
+    *,
+    incremental: bool = False,
 ) -> RequestFuncOutput:
     args = args_or_global(request_func_input.args)
     api_url = request_func_input.api_url
@@ -736,8 +738,10 @@ async def async_request_sglang_generate(
                             )
 
                         if data.get("text"):
-                            # Each chunk carries the whole text so far.
-                            generated_text = data["text"]
+                            if incremental:
+                                generated_text += data["text"]
+                            else:
+                                generated_text = data["text"]
                             output_len = data["meta_info"]["completion_tokens"]
                             timer.record(num_tokens=output_len - last_output_len)
                             last_output_len = output_len
