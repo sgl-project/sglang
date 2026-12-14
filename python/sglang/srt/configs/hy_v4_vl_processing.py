@@ -309,6 +309,8 @@ class HYV4VLVideoProcessor(BaseVideoProcessor):
             raise ValueError(
                 "num_frames must be positive and not exceed available frames"
             )
+        if num_frames == total:
+            return np.arange(total, dtype=np.intp)
         segment = (total - 1) / num_frames
         return np.array(
             [
