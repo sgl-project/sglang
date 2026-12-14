@@ -24,8 +24,14 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
     platform = get_platform()
     if cfg.enable_hierarchical_cache and not platform.is_hip:
         raise ValueError("DSA DCP supports HiCache only on ROCm.")
-    if cfg.disaggregation_mode != "null" and not platform.is_npu:
-        raise ValueError("DSA DCP does not support PD disaggregation.")
+    if (
+        cfg.disaggregation_mode != "null"
+        and not platform.is_npu
+        and not (platform.is_hip and cfg.disaggregation_transfer_backend == "mooncake")
+    ):
+        raise ValueError(
+            "DSA DCP supports PD disaggregation only on NPU and on ROCm with Mooncake."
+        )
     if cfg.speculative_eagle_topk not in (None, 1):
         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
     require_static_dspark_ragged_verify(cfg, "DSA DCP with DSPARK")
