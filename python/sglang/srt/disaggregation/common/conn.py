@@ -86,6 +86,7 @@ from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
     MetadataBuffers,
+    all_reduce_attn_tp_cp,
     check_stage_state_wires,
     check_state_wire,
     filter_kv_indices_for_cp_rank,
@@ -766,27 +767,19 @@ class CommonKVManager(BaseKVManager):
         implements it."""
         raise NotImplementedError
 
-    def _hold_until_transfer_info(
-        self, kv_chunk: TransferKVChunk, *, resolve_suffix=None
-    ) -> bool:
+    def _hold_until_transfer_info(self, kv_chunk: TransferKVChunk) -> bool:
         """Hold a send that arrives while its room is Bootstrapping, or while
         the room still holds earlier ones: only a parked request's last send
         does. A held send counts as queued."""
         room = kv_chunk.room
         record = (self._send_records or {}).get(room)
-        holding = record is not None and record.held is not None
-        if (
-            resolve_suffix is None
-            and not holding
-            and self.request_status.get(room) != KVPoll.Bootstrapping
-        ):
+        holding = record is not None and (
+            record.held is not None or record.resolve_suffix is not None
+        )
+        if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
             return False
         with self._status_lock:
             record = self.send_record(room)
-            if resolve_suffix is not None:
-                # Even if transfer info won the race, resolve before enqueue.
-                assert record.held is None and record.queued == 0
-                record.resolve_suffix = resolve_suffix
             if record.held is None:
                 record.held = []
             kv_chunk.send_record = record
@@ -796,6 +789,21 @@ class CommonKVManager(BaseKVManager):
         # The room may have left Bootstrapping since the check above.
         self._queue_held_sends(room)
         return True
+
+    def withdraw_held_send(self, room: int, cp_group, tp_group) -> bool:
+        """Block local enqueue during the vote. A peer may already be sending."""
+        with self._status_lock:
+            record = self.send_record(room)
+            held, record.held = record.held, None
+        can_yield = bool(held) or self.is_dummy_cp_rank
+        [agreed] = all_reduce_attn_tp_cp([int(can_yield)], cp_group, tp_group)
+        if agreed:
+            self._forget_sends(room)
+        elif held:
+            with self._status_lock:
+                record.held = held
+            self._queue_held_sends(room)
+        return bool(agreed)
 
     def _queue_held_sends(self, room: int) -> None:
         """Queue the room's held sends once it leaves Bootstrapping; a failed or
@@ -812,16 +820,15 @@ class CommonKVManager(BaseKVManager):
             # A dummy rank concludes without transfer info.
             if status == KVPoll.Failed or room not in self.transfer_infos:
                 return
-            if resolve is None:
+            try:
+                if resolve is not None:
+                    resolve(held[0], self.req_to_decode_prefix_len[room])
                 for kv_chunk in held:
                     self._queue_transfer_chunk(kv_chunk)
                 return
-            # Serialize suffix selection and enqueue with withdrawal/clear.
-            try:
-                resolve(held[0], self.req_to_decode_prefix_len[room])
-                self._queue_transfer_chunk(held[0])
-                return
             except Exception as exc:
+                if resolve is None:
+                    raise
                 reason = f"Failed to queue parked KV: {exc}"
         # Failure notification takes the status lock and may contact peers.
         self.conclude_failure(bootstrap_room=room, failure_reason=reason)
@@ -2812,6 +2819,8 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
+    _next_send_resolve_suffix = None
+
     def __init__(
         self,
         mgr: CommonKVManager,
@@ -3024,11 +3033,20 @@ class CommonKVSender(BaseKVSender):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
 
-        kv_indices, index_slice, is_last_chunk, should_skip = (
-            self._prepare_send_indices(kv_indices, state_indices)
-        )
-        if should_skip:
-            return
+        resolve_suffix = self._next_send_resolve_suffix
+        if resolve_suffix is not None:
+            self._next_send_resolve_suffix = None
+            if self.kv_mgr.is_dummy_cp_rank:
+                return
+            # Hold logical pages. CP ownership depends on the suffix length.
+            self.kv_mgr.send_record(self.bootstrap_room).resolve_suffix = resolve_suffix
+            index_slice, is_last_chunk = slice(0, len(kv_indices)), True
+        else:
+            kv_indices, index_slice, is_last_chunk, should_skip = (
+                self._prepare_send_indices(kv_indices, state_indices)
+            )
+            if should_skip:
+                return
 
         state_indices = self.kv_mgr.prepare_send_state_indices(state_indices)
         if self._transfer_start_time is None and (
@@ -3056,7 +3074,8 @@ class CommonKVSender(BaseKVSender):
             indices_event=indices_event,
             trace_ctx=self.trace_ctx.copy_for_thread(),
         )
-        self._record_transfer_indices(kv_indices, state_indices)
+        if resolve_suffix is None:
+            self._record_transfer_indices(kv_indices, state_indices)
 
     def poll(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status)

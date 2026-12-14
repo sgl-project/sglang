@@ -4230,40 +4230,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
     parked_prefix_len = 0
-
-    def park_send(self, pages, states, num_tokens, aux_index, indices_event):
-        """Snapshot only transport inputs. The bootstrap thread never reads Req."""
-        if self.kv_mgr.is_dummy_cp_rank:
-            return
-        chunk = TransferKVChunk(
-            room=self.bootstrap_room,
-            prefill_kv_indices=pages,
-            index_slice=slice(0, len(pages)),
-            is_last_chunk=True,
-            prefill_aux_index=aux_index,
-            state_indices=states,
-            num_kv_tokens=num_tokens,
-            wait_event=self._next_send_wait_event,
-            indices_event=indices_event,
-            trace_ctx=self.trace_ctx.copy_for_thread(),
-        )
-        self._next_send_wait_event = None
-        self.hold_parked_send(chunk)
-
-    def hold_parked_send(self, chunk: TransferKVChunk) -> None:
-        self.kv_mgr._hold_until_transfer_info(
-            chunk, resolve_suffix=self.resolve_parked_send
-        )
-
-    def withdraw_parked_send(self) -> Optional[TransferKVChunk]:
-        with self.kv_mgr._status_lock:
-            record = self.kv_mgr.send_record(self.bootstrap_room)
-            if record.resolve_suffix != self.resolve_parked_send:
-                return None
-            [chunk] = record.held
-            record.held = record.resolve_suffix = None
-            record.queued -= 1
-            return chunk
+    parkable_states = {
+        StateType.DSA,
+        StateType.DSA_TAIL,
+        StateType.BLOCK_SCALE,
+        StateType.SWA,
+        StateType.BLOCK_SCALE_SWA,
+        StateType.SWA_RING,
+        StateType.DSV4_REQUEST_STATE,
+        StateType.REQUEST_ROW,
+        StateType.DRAFT_RING,
+        StateType.CORRECTOR_RING,
+    }
 
     def resolve_parked_send(self, chunk: TransferKVChunk, prefix: int) -> None:
         """Slice before CP/shard filtering. Destination offsets start at zero."""
@@ -4282,18 +4260,17 @@ class MooncakeKVSender(CommonKVSender):
             elif kind in (StateType.SWA, StateType.BLOCK_SCALE_SWA):
                 # Window units can have a different size from the KV pages.
                 # Both tails end at the prompt boundary.
-                sizes = {
-                    len(p.dst_state_indices[i])
-                    for p in peers
-                    if not p.is_dummy and i < len(p.dst_state_indices)
-                }
-                if sizes:
-                    size = max(sizes)
-                    if size > len(states[i]):
-                        raise ValueError(
-                            "Decode requested a longer window than prefill holds"
-                        )
-                    states[i] = states[i][len(states[i]) - size :]
+                size = max(
+                    (
+                        len(p.dst_state_indices[i])
+                        for p in peers
+                        if not p.is_dummy and i < len(p.dst_state_indices)
+                    ),
+                    default=len(states[i]),
+                )
+                if size > len(states[i]):
+                    raise ValueError("Invalid decode window size")
+                states[i] = states[i][len(states[i]) - size :]
         self.parked_prefix_len = prefix
         self.init(len(pages), chunk.prefill_aux_index)
         pages, positions, last, skip_send = self._prepare_send_indices(pages, states)
