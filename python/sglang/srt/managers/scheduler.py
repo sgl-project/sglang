@@ -28,6 +28,7 @@ from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Deque,
     Dict,
     List,
@@ -203,6 +204,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
     LoadLoRAAdapterReqOutput,
+    LoRAUpdateOutput,
     MMInputsProcessError,
     OpenSessionReqInput,
     OpenSessionReqOutput,
@@ -7880,7 +7882,7 @@ class Scheduler(
     ) -> LoadLoRAAdapterReqOutput:
         """In-place loading a new lora adapter from disk or huggingface."""
 
-        result = self.tp_worker.load_lora_adapter(recv_req)
+        result = self._run_lora_update(self.tp_worker.load_lora_adapter, recv_req)
         if result.success:
             self.kv_event_lora_names.register(
                 lora_id=recv_req.lora_id, lora_name=recv_req.lora_name
@@ -7892,7 +7894,9 @@ class Scheduler(
     ) -> LoadLoRAAdapterFromTensorsReqOutput:
         """In-place loading a new lora adapter from serialized tensors."""
 
-        result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
+        result = self._run_lora_update(
+            self.tp_worker.load_lora_adapter_from_tensors, recv_req
+        )
         if result.success:
             self.kv_event_lora_names.register(
                 lora_id=recv_req.lora_id, lora_name=recv_req.lora_name
@@ -7907,8 +7911,36 @@ class Scheduler(
         # The unload zeroes the adapter's pool slot on this stream; a step
         # launched before this request may still run that adapter.
         self.wait_for_launched_forward()
-        result = self.tp_worker.unload_lora_adapter(recv_req)
-        return result
+        return self._run_lora_update(self.tp_worker.unload_lora_adapter, recv_req)
+
+    def _run_lora_update(self, update: Callable, recv_req) -> LoRAUpdateOutput:
+        try:
+            result = update(recv_req)
+        except Exception as e:
+            logger.exception("%s failed", type(recv_req).__name__)
+            result = LoRAUpdateOutput(success=False, error_message=str(e))
+        # Only the group's first rank replies, so it must carry any rank's failure.
+        results = control_request_all_gather_object(result)
+        failed = [r for r in results if not r.success]
+        if not failed:
+            return result
+        error_message = " | ".join(
+            dict.fromkeys(r.error_message for r in failed if r.error_message)
+        )
+        if not self.pp_group.is_first_rank:
+            # Only the first stage replies, so a later stage's failure would go
+            # unreported; stop the server instead.
+            raise RuntimeError(
+                f"{type(recv_req).__name__} failed on a later PP stage: {error_message}"
+            )
+        loaded_adapters = {}
+        for r in results:
+            loaded_adapters.update(r.loaded_adapters or {})
+        return LoRAUpdateOutput(
+            success=False,
+            error_message=error_message,
+            loaded_adapters=loaded_adapters,
+        )
 
     def init_weights_send_group_for_remote_instance(
         self, recv_req: InitWeightsSendGroupForRemoteInstanceReqInput
