@@ -80,6 +80,37 @@ class TestForcedKVSplits(CustomTestCase):
         self.assertEqual(call["args"], ("caller", {"tile_size_q": 16, "kv_stages": 6}))
         self.assertEqual(launch_spec.cleared, 2)
 
+    def test_pdl_split_plan_pins_the_no_pdl_geometry(self):
+        # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL: the no-PDL resolution's Q/MMA
+        # geometry is pinned on the PDL call, whose mode is the standalone reducer.
+        calls = []
+
+        def make_decode_config(*args, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(
+                use_split_kv=True,
+                use_separate_reduction_kernel=True,
+                use_cluster_smem_reduction=False,
+                use_persistent_scheduler=False,
+                tile_size_q=16,
+                use_keeps_mma_ab=True,
+            )
+
+        selection = SimpleNamespace(make_decode_config=make_decode_config)
+        with _fake_fi(selection, _FakeCache()):
+            with trtllm_mha_prims_ts.forced_kv_splits(
+                32, launch_fields=(("use_pdl", True),)
+            ):
+                selection.make_decode_config(128, args=None)
+        probe, final = calls
+        self.assertEqual(probe["args"][1]["use_pdl"], False)
+        self.assertNotIn("split_kv_mode", probe)
+        self.assertEqual(final["split_kv_mode"], "gmem_reduction_with_separate_kernel")
+        self.assertEqual(
+            final["args"],
+            (None, {"use_pdl": True}, {"tile_size_q": 16, "use_keeps_mma_ab": True}),
+        )
+
     def test_nothing_forced_is_a_no_op(self):
         selection, launch_spec = _FakeSelection(), _FakeCache()
         with _fake_fi(selection, launch_spec):

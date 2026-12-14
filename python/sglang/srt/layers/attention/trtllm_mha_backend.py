@@ -735,6 +735,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             splits = {"target": _PRIMS_TS_DRAFT_SPLITS, "swa": _PRIMS_TS_DRAFT_SPLITS}
             split_kv_mode = "gmem_reduction_with_separate_kernel"
             config_fields = _PRIMS_TS_DRAFT_CONFIG_FIELDS
+        # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL: launch ordering only.
+        launch_fields = (
+            (("use_pdl", True),)
+            if envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL.get()
+            else ()
+        )
         families: dict[str, PrimsTSFamily] = {}
         skipped: set[str] = set()  # families not planned here (logged once)
         for module in model_runner.model.modules():
@@ -796,6 +802,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 splits=max(0, splits[name]),
                 split_kv_mode=split_kv_mode,
                 config_fields=config_fields,
+                launch_fields=launch_fields,
                 **family,
             )
         if not families:
@@ -830,6 +837,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 f"{f.splits or 'auto'}, Q {str(f.q_dtype).replace('torch.', '')} / KV "
                 f"{str(f.kv_dtype).replace('torch.', '')})"
                 for f in families.values()
+            )
+            + (
+                "; requested launch fields "
+                + ", ".join(f"{k}={v}" for k, v in launch_fields)
+                + " (a plan may drop use_pdl; each family's plan line shows the planned ones)"
+                if launch_fields
+                else ""
             )
         )
         return prims_ts

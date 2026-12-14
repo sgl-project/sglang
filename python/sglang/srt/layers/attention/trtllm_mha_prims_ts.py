@@ -29,6 +29,7 @@ SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import time
 from dataclasses import dataclass
@@ -68,6 +69,10 @@ class PrimsTSFamily:
     # 2 KV loop iterations per split). A sliding window holds only a few KV tiles,
     # so forced splits of an SWA family need 1 to take effect.
     min_loop_iters: int = 0
+    # FmhaDecodeConfig launch fields applied with or without forced splits, as
+    # (name, value) pairs: ("use_pdl", True) (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL). They
+    # change only how the grid is ordered against its neighbours, not the math.
+    launch_fields: tuple = ()
 
     def fields_for(self, batch_size: int, q_len: int = 0) -> tuple:
         return self.config_fields
@@ -80,20 +85,70 @@ class PrimsTSFamily:
         return False
 
 
+# FmhaDecodeConfig fields that fix a launch's Q/MMA geometry (what FlashInfer's
+# joint grouped-Q selector chooses). See forced_kv_splits: a PDL split plan keeps
+# the geometry the same plan has without PDL.
+_PDL_PINNED_GEOMETRY_FIELDS = (
+    "use_keeps_mma_ab",
+    "tile_size_q",
+    "groups_tokens_heads_q",
+    "tile_size_kv",
+)
+
+
+def _config_sources_set(source, name: str) -> bool:
+    """Whether a make_decode_config ``args`` source (nested tuples / lists of
+    dicts or objects) sets ``name`` explicitly."""
+    if source is None:
+        return False
+    if isinstance(source, (tuple, list)):
+        return any(_config_sources_set(s, name) for s in source)
+    if isinstance(source, dict):
+        return name in source
+    return False  # arch args / config objects: not a caller override
+
+
+def pdl_split_geometry(cfg) -> dict:
+    """The geometry fields of a planned no-PDL config ``cfg`` to pin on its PDL
+    re-plan, or {} when ``cfg`` is not a launch PDL can keep (FlashInfer: split
+    PDL needs a nonpersistent attention grid with the standalone GMEM reducer)."""
+    if not (
+        getattr(cfg, "use_split_kv", False)
+        and getattr(cfg, "use_separate_reduction_kernel", False)
+        and not getattr(cfg, "use_cluster_smem_reduction", False)
+        and not getattr(cfg, "use_persistent_scheduler", False)
+    ):
+        return {}
+    return {
+        name: getattr(cfg, name)
+        for name in _PDL_PINNED_GEOMETRY_FIELDS
+        if hasattr(cfg, name)
+    }
+
+
 @contextlib.contextmanager
 def forced_kv_splits(
     splits: int,
     split_kv_mode: str = "",
     config_fields: tuple = (),
     min_loop_iters: int = 0,
+    launch_fields: tuple = (),
 ):
     """Make Prims-TS decode planning use ``splits`` KV splits per (request,
     KV head): wrap the private make_decode_config the planner calls and drop
     its memoized launch specs on entry and exit. ``split_kv_mode`` is forced with
-    ``splits``; ``config_fields`` (FmhaDecodeConfig (name, value) pairs) with or
-    without them. ``min_loop_iters`` (> 0) lowers the per-split KV loop floor
-    (forced splits only)."""
-    if splits <= 0 and not config_fields:
+    ``splits``; ``config_fields`` and ``launch_fields`` (FmhaDecodeConfig
+    (name, value) pairs) with or without them. ``min_loop_iters`` (> 0) lowers
+    the per-split KV loop floor (forced splits only).
+
+    A split launch with ``use_pdl`` must name the standalone GMEM reducer mode,
+    and FlashInfer skips its joint grouped-Q/MMA selection for an explicit mode,
+    leaving the default TileQ8, which the standalone reducer rejects at a
+    verify length > 1. So the wrapper first resolves the same call without PDL
+    and an automatic mode, and when that launch already uses the standalone
+    reducer, pins its Q/MMA geometry on the PDL call: same kernel geometry and
+    fanout, PDL added."""
+    if splits <= 0 and not config_fields and not launch_fields:
         yield
         return
     from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi as pts_fi
@@ -104,18 +159,47 @@ def forced_kv_splits(
     launch_spec = pts_fi.module("launch").resolve_decode_launch_spec
     original = selection.make_decode_config
     fields = dict(config_fields)
+    fields.update(launch_fields)
+    auto_mode = not split_kv_mode
+    # A split launch with use_pdl must use the standalone GMEM reducer; the
+    # planner's automatic split-mode search rejects (raises on) the other modes
+    # instead of skipping them, so name the mode it ends up with anyway.
+    if splits > 0 and auto_mode and fields.get("use_pdl"):
+        split_kv_mode = "gmem_reduction_with_separate_kernel"
+    pin_pdl_geometry = (
+        splits > 0
+        and auto_mode
+        and bool(fields.get("use_pdl"))
+        and not any(name in fields for name in _PDL_PINNED_GEOMETRY_FIELDS)
+    )
+    no_pdl_fields = dict(fields, use_pdl=False)
 
     def make_decode_config(*args, **kwargs):
+        caller_args = kwargs.get("args")
         if splits > 0:
             kwargs["splits_kv"] = splits
             kwargs["max_splits_kv"] = splits
             if min_loop_iters > 0:
                 kwargs["min_loop_iters_per_split"] = min_loop_iters
-            if split_kv_mode:
-                kwargs["split_kv_mode"] = split_kv_mode
-        if fields:
+        pinned = {}
+        if pin_pdl_geometry and not any(
+            _config_sources_set(caller_args, name)
+            for name in _PDL_PINNED_GEOMETRY_FIELDS
+        ):
+            # The no-PDL resolution of this very call (automatic mode).
+            try:
+                pinned = pdl_split_geometry(
+                    original(*args, **dict(kwargs, args=(caller_args, no_pdl_fields)))
+                )
+            except Exception:  # noqa: BLE001 - keep the unpinned PDL attempt
+                pinned = {}
+        if splits > 0 and split_kv_mode:
+            kwargs["split_kv_mode"] = split_kv_mode
+        if fields or pinned:
             # A later config source overrides an earlier one field by field.
-            kwargs["args"] = (kwargs.get("args"), fields)
+            kwargs["args"] = (
+                (caller_args, fields, pinned) if pinned else (caller_args, fields)
+            )
         return original(*args, **kwargs)
 
     launch_spec.cache_clear()
@@ -193,9 +277,22 @@ class PrimsTSVerifyAttention:
             )
 
     def _retry_plan(self, family: str, error: Exception) -> bool:
-        """Whether a failed plan of ``family`` should be retried with a reduced
-        request (False: the caller disables the family)."""
-        return False
+        """After a planning failure with use_pdl (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL),
+        plan ``family`` without it from now on (raises under STRICT); False when
+        it had none (the caller then disables the family)."""
+        fam = self.families.get(family)
+        if fam is None or not fam.launch_fields:
+            return False
+        self._fallback(family, f"planning with use_pdl failed: {error!r}")
+        logger.warning(
+            "Prims-TS %s verify attention: planning with %s failed (%r); planning it "
+            "without them.",
+            family,
+            dict(fam.launch_fields),
+            error,
+        )
+        self.families[family] = dataclasses.replace(fam, launch_fields=())
+        return True
 
     def _log_once(self, key, msg: str, *args) -> None:
         if key not in self._logged:
@@ -208,11 +305,18 @@ class PrimsTSVerifyAttention:
             fam.split_kv_mode,
             fam.fields_for(batch_size, q_len),
             fam.min_loop_iters,
+            fam.launch_fields,
         )
 
     def _plan_note(self, wrapper, fam: PrimsTSFamily) -> str:
-        """Extra text for a family's first plan line."""
-        return ""
+        """Extra text for a family's first plan line: the planned config's own
+        use_pdl when PDL was requested (a plan may drop it)."""
+        if not any(f.launch_fields for f in self.families.values()):
+            return ""
+        try:
+            return f"; planned use_pdl={bool(wrapper.plan_state.config.use_pdl)}"
+        except Exception:  # noqa: BLE001 - private field
+            return "; planned launch fields ?"
 
     # -------------------------------------------------------------- workspace
     def _workspace_size(self, fam: PrimsTSFamily, batch_size: int, q_len: int) -> int:

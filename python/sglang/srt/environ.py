@@ -1701,6 +1701,15 @@ class Envs:
     # that cannot be served here) raises instead: gates and recipes that require
     # the Prims-TS paths set it.
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT = EnvBool(False)
+    # Prims-TS verify attention (the TARGET / SWA families and, with
+    # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT, the draft's) launched as a PDL dependent of
+    # the kernel before it (FmhaDecodeConfig.use_pdl): its CTAs set up their barriers
+    # and TMEM while that kernel finishes and acquire it with griddepcontrol.wait
+    # before reading anything it writes. Same kernels and bits. Forced-split plans
+    # (split PDL needs the standalone GMEM reducer) pin the reducer-valid geometry of
+    # the automatic plan; a plan that still rejects it is planned without it
+    # (warning; raises under ..._PRIMS_TS_STRICT).
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL = EnvBool(False)
     # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
     # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,
