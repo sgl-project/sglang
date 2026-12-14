@@ -72,7 +72,11 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     dequantize_k_cache_paged_dsa,
 )
 from sglang.kernels.ops.kvcache import dsa_index_k_cache
-from sglang.kernels.ops.kvcache.mla_buffer import get_mla_kv_buffer_triton
+from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache
+from sglang.kernels.ops.kvcache.mla_buffer import (
+    get_mla_kv_buffer_triton,
+    set_mla_kv_buffer_triton,
+)
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.distributed.device_communicators.gated_transfer import (
     Link,
@@ -160,6 +164,20 @@ def _view_bytes(
 ) -> torch.Tensor:
     nbytes = math.prod(shape) * dtype.itemsize
     return buf[offset : offset + nbytes].view(dtype).view(shape)
+
+
+def _store_local_rows(dst: torch.Tensor, rows: torch.Tensor, src: torch.Tensor) -> None:
+    """Scatter whole rows without writing the reserved padding row."""
+    if rows.is_cuda:
+        # With no separate RoPE tensor the MLA kernel copies a flat row and
+        # skips index 0. Plain dst[rows] = src would race with gather padding.
+        flat = src.flatten(1)
+        if flat.stride(1) != 1:
+            flat = flat.contiguous()
+        set_mla_kv_buffer_triton(dst, rows, flat, None)
+    else:
+        owned = rows != 0
+        dst[rows[owned]] = src[owned]
 
 
 class _ScratchSlot:
@@ -272,7 +290,7 @@ class PageInterleaveKVPoolMixin:
         self._send_pages: Optional[torch.Tensor] = None
         self._send_rows: Optional[torch.Tensor] = None
         self._write_plan_key = None
-        self._write_plan: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._write_plan: Optional[torch.Tensor] = None
         self._translate_cache: Dict[Tuple[int, int], torch.Tensor] = {}
 
         scratch_bytes = sum(
@@ -620,21 +638,21 @@ class PageInterleaveKVPoolMixin:
 
     # ---- write plan (owner filter), cached per (loc tensor, epoch) --------------
 
-    def _get_write_plan(self, loc: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """(owned positions into ``loc``, their local physical rows).
+    def _get_write_plan(self, loc: torch.Tensor) -> torch.Tensor:
+        """Local row per token, with the reserved skip index 0 for other ranks.
 
-        The same ``out_cache_loc`` tensor is passed for every layer of a
-        forward, so the owner filter is computed once per batch, not per
-        layer.
+        Keeping the input shape avoids a synchronizing nonzero and per-layer
+        index_selects. Only an active extend guarantees that a reused location
+        buffer has the same contents throughout the epoch.
         """
         key = (loc.data_ptr(), loc.numel(), self._epoch)
-        if self._write_plan_key != key:
-            owned_idx = torch.nonzero(
-                self.placement.local_mask(loc, self.shard_rank)
-            ).squeeze(1)
-            local_rows = self.placement.local_index(loc[owned_idx])
+        if not self._shard_extend_active or self._write_plan_key != key:
+            self._write_plan = torch.where(
+                self.placement.local_mask(loc, self.shard_rank),
+                self.placement.local_index(loc),
+                0,
+            )
             self._write_plan_key = key
-            self._write_plan = (owned_idx, local_rows)
         return self._write_plan
 
 
@@ -662,6 +680,12 @@ class PageInterleaveMHATokenToKVPool(PageInterleaveKVPoolMixin, MHATokenToKVPool
         )
         assert not self.post_capture_active
         self._init_page_shard_state(shard_spec, shard_group)
+        row_bytes = self.row_dim * self.store_dtype.itemsize
+        v_row_bytes = self.v_row_dim * self.store_dtype.itemsize
+        self._use_store_cache = (
+            self.device_module is torch.cuda
+            and can_use_store_cache(row_bytes, v_row_bytes)
+        )
 
     def _scratch_tensor_specs(self, rows: int) -> Dict[str, _TensorSpec]:
         return {
@@ -713,14 +737,15 @@ class PageInterleaveMHATokenToKVPool(PageInterleaveKVPoolMixin, MHATokenToKVPool
             slot.tensors["k"][rows] = cache_k
             slot.tensors["v"][rows] = cache_v
 
-        owned_idx, local_rows = self._get_write_plan(loc)
-        if owned_idx.numel() > 0:
-            self._store_kv_layer(
-                layer_id - self.start_layer,
-                local_rows,
-                cache_k.index_select(0, owned_idx),
-                cache_v.index_select(0, owned_idx),
-            )
+        if not loc.numel():
+            return
+        local_rows = self._get_write_plan(loc)
+        local_layer = layer_id - self.start_layer
+        if self._use_store_cache:
+            self._store_kv_layer(local_layer, local_rows, cache_k, cache_v)
+        else:
+            _store_local_rows(self.k_buffer[local_layer], local_rows, cache_k)
+            _store_local_rows(self.v_buffer[local_layer], local_rows, cache_v)
 
     def get_key_buffer(self, layer_id: int):
         if self._shard_extend_active:
@@ -788,26 +813,22 @@ class PageInterleaveMLATokenToKVPool(PageInterleaveKVPoolMixin, MLATokenToKVPool
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
+        assert not self.dsa_kv_cache_store_fp8
+        if cache_k.dtype != self.dtype:
+            cache_k = cache_k.to(self.dtype)
         if self._shard_extend_active:
             # Stage the full chunk into this layer's slot (compute
             # stream): the absorbed / one-shot readers cover the current
             # chunk through the translated page table too.
             slot = self._slots[layer_id % 2]
             rows = self._translate_loc_cached(loc)
-            staged_k = cache_k
-            if staged_k.dtype != self.dtype:
-                staged_k = staged_k.to(self.dtype)
-            self._scratch_kv(slot)[rows] = staged_k
-        owned_idx, local_rows = self._get_write_plan(loc)
-        if owned_idx.numel() == 0:
-            return
-        super().set_kv_buffer(
-            layer,
-            local_rows,
-            cache_k.index_select(0, owned_idx),
-            cache_v,
-            layer_id_override=layer_id_override,
-        )
+            self._scratch_kv(slot)[rows] = cache_k
+        if loc.numel():
+            _store_local_rows(
+                self.kv_buffer[layer_id - self.start_layer],
+                self._get_write_plan(loc),
+                cache_k.view(self.store_dtype),
+            )
 
     def set_mla_kv_buffer(
         self,
@@ -827,14 +848,13 @@ class PageInterleaveMLATokenToKVPool(PageInterleaveKVPoolMixin, MLATokenToKVPool
             self._write_mla_kv_buffer(
                 slot.tensors["kv"], rows, cache_k_nope, cache_k_rope
             )
-        owned_idx, local_rows = self._get_write_plan(loc)
-        if owned_idx.numel() == 0:
+        if not loc.numel():
             return
         super().set_mla_kv_buffer(
             layer,
-            local_rows,
-            cache_k_nope.index_select(0, owned_idx),
-            cache_k_rope.index_select(0, owned_idx),
+            self._get_write_plan(loc),
+            cache_k_nope,
+            cache_k_rope,
             layer_id_override=layer_id_override,
         )
 
