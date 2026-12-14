@@ -111,8 +111,8 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
-    _clone_if_runai_streamed_tensor,
     _load_fused_indexer_wk,
+    clone_if_runai_streamed_tensor,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v4 import (
@@ -1475,9 +1475,7 @@ class Ernie5_5WeightLoader:
             return
         # An fp8 checkpoint ships the weight and its block scale apart, in any order.
         pair = self.pending_wo_a.setdefault(name, {})
-        pair["scale" if is_scale else "weight"] = _clone_if_runai_streamed_tensor(
-            tensor
-        )
+        pair["scale" if is_scale else "weight"] = clone_if_runai_streamed_tensor(tensor)
         if len(pair) < 2:
             return
         del self.pending_wo_a[name]

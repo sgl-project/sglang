@@ -46,14 +46,14 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         unmarked = torch.tensor([1], dtype=torch.int32)
 
         self.assertIs(
-            deepseek_weight_loader._clone_if_runai_streamed_tensor(unmarked),
+            deepseek_weight_loader.clone_if_runai_streamed_tensor(unmarked),
             unmarked,
         )
 
         marked = torch.tensor([1], dtype=torch.int32)
         setattr(marked, weight_utils.RUNAI_STREAMER_TENSOR_ATTR, True)
 
-        cloned = deepseek_weight_loader._clone_if_runai_streamed_tensor(marked)
+        cloned = deepseek_weight_loader.clone_if_runai_streamed_tensor(marked)
 
         self.assertIsNot(cloned, marked)
         marked.fill_(2)

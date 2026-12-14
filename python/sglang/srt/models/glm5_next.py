@@ -125,7 +125,7 @@ from sglang.srt.models.deepseek_common.cp_moe_fp8_transport import (
 )
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
-    _clone_if_runai_streamed_tensor,
+    clone_if_runai_streamed_tensor,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
@@ -2351,7 +2351,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     ):
                         # RunAI can reuse the staging buffer before the other
                         # MLA projection arrives.
-                        cached_a_proj[name] = _clone_if_runai_streamed_tensor(
+                        cached_a_proj[name] = clone_if_runai_streamed_tensor(
                             loaded_weight
                         )
                         q_a_proj_name = (

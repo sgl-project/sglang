@@ -40,7 +40,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
-    _clone_if_runai_streamed_tensor,
+    clone_if_runai_streamed_tensor,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA, DeepseekV2MLP
 from sglang.srt.runtime_context import get_parallel
@@ -472,7 +472,7 @@ class Eagle3DeepseekV2ForCausalLM(nn.Module):
                 continue
 
             if "q_a_proj" in mapped_name or "kv_a_proj_with_mqa" in mapped_name:
-                cached_a_proj[mapped_name] = _clone_if_runai_streamed_tensor(
+                cached_a_proj[mapped_name] = clone_if_runai_streamed_tensor(
                     loaded_weight
                 )
                 q_name = (
