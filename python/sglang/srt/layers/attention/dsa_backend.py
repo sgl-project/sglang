@@ -120,6 +120,10 @@ from sglang.srt.layers.attention.dsa.utils import (
     should_use_dsa_fused_topk,
     sparse_attention_balanced,
 )
+from sglang.srt.layers.attention.graph_variants import (
+    AttentionGraphVariants,
+    create_kpool_split_topk_graph_variants,
+)
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -879,6 +883,7 @@ class DeepseekSparseAttnBackend(
         super().__init__()
         self.forward_metadata: DSAMetadata
         self.device = model_runner.device
+        self._is_draft_runner = model_runner.is_draft_worker
         assert isinstance(model_runner.page_size, int)
         self.num_splits = (
             1 if get_exec().deterministic.enable_deterministic_inference else 0
@@ -2269,6 +2274,17 @@ class DeepseekSparseAttnBackend(
             ke = split_per_token(ke)
             token_to_batch_idx = split_per_token(token_to_batch_idx)
         return (ks, ke), token_to_batch_idx, ks_cpu
+
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ) -> Optional[AttentionGraphVariants]:
+        return create_kpool_split_topk_graph_variants(
+            index_kpool=self.dsa_index_kpool,
+            max_seq_len=self.max_kv_len,
+            is_draft_runner=self._is_draft_runner,
+            capture_forward_mode=capture_forward_mode,
+            captured_req_width=captured_req_width,
+        )
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         """Initialize CUDA graph state for the attention backend.
