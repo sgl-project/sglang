@@ -34,6 +34,7 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    DP_ENCODER_RANK_KEY,
     RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
     CudaIpcTensorTransportProxy,
 )
@@ -711,6 +712,17 @@ class MultimodalInputs:
             ).to(device=device, dtype=torch.int64)
         return self.mrope_position_delta_device_cache
 
+    @staticmethod
+    def fit_mrope_positions(positions: torch.Tensor, length: int) -> torch.Tensor:
+        """``positions`` cut to ``length`` tokens, or extended to it with text
+        positions after its last."""
+        positions = positions[:, :length]
+        start = positions.max() + 1 if positions.numel() else 0
+        text = torch.arange(
+            length - positions.shape[1], dtype=positions.dtype, device=positions.device
+        ).expand(3, -1)
+        return torch.cat([positions, text + start], dim=1)
+
     def release_features(self):
         """Release feature tensors to free GPU memory."""
         for item in self.mm_items:
@@ -738,6 +750,8 @@ class MultimodalInputs:
         reconstruct_device = None
         try:
             for mm_item in mm_items:
+                # Only the encoder pins an item to a rank; drop a pin from the input.
+                mm_item.model_specific_data.pop(DP_ENCODER_RANK_KEY, None)
                 if (
                     mm_item.has_cuda_ipc_proxy()
                     and not mm_item.can_defer_cuda_ipc_feature_reconstruction()
