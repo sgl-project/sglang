@@ -1604,6 +1604,164 @@ def fastsafetensors_weights_iterator(
                 _drop_file_cache_after_load(loaded_file)
 
 
+_SAFETENSORS_DTYPES = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "F8_E8M0": torch.float8_e8m0fnu,
+    "U16": torch.uint16,
+    "U32": torch.uint32,
+    "U64": torch.uint64,
+}
+
+
+def _read_file_into_buffer(path: str, pin_memory: bool) -> torch.Tensor:
+    # TODO(perf): one thread reads a whole shard, so a load of few large shards
+    # (a 13.5 GB NextN draft shard) is bound by one reader; ranges read in parallel
+    # through one file descriptor were slower (it defeats kernel read-ahead).
+    size = os.path.getsize(path)
+    buffer = torch.empty(size, dtype=torch.uint8, pin_memory=pin_memory)
+    view = memoryview(buffer.numpy())
+    with open(path, "rb", buffering=0) as f:
+        done = 0
+        while done < size:
+            n = f.readinto(view[done:])
+            if not n:
+                raise EOFError(f"{path}: read {done} of {size} bytes")
+            done += n
+    return buffer
+
+
+def _read_safetensors_header(path: str) -> Tuple[dict, int]:
+    """The header dict and the byte offset where tensor data starts."""
+    with open(path, "rb") as f:
+        (header_len,) = struct.unpack("<Q", f.read(8))
+        return json.loads(f.read(header_len)), 8 + header_len
+
+
+def _safetensors_views(
+    buffer: torch.Tensor, header: dict, base: int
+) -> Dict[str, torch.Tensor]:
+    tensors = {}
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        start, end = info["data_offsets"]
+        raw = buffer[base + start : base + end]
+        dtype = _SAFETENSORS_DTYPES[info["dtype"]]
+        try:
+            tensor = raw.view(dtype)
+        except RuntimeError:
+            # A misaligned offset cannot be reinterpreted in place.
+            tensor = raw.clone().view(dtype)
+        tensors[name] = tensor.reshape(info["shape"])
+    return tensors
+
+
+def cooperative_safetensors_weights_iterator(
+    hf_weights_files: List[str],
+    *,
+    max_workers: int,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    broadcast: Callable[[torch.Tensor, int], object],
+    max_inflight_bytes: Optional[int] = None,
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """Split the shards over a group of ranks that load the same checkpoint.
+
+    Rank ``i % world_size`` reads shard ``i`` into pinned host memory and copies
+    it to ``device``; ``broadcast(buffer, src)`` hands it to the other ranks, so
+    host memory sees each shard once per group instead of once per rank. Every
+    rank must consume the iterator in full: each shard is one collective.
+    Tensors are views of the device copy of their shard. At most
+    ``max_workers + 1`` own shards are read ahead, and no more than
+    ``max_inflight_bytes`` of them unless a single shard is larger.
+    """
+    pin_memory = device.type == "cuda"
+    # A private pool keeps other tensors out of the shard copies' segments; one that
+    # landed there would keep a whole freed segment from going back to the KV pool.
+    shard_pool = torch.cuda.MemPool() if device.type == "cuda" else None
+    owners = [i % world_size for i in range(len(hf_weights_files))]
+    own_files = collections.deque(
+        path for path, owner in zip(hf_weights_files, owners) if owner == rank
+    )
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            reads: collections.deque = collections.deque()
+            inflight_bytes = 0
+
+            def read_ahead():
+                nonlocal inflight_bytes
+                while own_files and len(reads) <= max_workers:
+                    size = os.path.getsize(own_files[0])
+                    if (
+                        reads
+                        and max_inflight_bytes is not None
+                        and inflight_bytes + size > max_inflight_bytes
+                    ):
+                        return
+                    path = own_files.popleft()
+                    read = executor.submit(_read_file_into_buffer, path, pin_memory)
+                    reads.append((size, read))
+                    inflight_bytes += size
+
+            read_ahead()
+            for path, owner in zip(hf_weights_files, owners):
+                header, base = _read_safetensors_header(path)
+                host = None
+                if owner == rank:
+                    size, read = reads.popleft()
+                    host = read.result()
+                    inflight_bytes -= size
+                    read_ahead()
+                with _allocate_in(shard_pool, device):
+                    if host is not None:
+                        buffer = host.to(device, non_blocking=pin_memory)
+                    else:
+                        buffer = torch.empty(
+                            os.path.getsize(path), dtype=torch.uint8, device=device
+                        )
+                del host
+                broadcast(buffer, owner)
+                views = _safetensors_views(buffer, header=header, base=base)
+                del buffer
+                for name in sorted(views):
+                    yield name, views.pop(name)
+    finally:
+        if pin_memory:
+            _release_cached_pinned_memory()
+        # Dropping the pool lets the next empty_cache() return its segments, once the
+        # model holds no more views of the shard copies.
+        del shard_pool
+        # TODO(perf): weight loaders fed device tensors leave freed temporaries cached,
+        # where a model built next (a NextN draft) can pin partly used segments that
+        # the KV pool then cannot have; an empty_cache() here would prevent it.
+
+
+def _allocate_in(pool, device: torch.device):
+    if pool is None:
+        return contextlib.nullcontext()
+    return torch.cuda.use_mem_pool(pool, device)
+
+
+def _release_cached_pinned_memory() -> None:
+    """Return the caching host allocator's free pinned blocks to the system."""
+    if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "empty_host_cache"):
+        torch.accelerator.empty_host_cache()
+    elif hasattr(torch._C, "_host_emptyCache"):
+        torch._C._host_emptyCache()
+
+
 def buffered_multi_thread_safetensors_weights_iterator(
     hf_weights_files: List[str],
     max_workers: int,

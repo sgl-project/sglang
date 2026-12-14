@@ -1,11 +1,13 @@
 """Unit tests for weight loading, shard indexes, and GGUF tensor decoding."""
 
+import concurrent.futures
 import io
 import json
 import os
 import pickle
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -254,6 +256,156 @@ def _write_legacy_tar_checkpoint(path, payload):
             info = tarfile.TarInfo(name)
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
+
+
+class TestCooperativeLoadSafetensors(CustomTestCase):
+    """--weight-loader-cooperative parses shards itself instead of through safetensors."""
+
+    TENSORS = {
+        "a.bias": torch.arange(3, dtype=torch.uint8),
+        "b.weight": torch.randn(5, 7, dtype=torch.float32),
+        "c.weight": torch.randn(37, 129, dtype=torch.bfloat16),
+        "d.weight": torch.randn(64, 48).to(torch.float8_e4m3fn),
+        "e.scale": torch.randint(0, 255, (64, 2), dtype=torch.uint8).view(
+            torch.float8_e8m0fnu
+        ),
+        "f.ids": torch.arange(11, dtype=torch.int64),
+        "g.scalar": torch.tensor(3.5),
+        "h.empty": torch.empty(0, 4, dtype=torch.bfloat16),
+    }
+
+    def _assert_same(self, got, ref):
+        self.assertEqual(got.keys(), ref.keys())
+        for name, expected in ref.items():
+            with self.subTest(name=name):
+                self.assertEqual(got[name].dtype, expected.dtype)
+                self.assertEqual(got[name].shape, expected.shape)
+                self.assertTrue(
+                    torch.equal(
+                        got[name].reshape(-1).view(torch.uint8),
+                        expected.reshape(-1).view(torch.uint8),
+                    )
+                )
+
+    def test_matches_safetensors_for_every_dtype_and_offset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "x.safetensors")
+            safetensors.torch.save_file(self.TENSORS, path)
+            header, base = weight_utils._read_safetensors_header(path)
+            buffer = weight_utils._read_file_into_buffer(path, pin_memory=False)
+            self._assert_same(
+                weight_utils._safetensors_views(buffer, header=header, base=base),
+                safetensors.torch.load_file(path),
+            )
+
+    def test_cooperative_load_reads_each_shard_once_and_every_rank_gets_all(self):
+        """--weight-loader-cooperative: each shard is read by one rank of the group
+        and broadcast, and every rank still yields every tensor of every shard."""
+        world_size = 2
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for i in range(5):
+                paths.append(os.path.join(tmp, f"model-{i}.safetensors"))
+                safetensors.torch.save_file(
+                    {f"{k}.{i}": v for k, v in self.TENSORS.items()}, paths[-1]
+                )
+            expected = {}
+            for path in paths:
+                expected.update(safetensors.torch.load_file(path))
+
+            barrier = threading.Barrier(world_size)
+            slot = {}
+
+            def broadcast(tensor, src, rank):
+                if rank == src:
+                    slot["buffer"] = tensor
+                barrier.wait()
+                if rank != src:
+                    tensor.copy_(slot["buffer"])
+                barrier.wait()
+
+            reads = []
+            real_read = weight_utils._read_file_into_buffer
+
+            def counting_read(path, pin_memory):
+                reads.append(path)
+                return real_read(path, pin_memory)
+
+            results = [None] * world_size
+
+            def run_rank(rank):
+                results[rank] = dict(
+                    weight_utils.cooperative_safetensors_weights_iterator(
+                        paths,
+                        max_workers=2,
+                        rank=rank,
+                        world_size=world_size,
+                        device=torch.device("cpu"),
+                        broadcast=lambda t, src: broadcast(t, src, rank),
+                    )
+                )
+
+            with patch.object(weight_utils, "_read_file_into_buffer", counting_read):
+                threads = [
+                    threading.Thread(target=run_rank, args=(r,))
+                    for r in range(world_size)
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=60)
+
+            self.assertEqual(sorted(reads), sorted(paths))
+            for rank in range(world_size):
+                with self.subTest(rank=rank):
+                    self._assert_same(results[rank], expected)
+
+    def test_cooperative_read_ahead_stays_within_the_byte_budget(self):
+        """Read-ahead pins whole shards: it must stop at max_inflight_bytes (but
+        keep one read going when a single shard is larger than the budget)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for i in range(6):
+                paths.append(os.path.join(tmp, f"model-{i}.safetensors"))
+                safetensors.torch.save_file(
+                    {f"w.{i}": torch.zeros(4096, dtype=torch.uint8)}, paths[-1]
+                )
+            shard = os.path.getsize(paths[0])
+            submitted = []
+
+            class InlineExecutor(concurrent.futures.Executor):
+                def __init__(self, max_workers):
+                    pass
+
+                def submit(self, fn, *args):
+                    submitted.append(args[0])
+                    future = concurrent.futures.Future()
+                    future.set_result(fn(*args))
+                    return future
+
+            # Shards submitted beyond the one being consumed: two fit in 2.5 shards,
+            # and a budget below one shard still keeps one read going.
+            for budget, ahead in ((int(2.5 * shard), 2), (shard // 2, 1)):
+                submitted.clear()
+                with (
+                    self.subTest(budget=budget),
+                    patch.object(
+                        concurrent.futures, "ThreadPoolExecutor", InlineExecutor
+                    ),
+                ):
+                    weights = weight_utils.cooperative_safetensors_weights_iterator(
+                        paths,
+                        max_workers=8,
+                        rank=0,
+                        world_size=1,
+                        device=torch.device("cpu"),
+                        broadcast=lambda tensor, src: None,
+                        max_inflight_bytes=budget,
+                    )
+                    for name, _ in weights:
+                        consumed = int(name.split(".")[1]) + 1
+                        self.assertLessEqual(len(submitted), consumed + ahead)
+                    self.assertEqual(submitted, paths)
 
 
 class TestLoadPtFile(CustomTestCase):

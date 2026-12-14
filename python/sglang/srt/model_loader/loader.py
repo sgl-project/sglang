@@ -42,6 +42,7 @@ from typing import (
 
 import huggingface_hub
 import numpy as np
+import psutil
 import torch
 
 from sglang.srt.constants import GIB_BYTES
@@ -90,6 +91,7 @@ from sglang.srt.connector import (
 )
 from sglang.srt.connector.utils import parse_model_name
 from sglang.srt.distributed import (
+    get_tp_group,
     model_parallel_is_initialized,
 )
 from sglang.srt.layers.layer_boundary.stage import check_stage_producers
@@ -121,6 +123,7 @@ from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
     _prefetch_all_checkpoints,
     buffered_multi_thread_safetensors_weights_iterator,
+    cooperative_safetensors_weights_iterator,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
@@ -449,7 +452,7 @@ def _validate_default_loader_extra_config(
         LoadFormat.MISTRAL,
         LoadFormat.FLASH_RL,
     ):
-        # Only the buffered multithreaded safetensors iterator honors it.
+        # Only the multithreaded safetensors iterators honor it.
         allowed_keys.add("max_inflight_bytes")
     if load_format == LoadFormat.FASTSAFETENSORS:
         allowed_keys.add("enable_gds")
@@ -822,12 +825,30 @@ class DefaultModelLoader(BaseModelLoader):
                 )
                 use_multithread = False
 
+            cooperative_group = _cooperative_load_group()
             if self.load_config.load_format == LoadFormat.FASTSAFETENSORS:
                 enable_gds = extra_config.get("enable_gds", True)
                 weights_iterator = fastsafetensors_weights_iterator(
                     hf_weights_files,
                     enable_gds=enable_gds,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                )
+            elif use_multithread and cooperative_group is not None:
+                group = cooperative_group
+                weights_iterator = cooperative_safetensors_weights_iterator(
+                    hf_weights_files,
+                    max_workers=extra_config.get(
+                        "num_threads", self.DEFAULT_NUM_THREADS
+                    ),
+                    rank=group.rank_in_group,
+                    world_size=group.world_size,
+                    device=torch.device("cuda", torch.cuda.current_device()),
+                    broadcast=lambda tensor, src: _broadcast_shard(
+                        group=group, tensor=tensor, src=src
+                    ),
+                    max_inflight_bytes=extra_config.get(
+                        "max_inflight_bytes", _default_cooperative_inflight_bytes()
+                    ),
                 )
             elif use_multithread:
                 weights_iterator = buffered_multi_thread_safetensors_weights_iterator(
@@ -1700,6 +1721,41 @@ class DummyModelLoader(BaseModelLoader):
                     quant_method.process_weights_after_loading(module)
 
         return model.eval()
+
+
+def _cooperative_load_group():
+    """The TP group that splits shard reads under --weight-loader-cooperative,
+    or None when the flag is off or there is nobody to share with."""
+    if not get_model().weight_loader_cooperative:
+        return None
+    if not (torch.cuda.is_available() and model_parallel_is_initialized()):
+        return None
+    group = get_tp_group()
+    return group if group.world_size > 1 else None
+
+
+def _default_cooperative_inflight_bytes() -> int:
+    # Arbitrary: a quarter of the free host memory, split over the host's GPUs,
+    # since every rank of the host pins its read-ahead shards at the same time.
+    return psutil.virtual_memory().available // (4 * torch.cuda.device_count())
+
+
+def _broadcast_shard(group, tensor: torch.Tensor, src: int) -> None:
+    # Prefer PyNccl, whose communicator startup already created; torch's NCCL
+    # communicator would be created here, inside the weight load.
+    pynccl_comm = group.get_available_pynccl_comm()
+    if pynccl_comm is None:
+        group.broadcast(tensor, src=src)
+        return
+    # An all-reduce in which the other ranks add zeros: NCCL's first broadcast sets
+    # up connections that stay allocated before the KV pool is sized (6.3 MB per GPU
+    # on Rubin), while all-reduce reuses what PyNccl's startup warm-up created.
+    if group.rank_in_group != src:
+        tensor.zero_()
+    # Integer sums with zeros are exact; int32 measured ~5-10% faster than uint8.
+    words = tensor.view(torch.int32) if tensor.numel() % 4 == 0 else tensor
+    with pynccl_comm.change_state(enable=True):
+        pynccl_comm.all_reduce(words)
 
 
 def _checkpoint_shard_rank() -> int:
