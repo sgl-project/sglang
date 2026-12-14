@@ -307,8 +307,11 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_HICACHE_HIT_RATE(
                 **mooncake_envs,
             },
             "router_args": [
+                # The router's default (reorg) routing only accepts round_robin
+                # under --chat-routing legacy, and the harness always passes
+                # --no-tokenizer, which rules out cache_aware.
                 "--policy",
-                "round_robin",
+                "power_of_two",
                 "--request-timeout-secs",
                 7200,
                 "--disable-circuit-breaker",
