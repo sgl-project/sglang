@@ -135,6 +135,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="test fusion",
+                    marker_attr="_test_fusion",
                     mount=lambda t: mounted.append(t) or True,
                     unmount=lambda _: None,
                 ),
@@ -152,7 +153,10 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
             (
                 "lossless",
                 SimpleNamespace(
-                    name="test fusion", mount=lambda _: False, unmount=lambda _: None
+                    name="test fusion",
+                    marker_attr="_test_fusion",
+                    mount=lambda _: False,
+                    unmount=lambda _: None,
                 ),
             ),
         )
@@ -170,6 +174,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="test fusion",
+                    marker_attr="_test_fusion",
                     mount=lambda t: mounted.append(t) or True,
                     unmount=lambda t: unmounted.append(t),
                 ),
@@ -195,6 +200,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="equivalent fusion",
+                    marker_attr="_equivalent_fusion",
                     mount=lambda _: mounted.append("equivalent") or True,
                     unmount=lambda _: None,
                 ),
@@ -203,6 +209,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "high",
                 SimpleNamespace(
                     name="approximate fusion",
+                    marker_attr="_approximate_fusion",
                     mount=lambda _: mounted.append("approximate") or True,
                     unmount=lambda _: None,
                 ),
@@ -245,6 +252,19 @@ class TestBCGDataclassInputs(unittest.TestCase):
             _signature_kwargs({"packed": packed}),
             _signature_kwargs({"packed": regrouped}),
         )
+
+    def test_named_tuple_leaves_keep_their_type(self):
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini import KV
+
+        nested = (
+            KV(torch.zeros(2), torch.zeros(3)),
+            [KV(torch.zeros(1), torch.zeros(1))],
+        )
+        mapped = _map_tensors(nested, lambda tensor: tensor + 1)
+        self.assertIsInstance(mapped[0], KV)
+        self.assertIsInstance(mapped[1][0], KV)
+        self.assertTrue(torch.equal(mapped[0].value, torch.ones(3)))
+        self.assertEqual(len(_flatten_kwargs({"kv": mapped})), 4)
 
 
 def _fake_cache_dit_batch(*, is_warmup: bool) -> SimpleNamespace:
@@ -426,12 +446,15 @@ class TestDiffusionBCGPadding(unittest.TestCase):
             kwargs = self._qwen21_kwargs(5)
             self.assertIs(self._qwen21_pad(kwargs, sp_world_size=2), kwargs)
 
+    @torch.inference_mode()
     def test_qwen21_packed_prefix_lives_with_request_and_replaces_bucket(self):
         kwargs = self._qwen21_kwargs(5)
         with self._patch_buckets(16, 32):
             first = self._qwen21_pad(kwargs)
             repeat = self._qwen21_pad(kwargs)
             self.assertIs(first["prefix_kv"], repeat["prefix_kv"])
+            self.assertFalse(first["prefix_kv"].is_inference())
+            self.assertEqual(first["prefix_pad"].device.type, "cpu")
             previous = weakref.ref(first["prefix_kv"])
             del first, repeat
             self.assertIsNotNone(previous())
@@ -446,6 +469,76 @@ class TestDiffusionBCGPadding(unittest.TestCase):
         self.assertIsNotNone(current())
         del kwargs
         self.assertIsNone(current())
+
+    def test_qwen21_readonly_input_tracks_the_last_copy_per_graph(self):
+        runner = object.__new__(DiffusionBreakableCudaGraphRunner)
+        static = torch.zeros(2)
+        runner.transformer = SimpleNamespace(_bcg_owns_input=lambda tensor: True)
+
+        def make_entry():
+            buf = static.clone()
+            return _CaptureEntry(
+                graph=SimpleNamespace(replay=lambda: None),
+                static_kwargs={"x": buf},
+                static_leaves=[buf],
+                output=buf,
+                num_segments=1,
+                readonly={id(buf): None},
+            )
+
+        a, b = make_entry(), make_entry()
+        positive, negative = torch.ones(2), torch.full((2,), 2.0)
+        for entry, live, copies in (
+            (a, positive, 1),
+            (a, positive, 0),
+            (b, positive, 1),
+            (a, negative, 1),
+            (a, positive, 1),
+        ):
+            before = entry.output._version
+            self.assertTrue(torch.equal(runner.replay(entry, {"x": live}), live))
+            self.assertEqual(entry.output._version - before, copies)
+
+        positive.detach().view(2, 1)[0].add_(3)
+        self.assertTrue(torch.equal(runner.replay(a, {"x": positive}), positive))
+        # Rebinding storage may leave the version counter unchanged.
+        positive.data = torch.full_like(positive, 7)
+        self.assertTrue(torch.equal(runner.replay(a, {"x": positive}), positive))
+        # A direct caller's storage alias can write without bumping the version.
+        runner.transformer._bcg_owns_input = lambda tensor: False
+        alias = torch.empty(0).set_(positive.untyped_storage(), 0, (2,), (1,))
+        alias.fill_(8)
+        self.assertTrue(torch.equal(runner.replay(a, {"x": positive}), positive))
+        self.assertIsNone(a.readonly[id(a.output)])
+        old = weakref.ref(positive)
+        del positive, live
+        self.assertIsNone(old())
+        runner.transformer._bcg_owns_input = lambda tensor: True
+        with torch.inference_mode():
+            live = torch.ones(2)
+            runner.replay(a, {"x": live})
+            live.add_(4)
+            self.assertTrue(torch.equal(runner.replay(a, {"x": live}), live))
+            self.assertIsNone(a.readonly[id(a.output)])
+
+    def test_qwen21_replay_inputs_skip_hooked_modules(self):
+        class Model(torch.nn.Module):
+            _bcg_host_inputs = ("prefix_pad",)
+            _bcg_readonly_inputs = ("prefix_kv",)
+
+            def _bcg_owns_input(self, tensor):
+                return True
+
+        runner = object.__new__(DiffusionBreakableCudaGraphRunner)
+        runner.transformer = Model()
+        runner.transformer.layer = torch.nn.Identity()
+        self.assertEqual(
+            runner._input_policy(), (Model._bcg_host_inputs, Model._bcg_readonly_inputs)
+        )
+        with runner.transformer.layer.register_forward_pre_hook(lambda *_: None):
+            self.assertEqual(runner._input_policy(), ((), ()))
+        with runner.transformer.register_forward_hook(lambda *_: None):
+            self.assertEqual(runner._input_policy(), ((), ()))
 
     def test_longcat_keeps_its_fixed_512_token_prompt_shape(self):
         kwargs = {
