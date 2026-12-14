@@ -4,6 +4,7 @@ import logging
 
 import torch
 
+from sglang.srt.multimodal.tokenizer_gpu_placement import get_video_worker_device
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.multimodal_processor_mixin import (
@@ -47,7 +48,11 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         worker_thread_device=None,
     ):
         strategy_class = self.strategy_class
-        self._worker_thread_device = worker_thread_device
+        self._worker_thread_device = (
+            worker_thread_device
+            if worker_thread_device is not None
+            else get_video_worker_device()
+        )
         if processor_config is None:
             processor_config = MultimodalProcessorConfig()
         self._initialize_processor(
