@@ -8,8 +8,8 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
 import dill
+import meteorjson
 import msgspec
-import orjson
 import torch
 
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD
@@ -42,7 +42,7 @@ def _cache_from_str(json_str: str):
     """
     if json_str == UOCR_PAGE_GUARD_PROCESSOR:
         return DeepseekOCRNoRepeatNGramLogitProcessor
-    data = orjson.loads(json_str)
+    data = meteorjson.loads(json_str)
     return dill.loads(bytes.fromhex(data["callable"]))
 
 
