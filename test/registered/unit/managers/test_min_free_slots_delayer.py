@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -35,30 +36,49 @@ class TestResolveMinFreeSlots(CustomTestCase):
             resolve_min_free_slots(None, 36, is_dflash_family=True, admission_cap=8), 2
         )
 
+    def test_explicit_value_at_or_above_the_limit_disables(self):
+        # Such a threshold is never met while a request runs, so every
+        # admission would wait for the running batch to drain.
+        self.assertEqual(resolve_min_free_slots(4, 36), 4)
+        for user_value, admission_cap in ((36, None), (40, None), (8, 8), (1, None)):
+            with self.subTest(user_value=user_value, admission_cap=admission_cap):
+                self.assertIsNone(
+                    resolve_min_free_slots(user_value, 36, admission_cap=admission_cap)
+                )
+
     def test_set_internal_state_reresolves_min_free_slots(self):
-        rc.reset_context()
-        rc.publish(
-            ServerArgs(model_path="dummy", pp_max_micro_batch_size=36),
-            role="test",
-        )
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.max_running_requests = 36
-        scheduler.spec_algorithm = SpeculativeAlgorithm.DSPARK
-        scheduler.init_min_free_slots_delayer()
-        self.assertEqual(scheduler.min_free_slots_delayer._min_free_slots, 4)
+        # Both admission caps size the DFlash default.
+        for key, lifted in (
+            ("pp_max_micro_batch_size", 36),
+            ("max_running_requests_cap", None),
+        ):
+            with self.subTest(key=key):
+                rc.reset_context()
+                rc.publish(
+                    ServerArgs(model_path="dummy", pp_max_micro_batch_size=36),
+                    role="test",
+                )
+                scheduler = Scheduler.__new__(Scheduler)
+                scheduler.max_running_requests = 36
+                scheduler.spec_algorithm = SpeculativeAlgorithm.DSPARK
+                scheduler.running_batch = SimpleNamespace(batch_is_full=False)
+                scheduler.init_min_free_slots_delayer()
+                self.assertEqual(scheduler.min_free_slots_delayer._min_free_slots, 4)
 
-        controller = SchedulerInternalStateController(scheduler, record_step_time=False)
-        out = controller.set_internal_state(
-            SetInternalStateReq(server_args={"pp_max_micro_batch_size": 2})
-        )
-        self.assertTrue(out.updated)
-        self.assertIsNone(scheduler.min_free_slots_delayer)
+                controller = SchedulerInternalStateController(
+                    scheduler, record_step_time=False
+                )
+                out = controller.set_internal_state(
+                    SetInternalStateReq(server_args={key: 2})
+                )
+                self.assertTrue(out.updated)
+                self.assertIsNone(scheduler.min_free_slots_delayer)
 
-        out = controller.set_internal_state(
-            SetInternalStateReq(server_args={"pp_max_micro_batch_size": 36})
-        )
-        self.assertTrue(out.updated)
-        self.assertEqual(scheduler.min_free_slots_delayer._min_free_slots, 4)
+                out = controller.set_internal_state(
+                    SetInternalStateReq(server_args={key: lifted})
+                )
+                self.assertTrue(out.updated)
+                self.assertEqual(scheduler.min_free_slots_delayer._min_free_slots, 4)
 
 
 if __name__ == "__main__":

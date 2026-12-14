@@ -43,7 +43,7 @@ _NOTHING_RECEIVED = IntakeCounter()
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerLoadInquirer:
     max_total_num_tokens: int
-    max_running_requests: int
+    get_running_request_cap: Callable[[], int]
     pool_stats_observer: SchedulerPoolStatsObserver
     tp_worker: BaseTpWorker
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
@@ -283,7 +283,7 @@ class SchedulerLoadInquirer:
             num_active_tokens=num_active_tokens,
             num_prealloc_ready_tokens=num_prealloc_ready_tokens,
             max_total_num_tokens=self.max_total_num_tokens,
-            max_running_requests=self.max_running_requests,
+            max_running_requests=self.get_running_request_cap(),
             token_usage=round(kv_token_usage, 4),
             gen_throughput=round(stats.gen_throughput, 2),
             cache_hit_rate=round(stats.cache_hit_rate, 4),

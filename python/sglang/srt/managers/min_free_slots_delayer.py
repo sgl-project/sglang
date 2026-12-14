@@ -9,21 +9,20 @@ def resolve_min_free_slots(
 ) -> Optional[int]:
     """Resolve the min-free-slots threshold (None = disabled).
 
-    An explicit user value always wins, capped by max_running_requests
-    (<= 1 disables). When unset, DFlash workloads fall back to the legacy
-    formula over the smaller of max_running_requests and admission_cap
-    (--pp-max-micro-batch-size), preserving the always-on behavior and
-    disabled when that limit is < 8; other workloads stay disabled.
+    The limit is the smaller of max_running_requests (the running-request
+    cap) and admission_cap (--pp-max-micro-batch-size). An explicit user value
+    always wins, but one <= 1 or at or above the limit disables the delay.
+    When unset, DFlash workloads fall back to the legacy formula over the
+    limit, preserving the always-on behavior and disabled when the limit is
+    < 8; other workloads stay disabled.
     """
-    max_running_requests = max(0, int(max_running_requests))
-    if user_value is not None:
-        threshold = min(user_value, max_running_requests)
-        return threshold if threshold > 1 else None
-    limit = max_running_requests
+    limit = max(0, int(max_running_requests))
     if admission_cap is not None:
-        # A threshold at or above the admission cap is never met while a
-        # request runs, so every admission would wait for the batch to drain.
         limit = min(limit, max(0, int(admission_cap)))
+    if user_value is not None:
+        # A threshold at or above the limit is never met while a request runs,
+        # so every admission would wait for the running batch to drain.
+        return user_value if 1 < user_value < limit else None
     if is_dflash_family and limit >= 8:
         return min(4, max(2, (limit + 5) // 6))
     return None
