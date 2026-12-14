@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest.mock
 from contextlib import ExitStack, contextmanager
 
@@ -98,6 +99,53 @@ class TestCheckpointStop(CustomTestCase):
                 _checkpoint_stop.reject_unmarked_scheduler_start(
                     start_path="a test path"
                 )
+
+    def _decline_unsupported_model(self, *architectures: str) -> None:
+        config = types.SimpleNamespace(
+            hf_config=types.SimpleNamespace(architectures=list(architectures))
+        )
+        with unittest.mock.patch(
+            "sglang.srt.arg_groups.model_override_base.model_config_of",
+            return_value=config,
+        ):
+            _checkpoint_stop.decline_unsupported_model(object())
+
+    def test_a_model_other_than_muse_spark_starts_without_the_stop_point(self):
+        restored = unittest.mock.Mock()
+        with (
+            envs.SGLANG_CHECKPOINT_STOP_DIR.override(self.stop_dir),
+            unittest.mock.patch.object(
+                _checkpoint_stop, "_restore_cuda_queries", restored
+            ),
+            unittest.mock.patch.object(_checkpoint_stop, "_tracing_imports", True),
+            self.assertLogs(_checkpoint_stop.logger, "WARNING") as logs,
+        ):
+            self._decline_unsupported_model("Qwen3_5MoeForConditionalGeneration")
+            # Children inherit no stop directory; the real CUDA answers are back.
+            self.assertFalse(envs.SGLANG_CHECKPOINT_STOP_DIR.is_set())
+            self.assertFalse(_checkpoint_stop._tracing_imports)
+        restored.assert_called_once_with()
+        self.assertIn("Qwen3_5MoeForConditionalGeneration", logs.output[0])
+        self.assertIn("supports Muse Spark only; starting without it", logs.output[0])
+        # The checkpointer learns at once that no image follows.
+        self.assertEqual(
+            os.listdir(self.stop_dir), [f"launcher.{os.getpid()}.disabled"]
+        )
+        with open(os.path.join(self.stop_dir, os.listdir(self.stop_dir)[0])) as f:
+            self.assertIn("Muse Spark only", f.read())
+
+    def test_muse_spark_keeps_the_stop_point(self):
+        with envs.SGLANG_CHECKPOINT_STOP_DIR.override(self.stop_dir):
+            self._decline_unsupported_model("MuseSparkForConditionalGeneration")
+            self.assertEqual(envs.SGLANG_CHECKPOINT_STOP_DIR.get(), self.stop_dir)
+        self.assertEqual(os.listdir(self.stop_dir), [])
+
+    def test_the_model_is_not_looked_up_without_the_directory(self):
+        with unittest.mock.patch(
+            "sglang.srt.arg_groups.model_override_base.model_config_of",
+            side_effect=AssertionError("looked up"),
+        ):
+            _checkpoint_stop.decline_unsupported_model(object())
 
     def test_stop_writes_markers_applies_resume_env_and_clears_the_mark(self):
         self._write_resume(f"{_RESUME_ENV_KEY}=after-restore\nnot a pair\n")

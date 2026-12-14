@@ -14,6 +14,7 @@ CUDA device queries.
 import functools
 import importlib
 import json
+import logging
 import multiprocessing
 import os
 import subprocess
@@ -26,6 +27,8 @@ from contextlib import contextmanager
 from multiprocessing.reduction import ForkingPickler
 
 from sglang.srt.environ import EnvField, Envs, envs
+
+logger = logging.getLogger(__name__)
 
 RESUME_FILE = "resume"
 # NVIDIA device nodes, and AMD's KFD and DRM render nodes.
@@ -191,6 +194,32 @@ def reject_unmarked_scheduler_start(*, start_path: str) -> None:
     )
 
 
+def decline_unsupported_model(server_args) -> None:
+    """Start without the stop point (a plain start) unless the model is Muse Spark."""
+    stop_dir = envs.SGLANG_CHECKPOINT_STOP_DIR.get()
+    if stop_dir is None:
+        return
+    # Local imports: this module loads with `import sglang`, before the launcher
+    # has resolved anything.
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+
+    architectures = model_config_of(server_args).hf_config.architectures
+    architecture = architectures[0] if architectures else None
+    if is_muse_spark_architecture(architecture):
+        return
+    reason = (
+        f"model architecture {architecture!r}: the checkpoint stop point "
+        "currently supports Muse Spark only"
+    )
+    logger.warning("%s; starting without it.", reason)
+    # What the launcher starts from now on is a plain start; the marker tells the
+    # checkpointer that no image will follow.
+    _end_driver_free_start()
+    _write_marker(stop_dir=stop_dir, role="launcher", state="disabled", detail=reason)
+    envs.SGLANG_CHECKPOINT_STOP_DIR.clear()
+
+
 def stop_before_driver_imports() -> None:
     stop_dir = envs.SGLANG_CHECKPOINT_STOP_DIR.get()
     if stop_dir is None:
@@ -223,17 +252,10 @@ def finish_launcher_stop() -> None:
     Called once the launcher has started every process of the image and only waits
     for the schedulers; a checkpointer may dump the tree after the marker appears.
     """
-    global _tracing_imports, _restore_cuda_queries
     stop_dir = envs.SGLANG_CHECKPOINT_STOP_DIR.get()
     if stop_dir is None:
         return
-    _tracing_imports = False
-    if _restore_cuda_queries is not None:
-        _restore_cuda_queries()
-        _restore_cuda_queries = None
-    for key in _launcher_only_env:
-        os.environ.pop(key, None)
-    _launcher_only_env.clear()
+    _end_driver_free_start()
     held = _gpu_devices_of_launcher_tree()
     if held:
         raise RuntimeError(
@@ -253,6 +275,17 @@ def finish_launcher_stop() -> None:
 def cuda_queries_answered() -> bool:
     """Whether this process answers torch.cuda device queries without the driver."""
     return _restore_cuda_queries is not None
+
+
+def _end_driver_free_start() -> None:
+    global _tracing_imports, _restore_cuda_queries
+    _tracing_imports = False
+    if _restore_cuda_queries is not None:
+        _restore_cuda_queries()
+        _restore_cuda_queries = None
+    for key in _launcher_only_env:
+        os.environ.pop(key, None)
+    _launcher_only_env.clear()
 
 
 def _run_on_without_driver() -> None:

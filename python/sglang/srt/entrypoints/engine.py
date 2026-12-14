@@ -55,6 +55,7 @@ import torch
 import uvloop
 
 from sglang._checkpoint_stop import (
+    decline_unsupported_model,
     finish_launcher_stop,
     mark_stopping_subprocess,
     reject_unmarked_scheduler_start,
@@ -926,6 +927,7 @@ class Engine(EngineScoreMixin, EngineBase):
             Tuple of (SchedulerInitResult, scheduler_procs).
             scheduler_procs is None for RayEngine (uses Ray actors instead).
         """
+        decline_unsupported_model(server_args)
         scheduler_procs = []
         # Elastic EP offset joiners always use the DPC; the primary owns the tokenizer.
         use_dp_controller = (
