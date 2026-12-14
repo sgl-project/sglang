@@ -171,6 +171,28 @@ def test_glue_declines_without_build(group):
     assert sp_mod.sp_embed_shard(_ids(2048, 0), SPShape(2048, 2048)) is None
 
 
+def test_one_rank_failing_the_address_table_refuses_everywhere(group, embed):
+    """The device address table is the last allocation of the mapping: when it fails on one rank, every rank
+    must refuse (the stock path's collectives would otherwise meet the fused path's on the others)."""
+    from contextlib import nullcontext
+    from unittest.mock import patch
+
+    from sglang.srt.rocm_muse_spark import hip_peer
+    from sglang.srt.rocm_muse_spark.fused_sp_embed import build
+
+    def boom(self, addresses):
+        raise RuntimeError("simulated allocation failure")
+
+    failing = group.rank_in_group == group.world_size - 1
+    ctx = (
+        patch.object(hip_peer.PeerTensors, "_address_table", boom)
+        if failing
+        else nullcontext()
+    )
+    with ctx, pytest.raises(RuntimeError, match="peer tensors refused"):
+        build(embed, group)
+
+
 def test_gates_refuse_non_uniform_shards(group, embed):
     from sglang.srt.rocm_muse_spark.fused_sp_embed import static_reason
 

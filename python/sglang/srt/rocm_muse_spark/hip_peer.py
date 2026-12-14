@@ -108,6 +108,7 @@ class PeerTensors:
             offers: list = [None] * self.world
             dist.all_gather_object(offers, offer, group=group)
             addresses = []
+            self.addresses = None
             if error is None:
                 try:
                     for peer, peer_offer in enumerate(offers):
@@ -119,6 +120,10 @@ class PeerTensors:
                         ptr = _open(peer_offer[0])
                         self._opened.append(ptr)
                         addresses.append(ptr + peer_offer[1])
+                    # The device address table is the last step that can fail (an allocation): it must
+                    # happen before the agreement, or one rank could end up without the mapping the others
+                    # keep and the ranks would run different collectives afterwards.
+                    self.addresses = self._address_table(addresses)
                 except Exception as e:
                     error = e
             ok = torch.tensor([error is None], dtype=torch.int32)
@@ -128,7 +133,10 @@ class PeerTensors:
                 raise RuntimeError(
                     f"peer tensors refused on {'this' if error else 'another'} rank"
                 ) from error
-        self.addresses = torch.tensor(addresses, dtype=torch.int64, device=self.device)
+
+    def _address_table(self, addresses: list) -> torch.Tensor:
+        """Every rank's tensor address as an int64 device tensor (a device allocation)."""
+        return torch.tensor(addresses, dtype=torch.int64, device=self.device)
 
     def close(self) -> None:
         """Unmap the peers' tensors."""
@@ -136,3 +144,4 @@ class PeerTensors:
             for ptr in self._opened:
                 _hip().hipIpcCloseMemHandle(ctypes.c_void_p(ptr))
             self._opened = []
+        self.addresses = None
