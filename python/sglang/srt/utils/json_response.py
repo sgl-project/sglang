@@ -1,9 +1,14 @@
-"""Utilities for JSON serialization in HTTP responses."""
+"""Utilities for JSON serialization and parsing in HTTP requests and responses."""
 
+import dataclasses
 import importlib
-from typing import Any
+import json
+import math
+from enum import Enum
+from typing import Any, NoReturn, Union
 
 import meteorjson
+import numpy as np
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
@@ -17,10 +22,155 @@ from pydantic import BaseModel
 # - Support numpy scalars/arrays without pre-conversion.
 ORJSON_RESPONSE_OPTIONS = meteorjson.OPT_NON_STR_KEYS | meteorjson.OPT_SERIALIZE_NUMPY
 
+# meteorjson.loads decodes integers outside [-2**63, 2**64 - 1] as float64, so
+# any float whose magnitude is at least 2**63 may have originated from an
+# integer past 64 bits.
+_LARGE_FLOAT_THRESHOLD = float(1 << 63)
+
+
+def _reject_nonfinite_json_constant(token: str) -> NoReturn:
+    raise json.JSONDecodeError(f"Invalid JSON constant: {token}", token, 0)
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise json.JSONDecodeError("number out of range", token, 0)
+    return value
+
+
+def _has_large_float(root: Any) -> bool:
+    """Return True if ``root`` contains a float with ``abs(v) >= 2**63``."""
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        current_type = type(current)
+        if current_type is float:
+            if current >= _LARGE_FLOAT_THRESHOLD or current <= -_LARGE_FLOAT_THRESHOLD:
+                return True
+        elif current_type is dict:
+            for value in current.values():
+                value_type = type(value)
+                if value_type is float:
+                    if (
+                        value >= _LARGE_FLOAT_THRESHOLD
+                        or value <= -_LARGE_FLOAT_THRESHOLD
+                    ):
+                        return True
+                elif value_type is dict or value_type is list:
+                    stack.append(value)
+        elif current_type is list:
+            for value in current:
+                value_type = type(value)
+                if value_type is float:
+                    if (
+                        value >= _LARGE_FLOAT_THRESHOLD
+                        or value <= -_LARGE_FLOAT_THRESHOLD
+                    ):
+                        return True
+                elif value_type is dict or value_type is list:
+                    stack.append(value)
+    return False
+
+
+def loads_strict_json(raw: Union[str, bytes, bytearray]) -> Any:
+    """Parse strict RFC 8259 JSON preserving arbitrary-precision integers.
+
+    Unlike ``meteorjson.loads`` (which decodes integers outside ``[-2**63, 2**64 - 1]``
+    as float64), this keeps large integers as exact Python ``int`` while still
+    rejecting bare ``NaN`` / ``Infinity`` / ``-Infinity`` and non-finite floats.
+    All decode failures raise ``json.JSONDecodeError``.
+    """
+    try:
+        return json.loads(
+            raw,
+            parse_float=_parse_finite_float,
+            parse_constant=_reject_nonfinite_json_constant,
+        )
+    except json.JSONDecodeError:
+        raise
+    except (ValueError, UnicodeDecodeError) as exc:
+        doc = raw if isinstance(raw, str) else ""
+        raise json.JSONDecodeError(str(exc), doc, 0) from exc
+
+
+def loads_fast_json(raw: Union[str, bytes, bytearray]) -> Any:
+    """Parse strict JSON via meteorjson on the fast path, falling back to stdlib
+    ``json`` only when a value may be an integer outside 64-bit range.
+
+    Keeps meteorjson speed on multi-megabyte multimodal request bodies without
+    silently turning ``> uint64`` / ``< int64`` integers into floats.
+    """
+    try:
+        parsed = meteorjson.loads(raw)
+    except meteorjson.JSONDecodeError as exc:
+        # Integers past float64 range (~1e308) fail in meteorjson as infinity;
+        # re-parse with stdlib json so valid big integers succeed while true
+        # float overflows like ``1e400`` still raise JSONDecodeError.
+        if "infinity" in str(exc).lower():
+            return loads_strict_json(raw)
+        raise
+    if _has_large_float(parsed):
+        return loads_strict_json(raw)
+    return parsed
+
+
+def _stdlib_json_default(obj: Any) -> Any:
+    try:
+        return loads_strict_json(meteorjson.dumps(obj, option=ORJSON_RESPONSE_OPTIONS))
+    except meteorjson.JSONEncodeError:
+        raise
+
+
+def _normalize_for_stdlib_json(value: Any) -> Any:
+    value_type = type(value)
+    if value_type is dict:
+        return {
+            (k if type(k) is str else str(k)): _normalize_for_stdlib_json(v)
+            for k, v in value.items()
+        }
+    if value_type is list or value_type is tuple:
+        return [_normalize_for_stdlib_json(v) for v in value]
+    if value_type is float:
+        return value if math.isfinite(value) else None
+    if isinstance(value, Enum):
+        return _normalize_for_stdlib_json(value.value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            field.name: _normalize_for_stdlib_json(getattr(value, field.name))
+            for field in dataclasses.fields(value)
+        }
+    if isinstance(value, np.ndarray):
+        return _normalize_for_stdlib_json(value.tolist())
+    if isinstance(value, np.generic):
+        return _normalize_for_stdlib_json(value.item())
+    if isinstance(value, dict):
+        return {
+            (k if isinstance(k, str) else str(k)): _normalize_for_stdlib_json(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_normalize_for_stdlib_json(v) for v in value]
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return value
+
 
 def dumps_json(content: Any) -> bytes:
     """Serialize content to JSON bytes using SGLang's ORJSON options."""
-    return meteorjson.dumps(content, option=ORJSON_RESPONSE_OPTIONS)
+    try:
+        return meteorjson.dumps(content, option=ORJSON_RESPONSE_OPTIONS)
+    except meteorjson.JSONEncodeError as exc:
+        if "Integer exceeds 64-bit range" not in str(exc):
+            raise
+        normalized = _normalize_for_stdlib_json(content)
+        return json.dumps(
+            normalized,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+            default=_stdlib_json_default,
+        ).encode("utf-8")
 
 
 class ORJSONResponse(JSONResponse):

@@ -1,12 +1,18 @@
+import dataclasses
+import datetime
+import json
 import sys
 import types
 import unittest
+from enum import Enum
 from unittest import mock
 
 import meteorjson
 import numpy as np
+from fastapi import FastAPI
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
 
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionResponse,
@@ -23,6 +29,8 @@ from sglang.srt.utils.json_response import (
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
+    loads_fast_json,
+    loads_strict_json,
     model_json_response,
     orjson_import_is_safe,
     orjson_response,
@@ -84,6 +92,131 @@ class TestJSONResponseUtils(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.media_type, "application/json")
         self.assertEqual(meteorjson.loads(response.body), {"1": 1.5, "value": None})
+
+    def test_loads_strict_and_fast_json_preserve_integers_beyond_64_bits(self):
+        big_ints = [
+            (1 << 64) - 1,
+            1 << 64,
+            -(1 << 63),
+            -(1 << 63) - 1,
+            10**20,
+            123456789012345678901234567890,
+            10**309,
+            -(10**309),
+        ]
+        for value in big_ints:
+            raw_str = f'{{"nested": [{value}], "float": 1e20}}'
+            for loader in (loads_strict_json, loads_fast_json):
+                for raw in (raw_str, raw_str.encode("utf-8")):
+                    with self.subTest(
+                        loader=loader.__name__, raw_type=type(raw), value=value
+                    ):
+                        parsed = loader(raw)
+                        self.assertIs(type(parsed["nested"][0]), int)
+                        self.assertEqual(parsed["nested"][0], value)
+                        self.assertIs(type(parsed["float"]), float)
+                        self.assertEqual(parsed["float"], 1e20)
+
+    def test_loads_strict_and_fast_json_reject_nonfinite_and_invalid_inputs(self):
+        invalid_payloads = [
+            b"NaN",
+            b"Infinity",
+            b"-Infinity",
+            b'{"x": 1e400}',
+            b'{"x": -1e400}',
+            b'{"x": ' + b"9" * 4301 + b"}",
+            b"\xff",
+            b"{bad",
+        ]
+        for loader in (loads_strict_json, loads_fast_json):
+            for raw in invalid_payloads:
+                with self.subTest(loader=loader.__name__, raw=raw[:32]):
+                    with self.assertRaises(json.JSONDecodeError):
+                        loader(raw)
+
+    def test_dumps_json_preserves_integers_beyond_64_bits(self):
+        class _Mode(Enum):
+            FAST = "fast"
+
+        @dataclasses.dataclass
+        class _Box:
+            big: int
+
+        big_pos = 18446744073709551616
+        big_neg = -9223372036854775809
+        payload = {
+            1: np.array([1, 2], dtype=np.int64),
+            "big_pos": big_pos,
+            "big_neg": big_neg,
+            "nan": float("nan"),
+            "inf": float("inf"),
+            "mode": _Mode.FAST,
+            "box": _Box(big=10**30),
+            "ts": datetime.date(2026, 1, 2),
+        }
+        rendered = dumps_json(payload)
+        parsed = loads_strict_json(rendered)
+
+        self.assertEqual(parsed["1"], [1, 2])
+        self.assertIs(type(parsed["big_pos"]), int)
+        self.assertEqual(parsed["big_pos"], big_pos)
+        self.assertIs(type(parsed["big_neg"]), int)
+        self.assertEqual(parsed["big_neg"], big_neg)
+        self.assertIsNone(parsed["nan"])
+        self.assertIsNone(parsed["inf"])
+        self.assertEqual(parsed["mode"], "fast")
+        self.assertEqual(parsed["box"], {"big": 10**30})
+        self.assertEqual(parsed["ts"], "2026-01-02")
+
+    def test_orjson_route_preserves_bigints_and_400s_on_nonfinite_numbers(self):
+        from sglang.srt.entrypoints import http_server
+
+        app = FastAPI()
+        app.router.route_class = http_server.ORJSONRoute
+        app.exception_handlers.update(http_server.app.exception_handlers)
+
+        @app.post("/echo")
+        async def echo(body: dict):
+            return ORJSONResponse(
+                {"value": body["n"], "type": type(body["n"]).__name__}
+            )
+
+        with TestClient(app) as client:
+            resp = client.post(
+                "/echo",
+                content=b'{"n": 18446744073709551616}',
+                headers={"content-type": "application/json"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(
+                loads_strict_json(resp.content),
+                {"value": 18446744073709551616, "type": "int"},
+            )
+
+            huge = b'{"n": ' + b"9" * 400 + b"}"
+            resp_huge = client.post(
+                "/echo",
+                content=huge,
+                headers={"content-type": "application/json"},
+            )
+            self.assertEqual(resp_huge.status_code, 200)
+            self.assertEqual(
+                loads_strict_json(resp_huge.content)["value"], int("9" * 400)
+            )
+
+            for bad in (
+                b'{"n": NaN}',
+                b'{"n": Infinity}',
+                b'{"n": 1e400}',
+                b'{"n": ' + b"9" * 4301 + b"}",
+            ):
+                with self.subTest(bad=bad[:32]):
+                    bad_resp = client.post(
+                        "/echo",
+                        content=bad,
+                        headers={"content-type": "application/json"},
+                    )
+                    self.assertEqual(bad_resp.status_code, 400, bad_resp.text)
 
 
 class TestOrjsonImportIsSafe(unittest.TestCase):
