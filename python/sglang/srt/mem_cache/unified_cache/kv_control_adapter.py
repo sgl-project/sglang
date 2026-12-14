@@ -82,7 +82,6 @@ class UnifiedCacheExecutor:
         self.max_prefetch_lookahead_ratio: float | None = None
         self.prefetch_lookahead_requests: int = 1
         self._lookahead_hinted: OrderedDict[str, None] = OrderedDict()
-        self._lookahead_inflight: list[Future] = []
         self.prepare_shards = lambda prepare: prepare()
         self.shard_values = lambda value: [value]
         self.all_shards_ready = bool
@@ -289,19 +288,15 @@ class UnifiedCacheExecutor:
         linker = self.cache.linker
         if linker is None or not linker.supports_storage_memory_prefetch():
             return
-        self._lookahead_inflight = [
-            future for future in self._lookahead_inflight if not future.done()
-        ]
-        active_rpc = len(self._jobs)
         max_pages = self._max_lookahead_pages()
         for req in islice(self.waiting_queue, self.prefetch_lookahead_requests):
-            if active_rpc + len(self._lookahead_inflight) >= self.max_hints:
-                break
             rid = getattr(req, "rid", None)
             if not rid or rid in self._lookahead_hinted:
                 continue
             try:
-                future = linker.prefetch_hit_to_storage_memory(rid, max_pages=max_pages)
+                future = linker.prefetch_hit_to_storage_memory(
+                    rid, max_pages=max_pages, limit=self.max_hints
+                )
             except Exception:
                 logger.debug("Queue head storage hint failed", exc_info=True)
                 continue
@@ -310,33 +305,30 @@ class UnifiedCacheExecutor:
             self._lookahead_hinted[rid] = None
             if len(self._lookahead_hinted) > 512:
                 self._lookahead_hinted.popitem(last=False)
-            if not future.done():
-                self._lookahead_inflight.append(future)
+
+    def _hint_suffix(self, work):
+        target = work.target
+        if not isinstance(target.content, PrefixTarget):
+            key = self._prefix_key(
+                target, clip=target.allow_clip and work.payload.allow_partial
+            )
+            return self.cache.linker.storage_hint_suffix(key)
+        self._check(target)
+        page = self.core.page_size
+        hashes = target.content.page_hashes
+        salt = target.content.compatibility.cache_salt or None
+        if self.cache_salt_transform is not None:
+            salt = self.cache_salt_transform(salt)
+        pages = len(hashes)
+        while (
+            pages
+            and self.control_state.match(hashes[pages - 1], pages * page, salt, page)
+            is None
+        ):
+            pages -= 1
+        return pages * page, hashes[pages:]
 
     def start(self, work: ExecutionRequest) -> ExecutionUpdate:
-        try:
-
-            def prepare():
-                if isinstance(work.target.content, PrefixTarget):
-                    self._check(work.target)
-                    return work.target.content.page_hashes
-                return self._prefix_key(
-                    work.target,
-                    clip=work.target.allow_clip and work.payload.allow_partial,
-                )
-
-            key = self.prepare_shards(prepare)
-        except ControlError as error:
-            return ExecutionUpdate(
-                status=(
-                    Status.UNSUPPORTED
-                    if error.code in ("unsupported", "unaligned")
-                    else Status.REJECTED
-                ),
-                quiescent=True,
-                code=error.code,
-                reason=str(error),
-            )
         linker = self.cache.linker
         if linker is None:
             return ExecutionUpdate(status=Status.UNSUPPORTED, quiescent=True)
@@ -344,32 +336,32 @@ class UnifiedCacheExecutor:
             return ExecutionUpdate(
                 status=Status.DEFERRED, quiescent=True, code="queue_pressure"
             )
-        if len(self._jobs) >= self.max_hints:
+        try:
+            start, hashes = self.prepare_shards(lambda: self._hint_suffix(work))
+        except ControlError as error:
+            return ExecutionUpdate(
+                status=Status.REJECTED,
+                quiescent=True,
+                code=error.code,
+                reason=str(error),
+            )
+        if not self.all_shards_ready(linker.hint_available(hashes, self.max_hints)):
             return ExecutionUpdate(
                 status=Status.DEFERRED, quiescent=True, code="capacity"
             )
-        try:
-            if isinstance(key, tuple):
-                start, future = linker.prefetch_pages(
-                    key,
-                    work.target.content.compatibility.cache_salt,
-                    self.cache_salt_transform,
-                )
-            else:
-                start, future = linker.prefetch_to_storage_memory(key)
-        except Exception as exc:
-            start, future = 0, Future()
-            future.set_exception(exc)
-        if self.all_shards_ready(future is None):
+        if self.all_shards_ready(not hashes):
             return ExecutionUpdate(
-                status=Status.MISSING,
-                quiescent=True,
-                code="no_uncached_storage_suffix",
+                status=Status.MISSING, quiescent=True, code="no_uncached_storage_suffix"
             )
-        if future is None:
-            # Keep every rank in the same completion collective.
+        try:
+            if hashes:
+                future = linker.submit_storage_hint(hashes)
+            else:
+                future = Future()
+                future.set_result([])
+        except Exception as exc:
             future = Future()
-            future.set_result([])
+            future.set_exception(exc)
         self._jobs[work.ref.operation_id] = _Hint(work, start, future)
         return ExecutionUpdate(status=Status.RUNNING, quiescent=False)
 
@@ -380,20 +372,20 @@ class UnifiedCacheExecutor:
         if not self.all_shards_ready(job.future.done()):
             return None
         del self._jobs[ref.operation_id]
-        try:
-            boundaries = self.prepare_shards(
-                lambda: [] if job.future.cancelled() else job.future.result() or []
-            )
-        except Exception:
+        # Replicated pools have a single reader. Only intersect actual readers.
+        failed = job.future.cancelled() or job.future.exception() is not None
+        pages = None if failed else job.future.result()
+        shards = self.shard_values((job.start, pages, failed))
+        if any(error for _, _, error in shards):
             return ExecutionUpdate(
                 status=Status.FAILED, quiescent=True, code="storage_hint_failed"
             )
-        shards = self.shard_values((job.start, boundaries))
-        if any(start != job.start for start, _ in shards):
+        if any(start != job.start for start, _, _ in shards):
             return ExecutionUpdate(
                 status=Status.DEFERRED, quiescent=True, code="shard_prefix_mismatch"
             )
-        common = set(boundaries).intersection(*(pages for _, pages in shards))
+        readers = [set(pages) for _, pages, _ in shards if pages is not None]
+        common = set.intersection(*readers) if readers else set()
         end = min(
             job.start + max(common, default=0) * self.core.page_size,
             job.work.target.requested.end_token,

@@ -231,6 +231,30 @@ class TestKVControlCache(CustomTestCase):
                 assert receipt.hinted_scope and not receipt.ready_scope
         store.prefetch_to_storage_memory.assert_called_once()
 
+    def test_shared_storage_admission(self):
+        from concurrent.futures import Future
+        from sglang.srt.mem_cache.utils import get_storage_hash_str
+
+        store = self.link()
+        linker = self.cache.linker
+        owner = self.control.executor
+        owner.max_hints = 1
+        keys = get_storage_hash_str(RadixKey(array("q", TOKENS)), page_size=2)
+        linker.hit_markers["r"] = ucl.ExternalCacheHitMarker(keys, 0)
+        pending = Future()
+        with patch.object(ucl, "ThreadPoolExecutor") as pool:
+            pool.return_value.submit.return_value = pending
+            owner.waiting_queue = [SimpleNamespace(rid="r")]
+            owner.maybe_prefetch_queue_head()
+            assert self.submit("prefetch").status == "running"
+            assert self.submit("prefetch", [7, 8]).update.code == "capacity"
+            pool.return_value.submit.assert_called_once()
+            pending.set_result([1, 2])
+            self.service.progress()
+            store.storage_hint_owner = False
+            assert linker.prefetch_hit_to_storage_memory("r") is None
+            assert linker.submit_storage_hint(tuple(keys)).result() is None
+
     def test_lookahead_caps_whole_pages(self):
         store = self.link()
         linker = self.cache.linker
@@ -250,7 +274,7 @@ class TestKVControlCache(CustomTestCase):
                 linker, "prefetch_hit_to_storage_memory", wraps=hint
             ) as submit:
                 owner.maybe_prefetch_queue_head()
-            submit.assert_called_once_with(rid, max_pages=pages)
+            submit.assert_called_once_with(rid, max_pages=pages, limit=owner.max_hints)
         linker._storage_hint_worker.shutdown()
         calls = store.prefetch_to_storage_memory.call_args_list
         tails = sorted(c.args[0][0].keys for c in calls)

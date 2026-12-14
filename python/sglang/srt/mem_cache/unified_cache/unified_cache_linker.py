@@ -28,7 +28,6 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
-from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -239,6 +238,7 @@ class UnifiedCacheLinker(ABC):
         )
 
     storage_backend: str | None = None
+    storage_hint_owner = True
 
     def supports_storage_memory_prefetch(self) -> bool:
         return False
@@ -453,6 +453,7 @@ class UnifiedCacheLinkerWrapper:
         self.pending_offloads: list[_PendingOffload] = []
         self._storage_hint_worker: ThreadPoolExecutor | None = None
         self._recent_storage_hints = OrderedDict()
+        self._active_hints = set()
         # PP: ACKs popped from the backend but not yet committed, oldest first.
         self.acked_offloads: list[bool] = []
         self.next_offload_seq = 0
@@ -1105,118 +1106,78 @@ class UnifiedCacheLinkerWrapper:
     def supports_storage_memory_prefetch(self) -> bool:
         return self.cache_linker.supports_storage_memory_prefetch()
 
-    def prefetch_to_storage_memory(
-        self, key: RadixKey
-    ) -> tuple[int, Future[list[int] | None] | None]:
-        """Snapshot a device miss on the owner thread and queue a storage hint."""
-        if not self.cache_linker.supports_storage_memory_prefetch():
-            return 0, None
-        page_size = self.cache.page_size
-        key = key.page_aligned(page_size)
-        start, anchor, physical_end = self.cache.tree_core.match_full_device_prefix(key)
-        if start == len(key):
-            return start, None
-        last_hash = None
-        hash_start = 0
-        if start and start == physical_end:
-            last_hash = self.cache.get_last_hash_value(anchor)
-            if last_hash is None:
-                return start, None
-            hash_start = start
-
-        # Include the match boundary: device residency can change between hints.
-        snapshot = (
-            key.raw_token_ids().tobytes(),
-            key.extra_key,
-            key.is_bigram,
-            key.cache_salt,
-            key.media_identity,
-        )
-        return start, self._submit_storage_hint(
-            (start, snapshot),
-            self._run_storage_hint,
-            snapshot,
-            start,
-            hash_start,
-            last_hash,
-            page_size,
-        )
-
-    def prefetch_pages(self, hashes, salt, salt_transform):
+    def storage_hint_suffix(self, key):
+        """Convert legacy token targets to the same page keys as queue lookahead."""
         page = self.cache.page_size
-        state = self.cache.tree_core.control_state
-        salt = salt or None
-        if salt_transform is not None:
-            salt = salt_transform(salt)
-        pages = len(hashes)
-        while (
-            pages and state.match(hashes[pages - 1], pages * page, salt, page) is None
-        ):
-            pages -= 1
-        if pages == len(hashes):
-            return pages * page, None
-        tail = hashes[pages:]
-        return pages * page, self._submit_storage_hint(
-            ("hit", tail), self._run_storage_hit_hint, tail
+        key = key.page_aligned(page)
+        start, anchor, physical = self.cache.tree_core.match_full_device_prefix(key)
+        if start == len(key):
+            return start, ()
+        # A mid-node match cannot use the node's final digest as the seed.
+        seed = (
+            self.cache.get_last_hash_value(anchor)
+            if start and start == physical
+            else None
         )
+        offset = start if seed else 0
+        hashes = get_storage_hash_str(key[offset:], seed, page_size=page)
+        return start, tuple(hashes[(start - offset) // page :])
 
     def prefetch_hit_to_storage_memory(
-        self, rid: str, *, max_pages: int | None = None
+        self, rid: str, *, max_pages: int | None = None, limit: int = 4
     ) -> Future[list[int] | None] | None:
-        """Reuse the lookup hashes without retaining a queued request on the worker."""
-        if not self.cache_linker.supports_storage_memory_prefetch():
-            return None
         hit = self.hit_markers.get(rid)
-        if hit is None or not hit.tail_hashes:
+        if not hit or not hit.tail_hashes or (max_pages is not None and max_pages <= 0):
             return None
-        if max_pages is not None and max_pages <= 0:
+        if (
+            not self.supports_storage_memory_prefetch()
+            or not self.cache_linker.storage_hint_owner
+        ):
             return None
-        tail_hashes = tuple(hit.tail_hashes[:max_pages])
-        return self._submit_storage_hint(
-            ("hit", tail_hashes), self._run_storage_hit_hint, tail_hashes
-        )
+        hashes = tuple(hit.tail_hashes[:max_pages])
+        if self.hint_available(hashes, limit):
+            return self.submit_storage_hint(hashes)
+        return None
 
-    def _submit_storage_hint(self, identity, run, *args) -> Future[list[int] | None]:
-        recent = self._recent_storage_hints
-        now = time.monotonic()
-        if entry := recent.get(identity):
+    def hint_available(self, hashes, limit):
+        self._active_hints = {f for f in self._active_hints if not f.done()}
+        if not self.cache_linker.storage_hint_owner or len(self._active_hints) < limit:
+            return True
+        return self._cached_hint(hashes) is not None
+
+    def _cached_hint(self, hashes):
+        entry = self._recent_storage_hints.get(hashes)
+        if entry:
             expires, future = entry
             if not future.done() or (
-                now < expires
+                time.monotonic() < expires
                 and not future.cancelled()
                 and future.exception() is None
                 and future.result()
             ):
-                recent.move_to_end(identity)
                 return future
+        return None
 
+    def submit_storage_hint(self, hashes):
+        if not self.cache_linker.storage_hint_owner:
+            future = Future()
+            future.set_result(None)
+            return future
+        if (future := self._cached_hint(hashes)) is not None:
+            return future
         if self._storage_hint_worker is None:
             self._storage_hint_worker = ThreadPoolExecutor(
                 max_workers=2, thread_name_prefix="kv-storage-hint"
             )
-        future = self._storage_hint_worker.submit(run, *args)
-        recent[identity] = (now + 2.0, future)
-        recent.move_to_end(identity)
+        future = self._storage_hint_worker.submit(self._run_storage_hit_hint, hashes)
+        self._active_hints.add(future)
+        recent = self._recent_storage_hints
+        recent[hashes] = (time.monotonic() + 2.0, future)
+        recent.move_to_end(hashes)
         if len(recent) > 256:
-            recent.popitem(last=False)
+            oldest = next(key for key, (_, job) in recent.items() if job.done())
+            del recent[oldest]
         return future
-
-    def _run_storage_hint(self, snapshot, start, hash_start, last_hash, page_size):
-        raw, extra_key, is_bigram, cache_salt, media_identity = snapshot
-        tokens = array("q")
-        tokens.frombytes(raw)
-        key = RadixKey(
-            tokens,
-            extra_key,
-            is_bigram,
-            cache_salt=cache_salt,
-            media_identity=media_identity,
-        )
-        # A mid-node match cannot seed the suffix with the node's final hash.
-        hashes = get_storage_hash_str(
-            key[hash_start:] if hash_start else key, last_hash, page_size=page_size
-        )[(start - hash_start) // page_size :]
-        return self._run_storage_hit_hint(hashes)
 
     def _run_storage_hit_hint(self, tail_hashes: Sequence[str]) -> list[int] | None:
         hashes = list(tail_hashes)
@@ -1685,6 +1646,7 @@ class UnifiedCacheLinkerWrapper:
             self._storage_hint_worker.shutdown(cancel_futures=True)
             self._storage_hint_worker = None
         self._recent_storage_hints.clear()
+        self._active_hints.clear()
 
     def close(self) -> None:
         self._stop_storage_hints()

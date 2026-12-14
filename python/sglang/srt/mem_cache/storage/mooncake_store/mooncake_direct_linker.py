@@ -173,6 +173,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tp_size = torch.distributed.get_world_size(group=tp_group)
         rank_replicated = self.pool_group.rank_replicated
         self.offload_owner = not rank_replicated or tp_rank == 0
+        self.storage_hint_owner = self.offload_owner
         extra_config = deepcopy(extra_config or {})
         self.load_layer_group = max(
             1,
