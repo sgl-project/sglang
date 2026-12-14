@@ -3,6 +3,7 @@ title: Kimi-K2.5
 metatags:
     description: "Deploy Kimi-K2.5 MoE model with SGLang - 1T total parameters, 32B active, step-by-step reasoning and tool calling capabilities."
 modalities: [text]
+capabilities: [vlm, mllm, vqa]
 ---
 
 ## 1. Model Introduction
