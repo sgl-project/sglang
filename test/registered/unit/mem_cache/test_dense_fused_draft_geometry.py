@@ -439,10 +439,8 @@ def _mla_host_spec(draft=None):
 def _mamba_filler_spec():
     """A minimal second sub-pool so the MLA host is not alone in the pool.
 
-    Deliberately not `_mamba_spec`: this one is a bystander with its own tiny
-    geometry, while `_mamba_spec` is the subject of the fused-state tests. Two
-    module-level defs of one name silently leave only the last, which is how
-    every `_mamba_spec(region)` call started raising TypeError.
+    Deliberately not `_mamba_spec`, the subject of the fused-state tests: two
+    module-level defs of one name would silently leave only the last.
     """
     return MambaSubPoolSpec(
         name="mamba",
