@@ -19,8 +19,10 @@ from torch import nn
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.mamba.qwen4_short_conv import (
     can_fuse_qwen4_decode_conv,
+    can_fuse_qwen4_short_conv_state,
     can_fuse_qwen4_varlen_conv,
     fused_qwen4_decode_conv,
+    fused_qwen4_short_conv_state,
     fused_qwen4_varlen_conv,
 )
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
@@ -240,6 +242,9 @@ class _PLEBatch(msgspec.Struct, frozen=True):
     ngram_context: Optional[torch.Tensor]
     ngram_eos_token_id: Optional[int]
     intermediate_state_indices: torch.Tensor | None = None
+    track_indices: torch.Tensor | None = None
+    track_offsets: torch.Tensor | None = None
+    track_targets_ready: bool = False
 
 
 class _BreakablePLEBatch:
@@ -458,6 +463,9 @@ def _prepare_ple_batch(
             )
         ngram_context = torch.cat([history, padded], dim=1)
 
+    track = _compute_ple_track_targets(forward_batch, mode, lengths)
+    track_indices, track_offsets = track if track is not None else (None, None)
+
     return _PLEBatch(
         mode=mode,
         use_decode_fast_path=use_decode_fast_path,
@@ -474,6 +482,9 @@ def _prepare_ple_batch(
         ngram_context=ngram_context,
         ngram_eos_token_id=ngram_eos_token_id,
         intermediate_state_indices=intermediate_state_indices,
+        track_indices=track_indices,
+        track_offsets=track_offsets,
+        track_targets_ready=True,
     )
 
 
@@ -528,10 +539,12 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
         )
 
 
-def _ple_track_targets(
-    forward_batch: ForwardBatch, batch: _PLEBatch
+def _compute_ple_track_targets(
+    forward_batch: ForwardBatch,
+    mode: ForwardMode,
+    lengths: torch.Tensor,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """Destination slots and gather offsets for the extra-buffer track snapshot.
+    """Compute destination slots and gather offsets for the extra-buffer track snapshot.
 
     With extra_buffer the radix tree caches the ping-pong track slot,
     not the working slot.
@@ -542,8 +555,9 @@ def _ple_track_targets(
     None when tracking is inactive or its metadata is absent.
     """
     if (
-        forward_batch.mamba_track_indices is None
-        or forward_batch.mamba_track_mask is None
+        mode.is_target_verify()
+        or getattr(forward_batch, "mamba_track_indices", None) is None
+        or getattr(forward_batch, "mamba_track_mask", None) is None
     ):
         return None
     # Metadata owns physical tracking destinations in eager and graph execution.
@@ -554,20 +568,38 @@ def _ple_track_targets(
     if track_indices is None:
         return None
 
-    rows = batch.lengths.shape[0]
+    rows = lengths.shape[0]
     track_indices = track_indices[:rows].clamp(min=0)
-    dst = torch.where(track_mask[:rows], track_indices, torch.zeros_like(track_indices))
+    dst = torch.where(track_mask[:rows], track_indices, 0)
 
-    if batch.mode.is_decode():
+    if mode.is_decode():
         # One token per step, so the boundary offset is the current one. Decode never
         # carries mamba_track_seqlens, so this path must not consult it.
-        return dst, batch.lengths
+        return dst, lengths
 
     aligned = forward_batch.mamba_track_aligned_lens()
     if aligned is None:
         return None
 
-    return dst, aligned[:rows].clamp(min=0).minimum(batch.lengths)
+    return dst, aligned[:rows].clamp(min=0).minimum(lengths)
+
+
+def _ple_track_targets(
+    forward_batch: ForwardBatch, batch: _PLEBatch
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Return cached per-batch track targets, computing on demand for synthetic batches."""
+    if batch.track_targets_ready:
+        if batch.track_indices is None or batch.track_offsets is None:
+            return None
+        return batch.track_indices, batch.track_offsets
+    return _compute_ple_track_targets(forward_batch, batch.mode, batch.lengths)
+
+
+def _ple_fusion_enabled(layer) -> bool:
+    ple_embedding = getattr(layer, "ple_embedding", None)
+    if ple_embedding is not None:
+        return bool(ple_embedding.enable_ple_fusion)
+    return bool(envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get())
 
 
 # The PLE short conv is depthwise and dilated. PyTorch does not send dilated grouped
@@ -1374,7 +1406,13 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         conv_state = short_conv.view.layer_cache(short_conv.view_layer_id)
 
-        if self.ple_embedding.enable_ple_fusion:
+        if (
+            _is_cuda
+            and x.is_cuda
+            and batch.mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and batch.query_start_loc is not None
+            and _ple_fusion_enabled(self)
+        ):
             track = _ple_track_targets(forward_batch, batch)
             track_indices, track_offsets = track if track is not None else (None, None)
             if _use_qwen4_varlen_prefill(
@@ -1409,7 +1447,8 @@ class Qwen4ExpPLELayer(nn.Module):
             track_indices = track[0] if track is not None else None
             if (
                 _is_cuda
-                and self.ple_embedding.enable_ple_fusion
+                and x.is_cuda
+                and _ple_fusion_enabled(self)
                 and can_fuse_qwen4_decode_conv(
                     x,
                     self.conv1d.weight,
@@ -1430,8 +1469,20 @@ class Qwen4ExpPLELayer(nn.Module):
 
             # With tokens_per_seq=1 the padded/transpose path is x.unsqueeze(-1),
             # and each state boundary is a one-column shift; conv and SiLU stay native.
-            state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
-            conv_input = torch.cat([state, x.unsqueeze(-1)], dim=-1)
+            # Keep the state-only Triton fast path for ROCm / FP16 when the fused
+            # NVIDIA CUDA decode kernel is unavailable.
+            fused_state = can_fuse_qwen4_short_conv_state(
+                conv_state, batch.state_indices, x
+            )
+            if fused_state:
+                conv_input = fused_qwen4_short_conv_state(
+                    conv_state, batch.state_indices, x
+                )
+            else:
+                state = conv_state.index_select(0, batch.state_indices).to(
+                    dtype=x.dtype
+                )
+                conv_input = torch.cat([state, x.unsqueeze(-1)], dim=-1)
             # The NPU kernel is graph-capturable and returns [B, C] directly.
             if _is_npu:
                 conv_output = ple_short_conv(
@@ -1449,7 +1500,8 @@ class Qwen4ExpPLELayer(nn.Module):
                     groups=self.conv_channels,
                 ).squeeze(-1)
             next_state = conv_input[:, :, batch.tokens_per_seq :]
-            conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
+            if not fused_state:
+                conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
 
             if track is not None:
                 conv_state[track_indices] = next_state.to(dtype=conv_state.dtype)
@@ -1648,7 +1700,7 @@ class Qwen4ExpPLELayer(nn.Module):
         forward_batch: ForwardBatch,
         batch: _PLEBatch,
     ) -> Optional[torch.Tensor]:
-        if not (_is_cuda and self.ple_embedding.enable_ple_fusion and x.shape[0]):
+        if not (_is_cuda and x.is_cuda and _ple_fusion_enabled(self) and x.shape[0]):
             return None
         short_conv = get_token_to_kv_pool().layer_router.read(
             self.layer_id, SHORT_CONV_PART
@@ -1675,6 +1727,11 @@ class Qwen4ExpPLELayer(nn.Module):
                     residual=residual,
                     track_indices=track_indices,
                 )
+            return None
+        if (
+            batch.mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or batch.query_start_loc is None
+        ):
             return None
         track = _ple_track_targets(forward_batch, batch)
         track_indices, track_offsets = track if track is not None else (None, None)

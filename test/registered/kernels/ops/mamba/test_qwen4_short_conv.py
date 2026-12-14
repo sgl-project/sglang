@@ -7,13 +7,16 @@ from unittest.mock import Mock, patch
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.mamba import qwen4_short_conv
 from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     fused_mamba_state_scatter_with_mask,
 )
 from sglang.kernels.ops.mamba.qwen4_short_conv import (
     can_fuse_qwen4_decode_conv,
+    can_fuse_qwen4_short_conv_state,
     can_fuse_qwen4_varlen_conv,
     fused_qwen4_decode_conv,
+    fused_qwen4_short_conv_state,
     fused_qwen4_varlen_conv,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -957,6 +960,218 @@ class TestQwen4ShortConv(CustomTestCase):
                     out_on.float(), out_off.float(), rtol=0.02, atol=0.05
                 )
                 self.assertTrue(torch.equal(s_on, s_off))
+
+    def test_short_conv_cpu_fallback_without_ple_embedding(self):
+        """Regression test: _short_conv fallback callers without ple_embedding still work."""
+        channels, kernel_size, dilation = 4, 3, 1
+        state_len = (kernel_size - 1) * dilation
+        for mode, fast in (
+            (ForwardMode.DECODE, True),
+            (ForwardMode.EXTEND, False),
+        ):
+            with self.subTest(mode=mode, fast=fast):
+                state = torch.randn((4, channels, state_len), dtype=torch.float32)
+                x = torch.randn((2, channels), dtype=torch.float32)
+                weight = torch.randn((channels, 1, kernel_size), dtype=torch.float32)
+                layer = SimpleNamespace(
+                    layer_id=0,
+                    conv_channels=channels,
+                    short_conv_state_len=state_len,
+                    short_conv_dilation=dilation,
+                    conv1d=SimpleNamespace(weight=weight),
+                )
+                view = SimpleNamespace(layer_cache=lambda _: state)
+                router = SimpleNamespace(
+                    read=lambda *_: SimpleNamespace(view=view, view_layer_id=0)
+                )
+                fb = SimpleNamespace(
+                    forward_mode=mode,
+                    mamba_track_indices=None,
+                    mamba_track_mask=None,
+                )
+                qsl = (
+                    torch.tensor([0, 2], dtype=torch.long)
+                    if mode == ForwardMode.EXTEND
+                    else None
+                )
+                state_idx = (
+                    torch.tensor([1, 2], dtype=torch.long)
+                    if mode == ForwardMode.DECODE
+                    else torch.tensor([1], dtype=torch.long)
+                )
+                batch = qwen4_exp._PLEBatch(
+                    mode=mode,
+                    use_decode_fast_path=fast,
+                    physical_tokens=2,
+                    processed_tokens=2,
+                    lengths=torch.tensor(
+                        [1, 1] if mode == ForwardMode.DECODE else [2],
+                        dtype=torch.long,
+                    ),
+                    valid_rows=torch.ones(state_idx.numel(), dtype=torch.bool),
+                    tokens_per_seq=1 if mode == ForwardMode.DECODE else 2,
+                    req_indices=torch.tensor(
+                        [0, 1] if mode == ForwardMode.DECODE else [0, 0],
+                        dtype=torch.long,
+                    ),
+                    token_offsets=torch.tensor(
+                        [0, 0] if mode == ForwardMode.DECODE else [0, 1],
+                        dtype=torch.long,
+                    ),
+                    valid_tokens=torch.ones(2, dtype=torch.bool),
+                    state_indices=state_idx,
+                    query_start_loc=qsl,
+                    ngram_context=None,
+                    ngram_eos_token_id=None,
+                )
+                with patch.object(
+                    qwen4_exp,
+                    "get_token_to_kv_pool",
+                    return_value=SimpleNamespace(layer_router=router),
+                ):
+                    out = qwen4_exp.Qwen4ExpPLELayer._short_conv(layer, x, fb, batch)
+                self.assertEqual(out.shape, (2, channels))
+
+    def test_rocm_decode_fallback_uses_state_only_triton_helper(self):
+        """When fused_qwen4_decode_conv is unavailable (e.g. ROCm), decode keeps fused_qwen4_short_conv_state."""
+        channels, kernel_size, dilation = 128, 4, 3
+        state_len = (kernel_size - 1) * dilation
+        generator = torch.Generator(device="cuda").manual_seed(41)
+        x = torch.randn(
+            (3, channels), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        weight = torch.randn(
+            (channels, 1, kernel_size),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        state = torch.randn(
+            (6, channels, state_len),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        state_idx = torch.tensor([1, 2, 0], device="cuda", dtype=torch.long)
+        ref_state = state.clone()
+        sel = ref_state.index_select(0, state_idx)
+        conv_in = torch.cat([sel, x.unsqueeze(-1)], dim=-1)
+        ref_out = F.silu(
+            F.conv1d(conv_in, weight, dilation=dilation, groups=channels).squeeze(-1)
+        )
+        next_s = conv_in[:, :, 1:]
+        for row, slot in enumerate(state_idx.tolist()):
+            if slot != 0:
+                ref_state[slot] = next_s[row]
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            conv_channels=channels,
+            short_conv_state_len=state_len,
+            short_conv_dilation=dilation,
+            conv1d=SimpleNamespace(weight=weight),
+            ple_embedding=SimpleNamespace(enable_ple_fusion=True),
+        )
+        view = SimpleNamespace(layer_cache=lambda _: state)
+        router = SimpleNamespace(
+            read=lambda *_: SimpleNamespace(view=view, view_layer_id=0)
+        )
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            mamba_track_indices=None,
+            mamba_track_mask=None,
+        )
+        batch = qwen4_exp._PLEBatch(
+            mode=ForwardMode.DECODE,
+            use_decode_fast_path=True,
+            physical_tokens=3,
+            processed_tokens=3,
+            lengths=torch.ones(3, device="cuda", dtype=torch.long),
+            valid_rows=torch.tensor([True, True, False], device="cuda"),
+            tokens_per_seq=1,
+            req_indices=torch.arange(3, device="cuda", dtype=torch.long),
+            token_offsets=torch.zeros(3, device="cuda", dtype=torch.long),
+            valid_tokens=torch.tensor([True, True, False], device="cuda"),
+            state_indices=state_idx,
+            query_start_loc=None,
+            ngram_context=None,
+            ngram_eos_token_id=None,
+            track_targets_ready=True,
+        )
+        self.assertTrue(can_fuse_qwen4_short_conv_state(state, state_idx, x))
+        with (
+            patch.object(qwen4_short_conv, "_IS_NVIDIA_CUDA", False),
+            patch.object(
+                qwen4_exp,
+                "get_token_to_kv_pool",
+                return_value=SimpleNamespace(layer_router=router),
+            ),
+            patch.object(
+                qwen4_exp,
+                "fused_qwen4_short_conv_state",
+                wraps=fused_qwen4_short_conv_state,
+            ) as mock_state_kernel,
+        ):
+            self.assertFalse(
+                can_fuse_qwen4_decode_conv(x, weight, state, state_idx, dilation)
+            )
+            actual_out = qwen4_exp.Qwen4ExpPLELayer._short_conv(layer, x, fb, batch)
+            self.assertEqual(mock_state_kernel.call_count, 1)
+
+        self.assertTrue(torch.equal(actual_out, ref_out))
+        self.assertTrue(torch.equal(state, ref_state))
+
+    def test_ple_track_targets_cached_once_per_batch(self):
+        """_prepare_ple_batch computes track targets once and reuses them without recomputation."""
+        track_slots = torch.tensor([-1, 5, 6], device="cuda", dtype=torch.long)
+        track_mask = torch.tensor([True, True, False], device="cuda", dtype=torch.bool)
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            _original_forward_mode=None,
+            tbo_parent_token_range=None,
+            spec_algorithm=None,
+            spec_info=None,
+            global_num_token_non_padded_cpu=None,
+            extend_seq_lens_cpu=None,
+            out_cache_loc=torch.tensor([1, 2, 3], device="cuda", dtype=torch.long),
+            mamba_track_indices=track_slots,
+            mamba_track_mask=track_mask,
+        )
+        attn_backend = SimpleNamespace(
+            forward_state_slots=lambda n, _: SimpleNamespace(
+                working=torch.tensor([1, 2, 3], device="cuda", dtype=torch.long)
+            ),
+            linear_attn_backend=SimpleNamespace(state_tracking_indices=track_slots),
+        )
+        with (
+            patch.object(qwen4_exp, "get_attn_backend", return_value=attn_backend),
+            patch.object(
+                qwen4_exp,
+                "get_req_to_token_pool",
+                return_value=SimpleNamespace(ple_window_cache=None),
+            ),
+            patch.object(
+                qwen4_exp,
+                "_compute_ple_track_targets",
+                wraps=qwen4_exp._compute_ple_track_targets,
+            ) as mock_compute,
+        ):
+            batch = qwen4_exp._prepare_ple_batch(
+                torch.tensor([10, 11, 12], device="cuda", dtype=torch.long),
+                fb,
+                ngram_size=None,
+                ngram_eos_token_id=None,
+            )
+            self.assertEqual(mock_compute.call_count, 1)
+            self.assertTrue(batch.track_targets_ready)
+            first = qwen4_exp._ple_track_targets(fb, batch)
+            second = qwen4_exp._ple_track_targets(fb, batch)
+            # Reused with zero additional _compute_ple_track_targets calls.
+            self.assertEqual(mock_compute.call_count, 1)
+            self.assertIsNotNone(first)
+            self.assertIs(first[0], second[0])
+            self.assertIs(first[1], second[1])
+            self.assertEqual(first[0].tolist(), [0, 5, 0])
 
 
 if __name__ == "__main__":
