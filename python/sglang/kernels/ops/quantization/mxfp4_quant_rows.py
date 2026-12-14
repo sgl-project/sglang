@@ -58,7 +58,7 @@ def _mxfp4_quant_rows(
     qx = x * quant_scale
 
     # blockscale_e8m0
-    bs_e8m0 = scale_e8m0_unbiased.to(tl.uint8) + 127
+    bs_e8m0 = (scale_e8m0_unbiased + 127).to(tl.uint8)
 
     # Convert quantized fp32 tensor to uint32 before converting to mxfp4 format
     # Note: MXFP4  S:1-bit, E:2-bit, M:1-bit
