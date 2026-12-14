@@ -1355,8 +1355,10 @@ class MoriKVManager(CommonKVManager):
         dst_aux_index: int,
         room: int,
     ) -> List[MoriHandle]:
-        if not self._local_keys.aux or len(self._local_keys.aux) != len(
-            peer_info.dst_aux_mem_descs
+        if (
+            not self._local_keys.aux
+            or len(self._local_keys.aux) != len(peer_info.dst_aux_mem_descs)
+            or peer_info.dst_aux_item_lens is None
         ):
             return self.send_aux_tcp(peer_info, prefill_aux_index, dst_aux_index, room)
 
@@ -1364,7 +1366,7 @@ class MoriKVManager(CommonKVManager):
         copies = []
         # validate_aux_buffers admits a decode whose hidden-states row is longer
         # than ours.
-        dst_item_lens = peer_info.dst_aux_item_lens or self.kv_args.aux_item_lens
+        dst_item_lens = peer_info.dst_aux_item_lens
         for i in range(len(self._local_keys.aux)):
             item_len = self.kv_args.aux_item_lens[i]
             copies.append(

@@ -4,7 +4,6 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import logging
-import struct
 import threading
 import time
 from collections import defaultdict
@@ -2773,11 +2772,9 @@ class CommonKVManager(BaseKVManager):
     def _store_aux_row(
         self, *, room: int, buffer_index: int, aux_index: int, data: bytes
     ) -> None:
-        """Copy one TCP metadata row into the room's slot, or fail the room
-        when the row does not fit its buffer."""
         with self._status_lock:
             # clear() removes the room under this lock before its slot can be
-            # reused. After a dropped row, the marker written below must stay.
+            # reused. After a dropped row, ignore later rows for the room.
             dropped = self._dropped_aux_rooms
             if room not in self.request_status or (dropped and room in dropped):
                 return
@@ -2787,18 +2784,11 @@ class CommonKVManager(BaseKVManager):
                 )
             except ValueError as exc:
                 logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")
+                self.record_failure(room, f"AUX_DATA rejected: {exc}")
                 if self._dropped_aux_rooms is None:
                     self._dropped_aux_rooms = set()
                 self._dropped_aux_rooms.add(room)
-                self.record_failure(room, f"AUX_DATA rejected: {exc}")
                 self.request_status[room] = KVPoll.Failed
-                # Wake the metadata gate even if the room marker was the dropped row.
-                AuxDataCodec.deserialize_data_to_buffer(
-                    self.kv_args,
-                    len(self._required_aux_item_lens()) - 1,
-                    aux_index,
-                    struct.pack("Q", room or 1),
-                )
 
     def _on_heartbeat_success(self, bootstrap_addr: str):
         """Hook called on successful heartbeat. Override for backend-specific cleanup."""
@@ -3439,8 +3429,12 @@ class CommonKVReceiver(BaseKVReceiver):
 
     def _poll(self) -> KVPoll:
         if self.conclude_state is not None:
+            if self.conclude_state == KVPoll.Success and self.dropped_aux_row():
+                self.conclude_state = KVPoll.Failed
             return self.conclude_state
         status = self.kv_mgr.check_status(self.bootstrap_room)
+        if status == KVPoll.Success and self.dropped_aux_row():
+            status = KVPoll.Failed
         if status in (KVPoll.Success, KVPoll.Failed):
             self.conclude_state = status
         elif status == KVPoll.Bootstrapping and self._prefill_wait_start is not None:

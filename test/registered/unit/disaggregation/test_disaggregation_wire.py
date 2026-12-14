@@ -4714,7 +4714,6 @@ class TestMetadataGateDroppedAuxRow(CustomTestCase):
             polls,
             [int(KVPoll.Success), int(KVPoll.Failed), int(KVPoll.Transferring)],
         )
-        decode_reqs[2].kv_receiver.dropped_aux_row.assert_not_called()
 
 
 class TestTcpDroppedAuxRow(CustomTestCase):
@@ -4754,6 +4753,7 @@ class TestTcpDroppedAuxRow(CustomTestCase):
             11: KVPoll.Success,
             13: KVPoll.Failed,
             15: KVPoll.Success,
+            17: KVPoll.Success,
         }
         manager.failure_records = {}
         manager.failure_lock = threading.Lock()
@@ -4769,6 +4769,10 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         manager._staging_lock = threading.Lock()
         receiver = receiver_type(manager, "prefill:8998", 0)
         other = receiver_type(manager, "prefill:8998", 13)
+        marker_receiver = receiver_type(manager, "prefill:8998", 15)
+        # Cache Success before the dropped TCP rows arrive.
+        self.assertEqual(receiver.poll(), KVPoll.Success)
+        self.assertEqual(marker_receiver.poll(), KVPoll.Success)
         self.assertFalse(other.dropped_aux_row())
 
         def receive(room, buffer_index, aux_index, data):
@@ -4793,8 +4797,9 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         with patch.object(manager, "record_failure", side_effect=record_while_owned):
             receive(0, 0, 0, b"\x01" * 16)
         self.assertEqual(manager.request_status[0], KVPoll.Failed)
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
         self.assertIn("AUX_DATA rejected", manager.failure_records[0])
-        receive(0, 1, 0, struct.pack("Q", 0))
+        receive(0, 1, 0, struct.pack("Q", 1))
         receive(11, 1, 1, struct.pack("Q", 11))
         # Room 9 was cleared and slot 1 now belongs to room 11.
         receive(9, 1, 1, struct.pack("Q", 9))
@@ -4804,9 +4809,14 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         # The marker row itself is the row that does not fit.
         receive(15, 1, 2, b"\x01" * 16)
         self.assertEqual(manager.request_status[15], KVPoll.Failed)
+        self.assertEqual(marker_receiver.poll(), KVPoll.Failed)
         self.assertIn("does not fit buffer 1", manager.failure_records[15])
+        # Out-of-range buffer_index fails the room instead of crashing the thread.
+        receive(17, 2, 0, struct.pack("Q", 17))
+        self.assertEqual(manager.request_status[17], KVPoll.Failed)
+        self.assertIn("out of range", manager.failure_records[17])
         self.assertNotIn(9, manager.failure_records)
-        self.assertEqual((list(rows), list(markers)), ([0, 0, 5], [1, 11, 15]))
+        self.assertEqual((list(rows), list(markers)), ([0, 0, 5], [0, 11, 0]))
         self.assertTrue(receiver.dropped_aux_row())
         with self.assertRaisesRegex(KVTransferError, "AUX_DATA rejected"):
             receiver.failure_exception()

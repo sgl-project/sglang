@@ -280,9 +280,22 @@ class TestReceiverControlMessages(CustomTestCase):
         }
         prefill._submission_local = SimpleNamespace(statuses=None)
         prefill.transport.write_all = Mock(return_value=[])
-        prefill.send_aux_rdma(info, prefill_aux_index=2, dst_aux_index=1, room=17)
+        prefill.send_aux_rdma(info, prefill_aux_index=2, dst_aux_index=3, room=17)
         (copy,) = prefill.transport.write_all.call_args.kwargs["copies"]
-        self.assertEqual(copy.ranges.tolist(), [[128, 128, 64]])
+        self.assertEqual(copy.ranges.tolist(), [[128, 384, 64]])
+
+        # Legacy decode omitting dst_aux_item_lens falls back to TCP rather than
+        # guessing prefill's stride.
+        legacy_info = self._parse_mori_registration(
+            decode.build_receiver_registration_message()[:-1]
+        )
+        prefill.send_aux_tcp = Mock(return_value=[])
+        prefill.transport.write_all.reset_mock()
+        prefill.send_aux_rdma(
+            legacy_info, prefill_aux_index=2, dst_aux_index=3, room=17
+        )
+        prefill.send_aux_tcp.assert_called_once_with(legacy_info, 2, 3, 17)
+        prefill.transport.write_all.assert_not_called()
 
     def test_registration_wire_is_preserved_for_all_peers(self):
         """Registration refactors must preserve each backend's legacy frame layout."""

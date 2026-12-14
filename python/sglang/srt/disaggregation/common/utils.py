@@ -124,6 +124,12 @@ class AuxDataCodec:
     @staticmethod
     def deserialize_data_to_buffer(kv_args, buffer_index, aux_index, data):
         """Deserialize bytes into target memory buffer."""
+        if not (0 <= buffer_index < len(kv_args.aux_data_ptrs)):
+            raise ValueError(
+                f"Metadata buffer index {buffer_index} out of range for "
+                f"{len(kv_args.aux_data_ptrs)} local buffers: the peer has "
+                "a different metadata buffer layout."
+            )
         dst_aux_ptr = kv_args.aux_data_ptrs[buffer_index]
         item_len = kv_args.aux_item_lens[buffer_index]
         if len(data) > item_len:
