@@ -3836,8 +3836,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if decode_kv_args.requires_dcp_relayout:
             num_entries = len(self.kv_args.kv_item_lens)
             num_draft = self.kv_args.num_draft_entries
-            dst_item_lens: List[Optional[int]] = [decode_kv_args.dst_kv_item_len] * (
-                num_entries - num_draft
+            num_non_draft = num_entries - num_draft
+            # TEMP(debug): hybrid pools do not have uniform entry sizes (e.g.
+            # DSA latent KV and narrower indexer rows), so use the peer's
+            # per-entry lens when it sent them and keep the scalar only for
+            # older peers.
+            dst_item_lens: List[Optional[int]] = (
+                list(decode_kv_args.dst_kv_item_lens[:num_non_draft])
+                if len(decode_kv_args.dst_kv_item_lens) == num_entries
+                else [decode_kv_args.dst_kv_item_len] * num_non_draft
             ) + [None] * num_draft
             decode_kv_args.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
                 dst_item_lens,
