@@ -28,12 +28,10 @@ def _skip_reason():
     arch = str(torch.cuda.get_device_properties(0).gcnArchName).split(":")[0]
     if arch != "gfx950":
         return f"gfx950-only kernel, got {arch}"
-    try:
-        from aiter.ops.flydsl.kernels.mqa_logits import (  # noqa: F401
-            pa_mqa_logits_fp4_rowgroup,
-        )
-    except ImportError as e:
-        return f"no AITER FlyDSL reference: {e}"
+    from aiter.ops.flydsl.kernels.mqa_logits import (  # noqa: F401
+        pa_mqa_logits_fp4_rowgroup,
+    )
+
     return None
 
 

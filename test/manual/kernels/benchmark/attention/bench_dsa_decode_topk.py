@@ -3,6 +3,7 @@
 Run it with PYTHONPATH pointing at the tree under test, with --baseline on a tree
 that predates the FP4 selector; it times what the DCP1 dispatch of that tree runs.
   fp4_topk: FlyDSL's FP4 logits then sgl_kernel's fast_topk_transform_fused (baseline);
+            also FlyDSL + paged v2 with compact pages and its production plan;
             otherwise both FP4 paths on every case either can take: the scorer +
             selector (fp4_paged_mqa_topk) and FlyDSL's logits + topk_from_logits,
             with "dispatched" naming the one fp4_topk_paged picks (neither below
@@ -69,13 +70,15 @@ def emit(bench, case, variant, build, call):
     print(json.dumps(result), flush=True)
 
 
-def fp8_index_pages(count):
+def fp8_index_pages(count, generator):
     """FP8 index-K pages in the pool's layout: PAGE * 128 payload bytes, then one
     positive FP32 scale a token."""
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 
-    payload = torch.randn(count, PAGE * 128, device="cuda").to(fp8_dtype)
-    scales = torch.rand(count, PAGE, device="cuda") + 0.5
+    payload = torch.randn(count, PAGE * 128, device="cuda", generator=generator).to(
+        fp8_dtype
+    )
+    scales = torch.rand(count, PAGE, device="cuda", generator=generator) + 0.5
     return torch.cat([payload.view(torch.uint8), scales.view(torch.uint8)], dim=1).view(
         fp8_dtype
     )
@@ -88,18 +91,23 @@ def bench_fp8():
     _, _, logits_mod, topk_mod = loader.modules()
     stride = topk_mod.hist_stride()
     for rows, ctx in ((8, 2048), (8, 8192), (48, 8192), (8, 32768)):
+        generator = torch.Generator(device="cuda").manual_seed(rows + ctx)
         pages = ctx // PAGE
         lens = torch.full((rows,), ctx, dtype=torch.int32, device="cuda")
         cap = max(TOPK, ctx)
 
         def build():
             return {
-                "table": torch.randperm(rows * pages, device="cuda")
+                "table": torch.randperm(
+                    rows * pages, device="cuda", generator=generator
+                )
                 .to(torch.int32)
                 .view(rows, pages),
-                "q": torch.randn(rows, HEADS, 128, device="cuda").to(fp8_dtype),
-                "kv": fp8_index_pages(rows * pages),
-                "gate": torch.rand(rows, HEADS, device="cuda"),
+                "q": torch.randn(
+                    rows, HEADS, 128, device="cuda", generator=generator
+                ).to(fp8_dtype),
+                "kv": fp8_index_pages(rows * pages, generator),
+                "gate": torch.rand(rows, HEADS, device="cuda", generator=generator),
                 "logits": torch.empty(rows, ctx, device="cuda"),
                 "ghist": torch.zeros(rows, stride, dtype=torch.int32, device="cuda"),
                 "cursor": torch.zeros(rows, 32, dtype=torch.int32, device="cuda"),
@@ -174,9 +182,14 @@ def bench_fp4(baseline: bool):
     from sgl_kernel import fast_topk_transform_fused
 
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
+    from sglang.kernels.ops.attention.dsv4.topk import (
+        plan_topk_v2,
+        topk_transform_paged_v2,
+    )
 
     if not baseline:
         from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits, topk
+        from sglang.test.kernels.dsa_topk_select import assert_topk_set
 
     for rows_per_seq, seq_lens, graph_ctx in FP4_CASES:
         seqs = len(seq_lens)
@@ -203,6 +216,7 @@ def bench_fp4(baseline: bool):
             dtype=torch.int32,
             device="cuda",
         )
+        plan = plan_topk_v2(lens)
         unit_starts = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
         case = {
             "rows_per_seq": rows_per_seq,
@@ -212,10 +226,17 @@ def bench_fp4(baseline: bool):
 
         def build(stride=0):
             perm = torch.randperm(total, device="cuda", generator=g)[: seqs * cols]
-            slots = torch.randperm(seqs * width, device="cuda", generator=g)
-            slots = slots.to(torch.int32).view(seqs, width)
+            pages = torch.randperm(seqs * cols, device="cuda", generator=g)
+            pages = pages.to(torch.int32).view(seqs, cols)
+            slots = (
+                pages.unsqueeze(-1) * PAGE
+                + torch.arange(PAGE, dtype=torch.int32, device="cuda")
+            ).view(seqs, width)
             return {
                 "slots": slots.repeat_interleave(rows_per_seq, dim=0).contiguous(),
+                "real_pages": pages.repeat_interleave(rows_per_seq, dim=0).contiguous(),
+                "plan": plan.clone(),
+                "out": torch.empty(rows, TOPK, dtype=torch.int32, device="cuda"),
                 "query": fp4_index_hip.Fp4IndexQuery(
                     payload=rand_bytes(rows, HEADS, 64),
                     scale=rand_bytes(rows, 1, 4, 16, 4, low=118, high=131),
@@ -250,7 +271,7 @@ def bench_fp4(baseline: bool):
         def fast_topk(c):
             # as metadata.topk_transform: a slot-table row and a unit-step cu_seqlens_q
             # for every query row
-            fast_topk_transform_fused(
+            return fast_topk_transform_fused(
                 score=flydsl(c),
                 lengths=lens,
                 page_table_size_1=c["slots"],
@@ -260,7 +281,7 @@ def bench_fp4(baseline: bool):
             )
 
         def scorer_selector(c):
-            fp4_logits.fp4_paged_mqa_topk(
+            return fp4_logits.fp4_paged_mqa_topk(
                 c["query"],
                 c["weights"],
                 c["payload"],
@@ -276,8 +297,14 @@ def bench_fp4(baseline: bool):
                 c["val"],
             )
 
+        def v2_topk(c):
+            topk_transform_paged_v2(
+                flydsl(c), lens, c["real_pages"], c["out"], PAGE, c["plan"]
+            )
+            return c["out"]
+
         def logits_selector(c):
-            topk.topk_from_logits(
+            return topk.topk_from_logits(
                 flydsl(c),
                 lens,
                 c["slots"],
@@ -289,8 +316,27 @@ def bench_fp4(baseline: bool):
                 64 if rows <= 8 else (32 if rows <= 16 else 16),
             )
 
+        checks = []
+        if not baseline:
+            checks.extend(((fast_topk, 0), (v2_topk, 0)))
+            checks.append((logits_selector, topk.hist_stride()))
+            if rows_per_seq in (1, 4, 8):
+                checks.append((scorer_selector, fp4_logits.hist_stride()))
+        for implementation, stride in checks:
+            inputs = fresh(stride)()
+            reference = flydsl(inputs)
+            output = implementation(inputs)
+            for row in range(rows):
+                assert_topk_set(
+                    reference[row : row + 1],
+                    lens[row : row + 1],
+                    inputs["slots"][row : row + 1],
+                    output[row : row + 1],
+                )
+
+        emit("fp4_topk", case, "flydsl+fast_topk", fresh(), fast_topk)
+        emit("fp4_topk", case, "flydsl+v2", fresh(), v2_topk)
         if baseline:
-            emit("fp4_topk", case, "flydsl+fast_topk", fresh(), fast_topk)
             continue
         if rows_per_seq in (1, 4, 8):
             emit(

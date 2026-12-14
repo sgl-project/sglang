@@ -813,6 +813,43 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         scorer.fp4_logits_hist.assert_not_called()
         self.assertTrue(torch.all(ghist == 0))
 
+    def test_fp4_paged_mqa_topk_rejects_capacity_overflow_before_scoring(self):
+        """A selector capacity overflow must not leave the scorer's histogram dirty."""
+        from unittest.mock import MagicMock
+
+        from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits, loader
+
+        scorer, selector = MagicMock(), MagicMock()
+        with (
+            torch.device("meta"),
+            patch.object(loader, "require_gfx950", lambda: None),
+            patch.object(loader, "fp4_logits_module", return_value=scorer),
+            patch.object(loader, "topk_select_module", return_value=selector),
+        ):
+            query = SimpleNamespace(
+                shape=(1,),
+                payload=torch.empty(1, 32, 64, dtype=torch.uint8),
+                scale=torch.empty(1, 4, 64, dtype=torch.uint8),
+            )
+            with self.assertRaisesRegex(ValueError, "selection scratch"):
+                fp4_logits.fp4_paged_mqa_topk(
+                    query,
+                    torch.empty(1, 32),
+                    torch.empty(1, 4096, dtype=torch.uint8),
+                    torch.empty(1, 256, dtype=torch.uint8),
+                    torch.empty(1, 64, dtype=torch.int32),
+                    torch.empty(2, dtype=torch.int32),
+                    torch.empty(1, dtype=torch.int32),
+                    4096,
+                    torch.empty(1, 4096, dtype=torch.int32),
+                    torch.zeros(1, 64, dtype=torch.int32),
+                    torch.zeros(1, 32, dtype=torch.int32),
+                    torch.empty(1, 1 << 32, dtype=torch.int32),
+                    torch.empty(1, 1 << 32),
+                )
+        scorer.fp4_logits_hist.assert_not_called()
+        selector.topk_transform.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -449,7 +449,6 @@ def _fp4_request_tables(
     next_n: int,
     match_decode_graph_width: bool = False,
 ) -> torch.Tensor:
-    """AITER's row-group logits require a dense page-table row per request."""
     key = (
         id(forward_batch),
         q_offset,
@@ -583,8 +582,6 @@ _FP4_TOPK_LANES_BUFFER = "dsa_fp4_topk_lanes"
 
 
 def _fp4_topk_selector_reachable() -> bool:
-    """Whether the target or draft top-k backend can take the fused selector; the
-    workspaces are reserved before the pools are sized, so none is kept otherwise."""
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
     from sglang.srt.runtime_context import get_exec, get_spec
 
@@ -655,8 +652,6 @@ def fp4_topk_lanes(indexer, config) -> Optional[Fp4TopkLanes]:
 def _fp4_topk_page_table_1(
     indexer, forward_batch, metadata, rows: int, width: int
 ) -> Optional[torch.Tensor]:
-    """page_table_1 where a gfx950 top-k may stand in for metadata.topk_transform
-    on a DCP1 batch of rows x width logits, else None."""
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 
     lanes = indexer._fp4_topk
@@ -776,6 +771,86 @@ def fp4_decode_scored_topk(
     )
 
 
+def _fp4_topk_dcp1(
+    indexer,
+    forward_batch,
+    layer_id,
+    query,
+    weights,
+    metadata,
+    *,
+    q_offset,
+    next_n,
+    buffers,
+    block_tables,
+    query_starts,
+    row_ends,
+    width,
+):
+    from sglang.kernels.ops.attention.dsa import fp4_index_hip
+
+    total_rows = query.shape[0]
+    q_slice = query[:q_offset]
+    w_slice = weights[:q_offset].squeeze(-1)
+    padded_out = None
+    if q_offset < total_rows:
+        padded_out = torch.empty(
+            (total_rows, indexer.index_topk),
+            dtype=torch.int32,
+            device=weights.device,
+        )
+        padded_out[q_offset:].fill_(-1)
+    out_slice = padded_out[:q_offset] if padded_out is not None else None
+    strided_tables = block_tables[:q_offset:next_n]
+    topk_result = fp4_decode_scored_topk(
+        indexer,
+        forward_batch,
+        metadata,
+        q_slice,
+        w_slice,
+        buffers,
+        strided_tables,
+        query_starts,
+        row_ends,
+        width,
+        out=out_slice,
+    )
+    if topk_result is None:
+        request_tables = _fp4_request_tables(
+            forward_batch,
+            layer_id,
+            block_tables,
+            q_offset,
+            next_n,
+            match_decode_graph_width=True,
+        )
+        logits = fp4_index_hip.fp4_paged_mqa_logits(
+            q_slice,
+            w_slice,
+            *buffers,
+            request_tables,
+            query_starts,
+            row_ends,
+            width,
+        )
+        logits = indexer._mask_init_and_local_tokens(logits, row_ends)
+        topk_result = fp4_decode_topk(
+            indexer,
+            forward_batch,
+            metadata,
+            logits,
+            row_ends,
+            out=out_slice,
+        )
+        if topk_result is None:
+            topk_result = metadata.topk_transform(logits, indexer.index_topk)
+    if padded_out is not None:
+        if topk_result is not out_slice:
+            padded_out[:q_offset] = topk_result
+        return padded_out
+    return topk_result
+
+
 def fp4_topk_paged(
     indexer,
     forward_batch,
@@ -825,69 +900,21 @@ def fp4_topk_paged(
     buffers = pool.get_index_k_fp4_buffers(layer_id)
     width = block_tables.shape[1] * page_size
     if dcp_size == 1:
-        total_rows = query.shape[0]
-        row_ends = seqlens_32.view(-1)[:q_offset]
-        q_slice = query[:q_offset]
-        w_slice = weights[:q_offset].squeeze(-1)
-        padded_out = None
-        if q_offset < total_rows:
-            padded_out = torch.empty(
-                (total_rows, indexer.index_topk),
-                dtype=torch.int32,
-                device=weights.device,
-            )
-            padded_out[q_offset:].fill_(-1)
-        out_slice = padded_out[:q_offset] if padded_out is not None else None
-        # Custom scorer accepts strided request_tables directly, avoiding the
-        # dense copy that FlyDSL needs.
-        strided_tables = block_tables[:q_offset:next_n]
-        topk_result = fp4_decode_scored_topk(
-            indexer,
-            forward_batch,
-            metadata,
-            q_slice,
-            w_slice,
-            buffers,
-            strided_tables,
-            query_starts,
-            row_ends,
-            width,
-            out=out_slice,
+        return _fp4_topk_dcp1(
+            indexer=indexer,
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            query=query,
+            weights=weights,
+            metadata=metadata,
+            q_offset=q_offset,
+            next_n=next_n,
+            buffers=buffers,
+            block_tables=block_tables,
+            query_starts=query_starts,
+            row_ends=seqlens_32.view(-1)[:q_offset],
+            width=width,
         )
-        if topk_result is None:
-            request_tables = _fp4_request_tables(
-                forward_batch,
-                layer_id,
-                block_tables,
-                q_offset,
-                next_n,
-                match_decode_graph_width=True,
-            )
-            logits = fp4_index_hip.fp4_paged_mqa_logits(
-                q_slice,
-                w_slice,
-                *buffers,
-                request_tables,
-                query_starts,
-                row_ends,
-                width,
-            )
-            logits = indexer._mask_init_and_local_tokens(logits, row_ends)
-            topk_result = fp4_decode_topk(
-                indexer,
-                forward_batch,
-                metadata,
-                logits,
-                row_ends,
-                out=out_slice,
-            )
-            if topk_result is None:
-                topk_result = metadata.topk_transform(logits, indexer.index_topk)
-        if padded_out is not None:
-            if topk_result is not out_slice:
-                padded_out[:q_offset] = topk_result
-            return padded_out
-        return topk_result
 
     request_tables = _fp4_request_tables(
         forward_batch=forward_batch,

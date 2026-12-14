@@ -150,6 +150,7 @@ def fp4_paged_mqa_topk(
         or cand_idx_slice.shape[0] < rows
         or cand_val_slice.shape[0] < rows
         or cand_idx_slice.shape[1] < min_cap
+        or cand_idx_slice.shape[1] > 0xFFFFFFFF
         or cand_val_slice.shape[1] < cand_idx_slice.shape[1]
     ):
         raise ValueError(
