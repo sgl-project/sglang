@@ -763,5 +763,42 @@ class TestModernBertHierarchicalCache(CustomTestCase):
                 self.assertIn(flag, message)
 
 
+class TestModernBertAttentionDP(CustomTestCase):
+    """Attention DP: the KV pool sizes by attn-TP while the model shards by TP."""
+
+    def _checkpoint(self, model_path):
+        config = _config()
+        config.architectures = ["ModernBertForMaskedLM"]
+        config.save_pretrained(model_path)
+        return config
+
+    def test_attn_dp_above_one_is_refused_at_startup(self):
+        """--attn-dp-size 2 would give the pool 4 heads where a rank writes 2."""
+        with tempfile.TemporaryDirectory() as model_path:
+            self._checkpoint(model_path)
+            refused = ServerArgs(
+                model_path=model_path, device="cpu", tp_size=2, attn_dp_size=2
+            )
+            with self.assertRaises(ValueError) as raised:
+                refused.resolve_once()
+            message = str(raised.exception)
+            self.assertIn("ModernBERT", message)
+            self.assertIn("--attn-dp-size", message)
+
+    def test_attn_dp_one_keeps_the_pool_and_the_model_in_step(self):
+        """At attention DP 1 the pool's head count is the model's per-rank heads."""
+        with tempfile.TemporaryDirectory() as model_path:
+            config = self._checkpoint(model_path)
+            resolved = ServerArgs(
+                model_path=model_path, device="cpu", tp_size=2, attn_dp_size=1
+            )
+            resolved.resolve_once()
+            self.assertEqual(resolving_view(resolved).attn_dp_size, 1)
+            model_config = ModelConfig.from_server_args(resolved)
+            per_rank = config.num_attention_heads // 2
+            self.assertEqual(model_config.get_num_kv_heads(2, 1), per_rank)
+            self.assertNotEqual(model_config.get_num_kv_heads(1, 1), per_rank)
+
+
 if __name__ == "__main__":
     unittest.main()

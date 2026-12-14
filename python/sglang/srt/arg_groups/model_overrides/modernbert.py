@@ -30,7 +30,8 @@ MODEL_OVERRIDES.update(
 
 @_register_for("ModernBertModel", "ModernBertForMaskedLM")
 def _modernbert_overrides(server_args: Any, hf_config: Any) -> dict:
-    """Name ModernBERT when a flag it forces off collides with the user's."""
+    """Name ModernBERT when a flag it forces off collides with the user's, and
+    refuse the attention layout its KV pool cannot size."""
     cfg = resolving_view(server_args)
     if cfg.enable_hierarchical_cache:
         # HiCache extends the radix cache this model declares off; the generic
@@ -39,5 +40,14 @@ def _modernbert_overrides(server_args: Any, hf_config: Any) -> dict:
             "ModernBERT has no usable prefix cache: its local layers window "
             "inside the attention module, so it runs with --disable-radix-cache "
             "and does not support --enable-hierarchical-cache."
+        )
+    if cfg.attn_dp_size > 1:
+        # The model shards its heads over --tp and the KV pool over the
+        # attention-TP width, so the two only agree at attention DP 1.
+        raise ValueError(
+            f"ModernBERT shards its attention over --tp while the KV pool sizes "
+            f"over the attention-TP width, so --attn-dp-size {cfg.attn_dp_size} "
+            "would give the pool more heads than each rank writes. Serve it with "
+            "--attn-dp-size 1."
         )
     return {}
