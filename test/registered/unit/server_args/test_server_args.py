@@ -173,12 +173,13 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (590, "prefill_delayer_mode"),
             (601, "training_free_loop"),
             (602, "shared_experts_dwdp_size"),
+            (603, "max_running_requests_cap"),
         ):
             with self.subTest(index=index):
                 self.assertEqual(fields[index].name, name)
         defaults = ServerArgs(model_path="dummy")
         default_values = msgspec.structs.asdict(defaults)
-        positional = [default_values[field.name] for field in fields[:603]]
+        positional = [default_values[field.name] for field in fields[:604]]
         positional[94] = True
         positional[95] = False
         positional[96] = "cpu"
@@ -186,6 +187,7 @@ class TestServerArgsPositionalOrder(CustomTestCase):
         positional[590] = "coalesce"
         positional[601] = True
         positional[602] = 2
+        positional[603] = 32
 
         args = ServerArgs(*positional)
 
@@ -197,6 +199,7 @@ class TestServerArgsPositionalOrder(CustomTestCase):
         self.assertEqual(args.prefill_delayer_mode, "coalesce")
         self.assertTrue(args.training_free_loop)
         self.assertEqual(args.shared_experts_dwdp_size, 2)
+        self.assertEqual(args.max_running_requests_cap, 32)
         self.assertEqual(
             args.speculative_clover_accept_rule,
             defaults.speculative_clover_accept_rule,
