@@ -951,18 +951,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     deferred=False,
                 )
                 if req.extra.get("action_session") and not output_batch.error:
-                    # A late peer must neither advance its episode nor roll
-                    # back other robots whose commands are still usable.
-                    now = time.time_ns() // 1_000_000
-                    live = [
-                        item
-                        for item in log_reqs
-                        if "action_realtime" not in item.extra
-                        or item.extra["action_realtime"]["deadline_unix_ms"] > now
-                    ]
-                    if not live:
-                        raise ActionDeadlineExceeded("Action deadline elapsed")
-                    self._realtime_sessions.commit_actions(live)
+                    self._commit_action_batch(log_reqs, output_batch)
         except ActionChunkConflict:
             output_batch = OutputBatch(error="action_chunk_conflict")
         except ActionDeadlineExceeded:
@@ -1035,6 +1024,22 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     succeeded=output_batch is not None and output_batch.error is None,
                 )
         return output_batch
+
+    def _commit_action_batch(self, requests: list[Req], output: OutputBatch) -> None:
+        # decide once at commit time so a late reply can still report a committed step
+        now = time.time_ns() // 1_000_000
+        live = []
+        expired = []
+        for index, item in enumerate(requests):
+            tag = item.extra.get("action_realtime")
+            if tag is not None and tag["deadline_unix_ms"] <= now:
+                expired.append(index)
+            else:
+                live.append(item)
+        if not live:
+            raise ActionDeadlineExceeded("Action deadline elapsed")
+        self._realtime_sessions.commit_actions(live)
+        output.expired_action_indices = tuple(expired)
 
     def _finalize_output_batch(
         self,

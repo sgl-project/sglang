@@ -4,6 +4,7 @@ from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_va import (
@@ -13,14 +14,17 @@ from sglang.multimodal_gen.configs.sample.lingbot_va import LingBotVASamplingPar
 from sglang.multimodal_gen.runtime.managers.dynamic_batch_admission import (
     BatchAdmissionController,
 )
+from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
 from sglang.multimodal_gen.runtime.models.dits.lingbot_va import LingBotVATransformer
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.lingbot_va import (
     LingBotVAStage,
     LingBotVAState,
     PreparedChunk,
 )
+from sglang.multimodal_gen.runtime.realtime.action_chunk import ActionChunkConflict
+from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache
 
 
 @torch.inference_mode()
@@ -140,3 +144,38 @@ def test_dynamic_batch_skips_a_duplicate_non_head_session():
         "3",
     ]
     assert [r.request_id for _, r in scheduler.get_next_batch_to_run()] == ["2"]
+
+
+def test_grouped_deadline_reports_only_committed_actions(monkeypatch):
+    now_ms = 1000
+    monkeypatch.setattr(time, "time_ns", lambda: now_ms * 1_000_000)
+    worker = object.__new__(GPUWorker)
+    cache = worker._realtime_sessions = RealtimeSessionCache()
+    requests = []
+    for name, deadline in (("a", 1001), ("b", 1000), ("c", 1002)):
+        sp = LingBotVASamplingParams(prompt="test", observation={"session_id": name})
+        req = Req(request_id=name, sampling_params=sp)
+        sp.apply_request_extra(req)
+        req.extra["action_realtime"] = {"start_step": 7, "deadline_unix_ms": deadline}
+        cache.attach(req)
+        requests.append(req)
+
+    batch = OutputBatch(output=["first", "expired", "last"])
+    worker._commit_action_batch(requests, batch)
+    now_ms = 1003
+    scheduler = object.__new__(Scheduler)
+    scheduler.server_args = SimpleNamespace(pipeline_config=LingBotVALiberoConfig())
+    scheduler.worker = Mock()
+    scheduler.worker.execute_forward.return_value = batch
+    scheduler._batching_max_size = 3
+    scheduler._batching_delay_s = 0
+    first, expired, last = scheduler._execute_generation_grouped(requests)
+    assert first.output == ["first"] and first.error is None
+    assert last.output == ["last"] and last.error is None
+    assert expired.error == "action_deadline_exceeded" and expired.output is None
+    scheduler.worker.execute_forward.assert_called_once_with(requests)
+
+    for req in (requests[0], requests[2]):
+        with pytest.raises(ActionChunkConflict):
+            cache.attach(req)
+    cache.attach(requests[1])

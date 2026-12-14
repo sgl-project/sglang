@@ -575,6 +575,9 @@ class Scheduler(
                     error_msg="Native grouped execution failed: could not split output.",
                 )
 
+            for index in output_batch.expired_action_indices:
+                split_outputs[index] = OutputBatch(error="action_deadline_exceeded")
+
             logger.info(
                 "Processed native grouped batch of %d/%d request(s) with max_delay=%.2fms",
                 batch_size,
