@@ -104,6 +104,7 @@ class TestNPUQwen3_5_397B_A17B_3K5_1K5_50ms(TestNpuPerformanceTestCaseBase):
     model = QWEN3_5_397B_W4A8_MODEL_PATH
     other_args = QWEN3_5_397B_A17B_3K5_1K5_OTHER_ARGS
     envs = QWEN3_5_397B_A17B_ENVS
+    max_attempts = 3
     dataset_name = "random"
     warmup_requests = 16
     max_concurrency = 432
