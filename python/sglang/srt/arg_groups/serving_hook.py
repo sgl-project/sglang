@@ -167,6 +167,16 @@ def handle_multimodal(server_args: Any):
                     f"mm_process_config['{key}'] must be a dict, "
                     f"but got {type(cfg.mm_process_config[key])}"
                 )
+        from sglang.srt.multimodal.tokenizer_gpu_placement import (
+            validate_video_worker_devices,
+        )
+
+        video_config = cfg.mm_process_config.get("video", {})
+        validate_video_worker_devices(
+            video_config.get("worker_gpu_ids"),
+            cfg.tokenizer_worker_num,
+            http2=cfg.enable_http2,
+        )
 
 
 def handle_crash_dump_env(server_args: Any):
