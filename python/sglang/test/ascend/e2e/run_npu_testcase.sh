@@ -167,6 +167,12 @@ if [ "${SGLANG_USE_IMAGE:-}" = "true" ] || [ "${SGLANG_USE_IMAGE:-}" = "True" ];
     if [ -d "${IMAGE_SGLANG_PKG}/benchmark" ] && [ -d "${sglang_source_path}/python/sglang/benchmark" ]; then
         echo "Syncing PR sglang/benchmark → ${IMAGE_SGLANG_PKG}/benchmark"
         cp -r "${sglang_source_path}/python/sglang/benchmark/"* "${IMAGE_SGLANG_PKG}/benchmark/"
+        # The overlaid package may import wheels the image predates (orjson was
+        # replaced by meteorjson); install only what is still missing instead of
+        # widening the copied surface.
+        ${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null || \
+            ${PYTHON_FOR_SGLANG} -m pip install meteorjson \
+                -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
     fi
 else
     export PYTHONPATH="${sglang_source_path}/python${PYTHONPATH:+:${PYTHONPATH}}"
