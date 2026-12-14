@@ -294,6 +294,7 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
     def _make_stub_draft(self, *, vocab_size=16, markov_rank=4):
         draft = DSparkDraftModel.__new__(DSparkDraftModel)
         torch.nn.Module.__init__(draft)
+        draft.layers = torch.nn.ModuleList()
         draft.is_nemotron_35_draft = False
         draft._base_logits_gatherer = None
         draft.markov_head = VanillaMarkov(
