@@ -2194,6 +2194,8 @@ class ServingChatTestCase(CustomTestCase):
                 params = adapted.sampling_params
                 self.assertTrue(params["ebnf_full_assistant"])
                 variant = params["custom_params"].get(REQUEST_REASONING_GATED_EBNF_KEY)
+                # The tokenizer manager inserts the variant from this field.
+                self.assertEqual(adapted.reasoning_gated_ebnf, variant)
                 if not gated:
                     self.assertIsNone(variant)
                     continue

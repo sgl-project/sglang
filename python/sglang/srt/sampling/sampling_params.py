@@ -247,6 +247,31 @@ def set_request_reasoning_gated_ebnf(
     sampling_params["custom_params"] = custom_params
 
 
+# custom_params keys that only the server may set. The tokenizer manager drops
+# a client's copy at ingress and inserts the serving layer's value from a
+# server-side GenerateReqInput field.
+SERVER_ONLY_CUSTOM_PARAMS = (REQUEST_REASONING_GATED_EBNF_KEY,)
+
+
+def strip_server_only_custom_params(sampling_params: Dict) -> Dict:
+    """Return ``sampling_params`` without any server-only custom_params key.
+
+    Copies only when there is something to drop; a malformed custom_params is
+    left for validation to reject."""
+    custom_params = sampling_params.get("custom_params")
+    if not isinstance(custom_params, dict) or not any(
+        key in custom_params for key in SERVER_ONLY_CUSTOM_PARAMS
+    ):
+        return sampling_params
+    sampling_params = dict(sampling_params)
+    sampling_params["custom_params"] = {
+        key: value
+        for key, value in custom_params.items()
+        if key not in SERVER_ONLY_CUSTOM_PARAMS
+    }
+    return sampling_params
+
+
 def validate_n(n: Any) -> int:
     # A negative limit disables the cap, matching the Rust server.
     max_n = envs.SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ.get()

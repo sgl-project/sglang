@@ -243,7 +243,9 @@ from sglang.srt.sampling.custom_logit_processor import (
 )
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import (
+    REQUEST_REASONING_GATED_EBNF_KEY,
     SamplingParams,
+    strip_server_only_custom_params,
     validate_custom_params,
 )
 from sglang.srt.sampling.watermarking.runtime import watermark_request_enabled
@@ -2355,6 +2357,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             sampling_kwargs = {**self.preferred_sampling_params, **obj.sampling_params}
         else:
             sampling_kwargs = dict(obj.sampling_params)
+        # Server-only custom_params come from server-side fields alone,
+        # so a client's copy is dropped on every entry point.
+        sampling_kwargs = strip_server_only_custom_params(sampling_kwargs)
+        custom_params = sampling_kwargs.get("custom_params")
+        if (
+            isinstance(obj, GenerateReqInput)
+            and obj.reasoning_gated_ebnf
+            and (custom_params is None or isinstance(custom_params, dict))
+        ):
+            sampling_kwargs = dict(sampling_kwargs)
+            sampling_kwargs["custom_params"] = {
+                **(custom_params or {}),
+                REQUEST_REASONING_GATED_EBNF_KEY: obj.reasoning_gated_ebnf,
+            }
         # Schema-only flag: "max_new_tokens": null unless the client set a limit.
         if sampling_kwargs.pop("use_remaining_context", None) and (
             "max_new_tokens" not in obj.sampling_params

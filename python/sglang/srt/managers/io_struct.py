@@ -395,6 +395,9 @@ class GenerateReqInput:
     # Per-request thinking budget. Requires strict thinking so the runtime can
     # enforce the limit rather than silently treating it as metadata.
     max_thinking_tokens: Optional[int] = None
+    # Server-only custom_params.__sglang_reasoning_gated_ebnf; not an __init__
+    # argument, so only the serving layer sets it (the tokenizer manager inserts it).
+    reasoning_gated_ebnf: Optional[str] = field(default=None, init=False)
 
     # Priority for the request
     priority: Optional[int] = None
@@ -1269,6 +1272,7 @@ class GenerateReqInput:
                 else None
             ),
         )
+        sub.reasoning_gated_ebnf = self.reasoning_gated_ebnf
         cache[i] = sub
         return sub
 

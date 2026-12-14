@@ -156,6 +156,7 @@ from sglang.srt.parser.template_detection import (
 )
 from sglang.srt.sampling.sampling_params import (
     ANSWER_FRAME_OFF,
+    get_request_reasoning_gated_ebnf,
     set_request_answer_frame,
     set_request_reasoning_end_token_ids,
     set_request_reasoning_gated_ebnf,
@@ -1860,6 +1861,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 or request.return_token_ids
                 or self._should_return_input_ids(request)
             ),
+        )
+        # The tokenizer manager drops the custom_params copy and inserts this one.
+        adapted_request.reasoning_gated_ebnf = get_request_reasoning_gated_ebnf(
+            sampling_params.get("custom_params")
         )
         if (
             raw_request is not None
