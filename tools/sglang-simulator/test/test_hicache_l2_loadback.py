@@ -1,12 +1,20 @@
 """Unit tests for L2 HiCache load-back overhead, pipelining, and physical hooks."""
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from types import SimpleNamespace
+
 import pytest
 import torch
 from sglang_simulator.simulation.manager import ConfigManager, StateManager
+from sglang_simulator.simulation.sglang import forward_timing
 from sglang_simulator.simulation.sglang.forward_timing import (
+    AttentionDPTimingCoordinator,
     compute_pipelined_step_timing,
 )
 from sglang_simulator.simulation.sglang.mem_pool_host import (
+    C_L2TransferEngineHook,
     _install_transport_methods,
     _sim_backup_from_device_all_layer,
     _sim_load_to_device_per_layer,
@@ -30,6 +38,38 @@ def _reset_state_and_platform(monkeypatch):
     )
     yield
     StateManager.reset()
+
+
+def _make_unified_pool_class():
+    class _UnifiedPool:
+        stores_page_envelope = True
+        page_size = 64
+        item_bytes = 64 * 57344
+        size_per_token = 57344
+        dtype = torch.uint8
+        layer_num = 1
+
+        def __init__(self):
+            pass
+
+        def get_size_per_token(self) -> int:
+            return self.size_per_token
+
+        def _has_transfer_indices(self, host_indices, device_indices) -> bool:
+            return (
+                host_indices is not None
+                and device_indices is not None
+                and host_indices.numel() > 0
+            )
+
+        def _to_page_indices(self, indices: torch.Tensor) -> torch.Tensor:
+            return indices[:: self.page_size] // self.page_size
+
+        def load_to_device_per_layer_physical(self, *a, **kw): ...
+        def backup_from_device_all_layer_physical(self, *a, **kw): ...
+
+    _install_transport_methods(_UnifiedPool)
+    return _UnifiedPool
 
 
 def test_kernel_vs_direct_fragmented_load():
@@ -58,7 +98,7 @@ def test_kernel_vs_direct_fragmented_load():
     assert direct_dur - kernel_dur == pytest.approx(28 * 199 * 6.67e-6, rel=1e-4)
 
 
-def test_physical_hooks_and_unified_envelope_layer_zero():
+def test_physical_hooks_and_unified_envelope_pool():
     class _Base:
         def __init__(self):
             pass
@@ -87,31 +127,129 @@ def test_physical_hooks_and_unified_envelope_layer_zero():
     )
     assert "load_to_device_per_layer_physical" not in _Delegating.__dict__
 
-    class _EnvelopePool:
-        slot_page_size = 64
-        _shared_backing = object()
-        item_bytes = 64 * 57344
-        layer_num = 1
-        page_aligned_only = True
+    pool_cls = _make_unified_pool_class()
+    pool = pool_cls.__new__(pool_cls)
+    assert not hasattr(pool, "slot_page_size")
+    idx = torch.arange(0, 128, dtype=torch.int64)  # 2 pages = 7,340,032 bytes
 
-        def _has_transfer_indices(self, h, d):
-            return len(h) > 0
-
-        def _to_page_indices(self, idx):
-            return idx[:: self.slot_page_size] // self.slot_page_size
-
-    idx = torch.arange(0, 128, dtype=torch.int64)
     for layer_id in range(28):
-        _sim_load_to_device_per_layer(
-            _EnvelopePool(), None, idx, idx, layer_id, "kernel"
-        )
+        pool.load_to_device_per_layer_physical(None, idx, idx, layer_id, "kernel")
     dur, layers = StateManager.pop_hicache_l2_load_dur_and_layers()
     stats = StateManager.pop_hicache_l2_load_stats()
 
+    expected_bytes = 2 * 64 * 57344
     assert dur > 0
     assert layers == 1
     assert stats["h2d_load_call_count"] == 1
-    assert stats["h2d_load_bytes"] == pytest.approx(2 * 64 * 57344)
+    assert stats["h2d_load_bytes"] == pytest.approx(expected_bytes)
+
+    with pytest.raises(NotImplementedError):
+        pool.load_to_device_per_layer_physical(
+            None, idx, idx, 0, "kernel", is_draft=True
+        )
+
+    pool.backup_from_device_all_layer_physical(None, idx, idx, "kernel")
+    d2h_dur = StateManager.pop_hicache_l2_backup_dur()
+    eff_bw = 32e9 * 0.85
+    expected_d2h = 4e-6 + expected_bytes / eff_bw
+    assert d2h_dur == pytest.approx(expected_d2h, rel=1e-4)
+
+
+def test_l2_transfer_engine_outer_layer_counting():
+    @dataclass
+    class _Transfer:
+        host_pool: object
+        device_pool: object
+        host_indices: torch.Tensor
+        device_indices: torch.Tensor
+        layer_mapper: object = None
+        is_draft: bool = False
+
+    class _FakeEngine:
+        io_backend = "kernel"
+
+        def submit_host_to_device(
+            self,
+            transfers,
+            *,
+            transfer_layer_id_max,
+            start_event=None,
+            on_layer_done=None,
+        ):
+            for layer_id in range(transfer_layer_id_max):
+                for transfer in transfers:
+                    local_id = (
+                        transfer.layer_mapper(layer_id)
+                        if transfer.layer_mapper is not None
+                        else layer_id
+                    )
+                    if local_id is None:
+                        continue
+                    transfer.host_pool.load_to_device_per_layer_physical(
+                        transfer.device_pool,
+                        transfer.host_indices,
+                        transfer.device_indices,
+                        local_id,
+                        self.io_backend,
+                        is_draft=transfer.is_draft,
+                    )
+                if on_layer_done is not None:
+                    on_layer_done(layer_id)
+
+    class _LayerPool:
+        layer_num = 3
+        dtype = torch.bfloat16
+
+        def __init__(self):
+            pass
+
+        def get_size_per_token(self) -> float:
+            return 12288.0
+
+        def load_to_device_per_layer_physical(self, *a, **kw): ...
+
+    _install_transport_methods(_LayerPool)
+    C_L2TransferEngineHook.hook(_FakeEngine)
+    engine = _FakeEngine()
+    idx = torch.arange(0, 128, dtype=torch.int64)
+
+    # Interleaved hybrid pools map distinct outer layers to identical local ids (0, 1, 2).
+    done_layers = []
+    engine.submit_host_to_device(
+        [
+            _Transfer(
+                _LayerPool.__new__(_LayerPool),
+                None,
+                idx,
+                idx,
+                layer_mapper=lambda l: l // 2 if l % 2 == 0 else None,
+            ),
+            _Transfer(
+                _LayerPool.__new__(_LayerPool),
+                None,
+                idx,
+                idx,
+                layer_mapper=lambda l: l // 2 if l % 2 == 1 else None,
+            ),
+        ],
+        transfer_layer_id_max=6,
+        on_layer_done=done_layers.append,
+    )
+    dur, layers = StateManager.pop_hicache_l2_load_dur_and_layers()
+    assert dur > 0
+    assert layers == 6
+    assert done_layers == [0, 1, 2, 3, 4, 5]
+
+    # Unified envelope pool only loads on layer 0 even if outer loop runs 28 times.
+    unified_cls = _make_unified_pool_class()
+    unified_pool = unified_cls.__new__(unified_cls)
+    engine.submit_host_to_device(
+        [_Transfer(unified_pool, None, idx, idx)],
+        transfer_layer_id_max=28,
+    )
+    u_dur, u_layers = StateManager.pop_hicache_l2_load_dur_and_layers()
+    assert u_dur > 0
+    assert u_layers == 1
 
 
 @pytest.mark.parametrize(
@@ -129,6 +267,8 @@ def test_physical_hooks_and_unified_envelope_layer_zero():
         (0.0, 0.0, 0.020, 0.007, 28, 10.020 + 0.007 / 28, 0.007 / 28),
         # H2D-bound layer-wise overlap: ready = now + load + fwd / L
         (0.0, 0.0, 0.015, 0.022, 28, 10.022 + 0.015 / 28, 0.007 + 0.015 / 28),
+        # Zero compute duration still waits for full L2 load completion
+        (0.0, 0.0, 0.0, 0.028, 28, 10.028, 0.028),
         # Single-shot all-layer pool (L=1): fully serialized
         (0.0, 0.0, 0.020, 0.007, 1, 10.027, 0.007),
         # Hidden behind prior forward or PP upstream activation
@@ -149,3 +289,100 @@ def test_compute_pipelined_step_timing(
     )
     assert ready == pytest.approx(exp_ready)
     assert vis == pytest.approx(exp_vis)
+
+
+def test_compute_pipelined_step_timing_attn_dp_sync(monkeypatch):
+    def _run_two_ranks(rank0_kwargs, rank1_kwargs):
+        barrier = threading.Barrier(2, timeout=2.0)
+        inbox = {}
+        call_counts = [0, 0]
+
+        def _make_sync(rank):
+            def _sync(base_ready_at: float, ready_at: float) -> tuple[float, float]:
+                call_counts[rank] += 1
+                inbox[rank] = (base_ready_at, ready_at)
+                barrier.wait()
+                b0, r0 = inbox[0]
+                b1, r1 = inbox[1]
+                return max(b0, b1), max(r0, r1)
+
+            return _sync
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f0 = pool.submit(
+                compute_pipelined_step_timing,
+                **rank0_kwargs,
+                sync_deadlines_fn=_make_sync(0),
+            )
+            f1 = pool.submit(
+                compute_pipelined_step_timing,
+                **rank1_kwargs,
+                sync_deadlines_fn=_make_sync(1),
+            )
+            return f0.result(timeout=3.0), f1.result(timeout=3.0), call_counts
+
+    # Asymmetric load across Attention-DP ranks: single collective, no deadlock.
+    r0, r1, counts = _run_two_ranks(
+        dict(
+            now=10.0,
+            prev_ready_at=0.0,
+            upstream_ready_at=0.0,
+            stage_duration=0.015,
+            load_duration=0.022,
+            load_layers=28,
+        ),
+        dict(
+            now=10.0,
+            prev_ready_at=0.0,
+            upstream_ready_at=0.0,
+            stage_duration=0.015,
+            load_duration=0.0,
+            load_layers=1,
+        ),
+    )
+    assert counts == [1, 1]
+    assert r0 == pytest.approx(r1)
+    assert r0[0] == pytest.approx(10.022 + 0.015 / 28)
+    assert r0[1] == pytest.approx(0.007 + 0.015 / 28)
+
+    # Cross-rank launch skew with zero load must not fabricate visible_load.
+    r0, r1, counts = _run_two_ranks(
+        dict(
+            now=10.000,
+            prev_ready_at=0.0,
+            upstream_ready_at=0.0,
+            stage_duration=0.015,
+            load_duration=0.0,
+            load_layers=1,
+        ),
+        dict(
+            now=10.003,
+            prev_ready_at=0.0,
+            upstream_ready_at=0.0,
+            stage_duration=0.015,
+            load_duration=0.0,
+            load_layers=1,
+        ),
+    )
+    assert counts == [1, 1]
+    assert r0 == pytest.approx((10.018, 0.0))
+    assert r1 == pytest.approx((10.018, 0.0))
+
+    # Verify AttentionDPTimingCoordinator.shared_step_deadlines packs both into one MAX.
+    coord = AttentionDPTimingCoordinator.__new__(AttentionDPTimingCoordinator)
+    cpu_group = object()
+    coord.tp_group = SimpleNamespace(cpu_group=cpu_group)
+    seen = []
+
+    def _fake_all_reduce(tensor, op=None, group=None):
+        seen.append((tensor.clone(), op, group))
+        tensor[0] = max(tensor[0].item(), 10.020)
+        tensor[1] = max(tensor[1].item(), 10.035)
+
+    monkeypatch.setattr(forward_timing.dist, "all_reduce", _fake_all_reduce)
+    synced_base, synced_ready = coord.shared_step_deadlines(10.015, 10.025)
+    assert len(seen) == 1
+    assert seen[0][0].tolist() == pytest.approx([10.015, 10.025])
+    assert seen[0][1] is forward_timing.dist.ReduceOp.MAX
+    assert seen[0][2] is cpu_group
+    assert (synced_base, synced_ready) == pytest.approx((10.020, 10.035))

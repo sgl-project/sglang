@@ -137,6 +137,8 @@ def get_transfer_size_per_unit(pool, device_pool, indices, *, layer_id=None) -> 
     layers = getattr(pool, "layer_num", 1) if layer_id is None else 1
     if _is_partial_page(pool, indices):
         return device_pool.get_bytes_per_token() * layers
+    if _is_unified_envelope_pool(pool):
+        return float(pool.item_bytes)
     if hasattr(pool, "item_bytes") and hasattr(pool, "slot_page_size"):
         return pool.item_bytes * layers
     if hasattr(pool, "state_page_bytes"):
@@ -178,7 +180,7 @@ def _normalize_transfer_indices(self, host_indices, device_indices):
 def _transfer_segment_lengths(self, host_indices, device_indices) -> np.ndarray:
     if host_indices is None or device_indices is None:
         return np.empty(0, dtype=np.float64)
-    if hasattr(self, "slot_page_size") and not self._has_transfer_indices(
+    if hasattr(self, "_has_transfer_indices") and not self._has_transfer_indices(
         host_indices, device_indices
     ):
         return np.empty(0, dtype=np.float64)
@@ -202,7 +204,7 @@ def _effective_transfer_chunks(size_bytes: np.ndarray, io_backend: str) -> np.nd
 
 
 def _is_unified_envelope_pool(pool) -> bool:
-    return hasattr(pool, "slot_page_size") and hasattr(pool, "_shared_backing")
+    return bool(getattr(pool, "stores_page_envelope", False))
 
 
 def _sim_load_to_device_per_layer(
@@ -217,8 +219,13 @@ def _sim_load_to_device_per_layer(
 ) -> None:
     # UnifiedPageEnvelopeHostPool packs all layers into one page envelope and
     # transfers once when layer_id == 0.
-    if _is_unified_envelope_pool(self) and layer_id != 0:
-        return
+    if _is_unified_envelope_pool(self):
+        if is_draft:
+            raise NotImplementedError(
+                "Unified page-envelope host pools do not contain draft KV."
+            )
+        if layer_id != 0:
+            return
     segment_lengths = _transfer_segment_lengths(self, host_indices, device_indices)
     if not len(segment_lengths):
         return
@@ -331,3 +338,29 @@ class C_GenericHostKVCacheSubclassHook(BaseHook):
     def hook(cls, target):
         if any(base.__name__ == "HostKVCache" for base in target.__mro__[1:]):
             _install_transport_methods(target)
+
+
+class C_L2TransferEngineHook(BaseHook):
+    HOOK_CLASS_NAME = "L2TransferEngine"
+    HOOK_MODULE_NAME = "sglang.srt.mem_cache.l2_transfer"
+    REQUIRED = False
+
+    @classmethod
+    def hook(cls, target):
+        original_submit = target.submit_host_to_device
+
+        def wrapped_submit_host_to_device(self, *args, on_layer_done=None, **kwargs):
+            def wrapped_on_layer_done(outer_layer_id: int) -> None:
+                StateManager.commit_hicache_l2_outer_layer(outer_layer_id)
+                if on_layer_done is not None:
+                    on_layer_done(outer_layer_id)
+
+            with StateManager.hicache_l2_outer_layer_scope():
+                return original_submit(
+                    self,
+                    *args,
+                    on_layer_done=wrapped_on_layer_done,
+                    **kwargs,
+                )
+
+        target.submit_host_to_device = wrapped_submit_host_to_device

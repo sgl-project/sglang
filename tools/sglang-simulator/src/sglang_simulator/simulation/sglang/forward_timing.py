@@ -22,6 +22,11 @@ class ForwardTimingCoordinator:
     def shared_compute_start(self, local_start: float) -> float:
         return local_start
 
+    def shared_step_deadlines(
+        self, base_ready_at: float, ready_at: float
+    ) -> tuple[float, float]:
+        return base_ready_at, ready_at
+
     def gather_batches(self, batch: ScheduleBatch) -> tuple[ScheduleBatch, ...]:
         return (batch,)
 
@@ -94,6 +99,19 @@ class AttentionDPTimingCoordinator(ForwardTimingCoordinator):
         latest = torch.tensor(local_start, dtype=torch.float64, device="cpu")
         dist.all_reduce(latest, op=dist.ReduceOp.MAX, group=self.tp_group.cpu_group)
         return latest.item()
+
+    def shared_step_deadlines(
+        self, base_ready_at: float, ready_at: float
+    ) -> tuple[float, float]:
+        # BLOCKING deadlines use Unix time. Hosts are assumed to be NTP-synchronized.
+        # Reduce both no-load and with-load completion times in one collective so
+        # asymmetric L2 load-back across Attention-DP ranks never diverges and
+        # cross-rank launch skew is not misattributed as visible load latency.
+        deadlines = torch.tensor(
+            [base_ready_at, ready_at], dtype=torch.float64, device="cpu"
+        )
+        dist.all_reduce(deadlines, op=dist.ReduceOp.MAX, group=self.tp_group.cpu_group)
+        return deadlines[0].item(), deadlines[1].item()
 
 
 @dataclass
@@ -211,7 +229,7 @@ def compute_pipelined_step_timing(
     load_duration: float,
     load_layers: int,
     *,
-    sync_fn=None,
+    sync_deadlines_fn=None,
 ) -> tuple[float, float]:
     """Compute (ready_at, visible_load) for a forward with optional L2 load.
 
@@ -221,26 +239,26 @@ def compute_pipelined_step_timing(
     compute chain and the final H2D layer plus one compute layer. Single-shot
     all-layer transfers (load_layers <= 1) stay fully serialized before
     compute.
-    """
-    first_layer_load = (
-        load_duration / load_layers
-        if load_duration > 0 and load_layers > 1
-        else load_duration
-    )
-    compute_start = max(prev_ready_at, now + first_layer_load, upstream_ready_at)
-    if sync_fn is not None:
-        compute_start = sync_fn(compute_start)
 
+    When ``sync_deadlines_fn`` is provided (e.g. Attention-DP in BLOCKING mode
+    with a shared ``stage_duration``), both the no-load baseline and with-load
+    completion time are reduced in a single unconditional collective call.
+    """
+    load = max(float(load_duration), 0.0)
     base_ready_at = max(now, prev_ready_at, upstream_ready_at) + stage_duration
-    if load_duration > 0 and load_layers > 1 and stage_duration > 0:
+    if load > 0 and load_layers > 1:
+        first_layer_load = load / load_layers
+        compute_start = max(prev_ready_at, now + first_layer_load, upstream_ready_at)
         ready_at = max(
             compute_start + stage_duration,
-            now + load_duration + stage_duration / load_layers,
+            now + load + stage_duration / load_layers,
         )
-        if sync_fn is not None:
-            ready_at = sync_fn(ready_at)
     else:
+        compute_start = max(prev_ready_at, now + load, upstream_ready_at)
         ready_at = compute_start + stage_duration
+
+    if sync_deadlines_fn is not None:
+        base_ready_at, ready_at = sync_deadlines_fn(base_ready_at, ready_at)
 
     visible_load = max(ready_at - base_ready_at, 0.0)
     return ready_at, visible_load

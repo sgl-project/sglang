@@ -284,10 +284,10 @@ class C_ModelRunnerHook(BaseHook):
             )
             if self.simulation_mode == SimulationMode.BLOCKING:
                 now = launch_time
-                sync_fn = coordinator.shared_compute_start
+                sync_deadlines_fn = coordinator.shared_step_deadlines
             else:
                 now = offline_time(self.simulation_ignore_cpu_overhead)
-                sync_fn = None
+                sync_deadlines_fn = None
             # Transfers for this batch can overlap with an earlier forward and
             # pipeline layer-by-layer with this batch's forward. On PP stage
             # r > 0, compute also waits for upstream activations + P2P hop.
@@ -298,7 +298,7 @@ class C_ModelRunnerHook(BaseHook):
                 stage_duration=stage_duration,
                 load_duration=load,
                 load_layers=load_layers,
-                sync_fn=sync_fn,
+                sync_deadlines_fn=sync_deadlines_fn,
             )
 
             stage_predictor_metrics: tuple[dict, ...] = ()
