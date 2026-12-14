@@ -393,6 +393,37 @@ class TestFastInputLogprobs(CustomTestCase):
         self.assertEqual(got_i[1, 0].item(), 17000)
         self.assertFalse(got_m[0].isnan().item() or got_m[2].isnan().item())
 
+        # Explicit signaling-NaN (sNaN) bit patterns across fp32, bf16, and fp16
+        # (both finite+sNaN and +inf+sNaN rows) must canonicalize top_vals to
+        # +qNaN (0x7FC00000) and propagate NaN normalizers.
+        snan_specs = (
+            (torch.float32, torch.int32, (0x7F800001, -0x007FFFFF)),
+            (torch.bfloat16, torch.int16, (0x7F81, -0x007F)),
+            (torch.float16, torch.int16, (0x7C01, -0x03FF)),
+        )
+        for dtype, idtype, bit_vals in snan_specs:
+            for bits in bit_vals:
+                snan_scalar = torch.tensor(bits, dtype=idtype, device="cuda").view(
+                    dtype
+                )
+                snan_rows = torch.zeros(2, 20000, dtype=dtype, device="cuda")
+                snan_rows[0, 17000] = snan_scalar
+                snan_rows[1, 5] = float("inf")
+                snan_rows[1, 17000] = snan_scalar
+                ref_m, ref_ls = row_logsumexp(snan_rows)
+                self.assertTrue(ref_m.isnan().all(), (dtype, hex(bits)))
+                self.assertTrue(ref_ls.isnan().all(), (dtype, hex(bits)))
+                got_m, got_ls, got_v, got_i = row_logsumexp_topk(snan_rows, 2)
+                self.assertTrue(got_m.isnan().all(), (dtype, hex(bits)))
+                self.assertTrue(got_ls.isnan().all(), (dtype, hex(bits)))
+                self.assertEqual(got_i[:, 0].tolist(), [17000, 17000])
+                self.assertEqual(got_i[1, 1].item(), 5)
+                self.assertEqual(got_v[1, 1].item(), float("inf"))
+                self.assertEqual(
+                    got_v[:, 0].view(torch.int32).tolist(),
+                    [0x7FC00000, 0x7FC00000],
+                )
+
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_fast_input_logprobs_nan_logits_on_cuda(self):
         pruned_states, sample_indices, input_lp_idx, t2s, metadata = _build_batch(
