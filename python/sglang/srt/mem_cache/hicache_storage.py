@@ -618,8 +618,9 @@ class HiCacheStorage(ABC):
         """Remove the pages ``keys``, every pool component of each (those of
         ``pool_transfers`` beside KV), as batch_set_v1 / batch_set_v2 stored them.
         Returns how many stored objects could not be removed; an object that is
-        already gone counts as one. A backend that supports this also returns
-        True from supports_batch_remove."""
+        already gone counts as removed (e.g. a trailing-pages pool stores none at
+        most pages). A backend that supports this also returns True from
+        supports_batch_remove."""
         raise NotImplementedError(f"{type(self).__name__} cannot remove pages")
 
     # TODO: Deprecate
@@ -1417,15 +1418,14 @@ class HiCacheFile(HiCacheStorage):
                 for key in keys
                 for stem in self._get_component_keys(key, transfer.name)
             )
-        missed = 0
         for stem in stems:
             if self.metadata_cache is not None:
                 self.metadata_cache.remove(stem)
             try:
                 os.remove(os.path.join(self.file_path, f"{stem}.bin"))
             except FileNotFoundError:
-                missed += 1
-        return missed
+                pass
+        return 0
 
     def _file_exists(self, key: str) -> bool:
         # Unified chunks may be shared with a differently sharded deployment,

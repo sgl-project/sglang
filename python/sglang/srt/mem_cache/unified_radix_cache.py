@@ -286,6 +286,8 @@ class _PendingL3Move(NamedTuple):
 
     due: float
     node_id: NodeId
+    # The reloaded span's host slots; a split may move some to another node.
+    host_value: torch.Tensor
     keys: list[str]
     pool_transfers: Optional[list[PoolTransfer]]
     extra_info: HiCacheStorageExtraInfo
@@ -698,6 +700,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self._restart_storage_totals()
         if self._exclusive_l3 is not None:
             self._exclusive_l3.reset()
+        if self._l3_pending_moves is not None:
+            # Their nodes and host slots are gone; a slot's next owner is not
+            # the reload's.
+            self._l3_pending_moves.clear()
         if self._settle is not None:
             # The controller restarts its issue numbering in the reset below.
             self._settle.reset()
@@ -1618,6 +1624,7 @@ class UnifiedRadixCache(BasePrefixCache):
             _PendingL3Move(
                 due=time.monotonic() + self._l3_move_delay_s,
                 node_id=node_id,
+                host_value=reloaded,
                 keys=list(operation.hash_value[first:last]),
                 pool_transfers=(
                     operation.pool_transfers
@@ -1632,12 +1639,14 @@ class UnifiedRadixCache(BasePrefixCache):
     def _remove_due_l3_copies(self) -> None:
         """Queue the removal of each due reload's L3 copy behind this stage's
         pending writes, unless the node left the tree (the copy is then the only
-        one) or was written again meanwhile (the copy is the stored one)."""
+        one) or any page of the reloaded span was written again or is being
+        written meanwhile (the removal would delete that write)."""
         pending, tracker = self._l3_pending_moves, self._exclusive_l3
         now = time.monotonic()
         while pending and pending[0].due <= now:
             move = pending.popleft()
-            if not self._l3_copy_duplicates_tree(move.node_id):
+            left_tree = not self._tree_has_node(move.node_id)
+            if left_tree or tracker.any_stored_or_writing(move.host_value):
                 tracker.counters.move_cancelled_tokens += move.tokens
                 continue
             self.cache_controller.remove_storage_pages(
@@ -1646,13 +1655,6 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_info=move.extra_info,
             )
             tracker.counters.moved_tokens += move.tokens
-
-    def _l3_copy_duplicates_tree(self, node_id: NodeId) -> bool:
-        tracker = self._exclusive_l3
-        if not self._tree_has_node(node_id) or tracker.has_write_in_flight(node_id):
-            return False
-        spec = self.tree_core.build_storage_backup_spec(node_id, False)
-        return spec is None or not tracker.is_stored(spec.host_value)
 
     def _drop_subtree_no_host(
         self, node_id: NodeId, tracker: dict[ComponentType, int]

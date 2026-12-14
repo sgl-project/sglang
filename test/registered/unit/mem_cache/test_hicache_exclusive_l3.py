@@ -49,6 +49,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.l2_transfer import TransferCompletion
 from sglang.srt.mem_cache.l3_settle import SETTLE_WINDOW, SettleCounts, SettleWindow
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import remove_misses
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_parallel
@@ -1500,6 +1501,72 @@ class _ExclusiveL3Suite:
         self.assertEqual(self.tracker.counters.move_cancelled_tokens, _SEQ)
         self.assertEqual(self._stored_pages(chain), 2)
 
+    def test_a_reload_partly_written_again_first_keeps_its_l3_copy(self):
+        """The write stores the first page and fails the second; the first is
+        believed stored, so the parked removal, which would delete it, is
+        dropped."""
+        chain = self._store_seq0_in_l3_only(move_on_reload=True, read_lease_s=3600.0)
+        spy = self.cc.storage_backend = _RemoveSpy(
+            _KeyedBackend(self.cc.storage_backend, chain[1:])
+        )
+        self._pause_writes()
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        with mock.patch(
+            "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller."
+            "STORAGE_BATCH_SIZE",
+            1,
+        ):
+            self._pause_writes(False)
+            _tick_until(
+                self.cache, lambda: self.tracker.written_host_only_tokens == _PAGE
+            )
+        self._make_parked_moves_due()
+        self.assertEqual(spy.removed, [])
+        self.assertEqual(self.tracker.counters.move_cancelled_tokens, _SEQ)
+        self.assertEqual(self._stored_pages(chain), 2)
+
+    def test_a_split_reload_whose_prefix_is_written_again_keeps_its_l3_copy(self):
+        """A lookup splits the reloaded node; the suffix's write fails and the
+        split-off prefix is written next. The parked removal, which would delete
+        the prefix's pages, is dropped."""
+        self._build(move_on_reload=True, read_lease_s=3600.0)
+        tokens = _seq(0, pages=4)
+        _insert(self.cache, self.allocator, tokens)
+        self._insert_seqs(1 + _DEVICE_SEQS, first=1)
+        chain = self.cache.tree_core.get_hash_values(
+            _match(self.cache, tokens).last_host_node
+        )
+        self._settle_writes()
+        self.cache.evict_host(len(tokens))
+        self.assertEqual(_match(self.cache, tokens).host_hit_length, 0)
+        self.assertEqual(self._stored_pages(chain), 4)
+        self._pause_writes()
+        self._prefetch(self.cache.root_node_handle(), tokens)
+        self.assertEqual(_match(self.cache, tokens).host_hit_length, len(tokens))
+        _match(self.cache, tokens[: 2 * _PAGE] + [7] * _PAGE)
+        spy = self.cc.storage_backend = _RemoveSpy(
+            _KeyedBackend(self.cc.storage_backend, chain[2:])
+        )
+        writes = self.writes.call_count
+        self._pause_writes(False)
+        _tick_until(self.cache, lambda: self.writes.call_count == writes + 2)
+        self._settle_writes()
+        self.assertEqual(
+            [list(c.args[2]) for c in self.writes.call_args_list[writes:]],
+            [list(chain[2:]), list(chain[:2])],
+        )
+        self._make_parked_moves_due()
+        self.assertEqual(spy.removed, [])
+        self.assertEqual(self.tracker.counters.move_cancelled_tokens, len(tokens))
+        self.assertEqual(self._stored_pages(chain), 4)
+
+    def test_a_removal_counts_a_page_already_gone_as_removed(self):
+        chain = self._store_seq0_in_l3_only(move_on_reload=True)
+        backend = self.cc.storage_backend
+        self.assertEqual(backend.batch_remove_v2(chain), 0)
+        self.assertEqual(self._stored_pages(chain), 0)
+        self.assertEqual(backend.batch_remove_v2(chain), 0)
+
     def test_move_on_reload_needs_exclusive_l3_and_a_backend_that_removes(self):
         for build, reason in (
             ({"exclusive": False}, "needs --enable-hicache-exclusive-l3 engaged"),
@@ -1537,6 +1604,17 @@ class _ExclusiveL3Suite:
         self._prefetch(self.cache.root_node_handle(), _seq(0))
         self.assertEqual(len(self.cache._l3_pending_moves), 1)
         self.assertTrue(self.cache.clear_storage_backend())
+        self.assertTrue(self.cache._l3_moves_on_reload)
+        self.assertEqual(len(self.cache._l3_pending_moves), 0)
+
+    def test_a_cache_reset_drops_the_parked_moves(self):
+        """The reset frees the reloads' nodes and host slots; a parked removal
+        must not run against whatever reuses them."""
+        self._store_seq0_in_l3_only(move_on_reload=True, read_lease_s=3600.0)
+        self._pause_writes()
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self.assertEqual(len(self.cache._l3_pending_moves), 1)
+        self.cache.reset()
         self.assertTrue(self.cache._l3_moves_on_reload)
         self.assertEqual(len(self.cache._l3_pending_moves), 0)
 
@@ -1805,6 +1883,20 @@ class _DrainOnceQueue(queue.Queue):
         except queue.Empty:
             self._stop.set()
             raise
+
+
+class TestMooncakeRemoveMisses(CustomTestCase):
+    def test_an_absent_object_is_removed_and_a_leased_one_is_a_miss(self):
+        """A trailing-pages pool (Mamba) holds an object only at the last page
+        of each write, so the removal finds the other pages' objects absent."""
+        removed, not_found, has_lease = 0, -704, -706
+        self.assertEqual(
+            remove_misses(
+                ["p0_k", "p0_mamba", "p1_k", "p1_mamba"],
+                [removed, not_found, has_lease, removed],
+            ),
+            [("p1_k", has_lease)],
+        )
 
 
 if __name__ == "__main__":
