@@ -44,6 +44,12 @@ ARG GITHUB_ARTIFACTORY=github.com
 ARG INSTALL_FLASHINFER_JIT_CACHE=1
 ARG FLASHINFER_VERSION=0.7.6.post1
 ARG MOONCAKE_VERSION=0.3.14
+# Build Mooncake from this kvcache-ai/Mooncake commit instead of installing the
+# PyPI release; empty installs mooncake-transfer-engine-cuda13==MOONCAKE_VERSION.
+# 0bd3fcca (main, 2026-12-08) carries the buffer-pointer form of mount_segment
+# (kvcache-ai/Mooncake#5953), which is not in a release yet.
+ARG MOONCAKE_COMMIT=0bd3fcca00125e651789f74215ec895ac7373817
+ARG MOONCAKE_WHEEL_VERSION=0.3.15.dev20261208+g0bd3fcca
 ARG MSCCLPP_VERSION=sglang-v0.10.1
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -691,6 +697,49 @@ RUN bash /build/sgl-router/scripts/build.sh /build/sgl-router-bin
 #
 # Combines all artifacts from parallel builder stages
 #
+# =============================================================================
+# Mooncake wheel from source (empty /mooncake-dist when MOONCAKE_COMMIT is unset)
+# Options follow Mooncake's .github/workflows/_build-wheel.yaml cuda13 profile.
+# =============================================================================
+FROM torch_deps AS mooncake_wheel
+
+ARG MOONCAKE_COMMIT
+ARG MOONCAKE_WHEEL_VERSION
+ARG GITHUB_ARTIFACTORY
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eux; \
+    mkdir -p /mooncake-dist; \
+    if [ -z "${MOONCAKE_COMMIT}" ]; then exit 0; fi; \
+    git clone https://${GITHUB_ARTIFACTORY}/kvcache-ai/Mooncake.git /tmp/mooncake; \
+    cd /tmp/mooncake; \
+    git checkout -q --detach "${MOONCAKE_COMMIT}"; \
+    sed -i "s/^version = .*/version = \"${MOONCAKE_WHEEL_VERSION}\"/" mooncake-wheel/pyproject.toml; \
+    mkdir -p /tmp/libfabric-headers; \
+    curl --retry 3 --retry-delay 2 -fsSL https://${GITHUB_ARTIFACTORY}/ofiwg/libfabric/archive/refs/tags/v1.18.3.tar.gz \
+        | tar xz -C /tmp/libfabric-headers --strip-components=1 libfabric-1.18.3/include/rdma; \
+    test -f /tmp/libfabric-headers/include/rdma/fabric.h; \
+    DEBIAN_FRONTEND=noninteractive PIP_BREAK_SYSTEM_PACKAGES=1 bash dependencies.sh -y; \
+    export PATH=/usr/local/go/bin:$PATH CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST="9.0;10.3"; \
+    for d in /usr/local/cuda/lib64/stubs /usr/local/cuda/targets/*/lib/stubs; do \
+        if [ -d "$d" ]; then export LIBRARY_PATH="$d:${LIBRARY_PATH:-}"; fi; \
+    done; \
+    mkdir build && cd build; \
+    cmake -G Ninja .. -DBUILD_UNIT_TESTS=OFF -DUSE_HTTP=ON -DUSE_CUDA=ON -DUSE_MNNVL=ON \
+        -DWITH_STORE_RUST=OFF -DENABLE_SCCACHE=OFF -DCMAKE_BUILD_TYPE=Release -DENABLE_DEBUG_SYMBOLS=OFF \
+        -DBUILD_BENCHMARK=OFF -DENABLE_KV_EVENTS=ON -DWITH_CONDUCTOR=ON -DUSE_EFA=ON \
+        -DLIBFABRIC_INCLUDE_DIR=/tmp/libfabric-headers/include -DWITH_EP=ON \
+        -DPython3_EXECUTABLE="$(which python3)"; \
+    MAX_JOBS=8 cmake --build . -j"$(nproc)"; \
+    cmake --install .; \
+    cd ..; \
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:/usr/local/lib"; \
+    CI=true VERSION="${MOONCAKE_WHEEL_VERSION}" CU13_BUILD=1 PYTHON_VERSION=3.12 OUTPUT_DIR=dist-py312 \
+        ./scripts/build_wheel.sh; \
+    cp mooncake-wheel/dist-py312/*.whl /mooncake-dist/; \
+    ls -la /mooncake-dist; \
+    rm -rf /tmp/mooncake /tmp/libfabric-headers
+
 FROM torch_deps AS framework
 
 ARG BRANCH_TYPE
@@ -788,9 +837,16 @@ RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
 # Python packages and tools (before source copy for better caching)
 # =============================================================================
 
-# Install Mooncake
+# Install Mooncake: the wheel built from MOONCAKE_COMMIT, else the PyPI release
+COPY --from=mooncake_wheel /mooncake-dist /tmp/mooncake-dist
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python3 -m pip install mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}
+    if ls /tmp/mooncake-dist/*.whl >/dev/null 2>&1; then \
+        python3 -m pip install /tmp/mooncake-dist/*.whl; \
+    else \
+        python3 -m pip install mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}; \
+    fi \
+    && rm -rf /tmp/mooncake-dist \
+    && python3 -c "import mooncake.store as s; print(s.MooncakeDistributedStore.mount_segment.__doc__)"
 
 # Install MSCCL++ Python dependencies and package (builds extension via CMake through pip)
 RUN --mount=type=cache,target=/root/.cache/pip \
