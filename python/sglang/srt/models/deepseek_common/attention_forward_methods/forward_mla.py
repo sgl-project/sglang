@@ -320,12 +320,16 @@ class DeepseekMLAForwardMixin:
         (SGLANG_OPT_MLA_FOLD_UK_Q_B), skipping the W_UK BMM."""
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
         from sglang.srt.lora.layers import BaseLayerWithLoRA
+        from sglang.srt.lora.utils import capturing_lora_graph
         from sglang.srt.model_executor.runner import get_is_capture_mode
 
         return (
             get_is_capture_mode()
-            # A LoRA-wrapped q_b_proj may carry an adapter the folded weight does not include.
-            and not isinstance(self.q_b_proj, BaseLayerWithLoRA)
+            # An adapter-capable graph may replay a q_b_proj adapter the folded weight lacks;
+            # the decode "nolora" graph serves adapter-free batches only.
+            and not (
+                isinstance(self.q_b_proj, BaseLayerWithLoRA) and capturing_lora_graph()
+            )
             and (
                 forward_batch.forward_mode.is_decode_or_idle()
                 or forward_batch.forward_mode.is_target_verify()

@@ -2503,6 +2503,8 @@ def _fold_uk_into_q_b(model) -> None:
     head's nope rows, [H x (kv_lora_rank + rope), q_lora_rank]; refilled in place on reload (graphs hold them)."""
     if model is None or not _fold_supported():
         return
+    # Set on every pipeline stage, folded layers or not, so all stages reject the same direct update.
+    model._direct_weight_update_error = _FOLD_DIRECT_UPDATE_ERROR
     folded = 0
     for attn in _mla_layers(model):
         if (
@@ -2529,7 +2531,6 @@ def _fold_uk_into_q_b(model) -> None:
             bind_or_assign(None if old is None else old[i], t)
             for i, t in enumerate(fresh)
         )
-        attn._direct_weight_update_error = _FOLD_DIRECT_UPDATE_ERROR
         folded += 1
     log_info_on_rank0(
         logger, f"Folded W_UK into q_b_proj for {folded} attention weights."
