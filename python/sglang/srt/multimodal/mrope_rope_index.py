@@ -44,6 +44,13 @@ def _get_llm_pos_ids_for_vision(
     return llm_pos_ids
 
 
+def _text_rope_index(input_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    batch, length = input_ids.shape
+    positions = torch.arange(length, device=input_ids.device).view(1, 1, -1)
+    deltas = torch.zeros((batch, 1), device=input_ids.device, dtype=positions.dtype)
+    return positions.expand(3, batch, length), deltas
+
+
 def get_rope_index(
     spatial_merge_size: int,
     image_token_id: int,
@@ -212,12 +219,7 @@ def get_rope_index(
         ).unsqueeze(1)
         return position_ids, mrope_position_deltas
     else:
-        s = input_ids.shape[1]
-        position_ids = torch.arange(s)
-        position_ids = position_ids.unsqueeze(0).expand(3, -1, -1).to(input_ids.device)
-        max_position_ids = position_ids.amax(dim=0, keepdim=False)
-        mrope_position_deltas = max_position_ids.amax(-1, keepdim=True) + 1 - s
-        return position_ids, mrope_position_deltas
+        return _text_rope_index(input_ids)
 
 
 def get_rope_index_qwen3_omni(
@@ -477,14 +479,7 @@ def get_rope_index_qwen3_omni(
         ).unsqueeze(1)
         return position_ids, mrope_position_deltas
     else:
-        s = input_ids.shape[1]
-        position_ids = torch.arange(s)
-        position_ids = position_ids.unsqueeze(0).expand(3, -1, -1).to(input_ids.device)
-        max_position_ids = position_ids.max(0, keepdim=False)[0].max(-1, keepdim=True)[
-            0
-        ]
-        mrope_position_deltas = max_position_ids + 1 - s
-        return position_ids, mrope_position_deltas
+        return _text_rope_index(input_ids)
 
 
 def get_rope_index_glm4v(
@@ -826,11 +821,4 @@ def get_rope_index_ernie45(
         ).unsqueeze(1)
         return position_ids, mrope_position_deltas
     else:
-        s = input_ids.shape[1]
-        position_ids = torch.arange(s)
-        position_ids = position_ids.unsqueeze(0).expand(3, -1, -1).to(input_ids.device)
-        max_position_ids = position_ids.max(0, keepdim=False)[0].max(-1, keepdim=True)[
-            0
-        ]
-        mrope_position_deltas = max_position_ids + 1 - s
-        return position_ids, mrope_position_deltas
+        return _text_rope_index(input_ids)
