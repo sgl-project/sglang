@@ -910,6 +910,11 @@ class Envs:
     # A request the router pinned to a rank (routed_dp_rank) leaves that rank
     # only when the rank already holds this many requests.
     SGLANG_DISAGG_DECODE_LATE_RANK_BIND_PIN_CAP = EnvInt(16)
+    # Let late decode-rank binding move a request whose only session tag is the
+    # top-level session_id (a routing identity, e.g. Dynamo's agent session)
+    # when this server keeps no per-session KV (no --enable-session-radix-cache).
+    # Off: such requests stay on their arrival rank and are never asked about.
+    SGLANG_DISAGG_DECODE_LATE_RANK_BIND_MOVE_SESSION_ID = EnvBool(False)
     # Seconds a unified-memory page move waits for network transfers before it
     # fails; unset: past the bootstrap, waiting and deferred-release timeouts.
     SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT = EnvFloat(None)

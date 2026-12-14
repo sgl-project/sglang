@@ -49,6 +49,8 @@ from sglang.srt.managers.data_parallel_controller import (
 from sglang.srt.managers.decode_rank_binder import (
     PARKED_TTL_MARGIN_S,
     DecodeRankBinder,
+    home_rank_reason,
+    keeps_home_rank,
     late_rank_bind_enabled,
 )
 from sglang.srt.managers.io_struct import (
@@ -1495,6 +1497,151 @@ class TestDecodeRank(CustomTestCase):
         self.poll(queue)
         self.assertEqual(self.questions, [])
         self.assertTrue(entry.waiting_for_input)
+
+
+MOVE_SESSION_ID = "SGLANG_DISAGG_DECODE_LATE_RANK_BIND_MOVE_SESSION_ID"
+
+
+class TestMoveSessionId(CustomTestCase):
+    """SGLANG_DISAGG_DECODE_LATE_RANK_BIND_MOVE_SESSION_ID: a top-level
+    session_id (a routing identity, e.g. Dynamo's agent session) no longer
+    pins a request to its arrival rank when the server keeps no session KV."""
+
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        pickle_ipc = patch.object(io_struct, "_USE_PICKLE_IPC", True)
+        pickle_ipc.start()
+        self.addCleanup(pickle_ipc.stop)
+
+    def switch(self, value):
+        return patch.dict("os.environ", {MOVE_SESSION_ID: value})
+
+    def radix_sessions(self):
+        override = get_context().override_server_args(enable_session_radix_cache=True)
+        override.install()
+        self.addCleanup(override.restore)
+
+    def test_off_by_default_session_id_keeps_home(self):
+        req = SimpleNamespace(session_id="s")
+        with patch.dict("os.environ", {}, clear=False):
+            os.environ.pop(MOVE_SESSION_ID, None)
+            self.assertEqual(home_rank_reason(req), "session_id")
+            self.assertTrue(keeps_home_rank(req))
+        with self.switch("0"):
+            self.assertTrue(keeps_home_rank(req))
+
+    def test_on_session_id_alone_may_move(self):
+        with self.switch("1"):
+            self.assertIsNone(home_rank_reason(SimpleNamespace(session_id="s")))
+            self.assertFalse(keeps_home_rank(SimpleNamespace(session_id=None)))
+
+    def test_on_other_session_state_and_multimodal_still_keep_home(self):
+        with self.switch("1"):
+            for name, reason in (
+                ("session_params", "session"),
+                ("session", "session"),
+                ("mm_inputs", "multimodal"),
+                ("multimodal_inputs", "multimodal"),
+            ):
+                with self.subTest(name=name):
+                    req = SimpleNamespace(session_id="s")
+                    setattr(req, name, object())
+                    self.assertEqual(home_rank_reason(req), reason)
+
+    def test_on_radix_sessions_keep_session_id_home(self):
+        self.radix_sessions()
+        with self.switch("1"):
+            self.assertEqual(
+                home_rank_reason(SimpleNamespace(session_id="s")), "session_id"
+            )
+
+    def test_controller_parks_session_id_only_with_the_switch(self):
+        for value, parked in (("0", []), ("1", ["sid"])):
+            with self.subTest(switch=value), self.switch(value):
+                ctl = _controller(2)
+                req = _tokenized("sid")
+                req.session_id = "s"
+                ctl.round_robin_scheduler(req)
+                self.assertEqual(list(ctl.rank_binder.parked), parked)
+                counters = ctl.rank_binder.counters()
+                self.assertEqual(counters["parked"], len(parked))
+                self.assertEqual(counters.get("skip_session_id", 0), 1 - len(parked))
+
+    def test_decode_rank_asks_for_session_id_only_with_the_switch(self):
+        helper = TestDecodeRank()
+        for value, asks in (("0", 0), ("1", 1)):
+            with self.subTest(switch=value), self.switch(value):
+                entry = helper.entry()
+                entry.req.session_id = "s"
+                queue = helper.queue_with(entry, rank=4)
+                helper.poll(queue)
+                self.assertEqual(len(helper.questions), asks)
+                self.assertEqual(entry.rank_bind_pending, bool(asks))
+                self.assertEqual(entry.waiting_for_input, not asks)
+
+    def test_moved_session_id_request_is_resent_to_the_target(self):
+        with self.switch("1"):
+            ctl = _controller(2)
+            ctl.loads = [_load(0, bound=3), _load(1, bound=0)]
+            req = _tokenized("sid")
+            req.session_id = "s"
+            ctl._send_to_rank(0, req)
+            ctl.handle_rank_bind(
+                DecodeRankBindReq(rid="sid", home_rank=0, bootstrap_room=5)
+            )
+            resent = [m for m in TestController.sent(None, ctl, 1) if m is req]
+            self.assertEqual(len(resent), 1)
+            self.assertEqual(resent[0].session_id, "s")
+            self.assertEqual(ctl.rank_binder.counters()["moved"], 1)
+
+
+class TestCounters(CustomTestCase):
+    def test_stay_reasons_and_releases_are_counted(self):
+        binder = _binder([0, 0, 5, 5], pin_cap=8)
+        req = SimpleNamespace(rid="a", bootstrap_room=1, input_ids=[1])
+        binder.park(req, 0)
+        self.assertEqual(binder.decide("a", 0, range(4), room=1, now=0.0)[0], 0)
+        binder.park(SimpleNamespace(rid="b", bootstrap_room=1, input_ids=[1]), 2)
+        self.assertEqual(binder.decide("b", 2, range(4), room=1, now=0.0)[0], 1)
+        pinned = SimpleNamespace(
+            rid="c", bootstrap_room=1, input_ids=[1], routed_dp_rank=3
+        )
+        binder.park(pinned, 3)
+        self.assertEqual(binder.decide("c", 3, range(4), room=1, now=0.0)[0], 3)
+        binder.decide("gone", 1, range(4), room=1, now=0.0)
+        binder.park(SimpleNamespace(rid="d", bootstrap_room=2, input_ids=[1]), 0)
+        binder.release("d", room=2)
+        binder.note_skipped("session_id")
+        self.assertEqual(
+            binder.counters(),
+            {
+                "parked": 4,
+                "asked": 4,
+                "released": 1,
+                "moved": 1,
+                "stay": 3,
+                "unknown": 1,
+                "stay_load": 1,
+                "stay_pinned": 1,
+                "stay_unknown": 1,
+                "skip_session_id": 1,
+            },
+        )
+
+    def test_the_controller_logs_counters_when_nobody_asks(self):
+        ctl = _controller(2)
+        ctl._last_bind_counters_log_time = 0.0
+        ctl._last_bind_counters = None
+        ctl.rank_binder.note_skipped("session_id")
+        with patch("sglang.srt.managers.data_parallel_controller.logger.info") as info:
+            ctl._maybe_log_rank_bind_counters()
+            ctl._last_bind_counters_log_time = 0.0
+            ctl._maybe_log_rank_bind_counters()  # unchanged: no second line
+        info.assert_called_once()
+        self.assertIn("skip_session_id=1", info.call_args.args[1])
 
 
 if __name__ == "__main__":

@@ -19,6 +19,10 @@ requests that rank will be decoding when this one starts. With
    (``BOOTSTRAP_REBIND``, which the prefill must have negotiated; a request
    whose prefill has not is never asked about and stays home). Multimodal and
    session requests are never parked or asked about either: they stay home.
+   With ``SGLANG_DISAGG_DECODE_LATE_RANK_BIND_MOVE_SESSION_ID=1`` a request
+   whose only session tag is the top-level ``session_id`` may move, when the
+   server keeps no per-session KV (no ``--enable-session-radix-cache``): that
+   id is then a routing identity with no state on the arrival rank.
 
 Every decode request occupies the same number of batch rows, so the fewest
 requests is also the fewest rows.
@@ -34,7 +38,13 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_device, get_disagg, get_exec, get_parallel
+from sglang.srt.runtime_context import (
+    get_device,
+    get_disagg,
+    get_exec,
+    get_memory,
+    get_parallel,
+)
 from sglang.srt.utils.log_utils import print_warning_once
 
 # A bind the target's load report has not confirmed after this long is
@@ -91,22 +101,47 @@ def late_rank_bind_enabled() -> bool:
     return True
 
 
+def session_id_is_routing_only() -> bool:
+    """Whether a top-level ``session_id`` leaves no state on the arrival rank:
+    the switch is on and the server keeps no per-session radix KV. The
+    top-level id (unlike ``session_params``) never reconstructs the prompt; it
+    only names the session, e.g. for a router's session affinity."""
+    return (
+        envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_MOVE_SESSION_ID.get()
+        and not get_memory().enable_session_radix_cache
+    )
+
+
+def home_rank_reason(req: Any) -> Optional[str]:
+    """Why a request never moves, or None when it may. Takes either the
+    tokenized request (controller) or the scheduler's request (decode rank).
+
+    Multimodal inputs are materialized (and shared memory handles released) on
+    arrival; a session continuation (``session_params`` / ``session``) needs the
+    session's earlier turns, which live on the arrival rank. A top-level
+    ``session_id`` also keeps the request home unless
+    :func:`session_id_is_routing_only`."""
+    if (
+        getattr(req, "mm_inputs", None) is not None
+        or getattr(req, "multimodal_inputs", None) is not None
+    ):
+        return "multimodal"
+    if (
+        getattr(req, "session_params", None) is not None
+        or getattr(req, "session", None) is not None
+    ):
+        return "session"
+    if getattr(req, "session_id", None) is not None and not (
+        session_id_is_routing_only()
+    ):
+        return "session_id"
+    return None
+
+
 def keeps_home_rank(req: Any) -> bool:
     """Requests that never move: their state on the arrival rank cannot be
-    replayed on another one. Multimodal inputs are materialized (and shared
-    memory handles released) on arrival; a session continuation needs the
-    session's earlier turns, which live on the arrival rank. Takes either the
-    tokenized request (controller) or the scheduler's request (decode rank)."""
-    return any(
-        getattr(req, name, None) is not None
-        for name in (
-            "mm_inputs",
-            "multimodal_inputs",
-            "session_params",
-            "session_id",
-            "session",
-        )
-    )
+    replayed on another one (see :func:`home_rank_reason`)."""
+    return home_rank_reason(req) is not None
 
 
 @dataclass
@@ -154,12 +189,39 @@ class DecodeRankBinder:
         self.num_stay = 0
         self.num_moved = 0
         self.num_unknown = 0
+        # Per-reason counters (diagnostics; cumulative). Dispatches the
+        # controller did not park, by reason; parked copies; released copies
+        # (home cannot rebind); and why a question was answered with home.
+        self.num_parked = 0
+        self.num_released = 0
+        self.num_skipped: dict[str, int] = {}
+        self.num_stay_by_reason: dict[str, int] = {}
+
+    def note_skipped(self, reason: str) -> None:
+        self.num_skipped[reason] = self.num_skipped.get(reason, 0) + 1
+
+    def counters(self) -> dict[str, int]:
+        """Cumulative counters, for the controller's periodic log line."""
+        out = {
+            "parked": self.num_parked,
+            "asked": self.num_stay + self.num_moved,
+            "released": self.num_released,
+            "moved": self.num_moved,
+            "stay": self.num_stay,
+            "unknown": self.num_unknown,
+        }
+        for reason, n in sorted(self.num_stay_by_reason.items()):
+            out[f"stay_{reason}"] = n
+        for reason, n in sorted(self.num_skipped.items()):
+            out[f"skip_{reason}"] = n
+        return out
 
     # -- parked copies -----------------------------------------------------
 
     def park(self, req: Any, home: int, *, now: Optional[float] = None) -> None:
         now = time.monotonic() if now is None else now
         input_ids = getattr(req, "input_ids", None)
+        self.num_parked += 1
         self.parked[req.rid] = _Parked(
             req=req,
             home=home,
@@ -185,6 +247,7 @@ class DecodeRankBinder:
         has no hand-over message): drop that attempt's copy now, not at its
         TTL. No bind is counted: nothing was decided here."""
         parked = self.parked.get(rid)
+        self.num_released += 1
         if parked is not None and parked.room == room:
             del self.parked[rid]
 
@@ -236,6 +299,12 @@ class DecodeRankBinder:
     def choose(
         self, home: int, active: Iterable[int], *, pinned: bool = False, tokens: int = 0
     ) -> int:
+        return self._choose(home, active, pinned=pinned, tokens=tokens)[0]
+
+    def _choose(
+        self, home: int, active: Iterable[int], *, pinned: bool = False, tokens: int = 0
+    ) -> tuple[int, str]:
+        """The rule; also says why home was kept ("" for a move)."""
         active = [r for r in active if 0 <= r < self.num_ranks]
         if home not in active:
             active.append(home)
@@ -243,9 +312,9 @@ class DecodeRankBinder:
         least = min(loads.values())
         if pinned:
             if loads[home] < self.pin_cap or least >= loads[home]:
-                return home
+                return home, "pinned"
         elif loads[home] <= least + self.stay_slack:
-            return home
+            return home, "load"
 
         def fits(rank: int) -> bool:
             cap = self.capacity[rank]
@@ -253,10 +322,12 @@ class DecodeRankBinder:
 
         candidates = [r for r in active if r != home and fits(r)]
         if not candidates:
-            return home
+            return home, "nofit"
         target = min(candidates, key=lambda r: (loads[r], self.tokens[r], r))
         # Moving must make the request's rank strictly lighter.
-        return target if loads[target] < loads[home] else home
+        if loads[target] < loads[home]:
+            return target, ""
+        return home, "load"
 
     def decide(
         self,
@@ -283,15 +354,16 @@ class DecodeRankBinder:
             # Aborted, expired or another attempt here: home keeps whatever it
             # still has.
             self.num_unknown += 1
-            target = home
+            target, reason = home, "unknown"
         else:
-            target = self.choose(
+            target, reason = self._choose(
                 home, active, pinned=parked.pinned, tokens=parked.tokens
             )
         self.sent[target] += 1
         self._unconfirmed[target].append(now)
         if target == home:
             self.num_stay += 1
+            self.num_stay_by_reason[reason] = self.num_stay_by_reason.get(reason, 0) + 1
             return home, None
         self.num_moved += 1
         return target, parked.req

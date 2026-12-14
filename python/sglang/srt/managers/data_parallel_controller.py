@@ -40,7 +40,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
 from sglang.srt.managers.decode_rank_binder import (
     DecodeRankBinder,
-    keeps_home_rank,
+    home_rank_reason,
     late_rank_bind_enabled,
 )
 from sglang.srt.managers.io_struct import (
@@ -186,6 +186,8 @@ class DataParallelController:
     recv_rank_bind: zmq.Socket | None = None
     _rank_bind_port: int = 0
     _rank_bind_host: str = "127.0.0.1"
+    _last_bind_counters_log_time: float = 0.0
+    _last_bind_counters: dict[str, int] | None = None
 
     def __init__(
         self,
@@ -266,6 +268,8 @@ class DataParallelController:
         # decodes a request once its prefill is complete.
         self._last_bind_refresh_time = 0.0
         self._last_bind_log_time = time.perf_counter()
+        self._last_bind_counters_log_time = time.perf_counter()
+        self._last_bind_counters = None
         if get_parallel().node_rank == 0 and late_rank_bind_enabled():
             self.rank_binder = DecodeRankBinder(
                 get_parallel().num_dp_ranks,
@@ -539,10 +543,31 @@ class DataParallelController:
             and not is_health_check_generate_req(req)
             # Warmup and health requests use a fake transfer and never ask.
             and getattr(req, "bootstrap_host", None) != FAKE_BOOTSTRAP_HOST
-            and not keeps_home_rank(req)
         ):
-            self.rank_binder.park(req, rank)
+            reason = home_rank_reason(req)
+            if reason is None:
+                self.rank_binder.park(req, rank)
+            else:
+                self.rank_binder.note_skipped(reason)
         sock_send(self.workers[rank], req)
+
+    def _maybe_log_rank_bind_counters(self) -> None:
+        """Every 10 s, when they changed: the binder's per-reason counters,
+        also when no rank ever asks (e.g. every request keeps its home)."""
+        now = time.perf_counter()
+        if now - self._last_bind_counters_log_time < 10.0:
+            return
+        self._last_bind_counters_log_time = now
+        binder = self.rank_binder
+        counters = binder.counters()
+        if counters == self._last_bind_counters:
+            return
+        self._last_bind_counters = counters
+        logger.info(
+            "Late decode-rank binding counters: %s load=%s",
+            " ".join(f"{k}={v}" for k, v in counters.items()),
+            [binder.load(r) for r in range(binder.num_ranks)],
+        )
 
     def _refresh_rank_binder(self) -> None:
         now = time.perf_counter()
@@ -1232,6 +1257,7 @@ class DataParallelController:
             if self.rank_binder is not None:
                 # Also when idle: copies expire with no traffic at all.
                 self.rank_binder.expire()
+                self._maybe_log_rank_bind_counters()
             if not poller.poll(poll_timeout_ms):
                 continue
             self._serve_ready_sockets()
