@@ -268,7 +268,7 @@ def test_eagle_dense_verify_applies_min_p():
         forward_mode=SimpleNamespace(is_idle=lambda: False),
     )
     logits_output = SimpleNamespace(
-        next_token_logits=probs.log(), next_token_logits_vocab_shard=None
+        next_token_logits=probs.log(), next_token_logits_layout=None
     )
 
     class _Stop(Exception):

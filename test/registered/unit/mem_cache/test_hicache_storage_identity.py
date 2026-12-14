@@ -10,13 +10,17 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
-from sglang.srt.mem_cache.kv.decl import MLAGeometry, StateGeometry, kv_layer_decls
+from sglang.srt.mem_cache.kv.decl import (
+    MLAGeometry,
+    StateGeometry,
+    WindowLifetime,
+    kv_layer_decls,
+)
 from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
-    DraftBand,
     FusedDraftPlacement,
     MLADraftRegion,
 )
@@ -73,9 +77,7 @@ def _storage_and_host(band, *, mla_draft=False):
                     )
                 )
             },
-            new_bands={}
-            if band == "full"
-            else {band: DraftBand(kind="window", window=8)},
+            lifetimes={} if band == "full" else {band: WindowLifetime(window=8)},
         )
     )
     plan = plan_kv_storage(

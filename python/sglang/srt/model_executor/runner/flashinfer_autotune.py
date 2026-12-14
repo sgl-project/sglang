@@ -278,15 +278,16 @@ def uses_flashinfer_managed_autotune_cache() -> bool:
 
 
 def _managed_cache_covers_multi_rank() -> bool:
-    """Fixed TP / EP on one node or several, with or without DP replicas or DP
-    attention. Pipeline stages and elastic EP keep the per-rank JSON cache.
+    """Fixed TP / EP on one node or several, with or without DP replicas, DP
+    attention or pipeline stages. Elastic EP keeps the per-rank JSON cache.
 
     Across nodes each rank still keeps its own store, named by its global rank, and
-    no rank reads another's, so a node-local ``SGLANG_CACHE_DIR`` works."""
+    no rank reads another's, so a node-local ``SGLANG_CACHE_DIR`` works. Each
+    pipeline stage tunes its own layers over its own TP group, into per-rank stores
+    named by its pp rank; a draft on the last stage tunes into that stage's store."""
     parallel = get_parallel()
     return (
-        parallel.pp_size == 1
-        and not parallel.max_ep_size
+        not parallel.max_ep_size
         and not parallel.ep_join_rank_offset
         and get_exec().moe.elastic_ep_backend is None
     )
@@ -664,6 +665,17 @@ def _json_cache_autotune(model_runner: ModelRunner):
         tuner.save_configs(str(autotune_cache))
 
 
+def _post_capture_kv_view_ctx(model_runner: ModelRunner):
+    """Expose only backed MLA pages to decode autotuning before finalize."""
+    from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+    pool = model_runner.token_to_kv_pool
+    if not (isinstance(pool, MLATokenToKVPool) and pool.post_capture_active):
+        return empty_context()
+    decode_max_bs = get_exec().graph.cuda_graph_config.decode.max_bs or 1
+    return pool.backed_prefix_view(decode_max_bs * pool.page_size)
+
+
 @contextlib.contextmanager
 def autotune_dummy_run_ctx(model_runner: ModelRunner, buffers):
     """Run context of an autotune dummy forward: canary manager and varied token ids."""
@@ -673,7 +685,7 @@ def autotune_dummy_run_ctx(model_runner: ModelRunner, buffers):
         if (c := mr.canary_manager) is not None
         else empty_context()
     )
-    with canary_run_ctx:
+    with canary_run_ctx, _post_capture_kv_view_ctx(mr):
         input_ids = buffers.input_ids
         vocab_size = mr.model_config.vocab_size
         generator = torch.Generator().manual_seed(get_parallel().attn_dp_rank)

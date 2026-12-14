@@ -1236,6 +1236,7 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
         pool.custom_mem_pool = None
         pool.size, pool.page_size, pool.kv_cache_dim = 6, 2, 3
         pool.store_dtype, pool.device = torch.float32, "cpu"
+        pool.layer_num = 3
         pool.skip_kv_layers = [False, True, False]
         pool.index_key_cache = unittest.mock.Mock()
 
