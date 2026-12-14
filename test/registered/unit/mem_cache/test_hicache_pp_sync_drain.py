@@ -106,6 +106,7 @@ class TestStorageKvEventSync(CustomTestCase):
         cache._shm_count_exchange = MagicMock(return_value=None)
         cache._all_reduce = MagicMock()
         cache._drain_storage_kv_events = MagicMock()
+        cache.queued_backups = {}
         cache.cache_controller = SimpleNamespace(
             ack_write_queue=[],
             ack_load_queue=[],
@@ -394,6 +395,7 @@ class TestUnifiedPPSyncBatching(CustomTestCase):
         cache.enable_storage_metrics = False
         cache.storage_metrics_collector = None
         cache.buffer_pipeline = None
+        cache.queued_backups = {}
         cache.linker = None
         cache._all_reduce = MagicMock()
         cache.writing_check = MagicMock()
