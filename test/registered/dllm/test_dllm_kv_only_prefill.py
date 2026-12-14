@@ -1,4 +1,8 @@
-"""Compare ordinary and KV-only LLaDA2 prompt forwards through HTTP serving."""
+"""Compare ordinary and KV-only LLaDA2 prompt forwards through HTTP serving.
+
+The baseline enables hidden-state support without requesting hidden states.
+This forces a full forward while keeping the attention and MoE kernels fixed.
+"""
 
 import os
 import tempfile
@@ -7,13 +11,13 @@ from pathlib import Path
 
 import requests
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 register_cuda_ci(est_time=240, stage="extra-a", runner_config="1-gpu-large")
@@ -35,10 +39,10 @@ class TestDllmKvOnlyPrefill(CustomTestCase):
             tokens[:16] + [156895] + tokens[17:64],
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            outputs = {}
             for eager in (False, True):
-                for enabled in (False, True):
-                    log_path = Path(tmp) / f"eager-{eager}-kv-only-{enabled}.log"
+                outputs = {}
+                for kv_only in (False, True):
+                    log_path = Path(tmp) / f"eager-{eager}-kv-only-{kv_only}.log"
                     args = [
                         "--trust-remote-code",
                         "--dtype",
@@ -72,6 +76,8 @@ class TestDllmKvOnlyPrefill(CustomTestCase):
                         "--random-seed",
                         "42",
                     ]
+                    if not kv_only:
+                        args.append("--enable-return-hidden-states")
                     if eager:
                         args.extend(
                             [
@@ -85,13 +91,11 @@ class TestDllmKvOnlyPrefill(CustomTestCase):
                             DEFAULT_URL_FOR_TEST,
                             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
                             other_args=args,
-                            env={
-                                "SGLANG_ENABLE_DLLM_KV_ONLY_PREFILL": str(int(enabled)),
-                                "SGLANG_LOG_DECODE_GRAPH_KEY": "1",
-                            },
+                            env={"SGLANG_LOG_DECODE_GRAPH_KEY": "1"},
                             return_stdout_stderr=(log, log),
                         )
                         try:
+                            log_start = log_path.stat().st_size
                             rows = []
                             for ids in inputs:
                                 requests.post(
@@ -103,15 +107,26 @@ class TestDllmKvOnlyPrefill(CustomTestCase):
                                 DEFAULT_URL_FOR_TEST + "/flush_cache", timeout=30
                             ).raise_for_status()
                             self.generate(tokens[:64])
-                            rows.append(self.generate(tokens[:97]))
-                            outputs[eager, enabled] = rows
+                            rows.append(
+                                self.generate(tokens[:97], expect_cache_hit=True)
+                            )
+                            outputs[kv_only] = rows
                         finally:
-                            kill_process_tree(process.pid)
-                    if enabled and not eager:
-                        self.assertIn("variant=dllm_kv_only", log_path.read_text())
-                self.assertEqual(outputs[eager, False], outputs[eager, True])
+                            terminate_and_kill_process_tree(process)
+                    replays = [
+                        line
+                        for line in log_path.read_bytes()[log_start:].splitlines()
+                        if b"Decode graph replay:" in line
+                        and b"mode=DLLM_EXTEND" in line
+                    ]
+                    self.assertEqual(bool(replays), not eager)
+                    self.assertEqual(
+                        any(b"variant=dllm_kv_only" in line for line in replays),
+                        kv_only and not eager,
+                    )
+                self.assertEqual(outputs[False], outputs[True])
 
-    def generate(self, input_ids):
+    def generate(self, input_ids, *, expect_cache_hit=False):
         response = requests.post(
             DEFAULT_URL_FOR_TEST + "/generate",
             json={
@@ -127,8 +142,12 @@ class TestDllmKvOnlyPrefill(CustomTestCase):
         response.raise_for_status()
         result = response.json()
         rows = result if isinstance(result, list) else [result]
+        batch_size = len(input_ids) if isinstance(input_ids[0], list) else 1
+        self.assertEqual(len(rows), batch_size)
         for row in rows:
             self.assertEqual(len(row["output_ids"]), 64)
+            if expect_cache_hit:
+                self.assertGreaterEqual(row["meta_info"]["cached_tokens"], 32)
         return [row["output_ids"] for row in rows]
 
 
