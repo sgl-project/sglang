@@ -41,9 +41,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.server_args.auto_tune import (
-    fixed_loading_residency_components,
-)
 from sglang.multimodal_gen.runtime.warmup_request_builder import (
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
     SERVER_WARMUP_VIDEO_STEPS,
@@ -2489,6 +2486,10 @@ class TestAutoResidencySkipReason:
         ],
     )
     def test_fixed_loading_components_are_excluded_individually(self, overrides, fixed):
+        from sglang.multimodal_gen.runtime.server_args.auto_tune import (
+            fixed_loading_residency_components,
+        )
+
         names = ("transformer", "transformer_2", "image_encoder", "vae")
         args = self._base_args(**overrides)
         assert fixed_loading_residency_components(args, names) == fixed
