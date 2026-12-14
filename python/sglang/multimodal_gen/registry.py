@@ -208,6 +208,8 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     "lakonik/pi-h3": "PiH3Pipeline",
     "sand-ai/magi-2-preview": "Magi2Pipeline",
     "magi-2-preview": "Magi2Pipeline",
+    "robbyant/lingbot-va-posttrain-robotwin": "LingBotVARoboTwinPipeline",
+    "robbyant/lingbot-va-posttrain-libero-long": "LingBotVALiberoPipeline",
     "lerobot/pi05": "Pi05Pipeline",
     "pi05": "Pi05Pipeline",
     "pi0.5": "Pi05Pipeline",

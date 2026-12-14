@@ -555,7 +555,7 @@ the episode. Start a new episode after eviction or a worker restart.
 
 #### Real-time action chunks
 
-On a single-GPU Praxis-1 worker, supply a top-level `realtime` object in the action request. Keep the client and server wall clocks synchronized. `start_step` is the absolute index of the next control command at request construction. Row zero of the returned chunk refers to that index.
+On a single-GPU Praxis-1 or [LingBot-VA](/cookbook/diffusion/LingBot-VA/LingBot-VA) worker, supply a top-level `realtime` object in the action request. Keep the client and server wall clocks synchronized. `start_step` is the absolute index of the next control command at request construction. Row zero of the returned chunk refers to that index.
 
 | Field | Meaning |
 | --- | --- |
