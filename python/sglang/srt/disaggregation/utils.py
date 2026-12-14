@@ -591,23 +591,86 @@ def check_stage_state_wires(
             )
 
 
-def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
-    """Cut each sub-pool window entry to its decode's newest pages: both end at
-    the last token, so a longer prefill tail has its extra pages in front."""
+class WindowTailRefusal(RuntimeError):
+    """A prefill cannot pair its window pages with the decode's
+    (`window_tail_refusal`): its request fails, and the transfer worker goes on
+    to the next room."""
+
+
+def _window_entry_pairs(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
+    """(index, state type, sub-pool, prefill pages, decode pages) of each window
+    entry both sides list. The sub-pool is None for a static pool's window,
+    which registers its entry without one."""
+    from sglang.srt.disaggregation.base.conn import WINDOW_PAGED_STATE_TYPES
+
+    state_types = getattr(kv_args, "state_types", None) or []
+    sub_pools = getattr(kv_args, "state_sub_pools", None) or []
+    for i, state_type in enumerate(state_types):
+        if state_type not in WINDOW_PAGED_STATE_TYPES:
+            continue
+        if i >= len(prefill_state_indices) or i >= len(dst_state_indices):
+            continue
+        src, dst = prefill_state_indices[i], dst_state_indices[i]
+        if src is not None and dst is not None:
+            sub_pool = sub_pools[i] if i < len(sub_pools) else None
+            yield i, state_type, sub_pool, src, dst
+
+
+def window_tail_refusal(
+    kv_args: KVArgs, prefill_state_indices, dst_state_indices
+) -> Optional[str]:
+    """Why the prefill's window pages cannot pair with the decode's, or None.
+    Both sides list their window range's pages up to the request's last page.
+    A static pool keeps the model's sliding window on both servers, so lists of
+    different lengths mean the two servers run different windows: refused,
+    longer or shorter. A named sub-pool's prefill may keep a longer tail than
+    its decode (a fused draft's front rows, `check_state_wire`), never a
+    shorter one. Each transfer worker asks before its room's last chunk sends
+    anything, and fails the room alone; `align_window_tails` raises if one
+    gets past it."""
     from sglang.srt.disaggregation.base.conn import StateType
 
-    sub_pools = getattr(kv_args, "state_sub_pools", None) or []
-    state_types = getattr(kv_args, "state_types", None) or []
+    for _, state_type, sub_pool, src, dst in _window_entry_pairs(
+        kv_args, prefill_state_indices, dst_state_indices
+    ):
+        window = StateType(state_type).value
+        if sub_pool is None and len(src) != len(dst):
+            return (
+                f"PD window entry mismatch: the prefill server sends {len(src)} "
+                f"pages of its {window} window, the decode server needs "
+                f"{len(dst)}. A static window pool keeps the model's sliding "
+                "window on both servers, so the two servers run different "
+                "sliding windows; both need the same one."
+            )
+        if len(src) < len(dst):
+            return (
+                f"PD window entry mismatch: the prefill server sends {len(src)} "
+                f"pages of its {window} window {sub_pool!r}, the decode server "
+                f"needs {len(dst)}. Both end at the request's last page, so the "
+                "prefill keeps a shorter tail than the decode reads. Both servers "
+                "need the same draft model and front rows, or a prefill keeping "
+                "more."
+            )
+    return None
+
+
+def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
+    """Pair each window entry's pages by logical page. Each side lists the pages
+    of its own window range, from the later of the decode's prefix and the
+    request's end less the tail it keeps, to the request's last page, so the
+    lists end at the same page. A static pool's lists are equal, or refused
+    (`window_tail_refusal`). A named sub-pool's prefill may keep a longer tail
+    (`check_state_wire`); it then sends its newest pages, as many as the decode
+    keeps."""
+    refusal = window_tail_refusal(kv_args, prefill_state_indices, dst_state_indices)
+    if refusal is not None:
+        raise WindowTailRefusal(refusal)
     aligned = list(prefill_state_indices)
-    for i, (state_type, sub_pool) in enumerate(zip(state_types, sub_pools)):
-        if sub_pool is None or state_type != StateType.SWA:
-            continue
-        if i >= len(aligned) or i >= len(dst_state_indices):
-            continue
-        src, dst = aligned[i], dst_state_indices[i]
-        if src is None or dst is None or len(src) <= len(dst):
-            continue
-        aligned[i] = src[len(src) - len(dst) :]
+    for i, _, sub_pool, src, dst in _window_entry_pairs(
+        kv_args, prefill_state_indices, dst_state_indices
+    ):
+        if sub_pool is not None and len(src) > len(dst):
+            aligned[i] = src[len(src) - len(dst) :]
     return aligned
 
 
