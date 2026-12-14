@@ -460,8 +460,6 @@ def rocm_absorb_v_bmm(
 def _absorbed_v_to_o_proj_input(
     attn: DeepseekV2AttentionMLA, absorbed_v: torch.Tensor
 ) -> torch.Tensor | tuple:
-    """o_proj's input from a (batch, heads, v_head_dim) contiguous absorbed v:
-    flattened, and quantized when o_proj takes mxfp4 or block-scale fp8."""
     if attn.o_proj.weight.dtype == torch.uint8:
         return fused_flatten_mxfp4_quant(absorbed_v)
     if not _is_block_scale_fp8(attn.o_proj):
@@ -489,8 +487,6 @@ def _absorbed_v_to_o_proj_input(
 def _mla_value_projection(
     attn: DeepseekV2AttentionMLA, forward_batch: ForwardBatch, rows: int
 ) -> Optional[MlaValueProjection]:
-    """A request for the merged reduce + v absorb (+ monokernel gate) on a verify
-    batch mla_v_absorb covers, else None."""
     from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
 
     if not _use_aiter_gfx95:
@@ -540,8 +536,6 @@ def _finish_mla_value_projection(
     attn_output: torch.Tensor,
     value_projection: MlaValueProjection,
 ) -> torch.Tensor | tuple:
-    """o_proj's input for a layer that requested a value projection, running the
-    v absorb (and the gate the request took) itself when attention did not."""
     from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
 
     out, gate = value_projection.out, value_projection.gate

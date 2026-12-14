@@ -917,7 +917,23 @@ def test_reduce_v_absorb_multitoken_gemv_and_validation():
         torch.zeros((over, H, N), dtype=torch.bfloat16, device="cuda"),
     )
     with pytest.raises(ValueError):
-        mla_reduce_v_absorb(lse.transpose(1, 2), acc, 8, w_ok, out_ok)
+        mla_reduce_v_absorb(
+            torch.empty((4, 16, 8), device="cuda").transpose(1, 2),
+            acc,
+            8,
+            w_ok,
+            out_ok,
+        )
+    with pytest.raises(ValueError):
+        mla_reduce_v_absorb(
+            lse,
+            torch.empty((4, 8, K, 16), dtype=torch.bfloat16, device="cuda").transpose(
+                2, 3
+            ),
+            8,
+            w_ok,
+            out_ok,
+        )
     with pytest.raises(ValueError):
         mla_reduce_v_absorb(lse, acc, 9, w_ok, out_ok)
 

@@ -22,7 +22,7 @@ MAX_TOKENS = 64
 # Rows the merged reduce takes. On MI355X's 16-split plan from 11 rows the reduce
 # then gated mla_v_absorb is as fast or faster cold, so those rows keep the pair.
 REDUCE_MAX_TOKENS = 10
-# The reduce holds one [splits, BLOCK_K] tile; 64 is triton_sparse_mla's most.
+# The merged reduce holds at most 64 splits in one [splits, BLOCK_K] tile.
 REDUCE_MAX_SPLITS = 64
 
 
@@ -305,15 +305,12 @@ def mla_v_absorb(
 
 
 def _byte_span(t: torch.Tensor) -> tuple[int, int]:
-    """[first, past-the-last) byte addresses a view with non-negative strides reads."""
     last = sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
     start = t.data_ptr()
     return start, start + (last + 1) * t.element_size()
 
 
 def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Whether two views address a common byte. Address ranges, not storage
-    identity: a DLPack import of an offset view has its own storage base."""
     if a.device != b.device or a.numel() == 0 or b.numel() == 0:
         return False
     a0, a1 = _byte_span(a)
@@ -322,7 +319,6 @@ def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 def _offsets_fit_i32(t: torch.Tensor) -> bool:
-    """Whether every element offset of a view fits the kernels' int32 index math."""
     return sum((n - 1) * st for n, st in zip(t.shape, t.stride())) < 2**31
 
 

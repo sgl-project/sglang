@@ -18,9 +18,11 @@ import torch
 
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.capture_mode import model_capture_mode
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     forward_mla_rocm,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -246,9 +248,7 @@ class TestKimiK3OutputGateFusionHip(CustomTestCase):
     """Runtime lifecycle of Kimi-K3 MLA output gate fusion on gfx950."""
 
     def test_skip_empty_fork_and_single_consume_including_noncontig_gate(self):
-        """_fork_output_gate skips empty stream forks when _mono_pre holds gate;
-        consume_mla_output_gate_hip consumes once, never reruns g_proj on rejection
-        or non-unit inner stride gate output."""
+        """A precomputed gate skips stream forks and is consumed at most once."""
         from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
         from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
             consume_mla_output_gate_hip,
@@ -292,9 +292,7 @@ class TestKimiK3OutputGateFusionHip(CustomTestCase):
                 mono_output_gate_hip,
                 create=True,
             ),
-            mock.patch(
-                "sglang.srt.models.kimi_k3.get_is_capture_mode", return_value=True
-            ),
+            model_capture_mode(),
         ):
             attn._fork_output_gate(attn._gate_hidden_states)
             self.assertIsNone(attn._gate_pending_stream)
@@ -361,14 +359,12 @@ class TestMlaValueProjectionRequest(CustomTestCase):
     def setUp(self):
         from sglang.srt.models.kimi_k3_amd import kimi_k3_hip
 
-        kernel = SimpleNamespace(
+        override = get_context().override_server_args(
             enable_amd_monokernel=True, dsa_decode_backend="triton"
         )
-        for target, name, value in (
-            (forward_mla_rocm, "_use_aiter_gfx95", True),
-            (forward_mla_rocm, "get_exec", lambda: SimpleNamespace(kernel=kernel)),
-            (forward_mla_rocm, "is_in_tc_piecewise_cuda_graph", lambda: False),
-        ):
+        override.install()
+        self.addCleanup(override.restore)
+        for target, name, value in ((forward_mla_rocm, "_use_aiter_gfx95", True),):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -524,9 +520,7 @@ class TestMlaValueProjectionRequest(CustomTestCase):
             self.assertTrue(torch.equal(got, want), (rows, served))
 
     def test_request_travels_from_the_attention_core_to_the_kernel_and_back(self):
-        """forward_absorb_rocm_core hands its request to attn_mqa, the DSA backend
-        hands it to triton_sparse_mla_fwd unchanged, and the core finishes only what
-        the kernel did not: o_proj sees the gated absorb exactly once either way."""
+        """The attention request reaches the kernel; output gating runs exactly once."""
         from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
         from sglang.kernels.ops.attention.dsa import triton_sparse_mla as tsm
         from sglang.srt.layers.attention import dsa_backend
@@ -658,6 +652,44 @@ class TestMlaValueProjectionRequest(CustomTestCase):
             got = forward_mla_rocm._finish_mla_value_projection(attn, latent, request)
             want = absorbed if gate is None else absorbed * torch.sigmoid(gate)
             self.assertTrue(torch.equal(got, want))
+
+    def test_monokernel_absorb_leaves_gate_for_wrapper_off_gfx95(self):
+        """Off gfx950, absorb leaves the gate intact for the output wrapper."""
+        from sglang.kernels.ops.attention.dsa import mla_v_absorb as vab
+
+        torch.manual_seed(12)
+        rows, heads, v_dim = self._ROWS, self._HEADS, self._V_DIM
+        latent = torch.randn(rows, heads, 512).bfloat16()
+        weight = torch.randn(heads, v_dim, 512).bfloat16().transpose(1, 2)
+        gate = torch.randn(rows, heads * v_dim).bfloat16()
+        attn = self._attn(
+            mono_gate=gate,
+            w_vc=weight,
+            _cached_output_gate=None,
+            _return_pre_o_proj=False,
+            _orig_o_proj_forward=lambda output: output,
+        )
+        hidden = attn._gate_hidden_states
+
+        def absorb(latent, weight, out, gate=None):
+            torch.bmm(latent.transpose(0, 1), weight, out=out.transpose(0, 1))
+            if gate is not None:
+                out.mul_(torch.sigmoid(gate).view_as(out))
+            return out
+
+        with (
+            mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
+            mock.patch.object(vab, "mla_v_absorb", absorb),
+        ):
+            absorbed = forward_mla_rocm.rocm_absorb_v_bmm(attn, latent)
+        self.assertIs(attn._gate_hidden_states, hidden)
+        expected = torch.bmm(latent.transpose(0, 1), weight).transpose(0, 1)
+        torch.testing.assert_close(absorbed, expected.flatten(1, 2), rtol=0, atol=0)
+        output = attn._gated_o_proj_forward(absorbed)
+        torch.testing.assert_close(
+            output, expected.flatten(1, 2) * torch.sigmoid(gate), rtol=0, atol=0
+        )
+        self.assertIsNone(attn._gate_hidden_states)
 
 
 class TestDeclinedGateIsCachedNotRecomputed(CustomTestCase):
@@ -804,42 +836,6 @@ class TestUngatedForwardLeavesNoGateState(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "attention failed"),
         ):
             attn.forward(x, x, None, None)
-
-
-class TestRocmAbsorbGateNeedsGfx95(CustomTestCase):
-    def test_monokernel_absorb_takes_no_gate_off_gfx95(self):
-        """The monokernel flag alone does not make the absorb consume the K3 gate."""
-        from sglang.kernels.ops.attention.dsa import mla_v_absorb as vab
-
-        heads, v_dim, rows = 12, 128, 8
-        attn = SimpleNamespace(
-            w_vc=torch.empty(heads, 512, v_dim, dtype=torch.bfloat16),
-            w_scale=1.0,
-            num_local_heads=heads,
-            kv_lora_rank=512,
-            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
-        )
-        attn_output = torch.zeros(rows, heads, 512, dtype=torch.bfloat16)
-        consume = mock.MagicMock(return_value=None)
-        absorb = mock.MagicMock()
-        kernel = SimpleNamespace(enable_amd_monokernel=True)
-        with (
-            mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
-            mock.patch.object(
-                forward_mla_rocm, "get_exec", lambda: SimpleNamespace(kernel=kernel)
-            ),
-            mock.patch.object(forward_mla_rocm, "_is_block_scale_fp8", lambda _: False),
-            mock.patch.object(forward_mla_rocm, "is_kv_b_lora_active", lambda _: False),
-            mock.patch.object(vab, "covered", lambda *_: True),
-            mock.patch.object(vab, "mla_v_absorb", absorb),
-            mock.patch(
-                "sglang.srt.models.kimi_k3_amd.kimi_k3_hip.consume_mla_output_gate_hip",
-                consume,
-            ),
-        ):
-            forward_mla_rocm.rocm_absorb_v_bmm(attn, attn_output)
-        consume.assert_not_called()
-        self.assertIsNone(absorb.call_args.kwargs["gate"])
 
 
 if __name__ == "__main__":
