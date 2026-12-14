@@ -30,6 +30,7 @@ from sglang.srt.hf_transformers.processor import get_processor
 from sglang.srt.managers.mm_utils import MultiModalityDataPaddingPatternMultimodalTokens
 from sglang.srt.managers.req_types import MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.multimodal import multimodal_processor_mixin
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.hy_v4_vl import (
@@ -462,19 +463,17 @@ def test_processor_expands_both_placeholder_forms_and_video(mm_processor, prompt
 
 def _scheduled_mrope_positions(mm_inputs, prefix_lens, extend_lens, decode=False):
     seq_lens = torch.tensor(prefix_lens) + torch.tensor(extend_lens)
-    forward_batch = SimpleNamespace(seq_lens_cpu=seq_lens, seq_lens=seq_lens)
+    forward_batch = object.__new__(ForwardBatch)
+    forward_batch.forward_mode = ForwardMode.DECODE if decode else ForwardMode.EXTEND
+    forward_batch.seq_lens_cpu = forward_batch.seq_lens = seq_lens
     batch = SimpleNamespace(
         multimodal_inputs=mm_inputs,
         prefix_lens=prefix_lens,
         extend_lens=extend_lens,
+        dllm_config=None,
         reqs=[SimpleNamespace(session=None)] * len(mm_inputs),
     )
-    compute = (
-        ForwardBatch._compute_mrope_positions_decode
-        if decode
-        else ForwardBatch._compute_mrope_positions_extend
-    )
-    compute(forward_batch, SimpleNamespace(device="cpu"), batch)
+    forward_batch._compute_mrope_positions(SimpleNamespace(device="cpu"), batch)
     return forward_batch.mrope_positions
 
 
