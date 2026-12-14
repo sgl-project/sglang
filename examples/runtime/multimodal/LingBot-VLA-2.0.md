@@ -1,6 +1,6 @@
 # Serve LingBot-VLA-2.0
 
-SGLang serves the original Robbyant checkpoints in process on a single CUDA GPU. The model stays on the GPU throughout inference. The default model precision is BF16. Select FP32 to compare with the official RoboTwin release validation.
+SGLang serves the original Robbyant checkpoints on one GPU or with tensor parallelism across multiple GPUs. The default model precision is BF16. Select FP32 to compare with the official RoboTwin release validation.
 
 Install SGLang with the diffusion extra from the root of this checkout.
 
@@ -9,9 +9,15 @@ python -m pip install -e 'python[diffusion]'
 sglang serve robbyant/lingbot-vla-v2-6b-robotwin --num-gpus 1 --port 30000
 ```
 
-For the Base checkpoint, use `sglang serve robbyant/lingbot-vla-v2-6b --num-gpus 1`. Either command accepts `--dit-precision fp32`. The resident inference parameters occupy 11.65 GiB in BF16 or 23.30 GiB in FP32. GPU activations, KV tensors and CUDA workspaces use additional memory.
+For the Base checkpoint, use `sglang serve robbyant/lingbot-vla-v2-6b --num-gpus 1`. Either command accepts `--dit-precision fp32`. On one GPU, the resident inference parameters occupy 11.65 GiB in BF16 or 23.30 GiB in FP32. GPU activations, KV tensors and CUDA workspaces use additional memory.
 
-For comparisons with the original release, the H20 FP32 runs used `--dit-precision fp32 --allow-cudnn-tf32 false` and FlashAttention 2.8.3 built for the installed PyTorch and CUDA versions. The release uses BF16 for its CUDA vision attention in both modes. The native pipeline uses `flash_attn_varlen_func` when available, with PyTorch Flash SDPA as a fallback. In FP32 mode the loader reproduces the release's initial BF16 rounding of language-backbone weights, action attention weights and the final action normalization weight.
+For tensor parallelism on two GPUs, start the server with the following command. To use four GPUs, set both GPU counts to `4`. The HTTP and WebSocket clients use the same request format for all three configurations.
+
+```bash
+sglang serve robbyant/lingbot-vla-v2-6b-robotwin --num-gpus 2 --tp-size 2 --port 30000
+```
+
+For comparisons with the original release, the SM90 FP32 runs used `--dit-precision fp32 --allow-cudnn-tf32 false` and FlashAttention 2.8.3 built for the installed PyTorch and CUDA versions. The release uses BF16 for its CUDA vision attention in both modes. The native pipeline uses `flash_attn_varlen_func` when available, with PyTorch Flash SDPA as a fallback. In FP32 mode the loader reproduces the release's initial BF16 rounding of language-backbone weights, action attention weights and the final action normalization weight.
 
 Transformers fetches the Qwen3-VL-4B-Instruct configuration, tokenizer, chat template, and processor settings on demand. All model weights come from the LingBot checkpoint. Base stores its index and six weight shards at the root. RoboTwin stores its training recipe at the root and the corresponding weights under `checkpoints/global_step_50000/hf_ckpt/`. You can also pass that nested directory with its original parent layout.
 

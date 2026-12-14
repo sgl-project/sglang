@@ -39,6 +39,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.device_errors import (
+    DiffusionRuntimeError,
     is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
@@ -70,6 +71,8 @@ def _forward_error_ends_the_replica(error: Exception) -> bool:
     seen = set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
+        if isinstance(error, DiffusionRuntimeError):
+            return True
         message = str(error)
         if "out of memory" not in message.lower() and (
             isinstance(error, torch.AcceleratorError)

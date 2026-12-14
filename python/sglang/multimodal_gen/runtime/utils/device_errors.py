@@ -40,6 +40,9 @@ def is_unrecoverable_device_error(error: BaseException | str) -> bool:
     seen = set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
+        # A peer may already be in a collective when capture or replay fails.
+        if isinstance(error, DiffusionRuntimeError):
+            return True
         if isinstance(error, torch.OutOfMemoryError):
             return False
         message = str(error).lower()

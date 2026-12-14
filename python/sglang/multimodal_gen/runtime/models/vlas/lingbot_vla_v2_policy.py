@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_core import (
     ActionModel,
     ExpertConfig,
     PrefixModel,
+    resolve_tp_group,
 )
 
 
@@ -53,7 +54,9 @@ _TRAINING_HEADS = tuple(
 )
 
 
-def _load_weights(model, weights_dir: Path, *, dtype=torch.float32, device="cpu"):
+def _load_weights(
+    model, weights_dir: Path, *, dtype=torch.float32, device="cpu", tp_group=None
+):
     """Stream original FP32 shards into the resident model in its requested precision."""
     if dtype not in (torch.bfloat16, torch.float32):
         raise ValueError(
@@ -82,12 +85,41 @@ def _load_weights(model, weights_dir: Path, *, dtype=torch.float32, device="cpu"
                 raise ValueError(f"{shard} tensors differ from the weight index")
             state = {}
             for raw in sorted(indexed & expected.keys()):
-                tensor = f.get_tensor(raw)
-                if tensor.dtype != torch.float32:
+                view = f.get_slice(raw)
+                if view.get_dtype() != "F32":
                     raise ValueError(
-                        f"{raw} has {tensor.dtype}, expected original FP32 weights"
+                        f"{raw} has {view.get_dtype()}, expected original FP32 weights"
                     )
                 name = expected[raw]
+                parent_name, attr = name.rsplit(".", 1)
+                resident = getattr(model.get_submodule(parent_name), attr)
+                dim = getattr(resident, "lingbot_tp_dim", None)
+                source_shape = tuple(view.get_shape())
+                expected_shape = list(resident.shape)
+                if dim is not None:
+                    expected_shape[dim] *= tp_group.world_size
+                if tuple(expected_shape) != source_shape:
+                    raise ValueError(
+                        f"{raw} size mismatch: expected {tuple(expected_shape)}, got {source_shape}"
+                    )
+                if dim is None:
+                    tensor = f.get_tensor(raw)
+                else:
+                    from sglang.multimodal_gen.runtime.loader.rank_local_checkpoint import (
+                        SafetensorsSource,
+                        read_tp_local_tensor,
+                    )
+
+                    source = SafetensorsSource(
+                        shard, raw, source_shape, "F32", None, None
+                    )
+                    tensor = read_tp_local_tensor(
+                        [source],
+                        {shard: f},
+                        dim,
+                        tp_group.rank_in_group,
+                        tp_group.world_size,
+                    )
                 # The published loader copies into the two BF16 Qwen backbones
                 # before converting the full policy to its inference dtype.
                 # The action MoE and adaptive norms are installed separately in FP32.
@@ -100,7 +132,13 @@ def _load_weights(model, weights_dir: Path, *, dtype=torch.float32, device="cpu"
                     )
                 )
                 load_dtype = torch.bfloat16 if qwen_weight else dtype
-                state[name] = tensor.to(device=device, dtype=load_dtype).to(dtype)
+                tensor = tensor.to(device=device, dtype=load_dtype).to(dtype)
+                if dim is not None:
+                    # assign=True replaces the Parameter. Keep the parallel
+                    # layer's loading metadata for subsequent reloads.
+                    tensor = nn.Parameter(tensor, requires_grad=resident.requires_grad)
+                    tensor.__dict__.update(resident.__dict__)
+                state[name] = tensor
             model.load_state_dict(state, strict=False, assign=True)
         del state
     if any(param.is_meta for param in model.parameters()):
@@ -168,10 +206,11 @@ def _expert_config(recipe):
 
 
 class LingbotVlaV2Policy(nn.Module):
-    def __init__(self, qwen_config, expert, device):
+    def __init__(self, qwen_config, expert, device, tp_size=1):
         super().__init__()
-        self.prefix_model = PrefixModel(qwen_config, expert)
-        self.action_model = ActionModel(qwen_config, expert)
+        self.tp_group = resolve_tp_group(qwen_config, expert, tp_size)
+        self.prefix_model = PrefixModel(qwen_config, expert, group=self.tp_group)
+        self.action_model = ActionModel(qwen_config, expert, group=self.tp_group)
         self.device = torch.device(device)
         self.action_dim = expert.action_dim
         self.action_graph = None
@@ -187,6 +226,7 @@ class LingbotVlaV2Policy(nn.Module):
         inputs_normalized: bool,
         dtype: torch.dtype = torch.bfloat16,
         enable_action_cuda_graph: bool = False,
+        tp_size: int = 1,
     ):
         weights_dir, recipe = _release_path(model_path, revision)
         robotwin = recipe is not None
@@ -221,11 +261,15 @@ class LingbotVlaV2Policy(nn.Module):
                     "qwen_config": config,
                     "expert": expert,
                     "device": device,
+                    "tp_size": tp_size,
                 },
                 dtype,
                 torch.device("cpu"),
             )
-            _load_weights(model, weights_dir, dtype=dtype, device=device)
+            tp_group = model.tp_group if tp_size > 1 else None
+            _load_weights(
+                model, weights_dir, dtype=dtype, device=device, tp_group=tp_group
+            )
         if torch.device(device).type == "cuda":
             if robotwin:
                 for layer in model.action_model.layers:
@@ -236,12 +280,21 @@ class LingbotVlaV2Policy(nn.Module):
                 )
 
                 model.action_graph = VLATensorGraphRunner(
-                    "LingBot action", enabled=True, max_entries=1
+                    "LingBot action", enabled=True, max_entries=1, tp_group=tp_group
                 )
                 model.grouped_action_graph = VLATensorGraphRunner(
-                    "LingBot grouped action", enabled=True, max_entries=2
+                    "LingBot grouped action",
+                    enabled=True,
+                    max_entries=2,
+                    tp_group=tp_group,
                 )
         return model.requires_grad_(False).eval()
+
+    def release_cuda_graphs(self) -> None:
+        # Sleep/wake migrates the weights captured at their original addresses.
+        for graph in (self.action_graph, self.grouped_action_graph):
+            if graph is not None:
+                graph.clear()
 
     def _denoise_ten_steps(self, state, noise, mask, offset, *cache):
         kv = zip(cache[::2], cache[1::2], strict=True)
@@ -286,10 +339,11 @@ class LingbotVlaV2Policy(nn.Module):
         dtype = self.action_model.state_proj.weight.dtype
         shape = (50, self.action_dim)
         if noise is None:
-            generator = torch.Generator(device=self.device).manual_seed(seed)
-            noise = torch.randn(
-                shape, device=self.device, dtype=dtype, generator=generator
-            )
+            if self.tp_group is None or self.tp_group.is_first_rank:
+                generator = torch.Generator(device=self.device).manual_seed(seed)
+                noise = torch.randn(
+                    shape, device=self.device, dtype=dtype, generator=generator
+                )
         else:
             # Validate client noise before uploading it to avoid a GPU sync.
             noise = (
@@ -299,12 +353,17 @@ class LingbotVlaV2Policy(nn.Module):
             )
             if noise.shape != shape or not noise.isfinite().all():
                 raise ValueError(f"noise requires finite values shaped {shape}")
-            noise = noise.to(self.device)
-        return noise
+        if self.tp_group is not None and not self.tp_group.is_first_rank:
+            # Receive into our own buffer so broadcast cannot overwrite client input.
+            return torch.empty(shape, device=self.device, dtype=dtype)
+        return noise.to(self.device)
 
     def _predict(self, observation, noise, num_steps, graph):
         if type(num_steps) is not int or num_steps < 1:
             raise ValueError("num_steps must be a positive integer")
+        if self.tp_group is not None:
+            # Rank zero supplies the full batch of independent noise trajectories.
+            noise = self.tp_group.broadcast(noise.contiguous())
         dtype = noise.dtype
         with torch.autocast(self.device.type, enabled=False):
             obs = {
