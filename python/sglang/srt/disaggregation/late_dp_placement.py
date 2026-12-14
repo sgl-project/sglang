@@ -106,10 +106,16 @@ class HandedBackRooms:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._rooms: Dict[int, _Tombstone] = {}
+        # In expiry order: every room gets the same TTL and is appended when added.
+        self._rooms: collections.OrderedDict[int, _Tombstone] = (
+            collections.OrderedDict()
+        )
+        # Rooms whose failure is recorded and not yet taken, each once.
+        self._failed: List[int] = []
 
     def add(self, *, room: int, rid: str) -> None:
         with self._lock:
+            self._rooms.pop(room, None)
             self._rooms[room] = _Tombstone(
                 rid=rid, expires_at=time.monotonic() + _room_ttl_s()
             )
@@ -126,19 +132,28 @@ class HandedBackRooms:
                 return False
             if tombstone.failure_reason is None:
                 tombstone.failure_reason = reason or "Prefill bootstrap failed"
+                self._failed.append(room)
             return True
 
     def take_failures(self) -> List[tuple[int, str, str]]:
-        """(room, rid, reason) of failed rooms, each once; drops expired rooms."""
+        """(room, rid, reason) of failed rooms, each once; drops expired rooms.
+        Called every scheduler iteration, so it touches only failed and expired
+        rooms, not every tombstone."""
         now = time.monotonic()
         out = []
         with self._lock:
-            for room, tombstone in list(self._rooms.items()):
-                if tombstone.failure_reason is not None:
+            for room in self._failed:
+                # Gone when the room came back to this rank after its failure.
+                tombstone = self._rooms.get(room)
+                if tombstone is not None and tombstone.failure_reason is not None:
+                    del self._rooms[room]
                     out.append((room, tombstone.rid, tombstone.failure_reason))
-                    del self._rooms[room]
-                elif tombstone.expires_at <= now:
-                    del self._rooms[room]
+            self._failed.clear()
+            while self._rooms:
+                room, tombstone = next(iter(self._rooms.items()))
+                if tombstone.expires_at > now:
+                    break
+                del self._rooms[room]
         return out
 
 

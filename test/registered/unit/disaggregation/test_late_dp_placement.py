@@ -18,6 +18,7 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.late_dp_placement import (
     DecodeLatePlacement,
+    HandedBackRooms,
     LatePlacementBroker,
     maybe_create_decode_late_placement,
 )
@@ -302,6 +303,48 @@ class TestGroupSender(CustomTestCase):
         self.assertEqual(
             [(m.rid, m.failure_reason) for m in sent], [("r", None), ("r", "boom")]
         )
+
+
+class TestHandedBackRooms(CustomTestCase):
+    def _rooms(self, now):
+        return (
+            HandedBackRooms(),
+            patch.object(
+                late_dp_placement, "time", SimpleNamespace(monotonic=lambda: now[0])
+            ),
+            patch.object(late_dp_placement, "_room_ttl_s", return_value=10.0),
+        )
+
+    def test_failures_are_taken_once_and_expired_rooms_leave_from_the_front(self):
+        now = [100.0]
+        rooms, clock, ttl = self._rooms(now)
+        with clock, ttl:
+            for room in (1, 2, 3):  # expire at 110, 111, 112
+                rooms.add(room=room, rid=f"r{room}")
+                now[0] += 1.0
+            self.assertTrue(rooms.note_failure(room=2, reason="boom"))
+            self.assertTrue(rooms.note_failure(room=2, reason="again"))
+            self.assertEqual(rooms.take_failures(), [(2, "r2", "boom")])
+            self.assertEqual(rooms.take_failures(), [])
+            self.assertFalse(rooms.note_failure(room=2, reason="late"))
+            now[0] = 110.5
+            self.assertEqual(rooms.take_failures(), [])
+            self.assertFalse(rooms.note_failure(room=1, reason="late"))
+            self.assertTrue(rooms.note_failure(room=3, reason="boom"))
+            self.assertEqual(rooms.take_failures(), [(3, "r3", "boom")])
+
+    def test_a_failure_outlives_expiry_unless_the_room_came_back(self):
+        now = [100.0]
+        rooms, clock, ttl = self._rooms(now)
+        with clock, ttl:
+            rooms.add(room=1, rid="r1")
+            rooms.add(room=2, rid="r2")
+            self.assertTrue(rooms.note_failure(room=1, reason="boom"))
+            self.assertTrue(rooms.note_failure(room=2, reason="boom"))
+            rooms.discard(2)
+            now[0] = 200.0
+            self.assertEqual(rooms.take_failures(), [(1, "r1", "boom")])
+            self.assertFalse(rooms.note_failure(room=1, reason="late"))
 
 
 class _Queue(list):
