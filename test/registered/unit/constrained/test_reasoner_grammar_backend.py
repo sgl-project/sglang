@@ -1365,31 +1365,11 @@ class TestRespelledImplicitEnd(CustomTestCase):
                     rolled.accept_token(token)
                 self.assertEqual(snapshot(rolled), snapshot(obj), (tokens, k))
 
-    def test_precomputed_vocab_skips_decode_and_masks_opener_suffix_token(self):
+    @staticmethod
+    def _real_answer_object(vocab):
         from tokenizers import Tokenizer, decoders, models, pre_tokenizers
         from transformers import PreTrainedTokenizerFast
 
-        vocab = {
-            "<eos>": 0,
-            THINK_CLOSE: 1,
-            TOOLS_OPEN: 2,
-            RESPONSE_OPEN: 3,
-            "<|open|>": 4,
-            "response": 5,
-            "<|sep|": 6,
-            ">": 7,
-            ">\n": 8,
-            ">{}": 9,
-            ">{": 10,
-            "}": 11,
-            "{}": 12,
-            '"word"': 13,
-            ":": 14,
-            '"ok"': 15,
-            "<|close|>": 16,
-            "alpha": 17,
-            "beta": 18,
-        }
         bt = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<eos>"))
         bt.pre_tokenizer = pre_tokenizers.ByteLevel(
             add_prefix_space=False, use_regex=False
@@ -1398,13 +1378,6 @@ class TestRespelledImplicitEnd(CustomTestCase):
         tok = PreTrainedTokenizerFast(
             tokenizer_object=bt, eos_token="<eos>", pad_token="<eos>"
         )
-        decode_calls = []
-        orig_decode = tok.decode
-        tok.decode = lambda *a, **kw: (
-            decode_calls.append(a[0]),
-            orig_decode(*a, **kw),
-        )[1]
-
         reasoner = ReasonerGrammarBackend(
             XGrammarGrammarBackend(tok, len(vocab)),
             SimpleNamespace(detector=KimiK3ReasoningDetector()),
@@ -1428,6 +1401,38 @@ class TestRespelledImplicitEnd(CustomTestCase):
         obj = reasoner._init_value_dispatch(
             ("structural_tag", json.dumps(tag.model_dump(by_alias=True))), True
         )
+        return obj, tok
+
+    def test_precomputed_vocab_skips_decode_and_masks_opener_suffix_token(self):
+        vocab = {
+            "<eos>": 0,
+            THINK_CLOSE: 1,
+            TOOLS_OPEN: 2,
+            RESPONSE_OPEN: 3,
+            "<|open|>": 4,
+            "response": 5,
+            "<|sep|": 6,
+            ">": 7,
+            ">\n": 8,
+            ">{}": 9,
+            ">{": 10,
+            "}": 11,
+            "{}": 12,
+            '"word"': 13,
+            ":": 14,
+            '"ok"': 15,
+            "<|close|>": 16,
+            "alpha": 17,
+            "beta": 18,
+        }
+        obj, tok = self._real_answer_object(vocab)
+        decode_calls = []
+        orig_decode = tok.decode
+        tok.decode = lambda *a, **kw: (
+            decode_calls.append(a[0]),
+            orig_decode(*a, **kw),
+        )[1]
+
         decode_calls.clear()
         for tid in (17, 18):
             obj.accept_token(tid)
@@ -1454,9 +1459,6 @@ class TestRespelledImplicitEnd(CustomTestCase):
         self.assertEqual(_allowed_token_ids(mask3, [11, 13]), [13])
 
     def test_precomputed_vocab_masks_mid_token_closer(self):
-        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
-        from transformers import PreTrainedTokenizerFast
-
         vocab = {
             "<eos>": 0,
             THINK_CLOSE: 1,
@@ -1472,37 +1474,7 @@ class TestRespelledImplicitEnd(CustomTestCase):
             "<|sep|>": 11,
             "x": 12,
         }
-        bt = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<eos>"))
-        bt.pre_tokenizer = pre_tokenizers.ByteLevel(
-            add_prefix_space=False, use_regex=False
-        )
-        bt.decoder = decoders.ByteLevel()
-        tok = PreTrainedTokenizerFast(
-            tokenizer_object=bt, eos_token="<eos>", pad_token="<eos>"
-        )
-        reasoner = ReasonerGrammarBackend(
-            XGrammarGrammarBackend(tok, len(vocab)),
-            SimpleNamespace(detector=KimiK3ReasoningDetector()),
-            tok,
-        )
-        tag = get_kimik3_answer_structural_tag(
-            [
-                Tool(
-                    type="function",
-                    function=Function(
-                        name="ping", parameters={"type": "object", "properties": {}}
-                    ),
-                )
-            ],
-            {
-                "type": "object",
-                "properties": {"word": {"type": "string"}},
-                "required": ["word"],
-            },
-        )
-        obj = reasoner._init_value_dispatch(
-            ("structural_tag", json.dumps(tag.model_dump(by_alias=True))), True
-        )
+        obj, _ = self._real_answer_object(vocab)
         # Single-token mid-token closer is masked from idle while thinking.
         mask0 = obj.allocate_vocab_mask(len(vocab), 1, "cpu")
         obj.fill_vocab_mask(mask0, 0)

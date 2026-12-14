@@ -161,9 +161,8 @@ class FunctionCallParser:
     ):
         self.tools = tools
         self.tool_strict_level = envs.SGLANG_TOOL_STRICT_LEVEL.get()
-        # The output opens with a thinking block ending at thinking_end that no
-        # reasoning parser took out; it is dropped, or with
-        # keep_thinking_before_calls dropped only on a turn that answers.
+        # Leading thinking up to thinking_end that no reasoning parser took out;
+        # dropped, or only on answer turns with keep_thinking_before_calls.
         self._thinking_end = thinking_end
         self._keep_thinking_before_calls = keep_thinking_before_calls
         # A reasoning parser's grammar wrapper leaves the thinking unconstrained,
@@ -173,11 +172,9 @@ class FunctionCallParser:
         self._answer_opener = (
             RESPONSE_OPEN if json_answer_channel and self._calls_end_thinking else ""
         )
-        # The grammar makes a turn either start with a tool call or answer
-        # without any, so an answer is never parsed for calls.
+        # The grammar lets a turn call tools or answer, never both.
         self._answer_excludes_calls = answer_excludes_calls or bool(thinking_end)
-        # Where the stream is before the detector takes over: in the thinking
-        # block, undecided between a call and an answer, or in an answer.
+        # Stream position before the detector takes over.
         self._stream_phase: Optional[Literal["thinking", "undecided", "answer"]] = (
             "thinking"
             if thinking_end
@@ -187,8 +184,7 @@ class FunctionCallParser:
         )
         self._thinking_tail = ""
         self._held_thinking: List[str] = []
-        # Whether a marker ended the thinking before thinking_end; that turn
-        # answers unless it calls tools, as in split_thinking.
+        # A marker ended the thinking before thinking_end (see split_thinking).
         self._thinking_ended_at_marker = False
         self._undecided_text = ""
         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
@@ -232,13 +228,11 @@ class FunctionCallParser:
         )
 
     def strip_thinking(self, text: str) -> str:
-        """Non-streaming `text` without the thinking block it opens with; text
-        cut off inside the block has no content unless the block is kept."""
+        """Non-streaming `text` without its leading thinking block."""
         return "".join(self.split_thinking(text))
 
     def split_thinking(self, text: str) -> Tuple[str, str]:
-        """Non-streaming `text` as the thinking block it keeps, if any, and the
-        rest, which alone is parsed for tool calls."""
+        """Non-streaming `text` as (kept thinking, rest parsed for tool calls)."""
         if not self._thinking_end:
             return "", text
         idx, is_call = self._implicit_end_in_thinking(text)
@@ -259,8 +253,7 @@ class FunctionCallParser:
         return "", answer
 
     def answers_without_calls(self, text: str) -> bool:
-        """Whether non-streaming `text`, thinking block included, is a turn
-        that the grammar let end without any tool call."""
+        """Whether non-streaming `text` is a turn that ended without tool calls."""
         if not self._answer_excludes_calls:
             return False
         if self._thinking_end:
@@ -273,8 +266,7 @@ class FunctionCallParser:
         return not self._starts_with_call(text)
 
     def _implicit_end_in_thinking(self, text: str) -> Tuple[int, bool]:
-        # Earliest call or response marker before thinking_end, and whether the
-        # turn calls tools from there.
+        # Earliest call/response marker before thinking_end, and if it calls.
         if not self._calls_end_thinking:
             return -1, False
         end = text.find(self._thinking_end)
@@ -293,8 +285,7 @@ class FunctionCallParser:
         return best_idx, best_is_call
 
     def _opens_calls(self, text: str) -> Optional[bool]:
-        """Whether `text`, the output after any thinking, is a turn that calls
-        tools, or None while its start can still go either way."""
+        """Whether `text` after thinking calls tools; None while undecided."""
         if isinstance(self.detector, KimiK3JsonAnswerDetector):
             return self.detector.opens_tool_calls(text)
         head = text.lstrip()
@@ -463,8 +454,8 @@ class FunctionCallParser:
         return text, None
 
     def _end_streamed_thinking(self, chunk_text: str) -> Optional[str]:
-        # The text after the thinking block once the block ends, else None; a
-        # marker that ends it implicitly belongs to the turn after it.
+        # Text after the thinking once it ends, else None; an implicit end marker
+        # belongs to the turn after it.
         text = self._thinking_tail + chunk_text
         end, _ = self._implicit_end_in_thinking(text)
         if end != -1:
@@ -505,9 +496,8 @@ class FunctionCallParser:
         return normal_text, calls
 
     def _finish_stream_segments(self) -> list[Tuple[str, list[ToolCallItem]]]:
-        # parse_stream_end's flush, in generation order.
-        # A kept thinking block stays when the stream ends before the answer
-        # starts, the same as a turn that calls a tool.
+        # parse_stream_end's flush. Kept thinking stays when the stream ends
+        # before the answer starts, as on a tool-call turn.
         normal_text = ""
         undecided_text = ""
         if self._stream_phase == "thinking" and self._keep_thinking_before_calls:
@@ -754,11 +744,8 @@ class FunctionCallParser:
         max_whitespace_cnt: Optional[int] = None,
         allow_full_assistant_grammar: bool = True,
     ) -> Optional[ToolCallConstraint]:
-        """
-        Returns a constraint for tool_choice="auto" that admits tool calls or a
-        final answer matching answer_json_schema, or None if the format cannot
-        express both.
-        """
+        """A tool_choice="auto" constraint admitting tool calls or an answer
+        matching answer_json_schema, or None if the format cannot express both."""
         if not self.tools:
             return None
         if (
@@ -778,8 +765,7 @@ class FunctionCallParser:
                     max_whitespace_cnt=max_whitespace_cnt,
                 )
             except RuntimeError:
-                # An invalid schema keeps the plain json path, where the
-                # grammar backend rejects the request with a 400.
+                # The plain json path rejects an invalid schema with a 400.
                 return None
             return ("full_assistant_ebnf", grammar)
         if max_whitespace_cnt is not None and max_whitespace_cnt <= 0:
@@ -797,9 +783,8 @@ class FunctionCallParser:
                 max_whitespace_cnt=max_whitespace_cnt,
             )
         except (RuntimeError, ValueError):
-            # Keep the plain json path: the grammar backend rejects an invalid
-            # answer schema there with a 400, and still enforces a valid one when
-            # it is the tool schema that cannot be expressed.
+            # The plain json path 400s on an invalid answer schema, and still
+            # enforces a valid one when the tool schema cannot be expressed.
             return None
         if structural_tag is None:
             return None

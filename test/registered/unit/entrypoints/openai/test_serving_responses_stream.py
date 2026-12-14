@@ -336,26 +336,18 @@ class NonHarmonyStreamTestCase(CustomTestCase):
         Kimi-K3 response markers stay out of a JSON answer, streamed or not,
         and a quoted call marker does not turn the answer into a call."""
         end = "<|close|>response<|sep|><|close|>message<|sep|>"
+        think, call = '{"word": "a</think>b"}', '{"word": "<tool_call>"}'
+        closer = '{"word": "a<|close|>response<|sep|>b"}'
+        tool = {
+            "type": "function",
+            "name": "read_file",
+            "parameters": {"type": "object"},
+        }
         cases = (
-            (
-                "glm47",
-                "</think>",
-                'Plan.</think>{"word": "a</think>b"}',
-                '{"word": "a</think>b"}',
-            ),
-            (
-                "glm47",
-                "</think>",
-                'Plan.</think>{"word": "<tool_call>"}',
-                '{"word": "<tool_call>"}',
-            ),
-            ("kimi_k3", "", '{"word": "a</think>b"}' + end, '{"word": "a</think>b"}'),
-            (
-                "kimi_k3",
-                "",
-                '<|open|>response<|sep|>{"word": "a<|close|>response<|sep|>b"}' + end,
-                '{"word": "a<|close|>response<|sep|>b"}',
-            ),
+            ("glm47", "</think>", "Plan.</think>" + think, think),
+            ("glm47", "</think>", "Plan.</think>" + call, call),
+            ("kimi_k3", "", think + end, think),
+            ("kimi_k3", "", "<|open|>response<|sep|>" + closer + end, closer),
         )
         for parser_name, thinking_end, raw, answer in cases:
             with self.subTest(parser=parser_name, raw=raw):
@@ -367,13 +359,7 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                     input="hi",
                     stream=True,
                     store=False,
-                    tools=[
-                        {
-                            "type": "function",
-                            "name": "read_file",
-                            "parameters": {"type": "object"},
-                        }
-                    ],
+                    tools=[tool],
                 )
                 request._response_parser_thinking_end = thinking_end
                 request._response_parser_json_answer_channel = parser_name == "kimi_k3"

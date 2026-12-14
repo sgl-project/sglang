@@ -432,8 +432,7 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
 def _continues_closed_thinking(
     request: ChatCompletionRequest, end_of_thinking: str
 ) -> bool:
-    # Same test the reasoning parser applies to a continued assistant message;
-    # valid once the request is rendered.
+    # The reasoning parser's test for a continued message, once rendered.
     return (
         request.continue_final_message
         and bool(request.messages)
@@ -2277,8 +2276,7 @@ class OpenAIServingChat(OpenAIServingBase):
             return '{"type": "object"}'
         if response_format.type != "json_schema":
             return None
-        # Mirrors to_sampling_params: the renderer states a non-strict schema
-        # in the prompt instead of constraining the output.
+        # As in to_sampling_params, the renderer states a non-strict schema.
         if (
             response_format.json_schema.strict is False
             and self._renders_response_format()
@@ -2336,8 +2334,7 @@ class OpenAIServingChat(OpenAIServingBase):
             thinking_mode=thinking_mode,
             any_whitespace=not get_serving().constrained_json_disable_any_whitespace,
             max_whitespace_cnt=get_serving().constrained_json_max_whitespace_cnt,
-            # A full-assistant grammar skips the reasoner wrapper, which exists only
-            # with a reasoning parser and caps only a thinking request's reasoning.
+            # Full-assistant grammar would skip the reasoner wrapper's thinking cap.
             allow_full_assistant_grammar=not (
                 get_serving().enable_strict_thinking
                 and self.reasoning_parser
@@ -2441,11 +2438,9 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             parser = FunctionCallParser(effective_tools, self.tool_call_parser)
             glm_thinking = True if enable_thinking is None else bool(enable_thinking)
-            # GLM-5.3 thinks even with enable_thinking=false, and a grammar
-            # without the block leaves the JSON in reasoning_content.
+            # GLM-5.3 thinks even with enable_thinking=false.
             answer_thinking = thinking_mode if self.reasoning_parser else glm_thinking
-            # The reasoning parser reads thinking as closed in a continued message
-            # that ends it, so a second block would reach the content.
+            # A continued message that closed thinking needs no second block.
             if _continues_closed_thinking(
                 request, GlmSpecialTokenConfig().end_of_thinking
             ):
@@ -2457,8 +2452,7 @@ class OpenAIServingChat(OpenAIServingBase):
             request._response_parser_answer_excludes_calls = (
                 tool_call_constraint_covers_answer
             )
-            # Unseparated reasoning reaches the tool parser as it does without a
-            # reasoning parser, so the same marker skips it.
+            # Unseparated reasoning reaches the tool parser; skip it the same way.
             request._response_parser_thinking_end = (
                 GlmSpecialTokenConfig().end_of_thinking
                 if tool_call_constraint_covers_answer
@@ -2493,8 +2487,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     thinking_mode=xgrammar_reasoning,
                 )
                 tool_call_constraint_covers_answer = tool_call_constraint is not None
-                # Without the combined grammar the JSON format holds the whole
-                # output, so markers in it are quoted text as in a JSON answer.
+                # Without the combined grammar, markers in the JSON are quoted text.
                 is_kimi_json_answer = isinstance(parser.detector, KimiK3Detector) and (
                     tool_call_constraint_covers_answer
                     or (
@@ -2506,9 +2499,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
                 # The kimi_k3 reasoning parser then hands over a framed answer.
                 request._response_parser_json_answer_channel = is_kimi_json_answer
-                # Unseparated reasoning reaches the tool parser as it does without a
-                # reasoning parser, so its closer drops it on answer turns; only the
-                # kimi_k3 reasoning parser also ends it at a Kimi channel marker.
+                # Unseparated reasoning ends at its parser's closer; only kimi_k3
+                # also ends it at a Kimi channel marker.
                 kimi_reasoning = self.reasoning_parser in (None, "", "kimi_k3")
                 if kimi_reasoning:
                     thinking_end = THINK_CLOSE
@@ -2527,15 +2519,13 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
                 if is_kimi_json_answer and not kimi_reasoning:
                     request._response_parser_unconstrained_thinking = False
-                # A separating reasoning parser or thinking_end hands over the text
-                # after the thinking, where the answer grammar starts.
+                # The answer grammar starts after separated or thinking_end text.
                 request._response_parser_answer_after_thinking = (
                     thinking_mode
                     and not (self.reasoning_parser and request.separate_reasoning)
                     and not request._response_parser_thinking_end
                 )
-                # The server's strict level must not cost a GLM request the JSON
-                # answer it gets without it; only the client's own strict does.
+                # Only the client's strict, not the server level, drops the answer.
                 glm_json_answer = (
                     isinstance(parser.detector, Glm47MoeDetector)
                     and answer_json_schema is not None
@@ -2572,10 +2562,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 required_parsed_natively = parser.detector.parses_required_natively()
                 if isinstance(parser.detector, ResponseTemplateToolDetector):
                     template_tool_parser = parser
-                # A JSON answer format holds the whole output, alone or with the
-                # calls, so the closer can only be quoted text in the JSON. A
-                # forced call replaces a format the renderer states (see
-                # to_sampling_params), so the closer ends the turn again.
+                # Under a JSON answer the closer can only be quoted text; a forced
+                # call replaces the format (see to_sampling_params), so it ends the turn.
                 forced_call_replaces_format = (
                     tool_call_constraint is not None
                     and tool_call_constraint[0] != "full_assistant_ebnf"

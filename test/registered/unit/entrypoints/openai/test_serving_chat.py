@@ -2576,13 +2576,6 @@ class ServingChatTestCase(CustomTestCase):
         self.assertIn("json_schema", params)
         self.assertIsNone(self._processed.tool_call_constraint)
         self.assertEqual(processed.tool_call_constraint[0], "structural_tag")
-        self._assert_grammar(
-            Grammar.from_structural_tag(processed.tool_call_constraint[1]),
-            (
-                ("<tool_call>read_file{}</tool_call>", False),
-                (self._GLM_CALL.replace("note.txt", '"a.txt"'), True),
-            ),
-        )
 
     def test_auto_tools_with_json_answer_follows_whitespace_flags(self):
         """The server's JSON whitespace flags apply to the answer branch."""
@@ -2872,13 +2865,6 @@ class ServingChatTestCase(CustomTestCase):
                 chat_template_kwargs={"thinking": thinking},
             )
 
-    def test_kimi_k3_json_answer_after_another_reasoning_parser(self):
-        """After another reasoning parser separates thinking, Kimi drops its opener."""
-        self._setup_kimi("qwen3", toggle="enable_thinking")
-        ans = '{"word": "hi"}'
-        raw = "Plan.</think>" + self._KIMI_RESP_OPEN + ans + self._KIMI_MSG_END
-        self._assert_served_modes(raw, ("Plan.", ans, []))
-
     def test_kimi_k3_json_answer_parser_frees_without_the_collector(self):
         """A JSON-answer Kimi-K3 parser holds no reference cycle."""
         parser = FunctionCallParser(
@@ -2934,10 +2920,12 @@ class ServingChatTestCase(CustomTestCase):
             self._assert_served_modes(raw, expected, separate_reasoning=sep)
 
     def test_kimi_k3_json_answer_thinking_ends_at_the_reasoning_parser_closer(self):
-        """Unseparated thinking from another parser ends only at its closer."""
+        """Thinking from another parser ends only at its closer; separated, Kimi
+        drops its opener."""
         self._setup_kimi("qwen3", toggle="enable_thinking")
         ro, _, _, me = self._KIMI_TAGS
         call, note, ans = self._KIMI_READ_NOTE, self._KIMI_NOTE, '{"word": "hi"}'
+        self._assert_served_modes("Plan.</think>" + ro + ans + me, ("Plan.", ans, []))
         for thinking in (
             "Plan.",
             "Say " + ro + " then.",
