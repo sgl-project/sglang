@@ -15,6 +15,7 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
     silu_and_mul,
 )
 from sglang.srt.live_update.cuda_graph import driver  # noqa: E402
+from sglang.srt.live_update.cuda_graph.cost import GraphCosts  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     canary,
     probe,
@@ -22,6 +23,7 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     verify_op_swap,
     verify_swap,
 )
+from sglang.srt.live_update.cuda_graph.rank import GraphStep  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     EditKind,
@@ -111,6 +113,33 @@ class TestCudaGraphUpdater(unittest.TestCase):
 
     def _entry(self):
         return next(e for e in self.reg.entries() if e.graph() is self.g)
+
+    def test_cost_veto_before_rank_agreement(self):
+        costs = GraphCosts()
+        local, peer = GraphStep(self.upd), GraphStep(self.upd)
+        args = dict(plan=PLAN, swaps=[self.gelu])
+        fixed = peer.decide(**args)
+        self.assertIs(fixed.action, GraphAction.PATCH)
+        self.assertEqual(local.decide(costs=costs, **args), fixed)
+        self.assertEqual(
+            costs.current.pool, (("decode", len(driver.nodes(self._entry().template))),)
+        )
+        for _ in range(3):
+            costs.record(costs.current, apply_ms=5, recapture_ms=1)
+        veto = local.decide(costs=costs, **args)
+        self.assertTrue(veto.release_graphs)
+        for step in (local, peer):
+            self.assertTrue(step.agree([veto, fixed]).release_graphs)
+            self.assertEqual(step.stage_rerun(PLAN), (Stage.GRAPHS,))
+        self.assertTrue(torch.equal(self._run(), self.base))
+        self.assertEqual(local.decide(**args), fixed)
+        self.assertEqual(local.stage_rerun(PLAN), ())
+        local.rebuild()
+        try:
+            self.assertTrue(torch.equal(self._run(), self.gelu_ref))
+        finally:
+            local.undo()
+        self.assertTrue(torch.equal(self._run(), self.base))
 
     def test_patch_swaps_kernel_and_undo_restores(self):
         self.assertTrue(self.gelu.launcher_unchanged)
@@ -340,6 +369,50 @@ class TestCudaGraphUpdater(unittest.TestCase):
         finally:
             self.upd.undo(receipt)
         self.assertTrue(torch.equal(self._run(), self.base))
+
+    def test_op_record_failure_invalidates_partial_and_stale_plans(self):
+        op = OpSwap(op="partial_act", pdl_safe=True)
+        valid, invalid = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+        x = torch.randn_like(self.h)
+        ref = silu_and_mul(x)
+        out = torch.empty_like(ref)
+        try:
+            with self.reg.scope("decode"), torch.cuda.graph(valid):
+                self.reg.record_op(op.op, silu_and_mul, x, out)
+            stale = self.upd.plan(plan=PLAN, op_swaps=[op])
+            self.assertIs(stale.action, GraphAction.PATCH)
+
+            # The kernel runs, but an opaque argument prevents recording its site.
+            def opaque(inp, dst, metadata):
+                silu_and_mul(inp, dst)
+
+            with self.reg.scope("decode"), torch.cuda.graph(invalid):
+                self.reg.record_op(op.op, opaque, x, out, object())
+            inv = self.upd.inventory(op_swaps=[op])
+            self.assertEqual(inv.op_sites, {op.op: 1})
+            self.assertIn(op.op, inv.op_errors)
+            self.assertIs(
+                self.upd.plan(plan=PLAN, op_swaps=[op]).action, GraphAction.RECAPTURE
+            )
+            with self.assertRaisesRegex(GraphUpdateRefused, op.op):
+                self.upd.apply(stale, op_impls={op.op: gelu_tanh_and_mul})
+            for graph in (valid, invalid):
+                out.zero_()
+                graph.replay()
+                self.assertTrue(torch.equal(out, ref))
+
+            valid.reset()
+            self.assertIs(
+                self.upd.plan(plan=PLAN, op_swaps=[op]).action, GraphAction.RECAPTURE
+            )
+            unused = OpSwap(op="never_called")
+            self.assertIs(
+                self.upd.plan(plan=PLAN, op_swaps=[unused]).action, GraphAction.KEEP
+            )
+        finally:
+            valid.reset()
+            invalid.reset()
+            self.reg.entries()
 
     def test_op_relaunch_patch_undo_and_alloc_guard(self):
         reg = get_registry()

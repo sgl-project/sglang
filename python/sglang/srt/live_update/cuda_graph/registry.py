@@ -17,6 +17,7 @@ import contextlib
 import functools
 import hashlib
 import logging
+import math
 import weakref
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Optional
@@ -41,6 +42,20 @@ class _Unfreezable(Exception):
     pass
 
 
+class _CudaBuf:
+    """Non-owning view. Reuse the type, never the per-view pointer description."""
+
+    __slots__ = ("__cuda_array_interface__",)
+
+    def __init__(self, ptr: int, nbytes: int):
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 3,
+        }
+
+
 @dataclass(frozen=True)
 class TensorMeta:
     """Non-owning description of a CUDA tensor captured into a graph.
@@ -63,16 +78,8 @@ class TensorMeta:
         max_elem = sum((s - 1) * st for s, st in zip(self.shape, self.stride) if s > 0)
         nbytes = (max_elem + 1) * self.dtype.itemsize
 
-        class _CudaBuf:
-            __cuda_array_interface__ = {
-                "shape": (nbytes,),
-                "typestr": "|u1",
-                "data": (self.ptr, False),
-                "version": 3,
-            }
-
         # Zero-copy non-owning uint8 view at ``self.ptr`` -> reinterpreted as ``self.dtype`` with exact strides.
-        raw = torch.as_tensor(_CudaBuf(), device=device)
+        raw = torch.as_tensor(_CudaBuf(self.ptr, nbytes), device=device)
         return raw.view(self.dtype).as_strided(self.shape, self.stride)
 
 
@@ -161,13 +168,31 @@ def stage_signature(site: OpSite, k: driver.KernelNode, args: driver.OwnedArgs) 
     return hashlib.sha256(repr(key).encode()).hexdigest()
 
 
+def region_signature(
+    args: tuple[TensorMeta, ...], outputs: tuple[TensorMeta, ...]
+) -> str:
+    """Check the frozen boundary, including sites which will not be relaunched."""
+    if not args or not outputs:
+        raise ValueError("empty region boundary")
+    spans = []
+    layout = []
+    for t in (*args, *outputs):
+        start = t.ptr
+        if not start:
+            raise ValueError("null region tensor")
+        end = start + math.prod(t.shape) * t.dtype.itemsize
+        if any(start < hi and end > lo for lo, hi in spans):
+            raise ValueError("aliasing region inputs or outputs")
+        spans.append((start, end))
+        layout.append((t.device_index, str(t.dtype), t.shape, t.stride, start % 16))
+    return repr((len(args), layout))
+
+
 def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
     """Freeze a static tensor region. No argument or return storage is retained."""
     outputs = result if isinstance(result, tuple) else (result,)
     if not args or not outputs:
         raise ValueError("empty region boundary")
-    spans = []
-    layout = []
     for t in (*args, *outputs):
         if not (
             isinstance(t, torch.Tensor)
@@ -180,26 +205,19 @@ def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
             and not t.is_neg()
         ):
             raise ValueError("expected nonempty contiguous CUDA tensors on one device")
-        start = t.data_ptr()
-        end = start + t.numel() * t.element_size()
-        if any(start < hi and end > lo for lo, hi in spans):
-            raise ValueError("aliasing region inputs or outputs")
-        spans.append((start, end))
-        layout.append(
-            (t.device.index, str(t.dtype), tuple(t.shape), t.stride(), start % 16)
-        )
+    inputs, out = _freeze_value(args), _freeze_value(outputs)
     return OpSite(
         op=name,
         nodes=nodes,
-        args=_freeze_value(args),
-        kwargs={"out": _freeze_value(outputs)},
-        region_signature=repr((len(args), layout)),
+        args=inputs,
+        kwargs={"out": out},
+        region_signature=region_signature(inputs, out),
     )
 
 
-def region_nodes(graph, nodes: tuple) -> tuple:
+def region_nodes(graph, nodes: tuple, *, incident=None) -> tuple:
     """Validate against the *finished* graph: later launches can add outgoing dependencies."""
-    ordered = driver.ordered_subgraph_nodes(graph, nodes)
+    ordered = driver.ordered_subgraph_nodes(graph, nodes, incident=incident)
     if not ordered:
         raise ValueError("empty region")
     for node in ordered:
@@ -496,6 +514,7 @@ class GraphRegistry:
         stage_errors = {}
         signatures = collections.defaultdict(list)
         errors = {}
+        op_errors = {}
         nodes, pdl = collections.Counter(), collections.Counter()
         op_sites, op_pdl = collections.Counter(), collections.Counter()
         entries = self.entries()
@@ -505,6 +524,8 @@ class GraphRegistry:
             except (ValueError, RuntimeError) as exc:
                 stage_errors[name] = str(exc)
         for e in entries if (names or ops or regions) else ():
+            if ops and e.record_errors:
+                op_errors.update({k: v for k, v in e.record_errors.items() if k in ops})
             if regions:
                 errors.update(
                     {k: v for k, v in e.record_errors.items() if k in regions}
@@ -552,6 +573,7 @@ class GraphRegistry:
             kernel_launches={k: tuple(v) for k, v in launches.items()},
             pdl_in_edges=dict(pdl),
             op_sites=dict(op_sites),
+            op_errors=op_errors,
             op_pdl_in_edges=dict(op_pdl),
             stage_signatures=stage_signatures,
             stage_errors=stage_errors,

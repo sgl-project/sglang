@@ -23,6 +23,7 @@ from sglang.srt.live_update.cuda_graph.registry import (
     get_registry,
     materialize_value,
     region_nodes,
+    region_signature,
     region_site,
     schedule_trace,
     stage_signature,
@@ -373,12 +374,12 @@ class CapturedNode:
 
 
 def _build_captured_chain(
-    op: str, graph, added: list, *, allow_collective: bool = False
+    op: str, graph, added: list, *, allow_collective: bool = False, incident=None
 ) -> list[CapturedNode]:
     if not added:
         raise GraphUpdateRefused(f"op {op}: new host launcher emitted no nodes")
     try:
-        ordered = driver.ordered_subgraph_nodes(graph, added)
+        ordered = driver.ordered_subgraph_nodes(graph, added, incident=incident)
     except ValueError as exc:
         raise GraphUpdateRefused(f"op {op}: {exc}") from exc
     chain: list[CapturedNode] = []
@@ -495,9 +496,10 @@ def capture_op_params(
                 for f, t, d in driver.edges(raw)
                 if driver.is_programmatic(d)
             }
-        for added in chunk_added:
+        incident = driver.chain_edges(raw, chunk_added)
+        for added, links in zip(chunk_added, incident, strict=True):
             chain = _build_captured_chain(
-                op, raw, added, allow_collective=allow_collective
+                op, raw, added, allow_collective=allow_collective, incident=links
             )
             if internal:
                 for prev, node in zip(chain, chain[1:]):
@@ -714,6 +716,107 @@ def _canonical_rows(outputs: tuple, group: tuple[int, ...]) -> tuple:
     return tuple(result)
 
 
+def _region_pointers(site: OpSite) -> tuple[int, ...]:
+    return tuple(t.ptr for t in (*site.args, *site.kwargs["out"]))
+
+
+def _bind_chain(template, site: OpSite) -> list[CapturedNode]:
+    pointers = _region_pointers(site)
+    base = site.kwargs["scratch"].ptr if "scratch" in site.kwargs else 0
+    result = []
+    for kernel, node, values in template:
+        args = driver.OwnedArgs.bind_template(values, pointers, scratch=base)
+        result.append(
+            CapturedNode(
+                kind="kernel",
+                params=driver.node_params(kernel, args),
+                args_buf=args,
+                src_node=kernel.node,
+                func=kernel.func,
+                name=node.name,
+                incoming_pdl=node.incoming_pdl,
+            )
+        )
+    return result
+
+
+def _launch_template(swap: RegionSwap, site: OpSite, chain: Sequence[CapturedNode]):
+    schemas = swap.template_chain or (swap.template_args,)
+    if len(chain) != len(schemas) or any(n.kind != "kernel" for n in chain):
+        raise GraphUpdateRefused("launch template kernel chain differs from schema")
+    pointers = _region_pointers(site)
+    base = site.kwargs["scratch"].ptr if swap.scratch_bytes else 0
+    bound = set()
+    try:
+        values = tuple(
+            node.args_buf.template(
+                schema,
+                pointers,
+                scratch=(base, base + swap.scratch_bytes),
+                chain_bound=bound,
+            )
+            for node, schema in zip(chain, schemas, strict=True)
+        )
+        if len(bound) != len(pointers):
+            raise ValueError("template does not bind all region tensors")
+    except ValueError as exc:
+        raise GraphUpdateRefused(f"region {site.op}: {exc}") from exc
+    template = tuple(
+        (driver.KernelNode(node.src_node, node.params), node, params)
+        for node, params in zip(chain, values, strict=True)
+    )
+    canonical = _bind_chain(template, site)
+    launch = region_launch(site, canonical)
+    # Bind the ABI *and* exact scalar bytes, in addition to the usual
+    # function, launch dimensions and tensor positions. No live addresses.
+    if swap.template_chain:
+        prefix = f"template:chain:{swap.scratch_bytes}:"
+        key = (
+            site.region_signature,
+            launch,
+            schemas,
+            values,
+            swap.preserve_internal_pdl,
+        )
+    else:
+        prefix = "template:"
+        key = (site.region_signature, launch, swap.template_args, values[0])
+    return prefix + hashlib.sha256(repr(key).encode()).hexdigest(), template, canonical
+
+
+def capture_region_templates(
+    swap: RegionSwap, new_fn: Callable, sites: Sequence[OpSite]
+) -> tuple[list[torch.cuda.CUDAGraph], list[list[CapturedNode]]]:
+    """Specialize once per verified signature for this apply only.
+
+    The caller has checked the live region boundaries and complete canary
+    coverage. No captured node, graph, module or tensor survives in a cache.
+    """
+    reps = {}
+    for site in sites:
+        try:
+            if site.region_signature != region_signature(site.args, site.kwargs["out"]):
+                raise ValueError("stale template boundary")
+        except ValueError as exc:
+            raise GraphUpdateRefused(f"region {site.op}: {exc}") from exc
+        reps.setdefault(site.region_signature, site)
+    keep, chains = capture_op_params(
+        new_fn,
+        list(reps.values()),
+        warmup=False,
+        preserve_internal_pdl=swap.preserve_internal_pdl,
+    )
+    templates = {}
+    for sig, chain in zip(reps, chains, strict=True):
+        fingerprint, template, _ = _launch_template(swap, reps[sig], chain)
+        if swap.verified[sig] != fingerprint:
+            raise GraphUpdateRefused(
+                f"region {swap.region}: launch template differs from canary"
+            )
+        templates[sig] = template
+    return keep, [_bind_chain(templates[s.region_signature], s) for s in sites]
+
+
 def verify_region_swap(
     swap: RegionSwap,
     reference: Callable,
@@ -735,6 +838,11 @@ def verify_region_swap(
     With ``scratch_bytes``, the launcher additionally receives a private uint8 ``scratch``
     tensor. Every replay must initialize the bytes it reads, regardless of previous contents.
 
+    ``template_args`` or ``template_chain`` explicitly declares a fixed launch recipe (see RegionSwap).
+    Do not use it with address-dependent dispatch, mutable state or hidden
+    buffers. At apply time only one representative per signature is relaunched;
+    all other sites receive the same verified recipe with their own pointers.
+
     ``private_target`` explicitly adopts a *different* operator version's semantics. Only for
     two trusted, preloaded, single-CUmodule builds with private dispatch and no registrations.
     Capture the old function for its graph and I/O layout, but require bit-exact replay against
@@ -743,6 +851,10 @@ def verify_region_swap(
     """
     if reason := swap.scratch_error():
         raise GraphUpdateRefused(reason)
+    if swap.templated and (
+        mutable_inputs or unordered_rows or private_target is not None
+    ):
+        raise GraphUpdateRefused("launch template requires a stateless exact canary")
     if swap.schedule_only:
         raise GraphUpdateRefused("use verify_schedule_swap for schedule changes")
     if swap.private_modules is not None or (
@@ -804,7 +916,10 @@ def verify_region_swap(
                         _private_module(k.func for k in _private_source(site)),
                         _private_module(n.func for n in chain),
                     )
-            fingerprint = region_launch(site, chain, modules)
+            if swap.templated:
+                fingerprint, _, chain = _launch_template(swap, site, chain)
+            else:
+                fingerprint = region_launch(site, chain, modules)
             driver.splice_chain(
                 raw, nodes, chain, pdl_safe=False, serialize_outputs=True
             )

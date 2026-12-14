@@ -13,7 +13,7 @@ import math
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
-from sglang.srt.live_update.cuda_graph.spec import Launch, LaunchOverride
+from sglang.srt.live_update.cuda_graph.spec import Launch, LaunchOverride, TemplateArg
 
 try:
     from cuda.bindings import driver as cu
@@ -72,8 +72,12 @@ def func_attr(func: int, name: str) -> int:
     )
 
 
+def node_count(graph) -> int:
+    return int(ok(cu.cuGraphGetNodes(graph, 0), "cuGraphGetNodes")[1])
+
+
 def nodes(graph) -> list:
-    n = ok(cu.cuGraphGetNodes(graph, 0), "cuGraphGetNodes")[1]
+    n = node_count(graph)
     return list(ok(cu.cuGraphGetNodes(graph, n), "cuGraphGetNodes")[0]) if n else []
 
 
@@ -149,8 +153,64 @@ def add_edge(graph, frm, to, data=None) -> None:
     )
 
 
+@dataclass(frozen=True)
+class ScratchOffset:
+    offset: int
+
+
+_FIELD_WIDTH = {
+    "u8": 1,
+    "u16": 2,
+    "u32": 4,
+    "pad32": 4,
+    "size": 8,
+    "null": 8,
+    "scratch": 8,
+}
+
+
+def _template_field(slot, raw, pointers, scratch, bound):
+    if type(slot) is int:
+        if not 0 <= slot < len(pointers) or raw != pointers[slot].to_bytes(8, "little"):
+            raise ValueError("template pointer mismatch")
+        bound.add(slot)
+        return slot
+    if slot == "scratch":
+        ptr = int.from_bytes(raw, "little")
+        if len(raw) != 8 or not scratch[0] <= ptr < scratch[1]:
+            raise ValueError("template pointer outside scratch")
+        return ScratchOffset(ptr - scratch[0])
+    if (
+        (slot == "scalar" and len(raw) in (1, 2, 4))
+        or (slot in ("u8", "u16", "u32") and len(raw) == _FIELD_WIDTH[slot])
+        or (slot == "pad32" and raw == bytes(4))
+        or (slot == "null" and raw == bytes(8))
+        or (
+            slot == "size"
+            and len(raw) == 8
+            and 0 < int.from_bytes(raw, "little") <= 0x7FFFFFFF
+        )
+    ):
+        return raw
+    raise ValueError("unexpected scalar, pointer or opaque template argument")
+
+
+def _bind_field(value, pointers, scratch):
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, int):
+        return pointers[value].to_bytes(8, "little")
+    if isinstance(value, ScratchOffset):
+        if not scratch:
+            raise ValueError("missing template scratch")
+        return (scratch + value.offset).to_bytes(8, "little")
+    return b"".join(_bind_field(v, pointers, scratch) for v in value)
+
+
 class OwnedArgs:
     """A kernelParams array that owns copies of a node's argument bytes."""
+
+    __slots__ = ("_bufs", "_ptrs")
 
     def __init__(self, k: KernelNode):
         layout = param_layout(k.func)
@@ -158,13 +218,83 @@ class OwnedArgs:
         if not kp or not layout:
             raise ValueError(f"{k.name}: only kernelParams-form nodes are supported")
         ptrs = (ctypes.c_void_p * len(layout)).from_address(kp)
-        self._bufs = [
-            ctypes.create_string_buffer(ctypes.string_at(ptrs[i], size), size)
-            for i, (_, size) in enumerate(layout)
-        ]
-        self._ptrs = (ctypes.c_void_p * len(self._bufs))(
-            *[ctypes.addressof(b) for b in self._bufs]
+        self._init_bytes(
+            tuple(ctypes.string_at(ptrs[i], size) for i, (_, size) in enumerate(layout))
         )
+
+    def _init_bytes(self, bufs: tuple[bytes, ...]) -> None:
+        # The driver reads the ABI size, not a C string. Hold the immutable
+        # byte copies directly; never index c_char_p (it would stop at NUL).
+        self._bufs = bufs
+        self._ptrs = (ctypes.c_char_p * len(bufs))(*bufs)
+
+    def template(
+        self,
+        schema: tuple[TemplateArg, ...],
+        pointers: tuple[int, ...],
+        *,
+        scratch: tuple[int, int] = (0, 0),
+        chain_bound: Optional[set[int]] = None,
+    ) -> tuple:
+        """Check a declared ABI. Never infer pointers by scanning for matching bits."""
+        if len(schema) != len(self._bufs):
+            raise ValueError("template argument count mismatch")
+        values = []
+        bound = set() if chain_bound is None else chain_bound
+        for slot, raw in zip(schema, self._bufs):
+            if not isinstance(slot, tuple):
+                values.append(_template_field(slot, raw, pointers, scratch, bound))
+                continue
+            fields, pos, alignment = [], 0, 1
+            for index, tag in enumerate(slot):
+                if tag == "align8":
+                    # Only an explicitly declared 4-byte ABI gap before an
+                    # 8-aligned field, or tail padding on an 8-aligned struct.
+                    nxt = slot[index + 1] if index + 1 < len(slot) else None
+                    align = (
+                        alignment
+                        if nxt is None
+                        else (8 if type(nxt) is int else _FIELD_WIDTH.get(nxt))
+                    )
+                    if pos % 8 != 4 or align != 8:
+                        raise ValueError("invalid template struct alignment gap")
+                    fields.append(bytes(4))
+                    pos += 4
+                    continue
+                width = 8 if type(tag) is int else _FIELD_WIDTH.get(tag)
+                if not width or pos % width or pos + width > len(raw):
+                    raise ValueError("invalid template struct field or alignment")
+                alignment = max(width, alignment)
+                if (
+                    pos % 8 == 0
+                    and pos + 8 <= len(raw)
+                    and type(tag) is not int
+                    and tag != "scratch"
+                ):
+                    word = int.from_bytes(raw[pos : pos + 8], "little")
+                    if word in pointers or scratch[0] <= word < scratch[1]:
+                        raise ValueError("undeclared struct pointer")
+                fields.append(
+                    _template_field(
+                        tag, raw[pos : pos + width], pointers, scratch, bound
+                    )
+                )
+                pos += width
+            if not fields or pos != len(raw):
+                raise ValueError("template does not cover entire struct")
+            values.append(tuple(fields))
+        if chain_bound is None and len(bound) != len(pointers):
+            raise ValueError("template does not bind all region tensors")
+        return tuple(values)
+
+    @classmethod
+    def bind_template(
+        cls, values: tuple, pointers: tuple[int, ...], *, scratch: int = 0
+    ) -> OwnedArgs:
+        """Create a separate pointer array for each site, sharing only immutable literals."""
+        args = cls.__new__(cls)
+        args._init_bytes(tuple(_bind_field(v, pointers, scratch) for v in values))
+        return args
 
     @property
     def address(self) -> int:
@@ -173,8 +303,7 @@ class OwnedArgs:
     def flat_arguments(self, slots: dict[int, int]) -> tuple:
         """Normalize direct tensor pointers, keeping the exact bytes of scalar arguments."""
         result = []
-        for buf in self._bufs:
-            raw = buf.raw
+        for raw in self._bufs:
             if len(raw) > 8:
                 raise ValueError("stage requires flat pointer/scalar arguments")
             slot = slots.get(int.from_bytes(raw, "little")) if len(raw) == 8 else None
@@ -189,8 +318,7 @@ class OwnedArgs:
         This is a consistency check for trusted out launchers, not inference of a kernel's read/write set.
         """
         matches = []
-        for i, buf in enumerate(self._bufs):
-            raw = buf.raw
+        for i, raw in enumerate(self._bufs):
             for j in range(0, len(raw) - 7, 8):
                 value = int.from_bytes(raw[j : j + 8], "little")
                 if value in slots:
@@ -204,7 +332,7 @@ class OwnedArgs:
     ) -> tuple:
         """Keep scalar and opaque argument bytes, masking only known tensor addresses."""
         bindings = self.bindings(slots, scratch=scratch)
-        raw = [bytearray(b.raw) for b in self._bufs]
+        raw = [bytearray(b) for b in self._bufs]
         for i, offset, _ in bindings:
             raw[i][offset : offset + 8] = bytes(8)
         return bindings, tuple(bytes(b) for b in raw)
@@ -465,7 +593,37 @@ def ordered_schedule(graph, subset) -> tuple:
     return tuple(by_id[i] for i in order), chain, list(internal.values())
 
 
-def ordered_subgraph_nodes(graph, subset) -> list:
+def _chain_owners(chains: Sequence) -> dict[int, int]:
+    owners = {}
+    for i, chain in enumerate(chains):
+        for node in chain:
+            key = int(node)
+            if key in owners:
+                raise ValueError("overlapping node chains")
+            owners[key] = i
+    return owners
+
+
+def chain_edges(graph, chains: Sequence) -> list:
+    """Partition a single edge snapshot for disjoint chains on an immutable graph.
+
+    Include an inter-chain edge at both endpoints. Singletons do not need an
+    edge list for ordered_subgraph_nodes.
+    """
+    if not any(len(c) > 1 for c in chains):
+        return [()] * len(chains)
+    owners = _chain_owners(chains)
+    groups = [[] for _ in chains]
+    for edge in edges(graph):
+        src, dst = owners.get(int(edge[0])), owners.get(int(edge[1]))
+        if src is not None:
+            groups[src].append(edge)
+        if dst is not None and dst != src:
+            groups[dst].append(edge)
+    return groups
+
+
+def ordered_subgraph_nodes(graph, subset, *, incident=None) -> list:
     """Order ``subset`` of nodes in ``graph`` as a single-entry, single-exit linear chain of kernel/memset nodes.
 
     Raises ``ValueError`` if any node is neither kernel nor memset, if internal edges are not a single chain,
@@ -485,7 +643,7 @@ def ordered_subgraph_nodes(graph, subset) -> list:
     has_in: set[int] = set()
     ext_in: set[int] = set()
     ext_out: set[int] = set()
-    for f, t, _ in edges(graph):
+    for f, t, _ in edges(graph) if incident is None else incident:
         fi, ti = int(f), int(t)
         f_in, t_in = fi in by_id, ti in by_id
         if f_in and t_in:
@@ -526,31 +684,63 @@ def splice_chain(
     Each item in ``new_specs`` must expose ``.kind`` (``"kernel"`` or ``"memset"``), ``.params``, and (for
     kernels) ``.src_node``. Returns the newly created ``CUgraphNode`` handles in launch order.
     """
-    if not old_nodes or not new_specs:
+    return splice_chains(
+        graph,
+        [(old_nodes, new_specs)],
+        pdl_safe=pdl_safe,
+        serialize_outputs=serialize_outputs,
+    )[0]
+
+
+def splice_chains(
+    graph, replacements: Sequence, *, pdl_safe: bool, serialize_outputs: bool
+) -> list[list]:
+    """Splice disjoint, already ordered chains on a private graph in one edge pass.
+
+    Resolve both ends before deleting any nodes: adjacent replacements share
+    a boundary edge and CUDA may recycle a deleted node's handle immediately.
+    """
+    if not replacements:
+        return []
+    if any(not old or not new for old, new in replacements):
         raise ValueError("cannot splice an empty chain")
-    old_ids = {int(n) for n in old_nodes}
-    entry_id, exit_id = int(old_nodes[0]), int(old_nodes[-1])
-    in_edges: list[tuple] = []
-    out_edges: list[tuple] = []
+    owners = _chain_owners([old for old, _ in replacements])
+    boundary = []
     for f, t, d in edges(graph):
         fi, ti = int(f), int(t)
-        f_in, t_in = fi in old_ids, ti in old_ids
-        if f_in and t_in:
+        src, dst = owners.get(fi), owners.get(ti)
+        if src == dst:  # internal to one chain, or unrelated to all of them
             continue
-        if t_in:
-            if ti != entry_id:
-                raise ValueError(
-                    "cannot splice chain with external edge into interior node"
-                )
-            in_edges.append((f, d))
-        elif f_in:
-            if fi != exit_id:
-                raise ValueError(
-                    "cannot splice chain with external edge out of interior node"
-                )
-            out_edges.append((t, d))
-    for n in old_nodes:
-        destroy_node(n)
+        if dst is not None and ti != int(replacements[dst][0][0]):
+            raise ValueError(
+                "cannot splice chain with external edge into interior node"
+            )
+        if src is not None and fi != int(replacements[src][0][-1]):
+            raise ValueError(
+                "cannot splice chain with external edge out of interior node"
+            )
+        if d is not None and is_programmatic(d):
+            if (
+                dst is not None
+                and (not pdl_safe or replacements[dst][1][0].kind != "kernel")
+            ) or (
+                src is not None
+                and (serialize_outputs or replacements[src][1][-1].kind != "kernel")
+            ):
+                d = None
+        boundary.append((src, dst, f, t, d))
+    for old, _ in replacements:
+        for n in old:
+            destroy_node(n)
+    chains = [_add_chain(graph, specs) for _, specs in replacements]
+    for src, dst, f, t, data in boundary:
+        pred = f if src is None else chains[src][-1]
+        succ = t if dst is None else chains[dst][0]
+        add_edge(graph, pred, succ, data)
+    return chains
+
+
+def _add_chain(graph, new_specs: Sequence) -> list:
     created: list = []
     for i, spec in enumerate(new_specs):
         pdl = getattr(spec, "incoming_pdl", None)
@@ -570,30 +760,6 @@ def splice_chain(
         else:
             raise ValueError(f"unsupported spliced node kind: {spec.kind}")
         created.append(n)
-    first_is_kernel = new_specs[0].kind == "kernel"
-    last_is_kernel = new_specs[-1].kind == "kernel"
-    for pred, d in in_edges:
-        use_d = (
-            None
-            if (
-                d is not None
-                and is_programmatic(d)
-                and (not pdl_safe or not first_is_kernel)
-            )
-            else d
-        )
-        add_edge(graph, pred, created[0], use_d)
-    for succ, d in out_edges:
-        use_d = (
-            None
-            if (
-                d is not None
-                and is_programmatic(d)
-                and (serialize_outputs or not last_is_kernel)
-            )
-            else d
-        )
-        add_edge(graph, created[-1], succ, use_d)
     return created
 
 

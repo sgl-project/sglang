@@ -270,6 +270,10 @@ class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
         return None
 
 
+# A tuple describes all fields of one by-value CUDA argument in ABI byte order.
+TemplateArg = int | str | tuple[int | str, ...]
+
+
 class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     """Replace a recorded tensor function by an allocation-free out launcher.
 
@@ -294,8 +298,37 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     # Rank-local source and target CUmodules of an isolated, preloaded operator.
     # Only the explicit target-eager canary can issue matching fingerprints.
     private_modules: Optional[tuple[int, int]] = None
+    # Opt in ONLY for a stateless, single-kernel launcher whose dispatch,
+    # attributes and literals depend solely on the recorded I/O signature.
+    # One entry per CUDA parameter: tensor index in (*inputs, *outputs),
+    # "scalar" (1/2/4 bytes), "size" (positive int32-range value stored in
+    # 8 bytes) or "null" (8 zero bytes). Empty means relaunch every site.
+    template_args: tuple[int | str, ...] = ()
+    # Same static dispatch contract, one schema per kernel. A "scratch"
+    # pointer is relative to the private per-site workspace; the offset
+    # must match the canary. Struct fields require explicit widths ("u8",
+    # "u16", "u32", "size", "null", "pad32" for four zero bytes), or
+    # tensor/scratch slots. "align8" canonicalizes four bytes of declared
+    # compiler padding to zero before the canary and before every replay.
+    # No implicit padding, inferred pointers, mutable state or opaque tails.
+    template_chain: tuple[tuple[TemplateArg, ...], ...] = ()
+
+    @property
+    def templated(self) -> bool:
+        return bool(self.template_args or self.template_chain)
 
     def scratch_error(self) -> Optional[str]:
+        if self.template_chain and (
+            self.template_args or self.schedule_only or self.private_modules is not None
+        ):
+            return "chain template requires a single explicit mode"
+        if self.template_args and (
+            self.scratch_bytes
+            or self.schedule_only
+            or self.preserve_internal_pdl
+            or self.private_modules is not None
+        ):
+            return "launch template requires a plain stateless region"
         if self.scratch_bytes < 0 or self.scratch_bytes % 256:
             return "region scratch size must be a nonnegative multiple of 256"
         if self.scratch_bytes and self.schedule_only:
@@ -332,6 +365,14 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
             private_prefix = f"private:{src}:{dst}:"
         for s in signatures:
             fingerprint = self.verified[s]
+            if fingerprint.startswith("template:") != self.templated:
+                return "launch template mode differs from canary"
+            if self.template_chain:
+                if not fingerprint.startswith(f"template:chain:{self.scratch_bytes}:"):
+                    return "chain template or scratch size differs from canary"
+                continue
+            if fingerprint.startswith("template:chain:"):
+                return "missing template chain"
             if private_prefix is not None:
                 if not fingerprint.startswith(private_prefix):
                     return "private operator modules differ from canary"
@@ -376,6 +417,8 @@ class GraphInventory(msgspec.Struct, frozen=True, kw_only=True):
     pdl_in_edges: dict[str, int] = {}
     # Recorded op id -> sites across all registered graphs, for the ops asked about.
     op_sites: dict[str, int] = {}
+    # A failed call is missing from op_sites even when other calls were recorded.
+    op_errors: dict[str, str] = {}
     # Recorded op id -> programmatic (PDL) in-edges of those sites.
     op_pdl_in_edges: dict[str, int] = {}
     stage_signatures: dict[str, tuple[str, ...]] = {}

@@ -1,9 +1,15 @@
 """The rule that picks what captured CUDA graphs need after a live update."""
 
+import ctypes
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import msgspec
 
+from sglang.srt.live_update.cuda_graph import driver
+from sglang.srt.live_update.cuda_graph.cost import GraphCosts
 from sglang.srt.live_update.cuda_graph.planner import plan_graph_update
 from sglang.srt.live_update.cuda_graph.spec import (
     EditKind,
@@ -54,6 +60,325 @@ def _swap(**kw) -> KernelSwap:
     return KernelSwap(
         old=SILU, new=GELU, **({"launcher_unchanged": True, "pdl_safe": True} | kw)
     )
+
+
+class TestTemplateArgs(CustomTestCase):
+    def test_normalize_only_declared_alignment_gaps(self):
+        raw = (91).to_bytes(8, "little") + b"\x03\x00\x00\x00" + b"fake"
+        args = driver.OwnedArgs.bind_template((raw,), ())
+        values = args.template(((0, "u32", "align8"),), (91,))
+        rebound = driver.OwnedArgs.bind_template(values, (92,))
+        ptr = ctypes.c_void_p.from_address(rebound.address).value
+        self.assertEqual(
+            ctypes.string_at(ptr, 16), (92).to_bytes(8, "little") + raw[8:12] + bytes(4)
+        )
+        for fields in (
+            (0, "align8", "u32"),
+            (0, "u32", "pad32"),
+            ("u32", "u32", "u32", "u32"),
+        ):
+            with self.assertRaises(ValueError):
+                args.template((fields,), (91,))
+
+    def test_struct_and_scratch_are_relocated_without_copying_old_addresses(self):
+        words = (0x3000000000, 0x5000000010)
+        raw = (
+            b"".join(p.to_bytes(8, "little") for p in words)
+            + b"\x10\x00\x04\x00"
+            + bytes(4)
+        )
+        original = driver.OwnedArgs.bind_template((raw,), ())
+        schema = ((0, "scratch", "u32", "pad32"),)
+        bound = set()
+        args = original.template(
+            schema,
+            (words[0],),
+            scratch=(words[1] - 16, words[1] + 16),
+            chain_bound=bound,
+        )
+        self.assertEqual(bound, {0})
+        copy = driver.OwnedArgs.bind_template(args, (101,), scratch=1024)
+        ptr = ctypes.c_void_p.from_address(copy.address).value
+        self.assertEqual(
+            ctypes.string_at(ptr, len(raw)),
+            (101).to_bytes(8, "little") + (1040).to_bytes(8, "little") + raw[16:],
+        )
+        for bad in (
+            (0, "scratch", "u32"),
+            (0, "scratch", "size", "u32"),
+            (0, "scratch", "pad32", "u32"),
+            ("u32", 0, "u32", "u32", "u32"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                original.template(
+                    (bad,), (words[0],), scratch=(words[1], words[1] + 16)
+                )
+        with self.assertRaisesRegex(ValueError, "outside scratch"):
+            original.template(schema, (words[0],), scratch=(words[1] - 16, words[1]))
+
+    def test_chain_template_roundtrip_rejects_mixed_contracts(self):
+        s = RegionSwap(
+            region="r",
+            scratch_bytes=512,
+            template_chain=((0, "scratch"), (("scratch", 1, "u32", "pad32"),)),
+            verified={"a": "template:chain:512:ok"},
+        )
+        self.assertEqual(
+            s, msgspec.json.decode(msgspec.json.encode(s), type=RegionSwap)
+        )
+        self.assertIsNone(s.refusal(["a"]))
+        for changes in (
+            dict(scratch_bytes=256),
+            dict(template_args=(0, 1)),
+            dict(private_modules=(1, 2)),
+            dict(schedule_only=True),
+            dict(template_chain=()),
+        ):
+            self.assertIsNotNone(msgspec.structs.replace(s, **changes).refusal(["a"]))
+
+    def test_owned_bytes_and_independent_rebinding(self):
+        # NULs are significant, even inside a scalar. Invalidate every
+        # source argument after copying, just as a driver SetParams may do.
+        ptrs = (0x1010000000, 0x2200000010)
+        literal = b"\x00\xcc\x00\xff"
+        raw = (
+            ptrs[1].to_bytes(8, "little"),
+            literal,
+            ptrs[0].to_bytes(8, "little"),
+            bytes(8),
+        )
+        buffers = [ctypes.create_string_buffer(b) for b in raw]
+        table = (ctypes.c_void_p * len(raw))(*(ctypes.addressof(b) for b in buffers))
+        k = SimpleNamespace(
+            func=1, params=SimpleNamespace(kernelParams=ctypes.addressof(table))
+        )
+        with patch.object(
+            driver, "param_layout", return_value=tuple((0, len(b)) for b in raw)
+        ):
+            owned = driver.OwnedArgs(k)
+        for buf in buffers:
+            ctypes.memset(ctypes.addressof(buf), 0, len(buf))
+
+        def read(args):
+            slots = (ctypes.c_void_p * len(raw)).from_address(args.address)
+            return tuple(ctypes.string_at(p, len(b)) for p, b in zip(slots, raw))
+
+        self.assertEqual(read(owned), raw)
+        values = owned.template((1, "scalar", 0, "null"), ptrs)
+        rebound = [
+            driver.OwnedArgs.bind_template(values, (a, b))
+            for a, b in ((31, 32), (41, 42))
+        ]
+        del owned
+        for i, args in enumerate(rebound):
+            self.assertEqual(
+                read(args),
+                (
+                    (32 + i * 10).to_bytes(8, "little"),
+                    literal,
+                    (31 + i * 10).to_bytes(8, "little"),
+                    bytes(8),
+                ),
+            )
+
+    def test_unknown_pointer_or_opaque_template_is_not_a_scalar(self):
+        args = driver.OwnedArgs.bind_template((0, 1, 2), (17, 29, 0x7F0000000000))
+        for schema in (
+            (0, 1),
+            (0, 1, "scalar"),
+            (0, 1, "null"),
+            (0, 1, "size"),
+            (1, 0, 2),
+            (0, 1, -1),
+        ):
+            with self.subTest(schema=schema), self.assertRaises(ValueError):
+                args.template(schema, (17, 29))
+        opaque = driver.OwnedArgs.bind_template((0, bytes(16)), (17,))
+        with self.assertRaises(ValueError):
+            opaque.template((0, "scalar"), (17,))
+        with self.assertRaises(ValueError):
+            args.template((0, 1, 2), (17, 29, 0x7F0000000000, 53))
+
+    def test_template_mode_must_match_canary(self):
+        s = RegionSwap(
+            region="x", template_args=(0, 1, "null"), verified={"a": "template:ok"}
+        )
+        self.assertIsNone(s.refusal(["a"]))
+        self.assertEqual(
+            s, msgspec.json.decode(msgspec.json.encode(s), type=RegionSwap)
+        )
+        for updates in (
+            dict(template_args=()),
+            dict(verified={"a": "plain"}),
+            dict(scratch_bytes=256),
+            dict(schedule_only=True),
+            dict(preserve_internal_pdl=True),
+            dict(private_modules=(1, 2)),
+        ):
+            with self.subTest(updates=updates):
+                self.assertIsNotNone(
+                    msgspec.structs.replace(s, **updates).refusal(["a"])
+                )
+
+
+class TestGraphSplice(CustomTestCase):
+    def test_batch_reconnects_both_ends_once(self):
+        pdl = SimpleNamespace(type=1)
+        spec = SimpleNamespace(kind="kernel")
+        links = [(0, 1, None), (1, 2, None), (2, 3, pdl), (3, 4, pdl), (5, 6, None)]
+        edits = [([3], [spec]), ([1, 2], [spec])]
+        # Return recycled handles in reverse graph order.
+        for serialize in (False, True):
+            reconnected = []
+            with (
+                patch.object(driver, "edges", return_value=links) as scan,
+                patch.object(driver, "destroy_node"),
+                patch.object(driver, "_add_chain", side_effect=[[1], [3]]),
+                patch.object(
+                    driver, "add_edge", lambda _, *args: reconnected.append(args)
+                ),
+            ):
+                result = driver.splice_chains(
+                    None, edits, pdl_safe=True, serialize_outputs=serialize
+                )
+                self.assertEqual(result, [[1], [3]])
+                scan.assert_called_once()
+            data = None if serialize else pdl
+            self.assertEqual(reconnected, [(0, 3, None), (3, 1, data), (1, 4, data)])
+
+    def test_bad_boundaries_fail_before_deleting_nodes(self):
+        for a, b, error in ((1, 3, "out of interior"), (0, 2, "into interior")):
+            with (
+                patch.object(driver, "edges", return_value=[(a, b, None)]),
+                patch.object(driver, "destroy_node") as delete,
+            ):
+                with self.assertRaisesRegex(ValueError, error):
+                    driver.splice_chains(
+                        None,
+                        [([1, 2], [1]), ([3], [2])],
+                        pdl_safe=False,
+                        serialize_outputs=True,
+                    )
+                delete.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            driver.splice_chains(
+                None,
+                [([1, 2], [1]), ([2], [2])],
+                pdl_safe=False,
+                serialize_outputs=True,
+            )
+
+
+class TestGraphCosts(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.costs = GraphCosts()
+        self.plan = _kernel_plan()
+        self.patch = plan_graph_update(
+            plan=self.plan, inventory=INVENTORY, swaps=[_swap()], compact=True
+        )
+        self.pool = (("decode", 120),) * 4
+        self.assertIs(self.choose(), self.patch)
+        self.key = self.costs.current
+        self.assertEqual(self.key.targets, (("kernel", SILU.name, 112),))
+
+    def choose(self, gp=None, inv=INVENTORY):
+        return self.costs.choose(self.plan, gp or self.patch, inv, lambda: self.pool)
+
+    def record(self, *times):
+        for hot, cold in times:
+            self.costs.record(self.key, apply_ms=hot, recapture_ms=cold)
+
+    def test_paired_median_and_clean_veto(self):
+        self.record((10, 5), (100, 60))
+        self.assertIs(self.choose(), self.patch)
+        self.record((1, 1000))
+        gp = self.choose()
+        self.assertTrue(gp.release_graphs)
+        self.assertIn("0.600", gp.reasons[0])
+        self.assertEqual(
+            gp, GraphPlan(action=GraphAction.RECAPTURE, reasons=gp.reasons)
+        )
+        self.assertEqual(self.costs.current, self.key)
+
+    def test_margin_and_sliding_window(self):
+        self.record(*[(10, 9)] * 7)
+        self.assertIs(self.choose(), self.patch)
+        self.record(*[(10, 8)] * 4)
+        self.assertTrue(self.choose().release_graphs)
+        self.record(*[(10, 11)] * 4)
+        self.assertIs(self.choose(), self.patch)
+
+    def test_only_comparable_samples_match(self):
+        self.record(*[(10, 1)] * 3)
+        self.assertTrue(self.choose().release_graphs)
+        for change in (
+            dict(compact=False),
+            dict(action=GraphAction.REINSTANTIATE),
+            dict(swaps=[msgspec.structs.replace(_swap(), new=SILU)]),
+        ):
+            gp = msgspec.structs.replace(self.patch, **change)
+            self.assertIs(self.choose(gp), gp)
+        inv = msgspec.structs.replace(INVENTORY, kernel_nodes={SILU.name: 111})
+        self.assertIs(self.choose(inv=inv), self.patch)
+        for pool in [(("decode", 121),) * 4, (("prefill", 120),) * 4, ()]:
+            self.pool = pool
+            self.assertIs(self.choose(), self.patch)
+        self.assertIsNone(self.costs.current)
+
+    def test_skip_ineligible_without_querying_graphs(self):
+        self.record(*[(10, 1)] * 3)
+        for gp in (
+            plan_graph_update(
+                plan=self.plan, inventory=GraphInventory(), swaps=[_swap()]
+            ),
+            plan_graph_update(plan=self.plan, inventory=INVENTORY, swaps=None),
+            plan_graph_update(
+                plan=self.plan,
+                inventory=INVENTORY,
+                swaps=[_swap()],
+                edits=[TopologyEdit(kind=EditKind.DUPLICATE, kernel=SILU)],
+            ),
+        ):
+            self.assertIs(self.costs.choose(self.plan, gp, INVENTORY, self.fail), gp)
+            self.assertIsNone(self.costs.current)
+        no_graphs = msgspec.structs.replace(self.plan, rerun=())
+        self.assertIs(
+            self.costs.choose(no_graphs, self.patch, INVENTORY, self.fail), self.patch
+        )
+
+    def test_region_and_op_site_counts(self):
+        inv = GraphInventory(
+            graphs=4, op_sites={"a": 9}, region_signatures={"a": ("x", "x", "z")}
+        )
+        region = RegionSwap(
+            region="a",
+            verified={"x": "1", "z": "2"},
+            covered_kernel_paths=self.plan.kernel_paths,
+        )
+        gp = plan_graph_update(plan=self.plan, inventory=inv, region_swaps=[region])
+        self.assertIs(self.choose(gp, inv), gp)
+        self.key = self.costs.current
+        self.assertEqual(self.key.targets[0][2], 3)
+        self.record(*[(10, 1)] * 3)
+        self.assertTrue(self.choose(gp, inv).release_graphs)
+        op = plan_graph_update(plan=self.plan, inventory=inv, op_swaps=[OpSwap(op="a")])
+        self.assertIs(self.choose(op, inv), op)
+        self.assertEqual(self.costs.current.targets, (("op", "a", 9),))
+
+    def test_invalid_and_evicted_samples(self):
+        for bad in (0, -1, float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                self.record((1, bad))
+            with self.assertRaises(ValueError):
+                self.record((bad, 1))
+        with self.assertRaises(TypeError):
+            self.costs.record(None, apply_ms=1, recapture_ms=1)
+        self.record(*[(10, 1)] * 3)
+        for i in range(128):
+            other = replace(self.key, paths=(str(i),))
+            self.costs.record(other, apply_ms=10, recapture_ms=1)
+        self.assertIs(self.choose(), self.patch)
 
 
 class TestCudaGraphPlan(CustomTestCase):
@@ -546,6 +871,31 @@ class TestCudaGraphPlan(CustomTestCase):
             plan=_kernel_plan(), inventory=inventory, swaps=[_swap()]
         )
         self.assertIs(gp.action, GraphAction.RECAPTURE)
+
+    def test_recording_error_disqualifies_all_sites_of_only_that_op(self):
+        bad, good = OpSwap(op="bad"), OpSwap(op="good")
+        for sites in ({"good": 1}, {"good": 1, "bad": 2}):
+            inv = GraphInventory(
+                graphs=2,
+                op_sites=sites,
+                op_errors={"bad": "unsupported call arguments"},
+            )
+            for swaps in ([bad], [good, bad]):
+                with self.subTest(sites=sites, swaps=swaps):
+                    gp = plan_graph_update(
+                        plan=_kernel_plan(), inventory=inv, op_swaps=swaps
+                    )
+                    self.assertIs(gp.action, GraphAction.RECAPTURE)
+                    self.assertIn("op bad: unsupported call arguments", gp.reasons)
+                    self.assertFalse(gp.op_swaps)
+            for swap, expected in (
+                (good, GraphAction.PATCH),
+                (OpSwap(op="unused"), GraphAction.KEEP),
+            ):
+                gp = plan_graph_update(
+                    plan=_kernel_plan(), inventory=inv, op_swaps=[swap]
+                )
+                self.assertIs(gp.action, expected)
 
     def test_op_swap_patch_pdl_and_wrapper_exemption(self):
         wrapper = "python/sglang/jit_kernel/norm.py:rmsnorm"

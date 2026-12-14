@@ -198,6 +198,11 @@ def plan_graph_update(
                     )
                 )
     for op_swap in op_swaps:
+        # Neither zero nor a nonzero site count proves coverage after a recording failure.
+        if op_swap.op in inventory.op_errors:
+            reason = inventory.op_errors[op_swap.op]
+            votes.append((GraphAction.RECAPTURE, f"op {op_swap.op}: {reason}"))
+            continue
         n = inventory.op_sites.get(op_swap.op, 0)
         if op_swap.stage_launches is not None:
             signatures = inventory.stage_signatures.get(op_swap.op, ())
