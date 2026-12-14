@@ -1,6 +1,6 @@
 import inspect
 import logging
-from typing import Dict, List, Literal, Optional, Set, Tuple, Type, Union
+from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple, Type, Union
 
 from sglang.srt.arg_groups.choices import removed_choice_message
 from sglang.srt.entrypoints.openai.protocol import (
@@ -23,9 +23,11 @@ from sglang.srt.function_call.deepseekv31_detector import DeepSeekV31Detector
 from sglang.srt.function_call.deepseekv32_detector import DeepSeekV32Detector
 from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
 from sglang.srt.function_call.dots_detector import DotsToolDetector
+from sglang.srt.function_call.ergo_detector import ErgoDetector
 from sglang.srt.function_call.ernie55_detector import Ernie5_5Detector
 from sglang.srt.function_call.gemma4_detector import Gemma4Detector
 from sglang.srt.function_call.gigachat3_detector import GigaChat3Detector
+from sglang.srt.function_call.gigachat4_detector import GigaChat4Detector
 from sglang.srt.function_call.gigachat35_detector import GigaChat35Detector
 from sglang.srt.function_call.glm4_moe_detector import (
     Glm4MoeDetector,
@@ -56,6 +58,7 @@ from sglang.srt.function_call.muse_glimmer_detector import MuseGlimmerDetector
 from sglang.srt.function_call.poolside_v1_detector import PoolsideV1Detector
 from sglang.srt.function_call.pythonic_detector import PythonicDetector
 from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
+from sglang.srt.function_call.qwen4_detector import Qwen4Detector
 from sglang.srt.function_call.qwen25_detector import Qwen25Detector
 from sglang.srt.function_call.spark25_detector import Spark25Detector
 from sglang.srt.function_call.step3_detector import Step3Detector
@@ -65,6 +68,7 @@ from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
 )
 from sglang.srt.function_call.xing4_0_detector import Xing4_0Detector
+from sglang.srt.function_call.zyphra_xml_detector import ZyphraXmlDetector
 from sglang.srt.parser.response_template import ResponseTemplateToolDetector
 
 logger = logging.getLogger(__name__)
@@ -75,7 +79,7 @@ class FunctionCallParser:
     Parser for function/tool calls in model outputs.
 
     This class handles both streaming and non-streaming parsing of function calls using a detector.
-    In streaming scenarios, each time new_text is received, it calls detector.parse_streaming_increment
+    In streaming scenarios, each time new_text is received, it calls detector.parse_streaming_segments
     and returns the resulting normal_text and calls to the upper layer (or SSE).
     """
 
@@ -93,6 +97,7 @@ class FunctionCallParser:
         "glm": Glm4MoeDetector,
         "glm47": Glm47MoeDetector,
         "flint": Glm47MoeDetector,
+        "ergo": ErgoDetector,
         "gpt-oss": GptOssDetector,
         "granite_toolcall_parser": GraniteToolCallDetector,
         "k2_horizon": K2V3Detector,
@@ -109,9 +114,11 @@ class FunctionCallParser:
         "pythonic": PythonicDetector,
         "qwen": Qwen25Detector,
         "qwen3_coder": Qwen3CoderDetector,
+        "qwen4": Qwen4Detector,
         "spark25": Spark25Detector,
         "step3": Step3Detector,
         "step3p5": Qwen3CoderDetector,
+        "step5": Qwen3CoderDetector,
         "xing4_0": Xing4_0Detector,
         "minimax-m2": MinimaxM2Detector,
         "minimax-m3": MinimaxM3Detector,
@@ -122,11 +129,13 @@ class FunctionCallParser:
         "hunyuan": HunyuanDetector,
         "gigachat3": GigaChat3Detector,
         "gigachat35": GigaChat35Detector,
+        "gigachat4": GigaChat4Detector,
         "gemma4": Gemma4Detector,
         "inkling": InklingDetector,
         "inkling2": Inkling2Detector,
         "iquest_q1": IQuestQ1Detector,
         "response_template": ResponseTemplateToolDetector,
+        "zyphra_xml": ZyphraXmlDetector,
     }
 
     def __init__(
@@ -231,9 +240,36 @@ class FunctionCallParser:
         else:
             return full_text, []
 
+    def parse_stream_segments(
+        self,
+        chunk_text: str,
+        *,
+        finished: bool = False,
+        finish_reason: Optional[dict] = None,
+        stop_token_ids: Optional[Sequence[int]] = None,
+    ) -> list[Tuple[str, list[ToolCallItem]]]:
+        """Parse a streamed chunk into (normal_text, calls) segments.
+
+        Each segment is sent text first, then calls; the segments are in
+        generation order.
+        """
+        if not self.tools and not self.detector.parses_without_tools():
+            return [(chunk_text, [])]
+        results = self.detector.parse_streaming_segments(chunk_text, self.tools)
+        if finished:
+            results.extend(self.detector.finish_streaming_segments(self.tools))
+            if finish_reason is not None:
+                self.raise_for_unparsed_call(
+                    finish_reason, stop_token_ids=stop_token_ids
+                )
+        return [(result.normal_text, result.calls) for result in results]
+
     def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
         """
         Streaming incremental parsing of chunks of text as they arrive.
+
+        parse_stream_segments merged into one pair, for callers that do not
+        depend on the order of text and calls.
 
         Args:
             chunk_text: The new chunk of text to parse
@@ -243,19 +279,11 @@ class FunctionCallParser:
             - The normal text that should be displayed to the user
             - A list of tool calls parsed from the chunk
         """
-        if not self.tools and not self.detector.parses_without_tools():
-            return chunk_text, []
-        final_normal_text = ""
-        final_calls = []
-
-        sp_result = self.detector.parse_streaming_increment(chunk_text, self.tools)
-        if sp_result.normal_text:
-            final_normal_text = sp_result.normal_text
-        if sp_result.calls:
-            final_calls.extend(sp_result.calls)
-            final_normal_text = sp_result.normal_text
-
-        return final_normal_text, final_calls
+        normal_text, calls = "", []
+        for text, segment_calls in self.parse_stream_segments(chunk_text):
+            normal_text += text
+            calls.extend(segment_calls)
+        return normal_text, calls
 
     def parse_stream_end(self) -> Tuple[str, list[ToolCallItem]]:
         """Flush detector state once the stream ends.
@@ -267,6 +295,32 @@ class FunctionCallParser:
             return "", []
         sp_result = self.detector.finish(self.tools)
         return sp_result.normal_text, sp_result.calls
+
+    def raise_for_unparsed_call(
+        self,
+        finish_reason: Optional[dict],
+        stop_token_ids: Optional[Sequence[int]] = None,
+    ) -> None:
+        """Raise the ToolCallParseError the detector recorded for a call it
+        dropped, when the model ended the turn itself.
+
+        A response cut by the token limit, an abort, a stop string, or a
+        caller stop token id may end inside a call; its finish reason already
+        says so.
+        """
+        error = getattr(self.detector, "parse_error", None)
+        if (
+            error is None
+            or not isinstance(finish_reason, dict)
+            or finish_reason.get("type") != "stop"
+        ):
+            return
+        matched = finish_reason.get("matched")
+        if isinstance(matched, str):
+            return
+        if stop_token_ids and isinstance(matched, int) and matched in stop_token_ids:
+            return
+        raise error
 
     def get_legacy_structural_tag(
         self, at_least_one: bool = False
@@ -337,6 +391,7 @@ class FunctionCallParser:
         tool_choice: Union[ToolChoice, Literal["auto", "required"]],
         parallel_tool_calls: bool = True,
         thinking_mode: bool = False,
+        allow_auto_structural_tag: bool = True,
     ) -> Optional[ToolCallConstraint]:
         """
         Returns the appropriate structure constraint for tool calls based on the tool_choice.
@@ -396,7 +451,11 @@ class FunctionCallParser:
                     ),
                 )
             # Highest priority: model-native structural_tag when available.
-            if tool_choice == "auto" and not should_constrain_auto:
+            if (
+                allow_auto_structural_tag
+                and tool_choice == "auto"
+                and not should_constrain_auto
+            ):
                 structural_tag = self.detector.get_auto_tool_call_structural_tag(
                     tools=self.tools,
                     thinking_mode=thinking_mode,
