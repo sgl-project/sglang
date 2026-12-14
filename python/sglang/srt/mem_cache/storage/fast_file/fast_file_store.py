@@ -260,7 +260,7 @@ class HiCacheFastFile(HiCacheFile):
     def _log_key(self, pool_name: str, key: str) -> str:
         if pool_name == PoolName.KV:
             return key
-        storage_key = super()._log_key(pool_name, key)
+        storage_key = f"{key}.{pool_name}"
         tag = self._sidecar_key_tags.get(pool_name)
         return f"{storage_key}.{tag}" if tag else storage_key
 
@@ -516,7 +516,11 @@ class HiCacheFastFile(HiCacheFile):
         self, key: str, suffixed: str, tensor_path: str, buffers: list[memoryview]
     ) -> tuple[bool, int]:
         value_bytes = sum(len(buffer) for buffer in buffers)
-        tmp_path = f"{tensor_path}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}"
+        # Keep the eviction namespace but omit the page key so the temporary
+        # filename stays shorter than a SHA-256 page name on long model names.
+        tmp_path = os.path.join(
+            self.file_path, f"{self.config_suffix}.bin.tmp.{uuid.uuid4().hex}"
+        )
         reserved = False
         fd = -1
         try:

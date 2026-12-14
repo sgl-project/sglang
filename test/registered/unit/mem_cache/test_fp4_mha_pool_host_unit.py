@@ -1,6 +1,7 @@
 """Unit tests for the FP4 token-scaled MHA host pool (fp4_e4m3_block16)."""
 
 import ctypes
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -12,7 +13,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     FP4MXBlock16KVCacheMethod,
     NVFP4KVCacheMethod,
 )
-from sglang.srt.managers.cache_controller import HiCacheController
+from sglang.srt.managers.cache_controller import HiCacheController, storage_model_name
 from sglang.srt.mem_cache.device_pool_info import (
     KVBufferLayout,
     KVBuffers,
@@ -20,7 +21,11 @@ from sglang.srt.mem_cache.device_pool_info import (
     KVScaleLayout,
     MHABufferInfo,
 )
-from sglang.srt.mem_cache.hicache_storage import HiCacheFile, PoolName
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
+    HiCacheStorageConfig,
+    PoolName,
+)
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
@@ -452,6 +457,37 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
 
         pool.get_raw_kv_buffer(2)
         self.assertEqual(waited, [0])
+
+    @mock.patch("os.getpid", new=lambda: 1234567)
+    def test_fast_file_direct_write_with_long_model_name(self):
+        """Temporary and final page names must fit a 255-byte filename limit."""
+        host = self._create_host(
+            _make_fp4_buffer_info(recipe="fp4_mx_block16"),
+            "page_first_direct",
+            io_backend="direct",
+        )
+        config = HiCacheStorageConfig(
+            tp_rank=0,
+            tp_size=1,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=False,
+            enable_storage_metrics=False,
+            is_page_first_layout=True,
+            model_name=storage_model_name("m" * 81, host, torch.float4_e2m1fn_x2),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            backend = HiCacheFastFile(config, file_path=directory)
+            try:
+                backend.register_mem_pool_host(host)
+                self.assertEqual(
+                    backend.batch_set_v1(["a" * 64], torch.arange(PAGE_SIZE)),
+                    [True],
+                )
+            finally:
+                backend.close()
 
     def test_storage_format_tag_includes_fp4_recipe(self):
         host_nv = self._create_host(_make_fp4_buffer_info(recipe="nvfp4"))

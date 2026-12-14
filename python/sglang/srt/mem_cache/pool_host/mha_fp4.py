@@ -418,7 +418,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                 host_pages_dev, device_pages_dev = self._device_scale_page_ids(
                     host_pages, device_pages
                 )
-                for src_ptrs, dst_ptrs, sf_bytes in (
+                scale_transfers = (
                     (
                         self.k_scale_device_ptrs,
                         self.k_scale_host_ptrs,
@@ -429,8 +429,9 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                         self.v_scale_host_ptrs,
                         self.v_sf_page_bytes,
                     ),
-                ):
-                    if self.can_use_scale_jit:
+                )
+                if self.can_use_scale_jit:
+                    for src_ptrs, dst_ptrs, sf_bytes in scale_transfers:
                         transfer_hicache_all_layer_mla(
                             ptr_dst=dst_ptrs,
                             indices_dst=host_pages_dev,
@@ -440,7 +441,8 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                             cache_dst_stride_bytes=sf_bytes,
                             element_size=sf_bytes,
                         )
-                    else:
+                else:
+                    for src_ptrs, dst_ptrs, sf_bytes in scale_transfers:
                         transfer_kv_all_layer_mla(
                             src_layers=src_ptrs,
                             dst_layers=dst_ptrs,
