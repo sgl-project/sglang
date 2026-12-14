@@ -3360,8 +3360,9 @@ def apply_fp8_linear_bmm_flashinfer(
     bias: Optional[torch.Tensor] = None,
     *,
     pre_quant_output_dtype: Optional[torch.dtype] = None,
+    use_torch_scaled_mm: bool = False,
 ) -> torch.Tensor:
-    """Per-tensor static FP8 linear via FlashInfer BMM.
+    """Per-tensor static FP8 linear, using FlashInfer BMM by default.
 
     An E4M3 input is already quantized with ``input_scale`` by its producer.  Match
     :func:`apply_fp8_linear`'s generic prequantized-input contract: do not quantize
@@ -3387,21 +3388,21 @@ def apply_fp8_linear_bmm_flashinfer(
     )
 
     batch_invariant = use_flashinfer_bi_gemm(qinput.device, "bmm_fp8")
-    if (
+    # Changing kernels at a row count makes a row's bits depend on its batch.
+    fuse_bias = (
         bias is not None
         and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS
-        # Changing kernels at a row count makes a row's bits depend on its batch.
         and not batch_invariant
-    ):
-        # bmm_fp8 takes no bias; torch._scaled_mm runs the same cuBLASLt GEMM
-        # and adds the bias in its epilogue instead of in a separate kernel.
+    )
+    if (use_torch_scaled_mm and not batch_invariant) or fuse_bias:
+        # Fuse bias for large batches to avoid a separate add.
         output = torch._scaled_mm(
             qinput,
             weight,
             out_dtype=output_dtype,
             scale_a=x_scale,
             scale_b=weight_scale,
-            bias=bias,
+            bias=bias if fuse_bias else None,
             use_fast_accum=True,  # bmm_fp8 sets cuBLASLt fast accumulation too
         )
     else:
@@ -3413,8 +3414,8 @@ def apply_fp8_linear_bmm_flashinfer(
             output_dtype,
             batch_invariant=batch_invariant,
         )
-        if bias is not None:
-            output = output + bias
+    if bias is not None and not fuse_bias:
+        output = output + bias
     return output.view(*output_shape)
 
 
