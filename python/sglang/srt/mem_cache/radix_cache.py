@@ -34,6 +34,10 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+from sglang.srt.disaggregation.mode import (
+    DisaggregationMode,
+    current_disaggregation_mode,
+)
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -358,6 +362,31 @@ class TreeNode:
         return self.last_access_time < other.last_access_time
 
 
+def preserve_deduplicated_routes(req: Req, pool, matched: int) -> None:
+    # On the final prefill, only the newly computed rows that hit an existing
+    # tree path lose their slots. The shared slots belong to another forward.
+    if (
+        not matched
+        or not getattr(req, "return_routed_experts", False)
+        or not req.output_ids
+    ):
+        return
+    matched = min(matched, len(req.origin_input_ids))
+    start = max(req.prefix_len, req.routed_experts_start_len)
+    if start >= matched or current_disaggregation_mode() != DisaggregationMode.NULL:
+        return
+
+    from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+    capturer = get_global_experts_capturer()
+    if capturer is not None and capturer.has_host_cache:
+        # get_topk excludes the last, not-yet-forwarded token.
+        rows = capturer.get_topk(
+            req.kv.req_pool_idx, matched + 1, pool, start_len=start
+        )
+        req.deduplicated_routes = (start, rows)
+
+
 class RadixCache(BasePrefixCache):
     supports_media_prefix = True
 
@@ -606,7 +635,7 @@ class RadixCache(BasePrefixCache):
             if window_evict_floor > 0
             else None
         )
-        radix_key, _, _ = self._insert_cache(
+        radix_key, _, matched = self._insert_cache(
             req, token_ids, key_limit=key_limit, split_prompt=True
         )
 
@@ -618,6 +647,7 @@ class RadixCache(BasePrefixCache):
             f"{len(new_indices)=}, {len(radix_key)=}"
         )
 
+        preserve_deduplicated_routes(req, self.req_to_token_pool, matched)
         self.req_to_token_pool.write(
             (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
             new_indices[req.kv.cache_protected_len :],
