@@ -183,6 +183,25 @@ class TestEarlyRelease(CustomTestCase):
             self.assertEqual(extra[0][0], "sglang_prims_ts_early_release")
 
 
+class TestWideReducerMode(CustomTestCase):
+    def test_parse_and_resolve(self):
+        from sglang.srt.layers.attention.trtllm_mha_prims_ts_reducer import (
+            WideReducerMode,
+            parse_reducer_mode,
+        )
+
+        self.assertIsNone(parse_reducer_mode(""))
+        self.assertIsNone(parse_reducer_mode("off"))
+        mode = parse_reducer_mode("wide:trigger=1")
+        self.assertEqual(mode, WideReducerMode(threads=128, batch=0, trigger=True))
+        # Automatic load batch: ceil(splits / 4), so 32 draft splits load 8 at once.
+        self.assertEqual(mode.resolve(32).batch, 8)
+        self.assertEqual(mode.resolve(32).tag, "wide_t128_b8_g1")
+        for bad in ("narrow", "wide:threads=48", "wide:batch=64", "wide:x=1"):
+            with self.assertRaises(ValueError):
+                parse_reducer_mode(bad)
+
+
 def _backend(*, draft_runner, data_type, swa_data_type=None):
     backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
     backend.is_draft_runner = draft_runner

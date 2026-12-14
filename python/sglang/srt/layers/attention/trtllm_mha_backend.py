@@ -738,6 +738,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             splits = {"target": _PRIMS_TS_DRAFT_SPLITS, "swa": _PRIMS_TS_DRAFT_SPLITS}
             split_kv_mode = "gmem_reduction_with_separate_kernel"
             config_fields = _PRIMS_TS_DRAFT_CONFIG_FIELDS
+        reducer = envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER.get().strip()
+        if reducer:
+            from sglang.srt.layers.attention.trtllm_mha_prims_ts_reducer import (
+                parse_reducer_mode,
+            )
+
+            if parse_reducer_mode(reducer) is None:  # raises on a malformed mode
+                reducer = ""
         # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL: launch ordering only.
         launch_fields = (
             (("use_pdl", True),)
@@ -833,6 +841,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 config_fields=config_fields,
                 launch_fields=launch_fields,
                 early_trigger=early_trigger,
+                reducer=reducer,
                 **family,
             )
         if not families:
@@ -875,6 +884,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 if launch_fields
                 else ""
             )
+            + (f"; split-KV reducer {reducer}" if reducer else "")
             + (f"; early PDL release: {early_mode}" if early_mode else "")
         )
         return prims_ts

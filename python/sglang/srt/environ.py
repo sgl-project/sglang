@@ -1719,6 +1719,16 @@ class Envs:
     # sglang at compile time (trtllm_mha_prims_ts_early). The dependents still wait
     # for the attention grid to complete: same bits.
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER = EnvBool(False)
+    # Standalone split-KV reducer of every Prims-TS verify family (target and
+    # draft): "" keeps FlashInfer's; "wide[:threads=N][:batch=N][:trigger=0|1]"
+    # runs trtllm_mha_prims_ts_reducer's (bit-identical: same per-lane split
+    # order and merges, all of a lane's loads in flight, N-thread CTAs, optional
+    # PDL trigger at entry so o_proj launches early). Defaults 128 threads, batch 0
+    # (= ceil(planned splits / 4): every load of a lane in one round trip), no trigger.
+    # Without trigger=1 it triggers after its own griddepcontrol.wait when the family is
+    # planned with SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER, else at exit. A
+    # malformed value raises at backend init (fail fast).
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER = EnvStr("")
     # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
     # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,

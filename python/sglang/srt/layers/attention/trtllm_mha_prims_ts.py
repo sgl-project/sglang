@@ -76,6 +76,9 @@ class PrimsTSFamily:
     # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER on a FlashInfer without patch 0004:
     # plan with trtllm_mha_prims_ts_early's release after the PDL acquire.
     early_trigger: bool = False
+    # Standalone split-KV reducer: "" keeps FlashInfer's; "wide[:k=v]" plans
+    # with trtllm_mha_prims_ts_reducer's (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER).
+    reducer: str = ""
 
     def uses_pdl(self) -> bool:
         return any(k == "use_pdl" and v for k, v in self.launch_fields)
@@ -321,13 +324,26 @@ class PrimsTSVerifyAttention:
             fam.min_loop_iters,
             fam.launch_fields,
         )
-        if not (fam.early_trigger and fam.uses_pdl()):
-            return forced
-        from sglang.srt.layers.attention.trtllm_mha_prims_ts_early import (
-            early_release,
-        )
+        contexts = [forced]
+        if fam.early_trigger and fam.uses_pdl():
+            from sglang.srt.layers.attention.trtllm_mha_prims_ts_early import (
+                early_release,
+            )
 
-        return _stacked(forced, early_release())
+            contexts.append(early_release())
+        if fam.reducer:
+            from sglang.srt.layers.attention.trtllm_mha_prims_ts_reducer import (
+                parse_reducer_mode,
+                wide_reducer,
+            )
+
+            contexts.append(
+                wide_reducer(
+                    parse_reducer_mode(fam.reducer),
+                    fam.splits_for(batch_size, q_len),
+                )
+            )
+        return forced if len(contexts) == 1 else _stacked(*contexts)
 
     def _plan_note(self, wrapper, fam: PrimsTSFamily) -> str:
         """Extra text for a family's first plan line: the planned config's own
@@ -495,6 +511,7 @@ class PrimsTSVerifyAttention:
                 f"{policy.get('mma_variant')} tq{policy.get('tile_size_q')} "
                 f"tkv{policy.get('tile_size_kv')} "
                 f"separate_reduce={policy.get('use_separate_reduction_kernel')}"
+                + (f" reducer={fam.reducer}" if fam.reducer else "")
             )
         except Exception:  # noqa: BLE001 - private field
             policy_str = "?"
