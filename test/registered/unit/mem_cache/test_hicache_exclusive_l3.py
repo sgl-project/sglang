@@ -449,7 +449,7 @@ class _Stage:
         syncing = []
 
         def spy_settle_miss(seq):
-            handle = cache._prefetch_handles_by_seq.get(seq)
+            handle = cache._settle._handles.get(seq)
             settled = cache._settle.counts.settled
             settle_miss(seq)
             if cache._settle.counts.settled > settled:
@@ -530,7 +530,7 @@ class _Stage:
 
     def drain_all(self):
         """Tick until every lookup was drained (the settled ones included)."""
-        self.tick_until(lambda: not self.cache._prefetch_handles_by_seq)
+        self.tick_until(lambda: not self.cache._settle._handles)
 
     def assert_same_on_both_stages(self, value):
         values = [None, None]
@@ -655,7 +655,7 @@ def _pp_settled_handle_requery(stage):
     stage.tick_until(lambda: handle not in cache.ongoing_prefetch)
     assert stage.poll(handle)
     # Not reduced yet: stage 1 is still in its own query.
-    assert cache._settled_prefetch_seqs == {0}, cache._settled_prefetch_seqs
+    assert cache._settle._settled == {0}, cache._settle._settled
     stage.issue(_seq(0))
     hold.set()
     stage.admit([handle])
@@ -1401,6 +1401,22 @@ class TestL3SettleWindow(CustomTestCase):
         window.counts.settled += 1
         self.assertFalse(window.take_summary(now=30.0))
         self.assertTrue(window.take_summary(now=60.0))
+
+    def test_reset_forgets_registered_and_settled_lookups(self):
+        window = SettleWindow()
+        window.register(0, "a")
+        window.register(1, "b")
+        window.mark_settled(1)
+        self.assertEqual(window.pop_handle(0), "a")
+        self.assertIsNone(window.pop_handle(0))
+        window.register(2, "c")
+        window.reset()
+        self.assertIsNone(window.pop_handle(1))
+        self.assertIsNone(window.pop_handle(2))
+        self.assertFalse(window.take_settled(1))
+        window.mark_settled(3)
+        self.assertTrue(window.take_settled(3))
+        self.assertFalse(window.take_settled(3))
 
 
 if __name__ == "__main__":

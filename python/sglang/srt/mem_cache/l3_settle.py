@@ -27,7 +27,12 @@ host memory before that drain, so a settled lookup holds none.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Optional
+
 import msgspec
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 
 # Arbitrary; lookups decided beyond it settle on a later tick.
 SETTLE_WINDOW = 32
@@ -62,6 +67,8 @@ class SettleWindow:
     lookups from ``base`` on that the rank has queried. The exchange takes
     the MIN over PP0's TP ranks, so a ``no_*`` slot reads 0 when any of them
     reports the event: one rank's miss already decides the lookup.
+
+    It also holds this rank's lookups by issue number until their drain.
     """
 
     def __init__(self, *, width: int = SETTLE_WINDOW):
@@ -71,9 +78,31 @@ class SettleWindow:
         self.counts = SettleCounts()
         self._reported = msgspec.structs.astuple(self.counts)
         self._reported_at = float("-inf")
+        # Lookups neither drained nor settled yet, by issue number.
+        self._handles: dict[int, CacheRequestHandle] = {}
+        # Settled lookups awaiting their drain.
+        self._settled: set[int] = set()
 
     def reset(self) -> None:
         self.base = 0
+        self._handles.clear()
+        self._settled.clear()
+
+    def register(self, seq: int, handle: CacheRequestHandle) -> None:
+        self._handles[seq] = handle
+
+    def pop_handle(self, seq: int) -> Optional[CacheRequestHandle]:
+        return self._handles.pop(seq, None)
+
+    def mark_settled(self, seq: int) -> None:
+        self._settled.add(seq)
+
+    def take_settled(self, seq: int) -> bool:
+        """Whether lookup ``seq`` was settled; forgets it."""
+        if seq not in self._settled:
+            return False
+        self._settled.remove(seq)
+        return True
 
     def slots(
         self, own_hits: list[int | None], *, overflow: bool, threshold: int
