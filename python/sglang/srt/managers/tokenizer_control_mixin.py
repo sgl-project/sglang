@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 import fastapi
 
+from sglang.srt.disaggregation import migrate
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.communicator import FanOutCommunicator
@@ -63,6 +64,8 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqInput,
     LoadLoRAAdapterReqOutput,
     LoRAUpdateOutput,
+    MigrateRequestsReqInput,
+    MigrateRequestsReqOutput,
     OpenSessionReqInput,
     PauseGenerationReqInput,
     PdRoleSwitchReqInput,
@@ -146,6 +149,7 @@ _COMMUNICATOR_SPECS = [
     ("check_weights", CheckWeightsReqOutput),
     ("slow_down", SlowDownReqOutput),
     ("pd_role_switch", PdRoleSwitchReqOutput),
+    ("migrate_requests", MigrateRequestsReqOutput),
     ("flush_cache", FlushCacheReqOutput),
     ("checkpoint", CheckpointReqOutput),
     ("add_external_corpus", AddExternalCorpusReqOutput),
@@ -1077,6 +1081,18 @@ class TokenizerControlMixin:
             new_role=obj.new_role,
             safe_to_restore=safe_to_restore,
         )
+
+    async def migrate_requests(
+        self: TokenizerManager, obj: MigrateRequestsReqInput
+    ) -> Dict[str, Any]:
+        """Hand this decode engine's running requests to other decode engines
+        (disaggregation/migrate.py): every DP rank's scheduler acts on its own."""
+        self.auto_create_handle_loop()
+        results = []
+        if migrate.enabled():
+            migrate.check_command(obj, self.server_args)
+            results = await self.migrate_requests_communicator(obj)
+        return migrate.merge(results)
 
     async def get_internal_state(self: TokenizerManager) -> List[Dict[Any, Any]]:
         self.auto_create_handle_loop()
