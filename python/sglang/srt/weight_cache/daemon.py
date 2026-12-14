@@ -70,7 +70,6 @@ from .protocol import (
     ProtocolVersionError,
     check_ipc_quant_support,
     check_protocol_version,
-    cleanup_stale_daemon_files,
     compute_global_rank,
     compute_local_gpu_id,
     get_ready_path,
@@ -88,7 +87,7 @@ from .transport import (
     create_daemon_transport_backend,
     resolve_daemon_transport,
 )
-from .utils import load_format_identity
+from .utils import cleanup_stale_daemon_files, load_format_identity
 
 logger = logging.getLogger(__name__)
 

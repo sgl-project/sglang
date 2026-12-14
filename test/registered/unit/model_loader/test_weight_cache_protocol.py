@@ -46,7 +46,6 @@ from sglang.srt.weight_cache.protocol import (
     PROTOCOL_VERSION,
     ProtocolVersionError,
     check_protocol_version,
-    cleanup_stale_daemon_files,
     get_ready_path,
     get_socket_path,
     handshake_with_daemon,
@@ -61,6 +60,7 @@ from sglang.srt.weight_cache.transport import (
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
 )
+from sglang.srt.weight_cache.utils import cleanup_stale_daemon_files
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -1220,6 +1220,20 @@ class TestCleanupStaleDaemonFiles(CustomTestCase):
 
         self.assertTrue(os.path.exists(ready_path))
         self.assertTrue(os.path.exists(socket_path))
+
+    def test_unreaped_daemon_does_not_block_restart(self):
+        """In a container a failed engine may leave its daemon as a zombie.
+        Signal zero succeeds until PID 1 reaps it, even though it cannot serve."""
+        import subprocess
+
+        ready, sock = map(Path, self._paths())
+        with subprocess.Popen(["true"]) as proc:
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+            ready.write_text(f"pid={proc.pid}\n")
+            sock.touch()
+            cleanup_stale_daemon_files(self.KEY)
+            self.assertFalse(ready.exists())
+            self.assertFalse(sock.exists())
 
     def test_force_takes_over_from_live_pid(self):
         ready_path, socket_path = self._paths()
