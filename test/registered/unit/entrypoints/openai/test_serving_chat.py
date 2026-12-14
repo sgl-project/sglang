@@ -2160,7 +2160,8 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.chat.reasoning_parser = "glm45"
         self.chat.tool_call_parser = "glm47"
-        self.chat._reasoning_parser_splits_at_token_ids = splits_at_token_ids
+        if splits_at_token_ids is not None:
+            self.chat._reasoning_parser_splits_at_token_ids = splits_at_token_ids
         self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
 
     def _glm47_adapted(self, **request_kwargs):
@@ -2189,6 +2190,7 @@ class ServingChatTestCase(CustomTestCase):
         reasoning spell that text, and the parser would split there, so the
         request keeps the whole-turn grammar; a client copy is still dropped."""
         # The default chat handler, whose reasoning parser splits the text.
+        self.assertIs(OpenAIServingChat._reasoning_parser_splits_at_token_ids, False)
         self._glm47_chat()
         adapted, variant = self._glm47_adapted()
         self.assertTrue(adapted.require_reasoning)

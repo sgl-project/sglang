@@ -1,4 +1,6 @@
+import re
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 from pydantic import TypeAdapter
@@ -9,6 +11,7 @@ from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import (
     REQUEST_REASONING_GATED_EBNF_KEY,
+    SERVER_ONLY_CUSTOM_PARAMS,
     SamplingParams,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -92,6 +95,38 @@ class TestServerOnlyCustomParams(CustomTestCase):
             {"input_ids": [1], "reasoning_gated_ebnf": 'root ::= "x"'}
         )
         self.assertIsNone(req.reasoning_gated_ebnf)
+
+
+_RUST_SAMPLING = (
+    Path(__file__).resolve().parents[4]
+    / "rust"
+    / "sglang-server"
+    / "src"
+    / "message"
+    / "sampling.rs"
+)
+
+
+def rust_server_only_custom_params(source: str) -> list[str]:
+    match = re.search(
+        r"const SERVER_ONLY_CUSTOM_PARAMS: &\[&str\] = &\[(.*?)\];",
+        source,
+        re.DOTALL,
+    )
+    if match is None:
+        raise AssertionError("SERVER_ONLY_CUSTOM_PARAMS not found in sampling.rs")
+    return re.findall(r'"([^"]*)"', match.group(1))
+
+
+class TestServerOnlyCustomParamsParity(unittest.TestCase):
+    """The Rust /generate strips the same server-only keys as Python."""
+
+    def test_rust_list_matches_python(self):
+        if not _RUST_SAMPLING.is_file():
+            self.skipTest(f"{_RUST_SAMPLING} is not in this checkout")
+        rust = rust_server_only_custom_params(_RUST_SAMPLING.read_text())
+        self.assertEqual(sorted(rust), sorted(SERVER_ONLY_CUSTOM_PARAMS))
+        self.assertEqual(len(rust), len(set(rust)))
 
 
 if __name__ == "__main__":
