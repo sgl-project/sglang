@@ -106,7 +106,8 @@ class WeightCacheModelLoader(BaseModelLoader):
     error rather than a silent fallback, so a broken IPC path never masquerades
     as a healthy (but slow, disk-loaded) server:
 
-    - socket file missing            -> fall back to disk load
+    - socket missing on every rank at lookup -> fall back to disk load
+    - mixed hits or changed publication      -> raise
     - connection refused             -> raise (daemon crashed after binding)
     - config mismatch                -> raise (do NOT disk-load on a shared GPU
                                         holding a different config's weights;
@@ -149,17 +150,9 @@ class WeightCacheModelLoader(BaseModelLoader):
         self.preloaded_weights_bytes = 0
         tic = time.perf_counter()
 
-        # Hard-gate unsupported quant methods before touching the daemon, so an
-        # unsupported model fails explicitly instead of silently disk-loading
-        # (client mode) or serving wrong-numerics IPC weights. Checked here so
-        # it applies regardless of whether the daemon is reachable.
-        quant_method, engine_quant_config = resolve_cache_quantization(model_config)
-        check_ipc_quant_support(quant_method, engine_quant_config, where="client")
+        prepared = self._fetch_from_cache(model_config, device_config)
 
-        # Try to fetch state from daemon
-        cache_data = self._fetch_from_cache(model_config, device_config)
-
-        if cache_data is None:
+        if prepared is None:
             if self.weight_cache_mode == "daemon":
                 raise RuntimeError(
                     f"[WeightCacheModelLoader] Weight cache daemon not available at "
@@ -170,37 +163,18 @@ class WeightCacheModelLoader(BaseModelLoader):
                     f"running and the config matches."
                 )
             logger.warning(
-                "[WeightCacheModelLoader] Weight cache not available or config "
-                "mismatch, falling back to disk load"
+                "[WeightCacheModelLoader] No rank found a daemon, loading from disk"
             )
             return self._fallback_load(model_config, device_config)
 
+        cache_data, quant_config, preloaded_weights_bytes = prepared
         try:
             entries = cache_data["entries"]
-            # Older daemons omit this field; missing metadata means no correction.
-            preloaded_weights_bytes = cache_data.get("preloaded_weights_bytes", 0)
-            if preloaded_weights_bytes is None:
-                preloaded_weights_bytes = 0
-            if (
-                isinstance(preloaded_weights_bytes, bool)
-                or not isinstance(preloaded_weights_bytes, int)
-                or preloaded_weights_bytes < 0
-            ):
-                raise RuntimeError(
-                    "[WeightCacheModelLoader] Daemon returned invalid weight-memory "
-                    f"metadata: {preloaded_weights_bytes=}"
-                )
             logger.info(
                 f"[WeightCacheModelLoader] Fetched {len(entries)} tensors from daemon "
                 f"(transport={self._transport_backend.name}) "
                 f"in {time.perf_counter() - tic:.2f}s"
             )
-
-            from sglang.srt.model_loader.loader import (
-                _get_quantization_config,
-            )
-
-            quant_config = _get_quantization_config(model_config, self.load_config)
 
             model = self._load_zero_copy_mode(
                 model_config,
@@ -520,13 +494,8 @@ class WeightCacheModelLoader(BaseModelLoader):
 
         return model
 
-    def _fetch_from_cache(self, model_config, device_config) -> Optional[dict]:
-        """Connect to daemon, validate config, fetch IPC handles.
-
-        Returns the daemon response dict on success, None if the daemon is
-        genuinely absent (socket file doesn't exist). Raises on all other
-        failures so they are never silently swallowed as a disk-load fallback.
-        """
+    def _connect_to_daemon(self, device_config):
+        """Only a missing socket is a miss. Check ownership on both connections."""
         import socket as socket_mod
 
         if self.socket_path is None:
@@ -572,81 +541,163 @@ class WeightCacheModelLoader(BaseModelLoader):
                 f"{self.socket_path}: {e}"
             ) from e
 
-        try:
-            announced_transport = handshake_with_daemon(sock)
+        return sock
 
+    @staticmethod
+    def _request(sock, spec, *, announced, transport, version=None):
+        """Validate the peer and its spec before any mapping or fd import."""
+        config = msgspec.to_builtins(spec)
+        send_msg(
+            sock,
+            {
+                "type": "lookup" if version is None else "fetch_state",
+                "protocol_version": PROTOCOL_VERSION,
+                "config": config,
+                "version": version,
+            },
+        )
+        result = recv_msg(sock)
+        status = result.get("status")
+        if status not in ("ok", "mismatch"):
+            raise RuntimeError(f"Daemon error: {result.get('message')}")
+        remote = result["daemon_config" if status == "mismatch" else "config"]
+        mismatches = load_spec_mismatches(remote, config)
+        if status == "mismatch" or mismatches:
+            raise RuntimeError(
+                f"Daemon config mismatch, field: (daemon, engine): {mismatches}"
+            )
+
+        served = result["transport_backend"]
+        check_served_transport(transport, served)
+        if announced is not None and announced != served:
+            raise RuntimeError(
+                f"Weight cache daemon announced {announced!r} but served {served!r}."
+            )
+        if (
+            announced is None
+            and served == VMM_FD_BACKEND
+            and not spec.quant_method
+            and current_platform.is_rocm()
+        ):
+            raise RuntimeError(
+                "HIP vmm_fd requires a daemon that advertises its transport "
+                "to verify the unquantized weight layout. Upgrade the daemon."
+            )
+        check_hip_vmm_support(served, spec.quant_method)
+        return result
+
+    def _lookup(self, model_config, device_config):
+        from .schema import SnapshotManifest
+
+        # Unsupported quantization is a hard error even on a cache miss.
+        method, config = resolve_cache_quantization(model_config)
+        check_ipc_quant_support(method, config, where="client")
+        sock = self._connect_to_daemon(device_config)
+        if sock is None:
+            return None
+        with sock:
+            announced = handshake_with_daemon(sock)
             spec = build_load_spec(
                 model_config,
                 checkpoint_id=path_checkpoint_id(),
                 device=device_config.device,
                 draft_model_idx=self.load_config.draft_model_idx,
             )
-
-            logger.info(
-                f"[WeightCacheModelLoader] Requesting weights from daemon at "
-                f"{self.socket_path} with config: "
-                f"model={spec.checkpoint_id}, "
-                f"arch={spec.model_arch}, "
-                f"tp={spec.tp_size}/{spec.tp_rank}, "
-                f"quant={spec.quant_method}, "
-                f"dtype={spec.dtype}"
+            reply = self._request(
+                sock, spec, announced=announced, transport=self.weight_cache_transport
             )
-
-            engine_config = msgspec.to_builtins(spec)
-            send_msg(
-                sock,
-                {
-                    "type": "fetch_state",
-                    "protocol_version": PROTOCOL_VERSION,
-                    "config": engine_config,
-                },
-            )
-            result = recv_msg(sock)
-
-            if result.get("status") == "mismatch":
-                mismatches = load_spec_mismatches(
-                    result["daemon_config"], engine_config
-                )
-                raise RuntimeError(
-                    f"[WeightCacheModelLoader] Daemon config mismatch, "
-                    f"field: (daemon, engine): {mismatches}"
-                )
-            if result.get("status") != "ok":
-                raise RuntimeError(
-                    f"[WeightCacheModelLoader] Daemon error: {result.get('message')}"
-                )
-
-            backend_name = result.get("transport_backend", TORCH_IPC_BACKEND)
-            check_served_transport(self.weight_cache_transport, backend_name)
-            if announced_transport is not None and announced_transport != backend_name:
-                raise RuntimeError(
-                    f"Weight cache daemon announced {announced_transport!r} "
-                    f"but served {backend_name!r}."
-                )
+        version = reply.get("version")
+        if not isinstance(version, str) or not version:
+            raise RuntimeError("Weight cache lookup returned no publication version")
+        backend = reply["transport_backend"]
+        if reply.get("manifest") is not None:
+            manifest = msgspec.msgpack.decode(reply["manifest"], type=SnapshotManifest)
             if (
-                announced_transport is None
-                and backend_name == VMM_FD_BACKEND
-                and not spec.quant_method
-                and current_platform.is_rocm()
+                manifest.version != version
+                or manifest.spec_digest != spec.digest()
+                or manifest.source["transport_backend"] != backend
             ):
                 raise RuntimeError(
-                    "HIP vmm_fd requires a daemon that advertises its transport "
-                    "to verify the unquantized weight layout. Upgrade the daemon."
+                    "IPC manifest does not match the selected publication"
                 )
-            check_hip_vmm_support(backend_name, spec.quant_method)
-            self._transport_backend = get_client_transport_backend(backend_name)
-            result = self._transport_backend.recv_fetch_state_response(sock, result)
-            return result
+        return spec, version, backend
 
-        except RuntimeError:
+    @staticmethod
+    def _agree(group, selection=None, error=None):
+        """Prevent a partial miss or failed transfer from splitting the load group."""
+        if group is None or group.world_size == 1:
+            return
+        peers = group.all_gather_object((selection, error))
+        for rank, (_, failure) in zip(group.ranks, peers):
+            if failure is not None:
+                raise RuntimeError(
+                    f"Weight cache load failed on rank {rank}: {failure}"
+                )
+        if any(other != selection for other, _ in peers):
+            raise RuntimeError("Ranks disagree on the weight cache publication")
+
+    def _fetch_from_cache(self, model_config, device_config):
+        """Only a unanimous miss at lookup may fall back to the checkpoint."""
+        from .utils import resolve_load_group
+
+        group = resolve_load_group(self.load_config.load_group)
+        try:
+            lookup = self._lookup(model_config, device_config)
+            selected = None
+            if lookup is not None:
+                spec, version, backend = lookup
+                selected = (spec.digest(include_rank=False), version, backend)
+        except Exception as exc:
+            self._agree(group, error=repr(exc))
             raise
-        except Exception as e:
-            raise RuntimeError(
-                f"[WeightCacheModelLoader] Error communicating with daemon at "
-                f"{self.socket_path}: {e}"
-            ) from e
-        finally:
-            sock.close()
+
+        # Each daemon serves one connection at a time. Release the lookup
+        # socket before waiting for peers so concurrent engines cannot deadlock.
+        self._agree(
+            group, (selected, self.weight_cache_mode, self._fallback_load_format)
+        )
+        if lookup is None:
+            return None
+
+        try:
+            quant_config = self.model_quant_config(model_config)
+            result, receiver, nbytes = self._fetch_state(device_config, *lookup)
+        except Exception as exc:
+            self._agree(group, error=repr(exc))
+            raise
+        try:
+            # Model constructors can run collectives. A peer that failed to
+            # receive its handles cannot join them.
+            self._agree(group)
+        except BaseException:
+            receiver.close()
+            raise
+        self._transport_backend = receiver
+        return result, quant_config, nbytes
+
+    def _fetch_state(self, device_config, spec, version, backend):
+        sock = self._connect_to_daemon(device_config)
+        if sock is None:
+            raise RuntimeError("Weight cache daemon disappeared after lookup")
+        with sock:
+            announced = handshake_with_daemon(sock, expected_publication=version)
+            result = self._request(
+                sock, spec, announced=announced, transport=backend, version=version
+            )
+            if not isinstance(result.get("entries"), dict):
+                raise RuntimeError("Invalid weight cache entries")
+            nbytes = result.get("preloaded_weights_bytes")
+            if nbytes is None:
+                nbytes = 0
+            if type(nbytes) is not int or nbytes < 0:
+                raise RuntimeError(f"Invalid preloaded_weights_bytes={nbytes!r}")
+            receiver = get_client_transport_backend(backend)
+            try:
+                result = receiver.recv_fetch_state_response(sock, result)
+            except BaseException:
+                receiver.close()
+                raise
+        return result, receiver, nbytes
 
     def _fallback_load(self, model_config, device_config) -> nn.Module:
         """Fall back to DefaultModelLoader for disk-based loading."""
@@ -658,6 +709,7 @@ class WeightCacheModelLoader(BaseModelLoader):
             download_dir=self.load_config.download_dir,
             model_loader_extra_config=self.load_config.model_loader_extra_config,
             tp_rank=self.load_config.tp_rank,
+            load_group=self.load_config.load_group,
         )
         loader_cls = self._fallback_loader_cls or DefaultModelLoader
         fallback = loader_cls(fallback_config)

@@ -7,8 +7,8 @@ Each GPU runs one daemon process for its TP rank. The daemon:
 2. Exports every parameter/buffer through the selected transport
    (--weight-cache-transport): CUDA IPC handles (torch_ipc), or CUDA VMM
    allocations shared as file descriptors (vmm_fd)
-3. Serves transport entries over a Unix socket to requesting engine processes
-4. Serves only an engine whose LoadSpec equals its own
+3. Serves read-only publication metadata over a Unix socket
+4. Transfers handles only for the requested publication and matching LoadSpec
 
 Usage:
     # Single-node: launch all TP rank daemons with a single command:
@@ -594,8 +594,30 @@ class WeightCacheDaemon:
                 f"loading used, in {time.perf_counter() - tic:.2f}s"
             )
 
+    def _prepare_publication(self):
+        """Pin the immutable publication served by this group of daemons."""
+        manifest = getattr(self, "manifest", None)
+        if manifest is not None:
+            self.publication_id = manifest.version
+            self._manifest_bytes = msgspec.msgpack.encode(manifest)
+            return
+
+        # The existing named-tensor exporter has no snapshot manifest. Give
+        # its ranks a fresh common ID, even for a restart with the same spec.
+        version = os.urandom(32).hex()
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            version = get_parallel().world_group.broadcast_object(version, src=0)
+        self.publication_id = version
+        self._manifest_bytes = None
+
     def serve(self):
         """Block and serve IPC handles over Unix socket."""
+        self._prepare_publication()
+        logger.info(
+            "[WeightCacheDaemon gpu=%s] Serving publication %s",
+            self.gpu_id,
+            self.publication_id,
+        )
         # Do NOT unlink an existing socket here: stale-file cleanup is the launch
         # path's job (cleanup_stale_daemon_files refuses to remove a socket whose
         # .ready still points at a live PID). A leftover live socket makes bind()
@@ -672,11 +694,16 @@ class WeightCacheDaemon:
                         "status": "ok",
                         "protocol_version": PROTOCOL_VERSION,
                         "transport_backend": self.transport_backend.name,
+                        "publication_id": self.publication_id,
                     },
                 )
-                req = recv_msg(conn)
+                try:
+                    req = recv_msg(conn)
+                except ConnectionError:
+                    # The client can reject a new publication at the handshake.
+                    return
 
-            if req.get("type") == "fetch_state":
+            if req.get("type") in ("lookup", "fetch_state"):
                 # Reject legacy clients before they reach config or IPC handling.
                 check_protocol_version(req.get("protocol_version"))
         except ProtocolVersionError as e:
@@ -692,10 +719,17 @@ class WeightCacheDaemon:
 
         if req.get("type") == "query_config":
             # Client asks for config without requesting handles
-            send_msg(conn, {"status": "ok", "config": self.config})
+            send_msg(
+                conn,
+                {
+                    "status": "ok",
+                    "config": self.config,
+                    "publication_id": self.publication_id,
+                },
+            )
 
-        elif req.get("type") == "fetch_state":
-            # Client requests full state with IPC handles
+        elif req.get("type") in ("lookup", "fetch_state"):
+            # Check the spec on both connections before exposing any handles.
             # (daemon, engine) value of every field that differs.
             mismatches = load_spec_mismatches(self.config, req["config"])
             if mismatches:
@@ -704,6 +738,30 @@ class WeightCacheDaemon:
                     f"Config mismatch: {mismatches}"
                 )
                 send_msg(conn, {"status": "mismatch", "daemon_config": self.config})
+                return
+
+            if req["type"] == "lookup":
+                send_msg(
+                    conn,
+                    {
+                        "status": "ok",
+                        "config": self.config,
+                        "version": self.publication_id,
+                        "manifest": self._manifest_bytes,
+                        "transport_backend": self.transport_backend.name,
+                        "pid": os.getpid(),
+                    },
+                )
+                return
+
+            if req.get("version") != self.publication_id:
+                send_msg(
+                    conn,
+                    {
+                        "status": "error",
+                        "message": "IPC snapshot version changed since lookup",
+                    },
+                )
                 return
 
             logger.info(

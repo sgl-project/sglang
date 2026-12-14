@@ -180,6 +180,7 @@ def _make_daemon(model, backend) -> WeightCacheDaemon:
     daemon.transport_backend = backend
     daemon.state_entries = {}
     daemon.config = _CACHE_CONFIG
+    daemon._prepare_publication()
     daemon.preloaded_weights_bytes = 0
     return daemon
 
@@ -882,6 +883,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
             "type": "fetch_state",
             "protocol_version": PROTOCOL_VERSION,
             "config": _CACHE_CONFIG,
+            "version": self.daemon.publication_id,
         }
         send_msg(client_sock, request)
         if break_off == "after_request":

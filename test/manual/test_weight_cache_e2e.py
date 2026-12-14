@@ -1,7 +1,7 @@
 """E2E test for WeightCacheDaemon with real model loading.
 
-Launches TP daemons that load a real model, export IPC handles,
-and verifies the client can fetch and import them.
+Checks that all TP/PP daemons publish one version and every shard can
+be fetched and imported through the versioned IPC protocol.
 
 Usage:
     # With a small model (single GPU):
@@ -17,13 +17,21 @@ import argparse
 import multiprocessing as mp
 import os
 import socket
-import sys
+import tempfile
 import time
 
+import msgspec
+
 from sglang.srt.weight_cache.protocol import (
-    load_spec_mismatches,
+    PROTOCOL_VERSION,
+    handshake_with_daemon,
     recv_msg,
     send_msg,
+)
+from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest
+from sglang.srt.weight_cache.transport import (
+    TORCH_IPC_BACKEND,
+    TorchIpcTransportBackend,
 )
 
 
@@ -33,128 +41,110 @@ def find_free_port():
         return s.getsockname()[1]
 
 
-def _global_rank(tp_size, pp_rank, tp_rank):
-    return tp_size * pp_rank + tp_rank
-
-
-def _temp_path(tp_size, pp_rank, tp_rank, suffix):
-    return f"/tmp/sglang_weight_cache_rank{_global_rank(tp_size, pp_rank, tp_rank)}{suffix}"
-
-
-def run_single_daemon(
-    model_path,
-    gpu_id,
-    tp_size,
-    tp_rank,
-    pp_size,
-    pp_rank,
-    dist_init_method,
-    socket_path,
-    ready_path,
-    done_path,
-    load_format,
-    dtype,
-    quantization,
-    trust_remote_code,
-):
-    """Run a single daemon process for one (pp_rank, tp_rank)."""
-    import traceback
-
+def run_single_daemon(args, rank, dist_init_method, socket_path):
+    from sglang.srt.distributed.parallel_state import cleanup_dist_env_and_memory
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 
+    pp_rank, tp_rank = divmod(rank, args.tp_size)
     server_args = ServerArgs(
-        model_path=model_path,
-        tp_size=tp_size,
-        pp_size=pp_size,
+        model_path=args.model_path,
+        tp_size=args.tp_size,
+        pp_size=args.pp_size,
         dp_size=1,
-        load_format=load_format,
-        dtype=dtype,
-        quantization=quantization,
-        trust_remote_code=trust_remote_code,
+        load_format=args.load_format,
+        dtype=args.dtype,
+        quantization=args.quantization,
+        trust_remote_code=args.trust_remote_code,
+        weight_cache_transport=TORCH_IPC_BACKEND,
     )
     daemon = WeightCacheDaemon(
         server_args=server_args,
-        gpu_id=gpu_id,
+        gpu_id=rank,
         tp_rank=tp_rank,
         pp_rank=pp_rank,
         dist_init_method=dist_init_method,
     )
     daemon.socket_path = socket_path
-    daemon.ready_path = ready_path
-
+    daemon.ready_path = socket_path + ".ready"
+    daemon.load()
     try:
-        daemon.load()
-    except Exception as e:
-        tb = traceback.format_exc()
-        print(
-            f"[Daemon gpu={gpu_id} pp_rank={pp_rank} tp_rank={tp_rank}] "
-            f"LOAD ERROR: {e}\n{tb}",
-            flush=True,
-        )
-        with open(ready_path, "w") as f:
-            f.write(f"ERROR: {e}\n")
-        return
-
-    with open(ready_path, "w") as f:
-        f.write(f"pid={os.getpid()}\n")
-        f.write(f"num_entries={len(daemon.state_entries)}\n")
-    print(
-        f"[Daemon gpu={gpu_id} pp_rank={pp_rank} tp_rank={tp_rank}] Ready with "
-        f"{len(daemon.state_entries)} tensors",
-        flush=True,
-    )
-
-    if os.path.exists(socket_path):
-        os.unlink(socket_path)
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.bind(socket_path)
-    s.listen(5)
-    s.settimeout(60)
-
-    try:
-        while not os.path.exists(done_path):
-            try:
-                conn, _ = s.accept()
-                try:
-                    req = recv_msg(conn)
-                    if req.get("type") == "query_config":
-                        send_msg(conn, {"status": "ok", "config": daemon.config})
-                    elif req.get("type") == "fetch_state":
-                        if not load_spec_mismatches(daemon.config, req.get("config")):
-                            send_msg(
-                                conn,
-                                {
-                                    "status": "ok",
-                                    "config": daemon.config,
-                                    "entries": daemon.state_entries,
-                                },
-                            )
-                        else:
-                            send_msg(
-                                conn,
-                                {
-                                    "status": "mismatch",
-                                    "daemon_config": daemon.config,
-                                },
-                            )
-                    elif req.get("type") == "ping":
-                        send_msg(conn, {"status": "ok"})
-                except Exception:
-                    pass
-                finally:
-                    conn.close()
-            except socket.timeout:
-                continue
+        daemon.serve()
     finally:
-        s.close()
-        if os.path.exists(socket_path):
-            os.unlink(socket_path)
+        cleanup_dist_env_and_memory()
+        daemon.shutdown()
 
-    print(
-        f"[Daemon gpu={gpu_id} pp_rank={pp_rank} tp_rank={tp_rank}] Exiting",
-        flush=True,
-    )
+
+def _exchange(path, backend, kind, **fields):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(300 if kind == "fetch_state" else 10)
+        sock.connect(path)
+        announced = handshake_with_daemon(
+            sock, expected_publication=fields.get("version")
+        )
+        assert announced == backend.name, announced
+        send_msg(sock, {"type": kind, "protocol_version": PROTOCOL_VERSION, **fields})
+        reply = recv_msg(sock)
+        if reply["status"] == "ok" and kind != "query_config":
+            assert reply["transport_backend"] == announced
+            assert reply["config"] == fields["config"]
+            if kind == "fetch_state":
+                return backend.recv_fetch_state_response(sock, reply)
+        return reply
+
+
+def check_snapshots(paths, tp_size):
+    backend = TorchIpcTransportBackend()
+    shards = []
+    for rank, path in enumerate(paths):
+        reply = _exchange(path, backend, "query_config")
+        assert reply["status"] == "ok", reply
+        config = reply["config"]
+        spec = msgspec.convert(config, type=LoadSpec)
+        assert (spec.pp_rank, spec.tp_rank) == divmod(rank, tp_size)
+
+        lookup = _exchange(path, backend, "lookup", config=config)
+        assert lookup["status"] == "ok", lookup
+        assert "entries" not in lookup
+        version = lookup["version"]
+        assert isinstance(version, str) and version
+        manifest = None
+        if lookup.get("manifest") is not None:
+            manifest = msgspec.msgpack.decode(lookup["manifest"], type=SnapshotManifest)
+            assert manifest.version == version
+            assert manifest.spec_digest == spec.digest()
+            assert manifest.source["transport_backend"] == backend.name
+        shards.append((path, config, version, manifest))
+
+    versions = {version for _, _, version, _ in shards}
+    assert len(versions) == 1, f"Daemons disagree on publication version: {versions}"
+    for rank, (path, config, version, manifest) in enumerate(shards):
+        tic = time.perf_counter()
+        result = _exchange(path, backend, "fetch_state", config=config, version=version)
+        assert result["status"] == "ok", result
+        entries = result["entries"]
+        assert entries, f"Rank {rank} exported no tensors"
+        if manifest is not None:
+            assert entries.keys() == manifest.storages.keys()
+        print(
+            f"Rank {rank} fetched {len(entries)} handles for publication {version} "
+            f"in {time.perf_counter() - tic:.2f}s"
+        )
+        # Consume every handle and release the IPC references before the owners exit.
+        for name, entry in entries.items():
+            tensor = backend.import_tensor(entry)
+            assert list(tensor.shape) == entry["shape"], name
+            assert str(tensor.dtype).removeprefix("torch.") == entry["dtype"], name
+            if manifest is not None:
+                assert tensor.nbytes == manifest.storages[name].nbytes, name
+            del tensor
+
+    _, config, version, _ = shards[0]
+    mismatch = {**config, "tp_size": tp_size + 1}
+    for kind, fields in (("lookup", {}), ("fetch_state", {"version": version})):
+        reply = _exchange(paths[0], backend, kind, config=mismatch, **fields)
+        assert reply["status"] == "mismatch", f"{kind} accepted a different TP size"
+        assert "entries" not in reply
 
 
 def main():
@@ -179,200 +169,42 @@ def main():
     dist_init_method = f"tcp://127.0.0.1:{dist_port}"
     print(f"dist_init_method = {dist_init_method}")
 
-    # Clean up old files
-    for pp_rank in range(pp_size):
-        for tp_rank in range(tp_size):
-            for suffix in [".sock", ".ready", ".done"]:
-                p = _temp_path(tp_size, pp_rank, tp_rank, suffix)
-                if os.path.exists(p):
-                    os.unlink(p)
+    ctx = mp.get_context("spawn")
+    with tempfile.TemporaryDirectory(prefix="sglang-ipc-", dir="/tmp") as tmp:
+        paths = [os.path.join(tmp, f"rank{rank}.sock") for rank in range(total_ranks)]
+        procs = []
+        try:
+            for rank, path in enumerate(paths):
+                proc = ctx.Process(
+                    target=run_single_daemon,
+                    args=(args, rank, dist_init_method, path),
+                    name=f"daemon_gpu{rank}",
+                )
+                proc.start()
+                procs.append(proc)
+                print(f"Launched daemon rank={rank} pid={proc.pid}")
 
-    mp.set_start_method("spawn", force=True)
-
-    # Launch all daemon processes
-    procs = []
-    for pp_rank in range(pp_size):
-        for tp_rank in range(tp_size):
-            gpu_id = pp_rank * tp_size + tp_rank
-            sock_path = _temp_path(tp_size, pp_rank, tp_rank, ".sock")
-            rdy_path = _temp_path(tp_size, pp_rank, tp_rank, ".ready")
-            done_path = _temp_path(tp_size, pp_rank, tp_rank, ".done")
-
-            p = mp.Process(
-                target=run_single_daemon,
-                args=(
-                    args.model_path,
-                    gpu_id,
-                    tp_size,
-                    tp_rank,
-                    pp_size,
-                    pp_rank,
-                    dist_init_method,
-                    sock_path,
-                    rdy_path,
-                    done_path,
-                    args.load_format,
-                    args.dtype,
-                    args.quantization,
-                    args.trust_remote_code,
-                ),
-                name=f"daemon_gpu{gpu_id}",
-            )
-            p.start()
-            procs.append(p)
-            print(
-                f"Launched daemon gpu={gpu_id} pp_rank={pp_rank} "
-                f"tp_rank={tp_rank} pid={p.pid}"
-            )
-
-    # Wait for all daemons to be ready
-    print("Waiting for all daemons to load model...")
-    start = time.time()
-    error_found = False
-    for pp_rank in range(pp_size):
-        for tp_rank in range(tp_size):
-            ready_path = _temp_path(tp_size, pp_rank, tp_rank, ".ready")
-            while not os.path.exists(ready_path):
-                elapsed = time.time() - start
-                if elapsed > args.timeout:
-                    print(
-                        f"ERROR: Daemon pp_rank={pp_rank} tp_rank={tp_rank} "
-                        f"timeout after {args.timeout}s"
-                    )
-                    error_found = True
-                    break
-                for p in procs:
-                    if not p.is_alive() and not os.path.exists(ready_path):
-                        print(
-                            f"ERROR: Daemon pid={p.pid} exited with code {p.exitcode}"
+            start = time.monotonic()
+            while not all(os.path.exists(path + ".ready") for path in paths):
+                for proc in procs:
+                    if not proc.is_alive():
+                        raise RuntimeError(
+                            f"{proc.name} exited with code {proc.exitcode}"
                         )
-                        error_found = True
-                        break
-                if error_found:
-                    break
-                time.sleep(2)
-
-            if error_found:
-                break
-
-            with open(ready_path) as f:
-                content = f.read()
-                if content.startswith("ERROR:"):
-                    print(
-                        f"ERROR: Daemon pp_rank={pp_rank} tp_rank={tp_rank} "
-                        f"failed: {content.strip()}"
-                    )
-                    error_found = True
-                    break
-
-            print(
-                f"Daemon pp_rank={pp_rank} tp_rank={tp_rank} ready "
-                f"({time.time() - start:.0f}s)"
-            )
-        if error_found:
-            break
-
-    if error_found:
-        for p in procs:
-            if p.is_alive():
-                p.terminate()
-        sys.exit(1)
-
-    print(
-        f"\nAll {total_ranks} daemons ready! Total load time: {time.time() - start:.1f}s"
-    )
-
-    # Query config from daemon (pp_rank=0, tp_rank=0)
-    from sglang.srt.utils import MultiprocessingSerializer
-
-    socket_path_0 = _temp_path(tp_size, 0, 0, ".sock")
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(10)
-    s.connect(socket_path_0)
-    send_msg(s, {"type": "query_config"})
-    result = recv_msg(s)
-    s.close()
-    daemon_config = result.get("config", {})
-    print(
-        f"\nDaemon (0,0) config: model={daemon_config.get('checkpoint_id')}, "
-        f"arch={daemon_config.get('model_arch')}, "
-        f"tp_size={daemon_config.get('tp_size')}, "
-        f"dtype={daemon_config.get('dtype')}"
-    )
-
-    # Fetch state from daemon (pp_rank=0, tp_rank=0)
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(300)
-    s.connect(socket_path_0)
-    send_msg(s, {"type": "fetch_state", "config": daemon_config})
-    tic = time.perf_counter()
-    result = recv_msg(s)
-    fetch_time = time.perf_counter() - tic
-    s.close()
-
-    print(
-        f"\nFetch from daemon (0,0): status={result['status']}, time={fetch_time:.2f}s"
-    )
-
-    if result["status"] == "ok":
-        entries = result["entries"]
-        print(f"Received {len(entries)} IPC handles from daemon (0,0)")
-
-        sample_names = list(entries.keys())[:5]
-        for name in sample_names:
-            entry = entries[name]
-            imported = MultiprocessingSerializer.deserialize(entry["handle"])
-            print(
-                f"  {name}: shape={tuple(imported.shape)}, "
-                f"dtype={imported.dtype}, device={imported.device}"
-            )
-            del imported
-
-        print("\nIPC import OK!")
-    else:
-        print(f"ERROR: fetch_state returned {result}")
-        for pp_rank in range(pp_size):
-            for tp_rank in range(tp_size):
-                done = _temp_path(tp_size, pp_rank, tp_rank, ".done")
-                with open(done, "w") as f:
-                    f.write("done\n")
-        for p in procs:
-            if p.is_alive():
-                p.terminate()
-        sys.exit(1)
-
-    # Test config mismatch
-    mismatch_config = dict(daemon_config)
-    mismatch_config["tp_size"] = daemon_config.get("tp_size", 1) + 1
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(10)
-    s.connect(socket_path_0)
-    send_msg(s, {"type": "fetch_state", "config": mismatch_config})
-    result = recv_msg(s)
-    s.close()
-    if result["status"] == "mismatch":
-        print("Config mismatch detection: OK")
-    else:
-        print(f"WARNING: Expected mismatch, got {result['status']}")
-
-    # Signal all daemons done
-    for pp_rank in range(pp_size):
-        for tp_rank in range(tp_size):
-            done = _temp_path(tp_size, pp_rank, tp_rank, ".done")
-            with open(done, "w") as f:
-                f.write("done\n")
-    for p in procs:
-        p.join(timeout=15)
-        if p.is_alive():
-            p.terminate()
-
-    # Clean up
-    for pp_rank in range(pp_size):
-        for tp_rank in range(tp_size):
-            for suffix in [".sock", ".ready", ".done"]:
-                path = _temp_path(tp_size, pp_rank, tp_rank, suffix)
-                if os.path.exists(path):
-                    os.unlink(path)
+                if time.monotonic() - start > args.timeout:
+                    raise TimeoutError(f"Daemons did not start within {args.timeout}s")
+                time.sleep(1)
+            print(f"All {total_ranks} daemons ready in {time.monotonic() - start:.1f}s")
+            check_snapshots(paths, tp_size)
+        finally:
+            for proc in procs:
+                if proc.is_alive():
+                    proc.terminate()
+            for proc in procs:
+                proc.join(timeout=15)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join()
 
     print("\n=== E2E Test Passed! ===")
 
