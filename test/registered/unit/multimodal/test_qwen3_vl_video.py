@@ -71,12 +71,6 @@ _CASES = [
 ]
 
 
-@pytest.fixture(autouse=True)
-def _decode_without_pinned_memory():
-    with patch("sglang.srt.utils.video_decoder._is_cpu_engine", return_value=True):
-        yield
-
-
 @pytest.fixture(scope="module")
 def video_path(tmp_path_factory):
     # Moving gradients at a size that is no multiple of 32 and not square.
