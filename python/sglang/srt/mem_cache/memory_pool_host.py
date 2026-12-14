@@ -288,6 +288,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.device = device
         self.pin_memory = pin_memory
         self.allocator = get_allocator_from_storage(allocator_type)
+        self.shares_host_buffer = self.allocator.shared_across_ranks
         self.page_size = slot_page_size
         self.size = num_host_pages * slot_page_size
         self.layout = layout
@@ -304,7 +305,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         else:
             mapping_lengths = [num_host_pages * self.layer_num * self.item_bytes]
         allocation_bytes, available_bytes = host_memory_preflight(
-            mapping_lengths,
+            self.allocator.rank_share_of(mapping_lengths),
             allocator=self.allocator,
             device=self.gpu_device,
         )

@@ -6,7 +6,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
+from sglang.srt.arg_groups.model_override_base import (
+    model_config_of,
+    resolving_view,
+    use_mla_backend,
+)
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
@@ -116,6 +120,7 @@ def handle_hicache(server_args: Any):
 
     resolve_hicache_host_memory_mode(server_args)
     validate_hicache_host_memory_mode(server_args)
+    validate_hicache_share_host_pool(server_args)
 
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         # The shared host pool must match KV transfer's per-layer buffers.
@@ -451,6 +456,43 @@ def resolve_unified_memory_layout_io(server_args: Any):
         "pool's strided KV rows, switching to the page_first layout with the "
         "kernel io backend"
     )
+
+
+def validate_hicache_share_host_pool(server_args: Any):
+    """--hicache-share-host-pool maps one host pool in every TP rank, which is
+    only sound when the ranks hold identical pages and one write path fills them."""
+    cfg = resolving_view(server_args)
+    if cfg.hicache_share_host_pool_multiplier < 1:
+        raise ValueError("--hicache-share-host-pool-multiplier must be at least 1.")
+    if not cfg.hicache_share_host_pool:
+        return
+    if not cfg.enable_hierarchical_cache:
+        raise ValueError(
+            "--hicache-share-host-pool requires --enable-hierarchical-cache."
+        )
+    if cfg.hicache_size <= 0:
+        raise ValueError("--hicache-share-host-pool requires --hicache-size.")
+    unsupported = {
+        "a storage backend": cfg.hicache_storage_backend is not None,
+        "--hicache-host-memory-mode buffer_only": cfg.hicache_host_memory_mode
+        != "cache",
+        "--hicache-write-policy write_back": cfg.hicache_write_policy == "write_back",
+        "more than one node": cfg.nnodes > 1,
+        "pipeline parallelism": cfg.pp_size > 1,
+        "DP attention": attn_dp_enabled_of(cfg),
+        "decode context parallelism": cfg.dcp_size > 1,
+        "prefill/decode disaggregation": cfg.disaggregation_mode != "null",
+        "HiSparse": cfg.enable_hisparse,
+    }
+    for name, present in unsupported.items():
+        if present:
+            raise ValueError(f"--hicache-share-host-pool does not support {name}.")
+    # Ranks write disjoint pages of one buffer, so the pages must not differ per rank.
+    if model_config_of(server_args).get_total_num_kv_heads() != 1:
+        raise ValueError(
+            "--hicache-share-host-pool needs every TP rank to hold the same KV "
+            "pages, which holds only for a model with a single KV head."
+        )
 
 
 def validate_hicache_host_memory_mode(server_args: Any):
