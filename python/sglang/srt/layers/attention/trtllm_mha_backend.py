@@ -55,6 +55,8 @@ from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
 from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
     PrimsTSFamily,
     PrimsTSVerifyAttention,
+    parse_batch_splits,
+    prims_ts_window_split_supported,
 )
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
@@ -107,6 +109,25 @@ _XQA_SEMAPHORE_BYTES = 8 * 1024 * 1024
 # FP8 K/V (_bf16q_fp8kv_context; requests are grouped under it, a longer request gets
 # its own group).
 _BF16Q_FP8KV_SCRATCH_TOKENS = 262144
+# SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS=vt / vts: per-batch plans of the BF16
+# SWA Prims-TS family keyed by (compute capability, per-rank KV heads). VR L0 cold
+# sweep, Rhea 301712 (FlashInfer 0.7.7, Ergo TP8: 8 q / 1 KV head, window 511, us
+# per call, automatic plan -> table). "vt" keeps one split: one KV instance + 6 KV
+# stages to B20 (q_len 8: B1 5.54 -> 5.35, B4 6.20 -> 5.51, B8 6.32 -> 5.62, B12
+# 6.37 -> 5.70; q_len 7 alike), one KV instance B21 and up (B26 7.66 -> 6.44, B50
+# 8.97 -> 6.89, B83 10.30 -> 8.51, B105 11.53 -> 9.11).
+_SWA_BF16_VT_SPLITS = {
+    ((10, 7), 1): "20:1:num_insts_kv=1+kv_stages=6,100000:1:num_insts_kv=1",
+}
+# "vts" adds window splits where they win (cluster SMEM merge of BF16 partials with
+# an FP32 merge; needs FlashInfer patch 0005): B1-4 5 splits + 6 stages 4.79-4.99
+# (vt 5.34-5.51), B5-8 5 splits tile_q 16 5.15-5.28 (vt 5.54-5.61), B9+ the vt plans.
+_SWA_BF16_VTS_SPLITS = {
+    ((10, 7), 1): "4:5:num_insts_kv=1+kv_stages=6,8:5:num_insts_kv=1+tile_size_q=16,"
+    "20:1:num_insts_kv=1+kv_stages=6,100000:1:num_insts_kv=1",
+}
+# Compute capabilities whose vt / vts tables apply tile_q 16 entries at every q_len.
+_SWA_BF16_VT_ANY_Q_LEN = {(10, 7)}
 # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT: the draft runner's Prims-TS verify plan.
 _PRIMS_TS_DRAFT_SPLITS = 32
 _PRIMS_TS_DRAFT_CONFIG_FIELDS = (("tile_size_q", 16), ("kv_stages", 6))
@@ -666,6 +687,65 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             and not self.is_draft_runner
         )
 
+    def _swa_bf16_window_splits(self, strict: bool = False, kv_heads: int = 1) -> dict:
+        """PrimsTSFamily fields of the BF16 SWA family's per-batch window splits
+        (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS): {} when the table is
+        empty. On a FlashInfer that cannot plan a window split (stock 0.7.7, no
+        patch 0005) the table's split entries run one split with their plan
+        fields ("vts": the "vt" table)."""
+        spec = envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS.get().strip()
+        cc = tuple(torch.cuda.get_device_capability(self.device))
+        any_q = {}
+        if spec in ("vt", "vts") and cc in _SWA_BF16_VT_ANY_Q_LEN:
+            any_q = dict(split_entries_any_q_len=True)
+        if spec == "auto":
+            spec = ""  # no per-GPU window-split table in this port: one split
+        name = spec if spec in ("vt", "vts") else ""
+        can_split = prims_ts_window_split_supported()
+        if name:
+            if name == "vts" and not can_split:
+                name = "vt"
+            spec = (_SWA_BF16_VT_SPLITS if name == "vt" else _SWA_BF16_VTS_SPLITS).get(
+                (cc, kv_heads), ""
+            )
+            if not spec:
+                if strict:
+                    raise RuntimeError(
+                        f"SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT: no code-{name} BF16 SWA "
+                        f"split table for compute capability {cc} at {kv_heads} KV "
+                        "heads per rank."
+                    )
+                logger.warning(
+                    "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS=%s: no table for "
+                    "%s at %d KV heads per rank; the BF16 SWA family keeps one split.",
+                    name,
+                    cc,
+                    kv_heads,
+                )
+        table = parse_batch_splits(spec)
+        if any(splits > 1 for _, splits, _ in table) and not can_split:
+            one_split = tuple((b, 1, fields) for b, _, fields in table)
+            logger.warning(
+                "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS: %s cannot plan a "
+                "sliding-window KV split (the cluster SMEM merge with PDL needs "
+                "FlashInfer patch 0005); the BF16 SWA family runs %s.",
+                trtllm_mha_prims_ts_fi.describe(),
+                one_split,
+            )
+            table = one_split
+        if not any(splits > 1 for _, splits, _ in table):
+            # One split everywhere: only the per-batch plan fields apply (no reducer).
+            if any(fields for _, _, fields in table):
+                return dict(batch_splits=table, **any_q)
+            return {}
+        # One KV loop iteration per split at least: a window holds a few tiles.
+        return dict(
+            batch_splits=table,
+            split_kv_mode="cluster_smem_reduction",
+            min_loop_iters=1,
+            **any_q,
+        )
+
     def _init_prims_ts(self, model_runner: ModelRunner):
         """Prims-TS verify attention for the families the SGLANG_TRTLLM_MHA_PRIMS_TS_*
         flags enable and this model has layers for; None when there are none."""
@@ -829,6 +909,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     skipped.add(name)
                     continue
                 family = dict(q_dtype=self.q_data_type, kv_dtype=kv_dtype)
+                if name == "swa" and kv_dtype == torch.bfloat16:
+                    family.update(
+                        self._swa_bf16_window_splits(strict, module.tp_k_head_num)
+                    )
+            family.setdefault("split_kv_mode", split_kv_mode)
             families[name] = PrimsTSFamily(
                 name=name,
                 mask_type="causal",
@@ -837,7 +922,6 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 num_kv_heads=module.tp_k_head_num,
                 head_dim=module.head_dim,
                 splits=max(0, splits[name]),
-                split_kv_mode=split_kv_mode,
                 config_fields=config_fields,
                 launch_fields=launch_fields,
                 early_trigger=early_trigger,
@@ -873,7 +957,17 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
             + ", ".join(
                 f"{f.name} ({f.mask_type}, window_left {f.window_left}, splits "
-                f"{f.splits or 'auto'}, Q {str(f.q_dtype).replace('torch.', '')} / KV "
+                f"{f.splits or 'auto'}"
+                + (
+                    f", per batch {f.split_kv_mode or 'one split'} "
+                    + ",".join(
+                        f"B<={b}:{n}" + (f"{dict(fl)}" if fl else "")
+                        for b, n, fl in f.batch_splits
+                    )
+                    if f.batch_splits
+                    else ""
+                )
+                + f", Q {str(f.q_dtype).replace('torch.', '')} / KV "
                 f"{str(f.kv_dtype).replace('torch.', '')})"
                 for f in families.values()
             )

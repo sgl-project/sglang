@@ -79,18 +79,119 @@ class PrimsTSFamily:
     # Standalone split-KV reducer: "" keeps FlashInfer's; "wide[:k=v]" plans
     # with trtllm_mha_prims_ts_reducer's (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER).
     reducer: str = ""
+    # Per-batch forced KV splits: ((max_batch, splits, fields), ...) in ascending
+    # max_batch; the first entry with batch_size <= max_batch applies (splits <= 1
+    # keeps one split; its FmhaDecodeConfig ``fields`` go over ``config_fields``),
+    # batches above the last entry use ``splits``. The BF16 SWA family's table
+    # (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS), planned with ``split_kv_mode``
+    # (cluster_smem_reduction) and ``min_loop_iters`` 1 when it splits.
+    batch_splits: tuple = ()
+    # A batch_splits entry whose tile_size_q groups several verify tokens per Q CTA
+    # is skipped at a q_len that does not fill those tiles (GB300 L0 4104897);
+    # True applies it at every q_len (VR L0: 5 splits tile_q 16 at q_len 7 B5-8
+    # 5.17-5.28 us vs 6.22-6.28 skipped; the "vts" table only).
+    split_entries_any_q_len: bool = False
 
     def uses_pdl(self) -> bool:
         return any(k == "use_pdl" and v for k, v in self.launch_fields)
 
+    def _split_entry(self, batch_size: int, q_len: int = 0):
+        """The ``batch_splits`` entry for ``batch_size``, or None. An entry whose
+        ``tile_size_q`` groups several verify tokens per Q CTA applies only when
+        ``q_len`` fills those tiles (q_len 0: unknown, applies)."""
+        for max_batch, splits, split_fields in self.batch_splits:
+            if batch_size <= max_batch:
+                tile_q = dict(split_fields).get("tile_size_q", 0)
+                heads = max(1, self.num_qo_heads // max(1, self.num_kv_heads))
+                tokens = tile_q // heads if tile_q > heads else 1
+                if (
+                    q_len > 0
+                    and tokens > 1
+                    and q_len % tokens
+                    and not self.split_entries_any_q_len
+                ):
+                    return None
+                return (max_batch, splits, split_fields)
+        return None
+
     def fields_for(self, batch_size: int, q_len: int = 0) -> tuple:
-        return self.config_fields
+        entry = self._split_entry(batch_size, q_len)
+        if entry is None or not entry[2]:
+            return self.config_fields
+        merged = dict(self.config_fields)
+        merged.update(entry[2])
+        return tuple(merged.items())
 
     def splits_for(self, batch_size: int, q_len: int = 0) -> int:
+        if any(batch_size <= max_batch for max_batch, _, _ in self.batch_splits):
+            entry = self._split_entry(batch_size, q_len)
+            if entry is None:
+                return 0
+            return entry[1] if entry[1] > 1 else 0
         return self.splits
 
     def per_batch(self) -> bool:
         """Whether the plan (and its scratch) depends on the batch beyond its size."""
+        return bool(self.batch_splits)
+
+
+_BOOL_CONFIG_FIELDS = frozenset(
+    {"use_keeps_mma_ab", "groups_tokens_heads_q", "use_pdl", "early_launch_dependents"}
+)
+
+
+def parse_config_fields(spec: str) -> tuple:
+    """``"tile_size_q=16,use_keeps_mma_ab=1"`` -> (("tile_size_q", 16),
+    ("use_keeps_mma_ab", True)): FmhaDecodeConfig overrides (integers; the
+    boolean fields take 0/1)."""
+    fields = []
+    for item in (spec or "").replace(" ", "").split(","):
+        if not item:
+            continue
+        name, sep, value = item.partition("=")
+        if not sep or not name.isidentifier():
+            raise ValueError(f"Prims-TS config field {item!r}: want name=int")
+        number = int(value)
+        fields.append((name, bool(number) if name in _BOOL_CONFIG_FIELDS else number))
+    return tuple(fields)
+
+
+def parse_batch_splits(spec: str) -> tuple:
+    """``"3:5:num_insts_kv=1,8:0"`` -> ((3, 5, (("num_insts_kv", 1),)), (8, 0, ())):
+    PrimsTSFamily.batch_splits, entries ``max_batch:splits[:field=int[+field=int...]]``
+    (splits 0 or 1 keeps one split; the fields are FmhaDecodeConfig overrides for
+    those batches). Ascending max_batch required."""
+    table, last = [], 0
+    for item in (spec or "").replace(" ", "").split(","):
+        if not item:
+            continue
+        parts = item.split(":", 2)
+        if len(parts) < 2:
+            raise ValueError(
+                f"Prims-TS per-batch splits {item!r}: want max_batch:splits[:fields]"
+            )
+        max_batch, splits = int(parts[0]), int(parts[1])
+        fields = (
+            parse_config_fields(parts[2].replace("+", ",")) if len(parts) > 2 else ()
+        )
+        if max_batch <= last or splits < 0:
+            raise ValueError(
+                f"Prims-TS per-batch splits {spec!r}: max_batch must ascend, splits >= 0"
+            )
+        last = max_batch
+        table.append((max_batch, splits, fields))
+    return tuple(table)
+
+
+def prims_ts_window_split_supported() -> bool:
+    """Whether the installed FlashInfer plans a forced sliding-window split with
+    the cluster SMEM reducer and PDL (FlashInfer patch 0005: window-span split
+    fanout, cluster split PDL). Stock FlashInfer 0.7.7 does not."""
+    from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi as pts_fi
+
+    try:
+        return hasattr(pts_fi.module("config"), "_max_sliding_window_span_kv")
+    except Exception:  # noqa: BLE001 - experimental API
         return False
 
 
@@ -515,6 +616,17 @@ class PrimsTSVerifyAttention:
             )
         except Exception:  # noqa: BLE001 - private field
             policy_str = "?"
+        if fam.batch_splits:
+            self._log_once(
+                ("batch_splits", name, q_len, splits),
+                "Prims-TS %s verify attention: per-batch window splits %s (%s) from "
+                "batch %d (table %s).",
+                name,
+                splits or 1,
+                fam.split_kv_mode or "automatic mode",
+                batch_size,
+                fam.batch_splits,
+            )
         self._log_once(
             (
                 "plan",

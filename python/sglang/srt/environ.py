@@ -1729,6 +1729,18 @@ class Envs:
     # planned with SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER, else at exit. A
     # malformed value raises at backend init (fail fast).
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER = EnvStr("")
+    # Per-batch window splits / plan fields of a BF16 SWA Prims-TS family, as
+    # "max_batch:splits[:field=int+field=int],..." in ascending max_batch (splits 0/1
+    # = one split; the fields are FmhaDecodeConfig overrides for those batches;
+    # batches above the last entry keep the automatic plan); "" or "auto" (no
+    # per-GPU table in this port) turn it off; "vt" / "vts": the VR tables measured
+    # per KV-head count (trtllm_mha_backend _SWA_BF16_VT_SPLITS: one split, plan fields
+    # only; _SWA_BF16_VTS_SPLITS: plus window splits). A split request's window is
+    # cut into up to `splits` KV ranges merged in-kernel through cluster SMEM (BF16
+    # partials, FP32 merge), PDL kept; that needs FlashInfer patch 0005, so on stock
+    # FlashInfer 0.7.7 the split entries run one split with their fields ("vts" runs
+    # "vt"; warning).
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS = EnvStr("auto")
     # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
     # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,

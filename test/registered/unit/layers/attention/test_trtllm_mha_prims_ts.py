@@ -289,6 +289,71 @@ class TestPrimsTSFamilies(CustomTestCase):
             )
         )
 
+    def test_window_split_tables_on_stock_flashinfer(self):
+        # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS without FlashInfer patch
+        # 0005: split entries run one split with their fields; "vts" runs "vt".
+        backend = _backend(
+            draft_runner=False,
+            data_type=torch.float8_e4m3fn,
+            swa_data_type=torch.bfloat16,
+        )
+        cases = {
+            "3:5:num_insts_kv=1": ((3, 1, (("num_insts_kv", 1),)),),
+            "vts": (
+                (20, 1, (("num_insts_kv", 1), ("kv_stages", 6))),
+                (100000, 1, (("num_insts_kv", 1),)),
+            ),
+            "auto": (),
+        }
+        for spec, table in cases.items():
+            with (
+                self.subTest(spec=spec),
+                _prims_ts_env(
+                    SGLANG_TRTLLM_MHA_PRIMS_TS_SWA=True,
+                    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS=spec,
+                ) as made,
+                patch.object(
+                    trtllm_mha_backend,
+                    "prims_ts_window_split_supported",
+                    return_value=False,
+                ),
+            ):
+                backend._init_prims_ts(_runner(_Attn(511)))
+                ((families, _),) = made
+                (swa,) = families
+                self.assertEqual(swa.batch_splits, table)
+                self.assertEqual(swa.split_kv_mode, "")
+                self.assertEqual(swa.splits_for(2, 8), 0)
+                if table:
+                    self.assertEqual(dict(swa.fields_for(2, 8))["num_insts_kv"], 1)
+
+    def test_window_split_table_with_patch_0005(self):
+        backend = _backend(
+            draft_runner=False,
+            data_type=torch.float8_e4m3fn,
+            swa_data_type=torch.bfloat16,
+        )
+        with (
+            _prims_ts_env(
+                SGLANG_TRTLLM_MHA_PRIMS_TS_SWA=True,
+                SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS="vts",
+            ) as made,
+            patch.object(
+                trtllm_mha_backend,
+                "prims_ts_window_split_supported",
+                return_value=True,
+            ),
+        ):
+            backend._init_prims_ts(_runner(_Attn(511)))
+        ((families, _),) = made
+        (swa,) = families
+        self.assertEqual(swa.split_kv_mode, "cluster_smem_reduction")
+        self.assertEqual(swa.min_loop_iters, 1)
+        self.assertEqual(swa.splits_for(4, 8), 5)
+        self.assertEqual(swa.splits_for(6, 7), 5)  # tile_q 16 at every q_len (VR)
+        self.assertEqual(dict(swa.fields_for(6, 7))["tile_size_q"], 16)
+        self.assertEqual(swa.splits_for(12, 8), 0)
+
     def test_draft_runner_plan(self):
         backend = _backend(draft_runner=True, data_type=torch.bfloat16)
         with _prims_ts_env(SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT=True) as made:
