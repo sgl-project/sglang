@@ -2198,6 +2198,24 @@ class ServingChatTestCase(CustomTestCase):
             _is_grammar_accept_string(whole, "plan</think><tool_call>alpha</tool_call>")
         )
 
+    def test_glm47_forced_tool_call_keeps_the_whole_turn_grammar(self):
+        """The gated reasoning phase is unconstrained, so EOS before </think>
+        would end a required or named tool choice with no call. The whole-turn
+        grammar forbids any stop before </think> and a tool call."""
+        self._glm47_chat(splits_at_token_ids=True)
+        call = "<tool_call>alpha</tool_call>"
+        for tool_choice in (
+            "required",
+            ToolChoice(function=ToolChoiceFuncName(name="alpha")),
+        ):
+            with self.subTest(tool_choice=tool_choice):
+                adapted, variant = self._glm47_adapted(tool_choice=tool_choice)
+                self.assertIsNone(variant)
+                whole = Grammar.from_ebnf(adapted.sampling_params["ebnf"])
+                self.assertTrue(_is_grammar_accept_string(whole, "plan</think>" + call))
+                self.assertFalse(_is_grammar_accept_string(whole, "plan"))
+                self.assertFalse(_is_grammar_accept_string(whole, "plan</think>"))
+
     def test_glm47_request_carries_the_post_reasoning_grammar(self):
         """With reasoning on and a reasoning parser that splits at the token
         ids, the whole-turn glm47 grammar travels with its post-reasoning

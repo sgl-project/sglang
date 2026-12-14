@@ -2498,12 +2498,15 @@ class OpenAIServingChat(OpenAIServingBase):
         # stays in charge:
         # - a reasoning parser, which sets up the token-id gate, and that
         #   splits the output where the gate does (at the token ids);
+        # - tool_choice "auto": the gated reasoning phase is unconstrained, so a
+        #   forced tool call ("required" or named) would no longer be guaranteed;
         # - output that the grammar and require_reasoning both open in the
         #   reasoning.
         if (
             constraint is None
             or self.reasoning_parser is None
             or not self._reasoning_parser_splits_at_token_ids
+            or request.tool_choice != "auto"
             or not (grammar_thinking and thinking_mode)
         ):
             return constraint, None
