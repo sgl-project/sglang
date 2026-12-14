@@ -1,0 +1,168 @@
+"""CPU tests for a single GaaD draft with real XGrammar matchers."""
+
+import unittest
+from unittest.mock import patch
+
+from xgrammar import GrammarCompiler, GrammarMatcher, TokenizerInfo
+
+from sglang.srt.speculative.gaad_planner import plan_grammar_draft
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+# Byte tokens have their byte values as IDs. "ab" can also be one token.
+EOS = 127
+AB = 256
+PQX = 257
+VOCAB = [bytes([i]) for i in range(256)] + [b"ab", b"pqx"]
+
+
+def plan(matcher, draft=(), *, width=16, remaining=32, vocab_size=len(VOCAB)):
+    return plan_grammar_draft(
+        matcher=matcher,
+        draft_tokens=draft,
+        vocab_size=vocab_size,
+        max_draft_tokens=width,
+        remaining_tokens=remaining,
+    )
+
+
+class TestGrammarDraft(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.compiler = GrammarCompiler(
+            TokenizerInfo(VOCAB, stop_token_ids=EOS), max_threads=1
+        )
+
+    def matcher(self, regex):
+        return GrammarMatcher(self.compiler.compile_regex(regex))
+
+    def test_json_uses_committed_prefix_and_respects_whitespace(self):
+        schema = {
+            "type": "object",
+            "properties": {"city": {"type": "string"}, "unit": {"type": "string"}},
+            "required": ["city", "unit"],
+            "additionalProperties": False,
+        }
+        for whitespace, expected in [(False, b',"unit":"'), (True, b"")]:
+            with self.subTest(any_whitespace=whitespace):
+                ctx = self.compiler.compile_json_schema(
+                    schema, any_whitespace=whitespace, separators=(",", ":")
+                )
+                matcher = GrammarMatcher(ctx)
+                for token in '{"city":"北京"'.encode():
+                    self.assertTrue(matcher.accept_token(token))
+
+                draft = plan(matcher)
+                self.assertEqual(draft.token_ids, tuple(expected))
+                self.assertEqual(draft.from_grammar, (True,) * len(expected))
+                self.assertEqual(plan(matcher), draft)
+                self.assertTrue(matcher.accept_token(ord(",")))
+
+    def test_committed_prefix_ends_inside_utf8_character(self):
+        matcher = self.matcher("北京")
+        encoded = "北京".encode()
+        self.assertTrue(matcher.accept_token(encoded[0]))
+        self.assertEqual(plan(matcher).token_ids, tuple(encoded[1:]))
+
+    def test_standalone_planning_does_not_copy_matcher_history(self):
+        for regex, expected, first in [("[xy]", b"", "x"), ("cdef", b"cd", "c")]:
+            with self.subTest(regex=regex):
+                matcher = self.matcher(regex)
+                with patch.object(matcher, "fork", wraps=matcher.fork) as fork:
+                    draft = plan(matcher, width=2)
+                self.assertEqual(draft.token_ids, tuple(expected))
+                fork.assert_not_called()
+                self.assertTrue(matcher.accept_token(ord(first)))
+
+    def test_extend_after_model_choice(self):
+        matcher = self.matcher("[xy]cd[zw]")
+        self.assertEqual(plan(matcher).token_ids, ())
+        draft = plan(matcher, b"x")
+        self.assertEqual(draft.token_ids, tuple(b"xcd"))
+        self.assertEqual(draft.from_grammar, (False, True, True))
+
+    def test_resume_model_only_after_agreement(self):
+        matcher = self.matcher("[xy]cd[zw]")
+        draft = plan(matcher, b"xcdz")
+        self.assertEqual(draft.token_ids, tuple(b"xcdz"))
+        self.assertEqual(draft.from_grammar, (False, True, True, False))
+        # z would be legal, but the original draft predicted it after a different prefix.
+        self.assertEqual(plan(matcher, b"xcez").token_ids, tuple(b"xcd"))
+
+    def test_same_text_with_different_tokenization_invalidates_suffix(self):
+        matcher = self.matcher("ab[xy]")
+        self.assertEqual(plan(matcher, b"abx").token_ids, (AB,))
+        draft = plan(matcher, [AB, ord("x")])
+        self.assertEqual(draft.token_ids, (AB, ord("x")))
+        self.assertEqual(draft.from_grammar, (True, False))
+
+    def test_token_crossing_forced_boundary(self):
+        matcher = self.matcher("p[qr]x")
+        # A longer vocabulary token can include the choice. Do not force "p".
+        self.assertEqual(plan(matcher).token_ids, ())
+        draft = plan(matcher, [PQX])
+        self.assertEqual(draft.token_ids, (PQX,))
+        self.assertEqual(draft.from_grammar, (False,))
+
+    def test_invalid_model_token_stops_at_valid_prefix(self):
+        matcher = self.matcher("[xy][zw]")
+        for invalid in (ord("!"), EOS, -1, len(VOCAB)):
+            with self.subTest(invalid=invalid):
+                draft = plan(matcher, [ord("x"), invalid, ord("z")])
+                self.assertEqual(draft.token_ids, (ord("x"),))
+
+    def test_model_vocabulary_bound(self):
+        matcher = self.matcher("aab[xy]")
+        self.assertEqual(plan(matcher, vocab_size=AB).token_ids, (ord("a"),))
+
+    def test_out_of_vocab_jump_replans_from_model_token(self):
+        # XGrammar encodes "pqx" as one token outside the model vocabulary.
+        # After accepting the model's "p", the next jump must start at "q".
+        matcher = self.matcher("cpqxd[xy]")
+        draft = plan(matcher, b"cpqxdy", vocab_size=PQX)
+        self.assertEqual(draft.token_ids, tuple(b"cpqxdy"))
+        self.assertEqual(draft.from_grammar, (True, False, True, True, True, False))
+        short = plan(matcher, b"cp", vocab_size=PQX)
+        self.assertEqual(short.token_ids, tuple(b"cpqxd"))
+        self.assertEqual(short.from_grammar, (True, False, True, True, True))
+        # The model may still have tokens when the jump fills the budget.
+        limited = plan(matcher, b"cpqxdy", width=1, vocab_size=PQX)
+        self.assertEqual(limited.token_ids, (ord("c"),))
+
+    def test_out_of_vocab_jump_requires_valid_matching_draft(self):
+        matcher = self.matcher("cpqxd[xy]")
+        # Diverged prefix, illegal replacement, or no replacement.
+        for source in (b"!pqxdy", b"c!qxdy", b"c"):
+            with self.subTest(source=source):
+                draft = plan(matcher, source, vocab_size=PQX)
+                self.assertEqual(draft.token_ids, (ord("c"),))
+                self.assertEqual(draft.from_grammar, (True,))
+
+    def test_budget_reserves_target_token(self):
+        matcher = self.matcher("[xy]cde")
+        for width, remaining, expected in [
+            (0, 8, b""),
+            (4, 0, b""),
+            (4, 1, b""),
+            (4, 2, b"x"),
+            (2, 8, b"xc"),
+            (4, 4, b"xcd"),
+            (4, 5, b"xcde"),
+        ]:
+            with self.subTest(width=width, remaining=remaining):
+                draft = plan(matcher, b"x", width=width, remaining=remaining)
+                self.assertEqual(draft.token_ids, tuple(expected))
+                self.assertEqual(len(draft.from_grammar), len(expected))
+
+    def test_stop_token_ends_draft_without_terminating_live_matcher(self):
+        matcher = self.matcher("x")
+        self.assertTrue(matcher.accept_token(ord("x")))
+        self.assertEqual(plan(matcher, [EOS, ord("y")]).token_ids, (EOS,))
+        self.assertTrue(matcher.accept_token(EOS))
+        self.assertEqual(plan(matcher, [EOS]).token_ids, ())
+
+
+if __name__ == "__main__":
+    unittest.main()
