@@ -1,8 +1,8 @@
 """Xing4_0 model configuration."""
 
 import logging
-from dataclasses import dataclass, field
-from typing import Dict, List
+from dataclasses import dataclass
+from typing import Dict, List, Optional
 
 from transformers import PretrainedConfig
 
@@ -44,7 +44,7 @@ class Xing4_0Config(PretrainedConfig):
 
     rms_norm_eps: float = 1e-6
 
-    rope_scaling: Dict[str, float] = field(default_factory=dict)
+    rope_parameters: Optional[Dict[str, float]] = None
     rope_theta: int = 10000
     # Interleaved RoPE layout (gptj-style) when True; neo-x style when False.
     rope_interleave: bool = True
