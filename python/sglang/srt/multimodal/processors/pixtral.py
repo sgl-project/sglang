@@ -86,7 +86,6 @@ class PixtralProcessor(BaseMultimodalProcessor):
         )
 
     def get_mm_data(self, prompt, embeddings, **kwargs):
-        """Rebuild Pixtral rows without assigning embeddings to separator tokens."""
         ids = prompt if isinstance(prompt, list) else self._tokenizer.encode(prompt)
         grid = kwargs["img_grid_thw"]
         merge = self._spatial_merge_size

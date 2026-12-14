@@ -620,40 +620,29 @@ def gather_dp_encoder_embeddings(
         parallel.attn_tp_group.broadcast(out_embeddings, src=owner_local)
         return out_embeddings
 
-    # The output embedding of every DP rank has to be padded to the longest rank's
-    # length for the all-gather.
     max_len_per_rank = max(grouped_output_lengths)
-    # The TP all-gather needs a common first dimension. Allocate that final
-    # shape directly instead of materializing a padding fragment and catting it.
+    # Allocate the padded gather shape directly instead of catting a padding slice.
     image_embeds_local_padded = _pad_mrope_vision_embeddings_for_tp_gather(
         local_embeddings, max_len_per_rank
     )
 
-    # Do all_gather to collect embeddings from all ranks
     gathered_embeds = parallel.attn_tp_group.all_gather(
         image_embeds_local_padded, dim=0
     )
 
-    # Remove padding and reconstruct per-rank embeddings
     rank_embeddings = list[torch.Tensor]()
     for rank in range(tp_size):
         start_idx = rank * max_len_per_rank
         end_idx = start_idx + grouped_output_lengths[rank]
         rank_embeddings.append(gathered_embeds[start_idx:end_idx])
 
-    # Reconstruct embeddings in the original order
     original_order_embeddings = [None] * len(output_lengths)
     current_idx = 0
     for rank in range(tp_size):
         count = rank_item_counts[rank]
         if count > 0:
-            # Get images assigned to this rank in shuffled order
-            # GPU_0 = image_idxs_local  [0]
-            # GPU_1 = image_idxs_local  [2, 1, 3]
             rank_images = item_order[current_idx : current_idx + count]
-
             rank_embed = rank_embeddings[rank]
-            # Split rank embeddings back to individual images
             embed_start = 0
             for img_idx in rank_images:
                 img_patches = output_lengths[img_idx]

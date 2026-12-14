@@ -386,7 +386,6 @@ class PixtralForConditionalGeneration(nn.Module):
         return image_embeds
 
     def _image_feature_rows(self, image: torch.Tensor) -> int:
-        """Rows ``_encode_images`` yields for one ``(1, C, H, W)`` image."""
         patch_size = self.vision_args.patch_size
         rows, cols = image.shape[-2] // patch_size, image.shape[-1] // patch_size
         if self.vision_args.mm_projector_id == PATCH_MERGE:
@@ -396,8 +395,6 @@ class PixtralForConditionalGeneration(nn.Module):
         return rows * cols
 
     def _get_dp_sharded_image_feature(self, images: List[torch.Tensor]) -> torch.Tensor:
-        """Encode a size-balanced share of the images on each attention-TP rank, then
-        gather every rank's embeddings back in image order."""
         # A bundled item's leading dim holds same-size images: balance them one by one.
         units = [image[i : i + 1] for image in images for i in range(image.shape[0])]
         patch_size = self.vision_args.patch_size
