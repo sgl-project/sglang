@@ -20,7 +20,9 @@ from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+# backend-specific: CUDA accepts maxnreg, so only a non-NVIDIA backend fails if
+# chunked_sgmv_expand passes the tuned launch options through unfiltered again.
 register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 # One entry of csgmv_configs/triton_3_5_1/lora_expand,K=4096,R=64,S=3,device=NVIDIA_H200.json
