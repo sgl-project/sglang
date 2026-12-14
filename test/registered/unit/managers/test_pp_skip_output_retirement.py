@@ -615,7 +615,7 @@ class TestLocalResult(CustomTestCase):
 
 
 class TestLocalResultBootstrap(CustomTestCase):
-    def _decisions(self, votes, *, pending=False, tp_cp_vote=True):
+    def _decisions(self, votes, *, pending=False, tp_cp_vote=True, enabled=True):
         store = PPConsensusStore.__new__(PPConsensusStore)
         store._pp_size, store._pp_rank = len(votes), 0
         store._cache_lock = threading.Lock()
@@ -628,12 +628,12 @@ class TestLocalResultBootstrap(CustomTestCase):
 
         def reduce(values, *args):
             reductions.append(values.copy())
-            return values[:-1] + [values[-1] and tp_cp_vote]
+            return values[:-1] + [values[-1] and tp_cp_vote] if enabled else values
 
         for rank in range(len(votes)):
             stage = Scheduler.__new__(Scheduler)
             stage.scheduler_stage_metrics = None
-            stage._pp_pd_local_result_on = True
+            stage._pp_pd_local_result_on = enabled
             stage.waiting_queue = stage.disagg_prefill_transfer_queue = []
             stage.attn_cp_cpu_group = stage.attn_tp_cpu_group = None
             req = _local_req(
@@ -672,7 +672,7 @@ class TestLocalResultBootstrap(CustomTestCase):
                 )
             decisions.append(stage._pp_pd_local_result(_local_batch(reqs=[req])))
         self.assertEqual(len(reductions), 1)
-        self.assertEqual(len(reductions[0]), 2)
+        self.assertEqual(len(reductions[0]), 2 if enabled else 1)
         return decisions
 
     def test_all_stages_pull_last_stage(self):
@@ -691,6 +691,9 @@ class TestLocalResultBootstrap(CustomTestCase):
 
     def test_tp_cp_disagreement_keeps_ring(self):
         self.assertEqual(self._decisions([True, True], tp_cp_vote=False), [False] * 2)
+
+    def test_disabled_gate_keeps_ring_without_extra_poll_bits(self):
+        self.assertEqual(self._decisions([True, True], enabled=False), [False] * 2)
 
     def test_registration_publishes_vote_before_ready(self):
         for rank, pulls_last, expected in ((0, True, 1), (0, False, 0), (1, False, 1)):

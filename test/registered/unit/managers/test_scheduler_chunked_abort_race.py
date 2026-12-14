@@ -292,6 +292,7 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
             envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False),
+            envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.override(False),
             patch(
                 "torch.distributed.all_gather_object",
                 side_effect=lambda votes, vote, **kw: votes.__setitem__(
@@ -312,6 +313,11 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
                 with self.subTest(votes=votes, local_vote=local_vote):
                     sched = Scheduler.__new__(Scheduler)
                     sched.init_pp_loop_state = Mock()
+                    sched.model_config = SimpleNamespace(num_hidden_layers=8)
+                    kv_manager = SimpleNamespace(pp_local_result_last_stage_layers=None)
+                    sched.disagg_prefill_bootstrap_queue = SimpleNamespace(
+                        kv_manager=kv_manager
+                    )
                     sched.pp_loop_size = 1
                     sched.pp_group = SimpleNamespace(
                         cpu_group=object(), is_last_rank=False
@@ -346,9 +352,9 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
                     all_gather.assert_called_once()
                     self.assertEqual(sched.disagg_prefill_early_send_on, all(votes))
                     self.assertEqual(sched._pp_pd_local_result_on, not any(votes))
-                    # An earlier stage then leaves decode's aux to the last one.
                     self.assertEqual(
-                        sched.disagg_prefill_leaves_aux_to_last_stage, not any(votes)
+                        kv_manager.pp_local_result_last_stage_layers,
+                        range(4, 8) if not any(votes) else None,
                     )
 
 
