@@ -8,7 +8,7 @@ from sglang.srt.configs.model_config import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_text_config(**overrides):
@@ -74,6 +74,7 @@ class TestModelConfigShapes(CustomTestCase):
         configurator.model_config = model_config
         configurator.use_mla_backend = model_config.attention_arch == AttentionArch.MLA
         configurator.is_draft_worker = False
+        configurator.post_capture_kv_active = False
         configurator.is_hybrid_swa = False
         configurator.mambaish_config = None
         configurator.kv_cache_dtype = torch.float32

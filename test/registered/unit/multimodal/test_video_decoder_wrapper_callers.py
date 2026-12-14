@@ -21,7 +21,7 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class _InMemoryVideo(VideoDecoderWrapper):
@@ -57,9 +57,7 @@ class TestVideoDecoderWrapperCallers(CustomTestCase):
     def test_ernie45_vl_preprocess_video(self):
         video = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
 
-        # The CPU engine skips pinning, which needs an accelerator.
-        with patch.object(ernie45_vl, "is_cpu", return_value=True):
-            frames, metadata = asyncio.run(ernie45_vl.preprocess_video(video))
+        frames, metadata = asyncio.run(ernie45_vl.preprocess_video(video))
 
         num_frames, height, width, channels = frames.shape
         self.assertEqual((num_frames, channels), (16, 3))
