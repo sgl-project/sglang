@@ -70,6 +70,16 @@ class TestQwenClassificationScoreHead(CustomTestCase):
                 )
 
     def test_bias_free_disk_reload_matches_fresh_load(self):
+        def checkpoint_weights(source):
+            if source.model_or_path == "broken":
+                return iter(
+                    [
+                        ("score.bias", -self.bias),
+                        ("score.weight", self.weight[:, :1]),
+                    ]
+                )
+            return iter([("score.weight", self.weight)])
+
         for case in _CASES:
             with self.subTest(cls=case[1]):
                 model = _build(*case)
@@ -90,7 +100,9 @@ class TestQwenClassificationScoreHead(CustomTestCase):
                     get_model=lambda: model,
                     update_model_fields=lambda *args, **kwargs: None,
                     recapture_cuda_graph=lambda: None,
-                    get_model_runner=lambda: None,
+                    get_model_runner=lambda: SimpleNamespace(
+                        load_config=LoadConfig(load_format="auto")
+                    ),
                 )
                 with (
                     get_context().override_server_args(),
@@ -101,13 +113,20 @@ class TestQwenClassificationScoreHead(CustomTestCase):
                     patch.object(
                         DefaultModelLoader,
                         "_get_weights_iterator",
-                        side_effect=lambda _: iter([("score.weight", self.weight)]),
+                        side_effect=checkpoint_weights,
                     ),
                 ):
                     success, message = updater.update_weights_from_disk(
                         "checkpoint", "auto", weight_name_filter=lambda _: True
                     )
                     self.assertTrue(success, message)
+                    torch.testing.assert_close(model.score.bias, self.bias)
+
+                    success, message = updater.update_weights_from_disk(
+                        "broken", "auto", weight_name_filter=lambda _: True
+                    )
+                    self.assertFalse(success)
+                    self.assertIn("Rolled back to original weights", message)
                     torch.testing.assert_close(model.score.bias, self.bias)
 
                     success, message = updater.update_weights_from_disk(

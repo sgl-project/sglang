@@ -302,12 +302,19 @@ class WeightUpdater:
         with set_default_torch_dtype(self.model_config.dtype):
             try:
                 iter = get_weight_iter(loader)
+                model = self.get_model()
+                optional_weights = {}
+                if weight_name_filter is not None:
+                    optional_weights = {
+                        name: model.get_parameter(name).detach().clone()
+                        for name in getattr(model, "zero_missing_disk_weights", ())
+                    }
             except Exception as e:
                 self.model_config.model_path = original_model_path
-                message = f"Failed to get weights iterator: {e}."
+                message = f"Failed to prepare weights for update: {e}."
                 return False, message
             try:
-                model = model_load_weights(self.get_model(), iter, loader)
+                model = model_load_weights(model, iter, loader)
             except Exception as e:
                 del iter
                 gc.collect()
@@ -334,6 +341,11 @@ class WeightUpdater:
                             model, get_weight_iter(rollback_loader), rollback_loader
                         )
                         if weight_name_filter is not None:
+                            # The original checkpoint may omit a bias that the
+                            # failed update already overwrote.
+                            with torch.no_grad():
+                                for name, weight in optional_weights.items():
+                                    model.get_parameter(name).copy_(weight)
                             # a partial restore cannot repair an earlier invalid load
                             model._weights_invalid_error = previous_error
                     else:
