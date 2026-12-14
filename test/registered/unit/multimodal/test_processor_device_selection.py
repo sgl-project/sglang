@@ -111,35 +111,68 @@ class TestFastImageProcessorDevice(CustomTestCase):
         self.assertEqual(self._device(processor), "cpu")
 
 
+class TestLegacyVideoWorkerDevice(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def test_task_preparation_and_inline_context_preserve_lease(self):
+        processor = _make(base_gpu_id=3)
+        for lease, expected in ((None, 3), (2, 2), (0, 0)):
+            with (
+                self.subTest(lease=lease),
+                patch.object(processor, "_decodes_media_on_gpu", return_value=True),
+                patch(f"{BASE}.is_cuda_alike", return_value=True),
+                patch(
+                    "sglang.srt.multimodal.tokenizer_gpu_placement.get_video_worker_device",
+                    return_value=lease,
+                ),
+                patch(f"{BASE}.torch.cuda.set_device") as set_device,
+                patch(f"{BASE}.torch.cuda.device", return_value=nullcontext()) as device,
+            ):
+                processor._select_base_gpu()
+                set_device.assert_called_once_with(expected)
+                with processor._on_base_gpu():
+                    pass
+                device.assert_called_once_with(expected)
+
+
 class TestTokenSpaceDevices(CustomTestCase):
     def setUp(self):
         reset_context()
         self.addCleanup(reset_context)
 
-    def test_wrapper_media_threads_start_on_the_instance_gpu(self):
-        """Pool threads otherwise decode media on cuda:0 whatever base_gpu_id is."""
-        server_args = ServerArgs(
-            model_path="dummy",
-            base_gpu_id=3,
-            mm_process_config={},
-            enable_token_space_processor=True,
-            mm_processor_worker_num=1,
-        )
-        publish(server_args, role="test")
-        with patch(
-            "sglang.srt.multimodal.token_space_mm_process.serving_processor.is_cuda_alike",
-            return_value=True,
-        ):
-            wrapper = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
-                TokenSpaceProcessStrategy, TokenSpaceServingSpec
-            )(
-                None,
-                server_args,
-                PreTrainedTokenizerFast(tokenizer_object=_empty_tokenizer()),
-                None,
-            )
-        self.addCleanup(wrapper.shutdown)
-        self.assertEqual(wrapper._core.io_executor._initializer.args, (3,))
+    def test_wrapper_media_threads_use_lease_or_instance_gpu(self):
+        for lease, expected in ((None, 3), (2, 2), (0, 0)):
+            with self.subTest(lease=lease):
+                server_args = ServerArgs(
+                    model_path="dummy",
+                    base_gpu_id=3,
+                    mm_process_config={},
+                    enable_token_space_processor=True,
+                    mm_processor_worker_num=1,
+                )
+                publish(server_args, role="test")
+                with (
+                    patch(
+                        "sglang.srt.multimodal.token_space_mm_process.serving_processor.is_cuda_alike",
+                        return_value=True,
+                    ),
+                    patch(
+                        "sglang.srt.multimodal.tokenizer_gpu_placement.get_video_worker_device",
+                        return_value=lease,
+                    ),
+                ):
+                    wrapper = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+                        TokenSpaceProcessStrategy, TokenSpaceServingSpec
+                    )(
+                        None,
+                        server_args,
+                        PreTrainedTokenizerFast(tokenizer_object=_empty_tokenizer()),
+                        None,
+                    )
+                self.addCleanup(wrapper.shutdown)
+                self.assertEqual(wrapper._core.io_executor._initializer.args, (expected,))
 
     def test_video_requests_use_the_configured_video_device(self):
         # As in process_mm_data: a video request runs all its media on that device.
