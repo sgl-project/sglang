@@ -144,6 +144,9 @@ class Qwen3CoderDetector(BaseFormatDetector):
             return param_value
         elif param_type.startswith("num") or param_type.startswith("float"):
             try:
+                # Preserve integer literals outside the exact range of a float.
+                if re.fullmatch(r"\s*[+-]?[0-9]+\s*", param_value):
+                    return int(param_value)
                 maybe_convert = (
                     False if "." in param_value or "e" in param_value.lower() else True
                 )
