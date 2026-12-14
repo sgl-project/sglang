@@ -239,6 +239,18 @@ class ExclusiveL3Tracker:
     def is_stored(self, host_value: torch.Tensor) -> bool:
         return bool((self._page_state[self._pages(host_value)] < _UNTRACKED).all())
 
+    def any_stored_or_writing(self, host_value: torch.Tensor) -> bool:
+        """Whether any page of ``host_value`` is believed stored or is in a
+        write in flight, whichever node holds it now."""
+        pages = self._pages(host_value)
+        state = self._page_state[pages]
+        if bool((state < _UNTRACKED).any()):
+            return True
+        return any(
+            bool(torch.isin(self._pages(written), pages).any())
+            for _, written in self._inflight.values()
+        )
+
     def wants_write(self, *, used_tokens: int) -> bool:
         return (
             bool(self._queue)

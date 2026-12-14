@@ -40,8 +40,21 @@ from sglang.srt.runtime_context import get_schedule
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600  # 10min
 DEFAULT_TENANT_ID = "default"
+# Mooncake ErrorCode::OBJECT_NOT_FOUND (mooncake-store/include/types.h).
+_MOONCAKE_OBJECT_NOT_FOUND = -704
 
 logger = logging.getLogger(__name__)
+
+
+def remove_misses(object_keys: List[str], codes: List[int]) -> List[tuple[str, int]]:
+    """The objects a batch_remove left in the store, with their codes (one
+    per object, negative on failure). An absent object counts as removed; a
+    leased one (OBJECT_HAS_LEASE) or any other failure is a miss."""
+    return [
+        (key, code)
+        for key, code in zip(object_keys, codes)
+        if code < 0 and code != _MOONCAKE_OBJECT_NOT_FOUND
+    ]
 
 
 class MooncakeHostTensorAllocator(HostTensorAllocator):
@@ -2275,8 +2288,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             return 0
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
             results = self.store.batch_remove(object_keys)
-        # One code per object; a negative code is a failure (absent or leased included).
-        misses = [(key, code) for key, code in zip(object_keys, results) if code < 0]
+        misses = remove_misses(object_keys, results)
         if misses and not self._logged_remove_miss:
             self._logged_remove_miss = True
             logger.warning(
