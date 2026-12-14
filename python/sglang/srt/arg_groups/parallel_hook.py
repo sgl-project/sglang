@@ -307,6 +307,7 @@ _DENSE_DWDP_LOAD_FORMATS_REFUSED = (
     "remote",
     "remote_instance",
     "ipc_cache",
+    "snapshot_store",
 )
 
 
