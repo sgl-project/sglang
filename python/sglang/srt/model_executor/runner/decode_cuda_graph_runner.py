@@ -750,8 +750,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         (its buffers hold block_size tokens/bs while the dummy run derives 1),
         but DLLM does not use a flashinfer MoE backend, so autotune never runs
         for it and this is never reached there.
+
+        The dummy forward runs bs * captured_req_width rows without pad rows, so
+        under --speculative-pad-verify-graph-rows it takes the largest bs whose
+        rows already keep the attention-TP alignment.
         """
-        return self.buffers, self.max_bs
+        return self.buffers, max(
+            bs for bs in self.capture_bs if not self._pads_token_rows(bs)
+        )
 
     def _cache_loc_dtype(self):
         return self.backend.cache_loc_dtype

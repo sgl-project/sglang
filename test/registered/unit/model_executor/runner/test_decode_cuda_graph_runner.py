@@ -434,6 +434,20 @@ class TestSubclassSeams(CustomTestCase):
         self.assertEqual(calls, [("metadata", "fb", True), ("tail", r, "out", "fb", 6)])
 
 
+class TestAutotuneBuffersSkipPaddedGraphs(CustomTestCase):
+    def test_autotune_takes_the_largest_graph_without_pad_rows(self):
+        # Width-7 verify graphs under attention TP 4: only bs 4 keeps its rows
+        # (28) aligned; bs 5-7 pad to 36 / 44 / 52 rows.
+        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner.buffers = object()
+        runner.capture_bs = [1, 2, 3, 4, 5, 6, 7]
+        runner.max_bs = 7
+        runner.captured_req_width = 7
+        for row_alignment, autotune_bs in ((1, 7), (4, 4)):
+            runner.graph_token_row_alignment = row_alignment
+            self.assertEqual(runner._autotune_buffers(), (runner.buffers, autotune_bs))
+
+
 class TestInstalledRunnerClass(CustomTestCase):
     def test_an_installed_runner_class_wins(self):
         from sglang.srt.model_executor.model_runner import ModelRunner
