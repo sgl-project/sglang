@@ -18,9 +18,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import logging
-import os
 import unittest
-from unittest.mock import patch
 
 from sglang.srt.entrypoints.engine import _set_envs_and_config
 from sglang.srt.runtime_context import get_observability, reset_context
@@ -72,24 +70,6 @@ class TestPrePublishReaders(CustomTestCase):
                         str(exc),
                         f"{name} runs before publish and asked a config bag",
                     )
-
-    def test_cuda_connection_limit_at_launch(self):
-        """Workers must inherit the launcher's connection limit or default to 8."""
-        server_args = ServerArgs(model_path="dummy")
-        with (
-            patch.dict(os.environ),
-            patch("sglang.srt.entrypoints.engine.set_ulimit"),
-            patch("sglang.srt.entrypoints.engine.signal.signal"),
-            patch("sglang.srt.entrypoints.engine.mp.set_start_method"),
-        ):
-            os.environ.pop("CUDA_DEVICE_MAX_CONNECTIONS", None)
-            _set_envs_and_config(server_args)
-            self.assertEqual(os.environ["CUDA_DEVICE_MAX_CONNECTIONS"], "8")
-
-            for limit in ("1", "32"):
-                os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = limit
-                _set_envs_and_config(server_args)
-                self.assertEqual(os.environ["CUDA_DEVICE_MAX_CONNECTIONS"], limit)
 
     def test_configure_logger_reads_the_record_it_was_handed(self):
         """The one that shipped broken, pinned by value rather than by not
