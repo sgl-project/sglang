@@ -406,6 +406,21 @@ class TestKVSharedTailPoolDedup(CustomTestCase):
             (loop_info.kv_end_layer, loop_info.num_effective_layers), (42, 84)
         )
 
+    def test_kv_end_layer_helper_handles_model_layer_info_and_stubs(self):
+        from sglang.srt.mem_cache.kv_cache_configurator import _kv_end_layer
+        from sglang.srt.model_executor.model_runner_components.layer_setup import (
+            ModelLayerInfo,
+        )
+
+        trimmed = ModelLayerInfo(
+            start_layer=0, end_layer=42, num_effective_layers=24, kv_end_layer=24
+        )
+        untrimmed = ModelLayerInfo(start_layer=0, end_layer=42, num_effective_layers=42)
+        bare_stub = SimpleNamespace(start_layer=0, end_layer=2, num_effective_layers=2)
+        self.assertEqual(_kv_end_layer(trimmed), 24)
+        self.assertEqual(_kv_end_layer(untrimmed), 42)
+        self.assertEqual(_kv_end_layer(bare_stub), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
