@@ -3,13 +3,15 @@ next forward.
 
 The pool resets what it keeps per request row there: after the previous owner's
 last forward, which may still be in flight when the row changes hands, and before
-the new owner's first.
+the new owner's first. A retraction backup tells the pool the requests whose pages
+it is about to copy.
 """
 
 import unittest
 from types import SimpleNamespace
 
 from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.mem_cache.common import backup_kv_cache
 from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, kv_storage_of
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -27,6 +29,9 @@ class _Pool:
 
     def reset_request_rows(self, rows):
         self.told.append(list(rows))
+
+    def prepare_backup(self, reqs):
+        self.told.append(list(reqs))
 
 
 def _table():
@@ -82,6 +87,27 @@ class TestStaticStorageRowResets(CustomTestCase):
 
     def test_a_pool_without_request_row_state_ignores_the_call(self):
         self.assertIsNone(KVCache.reset_request_rows(object(), [1, 2]))
+
+
+class TestRetractionBackup(CustomTestCase):
+    def test_a_host_pool_backup_tells_the_pool_before_it_copies_the_pages(self):
+        pool, calls = _Pool(), []
+        pool.prepare_backup = lambda reqs: calls.append(list(reqs))
+        allocator = SimpleNamespace(state=None, get_kvcache=lambda: pool)
+        cache = SimpleNamespace(
+            backup_kv_cache=lambda backed_up: calls.append("copy") or "backup"
+        )
+        req = _req("retracted")
+        req.seqlen = 9
+        self.assertTrue(backup_kv_cache(req, cache, _table(), allocator, "host_pool"))
+        self.assertEqual(calls, [[req], "copy"])
+        self.assertEqual(req.kv.retraction_backup, "backup")
+        # No other backend copies pages.
+        self.assertFalse(backup_kv_cache(req, cache, _table(), allocator, "none"))
+        self.assertEqual(len(calls), 2)
+
+    def test_a_pool_without_request_row_state_ignores_the_call(self):
+        self.assertIsNone(KVCache.prepare_backup(object(), [_req("any")]))
 
 
 if __name__ == "__main__":
