@@ -1278,9 +1278,10 @@ class LayerwiseOffloadManager:
                         offset = (
                             self._align_numel_offset(offset, dtype) + tensor.numel()
                         )
+                        tensor_bytes = tensor.numel() * dtype.itemsize
                     else:
                         # match empty_strided's allocation, including view holes
-                        total += (
+                        tensor_bytes = (
                             torch.empty_strided(
                                 tensor.shape,
                                 tensor.stride(),
@@ -1290,8 +1291,11 @@ class LayerwiseOffloadManager:
                             .untyped_storage()
                             .nbytes()
                         )
+                        total += tensor_bytes
+                    # Not the storage size: views split from one fused checkpoint
+                    # tensor share its storage, which would be counted per view.
                     if self._mapped_regions.holds(tensor):
-                        from_mapping += tensor.untyped_storage().nbytes()
+                        from_mapping += tensor_bytes
                 total += offset * dtype.itemsize
             totals[layer_idx] = total
             mapped[layer_idx] = from_mapping

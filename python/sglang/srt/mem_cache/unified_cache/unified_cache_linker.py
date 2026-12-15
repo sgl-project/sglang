@@ -40,6 +40,7 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.load_snapshot import PrefetchLoadStats
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -224,6 +225,9 @@ class UnifiedCacheLinker(ABC):
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
     supported_load_modes: tuple[str, ...] = ("layer_wise", "prefetch")
+    total_prefetch_tokens = 0
+    total_prefetch_busy_us = 0
+    total_prefetch_reqs = 0
     prefetch_policy = "timeout"
     prefetch_async_lookup = False
     publishes_inserted_kv = False
@@ -306,7 +310,12 @@ class UnifiedCacheLinker(ABC):
         return future
 
     def pinned_slots(self, pool: PoolName) -> int:
-        """Number of source slots currently protected by external readers."""
+        """Resident source slots currently protected by external readers.
+
+        Excludes already-evicted deferred slots. May still overlap with
+        tree-locked (``lock_ref > 0``) slots, so subtracting it from
+        ``mamba_evictable_size`` yields a conservative lower bound.
+        """
         return 0
 
     @abstractmethod
@@ -893,6 +902,38 @@ class UnifiedCacheLinkerWrapper:
             if future is not None:
                 future.cancel()
 
+    @staticmethod
+    def _primary_kv_len(state) -> Optional[int]:
+        for _, t in state.component_transfers:
+            if t.name == PoolName.KV and t.device_indices is not None:
+                return len(t.device_indices)
+        return None
+
+    def waiting_storage_span(
+        self, request: CacheRequestHandle
+    ) -> Optional[tuple[int, int]]:
+        state = self.prefetches.get(request)
+        if state is None or state.discard:
+            return None
+        kv_len = self._primary_kv_len(state)
+        if kv_len is None:
+            return None
+        end = len(state.key)
+        return end - kv_len, end
+
+    def get_prefetch_load_stats(self) -> PrefetchLoadStats:
+        pending_tokens = sum(
+            self._primary_kv_len(s) or 0
+            for s in self.prefetches.values()
+            if not s.discard
+        )
+        return PrefetchLoadStats(
+            num_waiting_prefetch_tokens=pending_tokens,
+            total_prefetch_tokens=self.cache_linker.total_prefetch_tokens,
+            total_prefetch_busy_us=self.cache_linker.total_prefetch_busy_us,
+            total_prefetch_reqs=self.cache_linker.total_prefetch_reqs,
+        )
+
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes."""
         return sum(
@@ -1041,7 +1082,6 @@ class UnifiedCacheLinkerWrapper:
         state: _ExternalCachePrefetch,
         pages: int,
         restorable: PrefetchLookupResult,
-        *,
         submit: PrefetchSubmitFn | None = None,
     ) -> None:
         submit_fn = self.cache_linker.prefetch if submit is None else submit
@@ -1429,11 +1469,6 @@ class UnifiedCacheLinkerWrapper:
             self.cache.dec_lock_ref(node_id, lock)
 
     def _build_publish_transfers(self, node_id: NodeId) -> list[PoolTransfer]:
-        """Build transfers for publishing a node's resident device slots.
-
-        Used only by linkers with ``publishes_inserted_kv`` (e.g. peer-to-peer
-        device sharing).
-        """
         tree = self.cache.tree_core
         hashes = tree.get_hash_values(node_id)
         if not hashes:
