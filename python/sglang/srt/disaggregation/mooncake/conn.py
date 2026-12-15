@@ -4166,13 +4166,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._reject_decode_without_fan_in(
                 mooncake_session_id, required_dst_info_num
             )
-        if room not in self.transfer_infos:
-            self.transfer_infos[room] = {}
-
-        self.transfer_infos[room][mooncake_session_id] = info
-        # NOTE: after bootstrapping we can mark the req as waiting for input
-        if len(self.transfer_infos[room]) == required_dst_info_num:
-            self._on_transfer_info_ready(room)
+        self._record_transfer_info(
+            room, mooncake_session_id, info, required_dst_info_num
+        )
 
     def _on_prefill_inbound(self, body: PrefillInbound) -> None:
         if isinstance(body, Watermark):
