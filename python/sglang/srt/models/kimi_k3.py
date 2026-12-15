@@ -102,6 +102,7 @@ from sglang.srt.layers.moe.utils import (
     filter_moe_weight_param_global_expert,
     get_moe_a2a_backend,
     get_moe_runner_backend,
+    is_moe_input_scattered_across_dp_ranks,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.batch_invariant_quant import (
@@ -132,6 +133,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
+    is_in_partial_weight_update,
     maybe_remap_kv_scale_name,
     sharded_weight_loader,
 )
@@ -4458,7 +4460,9 @@ class KimiK3LinearForCausalLM(nn.Module):
         return loaded_params
 
     def _check_dsa_indexer_loaded(self, loaded_params: set[str]) -> None:
-        if self.config.dsa_config is None:
+        # Full checkpoint loads (startup and update_weights_from_disk) must load every DSA
+        # indexer parameter; online partial-bucket updates deliver a subset per call.
+        if self.config.dsa_config is None or is_in_partial_weight_update():
             return
         start, end = self.model.start_layer, self.model.end_layer
         num_dsa_layers = sum(
@@ -4683,6 +4687,11 @@ class KimiK3ForConditionalGeneration(nn.Module):
             "block_sparse_moe": "mlp",
         },
     )
+
+    @staticmethod
+    def lora_inputs_whole_under_attn_tp() -> bool:
+        # LoRA can route DP-local and TP-global rows, but not a token shard within an attention-TP group.
+        return not is_moe_input_scattered_across_dp_ranks()
 
     @staticmethod
     def get_lora_target_module_name(name: str) -> str:

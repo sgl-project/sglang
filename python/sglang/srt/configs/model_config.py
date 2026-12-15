@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+from bisect import bisect_left
 from enum import Enum, IntEnum, auto
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -786,6 +787,14 @@ def get_dsa_index_kpool_compress(config: PretrainedConfig) -> bool:
 REQUANTIZATION_METHODS = ["quark_mxfp4"]
 
 
+def kimi_indexer_layer_ids(config) -> Optional[List[int]]:
+    from sglang.srt.configs.kimi_linear import KimiLinearConfig
+
+    if isinstance(config, KimiLinearConfig) and config.dsa_config is not None:
+        return config.full_attention_layer_ids
+    return None
+
+
 def get_num_indexer_layers(config) -> int:
     """Layer count for the global indexer-topk capturer's host buffer.
 
@@ -796,6 +805,8 @@ def get_num_indexer_layers(config) -> int:
     architectures: set num_indexer_layers on hf_text_config; 0 disables the
     capturer.
     """
+    if (layers := kimi_indexer_layer_ids(config)) is not None:
+        return len(layers)
     if is_deepseek_dsa(config):
         return get_dsa_config(config).num_hidden_layers
     if is_deepseek_v4(config):
@@ -810,6 +821,8 @@ def _num_c4_layers(compress_ratios: List[int]) -> int:
 def indexer_slots_at(config, layer_ids: List[int]) -> List[int]:
     """The indexer-topk capturer slot at each global layer id: the slots below it are
     those of the layers below it. Capture runs on one pipeline stage only."""
+    if (layers := kimi_indexer_layer_ids(config)) is not None:
+        return [bisect_left(layers, layer_id) for layer_id in layer_ids]
     if is_deepseek_dsa(config):
         return list(layer_ids)
     if is_deepseek_v4(config):

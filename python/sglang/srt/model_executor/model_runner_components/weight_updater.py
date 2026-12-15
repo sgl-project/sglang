@@ -34,6 +34,7 @@ from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     get_pp_stage_load_group,
+    partial_weight_update,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
@@ -261,16 +262,24 @@ class WeightUpdater:
             _discard_pending_weight_halves(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            if (
-                weight_name_filter is not None
-                and type(active_loader) is DefaultModelLoader
-            ):
-                DefaultModelLoader.load_weights_only(
-                    model, iter, target_device, validate_complete=False
-                )
-                DefaultModelLoader.postprocess_weights(model, target_device)
-            else:
-                active_loader.load_weights_and_postprocess(model, iter, target_device)
+            scope = (
+                partial_weight_update()
+                if weight_name_filter is not None
+                else contextlib.nullcontext()
+            )
+            with scope:
+                if (
+                    weight_name_filter is not None
+                    and type(active_loader) is DefaultModelLoader
+                ):
+                    DefaultModelLoader.load_weights_only(
+                        model, iter, target_device, validate_complete=False
+                    )
+                    DefaultModelLoader.postprocess_weights(model, target_device)
+                else:
+                    active_loader.load_weights_and_postprocess(
+                        model, iter, target_device
+                    )
             if weight_name_filter is None:
                 model._weights_invalid_error = None
             return model
@@ -468,7 +477,8 @@ class WeightUpdater:
         if error is not None:
             return False, error
         try:
-            self.get_model().load_weights(named_tensors)
+            with partial_weight_update():
+                self.get_model().load_weights(named_tensors)
         except Exception as e:
             error_msg = (
                 f"Failed to update parameter online: {e}. "
@@ -532,9 +542,11 @@ class WeightUpdater:
             _model_load_weights_direct(self.get_model(), named_tensors)
         elif load_format in self.custom_weight_loaders:
             custom_loader = dynamic_import(load_format)
-            custom_loader(self.get_model(), named_tensors)
+            with partial_weight_update():
+                custom_loader(self.get_model(), named_tensors)
         elif load_format is None:
-            self.get_model().load_weights(named_tensors)
+            with partial_weight_update():
+                self.get_model().load_weights(named_tensors)
         else:
             raise NotImplementedError(f"Unknown load_format={load_format}")
         # Tensors deserialized from CUDA IPC handles alias storage owned by the
@@ -572,7 +584,8 @@ class WeightUpdater:
         reconstructed_tensors = bucket.reconstruct_tensors()
 
         # Load the reconstructed tensors using the standard method
-        self.get_model().load_weights(reconstructed_tensors)
+        with partial_weight_update():
+            self.get_model().load_weights(reconstructed_tensors)
 
     @_in_weight_scope
     def update_weights_from_ipc(self: WeightUpdater, recv_req):
@@ -594,17 +607,18 @@ class WeightUpdater:
             _discard_pending_weight_halves(model)
             # Create a worker extension that integrates with SGLang's model
             worker = SGLangCheckpointEngineWorkerExtensionImpl(self.get_model_runner())
-            if stageable := [
-                (m, qm)
-                for m, qm in _modules_with_quant_method(model)
-                if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
-            ]:
-                loaded = self._update_ipc_with_staged_scales(
-                    worker, recv_req, model, stageable
-                )
-            else:
-                worker.update_weights_from_ipc(recv_req.zmq_handles)
-                loaded = True
+            with partial_weight_update():
+                if stageable := [
+                    (m, qm)
+                    for m, qm in _modules_with_quant_method(model)
+                    if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
+                ]:
+                    loaded = self._update_ipc_with_staged_scales(
+                        worker, recv_req, model, stageable
+                    )
+                else:
+                    worker.update_weights_from_ipc(recv_req.zmq_handles)
+                    loaded = True
             error = _unpaired_weight_halves_error(model)
             if error is not None:
                 logger.error(error)
