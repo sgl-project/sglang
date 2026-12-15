@@ -361,15 +361,11 @@ def compute_local_num_token_non_padded(
 ) -> torch.Tensor:
     """Compute local non-padded token count for this attention-TP rank.
 
-    Converts a global count (across all TP ranks) to a local count for this rank.
-    The "global" scope is within the current DP rank; DP is handled via num_tokens_per_dp.
-
-    ``num_tokens_per_dp`` is the padded bucket width for the DP group, so each rank
-    owns a contiguous ``chunk = num_tokens_per_dp // attn_tp_size`` slice: the local
-    count is ``clamp(global - chunk * attn_tp_rank, 0, chunk)``. The padded bucket
-    (not ``ceil(real / attn_tp_size)``) sets the chunk, so a trailing rank can own
-    zero real tokens. ``sharded`` False returns the global count unchanged
-    (replicated).
+    The global count covers all attention-TP ranks in the current DP group.
+    For a sharded batch, the padded DP bucket is split like ``torch.tensor_split``.
+    The first ``num_tokens_per_dp % attn_tp_size`` ranks get one extra row.
+    Each rank counts ``clamp(global - rank_offset, 0, rank_width)`` live rows.
+    A replicated batch uses the entire bucket on every rank.
     """
     tokens_per_rank, rank_offset = _attn_tp_local_shard_bounds(
         num_tokens_per_dp, sharded=sharded
