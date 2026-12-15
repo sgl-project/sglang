@@ -11,7 +11,8 @@ programs of one row run back to back, so its sources come from L2 after the firs
 Math and output layout follow inkling2_norm_hip._attn_res_kernel (FP32, one
 final rounding); the reduction order differs, so results are not bitwise.
 Coverage: 1-3 queries and 1-9 sources (inkling2_norm_hip.attn_res dispatches the rest
-elsewhere); any hidden size."""
+elsewhere); any hidden size. One-query calls of 3-9 sources and up to 64 rows at hidden
+4608 on gfx950 run inkling2_attn_res_decode_hip's HIP kernel instead."""
 
 import functools
 import linecache
@@ -19,6 +20,8 @@ import linecache
 import torch
 import triton
 import triton.language as tl
+
+from sglang.kernels.ops.layernorm import inkling2_attn_res_decode_hip
 
 _ROW_TEMPLATE = """
 @triton.jit
@@ -250,6 +253,23 @@ def attn_res_1pass(
     """The one-CTA attention residual of inkling2_norm_hip.attn_res (same arguments
     after its preparation): fills scratch (Q, T, H) FP32, or normed (Q, T, H) when
     norm parameters are given (norm_w / norm_pw: tuples of Q tensors or None)."""
+    # gfx950, one query, 3-9 sources, hidden 4608, up to 64 rows: the HIP kernel reduces
+    # a row's 2N sums together; the Triton kernels run 4N + 2 serial tl.sum calls
+    if inkling2_attn_res_decode_hip.takes(
+        sources=sources,
+        addend=addend,
+        queries=queries,
+        scratch=scratch,
+        norm_w=norm_w,
+        norm_pw=norm_pw,
+        normed=normed,
+    ):
+        inkling2_attn_res_decode_hip.attn_res_decode(
+            sources=sources, addend=addend, queries=queries, scratch=scratch,
+            norm_w=norm_w, norm_pw=norm_pw, normed=normed, eps=eps,
+            normalize_values=normalize_values,
+        )  # fmt: skip
+        return
     n_sources = len(sources)
     tokens, hidden = sources[0].shape
     n_queries = queries.shape[0]

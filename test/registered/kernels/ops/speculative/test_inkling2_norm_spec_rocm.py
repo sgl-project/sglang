@@ -462,18 +462,67 @@ def test_attn_res_single_read_dispatch(
         assert _rel(got[q], ref[q]) < 1e-5
 
 
-@pytest.mark.parametrize("tokens, n", [(1, 8), (64, 8), (128, 3)])
-def test_attn_res_normed_graph_replay_follows_row_norms(tokens, n):
+@pytest.mark.parametrize(
+    "n, tokens, addend, norm",
+    [(3, 1, False, "w"), (9, 64, True, "w_pw"), (5, 64, True, "none")],
+)
+def test_attn_res_one_query_decode_dispatch(n, tokens, addend, norm, monkeypatch):
+    """A one-query call of up to 64 rows at hidden 4608 runs the HIP kernel on gfx950,
+    not the Triton row kernel (which serves other arches); the output matches float64
+    and repeats bitwise. Rows: 3 sources, 9 sources with the addend and both norm
+    weights, and the FP32 output."""
+    from sglang.kernels.arch import current_arch
+    from sglang.kernels.ops.layernorm import inkling2_attn_res_1pass_hip as one_pass
+    from sglang.kernels.ops.layernorm import inkling2_norm_hip as norm_hip
+
+    launches = []
+    real = one_pass._row_kernel
+    monkeypatch.setattr(
+        one_pass, "_row_kernel", lambda count: launches.append(count) or real(count)
+    )
+    sources, add, queries, norms = _attn_res_problem(
+        tokens, n, 1, addend, norm, seed=n + tokens
+    )
+    ref = _attn_res_reference(sources, add, queries, True)
+    want = ref[0] if norms is None else _normed_reference(ref, norms)[0]
+
+    def run():
+        out = None
+        if norms is not None:
+            # NaN, so that a kernel that writes nothing fails
+            out = torch.full(
+                (1, tokens, 4608), float("nan"), device="cuda", dtype=torch.bfloat16
+            )
+        return norm_hip.attn_res(
+            sources, add, queries, normalize_values=True, norms=norms, out=out
+        )[0]
+
+    first = run()
+    on_gfx950 = current_arch().hip.gcn_arch == "gfx950"
+    assert bool(launches) is not on_gfx950
+    dtype, bound = (torch.float32, 1e-5) if norms is None else (torch.bfloat16, 4e-3)
+    assert first.dtype == dtype and not first.isnan().any()
+    assert _rel(first, want) < bound, _rel(first, want)
+    assert torch.equal(run(), first)
+
+
+@pytest.mark.parametrize(
+    "tokens, n, n_queries", [(1, 8, 3), (64, 8, 3), (128, 3, 3), (64, 8, 1)]
+)
+def test_attn_res_normed_graph_replay_follows_row_norms(tokens, n, n_queries):
     """The normalized 3-query path, on both layouts (one program per query and row at
-    8 sources, per row at 3), with the norm weights as rows of one tensor (as Inkling2
-    stacks them): a captured graph replays bit for bit, and after a reload into a row
-    (.data.copy_) it replays the new weights, like an eager run."""
+    8 sources, per row at 3), and the one-query path (the HIP kernel on gfx950), with
+    the norm weights as rows of one tensor (as Inkling2 stacks them): a captured graph
+    replays bit for bit, and after a reload into a row (.data.copy_) it replays the new
+    weights, like an eager run."""
     from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
 
-    sources, add, queries, _ = _attn_res_problem(tokens, n, 3, True, "none", seed=5)
-    stacked = torch.rand(3, 4608, device="cuda", dtype=torch.bfloat16) + 0.5
+    sources, add, queries, _ = _attn_res_problem(
+        tokens, n, n_queries, True, "none", seed=5
+    )
+    stacked = torch.rand(n_queries, 4608, device="cuda", dtype=torch.bfloat16) + 0.5
     norms = [(w, None, 1e-6, torch.bfloat16) for w in stacked]
-    out = torch.empty(3, tokens, 4608, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(n_queries, tokens, 4608, device="cuda", dtype=torch.bfloat16)
 
     def run(o):
         return attn_res(
@@ -488,16 +537,17 @@ def test_attn_res_normed_graph_replay_follows_row_norms(tokens, n):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run(out)
+    row = n_queries // 2
     for reload in (False, True):
         if reload:
-            norms[1][0].data.copy_(torch.full((4608,), 3.0, device="cuda"))
+            norms[row][0].data.copy_(torch.full((4608,), 3.0, device="cuda"))
         eager = torch.stack(run(torch.empty_like(out)))
         for _ in range(2):
             graph.replay()
             torch.cuda.synchronize()
             assert torch.equal(out, eager)
     want = _normed_reference(_attn_res_reference(sources, add, queries, True), norms)
-    assert _rel(out[1], want[1]) < 4e-3
+    assert _rel(out[row], want[row]) < 4e-3
 
 
 @pytest.mark.parametrize("hidden", [2048, 4608])
