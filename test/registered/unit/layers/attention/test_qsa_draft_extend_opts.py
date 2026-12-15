@@ -71,7 +71,12 @@ class TestQSADraftExtendOpts(CustomTestCase):
             keys[loc] = key
             values[loc] = value
 
-        cache = SimpleNamespace(key=lambda: keys, value=lambda: values, store=store)
+        cache = SimpleNamespace(
+            key=lambda: keys,
+            value=lambda: values,
+            store=store,
+            view=SimpleNamespace(quant_method=None),
+        )
         backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
         backend._fused_kv_pool_eligible = False
         backend.qsa_profile = None
