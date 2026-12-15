@@ -22,7 +22,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_pre_permute,
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_context, get_exec
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported
 
 _SMALLM_MOE_ON = envs.SGLANG_ROCM_SMALLM_MOE.get()
@@ -234,6 +234,15 @@ def aiter_deterministic_moe_fits(
     )
 
 
+def deterministic_inference_enabled() -> bool:
+    """Whether the server runs --enable-deterministic-inference; False for a runner
+    driven without one (kernel tests, tools), which publishes no exec namespace."""
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
+
+
 def _use_aiter_deterministic_moe(
     config: MoeRunnerConfig,
     quant_info: AiterMoeQuantInfo,
@@ -250,19 +259,23 @@ def _use_aiter_deterministic_moe(
     quantizes itself and no expert-parallel masking; other experts keep the
     default path.
     """
+    if not (
+        quant_info.quant_type == AiterQuantType.PER_1X32
+        and gate_mode is not None
+        and a1_scale is None
+        and quant_info.expert_mask is None
+        and not quant_info.doweight_stage1
+        and output_dtype == torch.bfloat16
+        and deterministic_inference_enabled()
+        and is_gfx95_supported()
+    ):
+        return False
     from aiter import dtypes
     from aiter.ops.flydsl.moe_common import GateMode
 
     return (
         quant_info.w13_weight.dtype == dtypes.fp4x2
-        and quant_info.quant_type == AiterQuantType.PER_1X32
         and gate_mode == GateMode.INTERLEAVE.value
-        and a1_scale is None
-        and quant_info.expert_mask is None
-        and not quant_info.doweight_stage1
-        and output_dtype == torch.bfloat16
-        and get_exec().deterministic.enable_deterministic_inference
-        and is_gfx95_supported()
         and aiter_deterministic_moe_covers(config)
         and aiter_deterministic_moe_fits(
             quant_info.w13_weight,

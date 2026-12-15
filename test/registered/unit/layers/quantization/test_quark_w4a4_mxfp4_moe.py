@@ -68,13 +68,10 @@ def test_apply_weights_forwards_swiglu_limit_when_clamped(monkeypatch):
     assert store["quant_info"].swiglu_limit == 7.0
 
 
-def _deterministic_mode(monkeypatch, module, enabled):
+def _deterministic_mode(monkeypatch, enabled):
     monkeypatch.setattr(
-        module,
-        "get_exec",
-        lambda: SimpleNamespace(
-            deterministic=SimpleNamespace(enable_deterministic_inference=enabled)
-        ),
+        "sglang.srt.layers.moe.moe_runner.aiter.deterministic_inference_enabled",
+        lambda: enabled,
     )
 
 
@@ -83,6 +80,7 @@ _PRESHUFFLE_BASE = dict(
     activation="swiglu_oai",
     supports_option=True,
     owns_runner=True,
+    ep_size=1,
     expert_mask=None,
     params_dtype=torch.bfloat16,
     hidden=512,
@@ -100,6 +98,8 @@ _PRESHUFFLE_BASE = dict(
         # the Gluon backend prepares its own weights from the default layout
         ({"owns_runner": False}, False),
         ({"expert_mask": torch.ones(2)}, False),  # expert parallel
+        # EP on the standard dispatcher: its expert mask is built at the first dispatch
+        ({"ep_size": 2}, False),
         ({"params_dtype": torch.float16}, False),  # AITER's option is bf16-only
         ({"hidden": 2880}, False),  # outside AITER's validated hidden sizes
     ],
@@ -124,7 +124,7 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
     monkeypatch.setattr(mod, "_use_aiter_moe_layout", True)
     monkeypatch.setattr(mod, "_is_shuffle_moe_mxfp4", True)
     monkeypatch.setattr(mod, "_is_gfx1250", False)
-    _deterministic_mode(monkeypatch, mod, deterministic)
+    _deterministic_mode(monkeypatch, deterministic)
     scheme = _make_scheme()
     scheme._owns_moe_runner = case["owns_runner"]
     scheme._owns_moe_weight_layout = True
@@ -154,6 +154,7 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
     layer.w13_weight = torch.zeros((1, 2 * inter, hidden // 2), dtype=torch.uint8)
     layer.w2_weight = torch.zeros((1, hidden, inter // 2), dtype=torch.uint8)
     layer.dispatcher.expert_mask_gpu = case["expert_mask"]
+    layer.moe_ep_size = case["ep_size"]
     layer.w13_weight_scale = torch.zeros((1, 2, 2), dtype=torch.uint8)
     layer.w2_weight_scale = torch.zeros((1, 2, 2), dtype=torch.uint8)
     layer.dispatcher.set_quant_config = lambda config: None

@@ -24,7 +24,6 @@ from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
 from sglang.srt.layers.quantization.quark.schemes import QuarkMoEScheme
 from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import (
     get_bool_env_var,
     is_gfx95_supported,
@@ -964,12 +963,15 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from sglang.srt.layers.moe.moe_runner.aiter import (
             aiter_deterministic_moe_covers,
             aiter_deterministic_moe_fits,
+            deterministic_inference_enabled,
         )
 
         return (
-            get_exec().deterministic.enable_deterministic_inference
+            deterministic_inference_enabled()
             and _is_gfx95
             and self._owns_moe_runner
+            # the standard dispatcher builds its expert mask at the first dispatch
+            and layer.moe_ep_size == 1
             and layer.dispatcher.expert_mask_gpu is None
             and layer.moe_runner_config.params_dtype == torch.bfloat16
             and aiter_deterministic_moe_covers(layer.moe_runner_config)

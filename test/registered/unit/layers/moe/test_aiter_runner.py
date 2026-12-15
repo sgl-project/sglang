@@ -277,17 +277,38 @@ def test_mori_pre_permute_consumes_dispatcher_cap(
 
 def _deterministic_mode(monkeypatch, enabled):
     monkeypatch.setattr(
-        aiter_runner,
-        "get_exec",
-        lambda: SimpleNamespace(
-            deterministic=SimpleNamespace(enable_deterministic_inference=enabled)
-        ),
+        aiter_runner, "deterministic_inference_enabled", lambda: enabled
     )
 
 
 _SWIGLU_OAI = dict(
     activation="silu", gemm1_alpha=1.702, gemm1_beta=1.0, gemm1_clamp_limit=7.0
 )
+
+
+def test_aiter_runner_without_a_server_keeps_the_default_path(monkeypatch):
+    """A runner driven outside a server (kernel tests, tools) publishes no exec
+    namespace: the deterministic check must read that as off, not raise."""
+    captured = {}
+
+    def fused_moe(**kwargs):
+        captured.update(kwargs)
+        return kwargs["hidden_states"]
+
+    _install_fake_aiter(monkeypatch, fused_moe)
+    sys.modules["aiter"].ActivationType = SimpleNamespace(Silu="Silu", Swiglu="Swiglu")
+    monkeypatch.setattr(aiter_runner, "is_gfx95_supported", lambda: True)
+    monkeypatch.setattr(aiter_runner, "_SMALLM_MOE_ON", False)
+    AiterRunnerCore(MoeRunnerConfig(**_SWIGLU_OAI)).run(
+        _runner_input(),
+        _quant_info(
+            w13_weight=torch.empty((2, 1024, 256), dtype=torch.uint8),
+            w2_weight=torch.empty((2, 512, 256), dtype=torch.uint8),
+            fused_moe_kwargs={"gate_mode": "INTERLEAVE"},
+        ),
+        running_state={},
+    )
+    assert "deterministic" not in captured
 
 
 # The deterministic MXFP4 experts AITER takes; each case changes one condition.
