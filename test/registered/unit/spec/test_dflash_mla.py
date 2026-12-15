@@ -341,6 +341,35 @@ class TestDFlashMLA(CustomTestCase):
         expected[[3, 4, 8]] = torch.cat((latent, rope), dim=-1)[[0, 1, 3]]
         torch.testing.assert_close(pool.kv_buffer[0], expected, rtol=0, atol=0)
 
+    def test_draft_fp8_empty_and_strided_writes(self):
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        with patch.object(memory_pool, "is_hip", lambda: True):
+            pool = MLATokenToKVPool(
+                size=7,
+                page_size=1,
+                dtype=torch.float8_e4m3fn,
+                kv_lora_rank=KV_LORA,
+                qk_rope_head_dim=ROPE,
+                layer_num=1,
+                device=device,
+                enable_memory_saver=False,
+                rocm_fp8_cast_on_write=True,
+            )
+        layer = SimpleNamespace(layer_id=0)
+        loc = torch.tensor([1, 3], device=device)
+        rows = torch.randn(2, 1, KV_LORA + ROPE, dtype=torch.bfloat16, device=device)
+        pool.kv_buffer[0].zero_()
+        pool.set_kv_buffer(layer, loc[:0], rows[:0], None)
+        self.assertEqual(pool.kv_buffer[0].count_nonzero().item(), 0)
+
+        for side in (0, 1):
+            parts = list(rows.split([KV_LORA, ROPE], dim=-1))
+            parts[side] = parts[side].repeat_interleave(2, dim=-1)[..., ::2]
+            pool.kv_buffer[0].zero_()
+            pool.set_mla_kv_buffer(layer, loc, *parts)
+            expected = rows.to(pool.dtype).view(torch.uint8)
+            self.assertTrue(torch.equal(pool.kv_buffer[0][loc], expected))
+
     def test_only_the_dflash_draft_pool_casts_fp8_on_write(self):
         """The cast-on-write saturates an out-of-range key (a BF16 512 lands as 448 in
         e4m3fn), so with its switch on a target MLA pool must keep the torch cast."""
@@ -364,7 +393,7 @@ class TestDFlashMLA(CustomTestCase):
             )
 
         with (
-            envs.SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE.override(True),
+            envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.override(True),
             patch.object(kcc, "_is_hip", True),
             patch.object(kcc.KVCacheConfigurator, "pool_page_size", 1),
             patch.object(memory_pool, "is_hip", lambda: True),

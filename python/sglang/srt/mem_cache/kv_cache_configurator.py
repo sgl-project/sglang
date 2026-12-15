@@ -1103,7 +1103,7 @@ class KVCacheConfigurator:
                 "out-of-tree platform declaring prefill_only_noop_kv_pool) with the FA "
                 "(fa3/fa4) prefill backend, --is-embedding, --chunked-prefill-size=-1, "
                 "--disable-radix-cache, no context-parallel attention, no HiSparse, "
-                "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16}."
+                "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16, fp4_e4m3_block16}."
             )
         return _InitializedPools(
             req_to_token_pool=req_to_token_pool,
@@ -1784,8 +1784,7 @@ class KVCacheConfigurator:
         placement = self._fused_draft_decision().placement
         if placement is None:
             return None
-        region = placement.region(sub_pool_name)
-        if region is None:
+        if sub_pool_name not in placement.parts:
             return None
         plan = plan_kv_storage(
             self._kv_layer_decls(), page_size=self.page_size, fused_draft=placement
@@ -1876,7 +1875,7 @@ class KVCacheConfigurator:
                 "prefill_only_noop_kv_pool) with the FA (fa3/fa4) prefill backend, "
                 "--is-embedding, --chunked-prefill-size=-1, --disable-radix-cache, no "
                 "context-parallel attention, no HiSparse, and --kv-cache-dtype not in "
-                "{nvfp4, fp4_mx_block16}."
+                "{nvfp4, fp4_mx_block16, fp4_e4m3_block16}."
             )
 
     def _req_pool_rows(self, max_running_requests: int) -> int:
@@ -3002,7 +3001,7 @@ class KVCacheConfigurator:
             _is_hip
             and self.is_draft_worker
             and self.spec_algorithm.is_dflash()
-            and envs.SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE.get()
+            and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
         ):
             # Only draft keys may saturate on FP8 writes.
             mla_pool_kwargs["rocm_fp8_cast_on_write"] = True
@@ -4142,7 +4141,7 @@ class KVCacheConfigurator:
             sized = size_plan(
                 self._unified_plan,
                 msgspec.structs.replace(
-                    inp, max_total_tokens=full, max_running_requests=running
+                    inp, max_total_tokens=full, running_cap=running
                 ),
                 frozen=frozen,
             )
