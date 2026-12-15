@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# GPU session 1 for HunyuanOCR on sglang: set up the pod, then run driver.py.
-# Usage: bash run.sh SCRIPTS_SHA
-# Rerun some steps: FORCE=1 DRIVER_STEPS="smoke sgl_hf5" bash run.sh SCRIPTS_SHA
+# GPU sessions for HunyuanOCR on sglang: set up the pod, then run a driver.
+# Usage: bash run.sh SCRIPTS_SHA            (session 2, driver2.py)
+#        DRIVER=driver.py bash run.sh SCRIPTS_SHA    (session 1)
+# Rerun some steps: FORCE=1 DRIVER_STEPS="sgl_orig score" bash run.sh SCRIPTS_SHA
 # Safe to start twice: a second copy exits on the lock, and finished setup steps
 # and finished driver steps are skipped on a restart.
 set -uo pipefail
@@ -9,7 +10,7 @@ set -uo pipefail
 main() {
   export WORK="${WORK:-/root/hyocr}"
   # The commit under test. SCRIPTS_SHA is its child and only adds this folder.
-  export CODE_SHA="${CODE_SHA:-43e65b79ff86157660d1eec41385dc0940ae67e2}"
+  export CODE_SHA="${CODE_SHA:-eeb7518570680a309f269a4cdcc1f1de86d4d135}"
   export SCRIPTS_SHA="${1:-${SCRIPTS_SHA:-}}"
   local fork_url="${FORK_URL:-https://github.com/weichaohuang1220/sglang.git}"
   if [ -z "$SCRIPTS_SHA" ]; then
@@ -41,8 +42,8 @@ main() {
     echo "Terminate this pod and deploy one with the CUDA 13.0 filter."
     exit 2
   fi
-  if [ "$free_gb" -lt "${MIN_FREE_GB:-45}" ]; then
-    echo "FATAL: only ${free_gb}G free under $WORK; about 45G is needed (set Container Disk to 100 GB)."
+  if [ "$free_gb" -lt "${MIN_FREE_GB:-60}" ]; then
+    echo "FATAL: only ${free_gb}G free under $WORK; about 60G is needed (set Container Disk to 100 GB)."
     exit 3
   fi
 
@@ -170,8 +171,13 @@ PY
   echo
   du -shL "$HY_SNAPSHOT" | cat
 
-  step "driver"
-  if [ "${FORCE:-}" = "1" ] && [ -f "$WORK/results/SUMMARY.md" ]; then
+  local driver="${DRIVER:-driver2.py}"
+  local summary="SUMMARY2.md"
+  if [ "$driver" = "driver.py" ]; then
+    summary="SUMMARY.md"
+  fi
+  step "driver $driver"
+  if [ "${FORCE:-}" = "1" ] && [ -f "$WORK/results/$summary" ]; then
     # A forced rerun overwrites step results; keep the earlier run beside them.
     local keep
     keep="$WORK/earlier-$(date -u +%H%M%S)"
@@ -180,11 +186,11 @@ PY
     echo "earlier results kept in $keep"
   fi
   # shellcheck disable=SC2086
-  python "$scripts/driver.py" ${DRIVER_STEPS:-all}
-  step "done: $WORK/results/SUMMARY.md and $WORK/results.tgz"
-  cat "$WORK/results/SUMMARY.md"
+  python "$scripts/$driver" ${DRIVER_STEPS:-all}
+  step "done: $WORK/results/$summary"
+  cat "$WORK/results/$summary"
   echo
-  echo "=== ALL DONE. Copy everything from the line '# HunyuanOCR on sglang, GPU session 1' down to here. ==="
+  echo "=== ALL DONE ==="
 }
 
 step() {
