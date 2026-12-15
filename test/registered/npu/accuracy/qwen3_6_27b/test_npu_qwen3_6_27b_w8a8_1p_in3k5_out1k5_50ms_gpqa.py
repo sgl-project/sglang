@@ -35,7 +35,7 @@ QWEN3_6_27B_3K5_1K5_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "0",
     "ASCEND_USE_FIA": "1",
-    # HCCL_DETERMINISTIC removed to re-measure the temperature=0 drift over
+    # HCCL_DETERMINISTIC removed to re-measure decoding drift over
     # a few nightly runs; put back "HCCL_DETERMINISTIC": "true" if accuracy
     # failures beyond the 5-question tolerance reappear.
     # GDN attention path used by the other qwen3.6-27b cases
