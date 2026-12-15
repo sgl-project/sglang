@@ -1834,7 +1834,7 @@ class ModelRunner:
         self.lora_manager = LoRAManager(
             base_model=self.model,
             base_hf_config=self.model_config.hf_config,
-            max_loras_per_batch=get_lora().max_loras_per_batch,
+            max_device_loras=get_lora().max_device_loras,
             load_config=self.load_config,
             dtype=self.dtype,
             server_args=self.server_args,
