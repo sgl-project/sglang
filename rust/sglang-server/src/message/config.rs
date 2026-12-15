@@ -664,6 +664,7 @@ pub struct DeploymentInfo {
     pub node_rank: u32,
     pub nnodes: u32,
     pub dp_size: u32,
+    pub pp_size: u32,
     pub dp_rank: Option<u32>,
     pub dist_init_addr: Option<String>,
     pub base_gpu_id: u32,
@@ -672,6 +673,7 @@ pub struct DeploymentInfo {
     pub max_running_requests: Option<u64>,
     pub max_prefill_tokens: u64,
     pub enable_dp_attention: bool,
+    pub control_broadcast_local: bool,
     pub speculative_algorithm: Option<String>,
     /// `--speculative-ngram-external-corpus-max-tokens`; 0 when the launcher
     /// did not pass it.

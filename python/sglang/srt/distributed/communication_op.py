@@ -129,6 +129,16 @@ def control_request_barrier() -> None:
             torch.distributed.barrier(group=group.cpu_group)
 
 
+def control_request_broadcast_pyobj(data):
+    """Broadcast a control leader's progress within its receiving cohort."""
+    if is_control_broadcast_local():
+        return attn_cp_tp_broadcast_pyobj(data)
+    group = get_tp_group()
+    if group.world_size > 1:
+        return broadcast_pyobj(data, group.rank, group.cpu_group, src=group.ranks[0])
+    return data
+
+
 def control_request_all_gather_object(obj: Any) -> List[Any]:
     """obj from each rank that runs a control request in the same step, in rank order."""
     gathered = [obj]

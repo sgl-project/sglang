@@ -48,6 +48,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
     get_spec,
+    is_control_broadcast_local,
 )
 from sglang.srt.rust_server.warmups import rust_server_warmup_names
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -99,6 +100,7 @@ def _build_server_args(
         "node_rank": get_parallel().node_rank,
         "nnodes": get_parallel().nnodes,
         "dp_size": get_parallel().num_dp_ranks,
+        "pp_size": get_parallel().pp_size,
         "dp_rank": select_kv_publisher_dp_rank(
             get_parallel().attn_dp_size,
             get_parallel().attn_dp_rank,
@@ -111,6 +113,7 @@ def _build_server_args(
         "max_running_requests": get_schedule().max_running_requests,
         "max_prefill_tokens": get_schedule().max_prefill_tokens,
         "enable_dp_attention": get_parallel().attn_dp_size > 1,
+        "control_broadcast_local": is_control_broadcast_local(),
         "speculative_algorithm": get_spec().speculative_algorithm,
         "speculative_ngram_external_corpus_max_tokens": get_spec().speculative_ngram_external_corpus_max_tokens,
         "gc_threshold": get_device().gc_threshold,
