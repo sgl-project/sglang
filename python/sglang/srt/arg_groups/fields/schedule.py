@@ -104,7 +104,11 @@ class Schedule(msgspec.Struct):
         Optional[int],
         Arg(
             help=(
-                "The maximum number of tokens in a prefill batch, at least 1. When "
+                "The prefill admission budget in tokens, at least 1: no further "
+                "request joins a prefill batch once it is used up. It does not cap "
+                "one request's chunk, which --chunked-prefill-size bounds, so a "
+                "batch can exceed it; e.g. 1024 with --chunked-prefill-size 4096 "
+                "admits a full 4096-token chunk and defers the next request. When "
                 "not set, 16384 raised to at least the resolved chunked prefill "
                 "size. A value that is set is kept as given, except with "
                 "--enable-dynamic-chunking under pipeline parallelism or a "
