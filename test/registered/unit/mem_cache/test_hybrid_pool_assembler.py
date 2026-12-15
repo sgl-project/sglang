@@ -11,6 +11,7 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -44,6 +45,7 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host import dsa as pool_host_dsa
+from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -468,6 +470,51 @@ class TestPackedDraftPairing(CustomTestCase):
         self.assertEqual(
             [d.pool_name for d in pool.get_device_pool_infos()], [PoolName.KV]
         )
+
+
+class TestKeyRowSidecarHosts(CustomTestCase):
+    """Uncompressed key rows (SDSA) and compressed ones (QSA) build different hosts,
+    and QSA keeps rejecting an uncompressed ratio."""
+
+    def _config(self, compress_ratio):
+        info = SimpleNamespace(
+            key_layout=IndexKeyLayout.KEY_ROWS,
+            compress_ratio=compress_ratio,
+            page_size=64,
+        )
+        return SimpleNamespace(
+            pool_name=PoolName.INDEXER,
+            buffer_info=info,
+            device_to_host_layer={0: 0},
+        )
+
+    def test_dispatch_follows_the_compress_ratio(self):
+        root = SimpleNamespace(page_size=64)
+        with (
+            patch.object(
+                hybrid_pool_assembler, "_build_sdsa_indexer_host_pool"
+            ) as sdsa,
+            patch.object(hybrid_pool_assembler, "_build_qsa_indexer_host_pool") as qsa,
+        ):
+            hybrid_pool_assembler._build_sidecar_host_pool(
+                config=self._config(1), root=None, root_host_pool=root
+            )
+            sdsa.assert_called_once()
+            qsa.assert_not_called()
+            hybrid_pool_assembler._build_sidecar_host_pool(
+                config=self._config(4), root=None, root_host_pool=root
+            )
+            qsa.assert_called_once()
+
+    def test_qsa_host_rejects_uncompressed_rows(self):
+        with self.assertRaisesRegex(ValueError, "QSA indexer host"):
+            hybrid_pool_assembler._build_qsa_indexer_host_pool(
+                config=self._config(1), root_host_pool=SimpleNamespace(page_size=64)
+            )
+
+    def test_sdsa_host_rejects_compressed_rows(self):
+        with self.assertRaisesRegex(ValueError, "one key row per KV token"):
+            SdsaIndexerPoolHost(self._config(4).buffer_info)
 
 
 class TestKvHostPoolRow(CustomTestCase):
