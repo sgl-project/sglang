@@ -287,7 +287,13 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # Frontier state lives on device: selection consumes device top-2k
             # tensors in place; only k-sized results ever reach the host.
             device=self.req_to_token_pool.device,
-            device_history=self.trie_constraint is not None,
+            # Fixed-length groups can keep frontier state on device, so the
+            # commit path never needs a per-step host sync. A trie guarantees
+            # that; so does an empty stop set (e.g. ignore_eos), which is the
+            # trie-free path.
+            device_history=(
+                self.trie_constraint is not None or len(stop_token_ids) == 0
+            ),
         )
         if self.trie_constraint is not None:
             group.trie_prefix_codes = torch.empty(
