@@ -25,6 +25,7 @@ from sglang.srt.layers.dcp import (
     all_gather_q_for_mla_decode,
     cp_lse_ag_out_rs_mla,
     dcp_a2a_lse_reduce,
+    dcp_push_combine_reduce,
 )
 from sglang.srt.layers.dcp.layout import (
     dcp_projects_before_merge,
@@ -40,7 +41,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     view_aiter_fused_rms_transposed_fp8_scale_tuple,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+from sglang.srt.layers.quantization.unquant_hip import a16w16_bmm, a16w16_linear
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
@@ -921,14 +922,14 @@ class DeepseekMLARocmForwardMixin:
             q_nope_out = q_nope.new_empty(
                 q_nope.shape[0], q_nope.shape[1], self.kv_lora_rank
             )
-            torch.bmm(
+            a16w16_bmm(
                 q_nope.transpose(0, 1),
                 self.w_kc_qrep,
                 out=q_nope_out.transpose(0, 1),
             )
         elif q_replicate_active:
             q_nope_out = (
-                torch.bmm(q_nope.transpose(0, 1), self.w_kc_qrep)
+                a16w16_bmm(q_nope.transpose(0, 1), self.w_kc_qrep)
                 .transpose(0, 1)
                 .contiguous()
             )
@@ -1295,13 +1296,25 @@ class DeepseekMLARocmForwardMixin:
                     # Project-before-merge: the LSE merge is linear in the
                     # partial output, so V-project every group head first and
                     # exchange v_head_dim instead of kv_lora_rank per head.
-                    attn_bmm_output = dcp_a2a_lse_reduce(
-                        self._dcp_project_partials(attn_output),
-                        lse.contiguous(),
+                    projected = self._dcp_project_partials(attn_output)
+                    lse = lse.contiguous()
+                    # One kernel pushes the peers' heads into their
+                    # CustomAllReduceV2 push slots and combines this rank's by
+                    # LSE; None when the push plane is off or too small.
+                    attn_bmm_output = dcp_push_combine_reduce(
+                        projected,
+                        lse,
                         get_parallel().dcp_group,
                         is_lse_base_on_e=is_lse_base_on_e,
-                        comm_backend=dcp_comm_backend,
-                    ).flatten(1, 2)
+                    )
+                    if attn_bmm_output is None:
+                        attn_bmm_output = dcp_a2a_lse_reduce(
+                            projected,
+                            lse,
+                            get_parallel().dcp_group,
+                            is_lse_base_on_e=is_lse_base_on_e,
+                            comm_backend=dcp_comm_backend,
+                        ).flatten(1, 2)
                     output, _ = self.o_proj(attn_bmm_output)
                     if self.next_skip_topk is None:
                         return output
@@ -1440,7 +1453,7 @@ class DeepseekMLARocmForwardMixin:
         projected = attn_output.new_empty(
             attn_output.shape[0], attn_output.shape[1], self.v_head_dim
         )
-        torch.bmm(
+        a16w16_bmm(
             attn_output.transpose(0, 1), self.w_vc_qrep, out=projected.transpose(0, 1)
         )
         return projected

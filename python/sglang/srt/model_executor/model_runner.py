@@ -1465,10 +1465,16 @@ class ModelRunner:
             else:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
                 continue
-            m.w_kc_qrep = dcp_group.all_gather(w_kc, dim=0)
+            # Stored [heads, N, K] row-major (logical [heads, K, N]): the layout the
+            # gfx1250 batched GEMM configs are tuned for; torch.bmm takes either.
+            m.w_kc_qrep = dcp_group.all_gather(
+                w_kc.transpose(1, 2).contiguous(), dim=0
+            ).transpose(1, 2)
             w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
             if w_vc is not None:
-                m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
+                m.w_vc_qrep = dcp_group.all_gather(
+                    w_vc.transpose(1, 2).contiguous(), dim=0
+                ).transpose(1, 2)
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
