@@ -22,11 +22,8 @@ from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
-from sglang.srt.layers.attn_residual import (
-    aggregate_stream,
-    aggregate_stream_torch,
-    get_cw,
-)
+from sglang.srt.layers.attn_residual import _MAX_ROWS as _MAX_ATTN_RES_ROWS
+from sglang.srt.layers.attn_residual import aggregate_stream, get_cw
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     QKVParallelLinear,
@@ -55,7 +52,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.kimi_linear import KimiDeltaAttention
 from sglang.srt.models.llama import LlamaMLP
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import ceil_div, is_cuda
 
 
 def _attention_residual(
@@ -73,16 +70,13 @@ def _attention_residual(
         num_blocks = num_completed_sources
     if prefix.shape[0] == 0:
         return prefix
-    # The current fused AttnRes kernel has 16 score slots. The published
-    # 48-layer / block-size-4 model fits; keep other valid layouts correct too.
-    aggregate = aggregate_stream if num_blocks < 16 else aggregate_stream_torch
-    return aggregate(prefix, residual_bank, num_blocks, projection, norm)
+    return aggregate_stream(prefix, residual_bank, num_blocks, projection, norm)
 
 
 class AliceAIAttentionResidualFinal(nn.Module):
     _direct_weight_update_error = (
-        "AliceAI requires checkpoint-format updates to refresh Attention Residual "
-        "weights. load_format='direct' bypasses this step."
+        "load_format='direct' does not refresh cached AttnRes weights. "
+        "Use the default load format instead."
     )
 
     def __init__(self, config: AliceAIConfig, prefix: str):
@@ -143,6 +137,7 @@ class AliceAIFullAttention(nn.Module):
             is_neox_style=True,
             dtype=torch.get_default_dtype(),
         )
+        self.use_fused_qk_norm_rope = self._supports_fused_qk_norm_rope()
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
@@ -153,28 +148,32 @@ class AliceAIFullAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
+    def _supports_fused_qk_norm_rope(self) -> bool:
+        rope = self.rotary_emb
+        return (
+            is_cuda()
+            and type(rope) is RotaryEmbedding
+            and not rope._force_native
+            and rope.is_neox_style
+            and 0 < rope.rotary_dim <= self.head_dim
+            and rope.rotary_dim % 2 == 0
+        )
+
     def forward(self, hidden_states, positions, forward_batch: ForwardBatch):
         qkv, _ = self.qkv_proj(hidden_states)
         q_gate, k, v = qkv.split([2 * self.q_size, self.kv_size, self.kv_size], dim=-1)
         if (
-            qkv.is_cuda
-            and is_cuda()
+            self.use_fused_qk_norm_rope
+            and qkv.is_cuda
             and qkv.dtype in (torch.float16, torch.bfloat16)
             and qkv.shape[0] > 0
             and positions.ndim == 1
             and positions.stride(0) == 1
-            and type(self.rotary_emb) is RotaryEmbedding
-            and not self.rotary_emb._force_native
-            and self.rotary_emb.is_neox_style
-            and 0 < self.rotary_emb.rotary_dim <= self.head_dim
-            and self.rotary_emb.rotary_dim % 2 == 0
         ):
             from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
                 fused_qk_gemma_rmsnorm_rope_gate,
             )
 
-            # Preserve the BF16/FP16 norm boundary before RoPE, using SGLang's
-            # native FP32 cos/sin cache and the checkpoint's per-head Q/gate layout.
             q, k, gate = fused_qk_gemma_rmsnorm_rope_gate(
                 q_gate,
                 k,
@@ -189,7 +188,6 @@ class AliceAIFullAttention(nn.Module):
                 self.rotary_emb.rotary_dim,
             )
         else:
-            # The checkpoint interleaves query and gate within each attention head.
             q, gate = q_gate.view(-1, self.num_heads, 2 * self.head_dim).chunk(
                 2, dim=-1
             )
@@ -212,17 +210,11 @@ class AliceAISparseMoeBlock(nn.Module):
     ):
         super().__init__()
         self.alt_stream = alt_stream
-        # Per-forward parameter replacement leaves TopK's cached bias on CPU.
-        if get_exec().offload.cpu_offload_gb > 0:
-            raise NotImplementedError(
-                "AliceAI does not support --cpu-offload-gb; set it to 0."
-            )
         if not get_moe_a2a_backend().is_none():
             raise NotImplementedError(
                 "AliceAI requires MoE A2A backend 'none' for both target and draft"
             )
         moe_config = get_exec().moe
-        # TopK returns logical IDs, so weights must keep the original expert order.
         if (
             moe_config.enable_eplb
             or moe_config.ep_num_redundant_experts
@@ -247,7 +239,8 @@ class AliceAISparseMoeBlock(nn.Module):
             layer_id=layer_id,
             quant_config=quant_config,
             reduce_results=False,
-            # FlashInfer names Alice's normalized sigmoid+bias routing MiniMax2.
+            # MiniMax2 selects experts using sigmoid scores plus bias, then
+            # renormalizes the selected scores without the bias.
             routing_method_type=RoutingMethodType.MiniMax2,
             routed_scaling_factor=1.0,
             # Shared and routed experts can read the input concurrently.
@@ -424,6 +417,22 @@ class AliceAIModel(nn.Module):
     def __init__(self, config: AliceAIConfig, quant_config, prefix: str):
         super().__init__()
         self.config = config
+        if get_exec().offload.cpu_offload_gb > 0:
+            raise NotImplementedError(
+                "AliceAI does not support --cpu-offload-gb because cached AttnRes "
+                "weights would remain on CPU."
+            )
+
+        self.num_attn_res_blocks = ceil_div(
+            config.num_hidden_layers, config.block_attn_res_block_size
+        )
+        num_sources = self.num_attn_res_blocks + 1  # Include the input embedding.
+        if num_sources > _MAX_ATTN_RES_ROWS:
+            raise ValueError(
+                f"AliceAI AttnRes requires {num_sources} score rows, "
+                f"but the fused kernel supports at most {_MAX_ATTN_RES_ROWS}."
+            )
+
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"
         )
@@ -444,11 +453,8 @@ class AliceAIModel(nn.Module):
         hidden_states = (
             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
-        num_blocks = (
-            self.config.num_hidden_layers + self.config.block_attn_res_block_size - 1
-        ) // self.config.block_attn_res_block_size
         residual_bank = hidden_states.new_empty(
-            (hidden_states.shape[0], num_blocks, hidden_states.shape[-1])
+            (hidden_states.shape[0], self.num_attn_res_blocks, hidden_states.shape[-1])
         )
         residual_bank[:, 0].copy_(hidden_states)
         num_completed_sources, partial = 1, None

@@ -107,7 +107,7 @@ class AliceAIForCausalLMMTP(AliceAIForCausalLM):
     ):
         nn.Module.__init__(self)
         if quant_config is not None:
-            raise NotImplementedError("AliceAI MTP currently requires BF16 weights")
+            raise NotImplementedError("AliceAI MTP does not support quantization")
         self.config = config = config.get_nextn_config()
         self.model = AliceAIMultiTokenPredictor(
             config, prefix=add_prefix("model", prefix)
