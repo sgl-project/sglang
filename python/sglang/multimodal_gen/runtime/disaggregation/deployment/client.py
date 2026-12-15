@@ -13,6 +13,7 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.transport import (
     TensorTransport,
     rpc,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +25,7 @@ class EncodingClient:
         self,
         endpoint,
         *,
-        device="cuda:0",
+        device=None,
         hostname="127.0.0.1",
         pool_size=256 << 20,
         ib_device=None,
@@ -36,6 +37,8 @@ class EncodingClient:
         self.endpoint = endpoint
         self.timeout = timeout
         self.context = zmq.asyncio.Context()
+        if device is None:
+            device = current_platform.get_device(0)
         self.transport = TensorTransport(device, hostname, pool_size, ib_device)
         self.pending = set()
         self.closing = False
