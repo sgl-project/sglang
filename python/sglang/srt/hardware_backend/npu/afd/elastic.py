@@ -187,9 +187,14 @@ class ElasticCAM:
         publish(self.root / "shape.json", asdict(self.link.shape))
         publish(self.root / "current.json", asdict(cfg))
 
-    def signal(self, command):
-        for shard in range(self.link.cfg.ffn):
-            self.link.store.queue_push(f"control/{shard}", command)
+    def _retire(self):
+        # All sources have finished their last combine. The layer after
+        # the final real layer (including draft layers) marks the last
+        # receive on every F, including those with zero routed tokens.
+        link = self.link
+        if link.rank == 0:
+            link.send_probe(link.shape.layers + link.cfg.draft_layers)
+        link.close()
 
     def resize(self, cfg):
         start = time.monotonic()
@@ -207,9 +212,7 @@ class ElasticCAM:
         new = CAM(cfg, old.shape, old.rank)
         # All sources have stopped sending to the old group by the end of
         # the new CAM warmup. Each F shard must see exactly one drain.
-        if old.rank == 0:
-            self.signal(b"drain")
-        old.close()
+        self._retire()
         self.link = new
         new.source_fence("retired_old")
         if new.rank == 0:
@@ -231,7 +234,6 @@ class ElasticCAM:
         self._lock.acquire()
         try:
             self._maybe_resize()
-            self.signal(b"work")
             return self.link.dispatch(layer, x, ids, weights)
         except BaseException:
             self._lock.release()
@@ -249,9 +251,7 @@ class ElasticCAM:
         with self._lock:
             torch.npu.synchronize()
             self.link.source_fence("end_sources")
-            if self.link.rank == 0:
-                self.signal(b"drain")
-            self.link.close()
+            self._retire()
 
 
 if __name__ == "__main__":

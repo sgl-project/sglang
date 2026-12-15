@@ -81,7 +81,7 @@ class AFDConfig:
         if self.submit_batch_size > 1 and (
             self.elastic_dir or self.executor != "layered" or not self.graph
         ):
-            # Resize must check for a drain before every receive. Mega checks
+            # Resize must check for a drain after every receive. Mega checks
             # the device status before allowing another transaction.
             raise ValueError("Batched submission needs a static layered FFN graph")
         if self.elastic_dir and (
@@ -127,9 +127,10 @@ class AFDConfig:
         return width
 
     def signature(self, shape):
-        return json.dumps(
-            [asdict(replace(self, offset=0)), asdict(shape)], sort_keys=True
-        )
+        fields = [asdict(replace(self, offset=0)), asdict(shape)]
+        if self.elastic_dir:
+            fields.append("cam-drain")
+        return json.dumps(fields, sort_keys=True)
 
     def source_rank(self, tp_rank, tp_size, replica=0, replicas=1):
         if (

@@ -34,8 +34,6 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
         while not steps or step < steps:
             if status is not None and not status.ready:
                 break
-            if cfg.elastic_dir and cam.store.queue_pop(f"control/{shard}") == b"drain":
-                break
             if cfg.graph and not sync_graph and step == 1:
                 graph = torch.npu.NPUGraph()
                 with torch.npu.graph(graph, stream=stream):
@@ -55,6 +53,8 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
                 for _ in range(count):
                     graph.replay()
             stream.synchronize()
+            if cfg.elastic_dir and info[2].item() == len(bank):
+                break
             if cfg.executor == "mega":
                 cam.check_status()
             step += count

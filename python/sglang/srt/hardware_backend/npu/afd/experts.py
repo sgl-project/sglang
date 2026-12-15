@@ -89,6 +89,7 @@ class ExpertBank:
             self.activate = _clipped_swiglu_quant
         self.shape = shape
         self.layered = cfg.executor == "layered"
+        self.elastic = bool(cfg.elastic_dir)
         self.int4 = cfg.expert_quant == "w4a8"
         self.up = Projection()
         self.down = Projection()
@@ -234,6 +235,14 @@ class ExpertBank:
 
     def __call__(self, x, scale, counts, info):
         layer = info[2:3].clone() if self.layered else int(info[2].item())
+        if self.elastic:
+            # The drain must complete the same graph and E2A as real
+            # work. Map its layer to zero for GMM only, leaving info
+            # intact for serve_cam to check after stream completion.
+            if self.layered:
+                layer.masked_fill_(layer == len(self), 0)
+            elif layer == len(self):
+                layer = 0
         if isinstance(layer, int) and not 0 <= layer < len(self.up.weights):
             raise ValueError("Invalid remote layer index")
         if self.int4:

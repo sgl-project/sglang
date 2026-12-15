@@ -128,17 +128,20 @@ class CAM:
         backend = self.pg._get_backend(torch.device("npu"))
         self.name = backend.get_hccl_comm_name(self.rank, init_comm=True)
 
+    def send_probe(self, layer):
+        s = self.shape
+        x = self.anchor.new_ones((1, s.hidden))
+        ids = torch.arange(s.topk, dtype=torch.int32, device=x.device).view(1, -1)
+        weights = torch.full(
+            ids.shape, 1.0 / s.topk, device=x.device, dtype=torch.float32
+        )
+        return x, self.combine(self.dispatch(layer, x, ids, weights))
+
     def _warmup(self):
         # The first MC2 launch materializes windows on every peer. P cannot
         # wait for D to receive real KV before D has joined that first launch.
         if self.rank < self.cfg.attention:
-            s = self.shape
-            x = self.anchor.new_ones((1, s.hidden))
-            ids = torch.arange(s.topk, dtype=torch.int32, device=x.device).view(1, -1)
-            weights = torch.full(
-                ids.shape, 1.0 / s.topk, device=x.device, dtype=torch.float32
-            )
-            y = self.combine(self.dispatch(0, x, ids, weights))
+            x, y = self.send_probe(0)
             torch.testing.assert_close(y, x, rtol=0.02, atol=0.02)
         else:
 

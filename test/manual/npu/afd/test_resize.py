@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--control-dir", required=True)
     parser.add_argument("--port", type=int, default=29601)
     parser.add_argument("--sources", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--graph", action="store_true", help="Replay FFN graphs")
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     if int(os.environ["WORLD_SIZE"]) != args.sources + 4:
@@ -39,6 +40,7 @@ def main():
             max_tokens=128,
             elastic_dir=args.control_dir,
             executor="layered",
+            graph=args.graph,
             model_id=Path(args.model_path).name,
         )
         for i, n in enumerate((1, 2, 1))
