@@ -216,6 +216,7 @@ if _is_cuda or _is_hip:
         scale_head_gate_graph,
     )
 
+
 if _is_cuda:
     from sglang.kernels.ops.attention.dsa.indexer_k import (
         fused_k_indexer_norm_rope,
@@ -256,7 +257,16 @@ def _broadcast_indexer_topk_from_rank0(
 ) -> Optional[torch.Tensor]:
     # Sync only the finalized indexer output. Internal topk_transform calls can
     # be chunked differently across ranks, which would make collectives diverge.
-    if topk_indices is None or not envs.SGLANG_DSA_TOPK_BROADCAST.get():
+    # A top-k capture returns rank 0's selection for every head, so while one is
+    # installed all ranks must attend that selection, not their own.
+    if (
+        topk_indices is None
+        or get_parallel().attn_tp_size == 1
+        or not (
+            envs.SGLANG_DSA_TOPK_BROADCAST.get()
+            or get_global_indexer_capturer() is not None
+        )
+    ):
         return topk_indices
 
     if is_in_tc_piecewise_cuda_graph():
@@ -686,7 +696,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         n, k = self.head_dim + self.n_heads, self.wk.weight.shape[1]
         if not can_use_tiny_gemm(n, k):
             return
-        merged = torch.cat([self.wk.weight.data, self.weights_proj.weight.data])
+        merged = self._wk_gate_weight
+        if merged is None:
+            merged = torch.cat([self.wk.weight.data, self.weights_proj.weight.data])
+        else:
+            # Keep the buffer address stable for graph replay after weight reloads;
+            # a reload normally writes through the views already
+            for dst, src in (
+                (merged[: self.head_dim], self.wk.weight.data),
+                (merged[self.head_dim :], self.weights_proj.weight.data),
+            ):
+                if dst.data_ptr() != src.data_ptr():
+                    dst.copy_(src)
         self.wk.weight.data = merged[: self.head_dim]
         self.weights_proj.weight.data = merged[self.head_dim :]
         self._wk_gate_weight = merged
@@ -1869,7 +1890,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 (token_nums, self.index_topk), -1, device=device, dtype=torch.int32
             )
         capture = get_global_indexer_capturer() is not None
-        raw_result = torch.full_like(topk_result, -1) if capture else None
+        raw_result = (
+            torch.full(
+                (token_nums, self.index_topk), -1, device=device, dtype=torch.int32
+            )
+            if capture
+            else None
+        )
         if batch_size == 0:
             return topk_result, raw_result
 
@@ -2635,6 +2662,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights_proj_lora = not self.use_dsa_indexer_fusion and getattr(
             self.weights_proj, "set_lora", False
         )
+        wk_lora = not self.use_dsa_indexer_fusion and getattr(
+            self.wk, "set_lora", False
+        )
+        merged_k_gate_lora = weights_proj_lora or wk_lora
 
         if (
             self._aiter_fused_fp8_active(forward_batch)
@@ -2655,7 +2686,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 or forward_batch.forward_mode.is_target_verify()
             )
             and not in_piecewise_or_breakable_cuda_graph
-            and not weights_proj_lora
+            and not merged_k_gate_lora
             and isinstance(x, torch.Tensor)
             and not is_cp_active(forward_batch)
         ):
@@ -2703,7 +2734,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             result = _broadcast_indexer_topk_from_rank0(
                 topk_result if return_indices else None
             )
-            return maybe_capture_indexer_topk(layer_id, result)
+            # The split op recorded sequence-relative indices before the page-table transform.
+            return result
 
         elif (
             self.fp4_index_k
