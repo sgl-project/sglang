@@ -1331,6 +1331,7 @@ def test_deepgemm_runner_core_contiguous_fused_dispatch(monkeypatch):
             moe_deep_gemm.DeepGemmRunnerCore
         )
         runner.config = SimpleNamespace(
+            is_gated=True,
             no_combine=True,
             activation="silu",
             silu_mul_keep_fp32=False,
