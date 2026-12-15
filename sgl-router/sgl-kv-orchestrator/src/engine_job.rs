@@ -1,4 +1,8 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! One Engine action and, for a cancelled PIN, its release action.
+
 use crate::{
     client::{Capabilities, EngineClient},
     protocol::{ACTION_VERSION, MAX_INTEGER, PROTOCOL_VERSION},
@@ -160,10 +164,17 @@ impl Job {
 
     pub fn view(&self) -> Value {
         json!({
-            "child_id": self.id, "worker_url": self.url, "engine_id": self.caps.engine_id,
-            "owner_epoch": self.caps.epoch, "action": self.action, "result": self.receipt.as_ref(),
-            "claim": self.claim.as_ref(), "owner_lost": self.owner_lost, "error": self.last_error,
-            "quiescent": self.quiescent(), "cancel_requested": self.cancel_requested
+            "child_id": self.id,
+            "worker_url": self.url,
+            "engine_id": self.caps.engine_id,
+            "owner_epoch": self.caps.epoch,
+            "action": self.action,
+            "result": self.receipt.as_ref(),
+            "claim": self.claim.as_ref(),
+            "owner_lost": self.owner_lost,
+            "error": self.last_error,
+            "quiescent": self.quiescent(),
+            "cancel_requested": self.cancel_requested,
         })
     }
 
@@ -193,7 +204,7 @@ impl Job {
             if reply.get("results").is_some() {
                 self.update(&context, &reply)?;
             } else if reply.get("update").is_some() {
-                self.update(&context, &json!({"results":[reply]}))?;
+                self.update(&context, &json!({"results": [reply]}))?;
             }
             if self.stopped || self.claim_id().is_none() || !self.terminal() {
                 return Ok(());
@@ -201,7 +212,8 @@ impl Job {
         }
 
         if !self.terminal() {
-            let query = json!({"kind":"query","context":context,"message_id":self.message().0});
+            let query =
+                json!({"kind": "query", "context": context, "message_id": self.message().0});
             let reply = client.command(&self.url, &query).await?;
             if !reply.is_null() {
                 return self.update(&context, &reply);
@@ -218,7 +230,7 @@ impl Job {
             let claim = client
                 .command(
                     &self.url,
-                    &json!({"kind":"claim","context":context,"claim_id":claim_id}),
+                    &json!({"kind": "claim", "context": context, "claim_id": claim_id}),
                 )
                 .await?;
             self.observe_claim(claim)?;
@@ -240,7 +252,7 @@ impl Job {
             .ok_or("claim revision leaves no room for release")?
             + 1;
         let mut payload = if self.caps.public["hash_only_execution"] == true {
-            json!({"claim_id":self.claim_id(),"location":self.payload["location"]})
+            json!({"claim_id": self.claim_id(), "location": self.payload["location"]})
         } else {
             self.payload.as_ref().clone()
         };
@@ -290,12 +302,20 @@ impl Job {
     async fn submit(&mut self, client: &EngineClient, context: &Value) -> Result<(), String> {
         self.attempted = true;
         let (id, payload) = self.message();
-        let command = json!({"kind":"submit", "context":context, "envelope":{
-            "protocol_version":PROTOCOL_VERSION, "message_id":id, "actions":[{
-                "action_id":"transfer", "action_type":self.action,
-                "action_version":ACTION_VERSION, "payload":payload
-            }]
-        }});
+        let command = json!({
+            "kind": "submit",
+            "context": context,
+            "envelope": {
+                "protocol_version": PROTOCOL_VERSION,
+                "message_id": id,
+                "actions": [{
+                    "action_id": "transfer",
+                    "action_type": self.action,
+                    "action_version": ACTION_VERSION,
+                    "payload": payload,
+                }],
+            },
+        });
         let reply = client.command(&self.url, &command).await?;
         self.update(context, &reply)
     }
@@ -361,18 +381,34 @@ mod tests {
             "a".into(),
             caps,
             "sglang.pin".into(),
-            json!({"mode":"release","revision":2,"claim_id":"c"}),
+            json!({"mode": "release", "revision": 2, "claim_id": "c"}),
             Instant::now(),
         );
-        let reply = json!({"results":[{"ref":{"context":ctx,"action_id":"transfer","message_id":"pin","operation_id":"op"},"sequence":1,
-            "update":{"status":"completed","quiescent":true,"completed_steps":[]},
-            "public_result":{"claim":{"state":"released","claim_id":"c","revision":2}}}]});
+        let reply = json!({
+            "results": [{
+                "ref": {
+                    "context": ctx,
+                    "action_id": "transfer",
+                    "message_id": "pin",
+                    "operation_id": "op",
+                },
+                "sequence": 1,
+                "update": {"status": "completed", "quiescent": true, "completed_steps": []},
+                "public_result": {"claim": {"state": "released", "claim_id": "c", "revision": 2}},
+            }],
+        });
         job.update(&ctx, &reply).unwrap();
         assert_eq!(job.released_revision, Some(2));
         job.released_revision = None;
-        job.payload = json!({"mode":"acquire","claim_id":"c","revision":1}).into();
+        job.payload = json!({"mode": "acquire", "claim_id": "c", "revision": 1}).into();
         job.cancel_requested = true;
-        let claim = json!({"state":"active","owner_epoch":"1","claim_id":"c","revision":1,"remaining_ttl":10.0});
+        let claim = json!({
+            "state": "active",
+            "owner_epoch": "1",
+            "claim_id": "c",
+            "revision": 1,
+            "remaining_ttl": 10.0,
+        });
         job.observe_claim(claim.clone()).unwrap();
         assert!(job.can_release_observed_claim());
         job.request_claim_refresh();
@@ -381,10 +417,10 @@ mod tests {
         job.release_attempt = 1;
         assert!(!job.can_release_observed_claim());
         job.cancel_requested = false;
-        job.observe_claim(json!({"active":true,"remaining_ttl":0.0}))
+        job.observe_claim(json!({"active": true, "remaining_ttl": 0.0}))
             .unwrap();
         assert!(job.needs_poll());
-        job.observe_claim(json!({"state":"expired","revision":1}))
+        job.observe_claim(json!({"state": "expired", "revision": 1}))
             .unwrap();
         assert!(job.done());
     }
@@ -398,12 +434,21 @@ mod tests {
             "a".into(),
             caps,
             "sglang.pin".into(),
-            json!({"mode":"acquire","claim_id":"c","revision":1}),
+            json!({"mode": "acquire", "claim_id": "c", "revision": 1}),
             Instant::now(),
         );
-        let reply = json!({"results":[{"ref":{"context":context,"action_id":"transfer",
-            "message_id":"pin","operation_id":"op"},"sequence":1,
-            "update":{"status":"deferred","code":"queue_pressure","quiescent":true}}]});
+        let reply = json!({
+            "results": [{
+                "ref": {
+                    "context": context,
+                    "action_id": "transfer",
+                    "message_id": "pin",
+                    "operation_id": "op",
+                },
+                "sequence": 1,
+                "update": {"status": "deferred", "code": "queue_pressure", "quiescent": true},
+            }],
+        });
         job.update(&context, &reply).unwrap();
         assert!(job.done());
         assert!(!job.needs_poll());

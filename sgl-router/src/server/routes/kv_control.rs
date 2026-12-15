@@ -1,5 +1,9 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Authenticated Router-level lifecycle/selector control, separate from Engine's
 //! same-named endpoint, which accepts resolved physical-owner commands.
+
 use crate::server::app_context::AppContext;
 use axum::{
     extract::State,
@@ -9,18 +13,19 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
+
 async fn call(ctx: Arc<AppContext>, headers: HeaderMap, mut body: Value, event: bool) -> Response {
     let Some(runtime) = &ctx.orchestration else {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({"success":false,"error":{"code":"disabled"}})),
+            Json(json!({"success": false, "error": {"code": "disabled"}})),
         )
             .into_response();
     };
     if !runtime.authorized(&headers) {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(json!({"success":false,"error":{"code":"unauthorized"}})),
+            Json(json!({"success": false, "error": {"code": "unauthorized"}})),
         )
             .into_response();
     }
@@ -36,6 +41,7 @@ async fn call(ctx: Arc<AppContext>, headers: HeaderMap, mut body: Value, event: 
     };
     (status, Json(result)).into_response()
 }
+
 pub async fn control(
     State(ctx): State<Arc<AppContext>>,
     headers: HeaderMap,
@@ -43,6 +49,7 @@ pub async fn control(
 ) -> Response {
     call(ctx, headers, body, false).await
 }
+
 pub async fn events(
     State(ctx): State<Arc<AppContext>>,
     headers: HeaderMap,
@@ -52,5 +59,5 @@ pub async fn events(
 }
 
 pub async fn capabilities(State(ctx): State<Arc<AppContext>>, headers: HeaderMap) -> Response {
-    call(ctx, headers, json!({"kind":"capabilities"}), false).await
+    call(ctx, headers, json!({"kind": "capabilities"}), false).await
 }

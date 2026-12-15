@@ -1,4 +1,8 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Validation for the Engine public action wire contract.
+
 use crate::models::{Compatibility, PrefixTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,6 +13,8 @@ pub const ACTION_VERSION: &str = "1.0";
 pub const PAGE_HASH_SCHEME: &str = "sglang.storage.sha256.u32le.v1";
 pub const HASH_SCHEME: &str = "sglang.sha256.u32le.i64.v1";
 pub const MAX_INTEGER: u64 = (1 << 53) - 1;
+pub(crate) const MAX_TIME_MS: u64 = 86_400_000;
+pub(crate) const MAX_TTL_SECONDS: f64 = 31_536_000.0;
 pub(crate) const MAX_SCOPE_TOKENS: usize = 65_536;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -19,6 +25,7 @@ pub struct Location {
     pub backend: Option<String>,
     pub backend_namespace: Option<String>,
 }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Transfer {
@@ -30,6 +37,7 @@ struct Transfer {
     _allow_partial: bool,
     pub timeout_ms: Option<u64>,
 }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pin {
@@ -43,6 +51,7 @@ struct Pin {
     pub priority: Option<i32>,
     pub required_protection: Option<String>,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidPayload,
@@ -69,7 +78,7 @@ pub(crate) fn validate_action_payload(kind: &str, payload: &Value) -> Result<(),
             || pin.revision > MAX_INTEGER
             || pin
                 .ttl_seconds
-                .is_some_and(|ttl| ttl <= 0.0 || ttl > 31_536_000.0)
+                .is_some_and(|ttl| ttl <= 0.0 || ttl > MAX_TTL_SECONDS)
             || pin
                 .required_protection
                 .as_deref()
@@ -94,7 +103,7 @@ pub(crate) fn validate_action_payload(kind: &str, payload: &Value) -> Result<(),
     validate_location(&transfer.destination)?;
     if transfer
         .timeout_ms
-        .is_some_and(|ms| !(1..=86_400_000).contains(&ms))
+        .is_some_and(|ms| !(1..=MAX_TIME_MS).contains(&ms))
     {
         return Err(InvalidPayload);
     }
@@ -189,25 +198,47 @@ pub(crate) fn validate_prefix(target: &Value) -> Result<PrefixTarget, Error> {
 mod tests {
     use super::*;
     use serde_json::json;
+
     #[test]
     fn prefetch_and_pin_tier_fields() {
-        let target = json!({"kind":"prefix","start_token":0,"end_token":1,"token_ids":[1],
-            "compatibility":{"namespace":"w","cache_salt":null,"layout_id":"full","page_size":1,
-            "components":["full"],"hash_scheme":HASH_SCHEME}});
-        let mut transfer = json!({"target":target,"destination":{"tier":"gpu","engine_id":"a"},
-            "source":{"tier":"storage_dram","backend":"store","backend_namespace":"pool"}});
+        let target = json!({
+            "kind": "prefix",
+            "start_token": 0,
+            "end_token": 1,
+            "token_ids": [1],
+            "compatibility": {
+                "namespace": "w",
+                "cache_salt": null,
+                "layout_id": "full",
+                "page_size": 1,
+                "components": ["full"],
+                "hash_scheme": HASH_SCHEME,
+            },
+        });
+        let mut transfer = json!({
+            "target": target,
+            "destination": {"tier": "gpu", "engine_id": "a"},
+            "source": {"tier": "storage_dram", "backend": "store", "backend_namespace": "pool"},
+        });
         let check = validate_action_payload;
         let invalid = Err(Error::InvalidPayload);
         assert_eq!(check("sglang.prefetch", &transfer), Ok(()));
         transfer["source"]["engine_id"] = json!("a");
         assert_eq!(check("sglang.prefetch", &transfer), invalid);
         for location in [
-            json!({"tier":"gpu","engine_id":"a"}),
-            json!({"tier":"gpu","backend":"s"}),
-            json!({"tier":"gpu","backend_namespace":"s"}),
-            json!({"tier":"bad tier"}),
+            json!({"tier": "gpu", "engine_id": "a"}),
+            json!({"tier": "gpu", "backend": "s"}),
+            json!({"tier": "gpu", "backend_namespace": "s"}),
+            json!({"tier": "bad tier"}),
         ] {
-            let pin = json!({"target":target,"location":location,"mode":"acquire","claim_id":"c","revision":1,"ttl_seconds":5});
+            let pin = json!({
+                "target": target,
+                "location": location,
+                "mode": "acquire",
+                "claim_id": "c",
+                "revision": 1,
+                "ttl_seconds": 5,
+            });
             assert_eq!(
                 check("sglang.pin", &pin).is_ok(),
                 location["engine_id"] == "a"

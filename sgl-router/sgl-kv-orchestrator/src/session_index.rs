@@ -1,4 +1,8 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Latest page-aligned prefixes for active tasks.
+
 use crate::{
     models::{Compatibility, PrefixTarget, SessionIdentity},
     protocol::{validate_compatibility, validate_prefix, MAX_INTEGER, MAX_SCOPE_TOKENS},
@@ -129,11 +133,11 @@ fn storage_pages(tokens: &[u32], page: usize, salt: &str) -> Vec<String> {
     tokens
         .chunks_exact(page)
         .map(|chunk| {
-            let mut h = Sha256::new().chain_update(prior);
+            let mut hasher = Sha256::new().chain_update(prior);
             for token in chunk {
-                h.update(token.to_le_bytes());
+                hasher.update(token.to_le_bytes());
             }
-            prior = h.finalize();
+            prior = hasher.finalize();
             format!("{prior:x}")
         })
         .collect()
@@ -159,21 +163,26 @@ impl SessionIndex {
         Ok(())
     }
 
-    fn check_compatibility(&self, c: &Compatibility) -> Result<(), IndexError> {
-        validate_compatibility(c).map_err(|_| IndexError::InvalidPrefix)?;
-        for id in [&c.namespace, &c.layout_id, &c.hash_scheme]
-            .into_iter()
-            .chain(&c.components)
+    fn check_compatibility(&self, compatibility: &Compatibility) -> Result<(), IndexError> {
+        validate_compatibility(compatibility).map_err(|_| IndexError::InvalidPrefix)?;
+        for id in [
+            &compatibility.namespace,
+            &compatibility.layout_id,
+            &compatibility.hash_scheme,
+        ]
+        .into_iter()
+        .chain(&compatibility.components)
         {
             self.check_id(id)?;
         }
-        if c.cache_salt
+        if compatibility
+            .cache_salt
             .as_ref()
             .is_some_and(|salt| salt.len() > self.limits.max_identifier_bytes)
         {
             return Err(IndexError::InvalidIdentity);
         }
-        if c.components.len() > self.limits.max_components {
+        if compatibility.components.len() > self.limits.max_components {
             return Err(IndexError::Capacity("components"));
         }
         Ok(())
@@ -201,14 +210,13 @@ impl SessionIndex {
         if self
             .sessions
             .keys()
-            .any(|s| s.caller_id == id.caller_id && s.session_id == id.session_id)
+            .any(|session| session.caller_id == id.caller_id && session.session_id == id.session_id)
         {
             return Err(IndexError::Conflict);
         }
-        if parent
-            .as_ref()
-            .is_some_and(|p| p.caller_id != id.caller_id || !self.sessions.contains_key(p))
-        {
+        if parent.as_ref().is_some_and(|parent| {
+            parent.caller_id != id.caller_id || !self.sessions.contains_key(parent)
+        }) {
             return Err(IndexError::UnknownParent);
         }
         if self.usage.sessions >= self.limits.max_sessions {
@@ -248,39 +256,45 @@ impl SessionIndex {
         Ok(())
     }
 
-    pub fn associate(&mut self, a: Association) -> Result<(), IndexError> {
-        self.associate_for_worker(a, None)
+    pub fn associate(&mut self, association: Association) -> Result<(), IndexError> {
+        self.associate_for_worker(association, None)
     }
 
     pub(crate) fn associate_for_worker(
         &mut self,
-        mut a: Association,
+        mut association: Association,
         namespace: Option<&str>,
     ) -> Result<(), IndexError> {
-        self.check_id(&a.branch_id)?;
-        if let Some(request) = &a.request {
+        self.check_id(&association.branch_id)?;
+        if let Some(request) = &association.request {
             self.check_id(&request.request_id)?;
             self.check_id(&request.incarnation)?;
         }
-        self.check_compatibility(&a.compatibility)?;
-        let page = a.compatibility.page_size as usize;
-        let end = a.tokens.len().min(MAX_SCOPE_TOKENS) / page * page;
-        if end == 0 || a.original_end < a.tokens.len() as u64 {
+        self.check_compatibility(&association.compatibility)?;
+        let page = association.compatibility.page_size as usize;
+        let end = association.tokens.len().min(MAX_SCOPE_TOKENS) / page * page;
+        if end == 0 || association.original_end < association.tokens.len() as u64 {
             return Err(IndexError::InvalidPrefix);
         }
-        a.tokens.truncate(end);
-        a.compatibility.components.sort();
-        a.compatibility.cache_salt = a.compatibility.cache_salt.filter(|salt| !salt.is_empty());
+        association.tokens.truncate(end);
+        association.compatibility.components.sort();
+        association.compatibility.cache_salt = association
+            .compatibility
+            .cache_salt
+            .filter(|salt| !salt.is_empty());
 
         let session = self
             .sessions
-            .get_mut(&a.session)
+            .get_mut(&association.session)
             .ok_or(IndexError::UnknownSession)?;
-        let branch = session.branches.get(&a.branch_id);
-        let request = a.request.as_ref().and_then(|id| session.requests.get(id));
+        let branch = session.branches.get(&association.branch_id);
+        let request = association
+            .request
+            .as_ref()
+            .and_then(|id| session.requests.get(id));
         let mut prefix = PrefixTarget {
             kind: "prefix".into(),
-            compatibility: a.compatibility,
+            compatibility: association.compatibility,
             start_token: 0,
             end_token: end as u64,
             token_ids: None,
@@ -291,67 +305,69 @@ impl SessionIndex {
         if let Some(ns) = namespace.filter(|_| page >= 16) {
             let salt = crate::client::encode_salt(ns, prefix.compatibility.cache_salt.as_deref());
             prefix.compatibility.hash_scheme = crate::protocol::PAGE_HASH_SCHEME.into();
-            prefix.page_hashes = Some(storage_pages(&a.tokens, page, &salt));
+            prefix.page_hashes = Some(storage_pages(&association.tokens, page, &salt));
             prefix.key_namespace = Some(ns.to_string());
         } else {
-            prefix.token_ids = Some(a.tokens.into_boxed_slice().into_vec());
+            prefix.token_ids = Some(association.tokens.into_boxed_slice().into_vec());
         }
         let material = Material {
-            branch: a.branch_id.clone(),
+            branch: association.branch_id.clone(),
             prefix: Arc::new(prefix),
-            original_end: a.original_end,
+            original_end: association.original_end,
         };
-        if a.session_revision == session.revision
-            && branch.is_some_and(|b| b.revision == a.branch_revision && b.material == material)
-            && (a.request.is_none() || request == Some(&material))
+        if association.session_revision == session.revision
+            && branch.is_some_and(|branch| {
+                branch.revision == association.branch_revision && branch.material == material
+            })
+            && (association.request.is_none() || request == Some(&material))
         {
             return Ok(());
         }
-        if a.session_revision <= session.revision
-            || a.session_revision >= MAX_INTEGER
-            || a.branch_revision > MAX_INTEGER
-            || branch.is_some_and(|b| a.branch_revision <= b.revision)
+        if association.session_revision <= session.revision
+            || association.session_revision >= MAX_INTEGER
+            || association.branch_revision > MAX_INTEGER
+            || branch.is_some_and(|branch| association.branch_revision <= branch.revision)
         {
             return Err(IndexError::StaleRevision);
         }
         let new_branch = usize::from(branch.is_none());
-        let new_request = usize::from(a.request.is_some() && request.is_none());
+        let new_request = usize::from(association.request.is_some() && request.is_none());
         if self.usage.branches + new_branch > self.limits.max_branches {
             return Err(IndexError::Capacity("branches"));
         }
         if self.usage.requests + new_request > self.limits.max_requests {
             return Err(IndexError::Capacity("requests"));
         }
-        let branch_material = branch.map(|b| &b.material);
+        let branch_material = branch.map(|branch| &branch.material);
         let reclaimed = match (branch_material, request) {
-            (Some(b), Some(r)) if Arc::ptr_eq(&b.prefix, &r.prefix) => {
-                if Arc::strong_count(&b.prefix) == 2 {
-                    b.bytes()
+            (Some(branch), Some(request)) if Arc::ptr_eq(&branch.prefix, &request.prefix) => {
+                if Arc::strong_count(&branch.prefix) == 2 {
+                    branch.bytes()
                 } else {
                     0
                 }
             }
-            (b, r) => b
+            (branch, request) => branch
                 .into_iter()
-                .chain(r)
-                .filter(|m| Arc::strong_count(&m.prefix) == 1)
+                .chain(request)
+                .filter(|material| Arc::strong_count(&material.prefix) == 1)
                 .map(Material::bytes)
                 .sum(),
         };
         let bytes = (self.usage.token_material_bytes - reclaimed)
             .checked_add(material.bytes())
-            .filter(|n| *n <= self.limits.max_token_material_bytes)
+            .filter(|bytes| *bytes <= self.limits.max_token_material_bytes)
             .ok_or(IndexError::Capacity("token material"))?;
 
-        session.revision = a.session_revision;
+        session.revision = association.session_revision;
         session.branches.insert(
-            a.branch_id,
+            association.branch_id,
             Branch {
                 material: material.clone(),
-                revision: a.branch_revision,
+                revision: association.branch_revision,
             },
         );
-        if let Some(id) = a.request {
+        if let Some(id) = association.request {
             session.requests.insert(id, material);
         }
         self.usage.branches += new_branch;
@@ -404,7 +420,7 @@ impl SessionIndex {
             for material in session
                 .branches
                 .into_values()
-                .map(|b| b.material)
+                .map(|branch| branch.material)
                 .chain(session.requests.into_values())
             {
                 self.usage.token_material_bytes -= material.freed_bytes();
@@ -431,7 +447,7 @@ impl SessionIndex {
         task: &SessionIdentity,
         selector: &Value,
     ) -> Result<Vec<ResolvedPrefix>, IndexError> {
-        let s = self.sessions.get(task).ok_or(IndexError::UnknownSession)?;
+        let session = self.sessions.get(task).ok_or(IndexError::UnknownSession)?;
         let scope = |material: &Material, branch| ResolvedPrefix {
             target: material.prefix.as_ref().clone(),
             branch,
@@ -445,22 +461,22 @@ impl SessionIndex {
                 .ok_or(IndexError::UnsupportedSelector)?,
         };
         match kind {
-            "session" => Ok(s
+            "session" => Ok(session
                 .branches
                 .iter()
-                .map(|(id, b)| scope(&b.material, Some(id.clone())))
+                .map(|(id, branch)| scope(&branch.material, Some(id.clone())))
                 .collect()),
             "branch" => {
                 let id = selector["branch_id"]
                     .as_str()
                     .ok_or(IndexError::InvalidIdentity)?;
-                let b = s.branches.get(id).ok_or(IndexError::UnknownBranch)?;
+                let branch = session.branches.get(id).ok_or(IndexError::UnknownBranch)?;
                 if selector.get("revision").is_some()
-                    && selector["revision"].as_u64() != Some(b.revision)
+                    && selector["revision"].as_u64() != Some(branch.revision)
                 {
                     return Err(IndexError::StaleRevision);
                 }
-                Ok(vec![scope(&b.material, Some(id.into()))])
+                Ok(vec![scope(&branch.material, Some(id.into()))])
             }
             "request" => {
                 let request = RequestIdentity {
@@ -473,7 +489,10 @@ impl SessionIndex {
                         .ok_or(IndexError::InvalidIdentity)?
                         .into(),
                 };
-                let material = s.requests.get(&request).ok_or(IndexError::UnknownRequest)?;
+                let material = session
+                    .requests
+                    .get(&request)
+                    .ok_or(IndexError::UnknownRequest)?;
                 Ok(vec![scope(material, Some(material.branch.clone()))])
             }
             "prefix" => {

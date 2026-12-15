@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Immutable logical identities and version fences, independent of operations.
 use serde::{Deserialize, Serialize};
 

@@ -1,4 +1,8 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Bounded Engine KV control HTTP adapter.
+
 use crate::{
     models::{Compatibility, PrefixTarget},
     protocol::{is_storage_tier, valid_tier, validate_compatibility, ACTION_VERSION},
@@ -32,24 +36,25 @@ pub struct Capabilities {
     pub public: std::sync::Arc<Value>,
     pub generation: Option<u64>,
 }
+
 impl Capabilities {
     pub fn parse(value: Value) -> Result<Self, String> {
         let public = value["public_protocol"].clone();
-        let p = &public["prefix"];
+        let prefix = &public["prefix"];
         let compatibility = Compatibility {
             namespace: value["namespace"]
                 .as_str()
                 .ok_or("namespace absent")?
                 .into(),
             cache_salt: None,
-            layout_id: p["layout_id"].as_str().ok_or("layout absent")?.into(),
-            page_size: p["page_size"]
+            layout_id: prefix["layout_id"].as_str().ok_or("layout absent")?.into(),
+            page_size: prefix["page_size"]
                 .as_u64()
                 .filter(|n| (1..=256).contains(n))
                 .ok_or("page size absent")?,
-            components: serde_json::from_value(p["components"].clone())
+            components: serde_json::from_value(prefix["components"].clone())
                 .map_err(|_| "components absent")?,
-            hash_scheme: p["hash_scheme"]
+            hash_scheme: prefix["hash_scheme"]
                 .as_str()
                 .ok_or("hash scheme absent")?
                 .into(),
@@ -75,11 +80,18 @@ impl Capabilities {
             public: public.into(),
         })
     }
+
     pub fn context(&self, caller: &str) -> Value {
-        json!({"engine_id":self.engine_id,"engine_epoch":self.epoch,"namespace":self.compatibility.namespace,"caller_id":caller})
+        json!({
+            "engine_id": self.engine_id,
+            "engine_epoch": self.epoch,
+            "namespace": self.compatibility.namespace,
+            "caller_id": caller,
+        })
     }
+
     pub fn cancel(&self, context: &Value, reference: &Value) -> Value {
-        let mut command = json!({"kind":"cancel", "ref":reference});
+        let mut command = json!({"kind": "cancel", "ref": reference});
         // The Engine build advertising "paths" scopes Cancel through ref.context.
         if self.public.get("paths").is_none() || self.public.get("transfer_paths").is_some() {
             command["context"] = context.clone();
@@ -110,6 +122,7 @@ impl Capabilities {
         expected.components.sort();
         actual == expected
     }
+
     pub fn bind_location(&self, mut location: Value) -> Option<Value> {
         let original = location.clone();
         if location["tier"].as_str().is_some_and(is_storage_tier) {
@@ -125,10 +138,11 @@ impl Capabilities {
         }
         Some(location)
     }
+
     fn supports(&self, action: &str) -> bool {
         self.public["actions"][action]
             .as_array()
-            .is_some_and(|a| a.iter().any(|v| v == ACTION_VERSION))
+            .is_some_and(|versions| versions.iter().any(|version| version == ACTION_VERSION))
     }
 
     pub fn prefetch_path(
@@ -162,26 +176,28 @@ impl Capabilities {
             return None;
         }
         let protections = self.public["pin_protections"].as_array()?;
-        protections.iter().find_map(|p| {
-            let tier = p["tier"].as_str()?;
+        protections.iter().find_map(|protection| {
+            let tier = protection["tier"].as_str()?;
             (valid_tier(tier)
-                && p["condition"].is_string()
+                && protection["condition"].is_string()
                 && requested.is_none_or(|requested| requested == tier)
                 && conditions.iter().flatten().all(|condition| {
-                    protections
-                        .iter()
-                        .any(|p| p["tier"] == tier && p["condition"] == *condition)
+                    protections.iter().any(|candidate| {
+                        candidate["tier"] == tier && candidate["condition"] == *condition
+                    })
                 }))
             .then_some(tier)
         })
     }
 }
+
 #[derive(Clone)]
 pub struct EngineClient {
     client: Client,
     max_bytes: usize,
     auth: Option<HeaderValue>,
 }
+
 impl EngineClient {
     pub fn new(timeout_ms: u64, max_bytes: usize, auth: Option<HeaderValue>) -> Self {
         Self {
@@ -194,6 +210,7 @@ impl EngineClient {
             auth,
         }
     }
+
     async fn request(&self, url: &str, body: Option<&Value>) -> Result<Value, String> {
         let mut req = if let Some(body) = body {
             self.client.post(format!("{url}/v1/kv/control")).json(body)
@@ -238,39 +255,57 @@ impl EngineClient {
         }
         Ok(value["data"].take())
     }
+
     pub async fn capabilities(&self, url: &str) -> Result<Capabilities, String> {
         Capabilities::parse(self.request(url, None).await?)
     }
+
     pub async fn command(&self, url: &str, body: &Value) -> Result<Value, String> {
         self.request(url, Some(body)).await
     }
 }
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
     pub(crate) fn caps(mut public: Value) -> Capabilities {
-        public["prefix"] = json!({"layout_id":"full","page_size":1,
-            "components":["full"],"hash_scheme":crate::protocol::HASH_SCHEME});
-        let data = json!({"engine_id":"a","engine_epoch":"1","namespace":"weights","public_protocol":public});
+        public["prefix"] = json!({
+            "layout_id": "full",
+            "page_size": 1,
+            "components": ["full"],
+            "hash_scheme": crate::protocol::HASH_SCHEME,
+        });
+        let data = json!({
+            "engine_id": "a",
+            "engine_epoch": "1",
+            "namespace": "weights",
+            "public_protocol": public,
+        });
         Capabilities::parse(data).unwrap()
     }
+
     #[test]
     fn match_advertised_path_version_and_pin_conditions() {
         let prefetch = "sglang.prefetch";
         for field in ["paths", "transfer_paths"] {
-            let mut public = json!({"actions":{prefetch:["1.0"],"sglang.pin":["1.0"]},
-                "pin_protections":[{"tier":"gpu","condition":"eviction_exclusion"},
-                {"tier":"host","condition":"eviction_priority"}]});
-            public[field] = json!({prefetch:[["storage_ssd","storage_dram"],["host","gpu"]]});
+            let mut public = json!({
+                "actions": {prefetch: ["1.0"], "sglang.pin": ["1.0"]},
+                "pin_protections": [
+                    {"tier": "gpu", "condition": "eviction_exclusion"},
+                    {"tier": "host", "condition": "eviction_priority"},
+                ],
+            });
+            public[field] = json!({prefetch: [["storage_ssd", "storage_dram"], ["host", "gpu"]]});
             let mut unsupported = public.clone();
             unsupported["actions"][prefetch] = json!(["2.0"]);
             assert_eq!(caps(unsupported).prefetch_path(None, None), None);
             let caps = caps(public);
             let context = caps.context("router");
-            let cancel = caps.cancel(&context, &json!({"context":context}));
+            let cancel = caps.cancel(&context, &json!({"context": context}));
             assert_eq!(cancel["ref"]["context"], context);
             assert_eq!(cancel.get("context").is_some(), field == "transfer_paths");
-            let path = |s, d| caps.prefetch_path(s, d);
+            let path = |source, destination| caps.prefetch_path(source, destination);
             assert_eq!(path(None, None), Some(("storage_ssd", "storage_dram")));
             assert_eq!(path(None, Some("gpu")), Some(("host", "gpu")));
             assert_eq!(path(Some("storage_ssd"), Some("gpu")), None);

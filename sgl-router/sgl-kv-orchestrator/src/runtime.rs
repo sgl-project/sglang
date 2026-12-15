@@ -1,9 +1,15 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::{
     client::{Capabilities, EngineClient},
     engine_job::Job,
     ingress::{KvContext, Message},
     models::{PrefixTarget, SessionIdentity},
-    protocol::{valid_tier, validate_action_payload, MAX_INTEGER, MAX_SCOPE_TOKENS},
+    protocol::{
+        valid_tier, validate_action_payload, MAX_INTEGER, MAX_SCOPE_TOKENS, MAX_TIME_MS,
+        MAX_TTL_SECONDS,
+    },
     session_index::{Association, RequestIdentity, SessionIndex},
     OrchestrationConfig,
 };
@@ -30,11 +36,13 @@ fn prefetch_backoff(poll_ms: u64) -> Duration {
 }
 
 pub(crate) fn error(code: &str, reason: impl ToString) -> Value {
-    json!({"success":false,"error":{"code":code,"reason":reason.to_string()}})
+    json!({"success": false, "error": {"code": code, "reason": reason.to_string()}})
 }
+
 fn ok(data: Value) -> Value {
-    json!({"success":true,"data":data})
+    json!({"success": true, "data": data})
 }
+
 fn digest(value: &impl Serialize) -> String {
     let mut canonical = serde_json::to_value(value).expect("serializable identity");
     canonical.sort_all_objects();
@@ -43,6 +51,7 @@ fn digest(value: &impl Serialize) -> String {
         Sha256::digest(serde_json::to_vec(&canonical).unwrap())
     )
 }
+
 fn required_text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
     value[field]
         .as_str()
@@ -56,6 +65,7 @@ fn read_task(value: &Value, caller: &str) -> Result<SessionIdentity, String> {
         incarnation: required_text(value, "incarnation")?.into(),
     })
 }
+
 fn read_request(value: &Value) -> Result<RequestIdentity, String> {
     Ok(RequestIdentity {
         request_id: required_text(value, "request_id")?.into(),
@@ -64,7 +74,6 @@ fn read_request(value: &Value) -> Result<RequestIdentity, String> {
 }
 
 fn validate_input(value: &Value) -> Result<(), String> {
-    const MAX_TIME_MS: u64 = 86_400_000;
     if value
         .get("ttl_ms")
         .is_some_and(|v| v.as_u64().is_none_or(|n| n > MAX_TIME_MS))
@@ -95,7 +104,11 @@ fn validate_input(value: &Value) -> Result<(), String> {
         }
     }
     let ttl = &value["ttl_seconds"];
-    if !ttl.is_null() && ttl.as_f64().is_none_or(|n| !(n > 0.0 && n <= 31_536_000.0)) {
+    if !ttl.is_null()
+        && ttl
+            .as_f64()
+            .is_none_or(|n| !(n > 0.0 && n <= MAX_TTL_SECONDS))
+    {
         return Err("invalid ttl_seconds".into());
     }
     let priority = &value["priority"];
@@ -326,7 +339,7 @@ impl Actor {
         workers.iter().any(|url| self.caps(url).is_some())
             || workers
                 .iter()
-                .all(|url| self.owners.get(url).is_none_or(|o| !o.discovering))
+                .all(|url| self.owners.get(url).is_none_or(|owner| !owner.discovering))
     }
 
     fn resume_pending(&mut self) {
@@ -379,7 +392,7 @@ impl Actor {
                 let backed_off = self
                     .owners
                     .get(&worker)
-                    .and_then(|o| o.prefetch_backoff_until)
+                    .and_then(|owner| owner.prefetch_backoff_until)
                     .is_some_and(|until| Instant::now() < until);
                 if let Some(end) =
                     prefetch_end.filter(|_| !backed_off && observed_at.elapsed() < self.ttl())
@@ -391,9 +404,16 @@ impl Actor {
                             digest(&(&request.request_id, &request.incarnation, &worker))
                         ),
                     };
-                    let command = json!({"action":"sglang.prefetch", "worker_url":worker,
-                        "allow_partial":true,
-                        "target":{"kind":"request","request_id":request.request_id,"request_incarnation":request.incarnation}});
+                    let command = json!({
+                        "action": "sglang.prefetch",
+                        "worker_url": worker,
+                        "allow_partial": true,
+                        "target": {
+                            "kind": "request",
+                            "request_id": request.request_id,
+                            "request_incarnation": request.incarnation,
+                        },
+                    });
                     if let Err(reason) = self.submit(&command, &id, Some(end)) {
                         tracing::debug!(%reason, "request prefetch unavailable");
                     }
@@ -412,10 +432,12 @@ impl Actor {
                 .find(|(other, owner)| {
                     !owner.discovering
                         && !self.busy.contains(*other)
-                        && !self
-                            .intents
-                            .values()
-                            .any(|i| i.jobs.iter().any(|job| &job.url == *other && !job.done()))
+                        && !self.intents.values().any(|intent| {
+                            intent
+                                .jobs
+                                .iter()
+                                .any(|job| &job.url == *other && !job.done())
+                        })
                 })
                 .map(|(url, _)| url.clone())
             else {
@@ -489,9 +511,13 @@ impl Actor {
                 owner.discovering = false;
                 owner.available = caps.is_ok();
                 if let Ok(caps) = caps {
-                    if owner.caps.as_ref().map(|c| &c.epoch) != Some(&caps.epoch) {
+                    if owner.caps.as_ref().map(|previous| &previous.epoch) != Some(&caps.epoch) {
                         owner.prefetch_backoff_until = None;
-                        for job in self.intents.values_mut().flat_map(|i| &mut i.jobs) {
+                        for job in self
+                            .intents
+                            .values_mut()
+                            .flat_map(|intent| &mut intent.jobs)
+                        {
                             if job.url == url && job.caps.epoch != caps.epoch {
                                 job.mark_owner_lost();
                             }
@@ -511,7 +537,7 @@ impl Actor {
                 let Some(current) = self
                     .intents
                     .get_mut(&id)
-                    .and_then(|intent| intent.jobs.iter_mut().find(|j| j.id == job.id))
+                    .and_then(|intent| intent.jobs.iter_mut().find(|other| other.id == job.id))
                 else {
                     return;
                 };
@@ -527,7 +553,7 @@ impl Actor {
                         && owner
                             .caps
                             .as_ref()
-                            .is_some_and(|c| c.epoch == job.caps.epoch)
+                            .is_some_and(|caps| caps.epoch == job.caps.epoch)
                     {
                         owner.discovery = Some(Instant::now());
                     }
@@ -551,18 +577,21 @@ impl Actor {
                 *current = job;
                 if let Some(release) = released {
                     for intent in self.intents.values_mut() {
-                        for job in &mut intent.jobs {
-                            if job.id != release.id
-                                && job.matches_claim(&release)
-                                && job.claim_revision()
+                        for related_job in &mut intent.jobs {
+                            if related_job.id != release.id
+                                && related_job.matches_claim(&release)
+                                && related_job.claim_revision()
                                     <= release.released_revision.unwrap_or_default()
                             {
-                                job.released_revision = release.released_revision;
-                                job.claim = release.claim.clone();
+                                related_job.released_revision = release.released_revision;
+                                related_job.claim = release.claim.clone();
                             }
                         }
                         intent.released |= !intent.jobs.is_empty()
-                            && intent.jobs.iter().all(|j| j.released_revision.is_some());
+                            && intent
+                                .jobs
+                                .iter()
+                                .all(|job| job.released_revision.is_some());
                     }
                 }
             }
@@ -598,9 +627,9 @@ impl Actor {
         let active: BTreeSet<_> = self
             .intents
             .values()
-            .flat_map(|i| &i.jobs)
-            .filter(|j| !j.done())
-            .map(|j| j.url.clone())
+            .flat_map(|intent| &intent.jobs)
+            .filter(|job| !job.done())
+            .map(|job| job.url.clone())
             .collect();
         let interval = Duration::from_millis(self.config.poll_ms);
         for url in self.candidates(None) {
@@ -675,7 +704,7 @@ impl Actor {
                     }
                 }
                 intent.released |=
-                    !intent.jobs.is_empty() && intent.jobs.iter().all(|j| j.cancel_requested);
+                    !intent.jobs.is_empty() && intent.jobs.iter().all(|job| job.cancel_requested);
             }
         }
     }
@@ -703,28 +732,33 @@ impl Actor {
                 .owners
                 .iter()
                 .filter_map(|(url, owner)| {
-                    let c = owner.caps.as_ref()?;
+                    let caps = owner.caps.as_ref()?;
                     let mut entry = json!({
                         "worker_url": url,
-                        "engine_id": c.engine_id,
-                        "engine_epoch": c.epoch,
-                        "cache_generation": c.generation,
+                        "engine_id": caps.engine_id,
+                        "engine_epoch": caps.epoch,
+                        "cache_generation": caps.generation,
                         "discovery_available": owner.available,
                     });
                     if kind == "capabilities" && owner.available {
-                        entry["namespace"] = json!(c.compatibility.namespace);
-                        entry["public_protocol"] = c.public.as_ref().clone();
+                        entry["namespace"] = json!(caps.compatibility.namespace);
+                        entry["public_protocol"] = caps.public.as_ref().clone();
                     }
                     Some(entry)
                 })
                 .collect();
             return Ok(if kind == "feedback" {
-                json!({"owners":owners})
+                json!({"owners": owners})
             } else {
-                json!({"enabled":true,"caller_id":self.config.caller_id,"engine_session_required":false,
-                    "lifecycle":"explicit","owners":owners,
-                    "dropped_route_events":self.dropped_routes.load(Ordering::Relaxed),
-                    "index":format!("{:?}",self.index.usage())})
+                json!({
+                    "enabled": true,
+                    "caller_id": self.config.caller_id,
+                    "engine_session_required": false,
+                    "lifecycle": "explicit",
+                    "owners": owners,
+                    "dropped_route_events": self.dropped_routes.load(Ordering::Relaxed),
+                    "index": format!("{:?}", self.index.usage()),
+                })
             });
         }
         let id = required_text(
@@ -785,12 +819,14 @@ impl Actor {
                 return Err("event ID payload conflict".into());
             }
             if event == "task_started" && self.index.session_revision(task).is_none() {
-                return Ok(json!({"state":"inactive"}));
+                return Ok(json!({"state": "inactive"}));
             }
             return Ok(receipt.data.clone().unwrap_or_else(|| {
                 self.intents
                     .get(key)
-                    .map_or(json!({"state":"expired"}), |i| Self::intent_view(key, i))
+                    .map_or(json!({"state": "expired"}), |intent| {
+                        Self::intent_view(key, intent)
+                    })
             }));
         }
         if self.intents.contains_key(key) {
@@ -810,7 +846,7 @@ impl Actor {
             return Err("lifecycle receipt capacity".into());
         }
         let index_error = |e: crate::session_index::IndexError| e.to_string();
-        let mut intent = false;
+        let mut creates_intent = false;
         let data = match event {
             "task_started" => {
                 let parent = value
@@ -820,7 +856,7 @@ impl Actor {
                 self.index
                     .start_session(task.clone(), parent, revision)
                     .map_err(index_error)?;
-                json!({"state":"active","lifecycle":"explicit"})
+                json!({"state": "active", "lifecycle": "explicit"})
             }
             "task_finished" | "task_cancelled" => {
                 let tasks = self
@@ -838,7 +874,7 @@ impl Actor {
                     .filter(|(id, _)| tasks.contains(&id.task))
                 {
                     if intent.jobs.iter().any(|job| !job.done()) {
-                        intents.push(json!({"task":id.task,"intent_id":id.id}));
+                        intents.push(json!({"task": id.task, "intent_id": id.id}));
                     }
                     for job in intent.jobs.iter().filter(|job| !job.done()) {
                         if let Some(claim) = job.claim_id() {
@@ -847,9 +883,13 @@ impl Actor {
                     }
                     Self::cancel(intent);
                 }
-                json!({"state":"cleanup_requested","tasks":tasks,
-                    "intents":intents,"claims":claims.into_iter().map(|(task, claim)| json!({"task":task,"claim_id":claim})).collect::<Vec<_>>(),
-                    "quiescent":intents.is_empty()})
+                json!({
+                    "state": "cleanup_requested",
+                    "tasks": tasks,
+                    "intents": intents,
+                    "claims": claims.into_iter().map(|(task, claim)| json!({"task": task, "claim_id": claim})).collect::<Vec<_>>(),
+                    "quiescent": intents.is_empty(),
+                })
             }
             "request_observed" => {
                 let tokens: Vec<u32> = serde_json::from_value(value["input_ids"].clone())
@@ -875,13 +915,13 @@ impl Actor {
                     worker,
                 )?;
                 self.changed_route(task, branch, worker, Instant::now());
-                json!({"state":"associated"})
+                json!({"state": "associated"})
             }
             "request_finished" => {
                 self.index
                     .forget_request(task, &read_request(value)?, revision)
                     .map_err(index_error)?;
-                json!({"state":"request_unbound","task_state":"active"})
+                json!({"state": "request_unbound", "task_state": "active"})
             }
             "prepare" | "resume" => {
                 if self
@@ -893,7 +933,7 @@ impl Actor {
                 }
                 let mut command = value.clone();
                 command["action"] = json!("sglang.prefetch");
-                intent = true;
+                creates_intent = true;
                 let data = self.submit(&command, key, None)?;
                 self.index
                     .advance_revision(task, revision)
@@ -917,7 +957,7 @@ impl Actor {
             key.clone(),
             EventReceipt {
                 fingerprint,
-                data: (!intent).then(|| data.clone()),
+                data: (!creates_intent).then(|| data.clone()),
                 expires: Instant::now() + self.ttl(),
             },
         );
@@ -1027,10 +1067,12 @@ impl Actor {
                     hashes.truncate((prefix.end_token / page) as usize);
                 }
             }
-            intent
-                .known_scope
-                .push(json!({"branch":scope.branch,"end_token":prefix.end_token,
-                "controlled_end":prefix.end_token,"original_end":scope.original_end}));
+            intent.known_scope.push(json!({
+                "branch": scope.branch,
+                "end_token": prefix.end_token,
+                "controlled_end": prefix.end_token,
+                "original_end": scope.original_end,
+            }));
             if pin {
                 if let Some(hashes) = &mut prefix.page_hashes {
                     hashes.drain(..hashes.len() - 1);
@@ -1048,7 +1090,7 @@ impl Actor {
             let existing_owner = claim.as_deref().and_then(|claim| {
                 self.intents
                     .values()
-                    .flat_map(|i| &i.jobs)
+                    .flat_map(|intent| &intent.jobs)
                     .find(|job| job.claim_id() == Some(claim) && !job.done())
             });
             if let Some((preferred, _)) = scope
@@ -1131,8 +1173,13 @@ impl Actor {
                     value["required_protection"].as_str(),
                 ],
             )?;
-            let mut payload = json!({"location":location("location",tier)?,
-                "mode":value["mode"],"claim_id":claim_id,"revision":value["revision"],"ttl_seconds":value["ttl_seconds"]});
+            let mut payload = json!({
+                "location": location("location", tier)?,
+                "mode": value["mode"],
+                "claim_id": claim_id,
+                "revision": value["revision"],
+                "ttl_seconds": value["ttl_seconds"],
+            });
             if value["mode"] == "acquire" || caps.hash_namespace().is_none() {
                 payload["target"] = json!(prefix);
             }
@@ -1147,10 +1194,13 @@ impl Actor {
                 value["source"]["tier"].as_str(),
                 value["destination"]["tier"].as_str(),
             )?;
-            Some(
-                json!({"target":prefix,"source":location("source",source)?,"destination":location("destination",destination)?,
-                "allow_partial":value["allow_partial"].as_bool().unwrap_or(false),"timeout_ms":self.config.operation_ttl_ms}),
-            )
+            Some(json!({
+                "target": prefix,
+                "source": location("source", source)?,
+                "destination": location("destination", destination)?,
+                "allow_partial": value["allow_partial"].as_bool().unwrap_or(false),
+                "timeout_ms": self.config.operation_ttl_ms,
+            }))
         }
     }
 
@@ -1159,11 +1209,11 @@ impl Actor {
         let max_operations = self.config.max_operations;
         let check = |intents: &BTreeMap<IntentId, Intent>| {
             let all = intents.values().chain(std::iter::once(planned));
-            let jobs = all.clone().flat_map(|i| &i.jobs);
+            let jobs = all.clone().flat_map(|intent| &intent.jobs);
             let claims: BTreeSet<_> = jobs
                 .clone()
-                .filter(|j| !j.done())
-                .filter_map(|j| j.claim_id().map(|id| (&j.url, &j.caps.epoch, id)))
+                .filter(|job| !job.done())
+                .filter_map(|job| job.claim_id().map(|id| (&job.url, &job.caps.epoch, id)))
                 .collect();
             if claims.len() > limits.max_claims {
                 return Err("claim capacity".into());
@@ -1171,13 +1221,14 @@ impl Actor {
             if jobs.count() > max_operations
                 || all
                     .clone()
-                    .filter(|i| i.jobs.iter().any(|job| !job.done()))
+                    .filter(|intent| intent.jobs.iter().any(|job| !job.done()))
                     .count()
                     > limits.max_intents
             {
                 return Err("operation capacity".into());
             }
-            if all.map(|i| i.token_bytes).sum::<usize>() > limits.max_token_material_bytes {
+            if all.map(|intent| intent.token_bytes).sum::<usize>() > limits.max_token_material_bytes
+            {
                 return Err("operation token material capacity".into());
             }
             Ok(())
@@ -1190,22 +1241,42 @@ impl Actor {
     }
 
     fn intent_view(id: &IntentId, intent: &Intent) -> Value {
-        json!({"message_id":id.id,"task":id.task,"snapshot_revision":intent.snapshot_revision,
-            "known_scope":intent.known_scope,"admission_gaps":intent.admission_gaps,
-            "released":intent.released,"quiescent":intent.jobs.iter().all(Job::quiescent),
-            "operations":intent.jobs.iter().map(Job::view).collect::<Vec<_>>()})
+        json!({
+            "message_id": id.id,
+            "task": id.task,
+            "snapshot_revision": intent.snapshot_revision,
+            "known_scope": intent.known_scope,
+            "admission_gaps": intent.admission_gaps,
+            "released": intent.released,
+            "quiescent": intent.jobs.iter().all(Job::quiescent),
+            "operations": intent.jobs.iter().map(Job::view).collect::<Vec<_>>(),
+        })
     }
 }
 
 #[cfg(test)]
 pub(crate) fn test_config() -> OrchestrationConfig {
-    serde_json::from_value(
-        json!({"caller_id":"test","control_bearer":"test","queue_capacity":4,
-            "max_operations":8,"max_workers":1,"max_engine_bytes":8192,"rpc_timeout_ms":500,
-            "poll_ms":10,"operation_ttl_ms":2000,"limits":{"max_sessions":4,"max_branches":4,
-            "max_requests":4,"max_token_material_bytes":8192,"max_claims":4,"max_intents":4,
-            "max_identifier_bytes":128,"max_components":4}}),
-    )
+    serde_json::from_value(json!({
+        "caller_id": "test",
+        "control_bearer": "test",
+        "queue_capacity": 4,
+        "max_operations": 8,
+        "max_workers": 1,
+        "max_engine_bytes": 8192,
+        "rpc_timeout_ms": 500,
+        "poll_ms": 10,
+        "operation_ttl_ms": 2000,
+        "limits": {
+            "max_sessions": 4,
+            "max_branches": 4,
+            "max_requests": 4,
+            "max_token_material_bytes": 8192,
+            "max_claims": 4,
+            "max_intents": 4,
+            "max_identifier_bytes": 128,
+            "max_components": 4,
+        },
+    }))
     .unwrap()
 }
 

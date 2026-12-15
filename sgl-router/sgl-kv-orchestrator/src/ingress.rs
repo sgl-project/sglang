@@ -1,4 +1,8 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Bounded ingress for Router lifecycle requests and passive routing observations.
+
 use crate::{
     models::SessionIdentity,
     protocol::MAX_SCOPE_TOKENS,
@@ -31,6 +35,7 @@ pub struct KvContext {
     pub request_id: String,
     pub request_incarnation: String,
 }
+
 impl KvContext {
     pub(crate) fn task(&self, caller: &str) -> SessionIdentity {
         SessionIdentity {
@@ -39,6 +44,7 @@ impl KvContext {
             incarnation: self.incarnation.clone(),
         }
     }
+
     pub(crate) fn request(&self) -> RequestIdentity {
         RequestIdentity {
             request_id: self.request_id.clone(),
@@ -46,6 +52,7 @@ impl KvContext {
         }
     }
 }
+
 pub(crate) enum Message {
     Api(Value, oneshot::Sender<Value>),
     Routed {
@@ -58,6 +65,7 @@ pub(crate) enum Message {
         prefetch_end: Option<usize>,
     },
 }
+
 pub(crate) type Namespaces = Arc<RwLock<BTreeMap<String, String>>>;
 
 /// Bounded admission handle. Queue pressure drops optional route observations;
@@ -68,6 +76,7 @@ pub struct Runtime {
     dropped_routes: Arc<AtomicU64>,
     config: OrchestrationConfig,
 }
+
 impl Runtime {
     pub fn start(
         config: OrchestrationConfig,
@@ -91,6 +100,7 @@ impl Runtime {
         tokio::spawn(actor.run(rx));
         runtime
     }
+
     /// A worker epoch may change its cache namespace without changing its URL.
     pub fn routing_salts<'a>(
         &self,
@@ -120,16 +130,19 @@ impl Runtime {
     pub fn authorized(&self, headers: &HeaderMap) -> bool {
         self.bearer_matches(headers.get("authorization"))
     }
+
     pub fn request_prefetch_authorized(&self, headers: &HeaderMap) -> bool {
         // This header is local to the Router and outside the proxy's forwarding
         // whitelist. Inference can keep its own Authorization header.
         self.bearer_matches(headers.get("x-kv-control-authorization"))
     }
+
     fn bearer_matches(&self, header: Option<&HeaderValue>) -> bool {
         header
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.strip_prefix("Bearer ") == Some(self.config.control_bearer.as_str()))
     }
+
     pub async fn api(&self, value: Value) -> Value {
         let (tx, rx) = oneshot::channel();
         if self.tx.try_send(Message::Api(value, tx)).is_err() {
@@ -152,6 +165,7 @@ impl Runtime {
             ),
         }
     }
+
     /// Strip Router-only metadata before Engine deserialization. The configured
     /// caller is trusted; body caller_id is never consulted. Incarnations are
     /// explicit, so legacy session_id alone remains an unknown lifecycle signal.
@@ -186,6 +200,7 @@ impl Runtime {
             Some(meta),
         ))
     }
+
     pub fn routed(
         &self,
         context: &KvContext,
@@ -211,6 +226,7 @@ impl Runtime {
         });
     }
 }
+
 // An escaped JSON key can also spell kv_context. Only fall back for a
 // Unicode escape in a key, so escaped content in ordinary prompts stays cheap.
 fn may_have_kv_context(body: &[u8]) -> bool {
@@ -250,9 +266,11 @@ fn may_have_kv_context(body: &[u8]) -> bool {
     }
     false
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
     async fn routing_salts_follow_worker_namespace() {
         let runtime = Runtime::start(crate::runtime::test_config(), Vec::new, None);
