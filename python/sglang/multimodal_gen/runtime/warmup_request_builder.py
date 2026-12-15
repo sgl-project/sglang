@@ -744,6 +744,7 @@ def build_warmup_reqs(
                 # their values for residency planning instead of discarding
                 # the measurements after paying that cost.
                 req.metrics.suppress_stage_breakdown = False
+                req.metrics.auto_residency_calibration = True
             if is_probe:
                 req.extra["auto_residency_full_shape_probe"] = True
             warmup_reqs.append(req)
