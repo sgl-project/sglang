@@ -395,13 +395,9 @@ def _verify_step(*, return_logprob=False, sampling_mask=None, **facts):
 
 
 def _shard_worker(*, opted_in=True, temperature_keys=True):
-    worker = SimpleNamespace(
+    return SimpleNamespace(
         _target_vocab_shards=opted_in, _target_temperature_keys=temperature_keys
     )
-    worker._keeps_target_vocab_shards = (
-        DSparkWorkerV2._keeps_target_vocab_shards.__get__(worker)
-    )
-    return worker
 
 
 class TestPerStepKeepOrGather(CustomTestCase):
@@ -444,7 +440,7 @@ class TestPerStepKeepOrGather(CustomTestCase):
         torch.manual_seed(0)
         rows = BS * STRIDE
         full = torch.randn(rows, VOCAB)
-        strided = torch.empty((BS + 1) * STRIDE, SHARD)
+        strided = torch.full(((BS + 1) * STRIDE, SHARD), 3.0)
         strided[:rows] = full[:, :SHARD]
         strided_before = strided.clone()
         layout = LogitsLayout(
@@ -499,13 +495,14 @@ class TestPerStepKeepOrGather(CustomTestCase):
             mock.patch.object(dspark_worker_v2, "get_spec", return_value=_spec()),
             mock.patch.object(LogitsLayout, "process_group", return_value=_TwoRanks()),
         ):
-            shard = DSparkWorkerV2._target_shard_for_accept(
+            keeps = DSparkWorkerV2._keeps_target_vocab_shards(
                 _shard_worker(),
-                logits_output=logits_output,
                 verify=_verify_step(return_logprob=True, all_greedy=True),
                 draft_block=SimpleNamespace(vocab_shard=_draft_shard()),
             )
-        self.assertIsNone(shard)
+            # what the verify step does for a step that does not keep the shards
+            logits_output.gather_vocab_shard()
+        self.assertFalse(keeps)
         self.assertIsNone(logits_output.next_token_logits_layout)
         self.assertTrue(torch.equal(logits_output.next_token_logits, full))
         self.assertTrue(torch.equal(strided, strided_before))

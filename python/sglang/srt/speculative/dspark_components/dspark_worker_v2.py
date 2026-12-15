@@ -93,7 +93,6 @@ from sglang.srt.speculative.ragged_verify import (
     read_ragged_verify_mode,
 )
 from sglang.srt.speculative.sharded_verify import (
-    VocabShard,
     sampling_allows_vocab_shards,
     spec_allows_vocab_shards,
 )
@@ -735,21 +734,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             has_local_keys=temperature_rows,
         ) and spec_allows_vocab_shards(get_spec())
 
-    def _target_shard_for_accept(
-        self, *, logits_output, verify, draft_block
-    ) -> Optional[VocabShard]:
-        """The vocab shard the verify logits stay on for the accept, or None once a
-        step that needs the whole vocabulary has gathered its rows."""
-        layout = logits_output.next_token_logits_layout
-        if layout is None or layout.kind != "vocab":
-            return None
-        if self._keeps_target_vocab_shards(verify=verify, draft_block=draft_block):
-            return layout.vocab
-        # After a graph replay these are the verify rows only (for a compact
-        # replay the epilogue's strided rows); the gather writes new logits.
-        logits_output.gather_vocab_shard()
-        return None
-
     @property
     def _simulated_acc_len_rng(self) -> Optional[torch.Generator]:
         return self._verify_executor._simulated_acc_len_rng
@@ -1378,11 +1362,18 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
-        # A step that cannot accept on the vocab shards gathers its rows here,
-        # before anything reads them.
-        target_shard = self._target_shard_for_accept(
-            logits_output=logits_output, verify=verify, draft_block=draft_block
+        layout = logits_output.next_token_logits_layout
+        target_shard = (
+            layout.vocab if layout is not None and layout.kind == "vocab" else None
         )
+        if target_shard is not None and not self._keeps_target_vocab_shards(
+            verify=verify, draft_block=draft_block
+        ):
+            # Before anything reads the rows. After a graph replay these are the
+            # verify rows only (for a compact replay the epilogue's strided rows);
+            # the gather writes new logits.
+            logits_output.gather_vocab_shard()
+            target_shard = None
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(
