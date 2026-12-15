@@ -923,6 +923,24 @@ def _torch_entmax15_sorted(x: torch.Tensor) -> torch.Tensor:
     return torch.clamp(y - tau_star, min=0) ** 2
 
 
+def _topk_candidates(
+    x: torch.Tensor, cand: torch.Tensor, m_eff: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Top-k values/indices with duplicate indices neutralized.
+
+    Ascend topk may return the same sentinel index more than once when few
+    blocks are candidates. Keep each index once and require the gathered value
+    to match the candidate's score, so invalid padding slots stay invalid.
+    """
+    xv, xi = x.topk(m_eff, dim=-1)
+    is_cand = cand.gather(1, xi) & (x.gather(1, xi) == xv)
+    rank = torch.arange(m_eff, device=x.device)
+    dup = (xi[:, :, None] == xi[:, None, :]) & (
+        rank[None, :, None] > rank[None, None, :]
+    )
+    return xv, xi, is_cand & ~dup.any(dim=-1)
+
+
 def _launch_entmax_torch(
     *,
     rows: int,
@@ -984,23 +1002,21 @@ def _launch_entmax_torch(
             empty = ~cand_img.any(dim=-1, keepdim=True)
             cand = torch.where(empty, cand, cand_img)
         x = torch.where(cand, s, torch.full_like(s, ENTMAX_NEG))
-        x = torch.nan_to_num(
-            x, nan=ENTMAX_NEG, posinf=ENTMAX_NEG, neginf=ENTMAX_NEG
-        )
+        x = torch.nan_to_num(x, nan=ENTMAX_NEG, posinf=ENTMAX_NEG, neginf=ENTMAX_NEG)
         K = max(1, min(int(budget), M, n))
         M_eff = max(1, min(M, n))
-        xv, xi = x.topk(M_eff, dim=-1)
+        xv, xi, is_cand = _topk_candidates(x, cand, M_eff)
         prior = _torch_entmax15_sorted(xv * idx_scale)
-        is_cand = cand.gather(1, xi)
         rank_ok = torch.arange(M_eff, device=dev)[None, :] < K
         keep = is_cand & rank_ok
 
         idx = torch.where(keep, xi, torch.full_like(xi, -1))
         logp = torch.log(prior.clamp_min(prior_floor))
         cnt = keep.sum(dim=-1, keepdim=True).clamp(min=1)
-        mu = torch.where(keep, logp, torch.zeros_like(logp)).sum(
-            dim=-1, keepdim=True
-        ) / cnt
+        mu = (
+            torch.where(keep, logp, torch.zeros_like(logp)).sum(dim=-1, keepdim=True)
+            / cnt
+        )
         bias = torch.where(keep, (logp - mu) * (1.0 / sigma), torch.zeros_like(logp))
 
         out_idx[:nd].zero_()
@@ -1032,9 +1048,8 @@ def _launch_entmax_torch(
 
     K = max(1, min(int(budget), M, n))
     M_eff = max(1, min(M, n))
-    xv, xi = x.topk(M_eff, dim=-1)
+    xv, xi, is_cand = _topk_candidates(x, cand, M_eff)
     prior = _torch_entmax15(xv)
-    is_cand = cand.gather(1, xi)
     rank_ok = torch.arange(M_eff, device=dev)[None, :] < K
     keep = is_cand & rank_ok
 
@@ -1197,6 +1212,27 @@ def prefill_score_geometry(
     return req, keep
 
 
+def _prefill_remote_width(
+    r: int,
+    hi: int,
+    *,
+    W: int,
+    cu_seqlens_q_host: list[int],
+    context_lens_host: list[int],
+    seq_lens_host: list[int],
+    block_size: int,
+    local_blocks: int,
+) -> int:
+    """Causal remote width needed by one request through row ``hi - 1``."""
+    q_last = context_lens_host[r] + hi - 1 - cu_seqlens_q_host[r]
+    remote_hi = min(
+        W - 1,
+        (seq_lens_host[r] - 1) // block_size,
+        q_last // block_size - local_blocks,
+    )
+    return max(0, remote_hi + 1)
+
+
 def _launch_prefill_scores_torch(
     *,
     idx_q: torch.Tensor,
@@ -1210,6 +1246,10 @@ def _launch_prefill_scores_torch(
     W: int,
     inv_sqrt_d: float,
     cu_seqlens_q_host: list[int],
+    context_lens_host: list[int] | None = None,
+    seq_lens_host: list[int] | None = None,
+    block_size: int,
+    local_blocks: int,
 ) -> None:
     """Score pass as one [rows, d] x [d, W] matmul per request.
 
@@ -1222,11 +1262,27 @@ def _launch_prefill_scores_torch(
         hi = min(off + n, cu_seqlens_q_host[r + 1])
         if hi <= lo:
             continue
-        pages = block_table[r, :W].to(torch.int64)
-        kb = k_bar.index_select(0, pages)
-        s = torch.matmul(idx_q[lo:hi].float(), kb.t()) * inv_sqrt_d
-        s.clamp_(min=-ACT_CLAMP, max=ACT_CLAMP)
-        out[lo - off : hi - off].copy_(s)
+        w_r = W
+        if context_lens_host is not None and seq_lens_host is not None:
+            # Only the last query in this request/chunk can widen the causal
+            # remote bound. Prefix tokens still count: cropping to extend_len
+            # would incorrectly discard valid image and lookahead blocks.
+            w_r = _prefill_remote_width(
+                r,
+                hi,
+                W=W,
+                cu_seqlens_q_host=cu_seqlens_q_host,
+                context_lens_host=context_lens_host,
+                seq_lens_host=seq_lens_host,
+                block_size=block_size,
+                local_blocks=local_blocks,
+            )
+        if w_r > 0:
+            pages = block_table[r, :w_r].to(torch.int64)
+            kb = k_bar.index_select(0, pages)
+            s = torch.matmul(idx_q[lo:hi].float(), kb.t()) * inv_sqrt_d
+            s.clamp_(min=-ACT_CLAMP, max=ACT_CLAMP)
+            out[lo - off : hi - off, :w_r].copy_(s)
     out.masked_fill_(~keep[off : off + n], SCORE_NEG)
 
 
@@ -1255,6 +1311,8 @@ def route_prefill_triton(
     out_slots: int | None = None,
     score_buf: torch.Tensor | None = None,
     cu_seqlens_q_host: list[int] | None = None,
+    context_lens_host: list[int] | None = None,
+    seq_lens_host: list[int] | None = None,
     score_geom: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Fused chunked prefill routing into caller-owned output buffers.
@@ -1277,9 +1335,7 @@ def route_prefill_triton(
     has_img = image_allow is not None
     img_all = image_allow.contiguous() if has_img else None
     budget_c = max(1, min(int(budget or M), M))
-    use_torch_scores = (
-        idx_q.device.type == "npu" and cu_seqlens_q_host is not None
-    )
+    use_torch_scores = idx_q.device.type == "npu" and cu_seqlens_q_host is not None
     if use_torch_scores and score_geom is None:
         score_geom = prefill_score_geometry(
             row2req=row2req,
@@ -1308,6 +1364,10 @@ def route_prefill_triton(
                 W=W,
                 inv_sqrt_d=1.0 / (idx_q.shape[-1] ** 0.5),
                 cu_seqlens_q_host=cu_seqlens_q_host,
+                context_lens_host=context_lens_host,
+                seq_lens_host=seq_lens_host,
+                block_size=block_size,
+                local_blocks=local_blocks,
             )
         else:
             _launch_prefill_scores(

@@ -200,6 +200,8 @@ def route_prefill(
     out_slots: int | None = None,
     score_buf: torch.Tensor | None = None,
     cu_seqlens_q_host: Optional[list[int]] = None,
+    context_lens_host: Optional[list[int]] = None,
+    seq_lens_host: Optional[list[int]] = None,
     score_geom: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ):
     if idx_q.device.type == "mps":
@@ -248,6 +250,8 @@ def route_prefill(
         out_slots=out_slots,
         score_buf=score_buf,
         cu_seqlens_q_host=cu_seqlens_q_host,
+        context_lens_host=context_lens_host,
+        seq_lens_host=seq_lens_host,
         score_geom=score_geom,
     )
 
