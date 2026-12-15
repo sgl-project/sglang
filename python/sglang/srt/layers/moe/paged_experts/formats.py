@@ -46,6 +46,17 @@ class ExpertFormat(ABC):
     #: Per-expert tensors the base method creates for other runners: freed before loading.
     freed: Tuple[str, ...] = ()
 
+    @staticmethod
+    def scheme_for(layer):
+        return getattr(layer, "scheme", None)
+
+    @classmethod
+    def scheme_types(cls, layer):
+        scheme = cls.scheme_for(layer)
+        return (
+            tuple(map(type, scheme)) if isinstance(scheme, tuple) else (type(scheme),)
+        )
+
     @classmethod
     @abstractmethod
     def supports(cls, base_method, scheme) -> bool:
@@ -454,7 +465,7 @@ class _ThroughMarlinRunner:
         return layer.scheme.runner.run(dispatch_output, quant_info)
 
 
-FORMATS = (
+FORMATS = [
     UnquantizedFormat,
     Fp8BlockFormat,
     W8A8Fp8Format,
@@ -468,12 +479,17 @@ FORMATS = (
     ModelOptNvfp4Format,
     CompressedTensorsWNA16Format,
     CompressedTensorsNvfp4Format,
-)
+]
+
+
+def register_expert_format(fmt):
+    """Register a hardware-specific format before the first layer is matched."""
+    if fmt not in FORMATS:
+        FORMATS.append(fmt)
 
 
 def format_for(layer, base_method) -> Optional[ExpertFormat]:
-    scheme = getattr(layer, "scheme", None)
     for fmt in FORMATS:
-        if fmt.supports(base_method, scheme):
+        if fmt.supports(base_method, fmt.scheme_for(layer)):
             return fmt()
     return None
