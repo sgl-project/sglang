@@ -1693,6 +1693,18 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-scala`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable SCALA: canonical KV/recurrent state in pinned host memory streamed through bounded HBM arenas (Qwen3 dense, Qwen3.8-27B, Kimi-Linear-48B).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--scala-resident-layers`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Keep selected Kimi layers' state in HBM under SCALA. A KDA ID keeps that layer's complete native state pool resident, including checkpoints; an MLA ID gives that layer its own native HBM arena (no canonical DRAM copy, no transfers) while the other MLA layers stream through the shared arenas. Requires `--enable-scala`. IDs are zero-based global model-layer IDs, not KDA ordinals. Kimi Linear 48B-A3B: valid KDA IDs 0 1 2 4 5 6 8 9 10 12 13 14 16 17 18 20 21 22 24 25, valid MLA IDs 3 7 11 15 19 23 26 (Kimi K3: MLA IDs 3 7 ... 91 92, KDA the rest). Example: `--enable-scala --scala-resident-layers 1 4 6 9 12 14 17 20 22 25`. Omit to stream everything; list all KDA IDs to keep all KDA resident, all MLA IDs to keep all MLA pages resident. Other models are not supported by this option.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>List[int]</td>
+    </tr>
 </tbody>
 </table>
 

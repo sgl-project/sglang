@@ -14,6 +14,8 @@ from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
 
 # Copyright 2023-2024 SGLang Team
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Modified for SCALA.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -79,6 +81,7 @@ from sglang.srt.mem_cache.allocation import (
 )
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
@@ -109,6 +112,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
+    from sglang.srt.scala.membership import MembershipSnapshot
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
@@ -232,6 +236,16 @@ def unresumable_abort_message(*, is_bidir: bool = False) -> str:
         "Retracted request aborted: an input_embeds request that has sent output "
         "cannot be recomputed. Retry later."
     )
+
+
+def _decode_fits_or_scala_reclaims(batch, selected_indices: List[int]) -> bool:
+    """Whether the retraction loop can stop: the next decode step fits, or the
+    SCALA page quarantine covers the shortfall once it retires."""
+    if batch.check_decode_mem(selected_indices=selected_indices):
+        return True
+    if scala_ledger_of(getattr(batch, "token_to_kv_pool_allocator", None)) is None:
+        return False
+    return batch.needs_decode_mem_scala_retire(selected_indices=selected_indices)
 
 
 def retract_all(
@@ -379,7 +393,7 @@ def retract_decode(
     retracted_reqs = []
     reqs_to_abort: List[Req] = []
     first_iter = True
-    while first_iter or (not batch.check_decode_mem(selected_indices=sorted_indices)):
+    while first_iter or not _decode_fits_or_scala_reclaims(batch, sorted_indices):
         if len(sorted_indices) == 1:
             # Always keep at least one request
             break
@@ -396,8 +410,8 @@ def retract_decode(
         else:
             reqs_to_abort.append(req)
 
-    if len(sorted_indices) <= 1 and not batch.check_decode_mem(
-        selected_indices=sorted_indices
+    if len(sorted_indices) <= 1 and not _decode_fits_or_scala_reclaims(
+        batch, sorted_indices
     ):
         # Even the last remaining request cannot fit in memory.
         # Instead of crashing the scheduler, gracefully abort it.
@@ -539,6 +553,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # the check of whether to prefill new requests.
     # This is an optimization to reduce the overhead of the prefill check.
     batch_is_full: bool = False
+    # A decode step skipped for the SCALA page quarantine: it takes the retired
+    # pages before a prefill is admitted. Keyword-only, as scala_membership.
+    scala_decode_waits: bool = dataclasses.field(default=False, kw_only=True)
 
     # For chunked prefill in PP
     chunked_req: Optional[Req] = None
@@ -699,6 +716,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # === Host metadata crossing to ForwardBatch (CPU lists / mirrors) ===
     seq_lens_cpu: torch.Tensor = None  # shape: [b], int64
+    # Immutable SCALA host membership snapshot of this scheduling unit.
+    # Keyword-only: stays out of the positional constructor order.
+    scala_membership: Optional[MembershipSnapshot] = dataclasses.field(
+        default=None, kw_only=True
+    )
 
     # For multimodal inputs
     multimodal_inputs: Optional[List] = None
@@ -1242,6 +1264,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 mamba_track_seqlens_cpu, dtype=torch.int64, pin_memory=_pin
             ).to(self.device, non_blocking=True)
 
+        ledger = scala_ledger_of(self.token_to_kv_pool_allocator)
+        if ledger is not None:
+            self.scala_membership = ledger.extend_snapshot(
+                self,
+                track_mask=mamba_track_mask_cpu,
+                track_positions=mamba_track_positions_cpu,
+            )
+
         # Collect mamba init info for deferred ops on forward stream
         if any(req.kv.holds_mamba for req in reqs):
             self._collect_deferred_mamba_cow_and_clear(reqs)
@@ -1610,6 +1640,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             spec_algorithm=self.spec_algorithm,
         )
 
+    def needs_decode_mem_scala_retire(
+        self, selected_indices: Optional[List[int]] = None
+    ) -> bool:
+        """Whether the next decode step fits only once the SCALA page quarantine
+        retires. It evicts nothing: SCALA eviction just feeds that quarantine."""
+        num_tokens = self.new_tokens_required_next_decode(selected_indices)
+        available_size = self.token_to_kv_pool_allocator.available_size()
+        quarantined_size = self.token_to_kv_pool_allocator.scala_quarantined_size
+        return available_size < num_tokens <= available_size + quarantined_size
+
     def prepare_encoder_info_decode(self):
         # Reset the encoder cached status
         self.encoder_cached = [True] * len(self.reqs)
@@ -1764,6 +1804,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # Allocate memory (DSV4-NPU c{4,128}_state alloc lens are computed inside
         # the allocator, triggered from mem_cache/common.py.)
         self.out_cache_loc = alloc_for_decode(self, token_per_req=1)
+        ledger = scala_ledger_of(self.token_to_kv_pool_allocator)
+        if ledger is not None:
+            self.scala_membership = ledger.decode_snapshot(self)
 
         for req in self.reqs:
             req.decode_batch_idx += 1

@@ -1,4 +1,6 @@
 # Copyright 2023-2026 SGLang Team
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Modified for SCALA.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -2267,6 +2269,9 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
     False for any config the runtime won't post-capture-size, else it gets an
     under-reserved fraction."""
     cfg = resolving_view(server_args)
+    if cfg.enable_scala:
+        # Its KV pools are sized before CUDA graph capture.
+        return False
     # Logical-page sharding always runs prefill eagerly. This predicate runs
     # before the sharding hook disables prefill capture, so gate on the feature
     # itself to retain eager activation headroom in the memory heuristic.

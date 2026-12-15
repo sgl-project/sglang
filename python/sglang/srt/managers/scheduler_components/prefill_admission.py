@@ -23,6 +23,8 @@ from sglang.srt.utils import is_gfx95_supported, is_hip
 logger = logging.getLogger(__name__)
 
 # Copyright 2023-2024 SGLang Team
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Modified for SCALA.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -53,6 +55,7 @@ from typing import (
 )
 
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
+from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
@@ -223,6 +226,8 @@ def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> 
 
 
 class PrefillAdder:
+    _scala_admission = False
+
     def __init__(
         self,
         page_size: int,
@@ -292,6 +297,7 @@ class PrefillAdder:
 
         if self.rem_chunk_tokens is not None:
             self.rem_chunk_tokens -= num_mixed_decode_tokens
+        self._scala_admission = scala_ledger_of(token_to_kv_pool_allocator) is not None
         self.memory_budget = create_prefill_budget(
             token_to_kv_pool_allocator,
             tree_cache,
@@ -1048,6 +1054,10 @@ class PrefillAdder:
         ):
             return req
         # The continuing chunk must fit. Keep reservation outside assert for -O.
+        if self._scala_admission and not self.memory_budget.reserve_pages(
+            prefix_len=req.prefix_len, seq_len=req.prefix_len + new_len
+        ):
+            return req
         reserved = self._kv_shard_reserve_scratch(
             prefix_len=req.prefix_len, extend_len=new_len
         )
@@ -1238,6 +1248,8 @@ class PrefillAdder:
 
     def batch_is_full_after_rejection(self, req: Req) -> bool:
         """whether running work must finish before another admission attempt"""
+        if self._scala_admission and self.memory_budget.reclaim_pending:
+            return False
         return bool(self.can_run_list) or not self.running_batch.is_empty()
 
     @capacity_decision
@@ -1422,6 +1434,15 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
+            if self._scala_admission and not self.memory_budget.reserve_pages(
+                prefix_len=admission.prefix_len,
+                seq_len=admission.prefix_len + admission.extend_len,
+            ):
+                return (
+                    AddReqResult.NO_TOKEN
+                    if self.memory_budget.reclaim_pending
+                    else AddReqResult.OTHER
+                )
             self._commit_prefill_admission(req, admission, state_slots)
 
         # This verdict controls the next candidate, not the committed request.

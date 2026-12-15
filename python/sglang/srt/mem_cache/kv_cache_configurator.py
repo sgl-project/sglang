@@ -1,3 +1,17 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Modified for SCALA.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 from __future__ import annotations
 
 import gc
@@ -352,6 +366,15 @@ def runner_state(table, allocator, *, table_owns_state: bool) -> Optional[StateS
     if allocator is not None and allocator.state is not None:
         return allocator.state
     return table.state
+
+
+def get_kv_cache_configurator_class(server_args) -> type[KVCacheConfigurator]:
+    """The configurator class a model runner builds its pools with."""
+    if server_args.enable_scala:
+        from sglang.srt.scala.kv_cache_configurator import ScalaKVCacheConfigurator
+
+        return ScalaKVCacheConfigurator
+    return KVCacheConfigurator
 
 
 class KVCacheConfigResult(msgspec.Struct, frozen=True, kw_only=True):
@@ -1957,6 +1980,13 @@ class KVCacheConfigurator:
             "ngram_eos_token_id": int(self.mambaish_config.eos_token_id),
         }
 
+    def get_hybrid_mamba_decode_req_pool_class(self) -> type[HybridReqToTokenPool]:
+        from sglang.srt.disaggregation.decode import (
+            HybridMambaDecodeReqToTokenPool,
+        )
+
+        return HybridMambaDecodeReqToTokenPool
+
     def _build_hybrid_mamba_decode_req_pool(
         self,
         *,
@@ -1964,12 +1994,9 @@ class KVCacheConfigurator:
         req_to_token_row_width: int,
         pre_alloc_size: int,
     ) -> ReqToTokenPool:
-        from sglang.srt.disaggregation.decode import (
-            HybridMambaDecodeReqToTokenPool,
-        )
         from sglang.srt.layers.attention.linear.utils import max_verify_batch_size
 
-        req_to_token_pool = HybridMambaDecodeReqToTokenPool(
+        req_to_token_pool = self.get_hybrid_mamba_decode_req_pool_class()(
             size=max_num_reqs,
             row_width=req_to_token_row_width,
             device=self.device,
@@ -2021,13 +2048,16 @@ class KVCacheConfigurator:
         )
         return req_to_token_pool
 
+    def get_hybrid_req_pool_class(self) -> type[HybridReqToTokenPool]:
+        return HybridReqToTokenPool
+
     def _build_hybrid_req_pool(
         self,
         *,
         max_num_reqs: int,
         req_to_token_row_width: int,
     ) -> ReqToTokenPool:
-        req_to_token_pool = HybridReqToTokenPool(
+        req_to_token_pool = self.get_hybrid_req_pool_class()(
             size=max_num_reqs,
             mamba_size=get_schedule().max_mamba_cache_size,
             mamba_spec_state_size=max_num_reqs,
@@ -3147,6 +3177,9 @@ class KVCacheConfigurator:
             end_layer=self.layer_info.end_layer,
         )
 
+    def get_hybrid_linear_kv_pool_class(self) -> type[HybridLinearKVPool]:
+        return HybridLinearKVPool
+
     def _build_hybrid_linear_kv_pool(
         self,
         *,
@@ -3276,7 +3309,7 @@ class KVCacheConfigurator:
             pool_class = SdsaTokenToKVPool
             extra_args["sdsa_index_head_dim"] = sdsa_head_dim
         elif qsa_profile is None:
-            pool_class = HybridLinearKVPool
+            pool_class = self.get_hybrid_linear_kv_pool_class()
             extra_args["use_mla"] = self.use_mla_backend
         else:
             pool_class = QSATokenToKVPool

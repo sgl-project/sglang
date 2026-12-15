@@ -1,4 +1,6 @@
 # Copyright 2023-2024 SGLang Team
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Modified for SCALA.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -386,6 +388,7 @@ from sglang.srt.managers.utils import (
     validate_input_length,
 )
 from sglang.srt.mem_cache import kv_cache_builder
+from sglang.srt.mem_cache.allocator.base import retire_scala_pages, scala_ledger_of
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
@@ -5350,6 +5353,17 @@ class Scheduler(
             running_batch.batch_is_full = False
 
         if (
+            getattr(running_batch, "scala_decode_waits", False)
+            and scala_ledger_of(getattr(self, "token_to_kv_pool_allocator", None))
+            is not None
+            and not running_batch.is_empty()
+            and not running_batch.is_prefill_only
+        ):
+            # The decode step that skipped for the SCALA page quarantine takes
+            # the retired pages first; only a batch that decodes can clear this.
+            return None, running_batch
+
+        if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
             return None, running_batch
@@ -5962,6 +5976,12 @@ class Scheduler(
         )
         if forward_steps is not None:
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
+        allocator = getattr(self, "token_to_kv_pool_allocator", None)
+        if scala_ledger_of(allocator) is not None:
+            # A step launched after this one may still read pages freed since.
+            allocator.retire_scala_pages(
+                has_inflight_consumer=self.forward_ct > (batch.forward_iter or 0)
+            )
 
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose step in flight commits their last output by length."""
@@ -5993,6 +6013,17 @@ class Scheduler(
             # The queued result frees the finishing requests' KV at the end of
             # this step; decode the rest next step instead of retracting them.
             batch.batch_is_full = False
+            return None
+        if (
+            kv_full_retract_flag
+            and scala_ledger_of(self.token_to_kv_pool_allocator) is not None
+            and batch.needs_decode_mem_scala_retire()
+        ):
+            # The SCALA page quarantine covers the shortfall: skip decode this
+            # step, which retires it, instead of retracting.
+            if batch.batch_size() < initial_bs:
+                batch.batch_is_full = False
+            batch.scala_decode_waits = True
             return None
 
         # Check if decode out of memory
@@ -6062,6 +6093,15 @@ class Scheduler(
 
             for req in retracted_reqs:
                 self._add_request_to_queue(req, is_retracted=True)
+            if (
+                scala_ledger_of(self.token_to_kv_pool_allocator) is not None
+                and batch.needs_decode_mem_scala_retire()
+            ):
+                # The retracted pages are quarantined until a step retires them.
+                if batch.batch_size() < initial_bs:
+                    batch.batch_is_full = False
+                batch.scala_decode_waits = True
+                return None
         else:
             self.new_token_ratio_tracker.decay_step()
 
@@ -6072,6 +6112,7 @@ class Scheduler(
             return batch
 
         # Update batch tensors
+        batch.scala_decode_waits = False
         batch.prepare_for_decode()
         return batch
 
@@ -6899,6 +6940,13 @@ class Scheduler(
         # Flush any health-check signal deferred while the engine was busy.
         self.maybe_send_health_check_signal()
 
+        # No forward is in flight here, also when the server is not fully idle:
+        # a pass that waits for quarantined SCALA pages gets them back here.
+        retire_scala_pages(
+            getattr(self, "token_to_kv_pool_allocator", None),
+            has_inflight_consumer=False,
+        )
+
         # Publish before the fully-idle gate: a no-batch-but-not-idle stall
         # (queues parked under KV pressure / disagg transfer) has no
         # process_batch_result to publish the growing gauge, and gating here
@@ -7521,6 +7569,11 @@ class Scheduler(
         self._retract_batches([(self.running_batch, self.last_batch)])
         self.last_batch = None
         self.cur_batch_for_debug = None
+        # The paused loop never reaches on_idle, and no forward is in flight.
+        retire_scala_pages(
+            getattr(self, "token_to_kv_pool_allocator", None),
+            has_inflight_consumer=False,
+        )
         self._publish_paused_state()
 
     def _retract_batches(

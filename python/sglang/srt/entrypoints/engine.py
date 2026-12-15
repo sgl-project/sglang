@@ -1,4 +1,6 @@
 # Copyright 2023-2024 SGLang Team
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Modified for SCALA.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -1948,6 +1950,30 @@ class Engine(EngineScoreMixin, EngineBase):
     # score() and async_score() are provided by EngineScoreMixin
 
 
+# (was set, raw value) of the KDA prefill-extend switch before a SCALA launch
+# turned it on; None while no SCALA launch of this process holds it.
+_kda_extend_switch_backup: Optional[Tuple[bool, Optional[str]]] = None
+
+
+def _scope_kda_extend_switch(enable_scala: bool) -> None:
+    global _kda_extend_switch_backup
+    switch = envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND
+    if enable_scala:
+        if _kda_extend_switch_backup is None:
+            _kda_extend_switch_backup = (switch.is_set(), os.environ.get(switch.name))
+        # SCALA's per-layer state transfers need the eager linear-attention break.
+        switch.set(True)
+    elif _kda_extend_switch_backup is not None:
+        # Schedulers inherit this environment; a launch without SCALA must not
+        # inherit the switch an earlier SCALA launch of this process set.
+        was_set, value = _kda_extend_switch_backup
+        if was_set:
+            switch.set(value)
+        else:
+            switch.clear()
+        _kda_extend_switch_backup = None
+
+
 def _set_envs_and_config(server_args: ServerArgs):
     cfg = resolving_view(server_args)
     # Set global environments
@@ -1972,7 +1998,10 @@ def _set_envs_and_config(server_args: ServerArgs):
         # details in https://github.com/NVIDIA/nccl-tests/issues/333#issuecomment-3103636985
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+    # Independent transfer/graph branches need distinct CUDA work queues;
+    # Qwen3.8's six-GDN ring can deadlock with the native eight-queue default.
+    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "32" if cfg.enable_scala else "8"
+    _scope_kda_extend_switch(cfg.enable_scala)
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
     )

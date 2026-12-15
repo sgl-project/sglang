@@ -1,3 +1,6 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Modified for SCALA.
+
 """
 Copyright 2025 SGLang Team
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -29,6 +32,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.memory_pool import KVCache
+    from sglang.srt.scala.membership import MembershipLedger
 
 
 class BaseTokenToKVPoolAllocator(abc.ABC):
@@ -65,6 +69,9 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     frees_follow_forward_stream = False
     # Whether a free changes its pages' state on the freeing stream at once.
     frees_act_at_once = False
+    # SCALA host membership ledger; attached by the KV cache configurator when
+    # the pool carves HBM arenas. None means SCALA is off for this allocator.
+    scala_ledger = None
 
     @abc.abstractmethod
     def __init__(
@@ -462,3 +469,27 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
             )
             prev_end = start_pos + n
             yield free_index, start_pos
+
+
+def scala_ledger_of(allocator) -> Optional[MembershipLedger]:
+    """The allocator's SCALA membership ledger; None when SCALA is off or the
+    allocator is absent or a test double."""
+    # type(), not isinstance: a spec'd mock reports its spec's class.
+    if not issubclass(type(allocator), BaseTokenToKVPoolAllocator):
+        return None
+    return allocator.scala_ledger
+
+
+def note_decode_preallocation(allocator, req, *, fill_len: int) -> None:
+    """Record a PD decode preallocation of ``req``'s first ``fill_len`` rows in
+    the SCALA ledger; a no-op when SCALA is off."""
+    ledger = scala_ledger_of(allocator)
+    if ledger is not None:
+        ledger.import_pd_decode_preallocation(req, allocator, fill_len=fill_len)
+
+
+def retire_scala_pages(allocator, *, has_inflight_consumer: bool) -> None:
+    """Advance the SCALA page quarantine at a step boundary; a no-op when SCALA
+    is off. ``has_inflight_consumer`` says whether a newer step was launched."""
+    if scala_ledger_of(allocator) is not None:
+        allocator.retire_scala_pages(has_inflight_consumer=has_inflight_consumer)

@@ -1,4 +1,6 @@
 # Copyright 2023-2024 SGLang Team
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Modified for SCALA.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -27,6 +29,7 @@ ScheduleBatch -> ForwardBatch
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import warnings
 from dataclasses import dataclass
@@ -104,6 +107,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+    from sglang.srt.scala.membership import MembershipSnapshot
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
@@ -622,6 +626,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     seq_lens_cpu: Optional[torch.Tensor] = None
     # Fresh only for non-speculative extend; speculative modes use device slots.
     req_pool_indices_cpu: Optional[torch.Tensor] = None
+    # Immutable SCALA host membership snapshot for this scheduling unit.
+    # Keyword-only: stays out of the positional constructor order.
+    scala_membership: Optional[MembershipSnapshot] = dataclasses.field(
+        default=None, kw_only=True
+    )
 
     # For logprob
     top_logprobs_nums: Optional[List[int]] = None
@@ -1202,6 +1211,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             tbo_split_seq_index=batch.tbo_split_seq_index,
             input_ids_from_graph=input_ids_from_graph,
             # Host-side metadata
+            scala_membership=batch.scala_membership,
             top_logprobs_nums=batch.top_logprobs_nums,
             input_candidate_selectors=input_candidate_selectors(batch),
             token_ids_logprobs=batch.token_ids_logprobs,
