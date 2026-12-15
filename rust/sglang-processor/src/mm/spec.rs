@@ -159,7 +159,7 @@ pub fn spec_from_model_dir(
 /// every other knob keeps the spec's value.
 pub(super) fn sglang_knobs(spec: &ProcessorSpec) -> Map<String, Value> {
     match spec {
-        // `apply_exif_orientation`; Kimi-K3, Inkling and Inkling 2 decode the stored pixels.
+        // `apply_exif_orientation`; every other family decodes as its own processor does.
         ProcessorSpec::QwenVl(_)
         | ProcessorSpec::DeepseekV41(_)
         | ProcessorSpec::KimiK25(_)
@@ -212,14 +212,9 @@ pub(super) fn binding(spec: &ProcessorSpec) -> Binding {
             ("pixel_position_ids", &["image_position_ids"]),
             ("pixel_values", &["pixel_values"]),
         ]),
-        ProcessorSpec::Inkling2(_) => Some(&[
-            ("vision_grid_thw", &["vision_grid_thw"]),
-            ("vision_original_thw", &["vision_original_thw"]),
-            ("vision_pixels", &["vision_pixels"]),
-        ]),
         ProcessorSpec::MuseSpark(_) | ProcessorSpec::MuseSparkOmni(_) => None,
-        // An empty map keeps every field: Nemotron's only one is its feature.
-        ProcessorSpec::NemotronVl(_) => Some(&[]),
+        // An empty map keeps every field under its own name.
+        ProcessorSpec::Inkling2(_) | ProcessorSpec::NemotronVl(_) => Some(&[]),
         _ => Some(PIXELS),
     };
     Binding {
