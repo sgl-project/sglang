@@ -89,7 +89,7 @@ def _collect_qualnames(tree: ast.Module) -> dict[str, ast.AST]:
 
 
 def _iter_immediate_calls(
-    stmts: Sequence[ast.AST], include_generators: bool = False
+    stmts: Sequence[ast.AST], *, include_generators: bool = False
 ) -> Iterator[ast.Call]:
     stack: list[ast.AST] = list(reversed(stmts))
     while stack:
@@ -221,6 +221,7 @@ def _check_init_model_worker(fn_node: ast.FunctionDef) -> list[str]:
 
 def check_stage_markers(
     sglang_root: Optional[Path] = None,
+    *,
     markers: Mapping[tuple[str, str], Stage] = STAGE_MARKERS,
     extra_markers: Sequence[tuple[str, str]] = (WORKER_MARKER, FORWARD_MARKER),
 ) -> tuple[str, ...]:

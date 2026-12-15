@@ -45,16 +45,30 @@ class SourceTree:
         """The exact UTF-8 text of ``path`` (preserving CRLF), or None if absent."""
         raise NotImplementedError
 
-    def stage(self, files: Mapping[str, Optional[str]], base_digest: str) -> SourceTree:
+    def read_bytes(self, path: str) -> Optional[bytes]:
+        """The raw bytes of ``path`` (used by internal snapshots, rollback, and
+        non-UTF-8/binary asset recovery), or None if absent."""
+        raise NotImplementedError
+
+    def stage(
+        self, files: Mapping[str, Optional[str]], *, base_digest: str
+    ) -> SourceTree:
         """Apply UTF-8 ``files`` into a scratch copy without mutating ``self``.
 
         Refuses a ``base_digest`` other than ``digest()`` and any path outside ``root``.
         """
         raise NotImplementedError
 
+    def stage_bytes(
+        self, files: Mapping[str, Optional[bytes]], *, base_digest: str
+    ) -> SourceTree:
+        """Apply raw-byte ``files`` into a scratch copy without mutating ``self``."""
+        raise NotImplementedError
+
     def write(
         self,
         files: Mapping[str, Optional[str]],
+        *,
         base_digest: Optional[str] = None,
     ) -> dict[str, Optional[str]]:
         """Write UTF-8 ``files`` atomically, None deleting a file, and return what they
@@ -63,4 +77,13 @@ class SourceTree:
         Refuses a path outside ``root``, non-UTF-8 replaced files before mutating disk,
         and, when given, a mismatched ``base_digest``.
         """
+        raise NotImplementedError
+
+    def write_bytes(
+        self,
+        files: Mapping[str, Optional[bytes]],
+        *,
+        base_digest: Optional[str] = None,
+    ) -> dict[str, Optional[bytes]]:
+        """Write raw-byte ``files`` atomically and return exact raw undo bytes."""
         raise NotImplementedError

@@ -35,6 +35,7 @@ class KernelAdapter(ABC):
     @abstractmethod
     def prepare(
         self,
+        *,
         staged_tree: SourceTree,
         changed_paths: Sequence[str],
         active_kernels: Sequence[str],
@@ -56,10 +57,14 @@ class KernelAdapter(ABC):
         """Raise if any specialization in ``builds`` is not bound to ``digest``."""
 
     def release(self, builds: Sequence[KernelBuild]) -> list[KernelBuild]:
-        """Unload retired ``builds`` from this rank and return the ones unloaded.
+        """Release host/Python-side resources for retired ``builds`` and return
+        the ones released.
 
         Called only for builds that are neither active, kept for rollback, nor
-        referenced by any captured CUDA graph. Default keeps builds loaded until
-        a warm restart frees them.
+        referenced by any captured CUDA graph. Adapters MUST NOT call
+        ``dlclose`` on CUDA shared libraries in-process, because the CUDA
+        driver/runtime retains global state for loaded device code; leave CUDA
+        ``.so`` modules pinned until a warm restart frees them. Default is a
+        no-op returning ``[]``.
         """
         return []
