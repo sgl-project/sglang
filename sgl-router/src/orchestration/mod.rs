@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Adapter from the Router's worker registry to session KV orchestration.
+
 use std::sync::Arc;
 
 use reqwest::header::HeaderValue;
-pub use sgl_kv_orchestrator::{KvContext, OrchestrationConfig, Runtime};
+pub use sgl_kv_orchestrator::{ControlError, KvContext, OrchestrationConfig, Runtime};
 
 use crate::{
     discovery::{ModelId, WorkerMode},
@@ -17,7 +18,7 @@ pub(crate) fn start(
     registry: Arc<WorkerRegistry>,
     model: ModelId,
     auth: Option<HeaderValue>,
-) -> Arc<Runtime> {
+) -> Result<Arc<Runtime>, reqwest::Error> {
     Runtime::start(
         config,
         move || {

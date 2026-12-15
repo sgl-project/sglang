@@ -13,4 +13,4 @@ mod runtime;
 pub mod session_index;
 
 pub use config::OrchestrationConfig;
-pub use ingress::{KvContext, Runtime};
+pub use ingress::{ControlError, KvContext, Runtime};

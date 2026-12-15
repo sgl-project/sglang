@@ -181,7 +181,9 @@ impl Fixture {
         let policies = build_registry(&cfg, index.tree(), index.block_size_oracle()).unwrap();
         let tokens = TokenizerRegistry::load_from_config(&cfg).unwrap().into();
         let proxy = Proxy::new(WAIT).unwrap().into();
-        let ctx = AppContext::new(cfg, tokens, proxy, registry, policies.into());
+        let ctx = AppContext::new(cfg, tokens, proxy, registry, policies.into())
+            .with_orchestration()
+            .unwrap();
         let server = serve(build_router(Arc::new(ctx))).await;
         let client = Client::builder().timeout(WAIT).build().unwrap();
         let fixture = Self { server, client };
@@ -262,6 +264,22 @@ fn pin(id: &str, condition: &str) -> Value {
         condition: 10,
         "target": {"kind": "request", "request_id": "r", "request_incarnation": "i"},
     })
+}
+
+#[tokio::test]
+async fn invalid_events_and_conflicting_replays_return_control_errors() {
+    let fixture = Fixture::new(&[], 4).await;
+    let invalid = fixture
+        .post("/v1/kv/session/events", json!([]))
+        .bearer_auth("secret");
+    let conflict = fixture.control(event("task_started", 1));
+    for (request, code) in [(invalid, "invalid_payload"), (conflict, "conflict")] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["success"], false);
+        assert_eq!(body["error"]["code"], code);
+    }
 }
 
 #[tokio::test]
@@ -364,6 +382,10 @@ async fn inference_survives_pending_control_and_deferred_prefetch_releases_capac
     timeout(WAIT, gate.wait()).await.unwrap();
     let denied = fixture.control(event("prepare", 2)).send().await.unwrap();
     assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["error"]["code"],
+        "capacity"
+    );
     fixture.infer(2, "Bearer wrong").await;
     timeout(WAIT, gate.wait()).await.unwrap();
     let prepare = event("resume", 3);

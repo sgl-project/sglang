@@ -188,16 +188,19 @@ pub struct EngineClient {
 }
 
 impl EngineClient {
-    pub fn new(timeout_ms: u64, max_bytes: usize, auth: Option<HeaderValue>) -> Self {
-        Self {
+    pub fn new(
+        timeout_ms: u64,
+        max_bytes: usize,
+        auth: Option<HeaderValue>,
+    ) -> Result<Self, reqwest::Error> {
+        Ok(Self {
             client: Client::builder()
                 .timeout(Duration::from_millis(timeout_ms))
                 .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("rustls client"),
+                .build()?,
             max_bytes,
             auth,
-        }
+        })
     }
 
     async fn request(&self, url: &str, body: Option<&Value>) -> Result<Value, String> {

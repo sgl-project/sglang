@@ -6,8 +6,8 @@
 use crate::{
     models::SessionIdentity,
     protocol::MAX_SCOPE_TOKENS,
-    runtime::{error, Actor},
-    session_index::RequestIdentity,
+    runtime::Actor,
+    session_index::{IndexError, RequestIdentity},
     OrchestrationConfig,
 };
 use bytes::Bytes;
@@ -23,6 +23,34 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
+
+/// Router admission errors. The text is diagnostic and never selects the wire code.
+#[derive(Debug, Serialize)]
+#[serde(tag = "code", content = "reason", rename_all = "snake_case")]
+pub enum ControlError {
+    InvalidPayload(String),
+    Capacity(String),
+    Conflict(String),
+    Rejected(String),
+    #[serde(rename = "unknown")]
+    Unavailable(&'static str),
+}
+
+impl From<IndexError> for ControlError {
+    fn from(error: IndexError) -> Self {
+        match error {
+            IndexError::Capacity(_) => Self::Capacity(error.to_string()),
+            IndexError::Conflict => Self::Conflict(error.to_string()),
+            _ => Self::Rejected(error.to_string()),
+        }
+    }
+}
+
+impl From<&str> for ControlError {
+    fn from(reason: &str) -> Self {
+        Self::Rejected(reason.into())
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +82,7 @@ impl KvContext {
 }
 
 pub(crate) enum Message {
-    Api(Value, oneshot::Sender<Value>),
+    Api(Value, oneshot::Sender<Result<Value, ControlError>>),
     Routed {
         context: Box<KvContext>,
         tokens: Option<Vec<u32>>,
@@ -82,7 +110,7 @@ impl Runtime {
         config: OrchestrationConfig,
         workers: impl Fn() -> Vec<String> + Send + 'static,
         auth: Option<HeaderValue>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, reqwest::Error> {
         let (tx, rx) = mpsc::channel(config.queue_capacity);
         let dropped_routes = Arc::new(AtomicU64::new(0));
         let actor = Actor::new(
@@ -90,7 +118,7 @@ impl Runtime {
             Box::new(workers),
             auth,
             dropped_routes.clone(),
-        );
+        )?;
         let runtime = Arc::new(Self {
             namespaces: actor.namespaces.clone(),
             tx,
@@ -98,7 +126,7 @@ impl Runtime {
             config,
         });
         tokio::spawn(actor.run(rx));
-        runtime
+        Ok(runtime)
     }
 
     /// A worker epoch may change its cache namespace without changing its URL.
@@ -143,11 +171,19 @@ impl Runtime {
             .is_some_and(|v| v.strip_prefix("Bearer ") == Some(self.config.control_bearer.as_str()))
     }
 
-    pub async fn api(&self, value: Value) -> Value {
+    pub async fn api(&self, value: Value) -> Result<Value, ControlError> {
         let (tx, rx) = oneshot::channel();
-        if self.tx.try_send(Message::Api(value, tx)).is_err() {
-            return error("capacity", "orchestration queue full");
-        }
+        const UNAVAILABLE: ControlError = ControlError::Unavailable(
+            "control response unavailable; query with the same message_id",
+        );
+        self.tx
+            .try_send(Message::Api(value, tx))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    ControlError::Capacity("orchestration queue full".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => UNAVAILABLE,
+            })?;
         match tokio::time::timeout(
             Duration::from_millis(
                 self.config
@@ -159,10 +195,7 @@ impl Runtime {
         .await
         {
             Ok(Ok(value)) => value,
-            _ => error(
-                "unknown",
-                "control response unavailable; query with the same message_id",
-            ),
+            _ => Err(UNAVAILABLE),
         }
     }
 
@@ -273,7 +306,7 @@ mod tests {
 
     #[tokio::test]
     async fn routing_salts_follow_worker_namespace() {
-        let runtime = Runtime::start(crate::runtime::test_config(), Vec::new, None);
+        let runtime = Runtime::start(crate::runtime::test_config(), Vec::new, None).unwrap();
         let ns = "DeepSeek-V4-Flash:tp4:p256:torch.float8_e4m3fn";
         for url in ["a", "b"] {
             runtime
@@ -294,7 +327,7 @@ mod tests {
 
     #[tokio::test]
     async fn extract_skips_unmarked_bodies_and_scans_escaped_keys() {
-        let runtime = Runtime::start(crate::runtime::test_config(), Vec::new, None);
+        let runtime = Runtime::start(crate::runtime::test_config(), Vec::new, None).unwrap();
         let body = Bytes::from_static(br#"{"incomplete": "#);
         let (returned, context) = runtime.extract(body.clone()).unwrap();
         assert_eq!(returned.as_ptr(), body.as_ptr());

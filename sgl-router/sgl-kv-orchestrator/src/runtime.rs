@@ -4,7 +4,7 @@
 use crate::{
     client::{Capabilities, EngineClient},
     engine_job::Job,
-    ingress::{KvContext, Message},
+    ingress::{ControlError, KvContext, Message},
     models::{PrefixTarget, SessionIdentity},
     protocol::{
         valid_tier, validate_action_payload, MAX_INTEGER, MAX_SCOPE_TOKENS, MAX_TIME_MS,
@@ -35,14 +35,6 @@ fn prefetch_backoff(poll_ms: u64) -> Duration {
     Duration::from_millis(poll_ms.saturating_mul(4).clamp(100, 1000))
 }
 
-pub(crate) fn error(code: &str, reason: impl ToString) -> Value {
-    json!({"success": false, "error": {"code": code, "reason": reason.to_string()}})
-}
-
-fn ok(data: Value) -> Value {
-    json!({"success": true, "data": data})
-}
-
 fn digest(value: &impl Serialize) -> String {
     let mut canonical = serde_json::to_value(value).expect("serializable identity");
     canonical.sort_all_objects();
@@ -52,13 +44,13 @@ fn digest(value: &impl Serialize) -> String {
     )
 }
 
-fn required_text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
+fn required_text<'a>(value: &'a Value, field: &str) -> Result<&'a str, ControlError> {
     value[field]
         .as_str()
-        .ok_or_else(|| format!("{field} required"))
+        .ok_or_else(|| ControlError::Rejected(format!("{field} required")))
 }
 
-fn read_task(value: &Value, caller: &str) -> Result<SessionIdentity, String> {
+fn read_task(value: &Value, caller: &str) -> Result<SessionIdentity, ControlError> {
     Ok(SessionIdentity {
         caller_id: caller.into(),
         session_id: required_text(value, "session_id")?.into(),
@@ -66,7 +58,7 @@ fn read_task(value: &Value, caller: &str) -> Result<SessionIdentity, String> {
     })
 }
 
-fn read_request(value: &Value) -> Result<RequestIdentity, String> {
+fn read_request(value: &Value) -> Result<RequestIdentity, ControlError> {
     Ok(RequestIdentity {
         request_id: required_text(value, "request_id")?.into(),
         incarnation: required_text(value, "request_incarnation")?.into(),
@@ -197,9 +189,9 @@ impl Actor {
         workers: Box<dyn Fn() -> Vec<String> + Send>,
         auth: Option<HeaderValue>,
         dropped_routes: Arc<AtomicU64>,
-    ) -> Self {
-        Self {
-            client: EngineClient::new(config.rpc_timeout_ms, config.max_engine_bytes, auth),
+    ) -> Result<Self, reqwest::Error> {
+        Ok(Self {
+            client: EngineClient::new(config.rpc_timeout_ms, config.max_engine_bytes, auth)?,
             namespaces: Default::default(),
             index: SessionIndex::new(config.limits.clone()),
             config,
@@ -220,7 +212,7 @@ impl Actor {
                     .unwrap_or_default()
                     .as_nanos()
             ),
-        }
+        })
     }
 
     pub(crate) async fn run(mut self, mut rx: mpsc::Receiver<Message>) {
@@ -243,7 +235,7 @@ impl Actor {
         }
     }
 
-    fn task(&self, value: &Value) -> Result<SessionIdentity, String> {
+    fn task(&self, value: &Value) -> Result<SessionIdentity, ControlError> {
         read_task(value.get("task").unwrap_or(value), &self.config.caller_id)
     }
 
@@ -281,7 +273,7 @@ impl Actor {
             Message::Api(value, _) => {
                 if let Err(reason) = validate_input(value) {
                     if let Message::Api(_, reply) = message {
-                        let _ = reply.send(error("invalid_payload", reason));
+                        let _ = reply.send(Err(ControlError::InvalidPayload(reason)));
                     }
                     return;
                 }
@@ -322,7 +314,9 @@ impl Actor {
                 } else {
                     match message {
                         Message::Api(_, reply) => {
-                            let _ = reply.send(error("capacity", "orchestration wait queue full"));
+                            let _ = reply.send(Err(ControlError::Capacity(
+                                "orchestration wait queue full".into(),
+                            )));
                         }
                         Message::Routed { .. } => {
                             self.dropped_routes.fetch_add(1, Ordering::Relaxed);
@@ -358,7 +352,7 @@ impl Actor {
     fn apply_message(&mut self, message: Message) {
         match message {
             Message::Api(value, reply) => {
-                let _ = reply.send(self.api(value));
+                let _ = reply.send(self.apply(&value));
             }
             Message::Routed {
                 context,
@@ -415,7 +409,7 @@ impl Actor {
                         },
                     });
                     if let Err(reason) = self.submit(&command, &id, Some(end)) {
-                        tracing::debug!(%reason, "request prefetch unavailable");
+                        tracing::debug!(?reason, "request prefetch unavailable");
                     }
                 }
             }
@@ -661,7 +655,7 @@ impl Actor {
         tokens: Vec<u32>,
         salt: Option<String>,
         worker: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), ControlError> {
         let caps = self
             .owners
             .get(worker)
@@ -684,7 +678,7 @@ impl Actor {
                 },
                 caps.hash_namespace(),
             )
-            .map_err(|e| e.to_string())
+            .map_err(ControlError::from)
     }
 
     fn changed_route(&mut self, task: &SessionIdentity, branch: String, worker: &str, at: Instant) {
@@ -709,23 +703,7 @@ impl Actor {
         }
     }
 
-    fn api(&mut self, value: Value) -> Value {
-        match self.apply(&value) {
-            Ok(data) => ok(data),
-            Err(reason) => {
-                let code = if reason.contains("capacity") {
-                    "capacity"
-                } else if reason.contains("conflict") || reason == "Conflict" {
-                    "conflict"
-                } else {
-                    "rejected"
-                };
-                error(code, reason)
-            }
-        }
-    }
-
-    fn apply(&mut self, value: &Value) -> Result<Value, String> {
+    fn apply(&mut self, value: &Value) -> Result<Value, ControlError> {
         let kind = required_text(value, "kind")?;
         if matches!(kind, "capabilities" | "feedback") {
             let owners: Vec<_> = self
@@ -810,13 +788,13 @@ impl Actor {
         }
     }
 
-    fn event(&mut self, value: &Value, key: &IntentId) -> Result<Value, String> {
+    fn event(&mut self, value: &Value, key: &IntentId) -> Result<Value, ControlError> {
         let task = &key.task;
         let event = required_text(value, "event")?;
         let fingerprint = digest(value);
         if let Some(receipt) = self.events.get(key) {
             if receipt.fingerprint != fingerprint {
-                return Err("event ID payload conflict".into());
+                return Err(ControlError::Conflict("event ID payload conflict".into()));
             }
             if event == "task_started" && self.index.session_revision(task).is_none() {
                 return Ok(json!({"state": "inactive"}));
@@ -830,7 +808,9 @@ impl Actor {
             }));
         }
         if self.intents.contains_key(key) {
-            return Err("event ID conflicts with an intent".into());
+            return Err(ControlError::Conflict(
+                "event ID conflicts with an intent".into(),
+            ));
         }
         let revision = value["revision"].as_u64().ok_or("revision required")?;
         let closing = matches!(event, "task_finished" | "task_cancelled");
@@ -843,9 +823,8 @@ impl Actor {
             .saturating_add(self.config.max_operations)
             .saturating_add(self.config.limits.max_sessions);
         if !closing && self.events.len() >= budget {
-            return Err("lifecycle receipt capacity".into());
+            return Err(ControlError::Capacity("lifecycle receipt capacity".into()));
         }
-        let index_error = |e: crate::session_index::IndexError| e.to_string();
         let mut creates_intent = false;
         let data = match event {
             "task_started" => {
@@ -853,16 +832,13 @@ impl Actor {
                     .get("parent")
                     .map(|p| read_task(p, &self.config.caller_id))
                     .transpose()?;
-                self.index
-                    .start_session(task.clone(), parent, revision)
-                    .map_err(index_error)?;
+                self.index.start_session(task.clone(), parent, revision)?;
                 json!({"state": "active", "lifecycle": "explicit"})
             }
             "task_finished" | "task_cancelled" => {
                 let tasks = self
                     .index
-                    .finish(task, revision, value["cascade"] == true)
-                    .map_err(index_error)?;
+                    .finish(task, revision, value["cascade"] == true)?;
                 let mut claims = BTreeSet::new();
                 let mut intents = Vec::new();
                 for ended in &tasks {
@@ -893,7 +869,7 @@ impl Actor {
             }
             "request_observed" => {
                 let tokens: Vec<u32> = serde_json::from_value(value["input_ids"].clone())
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|error| ControlError::Rejected(error.to_string()))?;
                 let context = KvContext {
                     session_id: task.session_id.clone(),
                     incarnation: task.incarnation.clone(),
@@ -919,8 +895,7 @@ impl Actor {
             }
             "request_finished" => {
                 self.index
-                    .forget_request(task, &read_request(value)?, revision)
-                    .map_err(index_error)?;
+                    .forget_request(task, &read_request(value)?, revision)?;
                 json!({"state": "request_unbound", "task_state": "active"})
             }
             "prepare" | "resume" => {
@@ -935,9 +910,7 @@ impl Actor {
                 command["action"] = json!("sglang.prefetch");
                 creates_intent = true;
                 let data = self.submit(&command, key, None)?;
-                self.index
-                    .advance_revision(task, revision)
-                    .map_err(index_error)?;
+                self.index.advance_revision(task, revision)?;
                 data
             }
             _ => return Err("unsupported lifecycle signal".into()),
@@ -969,17 +942,19 @@ impl Actor {
         value: &Value,
         key: &IntentId,
         request_end: Option<usize>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, ControlError> {
         let fingerprint = digest(value);
         if let Some(intent) = self.intents.get(key) {
             return if intent.fingerprint == fingerprint {
                 Ok(Self::intent_view(key, intent))
             } else {
-                Err("message ID payload conflict".into())
+                Err(ControlError::Conflict("message ID payload conflict".into()))
             };
         }
         if self.events.contains_key(key) {
-            return Err("message ID conflicts with a retained event".into());
+            return Err(ControlError::Conflict(
+                "message ID conflicts with a retained event".into(),
+            ));
         }
         if self.intents.len() >= self.config.max_operations {
             self.reap(true);
@@ -990,7 +965,7 @@ impl Actor {
             .session_revision(task)
             .ok_or("task_started required")?;
         if self.intents.len() >= self.config.max_operations {
-            return Err("operation capacity".into());
+            return Err(ControlError::Capacity("operation capacity".into()));
         }
         let action = required_text(value, "action")?;
         let pin = action == "sglang.pin";
@@ -1015,14 +990,11 @@ impl Actor {
                         .get("tier")
                         .is_some_and(|tier| !tier.as_str().is_some_and(valid_tier)))
             {
-                return Err(format!("invalid {field} location"));
+                return Err(ControlError::Rejected(format!("invalid {field} location")));
             }
         }
 
-        let scopes = self
-            .index
-            .resolve(task, &value["target"])
-            .map_err(|e| e.to_string())?;
+        let scopes = self.index.resolve(task, &value["target"])?;
         let mut workers = self.candidates(value["worker_url"].as_str());
 
         let deadline = Instant::now()
@@ -1127,7 +1099,8 @@ impl Actor {
             if !payload["target"].is_null() {
                 intent.token_bytes += prefix.bytes();
             }
-            validate_action_payload(action, &payload).map_err(|e| format!("{e:?}"))?;
+            validate_action_payload(action, &payload)
+                .map_err(|error| ControlError::Rejected(format!("{error:?}")))?;
             self.job_counter += 1;
             let id = format!("router-{}-{}", self.instance, self.job_counter);
             let mut job = Job::new(id, url, caps, action.into(), payload, deadline);
@@ -1204,7 +1177,7 @@ impl Actor {
         }
     }
 
-    fn check_capacity(&mut self, planned: &Intent) -> Result<(), String> {
+    fn check_capacity(&mut self, planned: &Intent) -> Result<(), ControlError> {
         let limits = self.config.limits.clone();
         let max_operations = self.config.max_operations;
         let check = |intents: &BTreeMap<IntentId, Intent>| {
@@ -1216,7 +1189,7 @@ impl Actor {
                 .filter_map(|job| job.claim_id().map(|id| (&job.url, &job.caps.epoch, id)))
                 .collect();
             if claims.len() > limits.max_claims {
-                return Err("claim capacity".into());
+                return Err(ControlError::Capacity("claim capacity".into()));
             }
             if jobs.count() > max_operations
                 || all
@@ -1225,11 +1198,13 @@ impl Actor {
                     .count()
                     > limits.max_intents
             {
-                return Err("operation capacity".into());
+                return Err(ControlError::Capacity("operation capacity".into()));
             }
             if all.map(|intent| intent.token_bytes).sum::<usize>() > limits.max_token_material_bytes
             {
-                return Err("operation token material capacity".into());
+                return Err(ControlError::Capacity(
+                    "operation token material capacity".into(),
+                ));
             }
             Ok(())
         };

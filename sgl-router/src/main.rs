@@ -397,7 +397,9 @@ fn build_app_context(
         worker_registry,
         routing_policies,
         local_inflight_requests,
-    );
+    )
+    .with_orchestration()
+    .context("build KV orchestration client")?;
     // An external indexer leaves the local tree empty.
     app_context.dp_rank_prefix_provider = (config.model.dp_aware
         && external_kv_indexer_client.is_none())

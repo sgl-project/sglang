@@ -7,7 +7,7 @@ const READ: &str = "sglang.prefetch";
 
 fn test_actor() -> Actor {
     let workers = Box::new(|| vec!["a".into()]);
-    let mut actor = Actor::new(test_config(), workers, None, Arc::default());
+    let mut actor = Actor::new(test_config(), workers, None, Arc::default()).unwrap();
     let public = json!({
         "actions": {READ: ["1.0"], "sglang.pin": ["1.0"]},
         "paths": {READ: [["host", "gpu"]]},

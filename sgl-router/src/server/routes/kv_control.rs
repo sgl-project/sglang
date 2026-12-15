@@ -4,7 +4,7 @@
 //! Authenticated Router-level lifecycle/selector control, separate from Engine's
 //! same-named endpoint, which accepts resolved physical-owner commands.
 
-use crate::server::app_context::AppContext;
+use crate::{orchestration::ControlError, server::app_context::AppContext};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -29,17 +29,29 @@ async fn call(ctx: Arc<AppContext>, headers: HeaderMap, mut body: Value, event: 
         )
             .into_response();
     }
-    if event {
-        body["kind"] = json!("session_event");
-    }
-    let result = runtime.api(body).await;
-    let status = match result["error"]["code"].as_str() {
-        _ if result["success"] == true => StatusCode::OK,
-        Some("capacity") => StatusCode::TOO_MANY_REQUESTS,
-        Some("unknown") => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::BAD_REQUEST,
+    let result = if let Some(fields) = body.as_object_mut() {
+        if event {
+            fields.insert("kind".into(), json!("session_event"));
+        }
+        runtime.api(body).await
+    } else {
+        Err(ControlError::InvalidPayload(
+            "expected a JSON object".into(),
+        ))
     };
-    (status, Json(result)).into_response()
+    match result {
+        Ok(data) => Json(json!({"success": true, "data": data})).into_response(),
+        Err(error) => {
+            let status = match error {
+                ControlError::Capacity(_) => StatusCode::TOO_MANY_REQUESTS,
+                ControlError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+                ControlError::InvalidPayload(_)
+                | ControlError::Conflict(_)
+                | ControlError::Rejected(_) => StatusCode::BAD_REQUEST,
+            };
+            (status, Json(json!({"success": false, "error": error}))).into_response()
+        }
+    }
 }
 
 pub async fn control(

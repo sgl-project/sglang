@@ -136,14 +136,6 @@ impl AppContext {
         proxy.attach_metrics(Arc::clone(&metrics));
         let bucket_selector = Arc::new(BucketSelector::new(config.model.bucket_config.clone()));
         let decode_gate = DecodeGate::new(config.proxy.decode_dispatch_limit);
-        let orchestration = config.server.orchestration.clone().map(|cfg| {
-            crate::orchestration::start(
-                cfg,
-                registry.clone(),
-                ModelId(config.model.id.clone()),
-                config.server.worker_auth.clone(),
-            )
-        });
         Self {
             preprocessor: Preprocessor::new(&config.model, tokenizers, Arc::clone(&metrics)),
             config,
@@ -165,8 +157,20 @@ impl AppContext {
             engine_reported_load: EngineReportedLoadTable::new(),
             inflight_http: InflightHttp::new(),
             readiness: AtomicU8::new(READINESS_NOT_READY),
-            orchestration,
+            orchestration: None,
         }
+    }
+
+    pub fn with_orchestration(mut self) -> Result<Self, reqwest::Error> {
+        if let Some(config) = self.config.server.orchestration.clone() {
+            self.orchestration = Some(crate::orchestration::start(
+                config,
+                self.registry.clone(),
+                ModelId(self.config.model.id.clone()),
+                self.config.server.worker_auth.clone(),
+            )?);
+        }
+        Ok(self)
     }
 
     /// Readiness conditions 3 and 4, via
