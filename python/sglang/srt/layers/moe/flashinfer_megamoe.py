@@ -263,6 +263,7 @@ def _init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> None:
     layer._flashinfer_megamoe_forward = None
     layer._flashinfer_megamoe_input_norm_const = None
     layer._flashinfer_megamoe_cake_weights = None
+    layer._flashinfer_megamoe_mxfp4_weights = None
 
 
 def _get_or_init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> Any:
@@ -374,7 +375,7 @@ def ensure_fp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
             bucketed_forward=True,
         )
 
-    if _uses_mxfp4_w4a4(layer):
+    if layer._mega_moe_w4a4:
         from flashinfer.moe_ep import Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
 
         return _ensure_flashinfer_megamoe_layer(
@@ -581,7 +582,7 @@ def prepare_fp4_moe_weights_for_flashinfer_megamoe(
     if _uses_sm120_cake():
         _prepare_sm120_cake_weights(layer)
         return
-    if _uses_mxfp4_w4a4(layer):
+    if layer._mega_moe_w4a4:
         _prepare_mxfp4_w4a4_weights(layer)
         return
 
@@ -607,12 +608,6 @@ def prepare_fp4_moe_weights_for_flashinfer_megamoe(
         w13_scale_name="w13_weight_scale_inv",
         w2_scale_name="w2_weight_scale_inv",
     )
-
-
-def _uses_mxfp4_w4a4(layer: FusedMoE) -> bool:
-    """FP4-expert layers built with --enable-w4a4-mxfp4-megamoe (MXFP4 weights,
-    E8M0 scales per 32 values) quantize activations to MXFP4 as well."""
-    return bool(getattr(layer, "_mega_moe_w4a4", False))
 
 
 def _as_e8m0(sf: torch.Tensor) -> torch.Tensor:
@@ -653,17 +648,10 @@ def _expert_byte_slabs(t: torch.Tensor, num_local: int, name: str) -> torch.Tens
 
 
 def _prepare_mxfp4_w4a4_weights(layer: FusedMoE) -> None:
-    try:
-        from flashinfer.moe_ep import PrequantizedMoEWeights
-        from flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp4_mxfp4_bf16_cutedsl.weights import (
-            preprocess_mega_weights,
-        )
-    except ImportError as e:
-        raise ImportError(
-            "--enable-w4a4-mxfp4-megamoe with --moe-a2a-backend flashinfer_megamoe "
-            "needs FlashInfer's SM107 MXFP4 MegaMoE "
-            "(Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, FlashInfer 0.7.5 or later)."
-        ) from e
+    from flashinfer.moe_ep import (
+        PrequantizedMoEWeights,
+        preprocess_sm107_mxfp4_mega_weights,
+    )
 
     num_local = layer.w13_weight.shape[0]
     hidden = layer.hidden_size
@@ -677,7 +665,7 @@ def _prepare_mxfp4_w4a4_weights(layer: FusedMoE) -> None:
             f"MXFP4 expert shapes {tuple(w13.shape)} / {tuple(w2.shape)} do not "
             f"match hidden {hidden}, intermediate {intermediate}"
         )
-    transformed = preprocess_mega_weights(
+    transformed = preprocess_sm107_mxfp4_mega_weights(
         PrequantizedMoEWeights(
             w13,
             w2,
@@ -688,18 +676,17 @@ def _prepare_mxfp4_w4a4_weights(layer: FusedMoE) -> None:
         hidden_size=hidden,
     )
     del w13, w2
-    # The kernel reads FlashInfer's tensors. Each routed-expert parameter becomes
-    # a per-expert byte view of the matching tensor, so EPLB rebalancing moves the
-    # kernel's weights in place, and SGLang's original copies are freed.
     layer._flashinfer_megamoe_mxfp4_weights = transformed
+    # Params become per-expert byte views of FlashInfer's tensors, so EPLB moves the kernel's weights in place.
     (l1_w, l1_sf), (l2_w, l2_sf) = transformed
-    for name, t in (
-        ("w13_weight", l1_w),
-        ("w13_weight_scale_inv", l1_sf),
-        ("w2_weight", l2_w),
-        ("w2_weight_scale_inv", l2_sf),
-    ):
-        getattr(layer, name).data = _expert_byte_slabs(t, num_local, name)
+    layer.w13_weight.data = _expert_byte_slabs(l1_w, num_local, "w13_weight")
+    layer.w13_weight_scale_inv.data = _expert_byte_slabs(
+        l1_sf, num_local, "w13_weight_scale_inv"
+    )
+    layer.w2_weight.data = _expert_byte_slabs(l2_w, num_local, "w2_weight")
+    layer.w2_weight_scale_inv.data = _expert_byte_slabs(
+        l2_sf, num_local, "w2_weight_scale_inv"
+    )
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 

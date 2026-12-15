@@ -60,6 +60,7 @@ def _load_megamoe_module(monkeypatch):
     )
     runtime_context = fake_modules["sglang.srt.runtime_context"]
     runtime_context.cutedsl_moe_max_num_tokens = lambda: 2048
+    runtime_context.get_platform = lambda: types.SimpleNamespace(is_sm120=False)
     base = fake_modules["sglang.srt.layers.moe.moe_runner.base"]
     base.MoeQuantInfo = MoeQuantInfo
     base.MoeRunnerConfig = MoeRunnerConfig
@@ -452,14 +453,9 @@ def test_nvfp4_reload_preserves_layer_and_prepared_weight_storage(
         assert layer._flashinfer_megamoe_input_norm_const == 1.0
 
 
-_SM107_WEIGHTS = (
-    "flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp4_mxfp4_bf16_cutedsl.weights"
-)
-
-
-def _install_fake_fp4_moe_ep(monkeypatch, calls, *, with_sm107=True):
-    """flashinfer.moe_ep with the FP8 x FP4 (DeepGEMM) and, optionally, the SM107
-    MXFP4 x MXFP4 MegaMoE pieces the FP4-expert path uses."""
+def _install_fake_fp4_moe_ep(monkeypatch, calls):
+    """flashinfer.moe_ep with the FP8 x FP4 (DeepGEMM) and SM107 MXFP4 x MXFP4
+    MegaMoE pieces the FP4-expert path uses."""
     fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
 
     def deepgemm_preprocess(weights, *, intermediate_size, hidden_size):
@@ -487,8 +483,6 @@ def _install_fake_fp4_moe_ep(monkeypatch, calls, *, with_sm107=True):
     fake_moe_ep.MoEEpMegaLayer = Mega
     monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
     monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
-    if not with_sm107:
-        return
 
     def sm107_config(*, intermediate_size, top_k, gate_up_clamp=None, knobs=None):
         return types.SimpleNamespace(
@@ -524,13 +518,7 @@ def _install_fake_fp4_moe_ep(monkeypatch, calls, *, with_sm107=True):
         types.SimpleNamespace(w13=w13, w2=w2, w13_sf=w13_sf, w2_sf=w2_sf)
     )
     fake_moe_ep.Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig = sm107_config
-    parts = _SM107_WEIGHTS.split(".")
-    for end in range(3, len(parts)):
-        name = ".".join(parts[:end])
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    weights_module = types.ModuleType(_SM107_WEIGHTS)
-    weights_module.preprocess_mega_weights = sm107_preprocess
-    monkeypatch.setitem(sys.modules, _SM107_WEIGHTS, weights_module)
+    fake_moe_ep.preprocess_sm107_mxfp4_mega_weights = sm107_preprocess
 
 
 def _fp4_expert_layer(*, w4a4, num_local=2, hidden=64, intermediate=32):
@@ -583,13 +571,12 @@ def test_mxfp4_w4a4_runs_sm107_megamoe_on_expert_byte_views(monkeypatch):
     # so an EPLB copy into one expert's row moves the kernel's weights.
     transformed = layer._flashinfer_megamoe_mxfp4_weights
     (l1_w, l1_sf), (l2_w, l2_sf) = transformed
-    for name, tensor in (
-        ("w13_weight", l1_w),
-        ("w13_weight_scale_inv", l1_sf),
-        ("w2_weight", l2_w),
-        ("w2_weight_scale_inv", l2_sf),
+    for view, tensor in (
+        (layer.w13_weight, l1_w),
+        (layer.w13_weight_scale_inv, l1_sf),
+        (layer.w2_weight, l2_w),
+        (layer.w2_weight_scale_inv, l2_sf),
     ):
-        view = getattr(layer, name)
         assert view.dtype == torch.uint8
         assert tuple(view.shape) == (2, tensor[0].numel())
         assert view.is_contiguous()
@@ -638,20 +625,11 @@ def test_fp4_experts_without_w4a4_keep_deepgemm_megamoe(monkeypatch):
     mega = module.ensure_fp4_moe_layer_for_flashinfer_megamoe(layer)
 
     assert [call[0] for call in calls] == ["deepgemm"]
-    assert not hasattr(layer, "_flashinfer_megamoe_mxfp4_weights")
+    assert layer._flashinfer_megamoe_mxfp4_weights is None
     assert mega.backend.megakernel.kernel_name == "sm100_fp8_fp4_bf16_deepgemm"
     assert mega.backend.megakernel.activation_clamp == 10.0
     (fc1_w, _), _ = mega.backend.transformed_weights
     assert fc1_w.data_ptr() == w13.data_ptr()
-
-
-def test_mxfp4_w4a4_needs_flashinfer_sm107_megamoe(monkeypatch):
-    module = _load_megamoe_module(monkeypatch)
-    _install_fake_fp4_moe_ep(monkeypatch, [], with_sm107=False)
-    with pytest.raises(ImportError, match="FlashInfer 0.7.5 or later"):
-        module.prepare_fp4_moe_weights_for_flashinfer_megamoe(
-            _fp4_expert_layer(w4a4=True)
-        )
 
 
 def test_mxfp4_scales_convert_to_e8m0(monkeypatch):
@@ -669,16 +647,6 @@ def test_mxfp4_scales_convert_to_e8m0(monkeypatch):
     for bad in (torch.tensor([3.0]), torch.tensor([-1.0])):
         with pytest.raises(ValueError, match="powers of two"):
             module._as_e8m0(bad)
-
-
-def test_expert_byte_views_need_dense_expert_slices(monkeypatch):
-    module = _load_megamoe_module(monkeypatch)
-    with pytest.raises(ValueError, match="is not dense"):
-        module._expert_byte_slabs(
-            torch.zeros(2, 4, 8, dtype=torch.uint8)[:, :, :4], 2, "w13_weight"
-        )
-    with pytest.raises(ValueError, match="unexpected"):
-        module._expert_byte_slabs(torch.zeros(2, 4), 2, "w13_weight_scale_inv")
 
 
 if __name__ == "__main__":

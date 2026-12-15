@@ -302,8 +302,6 @@ def validate_flashinfer_megamoe_envs() -> None:
 
 
 def validate_flashinfer_megamoe_w4a4(server_args: Any) -> None:
-    """On this backend, --enable-w4a4-mxfp4-megamoe runs FP4-expert layers on
-    FlashInfer's SM107 MXFP4 x MXFP4 MegaMoE."""
     if not model_config_of(server_args).is_fp4_experts:
         raise ValueError(
             "--enable-w4a4-mxfp4-megamoe with --moe-a2a-backend flashinfer_megamoe "
