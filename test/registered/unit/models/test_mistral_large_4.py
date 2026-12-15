@@ -513,6 +513,52 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
         self.assertIs(packed[1], model.fc.weight)
         torch.testing.assert_close(model.fc.weight, new_w)
 
+    def test_direct_update_requantizes_the_cached_mxfp8_markov_bias_in_place(self):
+        """Warmup caches the MXFP8 copy of markov_w2 that captured graphs then read;
+        a direct update of markov_w2 must requantize that copy in its own storage."""
+        import flashinfer
+
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+
+        def _quantize(x, is_sf_swizzled_layout, batch_invariant=False):
+            scale = torch.zeros(x.shape[0], x.shape[1] // 32, dtype=torch.uint8)
+            return x.float(), scale
+
+        torch.manual_seed(0)
+        model = object.__new__(MistralLarge4DSparkModel)
+        nn.Module.__init__(model)
+        head = MistralLarge4RNNHead(vocab_size=256, markov_rank=32, hidden_size=8)
+        head._w2_rows = slice(128, 256)
+        model.markov_head = head
+        latent = torch.randn(3, 32)
+
+        def _bias():
+            weight = head.markov_w2.weight[head._w2_rows]
+            return dspark_mod._mxfp8_weight_matmul(latent, weight, head.markov_w2)
+
+        new_w = torch.randn_like(head.markov_w2.weight)
+        with (
+            patch.object(flashinfer, "mxfp8_quantize", side_effect=_quantize),
+            patch.object(flashinfer, "block_scale_interleave", side_effect=lambda x: x),
+            patch.object(
+                flashinfer, "mm_mxfp8", side_effect=lambda h, w, *_, **__: h @ w
+            ),
+            patch.object(MistralLarge4DSparkModel, "_build_stacked_kv_a_weight"),
+            patch.object(MistralLarge4DSparkModel, "_build_fp8_weight_copies"),
+        ):
+            _bias()
+            _, w_q, w_sf = dspark_mod._mxfp8_weight_cache[head.markov_w2]
+            weight_updater._model_load_weights_direct(
+                model, [("markov_head.markov_w2.weight", new_w)]
+            )
+            bias = _bias()
+
+        _, w_q2, w_sf2 = dspark_mod._mxfp8_weight_cache[head.markov_w2]
+        self.assertIs(w_q2, w_q)
+        self.assertIs(w_sf2, w_sf)
+        bf16 = lambda t: t.to(torch.bfloat16).float()  # noqa: E731
+        torch.testing.assert_close(bias, bf16(latent) @ bf16(new_w[128:]).t())
+
     def test_dspark_lm_head_dtype_none_keeps_native_on_sm100_ml4(self):
         from sglang.srt.arg_groups import speculative_hook
         from sglang.srt.arg_groups.model_override_base import resolving_view

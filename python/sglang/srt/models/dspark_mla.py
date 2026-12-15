@@ -570,6 +570,8 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
 
     def _refresh_derived_weights(self) -> None:
         self._build_stacked_kv_a_weight()
+        if isinstance(self.markov_head, VanillaMarkov):
+            self.markov_head.refresh_mxfp8_bias_weight()
         if isinstance(self.markov_head, MistralLarge4RNNHead):
             self.markov_head.refresh_split_joint_weights()
 

@@ -85,10 +85,33 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
     )
 
 
+def _mxfp8_quantize_weight(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    from flashinfer import block_scale_interleave, mxfp8_quantize
+
+    n, k = weight.shape
+    w_q, w_sf = mxfp8_quantize(weight.to(torch.bfloat16), is_sf_swizzled_layout=False)
+    w_sf = block_scale_interleave(
+        w_sf.view(torch.uint8).reshape(n, k // 32).contiguous()
+    ).contiguous()
+    return w_q, w_sf
+
+
+def _refresh_mxfp8_weight_cache(*, weight: torch.Tensor, owner: nn.Module) -> None:
+    # An in-place weight write keeps the cache key, and captured graphs read the cached tensors.
+    cache = _mxfp8_weight_cache.get(owner)
+    if cache is None:
+        return
+    _, w_q, w_sf = cache
+    new_q, new_sf = _mxfp8_quantize_weight(weight)
+    w_q.copy_(new_q)
+    w_sf.copy_(new_sf)
+    _mxfp8_weight_cache[owner] = (_weight_cache_key(weight), w_q, w_sf)
+
+
 def _mxfp8_weight_matmul(
     hidden: torch.Tensor, weight: torch.Tensor, owner: nn.Module
 ) -> torch.Tensor:
-    from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
+    from flashinfer import mm_mxfp8, mxfp8_quantize
 
     from sglang.srt.layers.quantization.batch_invariant_quant import (
         use_flashinfer_bi_quantizers,
@@ -97,13 +120,7 @@ def _mxfp8_weight_matmul(
     key = _weight_cache_key(weight)
     cache = _mxfp8_weight_cache.get(owner)
     if cache is None or cache[0] != key:
-        n, k = weight.shape
-        w_q, w_sf = mxfp8_quantize(
-            weight.to(torch.bfloat16), is_sf_swizzled_layout=False
-        )
-        w_sf = block_scale_interleave(
-            w_sf.view(torch.uint8).reshape(n, k // 32).contiguous()
-        ).contiguous()
+        w_q, w_sf = _mxfp8_quantize_weight(weight)
         if not (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
             _mxfp8_weight_cache[owner] = (key, w_q, w_sf)
     else:
@@ -313,12 +330,16 @@ class VanillaMarkov(BaseDSparkMarkovHead):
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
 
+    def _w2_weight(self) -> torch.Tensor:
+        if self._w2_rows is None:
+            return self.markov_w2.weight
+        return self.markov_w2.weight[self._w2_rows]
+
+    def refresh_mxfp8_bias_weight(self) -> None:
+        _refresh_mxfp8_weight_cache(weight=self._w2_weight(), owner=self.markov_w2)
+
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
-        weight = (
-            self.markov_w2.weight
-            if self._w2_rows is None
-            else self.markov_w2.weight[self._w2_rows]
-        )
+        weight = self._w2_weight()
         dtype = self.bias_quant_dtype
         if (
             dtype == "mxfp8"
