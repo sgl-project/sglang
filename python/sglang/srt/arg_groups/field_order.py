@@ -386,9 +386,9 @@ POSITIONAL_FIELD_ORDER = (
     "max_lora_rank",
     "lora_target_modules",
     "lora_paths",
-    "max_loaded_loras",
-    "max_loras_per_batch",
-    "lora_eviction_policy",
+    "max_host_loras",
+    "max_device_loras",
+    "device_lora_eviction_policy",
     "lora_backend",
     "max_lora_chunk_size",
     "experts_shared_outer_loras",
@@ -609,6 +609,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_flashindexer",
     "training_free_loop",
     "shared_experts_dwdp_size",
+    "max_running_requests_cap",
     "mamba_cache_size_from_max_running_requests",
 )
 # fmt: on
