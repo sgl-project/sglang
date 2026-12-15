@@ -408,7 +408,8 @@ def test_finalize_matches_flydsl_finalize_then_all_reduce(group, op, fin):
 def test_attention_falls_back_on_a_small_inbox(group, fin, monkeypatch):
     """The finalize all-reduce created the shared inbox with its own 8 KB records (as when the attention op was off at
     model construction); attaching the attention op afterwards keeps the all-reduce + Triton boundary on every rank
-    with one warning, and the finalize all-reduce on that inbox still matches the unfused pair."""
+    with one warning, and the finalize all-reduce on that inbox gives the bits it gives on the full-size shared inbox
+    (test_finalize_matches_flydsl_finalize_then_all_reduce checks those against the unfused pair)."""
     from sglang.srt.layers.communication import (
         muse_spark_attn_all_reduce_boundary as attn_ar,
     )
@@ -441,7 +442,7 @@ def test_attention_falls_back_on_a_small_inbox(group, fin, monkeypatch):
         partial, stream = _inputs(rows, seed=1000 + i)
         b.forward(stream, group.all_reduce(partial), branch_dtype=torch.bfloat16)
         inputs = _finalize_inputs_with_zeros(rows, seed=1100 + i)
-        want = _flydsl_finalize_all_reduce(group, inputs)
+        want = _run_finalize(fin, inputs)
         got = small(*inputs, eps=FIN_EPS, gain=FIN_GAIN)
         torch.cuda.synchronize()
         assert _equal_bits(got + 0.0, want + 0.0), rows
