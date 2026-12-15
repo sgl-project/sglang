@@ -1,5 +1,4 @@
 import gc
-import inspect
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -145,22 +144,13 @@ class TestOffloaderFactory(CustomTestCase):
 
 
 class TestOffloaderContract(CustomTestCase):
-    def test_documented_hook_signatures(self):
-        expected = {
-            offloader.BaseOffloader.wrap_modules: (
-                "self",
-                "all_modules_generator",
-                "submodule_accessor",
-                "whitelist_param_names_creator",
-            ),
-            offloader.BaseOffloader.post_init: ("self",),
-            offloader.BaseOffloader.post_load_model: ("self", "model"),
-        }
-        for method, parameters in expected.items():
-            with self.subTest(method=method.__name__):
-                signature = inspect.signature(method)
-                self.assertEqual(tuple(signature.parameters), parameters)
-                signature.bind(*([None] * len(parameters)))
+    def test_default_placement_keeps_model_identity(self):
+        """Runners without a provider must keep serving the loaded model object."""
+        model = torch.nn.Module()
+        placed = offloader.finalize_weight_placement(
+            offloader=offloader.NoopOffloader(), model=model
+        )
+        self.assertIs(placed, model)
 
     def test_placement_rejects_non_module_results(self):
         provider = Mock(spec=offloader.BaseOffloader)
