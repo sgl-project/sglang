@@ -115,7 +115,7 @@ class LoopStat:
         self.ab_ctl_next = 0
         if self.ab_period:
             assert get_parallel().tp_size == 1, "SGLANG_TRTL16_AB_PHASE_S follows the host clock: TP 1 only"
-            self.fab = open(base + ".ab.csv", "a") if self.write else None
+            self.fab = open(self.f.name[:-4] + ".ab.csv", "a") if self.write else None
             if self.fab:
                 self.fab.write("unix_s,t_ms,fct,phase,arm,pinned\n")
         if os.environ.get("SGLANG_TRTL16_SYNC_DEBUG", "") == "1" and self.write:
