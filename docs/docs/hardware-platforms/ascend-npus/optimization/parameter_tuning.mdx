@@ -308,8 +308,9 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       Useful when a single admission is disproportionately expensive, as with speculative decoding plus a separate
       draft prefill pass.</td>
       <td><strong>Range.</strong> Up: fewer, larger admissions and fewer prefill/decode interleaves, at later TTFT for
-      the held requests. Down to `1`, which disables it. Capped by `--max-running-requests`,
-      and unsupported with pipeline parallelism. Unset, DFLASH speculative deployments auto-enable a formula — so
+      the held requests. Down to `1`, which disables it; so does a value at or above a DP rank's
+      running-request limit: its share of `--max-running-requests`, lowered by
+      `--max-running-requests-cap` (adjustable at runtime). It is unsupported with pipeline parallelism. Unset, DFLASH speculative deployments auto-enable a formula — so
       admission changes with no flag at all, and setting the flag is how you take control of it.</td>
       <td>— (DFLASH auto-enables it; not set in the published configurations)</td>
     </tr>

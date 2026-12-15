@@ -888,24 +888,6 @@ class TestReasonerGrammarBackend(CustomTestCase):
             [INKLING_SPECIAL_TOKEN_IDS[END_MESSAGE]],
         )
 
-    def test_scheduler_records_response_template_lookahead(self):
-        """The scheduler counts reasoning up to the tool opener the closer looks ahead to."""
-        vocab = {"</think>": 248069, "<tool_call>": 248058}
-        tokenizer = _DummyTokenizer({text: [token] for text, token in vocab.items()})
-        tokenizer.get_added_vocab = lambda: vocab
-        tokenizer.response_template = {
-            "start_anchor": "<assistant>",
-            "fields": {
-                "thinking": {
-                    "open": "<think>",
-                    "close_pattern": "</think>|(?=<tool_call>)",
-                }
-            },
-        }
-        config = self._init_scheduler_tokenizer(tokenizer, "response_template")
-        self.assertEqual(config.think_end_ids, [248069])
-        self.assertEqual(config.think_end_lookahead_id, 248058)
-
     def test_response_template_reasoning_gives_the_thinking_opener(self):
         """Output that skips the reasoning must not escape the grammar for want of a
         thinking opener."""

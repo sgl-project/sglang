@@ -162,6 +162,7 @@ from sglang.srt.utils import (
     normalize_serialized_named_tensor_payloads,
     numa_utils,
     set_ulimit,
+    warn_if_torch_cuda_untested,
 )
 from sglang.srt.utils.foundry_adapter import activate_foundry
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
@@ -1815,12 +1816,14 @@ class Engine(EngineScoreMixin, EngineBase):
         tensors: Union[Dict[str, torch.Tensor], List[SerializedTensorPayload]],
         config_dict: Dict,
         load_format: Optional[str] = None,
+        pinned: bool = False,
     ):
         serialized_named_tensors = self.serialize_tensors_per_rank(tensors, load_format)
         lora_req = LoadLoRAAdapterFromTensorsReqInput(
             lora_name=lora_name,
             config_dict=config_dict,
             serialized_named_tensors=serialized_named_tensors,
+            pinned=pinned,
             load_format=load_format,
         )
         return self.loop.run_until_complete(
@@ -2007,7 +2010,7 @@ def _set_envs_and_config(server_args: ServerArgs):
         ):
             assert_pkg_version(
                 "flashinfer_python",
-                "0.7.6.post1",
+                "0.7.7",
                 "Please uninstall the old version and "
                 "reinstall the latest version by following the instructions "
                 "at https://docs.flashinfer.ai/installation.html.",
@@ -2018,6 +2021,7 @@ def _set_envs_and_config(server_args: ServerArgs):
                 "0.4.12",
                 "Please reinstall the latest version with `pip install sglang-kernel --force-reinstall`",
             )
+            warn_if_torch_cuda_untested()
 
     # Signal handlers can only be registered from the main thread.
     if threading.current_thread() is threading.main_thread():

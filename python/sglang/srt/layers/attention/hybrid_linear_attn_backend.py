@@ -24,6 +24,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
 )
 from sglang.srt.layers.attention.linear.utils import (
+    request_scratch_rows,
     select_verify_intermediate_state_indices,
     verify_scratch_source_rows,
 )
@@ -731,7 +732,7 @@ class MambaAttnBackendBase(AttentionBackend):
         return (
             rows if need_rows else None,
             units,
-            units.clamp(min=0) if need_scratch else None,
+            request_scratch_rows(units, self._request_ids) if need_scratch else None,
         )
 
     def _init_request_source_lists(self, max_bs: int) -> None:
@@ -757,7 +758,8 @@ class MambaAttnBackendBase(AttentionBackend):
     ) -> tuple[Optional[torch.Tensor], ...]:
         """Refill a graph's static request rows, units and verify scratch rows in
         place. Padded rows: row 0, which no request holds; unit -1, which ring
-        kernels skip; scratch row 0, the sink."""
+        kernels skip; the request sub-pool's padding unit as scratch row
+        (`request_scratch_rows`)."""
         n = min(bs, int(req_pool_indices.shape[0]))
         rows = units = scratch_rows = None
         if self.request_rows_list:
@@ -774,7 +776,7 @@ class MambaAttnBackendBase(AttentionBackend):
                 units[bs - num_padding : bs].fill_(-1)
         if self.verify_scratch_rows_list:
             scratch_rows = self.verify_scratch_rows_list[bs - 1]
-            torch.clamp(units, min=0, out=scratch_rows)
+            request_scratch_rows(units, self._request_ids, out=scratch_rows)
         return rows, units, scratch_rows
 
     def _replayssm_track_flush_mask(
@@ -1963,11 +1965,15 @@ class HybridLinearAttnBackend(AttentionBackend):
 
         mamba_pool = self.linear_attn_backend.state_pool
         mamba_caches = mamba_pool.get_speculative_mamba2_params_all_layers()
+        by_request_unit = mamba_pool.verify_scratch_by_request_unit
         src_indices_raw = verify_scratch_source_rows(
-            by_request_unit=mamba_pool.verify_scratch_by_request_unit,
+            by_request_unit=by_request_unit,
             state_slots=state_slots,
             request_rows=req_pool_indices,
             num_requests=request_number,
+            request_ids=(
+                self.linear_attn_backend._request_ids if by_request_unit else None
+            ),
         )
         # PLE side states keep their own static scratch (refused under unified
         # memory).
