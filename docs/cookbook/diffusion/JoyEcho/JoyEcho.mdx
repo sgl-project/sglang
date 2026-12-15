@@ -6,11 +6,10 @@ metatags:
 modalities: [video, audio]
 use_cases: [video-generation]
 capabilities: [t2v]
+highlights: ["multi-shot", "minute-scale", "memory bank", "8-step"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video + audio", "multi-shot", "minute-scale", "memory bank", "8-step"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><span>multi-shot</span><span>minute-scale</span><span>memory bank</span><span>8-step</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/JoyAI/joyecho.jsx';
