@@ -21,6 +21,7 @@ from sglang.srt.arg_groups.choices import (
 )
 from sglang.srt.arg_groups.model_override_base import (
     ep_offset_joiner_of,
+    model_config_of,
     resolved_view,
     resolving_view,
 )
@@ -133,6 +134,10 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "hf_chat_template_name",
     "enable_custom_logit_processor",
     "enable_return_routed_experts",
+    # The Rust server drops the request fields these act on
+    # (`return_indexer_topk`, `multi_item_delimiter_indices`).
+    "enable_return_indexer_topk",
+    "enable_mis",
     "enable_lora",
     "lora_paths",
     "tokenizer_mode",
@@ -249,6 +254,62 @@ def validate_uocr_document_config(server_args: Any) -> None:
     UocrDocumentConfig.from_args(resolving_view(server_args))
 
 
+def validate_training_free_loop(server_args: Any) -> None:
+    """--training-free-loop: a valid config, for a model whose decoder stack
+    can loop, in a configuration the loop supports."""
+    from sglang.srt.layers.utils.looped_layers import loopable_call_contract
+    from sglang.srt.layers.utils.training_free_loop import (
+        check_loop_placement,
+        parse_loop_config,
+        unsupported_with,
+    )
+
+    cfg = resolving_view(server_args)
+    config = parse_loop_config(cfg.training_free_loop)
+    if config is None:
+        return
+    model_config = model_config_of(server_args)
+    loopable_call_contract(model_config.hf_config.architectures or [])
+    check_loop_placement(
+        config,
+        num_hidden_layers=model_config.num_hidden_layers,
+        pp_size=cfg.pp_size,
+    )
+    chunk = cfg.chunked_prefill_size
+    unsupported = unsupported_with(
+        config,
+        enabled=(
+            ("speculative decoding", cfg.speculative_algorithm is not None),
+            ("--enable-return-aux-hidden-states", cfg.enable_return_aux_hidden_states),
+            ("DP attention", attn_dp_enabled_of(cfg)),
+            ("PD disaggregation", cfg.disaggregation_mode != "null"),
+            ("--enable-two-batch-overlap", cfg.enable_two_batch_overlap),
+            ("--cpu-offload-gb", cfg.cpu_offload_gb > 0),
+            ("--offload-group-size", cfg.offload_group_size > 0),
+            (
+                "--enable-mixed-chunk",
+                cfg.enable_mixed_chunk and chunk is not None and chunk > 0,
+            ),
+            ("--enable-eplb", cfg.enable_eplb),
+            (
+                "--expert-distribution-recorder-mode",
+                cfg.expert_distribution_recorder_mode is not None,
+            ),
+            ("--enable-torch-compile", cfg.enable_torch_compile),
+            # Only the SGLang implementations build their stack with make_layers.
+            (
+                f"--model-impl {cfg.model_impl}",
+                cfg.model_impl not in ("auto", "sglang"),
+            ),
+        ),
+        layernorm_sp=cfg.enable_layernorm_sp,
+    )
+    if unsupported:
+        raise ValueError(
+            "--training-free-loop is not supported with " + ", ".join(unsupported)
+        )
+
+
 def check_pipeline_parallel_compat(cfg: Any) -> None:
     """Validate features used with pipeline parallelism."""
     assert cfg.disable_overlap_schedule, (
@@ -330,6 +391,15 @@ def check_server_args(server_args: Any):
         "pp_max_micro_batch_size must be a positive integer or None (for auto-compute). "
         f"Got: {cfg.pp_max_micro_batch_size}"
     )
+    if cfg.max_running_requests_cap is not None:
+        assert cfg.max_running_requests_cap >= 1, (
+            "max_running_requests_cap must be a positive integer or None. "
+            f"Got: {cfg.max_running_requests_cap}"
+        )
+        assert cfg.pp_size == 1, (
+            "max_running_requests_cap does not support pipeline parallelism; "
+            "use --pp-max-micro-batch-size instead."
+        )
 
     if cfg.device == "npu":
         from sglang.srt.hardware_backend.npu.compile_backend import (
@@ -467,8 +537,10 @@ def check_server_args(server_args: Any):
             "fcfs",
             "lof",
             "lpm",
+            "shortest-prefill-first",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof' or 'lpm'. '{cfg.schedule_policy}' is not supported."
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm' or 'shortest-prefill-first'. "
+            f"'{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
