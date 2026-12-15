@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
 
 from sglang.srt.managers.scheduler_components import dynamic_chunk_sizer as module
@@ -24,6 +25,8 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
         kv_capacity=65536,
         swa_capacity=None,
         fail_forward=False,
+        token_id_vocab_size=32000,
+        check_token_ids=False,
     ):
         prepared = []
         live = set()
@@ -32,13 +35,19 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
         )
         runner = SimpleNamespace(
             model_config=SimpleNamespace(
-                context_len=context, hidden_size=2, dtype=torch.float32
+                context_len=context,
+                hidden_size=2,
+                dtype=torch.float32,
+                token_id_vocab_size=token_id_vocab_size,
             ),
             get_pp_proxy_topk_size=lambda: None,
             get_pp_proxy_residual_num_blocks=lambda: None,
         )
 
         def make_req(**kwargs):
+            if check_token_ids:
+                self.assertGreaterEqual(min(kwargs["origin_input_ids"]), 0)
+                self.assertLess(max(kwargs["origin_input_ids"]), token_id_vocab_size)
             return SimpleNamespace(
                 rid=kwargs["rid"],
                 full_untruncated_fill_ids=kwargs["origin_input_ids"],
@@ -76,6 +85,9 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
         with (
             patch.object(
                 module, "get_parallel", return_value=SimpleNamespace(pp_rank=0)
+            ),
+            patch.object(
+                module.np.random, "randint", np.random.RandomState(17).randint
             ),
             patch.object(module, "Req", side_effect=make_req),
             patch.object(module.ScheduleBatch, "init_new", side_effect=make_batch),
@@ -151,6 +163,16 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
             swa_capacity=4096,
         )
         self.assertEqual(max(lengths), 4096)
+
+    def test_synthetic_ids_stay_inside_small_checkpoint_vocabulary(self):
+        self._profile(
+            context=1024,
+            mapping=1024,
+            prefill=1024,
+            base=128,
+            token_id_vocab_size=512,
+            check_token_ids=True,
+        )
 
     def test_forward_failure_releases_prepared_request(self):
         self._profile(
