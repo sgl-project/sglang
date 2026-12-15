@@ -2151,6 +2151,9 @@ class LogitsProcessor(nn.Module):
             logits_metadata.compute_dp_attention_metadata()
             local_hidden_states = hidden_states
             hidden_states = logits_metadata.gathered_buffer
+            # The multimem gather exchanges rows across DP ranks without
+            # dp_gather_replicate, which notes its own exchange.
+            note_dp_exchange_in_prefill_graph()
             if world_dp_gather_enabled() or not self._dp_row_gatherer.gather(
                 hidden_states,
                 local_hidden_states,
