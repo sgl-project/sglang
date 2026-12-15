@@ -434,6 +434,12 @@ def _resolve_inkling2_fields(
     return dict(image_token_id=IMAGE_TOKEN_ID)
 
 
+def _refuse_kimi_k3(*, processor: Any, hf_config: Any) -> None:
+    # KimiK3ImageProcessor also serves video; the Rust Kimi-K3 spec takes none.
+    logger.info("rust server: kimi_k3 video runs only on SGLang's Python processor")
+    return None
+
+
 def _resolve_muse_spark_fields(*, processor: Any, hf_config: Any) -> Dict[str, Any]:
     """The ids ``MuseSpark1xOmniMultimodalProcessor`` reads from its tokenizer
     and hands the scheduler."""
@@ -580,9 +586,7 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         model_types=frozenset(("kimi_k3", "kimi_k31")),
         # Its CPU path runs the checkpoint's processor, which resizes with PIL bicubic.
         image_processors={"KimiK3VisionProcessor": "pil"},
-        model_dir_resolver=lambda *, processor, hf_config: dict(
-            image_token_id=hf_config.media_placeholder_token_id
-        ),
+        model_dir_resolver=_refuse_kimi_k3,
         config_keys=frozenset(("media_placeholder_token_id",)),
     ),
     RustMmFamily(
