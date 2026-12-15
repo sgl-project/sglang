@@ -27,7 +27,8 @@ def _qwen4_short_conv_state_kernel(
     channel_mask = (token < num_tokens) & (channel < CHANNELS)
     state_mask = channel_mask & (state_col < STATE_LEN)
     state_index = tl.load(state_indices_ptr + token, mask=token < num_tokens, other=0)
-    state_base = state_index * CHANNELS * STATE_LEN
+    # int64: a slot times the slot stride can pass 2**31.
+    state_base = state_index.to(tl.int64) * CHANNELS * STATE_LEN
     state_offset = state_base + channel * STATE_LEN + state_col
     output_base = token * CHANNELS * (STATE_LEN + 1)
     output_offset = output_base + channel * (STATE_LEN + 1) + state_col
@@ -142,6 +143,8 @@ def _qwen4_varlen_conv_kernel(
     token_offset = tl.load(token_offsets_ptr + token, mask=token < num_tokens, other=0)
     seq_start = tl.load(query_start_loc_ptr + req, mask=token < num_tokens, other=0)
     state_index = tl.load(state_indices_ptr + req, mask=token < num_tokens, other=0)
+    # int64: a slot times the slot stride can pass 2**31.
+    state_base = state_index.to(tl.int64) * CHANNELS * STATE_LEN
     acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
     for weight_col in tl.static_range(0, KERNEL_SIZE):
         source_col = token_offset - (KERNEL_SIZE - 1 - weight_col) * DILATION
@@ -152,11 +155,7 @@ def _qwen4_varlen_conv_kernel(
             other=0.0,
         ).to(tl.float32)
         state_value = tl.load(
-            state_ptr
-            + state_index * CHANNELS * STATE_LEN
-            + channel * STATE_LEN
-            + STATE_LEN
-            + source_col,
+            state_ptr + state_base + channel * STATE_LEN + STATE_LEN + source_col,
             mask=mask & ~from_tokens,
             other=0.0,
         ).to(x_ptr.dtype.element_ty)
@@ -194,7 +193,8 @@ def _qwen4_varlen_state_writeback_kernel(
     state_index = tl.load(state_indices_ptr + req)
     seq_start = tl.load(query_start_loc_ptr + req)
     length = tl.load(query_start_loc_ptr + req + 1) - seq_start
-    state_base = state_index * CHANNELS * STATE_LEN
+    # int64: a slot times the slot stride can pass 2**31.
+    state_base = state_index.to(tl.int64) * CHANNELS * STATE_LEN
 
     # A row can shift by less than STATE_LEN, so every old value must be
     # materialized before this program starts overwriting the in-place slot.
@@ -224,7 +224,7 @@ def _qwen4_varlen_state_writeback_kernel(
     if HAS_TRACK:
         track_index = tl.load(track_indices_ptr + req)
         track_offset = tl.load(track_offsets_ptr + req)
-        track_base = track_index * CHANNELS * STATE_LEN
+        track_base = track_index.to(tl.int64) * CHANNELS * STATE_LEN
         for output_col in tl.static_range(0, STATE_LEN):
             source_col = track_offset - STATE_LEN + output_col
             old_col = STATE_LEN + source_col
@@ -420,7 +420,8 @@ def _qwen4_verify_conv_prepare_kernel(
 ):
     req = tl.program_id(0)
     offsets = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    slot = tl.load(indices_ptr + req * index_stride)
+    # int64: a slot times the slot stride can pass 2**31.
+    slot = tl.load(indices_ptr + req * index_stride).to(tl.int64)
     channel = offsets // (STATE_LEN + WIDTH)
     col = offsets % (STATE_LEN + WIDTH)
     mask = channel < CHANNELS

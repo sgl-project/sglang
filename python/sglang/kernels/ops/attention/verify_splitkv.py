@@ -36,6 +36,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.kvcache.paged_rows import rows_fit_int32
 from sglang.srt.utils import is_hip
 
 _MIN_BLOCK_KV = 32
@@ -142,6 +143,8 @@ def _verify_prefix_stage1(
     BLOCK_DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MIN_BLOCK_KV: tl.constexpr,
+    # `rows_fit_int32` for both caches: an int32 kv_indices stream stays 32-bit.
+    ROWS_I32: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -197,6 +200,9 @@ def _verify_prefix_stage1(
                 mask=n_mask,
                 other=0,
             )
+            if not ROWS_I32:
+                # int64: an int32 slot times a 32-bit stride can pass 2**31.
+                kv_loc = kv_loc.to(tl.int64)
             # K block: [D, BLOCK_N]
             offs_buf_k = kv_loc[None, :] * stride_buf_kbs + base_offs_k
             k = tl.load(
@@ -522,6 +528,7 @@ class VerifySplitKV:
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             BLOCK_N=self.block_n,
             MIN_BLOCK_KV=_MIN_BLOCK_KV,
+            ROWS_I32=rows_fit_int32(k_buffer, v_buffer),
             num_warps=self.num_warps,
             num_stages=1,
             **_AMD_LAUNCH_KWARGS,

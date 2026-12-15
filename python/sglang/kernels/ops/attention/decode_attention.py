@@ -349,11 +349,12 @@ def _fwd_kernel_stage1(
         q = tl.load(Q + off_q, mask=mask_d, other=0.0)
         for start_n in range(split_kv_start, split_kv_end, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
+            # int64: an int32 slot times a 32-bit stride can pass 2**31.
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + offs_n,
                 mask=offs_n < split_kv_end,
                 other=0,
-            )
+            ).to(tl.int64)
             # Page-aware KV address math. At PAGE_SIZE==1 (legacy
             # / non-shared / shared-at-ps=1), Triton specializes the
             # else-branch away and the SASS is byte-identical to today.
@@ -732,11 +733,12 @@ def _fwd_grouped_kernel_stage1(
                 )
             for start_n in tl.range(split_kv_start, split_kv_end, BLOCK_N):
                 offs_n = start_n + tl.arange(0, BLOCK_N)
+                # int64: an int32 slot times a 32-bit stride can pass 2**31.
                 kv_loc = tl.load(
                     kv_indices + cur_batch_kv_start_idx + offs_n,
                     mask=offs_n < split_kv_end,
                     other=0,
-                )
+                ).to(tl.int64)
                 # Page-aware KV address math (see _fwd_kernel_stage1).
                 if PAGE_SIZE == 1:
                     offs_buf_k = kv_loc[None, :] * stride_buf_kbs + base_offs_k
@@ -1814,11 +1816,12 @@ def _lean_attention_decode_kernel(
         for start_n in range(local_iter_ptr, local_iter_end_ptr, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
 
+            # int64: an int32 slot times a 32-bit stride can pass 2**31.
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + offs_n,
                 mask=offs_n < tok_end,
                 other=0,
-            )
+            ).to(tl.int64)
 
             # Load K transposed: [BLOCK_DMODEL, BLOCK_N] so qk = q @ k directly.
             # Page-aware KV address math (mirrors the standard grouped kernel): at

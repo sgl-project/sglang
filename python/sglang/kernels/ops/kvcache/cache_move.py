@@ -40,7 +40,8 @@ def set_kv_buffer_prefix_valid_tiled(
     mask_byte = byte_off < ROW_BYTES
     tl.multiple_of(byte_off, 16)
 
-    loc = tl.load(loc_2d_ptr + bid * block_size + row)
+    # int64: a page id times a page stride in bytes can pass 2**31.
+    loc = tl.load(loc_2d_ptr + bid * block_size + row).to(tl.int64)
     src_row = bid * block_size + row
 
     src_k_ptr = tl.cast(src_k_ptr, tl.pointer_type(tl.uint8))
@@ -120,7 +121,8 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     elem_off = tid * ELEMS_PER_TILE + tl.arange(0, ELEMS_PER_TILE)
     mask_elem = elem_off < ROW_ELEMS
 
-    loc = tl.load(loc_2d_ptr + bid * block_size + row)
+    # int64: a page id times a page stride can pass 2**31.
+    loc = tl.load(loc_2d_ptr + bid * block_size + row).to(tl.int64)
     src_row = bid * block_size + row
 
     # HND pages [pages, heads, PAGE, head]; PAGE == 1 is the slot-row layout.

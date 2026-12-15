@@ -144,6 +144,8 @@ def _draft_swa_stage1(
             offs_n = start_n + tl.arange(0, BLOCK_N)
             mask_n = offs_n < n_hi
             loc = tl.load(kv_indices + kv_start + offs_n, mask=mask_n, other=0)
+            # int64: an int32 slot times a 32-bit stride can pass 2**31.
+            loc = loc.to(tl.int64)
             k = tl.load(
                 K_Buffer
                 + loc[None, :] * stride_kbs

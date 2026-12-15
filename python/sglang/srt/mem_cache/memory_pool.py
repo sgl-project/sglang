@@ -6512,7 +6512,8 @@ def masked_set_kv_buffer_kernel(
     if not do_write:
         return
 
-    loc = tl.load(loc_ptr + pid)
+    # int64: an int32 slot times a row stride can pass 2**31.
+    loc = tl.load(loc_ptr + pid).to(tl.int64)
     total = H * D
     num_chunks = tl.cdiv(total, CHUNK)
 
