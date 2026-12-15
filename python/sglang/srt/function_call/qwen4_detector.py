@@ -2,7 +2,7 @@ import json
 import logging
 import re
 from functools import lru_cache
-from typing import Any, Collection, Literal, NamedTuple, Optional, Tuple, Union
+from typing import Any, Collection, List, Literal, NamedTuple, Optional, Tuple, Union
 
 from jsonschema import Draft202012Validator
 from referencing import Registry
@@ -814,6 +814,21 @@ def _call_tag(tool: Tool) -> Optional[TagFormat]:
     )
 
 
+def _single_token_id(tokenizer: Any, marker: str) -> Optional[int]:
+    convert_tokens_to_ids = getattr(tokenizer, "convert_tokens_to_ids", None)
+    convert_ids_to_tokens = getattr(tokenizer, "convert_ids_to_tokens", None)
+    if convert_tokens_to_ids is None or convert_ids_to_tokens is None:
+        return None
+    token_id = convert_tokens_to_ids(marker)
+    if (
+        isinstance(token_id, int)
+        and not isinstance(token_id, bool)
+        and convert_ids_to_tokens(token_id) == marker
+    ):
+        return token_id
+    return None
+
+
 class _CallScanner:
     """Splits generated text into content and ``<tool_call>`` blocks.
 
@@ -825,6 +840,7 @@ class _CallScanner:
         # Text not settled yet: a possible start of <tool_call>, of the
         # function line after it, or of a call's closing lines.
         self._held = ""
+        self._held_offset = 0
         # Pieces of the block being read; None outside a block.
         self._parts: Optional[list[str]] = None
         self._name_line: Optional[str] = None
@@ -849,20 +865,43 @@ class _CallScanner:
                 return size
         return 0
 
-    def feed(self, text: str) -> list[Union[str, _Block]]:
+    def feed(
+        self,
+        text: str,
+        *,
+        text_offset: int = 0,
+        open_offsets: Optional[set[int]] = None,
+        close_offsets: Optional[set[int]] = None,
+    ) -> list[Union[str, _Block]]:
         events: list[Union[str, _Block]] = []
+        data_offset = self._held_offset if self._held else text_offset
         data = self._held + text
         self._held = ""
+        self._held_offset = data_offset + len(data)
         pos = 0
         while True:
             if self._parts is None:
                 open_pos = data.find(TOOL_CALL_OPEN, pos)
                 if open_pos < 0:
-                    end = len(data) - self._partial_open_len(data, pos)
+                    partial_len = (
+                        0
+                        if open_offsets is not None
+                        else self._partial_open_len(data, pos)
+                    )
+                    end = len(data) - partial_len
                     if end > pos:
                         events.append(data[pos:end])
                     self._held = data[end:]
+                    self._held_offset = data_offset + end
                     return events
+                if open_offsets is not None and (
+                    data_offset + open_pos not in open_offsets
+                ):
+                    # Spelled with ordinary BPE tokens rather than the control token.
+                    tag_end = open_pos + len(TOOL_CALL_OPEN)
+                    events.append(data[pos:tag_end])
+                    pos = tag_end
+                    continue
                 if open_pos > pos:
                     events.append(data[pos:open_pos])
                 name_start = self._function_name_start(
@@ -870,6 +909,7 @@ class _CallScanner:
                 )
                 if name_start is None:
                     self._held = data[open_pos:]
+                    self._held_offset = data_offset + open_pos
                     return events
                 if name_start < 0:
                     # Not followed by a function line: the tag is ordinary text.
@@ -888,12 +928,24 @@ class _CallScanner:
                 self._name_line = "".join(self._parts)
                 self._parts = []
                 pos = newline + 1
-            call_end = _CALL_END_RE.search(data, pos)
+            search_pos = pos
+            call_end = None
+            while True:
+                match = _CALL_END_RE.search(data, search_pos)
+                if match is None:
+                    break
+                close_pos = match.end() - len(TOOL_CALL_CLOSE)
+                if close_offsets is None or (data_offset + close_pos in close_offsets):
+                    call_end = match
+                    break
+                # Quoted </function>\n</tool_call> inside a parameter value.
+                search_pos = match.end()
             if call_end is None:
                 # The end of the body may be the start of the closing lines.
-                settled = max(pos, len(data) - _CALL_END_OVERLAP)
+                settled = max(search_pos, len(data) - _CALL_END_OVERLAP)
                 self._parts.append(data[pos:settled])
                 self._held = data[settled:]
+                self._held_offset = data_offset + settled
                 return events
             self._parts.append(data[pos : call_end.start()])
             events.append(_Block(self._name_line, "".join(self._parts)))
@@ -934,7 +986,7 @@ class Qwen4Detector(BaseFormatDetector):
     when the model ended the turn itself, and keeps ``length`` otherwise.
     """
 
-    def __init__(self):
+    def __init__(self, tokenizer: Optional[Any] = None):
         super().__init__()
         self.bot_token = TOOL_CALL_OPEN
         self.eot_token = TOOL_CALL_CLOSE
@@ -945,12 +997,161 @@ class Qwen4Detector(BaseFormatDetector):
         # Text after a block is dropped while it is only whitespace.
         self._after_block = False
         self._held_space: list[str] = []
+        self._tokenizer = tokenizer
+        self._open_token_id = (
+            _single_token_id(tokenizer, TOOL_CALL_OPEN)
+            if tokenizer is not None
+            else None
+        )
+        self._close_token_id = (
+            _single_token_id(tokenizer, TOOL_CALL_CLOSE)
+            if tokenizer is not None
+            else None
+        )
+        self._has_observed_ids = False
+        self._pending_ids: list[int] = []
+        self._carry_ids: list[int] = []
+        self._carry_emitted = 0
+        self._decoded_buf = ""
+        self._decoded_base = 0
+        self._open_offsets: set[int] = set()
+        self._close_offsets: set[int] = set()
+        self._aligned = False
+        self._token_id_gating_disabled = False
+
+    def observe_output_ids(self, token_ids: Optional[List[int]]) -> None:
+        if token_ids:
+            self._has_observed_ids = True
+            self._pending_ids.extend(token_ids)
+
+    def _use_token_ids(self) -> bool:
+        return (
+            self._open_token_id is not None
+            and self._has_observed_ids
+            and not self._token_id_gating_disabled
+        )
+
+    def _decode_ids(self, token_ids: list[int]) -> str:
+        if not token_ids or self._tokenizer is None:
+            return ""
+        try:
+            return self._tokenizer.decode(
+                token_ids,
+                skip_special_tokens=False,
+                spaces_between_special_tokens=False,
+            )
+        except TypeError:
+            return self._tokenizer.decode(
+                token_ids,
+                skip_special_tokens=False,
+            )
+
+    def _flush_carry(self) -> None:
+        if not self._carry_ids:
+            return
+        decoded = self._decode_ids(self._carry_ids)
+        new_part = decoded[self._carry_emitted :]
+        if new_part:
+            self._decoded_buf += new_part
+        self._carry_ids = []
+        self._carry_emitted = 0
+
+    def _consume_pending_ids(self) -> None:
+        if not self._pending_ids:
+            return
+        ids = self._pending_ids
+        self._pending_ids = []
+        span: list[int] = []
+
+        def flush_span(*, allow_carry: bool) -> None:
+            if not span and not self._carry_ids:
+                return
+            combined = [*self._carry_ids, *span]
+            span.clear()
+            decoded = self._decode_ids(combined)
+            new_part = decoded[self._carry_emitted :]
+            if allow_carry and new_part.endswith("\ufffd"):
+                ready = new_part.rstrip("\ufffd")
+                if ready:
+                    self._decoded_buf += ready
+                self._carry_ids = combined
+                self._carry_emitted += len(ready)
+            else:
+                if new_part:
+                    self._decoded_buf += new_part
+                self._carry_ids = []
+                self._carry_emitted = 0
+
+        for tid in ids:
+            if tid == self._open_token_id:
+                flush_span(allow_carry=False)
+                self._open_offsets.add(self._decoded_base + len(self._decoded_buf))
+                self._decoded_buf += TOOL_CALL_OPEN
+            elif self._close_token_id is not None and tid == self._close_token_id:
+                flush_span(allow_carry=False)
+                self._close_offsets.add(self._decoded_base + len(self._decoded_buf))
+                self._decoded_buf += TOOL_CALL_CLOSE
+            else:
+                span.append(tid)
+        flush_span(allow_carry=True)
+
+    def _align_text(
+        self, new_text: str
+    ) -> tuple[int, Optional[set[int]], Optional[set[int]]]:
+        """Map ``new_text`` to global decoded character offsets, or fall back to
+        string matching if token-decoded text and ``new_text`` diverge."""
+        self._consume_pending_ids()
+        if not new_text:
+            return (
+                self._decoded_base,
+                self._open_offsets,
+                self._close_offsets if self._close_token_id is not None else None,
+            )
+        if not self._aligned:
+            if not self._decoded_buf.endswith(new_text) and self._carry_ids:
+                self._flush_carry()
+            if self._decoded_buf.endswith(new_text):
+                shift = len(self._decoded_buf) - len(new_text)
+                text_offset = self._decoded_base + shift
+                self._decoded_base += len(self._decoded_buf)
+                self._decoded_buf = ""
+                self._aligned = True
+                if shift:
+                    self._open_offsets = {
+                        off for off in self._open_offsets if off >= text_offset
+                    }
+                    self._close_offsets = {
+                        off for off in self._close_offsets if off >= text_offset
+                    }
+                return (
+                    text_offset,
+                    self._open_offsets,
+                    self._close_offsets if self._close_token_id is not None else None,
+                )
+        else:
+            if not self._decoded_buf.startswith(new_text) and self._carry_ids:
+                self._flush_carry()
+            if self._decoded_buf.startswith(new_text):
+                text_offset = self._decoded_base
+                self._decoded_buf = self._decoded_buf[len(new_text) :]
+                self._decoded_base += len(new_text)
+                return (
+                    text_offset,
+                    self._open_offsets,
+                    self._close_offsets if self._close_token_id is not None else None,
+                )
+        self._token_id_gating_disabled = True
+        return 0, None, None
 
     def has_tool_call(self, text: str) -> bool:
         return TOOL_CALL_OPEN in text
 
     def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
-        stream = type(self)()
+        stream = type(self)(tokenizer=self._tokenizer)
+        if self._has_observed_ids:
+            stream.observe_output_ids(self._pending_ids)
+            self._pending_ids = []
+            self._has_observed_ids = False
         results = [*stream.parse_streaming_segments(text, tools), stream.finish(tools)]
         self.parse_error = stream.parse_error
         self.incomplete_tool_call_indices = stream.incomplete_tool_call_indices
@@ -1026,7 +1227,19 @@ class Qwen4Detector(BaseFormatDetector):
     def parse_streaming_segments(
         self, new_text: str, tools: list[Tool]
     ) -> list[StreamingParseResult]:
-        return self._results(self._scanner.feed(new_text), tools)
+        if self._use_token_ids():
+            text_offset, open_offsets, close_offsets = self._align_text(new_text)
+        else:
+            text_offset, open_offsets, close_offsets = 0, None, None
+        return self._results(
+            self._scanner.feed(
+                new_text,
+                text_offset=text_offset,
+                open_offsets=open_offsets,
+                close_offsets=close_offsets,
+            ),
+            tools,
+        )
 
     def parse_streaming_increment(
         self, new_text: str, tools: list[Tool]

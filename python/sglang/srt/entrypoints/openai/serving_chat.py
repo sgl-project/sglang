@@ -3725,6 +3725,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             request._response_parser_grammar_start,
                         ),
                         stop_token_ids=request.stop_token_ids,
+                        output_ids=ret_item.get("output_ids"),
                     )
                 except ToolCallParseError as e:
                     logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
@@ -3948,6 +3949,7 @@ class OpenAIServingChat(OpenAIServingBase):
         response_parser_prefix: str = "",
         constrained: bool = False,
         stop_token_ids: Sequence[int] | None = None,
+        output_ids: Sequence[int] | None = None,
     ) -> ToolCallProcessingResult:
         """Process tool calls in the response"""
 
@@ -3969,7 +3971,9 @@ class OpenAIServingChat(OpenAIServingBase):
             should_try_parser = not is_required or detector_owns_format
             if should_try_parser and parser.has_tool_call(text):
                 try:
-                    text, call_info_list = parser.parse_non_stream(text)
+                    text, call_info_list = parser.parse_non_stream(
+                        text, output_ids=output_ids
+                    )
                     parser.raise_for_unparsed_call(
                         finish_reason, stop_token_ids=stop_token_ids
                     )
@@ -4509,6 +4513,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 results.append(parser.finish(effective_tools))
             segments = [(result.normal_text, result.calls) for result in results]
         else:
+            parser.observe_stream_output_ids(
+                content.get("output_ids"),
+                cumulative=not get_serving().incremental_streaming_output,
+            )
             segments = parser.parse_stream_segments(
                 delta,
                 finished=flush,
