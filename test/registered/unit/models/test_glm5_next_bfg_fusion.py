@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn.functional as F
@@ -422,6 +422,108 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
                     check_ipc_quant_support(
                         "fp8", {"weight_block_size": [128, 128]}, where=where
                     )
+
+
+class TestKdaCpInputTransport(CustomTestCase):
+    def test_projection_and_bf16_fallback_preserve_cp_rows(self):
+        """A compute-owned gather must restore padding exactly once on return."""
+        from sglang.srt.layers.cp import interleave
+
+        gathered = torch.arange(32, dtype=torch.float32).view(8, 4)
+        shard = gathered[:2].clone()
+        metadata = interleave.InterleaveContextParallelMetadata(total_seq_lens=7)
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(
+                is_idle=lambda: False,
+                is_decode=lambda: False,
+                is_context_parallel_extend=lambda: True,
+            ),
+            logical_forward_mode=SimpleNamespace(is_decode=lambda: False),
+            attn_cp_metadata=metadata,
+        )
+
+        def fused(hidden, batch, projected_states=None):
+            projected = hidden + 5 if projected_states is None else projected_states
+            return (
+                projected[:, :2],
+                projected[:, :1],
+                projected[:, :1],
+                projected[:, :2],
+            )
+
+        attention = SimpleNamespace(
+            do_fuse_qkvbfg=True,
+            kda_cp_async_input_gather=True,
+            kda_cp_async_projection_weight=MagicMock(),
+            fused_qkvbfg_a_proj=object(),
+            forward_qkvbfg_fused=fused,
+            head_dim=2,
+            attn=lambda batch, mixed_qkv, **kw: mixed_qkv.view(1, -1, 1, 2),
+            o_norm=lambda hidden, gate: hidden,
+            o_proj=lambda hidden: (hidden * 3, None),
+        )
+        with (
+            patch.object(
+                glm5_next,
+                "kda_cp_async_tp_enabled",
+                side_effect=AssertionError(
+                    "forward must use construction-time ownership"
+                ),
+            ),
+            get_parallel().override(
+                tp_size=4,
+                attn_tp_size=1,
+                attn_dp_size=1,
+                attn_cp_size=4,
+                enable_prefill_cp=True,
+                enable_cp_tp_group_sharing=True,
+                cp_strategy="interleave",
+            ),
+            envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(
+                ",".join(KDA_FP8_INPUT_MODULES)
+            ),
+        ):
+            for rows in (7, 8):
+                metadata.graph_num_tokens = rows if rows == 8 else None
+                ordered = gathered.view(4, 2, 4).transpose(0, 1).reshape(8, 4)[:rows]
+                padded = torch.zeros(8, 2)
+                padded[:rows] = (ordered[:, :2] + 5) * 3
+                expected = padded.view(2, 4, 2).transpose(0, 1).reshape(8, 2)
+                for path in ("fallback", "async_bf16", "fp8"):
+                    async_bf16 = path == "async_bf16"
+                    attention.kda_cp_async_projection_weight.return_value = (
+                        object() if async_bf16 else None
+                    )
+                    with (
+                        self.subTest(rows=rows, path=path),
+                        patch.object(
+                            glm5_next,
+                            "try_kda_cp_async_projection",
+                            return_value=gathered + 5,
+                        ) as async_projection,
+                        patch.object(
+                            glm5_next,
+                            "_try_kda_cp_fp8_projection",
+                            return_value=ordered + 5 if path == "fp8" else None,
+                        ),
+                        patch.object(
+                            interleave,
+                            "attn_cp_interleave_gather",
+                            return_value=gathered,
+                        ) as gather,
+                        patch.object(
+                            interleave,
+                            "cp_interleave_to_sequence_order",
+                            wraps=interleave.cp_interleave_to_sequence_order,
+                        ) as reorder,
+                    ):
+                        actual = glm5_next.Glm5NextLinearAttention.forward(
+                            attention, shard, batch
+                        )
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    self.assertEqual(async_projection.call_count, int(async_bf16))
+                    self.assertEqual(gather.call_count, int(path == "fallback"))
+                    self.assertEqual(reorder.call_count, int(path != "fp8"))
 
 
 if __name__ == "__main__":

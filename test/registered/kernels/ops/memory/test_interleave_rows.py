@@ -110,5 +110,32 @@ def test_offsets_past_int32(to_rank_major):
     assert not out[~live].any()
 
 
+@pytest.mark.skipif(
+    torch.version.cuda is None or not torch.cuda.is_available(),
+    reason="Requires an NVIDIA CUDA GPU",
+)
+@pytest.mark.parametrize("cp_size", [2, 4])
+@pytest.mark.parametrize("tokens", [0, 7, 1025])
+@pytest.mark.parametrize("width", [516, 4096])
+def test_fp8_rows_and_scales_stay_paired(cp_size, tokens, width):
+    from sglang.kernels.ops.memory.interleave_rows_fp8 import interleave_rows_fp8
+
+    rows = _padded_rows(tokens, cp_size)
+    q = torch.randn(rows, width, device="cuda").to(torch.float8_e4m3fn)
+    scale = torch.arange(rows, device="cuda", dtype=torch.float32).view(-1, 1)
+    # Check both eager trimming and Graph-sized physical padding. The latter
+    # must preserve the padding's values rather than zeroing them.
+    for output_rows in sorted({tokens, rows}):
+        actual_q, actual_scale = interleave_rows_fp8(q, scale, cp_size, output_rows)
+        expected_q = _to_sequence_ref(q.view(torch.uint8), cp_size, output_rows)
+        assert torch.equal(actual_q.view(torch.uint8), expected_q)
+        torch.testing.assert_close(
+            actual_scale,
+            _to_sequence_ref(scale, cp_size, output_rows),
+            rtol=0,
+            atol=0,
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
