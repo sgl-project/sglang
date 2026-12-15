@@ -1168,6 +1168,7 @@ def test_pipeline_auto_uses_supported_encoder_offload(
         "is_cuda": True,
         "get_device_total_memory": 80 * 1024**3,
         "get_available_gpu_memory": available_gib,
+        "get_available_gpu_memory_without_context": available_gib,
         "enable_dit_layerwise_offload_by_default": True,
     }.items():
         monkeypatch.setattr(

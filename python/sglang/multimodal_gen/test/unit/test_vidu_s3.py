@@ -266,6 +266,38 @@ def test_text_encoder_placement_reads_the_workers_gpus(tmp_path, performance_mod
         assert args.residency_mode("text_encoder") == "resident"
 
 
+@pytest.mark.parametrize("performance_mode", ["auto", "memory"])
+@pytest.mark.parametrize("num_gpus", [1, 2])
+def test_placement_reads_free_memory_without_a_cuda_context(
+    tmp_path, performance_mode, num_gpus
+):
+    """The launcher never asks torch for free memory: that creates a CUDA context
+    which stays on every GPU for the server's lifetime."""
+    from unittest.mock import patch
+
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    with mock_cuda_platform(memory_gb=96, available_memory_gb=94):
+        with patch.object(
+            current_platform,
+            "get_available_gpu_memory",
+            side_effect=AssertionError("the launcher created a CUDA context"),
+        ):
+            ServerArgs.from_dict(
+                dict(
+                    model_path=str(tmp_path),
+                    model_variant="editing-mini",
+                    num_gpus=num_gpus,
+                    performance_mode=performance_mode,
+                )
+            )
+
+
 @pytest.mark.parametrize("variant", ["editing-mini", "avatar-mini"])
 @pytest.mark.parametrize("num_gpus", [1, 2, 3, 4])
 def test_mini_gpu_counts(variant, num_gpus):
