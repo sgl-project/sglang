@@ -2528,6 +2528,59 @@ class TestPrefillAdder(CustomTestCase):
                     never_fits,
                 )
 
+    def test_hicache_defers_before_load_if_replay_can_fill_the_chunk(self):
+        override = get_context().override_server_args(
+            enable_encoder_swa_bounded_replay=True
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        adder = self._create_delayer_adder(
+            available_tokens=100_000, delayer=None, page_size=64, rem_chunk_tokens=128
+        )
+        req = self._create_host_hit_req(host_hit=64, tail=960)
+        self.mock_tree_cache.init_load_back.return_value = (128, object())
+
+        self.assertEqual(_add_req(adder, req), AddReqResult.OTHER)
+        self.mock_tree_cache.init_load_back.assert_not_called()
+        self.assertEqual(adder.can_run_list, [])
+        self.assertEqual(adder.rem_chunk_tokens, 128)
+
+    def test_hicache_extra_loaded_full_clamps_extend_within_chunk_budget(self):
+        override = get_context().override_server_args(
+            enable_encoder_swa_bounded_replay=True
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.mock_tree_cache.load_back_is_cache_owned.return_value = False
+        # The promised 64 rows become 128 on load-back. Replay and
+        # the new extend must share the original chunk budget.
+        for exact, budget, expected in (
+            (False, 512, 384),
+            (True, 512, 384),
+            (False, 550, 384),
+            (True, 550, 416),
+        ):
+            with self.subTest(exact_chunk_fill=exact, budget=budget):
+                adder = self._create_delayer_adder(
+                    available_tokens=100_000,
+                    delayer=None,
+                    page_size=64,
+                    rem_chunk_tokens=budget,
+                )
+                adder.cuts = PrefillCuts(page_size=64, exact_fill=exact)
+                req = self._create_host_hit_req(host_hit=64, tail=960)
+                self.mock_tree_cache.init_load_back.return_value = (128, object())
+
+                adder.add_one_req(
+                    req,
+                    has_chunked_req=False,
+                    truncation_align_size=16 if exact else None,
+                )
+                self.assertEqual(adder.can_run_list, [req])
+                self.assertIs(adder.new_chunked_req, req)
+                self.assertEqual((req.prefix_len, req.extend_len), (128, expected))
+                self.assertEqual(adder.rem_chunk_tokens, budget - expected - 128)
+
 
 if __name__ == "__main__":
     unittest.main()

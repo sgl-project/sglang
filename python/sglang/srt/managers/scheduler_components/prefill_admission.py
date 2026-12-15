@@ -1049,6 +1049,23 @@ class PrefillAdder:
                 if not self.mm_patches_fit(req, admission.prefix_len, end):
                     return _REJECTED[AddReqResult.OTHER]
 
+            # Once H2D is queued we cannot defer the request. A chunked
+            # host hit needs room for a legal cut even if extra FULL pages
+            # grow its replay window to the maximum for this prompt.
+            if (
+                admission.is_chunked
+                and self.has_chunk_budget
+                and req.needs_host_load_back()
+            ):
+                max_replay = prefill_replay_len(req, len(req.full_untruncated_fill_ids))
+                if max_replay > admission.replay_len and not self.cuts.first_length(
+                    req,
+                    prefix_len=admission.prefix_len,
+                    limit=self.rem_chunk_tokens - max_replay,
+                    alignment=truncation_align_size,
+                ):
+                    return _REJECTED[AddReqResult.OTHER]
+
             # A rejected candidate must not report prefillable or queue H2D.
             if (self.prefill_delayer_single_pass is not None) and (
                 not self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
@@ -1129,11 +1146,26 @@ class PrefillAdder:
                     # A load can expose resident FULL behind host-only aux state; its
                     # H2D is queued, so keep the approved budget and shrink the work.
                     prefix_len = req.prefix_len + req.host_loaded_length
+                    replay_len = prefill_replay_len(req, prefix_len)
                     extend_len = admission.extend_len
                     if block is None:
                         extend_len = min(
                             extend_len, len(req.full_untruncated_fill_ids) - prefix_len
                         )
+                        if (
+                            admission.is_chunked
+                            and self.has_chunk_budget
+                            and replay_len > admission.replay_len
+                        ):
+                            # Reapply the original page and alignment rules
+                            # with the actual replay charge, never growing KV.
+                            cut = self.cuts.first_length(
+                                req,
+                                prefix_len=prefix_len,
+                                limit=self.rem_chunk_tokens - replay_len,
+                                alignment=truncation_align_size,
+                            )
+                            extend_len = min(extend_len, cut)
                     is_chunked = admission.is_chunked and (
                         prefix_len + extend_len < len(req.full_untruncated_fill_ids)
                     )
@@ -1148,7 +1180,7 @@ class PrefillAdder:
                         extend_len=extend_len,
                         max_new_tokens=max_new_tokens,
                         is_chunked=is_chunked,
-                        replay_len=prefill_replay_len(req, prefix_len),
+                        replay_len=replay_len,
                     )
                 elif req.host_loaded_length < promised_host_hit:
                     # No FULL was loaded; recomputation may no longer fit.
