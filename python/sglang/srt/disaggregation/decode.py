@@ -912,6 +912,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             is_retracted = False
             is_rebootstrap = True
 
+        if is_rebootstrap and getattr(req, "prompt_ids_elided", False):
+            message = f"Request {req.rid} cannot be recomputed: decode elided its prompt ids"
+            logger.error(message)
+            prepare_abort(req, message, status_code=HTTPStatus.SERVICE_UNAVAILABLE)
+            self.scheduler.output_streamer.stream_output([req], req.return_logprob)
+            return
+
         if self._check_if_req_exceed_kv_capacity(req):
             return
 

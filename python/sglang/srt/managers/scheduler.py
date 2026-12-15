@@ -3244,7 +3244,9 @@ class Scheduler(
         self, recv_req: TokenizedGenerateReqInput, *args, **kwargs
     ) -> Req:
         """Extension point for request-local state, including session requests."""
-        return Req(*args, **kwargs)
+        req = Req(*args, **kwargs)
+        req.prompt_ids_elided = recv_req.prompt_ids_elided
+        return req
 
     def handle_generate_request(
         self,

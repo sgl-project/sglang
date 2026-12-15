@@ -1185,6 +1185,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Set by the decode DP controller when it bound the rank on the prefill's
     # readiness message (managers/q38_rank_bind.py); a defaulted tail field.
     q38_rb_ready: bool = False
+    # Decode got zeros for all but the last prompt ids, so it must never recompute
+    # them; a defaulted tail field.
+    prompt_ids_elided: bool = False
 
     def wrap_pickle_fields(self):
         self.time_stats = wrap_as_pickle(self.time_stats)

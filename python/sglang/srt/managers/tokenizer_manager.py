@@ -119,6 +119,7 @@ from sglang.srt.managers.mm_utils import wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.managers.schedule_batch import (
+    INIT_INCREMENTAL_DETOKENIZATION_OFFSET,
     MultimodalDataItem,
     get_request_return_hidden_states_mode,
 )
@@ -601,6 +602,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_path = get_model().model_path
         self.served_model_name = get_serving().served_model_name
         self.model_config = model_config_class.from_server_args(server_args)
+        # A PD decode server with no prefix cache reads only the prompt length, so
+        # the prompt is sent as zeros plus its last few ids (incremental detok).
+        self._elide_prompt_ids = (
+            get_disagg().disaggregation_mode == "decode"
+            and get_memory().disable_radix_cache
+            and not get_disagg().disaggregation_decode_enable_radix_cache
+            and not get_disagg().disaggregation_decode_enable_offload_kvcache
+            and get_memory().radix_cache_backend is None
+            and not get_memory().enable_hisparse
+            and not get_memory().enable_session_radix_cache
+            and not get_exec().features.enable_watermark
+            and not get_exec().features.enable_encoder_swa_bounded_replay
+            and get_observability().kv_canary == "none"
+            and get_spec().speculative_algorithm != "NGRAM"
+            and not self.model_config.use_engram
+            and not self.model_config.use_ngram_embedding
+        )
+        logger.info(f"Decode prompt-id elision: {self._elide_prompt_ids}")
         self.is_generation = self.model_config.is_generation
         self.context_len = self.model_config.context_len
         self.image_token_id = self.model_config.image_token_id
@@ -1547,9 +1566,30 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         token_type_ids: Optional[List[int]] = None,
     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
         """Create a tokenized request object from common parameters."""
-        input_ids_arr: Optional[array[int]] = (
-            array("q", input_ids) if input_ids is not None else None
+        prompt_ids_elided = (
+            self._elide_prompt_ids
+            and isinstance(obj, GenerateReqInput)
+            and input_ids is not None
+            and input_embeds is None
+            and mm_inputs is None
+            and not obj.contains_mm_input()
+            and obj.session_params is None
+            and not obj.return_prompt_token_ids
+            and obj.custom_logit_processor is None
+            and not any(
+                obj.sampling_params.get(k) is not None
+                for k in ("json_schema", "regex", "ebnf", "structural_tag")
+            )
         )
+        if prompt_ids_elided:
+            n = len(input_ids)
+            tail = min(n, INIT_INCREMENTAL_DETOKENIZATION_OFFSET)
+            input_ids_arr = array("q", [0]) * (n - tail)
+            input_ids_arr.extend(input_ids[n - tail :])
+        else:
+            input_ids_arr: Optional[array[int]] = (
+                array("q", input_ids) if input_ids is not None else None
+            )
         # Parse sampling parameters
         # Note: if there are preferred sampling params, we use them if they are not
         # explicitly passed in sampling_params
@@ -1637,6 +1677,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 multi_item_delimiter_indices=obj.multi_item_delimiter_indices,
                 token_indices_to_pool=obj.token_indices_to_pool,
                 encoder_urls=obj.encoder_urls,
+                prompt_ids_elided=prompt_ids_elided,
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
