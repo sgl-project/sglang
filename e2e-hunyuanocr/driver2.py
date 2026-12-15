@@ -289,8 +289,12 @@ def post_chat(body, timeout=1800):
     if resp.status_code != 200:
         record["error"] = resp.text[:500]
         return record
-    answer = resp.json()
-    choice = answer["choices"][0]
+    try:
+        answer = resp.json()
+        choice = answer["choices"][0]
+        choice["message"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return dict(record, status=None, error="unreadable answer: " + resp.text[:300])
     usage = answer.get("usage") or {}
     details = usage.get("prompt_tokens_details") or {}
     record.update(
@@ -893,6 +897,15 @@ def probe_round():
     return out
 
 
+def attempt(record, key, fn):
+    """A side check that fails must not cost the benchmark run after it."""
+    try:
+        record[key] = fn()
+    except Exception:
+        record[f"{key}_error"] = traceback.format_exc()
+        say(f"{key} failed:\n{record[f'{key}_error']}")
+
+
 def sglang_step(name, layout, full):
     """One sglang server: timed rounds and checks when `full`, then the benchmark run."""
     data = pages()
@@ -904,37 +917,40 @@ def sglang_step(name, layout, full):
         record["engine"] = engine.record
         save_step(f"{name}.partial", record)
 
+    def bench(n):
+        return bench_body(image_dir / n)
+
+    def batching():
+        # The same pages again, batched, and now with their prefix in the cache.
+        again = run_round("set A again at c=32", data["sets"]["A"], 32, bench)
+        out = compare_texts(again["pages"], record["speed"]["1"]["pages"])
+        out["stats"] = again["stats"]
+        say(f"  batching: {out['same_text']}/{out['compared']} same text")
+        return out
+
     try:
         if not engine.start():
             return record
         record["server_info"] = sglang_info(engine)
         if full:
             wait_scorers("the timed rounds")
-            record["speed"] = speed_rounds(image_dir, data["sets"])
+            attempt(record, "speed", lambda: speed_rounds(image_dir, data["sets"]))
             checkpoint()
-            # The same pages again, batched, and now with their prefix in the cache.
-            again = run_round(
-                "set A again at c=32",
-                data["sets"]["A"],
-                32,
-                lambda n: bench_body(image_dir / n),
+            attempt(record, "batching", batching)
+            attempt(
+                record,
+                "largest",
+                lambda: run_round("largest pages", data["sets"]["largest"], 1, bench),
             )
-            record["batching"] = compare_texts(
-                again["pages"], record["speed"]["1"]["pages"]
+            attempt(record, "probe", probe_round)
+            attempt(
+                record,
+                "pages16_penalty",
+                lambda: pages16_round("16 pages, penalty 1.08", PENALTY),
             )
-            record["batching"]["stats"] = again["stats"]
-            say(
-                f"  batching: {record['batching']['same_text']}/{record['batching']['compared']} same text"
-            )
-            record["largest"] = run_round(
-                "largest pages",
-                data["sets"]["largest"],
-                1,
-                lambda n: bench_body(image_dir / n),
-            )
-            record["probe"] = probe_round()
-            record["pages16_penalty"] = pages16_round("16 pages, penalty 1.08", PENALTY)
-        record["pages16_none"] = pages16_round("16 pages, no penalty", 1.0)
+        attempt(
+            record, "pages16_none", lambda: pages16_round("16 pages, no penalty", 1.0)
+        )
         checkpoint()
         record["full_run"] = official_run(name)
         record["alive_at_end"] = engine.alive()
@@ -1223,10 +1239,14 @@ def vllm_step(version):
             return record
         record["models"] = engine.get_json("/v1/models")
         wait_scorers("the timed rounds")
-        record["speed"] = speed_rounds(Path(data["image_dir"]), data["sets"])
+        attempt(
+            record, "speed", lambda: speed_rounds(Path(data["image_dir"]), data["sets"])
+        )
         record["engine"] = engine.record
         save_step(f"{name}.partial", record)
-        record["pages16_none"] = pages16_round("16 pages, no penalty", 1.0)
+        attempt(
+            record, "pages16_none", lambda: pages16_round("16 pages, no penalty", 1.0)
+        )
         record["full_run"] = official_run(name)
         record["alive_at_end"] = engine.alive()
         start_scorer(name)
@@ -1541,6 +1561,9 @@ def _write_summary():
             lines.append(f"- {name}: {record['step_error'][-700:]}")
         if record.get("error"):
             lines.append(f"- {name}: {record['error'][-700:]}")
+        for key, value in record.items():
+            if key.endswith("_error") and key != "step_error":
+                lines.append(f"- {name}, {key}: {str(value)[-500:]}")
         if engine and not engine.get("ready"):
             lines.append(
                 f"- {name}: server did not start: {engine.get('launch_error')}"
