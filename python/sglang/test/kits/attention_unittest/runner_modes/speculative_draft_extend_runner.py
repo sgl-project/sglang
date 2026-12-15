@@ -15,6 +15,7 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
+    DraftExtendLogitsOutput,
     EAGLEDraftExtendCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
@@ -392,7 +393,7 @@ def _assert_draft_extend_v2_outputs_close(actual, expected, settings) -> None:
     # DRAFT_EXTEND_V2 graph runner anchors selected-row next_token_logits and
     # hidden_states. With topk 1 on CUDA it also returns the top-1 proposal
     # (captures_top1): the eager path's ops on the same logits.
-    if getattr(actual, "topk_index", None) is not None:
+    if isinstance(actual, DraftExtendLogitsOutput) and actual.topk_index is not None:
         topk_p, topk_index = draft_top1_proposal(actual.next_token_logits)
         torch.testing.assert_close(actual.topk_index, topk_index, rtol=0, atol=0)
         torch.testing.assert_close(actual.topk_p, topk_p, rtol=0, atol=0)

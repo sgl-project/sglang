@@ -79,6 +79,7 @@ from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
+    DraftExtendLogitsOutput,
     EAGLEDraftExtendCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_info import (
@@ -1495,10 +1496,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
 
         # The replay may also have computed the top-1 proposal and the seed rows
-        # (EAGLEDraftExtendCudaGraphRunner.captures_top1); graph-owned, they are
-        # read or relayed before this graph's next replay.
+        # (EAGLEDraftExtendCudaGraphRunner.captures_top1); graph-owned, the overlap
+        # scheduler copies them right after the forward.
         top1_from_graph = (
-            can_run_decode_cuda_graph and draft_logits_output.topk_index is not None
+            can_run_decode_cuda_graph
+            and isinstance(draft_logits_output, DraftExtendLogitsOutput)
+            and draft_logits_output.topk_index is not None
         )
 
         # Gather the per-request last-position indexer top-k as the next loop's

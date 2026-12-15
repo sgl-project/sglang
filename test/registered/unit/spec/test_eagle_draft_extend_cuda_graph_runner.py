@@ -98,6 +98,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                     speculative_num_steps=steps,
                     speculative_use_rejection_sampling=False,
                 ),
+                "get_schedule": SimpleNamespace(disable_overlap_schedule=False),
                 "get_batch_sizes_to_capture": ([1, 4], []),
                 "resolve_num_tokens_per_req": width,
                 "get_draft_input_from_target_hidden_dim": 3,
@@ -165,16 +166,23 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                         runner.buffers.select_index.tolist(), [5, 11, 17, 23]
                     )
 
-    def test_top1_in_graph_is_off_under_pp(self):
-        # The last PP stage sends a round's draft rows after later microbatches
-        # replay the graph, which would have overwritten graph-owned rows.
+    def test_top1_in_graph_needs_one_pp_stage_and_overlap(self):
+        # Graph-owned rows must be consumed before another graph replays: the last
+        # PP stage sends them after later microbatches replay, and without overlap
+        # scheduling a batch keeps them across a prefill.
         spec = SimpleNamespace(speculative_use_rejection_sampling=False)
-        for pp_size, active in ((1, True), (2, False)):
-            with self.subTest(pp_size=pp_size):
+        for pp_size, disable_overlap, active in (
+            (1, False, True),
+            (2, False, False),
+            (1, True, False),
+        ):
+            with self.subTest(pp_size=pp_size, disable_overlap=disable_overlap):
                 runner = self._runner(pp_size=pp_size)
+                schedule = SimpleNamespace(disable_overlap_schedule=disable_overlap)
                 with (
                     mock.patch.object(mod, "_is_cuda", True),
                     mock.patch.object(mod, "get_spec", return_value=spec),
+                    mock.patch.object(mod, "get_schedule", return_value=schedule),
                 ):
                     self.assertIs(runner.captures_top1(), active)
 

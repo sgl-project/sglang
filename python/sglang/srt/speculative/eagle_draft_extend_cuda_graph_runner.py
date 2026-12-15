@@ -45,6 +45,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_parallel,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.speculative.draft_checkpoint import refresh_track_indices, track_indices
@@ -458,6 +459,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             # The last PP stage sends a round's draft rows after later microbatches
             # replay this graph, so they must not live in its output.
             and self.pp_size == 1
+            # The rows live in the shared graph pool, where a replay of an earlier
+            # captured graph can overwrite them. The overlap scheduler copies them
+            # right after the forward; without it a batch keeps them across a
+            # prefill and merges them afterwards.
+            and not get_schedule().disable_overlap_schedule
         )
 
     def _capture_top1(
