@@ -88,7 +88,7 @@ class TestWaitingUncachedTokensMetric(CustomTestCase):
         )
         return SchedulerLoadInquirer(
             max_total_num_tokens=1000,
-            max_running_requests=10,
+            get_max_running_requests=lambda: 10,
             pool_stats_observer=None,
             tp_worker=None,
             token_to_kv_pool_allocator=None,
@@ -145,6 +145,7 @@ class TestWaitingUncachedTokensMetric(CustomTestCase):
             enable_fpm=False,
             enable_priority_scheduling=False,
             disaggregation_mode=disaggregation_mode,
+            get_max_running_requests=lambda: 10,
             running_batch=SimpleNamespace(reqs=[]),
             waiting_queue=[],
             request_lists=lambda: {kind: [] for kind in ListKind},
