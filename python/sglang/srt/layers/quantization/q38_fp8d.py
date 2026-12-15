@@ -60,12 +60,15 @@ def quantize_weight_amd_exact(w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tens
 
 
 def rows_ok(x) -> bool:
+    # SGLANG_Q38_FP8D_RUN=0 serves attached layers on their BF16 weights; read per call (prefill-sized inputs
+    # only, so in eager or at graph capture), so the same-server A/B rig can flip FP8D under prefill dual capture.
     return (
         isinstance(x, torch.Tensor)
         and x.dim() == 2
         and x.shape[0] >= MIN_ROWS
         and x.dtype == torch.bfloat16
         and x.is_cuda
+        and os.environ.get("SGLANG_Q38_FP8D_RUN", "1") == "1"
     )
 
 
