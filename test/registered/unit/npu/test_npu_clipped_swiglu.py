@@ -24,7 +24,7 @@ def _build_runner(
     is_deepep=False,
     is_ascend_ops=False,
 ):
-    kernel = object.__new__(kernel_cls)
+    kernel = kernel_cls()
     cfg = SimpleNamespace(
         layer=SimpleNamespace(w2_kernel=kernel, w13_kernel=kernel),
         activation="silu",
