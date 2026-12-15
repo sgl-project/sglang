@@ -576,20 +576,34 @@ def _infer_diffusers_task_type(
     Without this every model with no native sglang config was served as T2I,
     so /v1/videos rejected it ("This pipeline does not support VIDEO output;
     supported task types: ['T2I']") even though DiffusersPipeline detects and
-    returns video frames at runtime. Uses the same indicators as
-    DiffusersPipeline._detect_pipeline_type.
+    returns video frames at runtime.
     """
-    from sglang.multimodal_gen.configs.task_type import ModelTaskType
-
     try:
         model_index = maybe_download_model_index(model_path, revision=revision)
         class_name = str(model_index.get("_class_name", ""))
     except Exception:
         return None
+    return _diffusers_class_name_to_task_type(class_name)
+
+
+# Image-conditioned video pipelines (SVD has no "ImageToVideo" in its name).
+_DIFFUSERS_I2V_INDICATORS = (
+    "imagetovideo",
+    "image2video",
+    "i2v",
+    "stablevideodiffusion",
+)
+# No bare "hunyuan": HunyuanDiT / HunyuanImage are image pipelines.
+_DIFFUSERS_T2V_INDICATORS = ("video", "animat", "wan")
+
+
+def _diffusers_class_name_to_task_type(class_name: str) -> Optional["ModelTaskType"]:
+    from sglang.multimodal_gen.configs.task_type import ModelTaskType
+
     name = class_name.lower()
-    if "imagetovideo" in name or "i2v" in name:
+    if any(ind in name for ind in _DIFFUSERS_I2V_INDICATORS):
         return ModelTaskType.I2V
-    if any(ind in name for ind in ("video", "animat", "cogvideo", "wan", "hunyuan")):
+    if any(ind in name for ind in _DIFFUSERS_T2V_INDICATORS):
         return ModelTaskType.T2V
     if "img2img" in name or "imagetoimage" in name:
         return ModelTaskType.I2I

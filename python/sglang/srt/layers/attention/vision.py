@@ -1306,8 +1306,25 @@ class VisionIntelXPUAttention(nn.Module):
         return output
 
 
-# Head dims supported by sgl-kernel-xpu flash_attn_varlen_func (non-paged prefill).
-_XPU_VISION_ATTN_HEAD_DIMS = frozenset({64, 72, 80, 96, 128, 192, 256, 512})
+# sgl-kernel-xpu non-paged prefill head dims, per arch (flash_attentionXe20/Xe35.cpp).
+_XPU_VISION_ATTN_HEAD_DIMS_XE2 = frozenset({64, 72, 80, 96, 128, 192, 256, 512})
+_XPU_VISION_ATTN_HEAD_DIMS_XE3P = frozenset({64, 72, 96, 128})
+
+
+@lru_cache(maxsize=1)
+def _xpu_vision_attn_head_dims() -> frozenset:
+    try:
+        from sgl_kernel.utils import is_xe2_arch, is_xe3_arch
+
+        if is_xe2_arch():
+            return _XPU_VISION_ATTN_HEAD_DIMS_XE2
+        if is_xe3_arch():
+            return _XPU_VISION_ATTN_HEAD_DIMS_XE3P
+    except Exception:
+        pass
+    # Unknown arch: only head dims every XPU backend supports.
+    return _XPU_VISION_ATTN_HEAD_DIMS_XE2 & _XPU_VISION_ATTN_HEAD_DIMS_XE3P
+
 
 QKV_BACKEND_IMPL = {
     "triton_attn": VisionTritonAttention,
@@ -1668,7 +1685,7 @@ class VisionAttention(nn.Module):
         elif _is_xpu:
             # The sgl-kernel-xpu non-paged prefill kernel only covers a fixed set
             # of head dims; others (e.g. Llama-4 vision, head_dim 88) need SDPA.
-            if head_size is None or head_size in _XPU_VISION_ATTN_HEAD_DIMS:
+            if head_size is None or head_size in _xpu_vision_attn_head_dims():
                 backend = "xpu_attn"
             else:
                 backend = "sdpa"
