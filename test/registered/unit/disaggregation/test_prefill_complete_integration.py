@@ -36,6 +36,7 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.disaggregation.utils import (
     TransferBackend,
+    align_window_tails,
     poll_and_all_reduce_prefill_pp_sections,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
@@ -744,6 +745,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr = self.prefill = self.early_prefill_manager()
         mgr.kv_args.page_size = 4
         mgr.kv_args.state_types = [kind for kind, _ in states]
+        mgr.kv_args.state_sub_pools = [None] * len(states)
         puts = self.transfer_queue_puts(mgr)
         sender = self.sender()
         scheduler, req = self.scheduler_with_parked_req(sender)
@@ -771,13 +773,17 @@ class TestAllocationIntegration(CustomTestCase):
         self.receive_on_bootstrap_thread(self.prefill, msg)
 
     def test_early_suffix_before_cp_split_and_no_scheduler_resend(self):
-        states = [(StateType.DSA, np.arange(7)), (StateType.SWA, np.arange(3))]
+        states = [
+            (StateType.DSA, np.arange(7)),
+            (StateType.SWA, np.arange(3)),
+            (StateType.MAMBA, [[42]]),
+        ]
         scheduler, req, puts = self.early_parked(25, states)
         self.prefill.enable_all_cp_ranks_for_transfer = True
         self.prefill.attn_cp_size, self.prefill.attn_cp_rank = 4, 1
         scheduler.send_kv_on_transfer_info(req)
         self.assertFalse(puts)
-        self.receive_suffix(8, 5, [list(range(5)), [0, 1]])
+        self.receive_suffix(8, 5, [list(range(5)), [0, 1], [3]])
         [(chunk, thread)] = puts
         self.assertIsNot(thread, threading.current_thread())
         # Five suffix pages split 2/1/1/1. Rank 1 owns suffix page 2.
@@ -785,7 +791,14 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(chunk.index_slice, slice(2, 3))
         self.assertEqual(chunk.num_kv_tokens, 17)
         np.testing.assert_array_equal(chunk.state_indices[0], np.arange(2, 7))
-        np.testing.assert_array_equal(chunk.state_indices[1], [1, 2])
+        aligned = align_window_tails(
+            self.prefill.kv_args,
+            chunk.state_indices,
+            [[], [0, 1], [3]],
+            include_static=chunk.full_prompt_states,
+        )
+        np.testing.assert_array_equal(aligned[1], [1, 2])
+        self.assertEqual(aligned[2], [[42]])
         self.prefill._on_transfer_info_ready(1)
         scheduler.process_disagg_prefill_transfer_queue()
         self.assertEqual(req.disagg_decode_prefix_len, 8)

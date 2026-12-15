@@ -2596,11 +2596,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         prefill_state_indices: List,
         executor: concurrent.futures.ThreadPoolExecutor,
         target_rank_registration_info: Optional[KVArgsRegisterInfo] = None,
+        *,
+        full_prompt=False,
     ):
         rc = 0
         state_types = getattr(self.kv_args, "state_types", [])
         prefill_state_indices = align_window_tails(
-            self.kv_args, prefill_state_indices, req.dst_state_indices
+            self.kv_args,
+            prefill_state_indices,
+            req.dst_state_indices,
+            include_static=full_prompt,
         )
         for i, st in enumerate(state_types):
             indices = (
@@ -3565,6 +3570,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     kv_chunk.state_indices,
                                     executor,
                                     target_rank_registration_info,
+                                    full_prompt=kv_chunk.full_prompt_states,
                                 )
                                 # Before the Failed check: an ABORT during the
                                 # send also marks the room Failed.
@@ -4231,6 +4237,7 @@ class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
     parked_prefix_len = 0
     parkable_states = {
+        StateType.MAMBA,
         StateType.DSA,
         StateType.DSA_TAIL,
         StateType.BLOCK_SCALE,
@@ -4248,7 +4255,7 @@ class MooncakeKVSender(CommonKVSender):
         args = self.kv_mgr.kv_args
         if not 0 <= prefix <= chunk.num_kv_tokens or prefix % args.page_size:
             raise ValueError(f"Invalid decode prefix length {prefix}")
-        peers = list(self.kv_mgr.transfer_infos[chunk.room].values())
+        peers = self.kv_mgr.transfer_infos[chunk.room].values()
         if any(p.decode_prefix_len not in (None, prefix) for p in peers):
             raise ValueError("Decode ranks disagree on the cached prefix")
         skip = prefix // args.page_size
@@ -4257,21 +4264,8 @@ class MooncakeKVSender(CommonKVSender):
         for i, kind in enumerate(args.state_types):
             if kind in (StateType.DSA, StateType.BLOCK_SCALE):
                 states[i] = states[i][skip:]
-            elif kind in (StateType.SWA, StateType.BLOCK_SCALE_SWA):
-                # Window units can have a different size from the KV pages.
-                # Both tails end at the prompt boundary.
-                size = max(
-                    (
-                        len(p.dst_state_indices[i])
-                        for p in peers
-                        if not p.is_dummy and i < len(p.dst_state_indices)
-                    ),
-                    default=len(states[i]),
-                )
-                if size > len(states[i]):
-                    raise ValueError("Invalid decode window size")
-                states[i] = states[i][len(states[i]) - size :]
         self.parked_prefix_len = prefix
+        chunk.full_prompt_states = True
         self.init(len(pages), chunk.prefill_aux_index)
         pages, positions, last, skip_send = self._prepare_send_indices(pages, states)
         assert last and not skip_send

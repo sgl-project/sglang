@@ -591,23 +591,31 @@ def check_stage_state_wires(
             )
 
 
-def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
-    """Cut each sub-pool window entry to its decode's newest pages: both end at
-    the last token, so a longer prefill tail has its extra pages in front."""
+def align_window_tails(
+    kv_args: KVArgs, prefill_state_indices, dst_state_indices, *, include_static=False
+):
+    """Both tails end at the last token. A send built before the decode prefix
+    was known may also have extra pages in front of a static window."""
     from sglang.srt.disaggregation.base.conn import StateType
 
     sub_pools = getattr(kv_args, "state_sub_pools", None) or []
     state_types = getattr(kv_args, "state_types", None) or []
     aligned = list(prefill_state_indices)
     for i, (state_type, sub_pool) in enumerate(zip(state_types, sub_pools)):
-        if sub_pool is None or state_type != StateType.SWA:
+        if include_static:
+            if state_type not in (StateType.SWA, StateType.BLOCK_SCALE_SWA):
+                continue
+        elif sub_pool is None or state_type != StateType.SWA:
             continue
         if i >= len(aligned) or i >= len(dst_state_indices):
             continue
         src, dst = aligned[i], dst_state_indices[i]
-        if src is None or dst is None or len(src) <= len(dst):
+        if src is None or dst is None:
             continue
-        aligned[i] = src[len(src) - len(dst) :]
+        if include_static and len(src) < len(dst):
+            raise ValueError("Invalid decode window size")
+        if len(src) > len(dst):
+            aligned[i] = src[len(src) - len(dst) :]
     return aligned
 
 
