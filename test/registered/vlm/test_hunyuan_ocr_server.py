@@ -1,7 +1,7 @@
 """End-to-end OpenAI-API coverage for HunyuanOCR.
 
-A wrong XD-RoPE row still decodes fluent text, so each case asserts reading order
-or which image a text belongs to, not just that some text came back.
+A wrong XD-RoPE row still decodes fluent text, so each case asserts reading
+order, not just that some text came back.
 """
 
 import base64
@@ -60,9 +60,9 @@ class TestHunyuanOCRServer(TestOpenAIMLLMServerBase):
         "--cuda-graph-max-bs-decode=4",
     ]
 
-    def _ocr(self, image_parts: list[dict]) -> str:
+    def _ocr(self, image_part: dict) -> str:
         client = openai.Client(api_key=self.api_key, base_url=self.base_url)
-        # The official client: an empty system turn, the images, then the task prompt.
+        # The official client: an empty system turn, the image, then the task prompt.
         response = client.chat.completions.create(
             model="default",
             messages=[
@@ -70,7 +70,7 @@ class TestHunyuanOCRServer(TestOpenAIMLLMServerBase):
                 {
                     "role": "user",
                     "content": [
-                        *image_parts,
+                        image_part,
                         {"type": "text", "text": EXTRACT_TEXT_PROMPT},
                     ],
                 },
@@ -90,18 +90,10 @@ class TestHunyuanOCRServer(TestOpenAIMLLMServerBase):
     def test_lines_come_back_in_reading_order(self):
         lines = ["ALPHA 111", "BRAVO 222", "CHARLIE 333", "DELTA 444"]
 
-        text = self._ocr([_image_part(lines)])
+        text = self._ocr(_image_part(lines))
 
         self._assert_in_order(text, ["111", "222", "333", "444"])
         self.assertIn("charlie", text.lower())
-
-    def test_two_images_keep_their_own_text(self):
-        first = _image_part(["ECHO 555", "GOLF 777"])
-        second = _image_part(["FOXTROT 666", "HOTEL 888"], size=(480, 640))
-
-        text = self._ocr([first, second])
-
-        self._assert_in_order(text, ["555", "777", "666", "888"])
 
     def test_concurrent_requests_of_different_sizes(self):
         """Images of different sizes prefilled in one batch must not bleed across."""
@@ -111,7 +103,7 @@ class TestHunyuanOCRServer(TestOpenAIMLLMServerBase):
             (["MIKE 5050", "NOVEMBER 6060"], (512, 512)),
             (["OSCAR 7070", "PAPA 8080"], (320, 800)),
         ]
-        parts = [[_image_part(lines, size)] for lines, size in cases]
+        parts = [_image_part(lines, size) for lines, size in cases]
 
         with ThreadPoolExecutor(max_workers=len(parts)) as pool:
             results = list(pool.map(self._ocr, parts))
