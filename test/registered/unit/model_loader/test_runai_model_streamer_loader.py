@@ -3,7 +3,7 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -18,10 +18,12 @@ from sglang.srt.models.deepseek_v4 import (
     _dequant_fp8_wo_a_streaming,
 )
 from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
+from sglang.srt.models.dots3_common import nextn as dots3_nextn
 from sglang.srt.models.dots3_common.modeling import Dots3LanguageModelForCausalLM
 from sglang.srt.models.dots3_common.nextn import Dots3NoteForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
+from sglang.srt.models.hunyuan_v4_flash import HYV4FlashForConditionalGeneration
 from sglang.srt.models.kimi_k25_eagle3 import Eagle3DeepseekV2ForCausalLM
 from sglang.srt.models.ling_v3_dspark import LingV3ForCausalLMDSparkMLA
 from sglang.srt.utils import runai_utils
@@ -247,12 +249,57 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
             for name, _ in weights:
                 self.assertEqual(produced[-1], name)
 
-        model = Dots3NoteForCausalLMNextN.__new__(Dots3NoteForCausalLMNextN)
-        with patch.object(
-            Dots3LanguageModelForCausalLM, "load_weights", parent_load_weights
+        def empty_module(*args, **kwargs):
+            return torch.nn.Identity()
+
+        with (
+            patch.multiple(
+                dots3_nextn,
+                Dot3NoteModelNextN=empty_module,
+                ParallelLMHead=empty_module,
+                LogitsProcessor=empty_module,
+                get_parallel=Mock(
+                    return_value=SimpleNamespace(pp_group=None, enable_dp_lm_head=False)
+                ),
+                get_num_fused_shared_experts=Mock(return_value=0),
+            ),
+            patch.object(
+                Dots3LanguageModelForCausalLM, "load_weights", parent_load_weights
+            ),
         ):
-            Dots3NoteForCausalLMNextN.load_weights(model, weights())
+            model = Dots3NoteForCausalLMNextN(
+                SimpleNamespace(vocab_size=2, hidden_size=2)
+            )
+            model.load_weights(weights())
         self.assertTrue(model._mtp_loaded_embed)
+
+    def test_hunyuan_v4_flash_preserves_deferred_dfly_runai_weights(self):
+        """Reusing the staging buffer must preserve both deferred projections."""
+        expected = {
+            "0.self_attn.q_a_proj.weight": torch.tensor([[1.0, 2.0]]),
+            "0.self_attn.kv_a_proj_with_mqa.weight": torch.tensor([[3.0, 4.0]]),
+        }
+
+        def streamed_weights():
+            staging = torch.empty(1, 2)
+            for name, weight in expected.items():
+                staging.copy_(weight)
+                view = staging.view_as(weight)
+                setattr(view, weight_utils.RUNAI_STREAMER_TENSOR_ATTR, True)
+                yield f"model.dfly_layers.{name}", view
+
+        received = {}
+        model = SimpleNamespace(
+            model=SimpleNamespace(modules=tuple, engram_hasher=None),
+            do_load_weights=list,
+            visual=None,
+            dfly=SimpleNamespace(load_weights=received.update),
+        )
+        HYV4FlashForConditionalGeneration.load_weights(model, streamed_weights())
+
+        self.assertEqual(received.keys(), expected.keys())
+        for name, weight in expected.items():
+            torch.testing.assert_close(received[name], weight)
 
     def test_deepseek_v4_streaming_dequant_fp8_wo_a_pairs_weight_and_scale(self):
         weight = torch.eye(128, dtype=torch.float32).to(torch.float8_e4m3fn)
