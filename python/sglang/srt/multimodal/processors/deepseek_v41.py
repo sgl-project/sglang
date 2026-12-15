@@ -151,6 +151,76 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         ]
         return payload
 
+    async def process_mm_data_async(
+        self, image_data, input_text, request_obj, *args, **kwargs
+    ):
+        is_tokenized = isinstance(input_text, list)
+        ids = input_text if is_tokenized else self._processor.encode(input_text)
+        # Count request images before the legacy loader can drop unmatched ones.
+        # For tokenized prompts, the IDs distinguish placeholders from literal text.
+        num_placeholders = ids.count(self.image_token_id)
+        num_images = len(image_data or [])
+        if num_placeholders != num_images:
+            raise ValueError(
+                f"Prompt has {num_placeholders} image placeholders "
+                f"but {num_images} image inputs were provided"
+            )
+        if self._uses_artifact_cache(image_data):
+            return await self._process_cached_images(ids, image_data, request_obj)
+        if is_tokenized:
+            self.validate_mm_data(image_data)
+            base = await self.fast_load_mm_data(
+                input_text,
+                image_data=image_data,
+                multimodal_tokens=self.mm_tokens,
+                input_ids=ids,
+            )
+        else:
+            base = await self.load_mm_data(
+                input_text, image_data=image_data, multimodal_tokens=self.mm_tokens
+            )
+        if num_placeholders != len(base.images):
+            raise ValueError("Image placeholders and images must match")
+        images = iter(base.images)
+        tokens, items = [], []
+        for token in ids:
+            if token != self.image_token_id:
+                tokens.append(token)
+                continue
+            image = next(images)
+            plan = None
+            if self.preprocess_backend == "gpu":
+                patches, plan, lh, lw = await asyncio.to_thread(
+                    prepare_image_gpu, image, self.hf_config
+                )
+                h = plan["height"] // plan["patch_size"]
+                w = plan["width"] // plan["patch_size"]
+            else:
+                patches, h, w, lh, lw = await asyncio.to_thread(
+                    self.cpu_patchify, image, self.hf_config
+                )
+            if self.keep_mm_features_on_device:
+                patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
+            metadata = {"n_vit_h": h, "n_vit_w": w}
+            if plan is not None:
+                metadata[GPU_PLAN_KEY] = plan
+            count = len(image_token_types(lh, lw))
+            start = len(tokens)
+            tokens.extend([self.image_token_id] * count)
+            items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=patches,
+                    offsets=[(start, start + count - 1)],
+                    model_specific_data=metadata,
+                )
+            )
+        return MultimodalProcessorOutput(
+            input_ids=tokens,
+            mm_items=self._prepare_mm_items_for_transport(items),
+            im_token_id=self.image_token_id,
+        )
+
     def _patchify(self, image):
         """Return ``(feature, plan, n_vit_h, n_vit_w, n_llm_h, n_llm_w)``."""
         if self.preprocess_backend == "gpu":
@@ -249,66 +319,6 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             )
             item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
             items.append(item)
-        return MultimodalProcessorOutput(
-            input_ids=tokens,
-            mm_items=self._prepare_mm_items_for_transport(items),
-            im_token_id=self.image_token_id,
-        )
-
-    async def process_mm_data_async(
-        self, image_data, input_text, request_obj, *args, **kwargs
-    ):
-        is_tokenized = isinstance(input_text, list)
-        ids = input_text if is_tokenized else self._processor.encode(input_text)
-        # Count request images before the legacy loader can drop unmatched ones.
-        # For tokenized prompts, the IDs distinguish placeholders from literal text.
-        num_placeholders = ids.count(self.image_token_id)
-        num_images = len(image_data or [])
-        if num_placeholders != num_images:
-            raise ValueError(
-                f"Prompt has {num_placeholders} image placeholders "
-                f"but {num_images} image inputs were provided"
-            )
-        if self._uses_artifact_cache(image_data):
-            return await self._process_cached_images(ids, image_data, request_obj)
-        if is_tokenized:
-            self.validate_mm_data(image_data)
-            base = await self.fast_load_mm_data(
-                input_text,
-                image_data=image_data,
-                multimodal_tokens=self.mm_tokens,
-                input_ids=ids,
-            )
-        else:
-            base = await self.load_mm_data(
-                input_text, image_data=image_data, multimodal_tokens=self.mm_tokens
-            )
-        if num_placeholders != len(base.images):
-            raise ValueError("Image placeholders and images must match")
-        images = iter(base.images)
-        tokens, items = [], []
-        for token in ids:
-            if token != self.image_token_id:
-                tokens.append(token)
-                continue
-            image = next(images)
-            patches, plan, h, w, lh, lw = await asyncio.to_thread(self._patchify, image)
-            if self.keep_mm_features_on_device:
-                patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
-            metadata = {"n_vit_h": h, "n_vit_w": w}
-            if plan is not None:
-                metadata[GPU_PLAN_KEY] = plan
-            count = len(image_token_types(lh, lw))
-            start = len(tokens)
-            tokens.extend([self.image_token_id] * count)
-            items.append(
-                MultimodalDataItem(
-                    modality=Modality.IMAGE,
-                    feature=patches,
-                    offsets=[(start, start + count - 1)],
-                    model_specific_data=metadata,
-                )
-            )
         return MultimodalProcessorOutput(
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),
