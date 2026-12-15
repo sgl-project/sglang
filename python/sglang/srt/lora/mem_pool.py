@@ -182,7 +182,7 @@ class LoRAMemoryPool:
         # happen in practice) is also treated as globally-keyed so we don't
         # silently truncate experts.
         self.moe_ep_size, self.moe_ep_rank = _get_moe_ep_context()
-        num_experts_global = self._get_num_experts(base_model)
+        num_experts_global = self.get_num_routed_experts(base_model) or 1
         self.moe_use_local_expert_ids = (
             self.moe_ep_size > 1
             and not _moe_runner_keeps_global_expert_ids()
@@ -329,7 +329,8 @@ class LoRAMemoryPool:
         return sum(partitions[: get_stacked_multiply(module_name, base_model)])
 
     @staticmethod
-    def _get_num_experts(base_model: torch.nn.Module) -> int:
+    def get_num_routed_experts(base_model: torch.nn.Module) -> Optional[int]:
+        """Global routed expert count before EP sharding, if known."""
         cfg = base_model.config
         if hasattr(cfg, "get_text_config"):
             cfg = cfg.get_text_config()
@@ -337,7 +338,6 @@ class LoRAMemoryPool:
             getattr(cfg, "num_experts", None)
             or getattr(cfg, "num_local_experts", None)
             or getattr(cfg, "n_routed_experts", None)
-            or 1
         )
 
     @staticmethod
@@ -381,7 +381,7 @@ class LoRAMemoryPool:
 
     def _get_num_local_experts(self, base_model: torch.nn.Module) -> int:
         """Resident factor count; new MoE LoRA providers use EP-local factors."""
-        total = self._get_num_experts(base_model)
+        total = self.get_num_routed_experts(base_model) or 1
         if not self.moe_use_local_expert_ids:
             return total
         return total // self.moe_ep_size
@@ -1230,20 +1230,6 @@ class LoRAMemoryPool:
                                 weights,
                             )
                             representative_weight = weights[0]
-                        elif isinstance(weights, dict) and len(weights) > 0:
-                            if len(weights) != 1:
-                                raise ValueError(
-                                    f"experts_shared_outer_loras is enabled but "
-                                    f"gate_up_proj_moe lora_A dict has "
-                                    f"{len(weights)} entries (expected 1)."
-                                )
-                            rep = next(iter(weights.values()))
-                            assert isinstance(weights_cache_key, dict)
-                            rep_cache_key = next(iter(weights_cache_key.values()))
-                            rep = self._get_maybe_cached_weight_for_transfer(
-                                pinned_layer_weights, rep_cache_key, rep
-                            )
-                            representative_weight = rep
                         else:
                             raise ValueError(
                                 f"Unexpected weight format for shared outer gate_up_proj_moe lora_A: "
@@ -1378,25 +1364,6 @@ class LoRAMemoryPool:
                                     w,
                                 )
                             load_lora_weight_tensor(buffer_view, w)
-                        elif isinstance(weights, dict) and len(weights) > 0:
-                            if len(weights) != 1:
-                                raise ValueError(
-                                    f"experts_shared_outer_loras is enabled but "
-                                    f"down_proj_moe lora_B dict has "
-                                    f"{len(weights)} entries (expected 1)."
-                                )
-                            rep = next(iter(weights.values()))
-                            assert isinstance(weights_cache_key, dict)
-                            rep_cache_key = next(iter(weights_cache_key.values()))
-                            buffer_view = target_buffer[buffer_id, 0, :, :lora_rank]
-                            if rep is not None:
-                                rep = rep * lora_adapter.scaling
-                                rep = self._get_maybe_cached_weight_for_transfer(
-                                    pinned_layer_weights,
-                                    rep_cache_key,
-                                    rep,
-                                )
-                            load_lora_weight_tensor(buffer_view, rep)
                         else:
                             raise ValueError(
                                 f"Unexpected weight format for shared outer down_proj_moe lora_B: "

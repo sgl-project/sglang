@@ -160,6 +160,21 @@ class TestLoRAWeightLoading(CustomTestCase):
             dict(peft_type="LORA", r=2, lora_alpha=2, target_modules="all-linear"),
         )
 
+    def test_reject_incompatible_moe_hot_load_before_registration(self):
+        model = torch.nn.Linear(8, 8)
+        model.config = SimpleNamespace(
+            num_hidden_layers=1, vocab_size=8, hidden_size=8, n_routed_experts=4
+        )
+        manager = self._manager(model, {"gate_up_proj", "down_proj"})
+        key = "layers.0.mlp.experts.down_proj.lora_B.weight"
+        # A 2D factor can overwrite the shared expert. A singleton updates only expert 0.
+        for shape, error in (((8, 2), "expert dimension"), ((1, 8, 2), "shared-outer")):
+            result = self._load(manager, {key: torch.ones(shape)})
+            self.assertFalse(result.success)
+            self.assertIn(error, result.error_message)
+            self.assertFalse(manager.loras or manager.configs or manager.lora_refs)
+        self.assertTrue(self._load(manager, {key: torch.ones(4, 8, 2)}).success)
+
     def test_fused_compressor_respects_partial_targets(self):
         from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Compressor
 

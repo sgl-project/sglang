@@ -121,7 +121,7 @@ class Lora(msgspec.Struct):
     experts_shared_outer_loras: A[
         Optional[bool],
         Arg(
-            help="Force shared outer LoRA mode for MoE models. When set, w1/w3 lora_A and w2 lora_B are shared across experts (expert_dim=1). Use --no-experts-shared-outer-loras to force disable. By default this is auto-detected from adapter weights.",
+            help="Require shared MoE outer factors (expert_dim=1 for w1/w3 lora_A and w2 lora_B). Use --no-experts-shared-outer-loras to require per-expert factors. By default, infer the layout from preloaded adapters or fall back to per-expert factors. Hot-loaded adapters must match the selected layout.",
             action=argparse.BooleanOptionalAction,
         ),
     ] = None
