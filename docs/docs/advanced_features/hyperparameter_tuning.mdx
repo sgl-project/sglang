@@ -122,42 +122,50 @@ For mixed prompt lengths, such as agentic RL rollouts, `uniboost` admits request
 
 ## Tune fixed-width beam search for semantic IDs
 
-For a three-token semantic ID (SID), try `--prefill-decode-interval 2`.
-Prefill produces the first token. Deferring the next prefill for up to two
-rounds gives the remaining two decode steps priority. This can lower
-end-to-end latency while new requests wait longer in the queue.
+In generative recommendation (GR), a model can use a user's interaction
+history to generate semantic IDs (SIDs), short token sequences that represent
+candidate items. Beam search explores many candidates in just a few decode
+steps. A long prefill between steps can delay the whole response.
 
 ### Choose an interval
 
-Start with **output tokens minus one**. Compare it with interval `0` and
-shorter intervals using the same prompts and arrival times. The setting
-applies to the whole server, so replay mixed output lengths together.
+Prefill produces the first token, so start with **output tokens minus one**.
+For a three-token SID, `--prefill-decode-interval 2` gives the two remaining
+decode steps priority over the next prefill.
 
-Changing the interval can alter batch composition and cause **top-1 mismatches**
-for the same prompts, so compare the top-ranked results across runs.
+Compare interval `0`, your starting value and shorter intervals using the
+same prompts and arrival times. Replay mixed output lengths together because
+the interval applies to the whole server. Check for **top-1 mismatches**
+across runs, since the interval can change which requests run together.
 
-**Without a trie**, switching from interval `0` to `2` for three output
-tokens reduced P50 latency by **7%** and P99 by **27%**. Throughput rose
-**11%** for three tokens and changed by less than 1% for five and six tokens.
+**Without a trie**, we measured end-to-end latency (P50 and P99) and queue
+time (P99) in milliseconds at 32 requests/s. Throughput (Req/s) comes from
+a separate test with eight concurrent clients.
 
-**P50** and **P99** show end-to-end latency, and **Queue** shows queue P99,
-all in milliseconds at 32 requests/s. We measured **Req/s** separately
-with eight concurrent clients.
+<div
+  className="sg-bench-scroll"
+  style={{ overflowX: "auto" }}
+  tabIndex={0}
+  role="group"
+  aria-label="SID tuning results without a trie"
+>
+  <div style={{ minWidth: "24rem" }}>
 
-| Tokens | 3 | 4 | 5 | 6 |
-| --- | ---: | ---: | ---: | ---: |
-| Interval | 0 → 2 | 0 → 3 | 0 → 4 | 0 → 5 |
-| P50 | 27.9 → 26.0 | 34.7 → 31.5 | 45.0 → 39.7 | 58.6 → 50.7 |
-| P99 | 79.0 → 57.6 | 110.2 → 77.8 | 134.1 → 108.4 | 174.8 → 142.0 |
-| Queue | 0.4 → 9.4 | 0.5 → 14.8 | 0.5 → 22.8 | 20.2 → 37.5 |
-| Req/s | 85.2 → 94.7 | 73.2 → 75.2 | 64.8 → 64.8 | 57.9 → 57.5 |
+| Tokens | Interval | P50 | P99 | Queue | Req/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 0 → 2 | 27.9 → 26.0 | 79.0 → 57.6 | 0.4 → 9.4 | 85.2 → 94.7 |
+| 4 | 0 → 3 | 34.7 → 31.5 | 110.2 → 77.8 | 0.5 → 14.8 | 73.2 → 75.2 |
+| 5 | 0 → 4 | 45.0 → 39.7 | 134.1 → 108.4 | 0.5 → 22.8 | 64.8 → 64.8 |
+| 6 | 0 → 5 | 58.6 → 50.7 | 174.8 → 142.0 | 20.2 → 37.5 | 57.9 → 57.5 |
 
-For six tokens, try `3`, `4` and `5`. Interval `4` gave lower end-to-end
+  </div>
+</div>
+
+For six tokens, also try `3` and `4`. Interval `4` had lower end-to-end
 P99 (135.6 ms) and queue P99 (28.3 ms) than `5` in this workload.
 
-**With a three-codebook trie**, a separate run at 68 requests/s used
-`n=256`. Raising the interval from `0` to `2` lowered end-to-end P50
-from 57.6 to 55.3 ms and P99 from 147.5 to 136.3 ms.
+**With a three-codebook trie** (`n=256`, 68 requests/s), raising the interval
+from `0` to `2` cut P50 from 57.6 to 55.3 ms and P99 from 147.5 to 136.3 ms.
 
 <Accordion title="How we measured latency and throughput">
   Both experiments used one NVIDIA RTX PRO 6000 Blackwell Server Edition,
@@ -169,15 +177,12 @@ from 57.6 to 55.3 ms and P99 from 147.5 to 136.3 ms.
   to the full HTTP response under Poisson arrivals. For each percentile,
   we report the median of the per-round values.
 
-  - **Without a trie** ([ef958e8576](https://github.com/sgl-project/sglang/commit/ef958e8576262bd4e337d54a816df0b9e8958f36)).
-    We requested 16 candidates and set graph capacity to `6` to cover
-    all four output lengths.
-    Each setting ran for six latency rounds of 256 requests using the same
-    three seeds twice. Throughput is the mean completion rate over three
-    unpaced rounds at concurrency eight.
-  - **With a trie** ([4ab3db3b57](https://github.com/sgl-project/sglang/commit/4ab3db3b570f1eaaff2910297dcd109fd0a6b03b)).
-    Each interval ran for five rounds of 1,000 requests against a catalog
-    of one million three-token SIDs.
+  - **Without a trie**, we used `n=16` and graph capacity `6` for all four
+    output lengths. Each setting ran for six latency rounds of 256 requests
+    using the same three seeds twice. Throughput is the mean completion
+    rate over three unpaced rounds at concurrency eight.
+  - **With a trie**, we used a catalog of one million three-token SIDs.
+    Each interval ran for five rounds of 1,000 requests.
 </Accordion>
 
 ### Run a single-GPU example
