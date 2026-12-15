@@ -163,7 +163,9 @@ def test_kill_stragglers_scopes_to_session_when_given():
     assert calls == [["pkill", "-9", "-s", "4321"]]
 
 
-def test_kill_stragglers_falls_back_to_patterns_if_session_kill_fails():
+def test_kill_stragglers_stays_session_scoped_when_session_kill_finds_nothing():
+    # server already exited (pkill -s rc=1) but HBM still reclaiming:
+    # the sweep must NOT fall through to a host-wide pkill -f by default.
     calls = []
 
     class FakeResult:
@@ -175,5 +177,20 @@ def test_kill_stragglers_falls_back_to_patterns_if_session_kill_fails():
         return FakeResult(1 if "-s" in cmd else 0)
 
     kill_stragglers(session_id=4321, run=fake_run)
+    assert calls == [["pkill", "-9", "-s", "4321"]]
+
+
+def test_kill_stragglers_hostwide_requires_explicit_opt_in():
+    calls = []
+
+    class FakeResult:
+        def __init__(self, rc):
+            self.returncode = rc
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return FakeResult(1 if "-s" in cmd else 0)
+
+    kill_stragglers(session_id=4321, allow_hostwide=True, run=fake_run)
     assert calls[0] == ["pkill", "-9", "-s", "4321"]
     assert calls[1:] == [["pkill", "-9", "-f", p] for p in STRAGGLER_PATTERNS]

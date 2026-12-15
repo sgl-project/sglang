@@ -91,6 +91,7 @@ def kill_stragglers(
     patterns: Iterable[str] = STRAGGLER_PATTERNS,
     *,
     session_id: int | None = None,
+    allow_hostwide: bool = False,
     run: Callable[..., Any] = subprocess.run,
     log: Callable[[str], None] = lambda _msg: None,
 ) -> None:
@@ -98,11 +99,14 @@ def kill_stragglers(
     process-group kill (orphaned workers keep holding HBM).
 
     When ``session_id`` is given (the server was started in its own session,
-    so its sid equals its pid), only processes in that session are killed —
-    this avoids hitting unrelated SGLang jobs on a shared host.  If the
-    session-scoped kill is unavailable or has no effect, fall back to the
-    process-name patterns.  Silently no-ops where pkill is unavailable
-    (e.g. Windows dev hosts).
+    so its sid equals its pid), only processes in that session are killed.
+    A host-wide ``pkill -f`` sweep is never a silent fallback: if the
+    session-scoped attempt finds nothing (e.g. the server already exited
+    while HBM is still being reclaimed), the sweep stops instead of risking
+    unrelated SGLang jobs on a shared host.  Host-wide cleanup happens only
+    when the caller explicitly opts in via ``allow_hostwide=True`` (the
+    ``run.hbm_hostwide_kill`` config knob).  Silently no-ops where pkill is
+    unavailable (e.g. Windows dev hosts).
     """
     if session_id is not None:
         try:
@@ -116,6 +120,12 @@ def kill_stragglers(
             proc = None
         if proc is not None and proc.returncode == 0:
             log(f"pkill -9 -s {session_id} killed straggler(s) in the server session")
+            return
+        if not allow_hostwide:
+            log(
+                f"session-scoped kill for {session_id} found nothing; "
+                "skipping host-wide sweep (set run.hbm_hostwide_kill to opt in)"
+            )
             return
 
     for pattern in patterns:

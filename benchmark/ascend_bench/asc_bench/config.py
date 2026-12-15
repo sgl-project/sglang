@@ -115,6 +115,7 @@ class RunSpec:
     hbm_timeout_s: int = 240
     hbm_poll_s: float = 5.0
     hbm_kill_grace_s: float = 30.0
+    hbm_hostwide_kill: bool = False
     python: str | None = None
     gsm8k: Gsm8kSpec | None = None
 
@@ -271,6 +272,7 @@ def _parse(raw: dict[str, Any], source: str | None) -> BenchConfig:
         hbm_timeout_s=int(run_raw.get("hbm_timeout_s", 240)),
         hbm_poll_s=float(run_raw.get("hbm_poll_s", 5.0)),
         hbm_kill_grace_s=float(run_raw.get("hbm_kill_grace_s", 30.0)),
+        hbm_hostwide_kill=bool(run_raw.get("hbm_hostwide_kill", False)),
         python=run_raw.get("python"),
         gsm8k=gsm8k,
     )

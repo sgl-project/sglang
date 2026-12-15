@@ -318,11 +318,21 @@ class Runner:
 
             def extra_kill() -> None:  # noqa: ANN202 - local closure
                 # Scope to the server's session when the hook supports it;
-                # fall back to a zero-arg hook (tests, custom callers).
-                try:
-                    self.straggler_kill(session_id=server_pid)  # type: ignore[call-arg]
-                except TypeError:
-                    self.straggler_kill()  # type: ignore[call-arg]
+                # fall back to simpler hook signatures (tests, custom callers).
+                attempts = (
+                    {
+                        "session_id": server_pid,
+                        "allow_hostwide": self.cfg.run.hbm_hostwide_kill,
+                    },
+                    {"session_id": server_pid},
+                    {},
+                )
+                for kwargs in attempts:
+                    try:
+                        self.straggler_kill(**kwargs)  # type: ignore[call-arg]
+                        return
+                    except TypeError:
+                        continue
 
         started = time.monotonic()
         freed = wait_hbm_freed(

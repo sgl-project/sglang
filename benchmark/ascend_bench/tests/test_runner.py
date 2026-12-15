@@ -219,3 +219,19 @@ def test_result_rows_keeps_latest_terminal_record_per_cell(tmp_path):
     by = {r["cell_id"]: r for r in rows}
     assert by["c1"]["status"] == "done"
     assert by["c2"]["status"] == "done"
+
+
+def test_hbm_gate_passes_hostwide_optin_flag(tmp_path):
+    calls = []
+    n = {"i": 0}
+
+    def probe():
+        n["i"] += 1
+        return {0: 100} if n["i"] == 1 else {0: 9000}
+
+    def killer(session_id=None, allow_hostwide=None):
+        calls.append((session_id, allow_hostwide))
+
+    runner, cell = make_runner(tmp_path, probe=probe, straggler_kill=killer)
+    assert runner.run_cell(cell) == "failed_hbm"
+    assert calls == [(4321, False)]  # host-wide cleanup is opt-in (default off)
