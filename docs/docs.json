@@ -399,7 +399,11 @@
     },
     {
       "source": "/diffusion/compatibility_matrix.html",
-      "destination": "/docs/sglang-diffusion/compatibility_matrix"
+      "destination": "/cookbook/diffusion/intro"
+    },
+    {
+      "source": "/docs/sglang-diffusion/compatibility_matrix",
+      "destination": "/cookbook/diffusion/intro"
     },
     {
       "source": "/diffusion/contributing.html",
@@ -1640,6 +1644,12 @@
                       "cookbook/autoregressive/Xiaomi/MiMo-V2.5",
                       "cookbook/autoregressive/Xiaomi/MiMo-V2-Flash"
                     ]
+                  },
+                  {
+                    "group": "Zyphra",
+                    "pages": [
+                      "cookbook/autoregressive/Zyphra/Zaya1.5"
+                    ]
                   }
                 ]
               },
@@ -1805,6 +1815,7 @@
                     "pages": [
                       "cookbook/diffusion/Tencent/Hunyuan3D-2",
                       "cookbook/diffusion/Tencent/HunyuanImage3",
+                      "cookbook/diffusion/Tencent/HunyuanVideo-1.5",
                       "cookbook/diffusion/HY-Nomas/HY-Nomas"
                     ]
                   },
@@ -1858,15 +1869,6 @@
             "pages": [
               "docs/sglang-diffusion/index",
               "docs/sglang-diffusion/installation",
-              "docs/sglang-diffusion/compatibility_matrix",
-              {
-                "group": "Disaggregated serving",
-                "pages": [
-                  "docs/sglang-diffusion/disaggregation",
-                  "docs/sglang-diffusion/disaggregation/stage-deployments",
-                  "docs/sglang-diffusion/disaggregation/stage-contracts"
-                ]
-              },
               {
                 "group": "Usage",
                 "pages": [
@@ -1877,6 +1879,14 @@
                   "docs/sglang-diffusion/models_with_ar",
                   "docs/sglang-diffusion/models_with_pe",
                   "docs/sglang-diffusion/api/post_processing"
+                ]
+              },
+              {
+                "group": "Disaggregated serving",
+                "pages": [
+                  "docs/sglang-diffusion/disaggregation",
+                  "docs/sglang-diffusion/disaggregation/stage-deployments",
+                  "docs/sglang-diffusion/disaggregation/stage-contracts"
                 ]
               },
               {
