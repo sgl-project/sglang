@@ -2,7 +2,6 @@
 token pages, its state slots and its request sub-pools' units."""
 
 from itertools import product
-from typing import Optional
 
 import msgspec
 import torch
@@ -13,8 +12,6 @@ from sglang.srt.platforms import current_platform
 class BandSnapshot(msgspec.Struct, kw_only=True):
     positions: torch.Tensor
     entries: torch.Tensor
-    page_positions: Optional[torch.Tensor] = None
-    page_parts: dict[str, torch.Tensor] = {}
 
 
 class StorageSnapshot(msgspec.Struct, kw_only=True):
@@ -46,19 +43,6 @@ def _band_ids(allocator, band, indices, state_indices, request_row):
         # The page's per-page parts sit past its tokens' rows.
         return _whole_pages(indices, band.page_size), False
     return indices, False
-
-
-def _page_positions(indices, page_size):
-    # Remember positions in this request, not its old virtual ids: a restore
-    # may own different virtual pages as well as different physical pages.
-    _, inverse = torch.unique(indices // page_size, sorted=True, return_inverse=True)
-    count = 0 if inverse.numel() == 0 else int(inverse.max().item()) + 1
-    first = torch.full(
-        (count,), indices.numel(), dtype=torch.int64, device=indices.device
-    )
-    return first.scatter_reduce_(
-        0, inverse, torch.arange(indices.numel(), device=indices.device), reduce="amin"
-    )
 
 
 # Retraction runs under memory pressure; a temporary never exceeds this bound.
@@ -123,16 +107,6 @@ def copy_to_cpu(allocator, indices, *, state_indices, request_row):
                 allocator.arena.entries(band.sub_pool_name), physical[positions], 0
             ),
         )
-        memory = allocator.arena.page_parts.get(band.sub_pool_name)
-        if memory is not None:
-            reps = _page_positions(ids, band.page_size)
-            pages = band.ids.virtual_to_physical[ids[reps] // band.page_size]
-            valid = pages > 0
-            snapshot.page_positions = reps[valid].cpu()
-            for part in memory.parts:
-                snapshot.page_parts[part.name] = _gather_to_cpu(
-                    memory.tensors[part.name], pages[valid], part.row_axis
-                )
         bands[band.sub_pool_name] = snapshot
     current_platform.synchronize()
     return StorageSnapshot(bands=bands)
@@ -160,19 +134,4 @@ def restore_from_cpu(allocator, snapshot, indices, *, state_indices, request_row
             torch.nonzero(valid.cpu(), as_tuple=True)[0],
             0,
         )
-        memory = allocator.arena.page_parts.get(band.sub_pool_name)
-        if memory is not None and saved.page_positions is not None:
-            reps = saved.page_positions.to(physical.device)
-            pages = band.ids.virtual_to_physical[
-                ids.reshape(-1)[reps].to(torch.int64) // band.page_size
-            ]
-            live = pages > 0
-            for part in memory.parts:
-                _scatter_from_cpu(
-                    memory.tensors[part.name],
-                    pages[live],
-                    saved.page_parts[part.name],
-                    torch.nonzero(live.cpu(), as_tuple=True)[0],
-                    part.row_axis,
-                )
     current_platform.synchronize()
