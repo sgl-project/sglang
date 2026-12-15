@@ -44,6 +44,61 @@ from sglang.test.test_utils import CustomTestCase
 register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 
+def _make_xpu_attention_backend(**backend_kwargs):
+    req_to_token = torch.zeros((4, 256), dtype=torch.int32)
+    model_runner = SimpleNamespace(
+        model=None,
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_attention_heads=8),
+            is_encoder_decoder=False,
+            attention_arch=None,
+            v_head_dim=128,
+            head_dim=128,
+        ),
+        req_to_token_pool=SimpleNamespace(row_width=256, req_to_token=req_to_token),
+        token_to_kv_pool=SimpleNamespace(
+            layer_router=SimpleNamespace(routes_to=lambda _kind: False)
+        ),
+        runner_ids=(),
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_dtype_str="auto",
+        page_size=64,
+        device=torch.device("cpu"),
+        sliding_window_size=None,
+        is_hybrid_swa=False,
+        attention_chunk_size=None,
+        is_draft_worker=False,
+    )
+    parallel = SimpleNamespace(
+        tp_size=1,
+        attn_dcp_size=1,
+        attn_dcp_rank=0,
+        dcp_group=None,
+        dcp_comm_backend=None,
+    )
+    exec_state = SimpleNamespace(
+        deterministic=SimpleNamespace(enable_deterministic_inference=False)
+    )
+    spec_state = SimpleNamespace(
+        speculative_eagle_topk=0, speculative_num_draft_tokens=0
+    )
+    with (
+        patch(
+            "sglang.srt.layers.attention.xpu_backend.get_parallel",
+            return_value=parallel,
+        ),
+        patch(
+            "sglang.srt.layers.attention.xpu_backend.get_exec",
+            return_value=exec_state,
+        ),
+        patch(
+            "sglang.srt.layers.attention.xpu_backend.get_spec",
+            return_value=spec_state,
+        ),
+    ):
+        return XPUAttentionBackend(model_runner, **backend_kwargs)
+
+
 class TestXPUGraphMetadata(CustomTestCase):
     def test_full_prefill_swa_page_table_with_multi_token_page_size_and_boundary_masking(
         self,
@@ -1105,7 +1160,7 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(reset_called, [True])
 
     def test_full_prefill_metadata_clears_bidirectional_block_ids(self):
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend = _make_xpu_attention_backend()
         backend.attention_chunk_size = None
         backend.page_size = 64
         backend.max_kv_len = 256
@@ -1129,7 +1184,7 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertFalse(backend.bidirectional_sliding_layers_only)
 
     def test_full_prefill_bidirectional_mm_routes_to_eager(self):
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend = _make_xpu_attention_backend()
         fake_model = SimpleNamespace(prepare_attn_masks=lambda *args, **kwargs: None)
         backend.model_runner = SimpleNamespace(model=fake_model)
 
@@ -1161,7 +1216,7 @@ class TestXPUGraphMetadata(CustomTestCase):
             self.assertTrue(backend.vote_prefill_cuda_graph(sched_batch_mm))
 
     def test_forward_decode_rejects_missing_local_attn_metadata_with_irope(self):
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend = _make_xpu_attention_backend()
         backend.attention_chunk_size = 1024
         backend.dcp_size = 1
         backend.topk = 1
@@ -1194,7 +1249,7 @@ class TestXPUGraphMetadata(CustomTestCase):
             )
 
     def test_mla_decode_workspace_is_not_reallocated_after_graph_capture(self):
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend = _make_xpu_attention_backend()
         backend.device = torch.device("cpu")
         backend.page_size = 64
         backend.max_kv_len = 256
@@ -1254,7 +1309,7 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(prefill_splits, [-1])
 
     def test_decode_metadata_rejects_topk_gt_1_and_handles_variable_draft_extend(self):
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend = _make_xpu_attention_backend()
         backend.device = "cpu"
         backend.page_size = 64
         backend.max_kv_len = 256
