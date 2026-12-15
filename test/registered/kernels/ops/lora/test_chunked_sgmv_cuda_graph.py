@@ -194,7 +194,7 @@ def test_prepare_batch_neutralizes_static_tail_segments():
 
     with get_context().override_server_args(max_lora_chunk_size=16) as server_args:
         backend = ChunkedSgmvLoRABackend(
-            max_loras_per_batch=NUM_LORAS,
+            max_device_loras=NUM_LORAS,
             device=torch.device("cuda"),
             server_args=server_args,
         )
@@ -242,7 +242,7 @@ def test_segment_grid_size_covers_replays_with_smaller_chunks():
 
     with get_context().override_server_args(max_lora_chunk_size=32) as server_args:
         backend = ChunkedSgmvLoRABackend(
-            max_loras_per_batch=NUM_LORAS,
+            max_device_loras=NUM_LORAS,
             device=torch.device("cuda"),
             server_args=server_args,
         )
@@ -469,7 +469,7 @@ def test_prepare_lora_batch_zero_sync_and_exact_metadata():
 
     with get_context().override_server_args(max_lora_chunk_size=16) as server_args:
         dec_backend = ChunkedSgmvLoRABackend(
-            max_loras_per_batch=NUM_LORAS,
+            max_device_loras=NUM_LORAS,
             device=torch.device("cuda"),
             server_args=server_args,
         )
@@ -479,7 +479,7 @@ def test_prepare_lora_batch_zero_sync_and_exact_metadata():
         dec_backend.validate_lora_targets(None, {"qkv_proj", "o_proj"})
 
         ext_backend = ChunkedSgmvLoRABackend(
-            max_loras_per_batch=NUM_LORAS,
+            max_device_loras=NUM_LORAS,
             device=torch.device("cuda"),
             server_args=server_args,
         )
@@ -540,7 +540,7 @@ def test_validate_lora_targets_gates_lm_head_batch_info():
     """Skip lm_head batch metadata when no adapter targets lm_head."""
     with get_context().override_server_args(max_lora_chunk_size=16) as server_args:
         backend = ChunkedSgmvLoRABackend(
-            max_loras_per_batch=NUM_LORAS,
+            max_device_loras=NUM_LORAS,
             device=torch.device("cuda"),
             server_args=server_args,
         )
