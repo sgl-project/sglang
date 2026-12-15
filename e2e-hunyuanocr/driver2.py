@@ -1195,6 +1195,34 @@ def step_pytest():
     return out
 
 
+def step_cookbook():
+    """The cookbook draft: its launch command and its examples, run as written."""
+    if FAKE_SERVER:
+        cmd, ready = [PY, FAKE_SERVER, "--port", PORT], "fired up"
+    else:
+        cmd = [Path(PY).parent / "sglang", "serve", "--model-path", s1.MODEL_ID]
+        cmd += ["--host", "127.0.0.1", "--port", PORT]
+        ready = "fired up and ready to roll"
+    engine = Engine("cookbook", cmd, ready_text=ready)
+    out = {"engine": engine.record, "examples": {}}
+    if not engine.start():
+        return out
+    try:
+        out["info"] = sglang_info(engine)
+        for script in sorted((HERE / "cookbook_examples").glob("*.py")):
+            try:
+                proc = run([PY, str(script)], timeout=600)
+                record = {"exit_code": proc.returncode, "stdout": proc.stdout}
+                record["stderr"] = proc.stderr[-2000:]
+            except subprocess.TimeoutExpired:
+                record = {"exit_code": -1, "stdout": "", "stderr": "timeout after 600s"}
+            out["examples"][script.stem] = record
+            say(f"cookbook {script.stem}: exit {record['exit_code']}")
+    finally:
+        engine.stop()
+    return out
+
+
 def install_vllm(version):
     venv = BENCH / f"vllm-{version}"
     python = venv / "bin/python"
@@ -1299,6 +1327,7 @@ def step_score():
 
 STEPS = [("data", step_data), ("sgl_hf5", step_sgl_hf5), ("hf_pages", step_hf_pages)]
 STEPS += [("sgl_orig", step_sgl_orig), ("robust", step_robust), ("pytest", step_pytest)]
+STEPS += [("cookbook", step_cookbook)]
 STEPS += [(vllm_run_name(v), lambda v=v: vllm_step(v)) for v in VLLM_VERSIONS]
 STEPS += [("score", step_score)]
 
@@ -1553,7 +1582,18 @@ def _write_summary():
                 f"- {key}: exit {value['exit_code']}, {value['summary']} ({value['seconds']}s)"
             )
             lines += [f"  - {line[:300]}" for line in value["failures"][:8]]
-    lines += ["", "## 7. Servers that did not start, step errors", ""]
+    lines += ["", "## 7. Cookbook examples on `sglang serve`", ""]
+    cookbook = load_step("cookbook") or {}
+    if cookbook.get("engine"):
+        lines.append(f"- command: `{cookbook['engine'].get('cmd')}`")
+        lines.append(
+            f"- GPU memory when ready: {cookbook['engine'].get('gpu_used_mib')} MiB"
+        )
+    for key, value in (cookbook.get("examples") or {}).items():
+        lines += [f"- {key}: exit {value['exit_code']}", "", "```text"]
+        lines += (value["stdout"].rstrip() or value["stderr"][-600:]).splitlines()
+        lines += ["```", ""]
+    lines += ["", "## 8. Servers that did not start, step errors", ""]
     for name, _ in STEPS:
         record = load_step(name) or {}
         engine = record.get("engine") or {}
