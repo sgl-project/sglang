@@ -70,11 +70,7 @@ impl Capabilities {
                 .as_str()
                 .ok_or("engine id absent")?
                 .into(),
-            epoch: value["engine_epoch"]
-                .as_str()
-                .or_else(|| value["epoch"].as_str())
-                .ok_or("epoch absent")?
-                .into(),
+            epoch: value["engine_epoch"].as_str().ok_or("epoch absent")?.into(),
             generation: value["executor"]["cache_generation"].as_u64(),
             compatibility,
             public: public.into(),
@@ -90,13 +86,8 @@ impl Capabilities {
         })
     }
 
-    pub fn cancel(&self, context: &Value, reference: &Value) -> Value {
-        let mut command = json!({"kind": "cancel", "ref": reference});
-        // The Engine build advertising "paths" scopes Cancel through ref.context.
-        if self.public.get("paths").is_none() || self.public.get("transfer_paths").is_some() {
-            command["context"] = context.clone();
-        }
-        command
+    pub fn cancel(reference: &Value) -> Value {
+        json!({"kind": "cancel", "ref": reference})
     }
 
     pub fn hash_namespace(&self) -> Option<&str> {
@@ -153,9 +144,7 @@ impl Capabilities {
         if !self.supports("sglang.prefetch") {
             return None;
         }
-        self.public
-            .get("transfer_paths")
-            .unwrap_or(&self.public["paths"])["sglang.prefetch"]
+        self.public["paths"]["sglang.prefetch"]
             .as_array()?
             .iter()
             .find_map(|path| {
@@ -288,34 +277,32 @@ pub(crate) mod tests {
     #[test]
     fn match_advertised_path_version_and_pin_conditions() {
         let prefetch = "sglang.prefetch";
-        for field in ["paths", "transfer_paths"] {
-            let mut public = json!({
-                "actions": {prefetch: ["1.0"], "sglang.pin": ["1.0"]},
-                "pin_protections": [
-                    {"tier": "gpu", "condition": "eviction_exclusion"},
-                    {"tier": "host", "condition": "eviction_priority"},
-                ],
-            });
-            public[field] = json!({prefetch: [["storage_ssd", "storage_dram"], ["host", "gpu"]]});
-            let mut unsupported = public.clone();
-            unsupported["actions"][prefetch] = json!(["2.0"]);
-            assert_eq!(caps(unsupported).prefetch_path(None, None), None);
-            let caps = caps(public);
-            let context = caps.context("router");
-            let cancel = caps.cancel(&context, &json!({"context": context}));
-            assert_eq!(cancel["ref"]["context"], context);
-            assert_eq!(cancel.get("context").is_some(), field == "transfer_paths");
-            let path = |source, destination| caps.prefetch_path(source, destination);
-            assert_eq!(path(None, None), Some(("storage_ssd", "storage_dram")));
-            assert_eq!(path(None, Some("gpu")), Some(("host", "gpu")));
-            assert_eq!(path(Some("storage_ssd"), Some("gpu")), None);
-            let priority = Some("eviction_priority");
-            assert_eq!(caps.pin_tier(None, &[priority]), Some("host"));
-            assert_eq!(caps.pin_tier(Some("gpu"), &[priority]), None);
-            assert_eq!(
-                caps.pin_tier(None, &[priority, Some("eviction_exclusion")]),
-                None
-            );
-        }
+        let public = json!({
+            "paths": {prefetch: [["storage_ssd", "storage_dram"], ["host", "gpu"]]},
+            "actions": {prefetch: ["1.0"], "sglang.pin": ["1.0"]},
+            "pin_protections": [
+                {"tier": "gpu", "condition": "eviction_exclusion"},
+                {"tier": "host", "condition": "eviction_priority"},
+            ],
+        });
+        let mut unsupported = public.clone();
+        unsupported["actions"][prefetch] = json!(["2.0"]);
+        assert_eq!(caps(unsupported).prefetch_path(None, None), None);
+        let caps = caps(public);
+        let context = caps.context("router");
+        let cancel = Capabilities::cancel(&json!({"context": context}));
+        assert_eq!(cancel["ref"]["context"], context);
+        assert!(cancel.get("context").is_none());
+        let path = |source, destination| caps.prefetch_path(source, destination);
+        assert_eq!(path(None, None), Some(("storage_ssd", "storage_dram")));
+        assert_eq!(path(None, Some("gpu")), Some(("host", "gpu")));
+        assert_eq!(path(Some("storage_ssd"), Some("gpu")), None);
+        let priority = Some("eviction_priority");
+        assert_eq!(caps.pin_tier(None, &[priority]), Some("host"));
+        assert_eq!(caps.pin_tier(Some("gpu"), &[priority]), None);
+        assert_eq!(
+            caps.pin_tier(None, &[priority, Some("eviction_exclusion")]),
+            None
+        );
     }
 }

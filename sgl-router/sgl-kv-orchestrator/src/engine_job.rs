@@ -198,7 +198,7 @@ impl Job {
             && !self.cancel_sent
             && !self.terminal()
         {
-            let command = self.caps.cancel(&context, &self.receipt["ref"]);
+            let command = Capabilities::cancel(&self.receipt["ref"]);
             let reply = client.command(&self.url, &command).await?;
             self.cancel_sent = true;
             if reply.get("results").is_some() {
