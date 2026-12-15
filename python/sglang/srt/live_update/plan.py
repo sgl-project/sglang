@@ -4,8 +4,8 @@ The differ names the changed functions, and the stage records say which stages
 each one ran in, under the same ``"<file>::<qualname>"`` keys. A function takes
 the heaviest level its stages ask for, and an edit the heaviest of its
 functions. Functions executed or registered in the HTTP process take a full
-restart, Detokenizer edits take a warm restart (Part 2.1), and WeightCacheDaemon
-edits take ``Level.WEIGHT`` (Part 2.3).
+restart, Detokenizer edits take a warm restart, and WeightCacheDaemon
+edits take ``Level.WEIGHT``.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
     # MODEL_FORWARD only: GRAPHS, preceded by BACKENDS when a function ran there.
     rerun: tuple[Stage, ...] = ()
     functions: tuple[FunctionPlan, ...] = ()
-    # Kernel source paths and selected (path, adapter.family) pairs (Part 4).
+    # Kernel source paths and selected (path, adapter.family) pairs.
     kernel_paths: tuple[str, ...] = ()
     kernel_families: tuple[tuple[str, str], ...] = ()
     # Orthogonal action & invalidation flags computed as a union across all changed
@@ -89,7 +89,6 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def plan(
-    *,
     changes: Sequence[FileChange],
     records: Sequence[StageRecord],
     source_tree: Optional[SourceTree] = None,
@@ -102,31 +101,12 @@ def plan(
     backend_certified: bool = False,
     allow_live_runtime: bool = False,
 ) -> Plan:
-    """Plan ``changes`` against the records of every process of the engine.
+    """Plan ``changes`` against the stage records of every process of the engine.
 
-    For every changed definition across ranks and processes, the planner unions
-    observed ``records`` (plus producer provenance from ``WeightCacheDaemon`` /
-    ``SnapshotManifest`` and Foundry archives) with the possible consumers of
-    the old and candidate code in the active configuration:
-    - Even when ``stages`` is non-empty (e.g. ``{GRAPHS}`` before a scheduler
-      caller has run), an unresolved or static ``SERVE`` consumer contributes
-      the runtime obligation; combining ``SERVE`` with ``BACKENDS``, ``GRAPHS``,
-      or ``FWD`` sets ``Level.MODEL_FORWARD`` **and** ``reenter_event_loop=True``.
-    - A verified forward-only cold edit can qualify for ``Level.MODEL_FORWARD``
-      before first traffic; ``Level.SWAP_ONLY`` applies only when the module is
-      unloaded and unreferenced across live processes and retained artifacts;
-      any unresolved rank/process consumer escalates conservatively to a restart.
-    - When an external weight snapshot or Foundry archive lacks verified
-      producer provenance, ``weight_changed`` and ``forward_changed`` set
-      ``reload_weights=True`` and ``invalidate_graph_archive=True`` respectively
-      (surviving any escalation to ``WARM_RESTART`` or ``FULL_RESTART``).
-
-    Non-Python files owned by an adapter in ``kernels`` populate ``kernel_paths``
-    and schedule ``Level.MODEL_FORWARD``; unowned native files escalate to a
-    restart. Until Part 5 lands, ``allow_live_runtime`` is False and any edit
-    with a ``Stage.SERVE`` / ``reenter_event_loop`` obligation (including shared
-    helpers such as ``ForwardMode.is_decode``) escalates to ``Level.WARM_RESTART``.
-    Unless ``backend_certified`` is True, ``Level.MODEL_FORWARD`` likewise
-    escalates to ``Level.WARM_RESTART`` while preserving ``invalidate_graph_archive=True``.
+    Unions observed stage records, artifact provenance, and static consumers to
+    pick the heaviest required ``Level`` plus orthogonal flags
+    (``reload_weights``, ``invalidate_graph_archive``, ``reenter_event_loop``).
+    Escalates conservatively to ``WARM_RESTART`` when ``allow_live_runtime`` or
+    ``backend_certified`` is False, or when a file is refused or unowned.
     """
     raise NotImplementedError

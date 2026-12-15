@@ -1,4 +1,4 @@
-"""Parent coordinator and rank-side lockstep steps for live code updates (Part 1.6).
+"""Parent coordinator and rank-side lockstep steps for live code updates.
 
 ``LiveUpdateManager`` lives in the surviving HTTP / ``TokenizerManager`` parent
 process: it owns the single ``SourceTree``, runs out-of-rank kernel builds at
@@ -9,7 +9,7 @@ and warm-restarts the worker group if a rank fails after releasing CUDA graphs.
 ``RankUpdater`` lives in each TP ``Scheduler`` process and executes rank-local
 steps, turning worker exceptions into structured ``RankStepReply`` payloads so
 no error kills ``Scheduler`` with ``SIGQUIT`` (while letting
-``LiveUpdateLoopReentry`` unwind the loop in Part 5).
+``LiveUpdateLoopReentry`` unwind the event loop).
 """
 
 from __future__ import annotations
@@ -108,12 +108,11 @@ class WorkerSupervisor(Protocol):
     def expected_processes(self) -> Sequence[tuple[ProcessRole, int, int, int]]:
         """Authoritative live ``(role, rank, pid, generation)`` roster."""
 
-    def collect_records(self, *, deadline_s: float = 30.0) -> list[StageRecord]:
+    def collect_records(self, deadline_s: float = 30.0) -> list[StageRecord]:
         """Snapshot StageRecords of HTTP, Detokenizer, all TP ranks, and WeightDaemon."""
 
     def run_rank_step(
         self,
-        *,
         tx_id: str,
         step: RankStep,
         old_files: Optional[Mapping[str, Optional[str]]] = None,
@@ -126,7 +125,6 @@ class WorkerSupervisor(Protocol):
 
     def warm_restart(
         self,
-        *,
         tree_digest: str,
         weight_digest: str,
         forward_digest: str,
@@ -135,10 +133,10 @@ class WorkerSupervisor(Protocol):
         active_kernels: Sequence[KernelBuild] = (),
         deadline_s: float = 120.0,
     ) -> None:
-        """Respawn TP ranks and detokenizer on ``tree_digest`` while HTTP stays up (Part 2).
+        """Respawn TP ranks and detokenizer on ``tree_digest`` while HTTP stays up.
 
-        Reuses ``WeightCacheDaemon`` (#53081 ``LoadSpec`` / #51486 ``SnapshotManifest``)
-        when ``reload_weights`` is False, and forces a new weight generation when True.
+        Reuses ``WeightCacheDaemon`` (``LoadSpec`` / ``SnapshotManifest``) when
+        ``reload_weights`` is False, and forces a new weight generation when True.
         """
 
 
@@ -147,7 +145,6 @@ class RankUpdater:
 
     def __init__(
         self,
-        *,
         rank: int,
         scheduler: RankScheduler,
         kernels: Sequence[KernelAdapter] = (),
@@ -160,7 +157,6 @@ class RankUpdater:
 
     def handle_step(
         self,
-        *,
         tx_id: str,
         step: RankStep,
         old_files: Optional[Mapping[str, Optional[str]]] = None,
@@ -177,7 +173,6 @@ class LiveUpdateManager:
 
     def __init__(
         self,
-        *,
         source_tree: SourceTree,
         supervisor: WorkerSupervisor,
         kernels: Sequence[KernelAdapter] = (),
@@ -187,24 +182,22 @@ class LiveUpdateManager:
         self._kernels = kernels
 
     def check(
-        self, *, files: Mapping[str, Optional[str]], deadline_s: float = 30.0
+        self, files: Mapping[str, Optional[str]], deadline_s: float = 30.0
     ) -> LiveUpdateReply:
         """Plan ``files`` against every process's stage records; changes nothing."""
         raise NotImplementedError
 
     def prepare(
         self,
-        *,
         files: Mapping[str, Optional[str]],
         base_digest: str,
         deadline_s: float = 120.0,
     ) -> LiveUpdateReply:
-        """Stage ``files`` and build affected kernels out-of-process while serving (Part 4)."""
+        """Stage ``files`` and build affected kernels out-of-process while serving."""
         raise NotImplementedError
 
     def commit(
         self,
-        *,
         base_digest: str,
         tx_id: str = "",
         files: Optional[Mapping[str, Optional[str]]] = None,
@@ -221,7 +214,6 @@ class LiveUpdateManager:
 
     def rollback(
         self,
-        *,
         tx_id: str = "",
         base_digest: str = "",
         deadline_s: float = 120.0,
@@ -232,7 +224,6 @@ class LiveUpdateManager:
 
     def restart(
         self,
-        *,
         base_digest: str = "",
         target_digest: str = "",
         files: Optional[Mapping[str, Optional[str]]] = None,

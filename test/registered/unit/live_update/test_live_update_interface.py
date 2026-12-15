@@ -12,7 +12,7 @@ from sglang.srt.live_update.manager import (
     LiveUpdateStatus,
     PreparedUpdate,
 )
-from sglang.srt.live_update.plan import STAGE_LEVEL, Level, Plan
+from sglang.srt.live_update.plan import STAGE_LEVEL, FunctionPlan, Level, Plan
 from sglang.srt.live_update.recorder import (
     LOAD_MODEL_UTILS,
     LOADER,
@@ -51,6 +51,12 @@ class TestLiveUpdateInterface(CustomTestCase):
             pid=123,
             role=ProcessRole.RANK,
             coverage_complete=True,
+            functions={
+                "srt/models/qwen3.py::Qwen3.forward": {
+                    Stage.GRAPHS: ("ModelRunner.capture_bs",),
+                    Stage.FWD: ("ModelRunner.forward",),
+                }
+            },
             code_as_data=("srt/models/qwen3.py::Qwen3.forward",),
             weight_manifest_version="gen-42",
             graph_archive_digest="arch-abc",
@@ -58,6 +64,13 @@ class TestLiveUpdateInterface(CustomTestCase):
         p = Plan(
             level=Level.MODEL_FORWARD,
             rerun=(Stage.GRAPHS,),
+            functions=(
+                FunctionPlan(
+                    function="srt/models/qwen3.py::Qwen3.forward",
+                    level=Level.MODEL_FORWARD,
+                    stages={Stage.GRAPHS: ("ModelRunner.capture_bs",)},
+                ),
+            ),
             reload_weights=False,
             invalidate_graph_archive=True,
             reenter_event_loop=True,

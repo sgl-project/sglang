@@ -24,7 +24,7 @@ class KernelBuild(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class KernelAdapter(ABC):
-    """One kernel family: SGLang JIT kernels (Part 4.1) or FlashInfer C++ (Part 4.2)."""
+    """One kernel family (for example SGLang JIT kernels or FlashInfer C++)."""
 
     family: str = ""
 
@@ -35,7 +35,6 @@ class KernelAdapter(ABC):
     @abstractmethod
     def prepare(
         self,
-        *,
         staged_tree: SourceTree,
         changed_paths: Sequence[str],
         active_kernels: Sequence[str],

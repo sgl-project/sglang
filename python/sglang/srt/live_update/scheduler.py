@@ -11,7 +11,7 @@ from typing import Protocol
 
 
 class LiveUpdateLoopReentry(Exception):
-    """Unwind the active event loop so runtime code swaps at the outer supervisor (Part 5.1)."""
+    """Unwind the active event loop so runtime code swaps at the outer supervisor."""
 
 
 class RankScheduler(Protocol):
@@ -34,17 +34,17 @@ class RankScheduler(Protocol):
         """Stage.GRAPHS."""
 
     def invalidate_cuda_graph_archive(self) -> None:
-        """Mark any saved Foundry CUDA graph archive stale before recapture (Part 2.4)."""
+        """Mark any saved Foundry CUDA graph archive stale before recapture."""
 
     def release_cuda_graphs(self) -> None:
-        """Release every captured decode, prefill, and metadata-glue CUDA graph (Part 3.3)."""
+        """Release every captured decode, prefill, and metadata-glue CUDA graph."""
 
     def capture_model_signature(self) -> bytes:
-        """Snapshot ``self.model`` parameters, buffers, and module attributes (Part 3.4).
+        """Snapshot ``self.model`` parameters, buffers, and module attributes.
 
-        Reuses ``srt/weight_cache``'s ``nn.Module`` traversal (``load_diff`` /
-        ``validator``, #51486) to record weight/buffer storage pointers (e.g. RoPE
-        ``cos_sin_cache``) and module-level attributes without copying device bytes.
+        Reuses ``srt/weight_cache``'s ``nn.Module`` traversal to record
+        weight/buffer storage pointers (e.g. RoPE ``cos_sin_cache``) and
+        module-level attributes without copying device bytes.
         """
 
     def verify_model_signature(self, baseline: bytes) -> None:
@@ -52,4 +52,4 @@ class RankScheduler(Protocol):
         ``RuntimeError`` if model buffers or lazy module attributes drifted."""
 
     def request_event_loop_reentry(self) -> None:
-        """Leave the event loop after this step and enter it again (Part 5.1)."""
+        """Leave the event loop after this step and enter it again."""

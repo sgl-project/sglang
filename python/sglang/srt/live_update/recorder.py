@@ -36,9 +36,9 @@ class ProcessRole(str, enum.Enum):
     """Role of a recorded process in an engine instance."""
 
     HTTP = "http"  # surviving parent process; edits here need FULL_RESTART
-    DETOKENIZER = "detokenizer"  # restarted with the ranks on WARM_RESTART (Part 2.1)
+    DETOKENIZER = "detokenizer"  # restarted with the ranks on WARM_RESTART
     RANK = "rank"  # TP Scheduler worker
-    WEIGHT_DAEMON = "weight_daemon"  # WeightCacheDaemon owner (Part 2.3 / #50943)
+    WEIGHT_DAEMON = "weight_daemon"  # WeightCacheDaemon owner
 
 
 class Stage(str, enum.Enum):
@@ -62,9 +62,9 @@ class Stage(str, enum.Enum):
 STAGE_MARKERS: dict[tuple[str, str], Stage] = {
     (SCHED, "Scheduler.init_tp_model_worker"): Stage.LOAD_OTHER,
     (LOADER, "_initialize_model"): Stage.CONSTRUCT,
-    # Covers custom and snapshot loaders (including SnapshotLoader from #51486)
-    # dispatched through load_model_with_memory_saver, plus direct loader entry
-    # points and the standalone WeightCacheDaemon.
+    # Covers custom and snapshot loaders dispatched through
+    # load_model_with_memory_saver, plus direct loader entry points and
+    # the standalone WeightCacheDaemon.
     (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
     (LOADER, "*.load_model"): Stage.WEIGHTS,
     (EXPERT_PACK_LOADER, "ExpertPackModelLoader.load_model"): Stage.WEIGHTS,
@@ -100,10 +100,10 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
     code_as_data: tuple[str, ...] = ()
     # Relative paths under sglang imported by this process.
     loaded_files: tuple[str, ...] = ()
-    # Active kernel specialization names loaded on this process (Part 4).
+    # Active kernel specialization names loaded on this process.
     loaded_kernels: tuple[str, ...] = ()
-    # Provenance links to externally built artifacts so skipped startup stages are
-    # never blind spots: SnapshotManifest.version (#53081/#51486) and Foundry archive digest.
+    # Provenance links to externally built artifacts so skipped startup stages
+    # are never blind spots: SnapshotManifest.version and Foundry archive digest.
     weight_manifest_version: str = ""
     graph_archive_digest: str = ""
     # Stages of STAGE_MARKERS that a serving rank never opened: the table is stale.

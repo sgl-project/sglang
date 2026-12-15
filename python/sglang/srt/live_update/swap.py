@@ -34,7 +34,7 @@ class SwapReport(msgspec.Struct, frozen=True, kw_only=True):
     replaced_attrs: tuple[tuple[types.ModuleType, str, object], ...] = ()
 
 
-def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport:
+def apply(module: types.ModuleType, old_src: str, new_src: str) -> SwapReport:
     """Swap the functions of ``module`` whose body or literal defaults differ.
 
     Updates ``__code__``, ``__defaults__``, and ``__kwdefaults__`` together and
@@ -47,7 +47,7 @@ def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport
     raise NotImplementedError
 
 
-def verify(*, module: types.ModuleType, expected_src: str) -> None:
+def verify(module: types.ModuleType, expected_src: str) -> None:
     """Raise if ``module``'s live callables do not match ``expected_src``."""
     raise NotImplementedError
 

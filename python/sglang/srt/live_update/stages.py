@@ -20,7 +20,7 @@ class WeightCorruptedError(RuntimeError):
 
 
 class ResetRegistry:
-    """Per-rank registry of memo resets and cross-layer derived-value checks (Part 3.4)."""
+    """Per-rank registry of memo resets and cross-layer derived-value checks."""
 
     def register_reset(self, name: str, fn: Callable[[], None]) -> None:
         """Register ``fn`` to clear cached dispatchers or factories before rebuild."""
@@ -29,7 +29,6 @@ class ResetRegistry:
     def register_derived_check(
         self,
         name: str,
-        *,
         recompute: Callable[[], Any],
         current: Callable[[], Any],
     ) -> None:
@@ -46,7 +45,6 @@ class ResetRegistry:
 
 
 def teardown_before_swap(
-    *,
     scheduler: RankScheduler,
     invalidate_archive: bool = False,
     release_graphs: bool = True,
@@ -56,7 +54,6 @@ def teardown_before_swap(
 
 
 def rebuild(
-    *,
     scheduler: RankScheduler,
     rerun: Sequence[Stage],
     baseline_signature: bytes,
