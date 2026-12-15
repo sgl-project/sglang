@@ -457,8 +457,11 @@ jobs:
       sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
 
   # Runs the two GLM-5.3 multi-node perf scripts: GLM-5.3-Flash 1P1D 16P
-  # (prefix90 + 16k prefix0 + 1M prefix100 in one file) and GLM-5.3 1P1D 32P
-  # (prefix90 + 16k prefix0 + 1M prefix100 in one file).
+  # (prefix90 + 16k prefix0 in one file) and GLM-5.3 1P1D 32P (prefix90 + 16k
+  # prefix0 in one file). The 1M prefix100 workloads live in
+  # test_npu_glm_5_3_flash_w8a8_1p1d_16p_in1m_out1k_prefix100.py and
+  # test_npu_glm_5_3_w8a8_1p1d_32p_in1m_out1k_prefix100.py, which are not in
+  # this matrix yet.
   nightly-poc-multi-node-specified-tests:
     name: multi-node-poc-specified-tests
     if: true

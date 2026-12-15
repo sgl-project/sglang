@@ -9,10 +9,8 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
     AISBENCHMARK_DATASET_GSM8K,
     GLM_5_3_W8A8_MODEL_PATH,
     GSM8K_DATASET_TEST_FILE,
-    GSM8K_DATASET_TRAIN_FILE,
     TestNpuPerfMultiNodePdSepTestCaseBase,
     generate_gsm8k_dataset,
-    generate_gsm8k_shared_prefix_dataset,
     logger,
 )
 from sglang.test.ascend.test_ascend_utils import (
@@ -235,35 +233,17 @@ GLM_5_3_16K_PREFIX0_WORKLOAD = {
     "output_token_throughput": None,
 }
 
-# 1M/1k workload at the longest sequence length with a 100% prefix cache hit
-# rate. run_aisbench.sh enters the aisbench prefix mode when repeat_rate > 0
-# and hands the rate to the toolkit, which reads "1" as full overlap. Every
-# prompt then shares the same 1M prefix, so the dataset comes from
-# generate_gsm8k_shared_prefix_dataset, which pads one prompt once instead of
-# one per source question. The server caps a request at
-# min(--context-length, KV capacity), so this workload needs a deployment that
-# admits input_len + output_len tokens.
-GLM_5_3_1M_PREFIX100_WORKLOAD = {
-    "input_len": 1048576,
-    "output_len": 1024,
-    "repeat_rate": 1,
-    "max_concurrency": 1,
-    "num_prompts": 16,
-    "dataset_path": "/tmp/datasets/gsm8k_in1m/test.jsonl",
-    # No measured baseline yet for this workload, so no metric is asserted.
-    "tpot": None,
-    "output_token_throughput": None,
-}
-
 
 class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1k_Prefix90_20ms(
     TestNpuPerfMultiNodePdSepTestCaseBase
 ):
     """Test NPU performance for GLM-5.3-w8a8 PD separation 1p1d in128k out1k prefix90
 
-    The 128k/1k prefix90, 16k/1k prefix cache 0 and 1M/1k prefix100 workloads
-    share the PD cluster started in setUpClass, and each one flushes the cache
-    before it runs.
+    The 128k/1k prefix90 and 16k/1k prefix cache 0 workloads share the PD
+    cluster started in setUpClass, and each one flushes the cache before it
+    runs. The 1M/1k prefix100 workload needs a deployment that admits a 1M
+    input, so it lives in
+    test_npu_glm_5_3_w8a8_1p1d_32p_in1m_out1k_prefix100.py.
     """
 
     model_config = GLM_5_3_PD_SEP_MODEL_CONFIG
@@ -311,11 +291,6 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1k_Prefix90_20ms(
         self._generate_prefix0_dataset()
         self._run_workload(GLM_5_3_16K_PREFIX0_WORKLOAD)
 
-    def test_npu_glm_5_3_w8a8_1p1d_32p_in1m_out1k_prefix100(self):
-        """Run the 1M/1k longest sequence workload with a 100% prefix cache hit rate."""
-        self._generate_shared_prefix_dataset(GLM_5_3_1M_PREFIX100_WORKLOAD)
-        self._run_workload(GLM_5_3_1M_PREFIX100_WORKLOAD)
-
     def _run_workload(self, workload=None):
         """Flush the cache, apply the workload overrides, then run the benchmark."""
         self._flush_cache()
@@ -337,24 +312,6 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1k_Prefix90_20ms(
             batch_size=self.num_prompts,
             input_len=GLM_5_3_16K_PREFIX0_WORKLOAD["input_len"],
             output_file=GLM_5_3_16K_PREFIX0_WORKLOAD["dataset_path"],
-        )
-
-    @check_role(allowed_roles=["router"])
-    def _generate_shared_prefix_dataset(self, workload):
-        """Write the shared-prefix GSM8K dataset of a workload that owns a file.
-
-        run_aisbench.sh aborts when the dataset file is missing, and the prefix
-        mode builds its own prompts from --input-len, so the rows only have to
-        carry the shared prefix. A dedicated file keeps this workload
-        independent of the order the test methods run in.
-        """
-        generate_gsm8k_shared_prefix_dataset(
-            model_path=self.model_config.get("model_path"),
-            source_dataset_path=GSM8K_DATASET_TRAIN_FILE,
-            batch_size=workload["num_prompts"],
-            input_len=workload["input_len"],
-            output_file=workload["dataset_path"],
-            output_format="aisbench",
         )
 
     @check_role(allowed_roles=["router"])
