@@ -524,6 +524,75 @@ app = FastAPI(
     **fastapi_telemetry_disabled_kwargs(),
 )
 app.router.route_class = ORJSONRoute
+_SLEEP_GATED_INFERENCE_PATHS = frozenset(
+    {
+        "/generate",
+        "/generate_from_file",
+        "/encode",
+        "/classify",
+        "/score",
+        "/rerank",
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/v1/classify",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/rerank",
+        "/v1/score",
+        "/v1/audio/transcriptions",
+        "/v1/realtime",
+        "/v1/decisions",
+        "/v2/embed",
+        "/v2/rerank",
+        "/rollout/generate",
+        "/invocations",
+        "/vertex_generate",
+        "/api/chat",
+        "/api/generate",
+    }
+)
+
+
+class _SleepModeAdmissionMiddleware:
+    """Pure ASGI middleware that rejects inference requests with HTTP 503
+    while the engine is draining or sleeping, before StreamingResponse
+    can send 200 OK headers."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("method") != "OPTIONS":
+            tm = _global_state.tokenizer_manager if _global_state is not None else None
+            path = (scope.get("path") or "").rstrip("/")
+            if (
+                tm is not None
+                and tm.is_sleeping_or_draining()
+                and path in _SLEEP_GATED_INFERENCE_PATHS
+            ):
+                response = ORJSONResponse(
+                    {
+                        "error": {
+                            "message": (
+                                f"Server is currently {tm.sleep_state} GPU memory; "
+                                "retry on another instance."
+                            ),
+                            "type": "service_unavailable",
+                            "code": 503,
+                        }
+                    },
+                    status_code=503,
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+# Registered before CORSMiddleware and metrics middleware (Starlette wraps
+# middlewares in LIFO order) so 503 rejections still get CORS headers and
+# HTTP request metrics.
+app.add_middleware(_SleepModeAdmissionMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -564,63 +633,6 @@ from sglang.srt.runtime_context import (
 
 elastic_ep_router.route_class = ORJSONRoute
 app.include_router(elastic_ep_router)
-
-_SLEEP_GATED_INFERENCE_PATHS = frozenset(
-    {
-        "/generate",
-        "/generate_from_file",
-        "/encode",
-        "/classify",
-        "/score",
-        "/rerank",
-        "/v1/chat/completions",
-        "/v1/completions",
-        "/v1/embeddings",
-        "/v1/responses",
-        "/v1/messages",
-        "/v1/rerank",
-        "/v1/score",
-        "/v2/rerank",
-        "/rollout/generate",
-    }
-)
-
-
-class _SleepModeAdmissionMiddleware:
-    """Pure ASGI middleware that rejects inference requests with HTTP 503
-    while the engine is draining or sleeping, before StreamingResponse
-    can send 200 OK headers."""
-
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] == "http":
-            tm = _global_state.tokenizer_manager if _global_state is not None else None
-            if (
-                tm is not None
-                and tm.is_sleeping_or_draining()
-                and scope.get("path") in _SLEEP_GATED_INFERENCE_PATHS
-            ):
-                response = ORJSONResponse(
-                    {
-                        "error": {
-                            "message": (
-                                f"Server is currently {tm.sleep_state} GPU memory; "
-                                "retry on another instance."
-                            ),
-                            "type": "service_unavailable",
-                            "code": 503,
-                        }
-                    },
-                    status_code=503,
-                )
-                await response(scope, receive, send)
-                return
-        await self.app(scope, receive, send)
-
-
-app.add_middleware(_SleepModeAdmissionMiddleware)
 
 
 # Outermost, and registered at import so that tokenizer workers get it too.
@@ -871,6 +883,9 @@ async def health_generate(request: Request) -> Response:
     ):
         return Response(status_code=200)
 
+    if _global_state.tokenizer_manager.is_sleeping_or_draining():
+        return Response(status_code=503)
+
     sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
     # uuid keeps rids unique across tokenizer workers (a bare time.time() can
     # collide, and colliding rids overwrite each other's detokenize state).
@@ -1088,6 +1103,21 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                         event += b"data: [DONE]\n\n"
                         done_sent = True
                     yield event
+            except HTTPException as e:
+                out = {
+                    "error": {
+                        "message": str(e.detail),
+                        "type": (
+                            "service_unavailable"
+                            if e.status_code == 503
+                            else "http_error"
+                        ),
+                        "code": e.status_code,
+                        "retryable": e.status_code == 503,
+                    }
+                }
+                yield b"data: " + dumps_json(out) + b"\n\ndata: [DONE]\n\n"
+                done_sent = True
             except ValueError as e:
                 # A client disconnect also surfaces here. It's a client-side
                 # cancellation, not a server error or bad input -- log it and

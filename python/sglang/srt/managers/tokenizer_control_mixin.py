@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 import fastapi
 
+from sglang.srt.constants import GPU_MEMORY_ALL_TYPES
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.communicator import FanOutCommunicator
@@ -920,54 +921,84 @@ class TokenizerControlMixin:
         else:
             return all_parameters
 
+    _sleep_draining: bool = False
+    _offloaded_tags: frozenset[str] = frozenset()
+
+    @property
+    def sleep_state(self) -> str:
+        if self._offloaded_tags:
+            return "sleeping"
+        return "draining" if self._sleep_draining else "active"
+
+    def is_sleeping(self) -> bool:
+        return bool(self._offloaded_tags)
+
+    def is_sleeping_or_draining(self) -> bool:
+        return self._sleep_draining or bool(self._offloaded_tags)
+
+    @staticmethod
+    def _resolve_memory_tags(tags: Optional[List[str]]) -> frozenset[str]:
+        return frozenset(tags) if tags else frozenset(GPU_MEMORY_ALL_TYPES)
+
     async def release_memory_occupation(
         self: TokenizerManager,
         obj: ReleaseMemoryOccupationReqInput,
         request: Optional[fastapi.Request] = None,
     ):
+        if obj.graceful and getattr(self, "tokenizer_ipc_name", None) is not None:
+            raise fastapi.HTTPException(
+                status_code=400,
+                detail=(
+                    "graceful=True is not supported when --tokenizer-worker-num > 1 "
+                    "because sleep state and request draining are not coordinated "
+                    "across multiple tokenizer worker processes."
+                ),
+            )
+
         self.auto_create_handle_loop()
+        target_tags = self._resolve_memory_tags(obj.tags)
         async with self._sleep_transition_lock:
-            if not obj.graceful:
-                results = await self.release_memory_occupation_communicator(obj)
-                success, message = FanOutCommunicator.merge_results(results)
-                if not success:
-                    raise RuntimeError(message)
-                self.sleep_state = "sleeping"
-                return
-
-            prev_state = self.sleep_state
-            self.sleep_state = "draining"
             writer_acquired = False
-            try:
-                if obj.drain_timeout_s is not None:
-                    await asyncio.wait_for(
-                        self.model_update_lock.acquire_writer(),
-                        timeout=obj.drain_timeout_s,
-                    )
-                else:
-                    await self.model_update_lock.acquire_writer()
-                writer_acquired = True
+            if obj.graceful:
+                self._sleep_draining = True
+                try:
+                    if obj.drain_timeout_s is not None:
+                        await asyncio.wait_for(
+                            self.model_update_lock.acquire_writer(),
+                            timeout=obj.drain_timeout_s,
+                        )
+                    else:
+                        await self.model_update_lock.acquire_writer()
+                    writer_acquired = True
+                except asyncio.TimeoutError as e:
+                    self._sleep_draining = False
+                    raise fastapi.HTTPException(
+                        status_code=504,
+                        detail=(
+                            f"Timed out after {obj.drain_timeout_s}s waiting for "
+                            "in-flight requests to drain before releasing GPU memory."
+                        ),
+                    ) from e
+                except BaseException:
+                    self._sleep_draining = False
+                    raise
 
+            try:
                 results = await self.release_memory_occupation_communicator(obj)
-                success, message = FanOutCommunicator.merge_results(results)
-                if not success:
-                    raise RuntimeError(message)
-                self.sleep_state = "sleeping"
-            except asyncio.TimeoutError as e:
-                self.sleep_state = prev_state
-                raise fastapi.HTTPException(
-                    status_code=504,
-                    detail=(
-                        f"Timed out after {obj.drain_timeout_s}s waiting for "
-                        "in-flight requests to drain before releasing GPU memory."
-                    ),
-                ) from e
             except BaseException:
-                self.sleep_state = prev_state
+                # Release was already dispatched; mark target_tags offloaded so
+                # inference stays gated until an explicit resume_memory_occupation().
+                self._offloaded_tags = self._offloaded_tags | target_tags
                 raise
             finally:
+                self._sleep_draining = False
                 if writer_acquired:
                     await self.model_update_lock.release_writer()
+
+            success, message = FanOutCommunicator.merge_results(results)
+            if not success:
+                raise RuntimeError(message)
+            self._offloaded_tags = self._offloaded_tags | target_tags
 
     async def resume_memory_occupation(
         self: TokenizerManager,
@@ -975,9 +1006,10 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
+        target_tags = self._resolve_memory_tags(obj.tags)
         async with self._sleep_transition_lock:
             await self.resume_memory_occupation_communicator(obj)
-            self.sleep_state = "active"
+            self._offloaded_tags = self._offloaded_tags - target_tags
 
     async def collective_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
         self.auto_create_handle_loop()

@@ -698,7 +698,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # several tokenizer workers it reads every worker's. Left None with the
     # counts above.
     unsent_to_ranks: Optional[UnsentToRanks] = None
-    sleep_state: str = "active"
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
@@ -1015,7 +1014,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def is_ready(self) -> bool:
         """Return whether this server should receive new requests."""
-        return not self.is_pause and self.is_healthy()
+        return (
+            not self.is_pause
+            and not self.is_sleeping_or_draining()
+            and self.is_healthy()
+        )
 
     def init_request_logging_and_dumping(self):
         # TODO: Refactor and organize the log export code.
@@ -1069,8 +1072,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # continue_generation only asks the scheduler after a prepare.
         self.checkpoint_active = False
 
-        # Sleep mode lifecycle state: "active" | "draining" | "sleeping"
-        self.sleep_state: str = "active"
+        # Sleep mode lifecycle state (sleep_state derived from _sleep_draining & _offloaded_tags)
+        self._sleep_draining: bool = False
+        self._offloaded_tags: frozenset[str] = frozenset()
         self._sleep_transition_lock = asyncio.Lock()
 
         # Shrink admission gate, scoped to the slots that are leaving.
@@ -1233,12 +1237,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             for i in range(obj.batch_size)
         )
-
-    def is_sleeping(self) -> bool:
-        return self.sleep_state == "sleeping"
-
-    def is_sleeping_or_draining(self) -> bool:
-        return self.sleep_state in ("draining", "sleeping")
 
     async def generate_request(
         self,
