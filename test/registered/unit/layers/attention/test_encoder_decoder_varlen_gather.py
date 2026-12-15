@@ -224,61 +224,62 @@ class TestEncoderDecoderForward(unittest.TestCase):
         )
 
 
-class TestXpuBackendAttentionTpHeads(unittest.TestCase):
-    def _runner(self, num_attention_heads):
-        return SimpleNamespace(
-            model_config=SimpleNamespace(
-                is_encoder_decoder=False,
-                hf_text_config=SimpleNamespace(num_attention_heads=num_attention_heads),
-                attention_arch=xpu_backend.AttentionArch.MHA,
-                head_dim=64,
-                v_head_dim=64,
+def _xpu_backend(
+    *, num_attention_heads, head_dim=64, layer_router=None, tp_size=1, attn_tp_size=1
+):
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            is_encoder_decoder=False,
+            hf_text_config=SimpleNamespace(num_attention_heads=num_attention_heads),
+            attention_arch=xpu_backend.AttentionArch.MHA,
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+        ),
+        sliding_window_size=None,
+        device="cpu",
+        req_to_token_pool=SimpleNamespace(
+            req_to_token=torch.zeros(1, 256, dtype=torch.int32), row_width=256
+        ),
+        token_to_kv_pool=SimpleNamespace(
+            layer_router=layer_router or SimpleNamespace(routes_to=lambda kind: False)
+        ),
+        runner_ids=None,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_dtype_str="auto",
+        page_size=128,
+        is_hybrid_swa=False,
+        is_draft_worker=False,
+    )
+    parallel = SimpleNamespace(
+        tp_size=tp_size, attn_tp_size=attn_tp_size, attn_dcp_size=1, attn_dcp_rank=0
+    )
+    with (
+        patch.object(xpu_backend, "get_parallel", return_value=parallel),
+        patch.object(
+            xpu_backend,
+            "get_spec",
+            return_value=SimpleNamespace(
+                speculative_eagle_topk=None, speculative_num_draft_tokens=None
             ),
-            sliding_window_size=None,
-            device="cpu",
-            req_to_token_pool=SimpleNamespace(
-                req_to_token=torch.zeros(1, 256, dtype=torch.int32), row_width=256
+        ),
+        patch.object(
+            xpu_backend,
+            "get_exec",
+            return_value=SimpleNamespace(
+                deterministic=SimpleNamespace(enable_deterministic_inference=False)
             ),
-            token_to_kv_pool=SimpleNamespace(
-                layer_router=SimpleNamespace(routes_to=lambda kind: False)
-            ),
-            runner_ids=None,
-            kv_cache_dtype=torch.bfloat16,
-            kv_cache_dtype_str="auto",
-            page_size=128,
-            is_hybrid_swa=False,
-            is_draft_worker=False,
-        )
+        ),
+    ):
+        return XPUAttentionBackend(runner)
 
+
+class TestXpuBackendAttentionTpHeads(unittest.TestCase):
     def test_local_heads_follow_attention_tp_width(self):
         for tp_size, attn_tp_size, expected in ((4, 1, 14), (2, 2, 7)):
-            parallel = SimpleNamespace(
-                tp_size=tp_size,
-                attn_tp_size=attn_tp_size,
-                attn_dcp_size=1,
-                attn_dcp_rank=0,
-            )
-            with (
-                self.subTest(tp_size=tp_size, attn_tp_size=attn_tp_size),
-                patch.object(xpu_backend, "get_parallel", return_value=parallel),
-                patch.object(
-                    xpu_backend,
-                    "get_spec",
-                    return_value=SimpleNamespace(
-                        speculative_eagle_topk=None, speculative_num_draft_tokens=None
-                    ),
-                ),
-                patch.object(
-                    xpu_backend,
-                    "get_exec",
-                    return_value=SimpleNamespace(
-                        deterministic=SimpleNamespace(
-                            enable_deterministic_inference=False
-                        )
-                    ),
-                ),
-            ):
-                backend = XPUAttentionBackend(self._runner(num_attention_heads=14))
+            with self.subTest(tp_size=tp_size, attn_tp_size=attn_tp_size):
+                backend = _xpu_backend(
+                    num_attention_heads=14, tp_size=tp_size, attn_tp_size=attn_tp_size
+                )
                 self.assertEqual(backend.num_local_heads, expected)
 
 
@@ -286,34 +287,23 @@ class TestXpuBackendSinkDtype(unittest.TestCase):
     H, HK, D, PAGE = 4, 2, 64, 128
 
     def _backend(self):
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
         cache = torch.zeros(self.PAGE, self.HK, self.D)
-        backend.__dict__.update(
-            attention_chunk_size=None,
-            topk=1,
-            dcp_size=1,
-            kv_cache_dtype_str="auto",
-            use_mla=False,
-            num_splits=0,
-            page_size=self.PAGE,
-            is_encoder_decoder=False,
-            use_sliding_window_kv_pool=False,
-            bidirectional_block_ids=None,
-            bidirectional_sliding_layers_only=False,
-            token_to_kv_pool=SimpleNamespace(
-                layer_router=SimpleNamespace(
-                    read=lambda layer_id: SimpleNamespace(kv=lambda: (cache, cache))
-                )
+        backend = _xpu_backend(
+            num_attention_heads=self.H,
+            head_dim=self.D,
+            layer_router=SimpleNamespace(
+                routes_to=lambda kind: False,
+                read=lambda layer_id: SimpleNamespace(kv=lambda: (cache, cache)),
             ),
-            forward_metadata=SimpleNamespace(
-                local_attn_metadata=None,
-                page_table=torch.zeros(1, 1, dtype=torch.int32),
-                swa_page_table=None,
-                cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
-                cache_seqlens_int32=torch.tensor([8], dtype=torch.int32),
-                max_seq_len_q=1,
-                max_seq_len_k=8,
-            ),
+        )
+        backend.forward_metadata = SimpleNamespace(
+            local_attn_metadata=None,
+            page_table=torch.zeros(1, 1, dtype=torch.int32),
+            swa_page_table=None,
+            cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+            cache_seqlens_int32=torch.tensor([8], dtype=torch.int32),
+            max_seq_len_q=1,
+            max_seq_len_k=8,
         )
         return backend
 

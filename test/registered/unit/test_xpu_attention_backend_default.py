@@ -6,8 +6,10 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 import json
 import os
+import re
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -39,6 +41,7 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         is_mlu=False,
         is_xpu=True,
         has_flashinfer=False,
+        xpu_arch="xe2",
     )
 
     @staticmethod
@@ -288,18 +291,121 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             "triton",
         )
 
-    def test_paged_head_dim_set_matches_the_kernel_dispatch(self):
-        # Copied from sgl-kernel-xpu v0.6.0: FMHA_PREFILL_PAGED_HEAD_DIMS in
-        # src/FMHAPrefillXe20.cmake and FMHA_DECODE_PAGED_HEAD_DIMS in
-        # src/FMHADecodeXe20.cmake generate this set, and the paged-prefill
-        # TORCH_CHECK in src/sycl/flash_attentionXe20.cpp repeats it.
+    def test_mha_limits_match_the_kernel_sources(self):
+        limits = base_module._IntelXpuMhaLimits
         self.assertEqual(
-            base_module._INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES,
-            (64, 80, 96, 128, 192, 256, 512),
+            base_module._INTEL_XPU_MHA_LIMITS,
+            {
+                "xe2": limits(
+                    paged_head_sizes=frozenset({64, 80, 96, 128, 192, 256, 512}),
+                    nopage_head_sizes=frozenset({64, 72, 80, 96, 128, 192, 256, 512}),
+                    dtypes=frozenset({torch.float16, torch.bfloat16}),
+                    soft_cap_head_sizes=frozenset({128, 256}),
+                    alibi_head_sizes=frozenset({128}),
+                    paged_bidirectional_blocks=True,
+                ),
+                "xe3p": limits(
+                    paged_head_sizes=frozenset({64, 128, 256}),
+                    nopage_head_sizes=frozenset({64, 72, 96, 128}),
+                    dtypes=frozenset({torch.bfloat16}),
+                    soft_cap_head_sizes=frozenset(),
+                    alibi_head_sizes=frozenset(),
+                    paged_bidirectional_blocks=False,
+                ),
+            },
+        )
+
+    def test_head_dims_follow_the_xpu_arch(self):
+        served = {
+            ("xe2", None): {64, 80, 96, 128, 192, 256, 512},
+            ("xe2", 1): {64, 80, 96, 128, 192, 256, 512},
+            ("xe3p", None): {64, 128, 256},
+            ("xe3p", 64): {64, 128, 256},
+            ("xe3p", 1): {64, 128},
+        }
+        for (arch, page_size), heads in served.items():
+            for head_dim in (32, 64, 72, 80, 96, 112, 128, 160, 192, 256, 512):
+                expected = "intel_xpu" if head_dim in heads else "triton"
+                with self.subTest(arch=arch, page_size=page_size, head_dim=head_dim):
+                    self.assertEqual(
+                        self._default(
+                            xpu_arch=arch,
+                            page_size=page_size,
+                            model_config=self._model_config(head_dim),
+                        ),
+                        expected,
+                    )
+
+    def test_unknown_xpu_arch_keeps_triton(self):
+        self.assertEqual(self._default(xpu_arch=None), "triton")
+
+    def test_compute_dtype_follows_the_xpu_arch(self):
+        for arch, dtype, expected in (
+            ("xe2", torch.bfloat16, "intel_xpu"),
+            ("xe2", torch.float16, "intel_xpu"),
+            ("xe2", torch.float32, "triton"),
+            ("xe3p", torch.bfloat16, "intel_xpu"),
+            ("xe3p", torch.float16, "triton"),
+            ("xe3p", torch.float32, "triton"),
+        ):
+            with self.subTest(arch=arch, dtype=dtype):
+                self.assertEqual(
+                    self._default(
+                        xpu_arch=arch, model_config=self._model_config(dtype=dtype)
+                    ),
+                    expected,
+                )
+
+    def test_xe3p_keeps_triton_for_features_only_xe2_compiles(self):
+        cases = {
+            "logit soft cap": dict(
+                architecture="Gemma2ForCausalLM", attn_logit_softcapping=50.0
+            ),
+            "alibi": dict(alibi=True),
+            "bidirectional image blocks": dict(
+                architecture="Gemma3ForConditionalGeneration", is_multimodal=True
+            ),
+        }
+        for name, fields in cases.items():
+            for arch, expected in (("xe2", "intel_xpu"), ("xe3p", "triton")):
+                with self.subTest(name, arch=arch):
+                    self.assertEqual(
+                        self._default(
+                            xpu_arch=arch,
+                            page_size=128,
+                            model_config=self._model_config(128, **fields),
+                        ),
+                        expected,
+                    )
+
+    def test_missing_architectures_stay_eligible(self):
+        for architectures in (None, []):
+            for page_size in (None, 1):
+                with self.subTest(architectures=architectures, page_size=page_size):
+                    model_config = self._model_config(is_multimodal=True)
+                    model_config.hf_config.architectures = architectures
+                    self.assertEqual(
+                        self._default(page_size=page_size, model_config=model_config),
+                        "intel_xpu",
+                    )
+
+    def test_docs_list_the_mha_page_sizes(self):
+        doc = Path(__file__).resolve().parents[3] / (
+            "docs/docs/hardware-platforms/xpu.mdx"
+        )
+        listed = re.search(
+            r"intel_xpu attention backend supports \[([\d, ]+)\]", doc.read_text()
+        )
+        self.assertIsNotNone(listed)
+        self.assertEqual(
+            tuple(int(size) for size in listed.group(1).split(",")),
+            base_module._INTEL_XPU_MHA_PAGE_SIZES,
         )
 
     def test_head_dim_outside_the_kernel_set_keeps_triton(self):
-        for head_dim in base_module._INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES:
+        for head_dim in sorted(
+            base_module._INTEL_XPU_MHA_LIMITS["xe2"].paged_head_sizes
+        ):
             with self.subTest(f"served {head_dim}"):
                 self.assertEqual(
                     self._default(model_config=self._model_config(head_dim)),
@@ -534,7 +640,9 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         self.assertEqual(self._default(page_size=1), "intel_xpu")
 
     def test_alibi_outside_head_dim_128_keeps_triton(self):
-        for head_dim in base_module._INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES:
+        for head_dim in sorted(
+            base_module._INTEL_XPU_MHA_LIMITS["xe2"].paged_head_sizes
+        ):
             expected = "intel_xpu" if head_dim == 128 else "triton"
             with self.subTest(f"head_dim {head_dim}"):
                 self.assertEqual(
@@ -629,12 +737,9 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
     def test_logit_soft_cap_outside_head_dim_128_256_keeps_triton(self):
         # torch.ops.sgl_kernel.fwd raises "logit soft-cap is only compiled for
         # head_dim 128 and 256", on the paged and no-page kernels alike.
-        for head_dim in base_module._INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES:
-            expected = (
-                "intel_xpu"
-                if head_dim in base_module._INTEL_XPU_SOFT_CAP_HEAD_SIZES
-                else "triton"
-            )
+        xe2 = base_module._INTEL_XPU_MHA_LIMITS["xe2"]
+        for head_dim in sorted(xe2.paged_head_sizes):
+            expected = "intel_xpu" if head_dim in xe2.soft_cap_head_sizes else "triton"
             with self.subTest(f"head_dim {head_dim}"):
                 self.assertEqual(
                     self._default(
