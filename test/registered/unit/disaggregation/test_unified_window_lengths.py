@@ -9,12 +9,15 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import state_indices_for_request
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     alloc_for_decode_prealloc,
 )
+from sglang.srt.disaggregation.utils import align_window_tails
 from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
@@ -24,6 +27,7 @@ from sglang.srt.mem_cache.kv.decl import (
 )
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
@@ -94,7 +98,7 @@ def _window_sub_pools(storage):
     return [e.sub_pool for e in storage.wire_entries()]
 
 
-def _prefill_pages(storage, seq_len):
+def _prefill_pages(storage, seq_len, *, keep_insert_boundary=False):
     """The pages a prefill sends per window entry for a ``seq_len`` request
     that decode holds no prefix of."""
     req = SimpleNamespace(kv=ReqKvInfo())
@@ -108,6 +112,7 @@ def _prefill_pages(storage, seq_len):
                 req,
                 token_start=0,
                 token_boundary=seq_len,
+                keep_insert_boundary=keep_insert_boundary,
             ).unit_ids
         )
         for sub_pool in _window_sub_pools(storage)
@@ -378,51 +383,181 @@ class TestUnifiedWindowLengths(CustomTestCase):
                 allocator.free(tokens)
                 storage.requests.free(req)
 
+    def test_resume_units_matches_window_tails_with_keep_insert_boundary(self):
+        """BUG REGRESSION: resume_units() must honor keep_insert_boundary so decode
+        never commits an untransferred leading SWA page, while align_window_tails()
+        trims that leading page for decode peers without radix caching."""
+        lengths = (5, 19, 20, 23, 24)
+        for window in (_TARGET_WINDOW, _TARGET_WINDOW - 1):
+            storage = _storage(windows=(window,))
+            allocator = storage.allocator
+            (sub_pool,) = _window_sub_pools(storage)
+            for seq_len in lengths:
+                req = SimpleNamespace(kv=ReqKvInfo())
+                row = storage.acquire([req])[0]
+                tokens = allocator.alloc(-(-seq_len // _PAGE) * _PAGE)
+                storage.requests.req_to_token[row, : len(tokens)] = tokens.to(
+                    torch.int32
+                )
+                prefill_res = storage.resume_units(
+                    sub_pool,
+                    req,
+                    token_start=0,
+                    token_boundary=seq_len,
+                    keep_insert_boundary=True,
+                )
+                for keep in (False, True):
+                    tail = storage.window_tails(seq_len, keep_insert_boundary=keep)[
+                        sub_pool
+                    ]
+                    alloc_begin = seq_len - tail
+                    decode_res = storage.resume_units(
+                        sub_pool,
+                        req,
+                        token_start=0,
+                        token_boundary=seq_len,
+                        keep_insert_boundary=keep,
+                    )
+                    self.assertEqual(decode_res.token_start, alloc_begin)
+                    self.assertEqual(len(decode_res.unit_ids), -(-tail // _PAGE))
+                    for state_type, sp_tag in product(
+                        (StateType.SWA, StateType.BLOCK_SCALE_SWA), (sub_pool, None)
+                    ):
+                        kv_args = SimpleNamespace(
+                            state_types=[state_type],
+                            state_sub_pools=[sp_tag],
+                        )
+                        (aligned,) = align_window_tails(
+                            kv_args,
+                            [prefill_res.unit_ids.tolist()],
+                            [decode_res.unit_ids.tolist()],
+                        )
+                        self.assertEqual(aligned, decode_res.unit_ids.tolist())
+                allocator.free(tokens)
+                storage.requests.free(req)
+
+            # StaticKVStorage (classic paged SWA pool, entry_sub_pool() -> None).
+            req_pool = SimpleNamespace(
+                req_to_token=torch.arange(1, 65, dtype=torch.int32).unsqueeze(0)
+            )
+            alloc = SimpleNamespace(
+                page_size=_PAGE,
+                state=None,
+                get_kvcache=lambda: SimpleNamespace(request_window=None),
+                window_pool_names=lambda: (BaseSWAKVPool.WINDOW_SUB_POOL,),
+                translate_swa_indices_for_transfer=lambda t: t.to(torch.int64),
+                translate_kv_indices_for_transfer=lambda t: t.to(torch.int64),
+            )
+            static_storage = StaticKVStorage(req_pool, alloc)
+            static_storage.bind_window_retention(window, None)
+            req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
+            for seq_len in lengths:
+                for keep in (False, True):
+                    tail = static_storage.window_tails(
+                        seq_len, keep_insert_boundary=keep
+                    )[BaseSWAKVPool.WINDOW_SUB_POOL]
+                    alloc_begin = seq_len - tail
+                    res = static_storage.resume_units(
+                        BaseSWAKVPool.WINDOW_SUB_POOL,
+                        req,
+                        token_start=0,
+                        token_boundary=seq_len,
+                        keep_insert_boundary=keep,
+                    )
+                    self.assertEqual(res.token_start, alloc_begin)
+                    self.assertEqual(len(res.unit_ids), -(-tail // _PAGE))
+
+        # Circular per-request window ring must not extend past its capacity.
+        ring_calls = []
+        ring = SimpleNamespace(
+            page_indices=lambda slot, start, end: (
+                ring_calls.append((start, end))
+                or list(range(start // _PAGE, -(-end // _PAGE)))
+            )
+        )
+        ring_storage = StaticKVStorage(
+            SimpleNamespace(req_to_token=None),
+            SimpleNamespace(
+                page_size=_PAGE,
+                state=None,
+                get_kvcache=lambda: SimpleNamespace(request_window=ring),
+                window_pool_names=lambda: (BaseSWAKVPool.WINDOW_SUB_POOL,),
+            ),
+        )
+        ring_storage.bind_window_retention(_TARGET_WINDOW, None)
+        res = ring_storage.resume_units(
+            BaseSWAKVPool.WINDOW_SUB_POOL,
+            SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0)),
+            token_start=0,
+            token_boundary=20,
+            keep_insert_boundary=True,
+        )
+        self.assertEqual((res.token_start, ring_calls), (4, [(4, 20)]))
+
     @unittest.skipUnless(torch.cuda.is_available(), "the paged take runs on CUDA")
     def test_prealloc_binds_each_window_its_own_tail(self):
         storage = _storage(device="cuda")
         allocator = storage.allocator
-        for seq_len in (5, 23, 37, 64):
-            with self.subTest(seq_len=seq_len):
-                req = SimpleNamespace(kv=ReqKvInfo())
-                row = storage.acquire([req])[0]
-                tails = storage.window_tails(seq_len, keep_insert_boundary=False)
-                kv_loc = alloc_for_decode_prealloc(
-                    storage,
-                    allocator,
-                    req=req,
-                    fill_len=seq_len,
-                    delta_len=seq_len,
-                    prefix_len=0,
-                    total_prefix_len=0,
-                    prefix_indices=None,
-                    uses_swa_tail=True,
-                    window_tails=tails,
-                )
-                self.assertIsNotNone(kv_loc)
-                storage.requests.req_to_token[row, :seq_len] = kv_loc.to(torch.int32)
-                sent = _prefill_pages(_storage(device="cuda"), seq_len)
-                for band in allocator.window_allocators.values():
-                    name = band.sub_pool_name
-                    ids = allocator.id_spaces()[name].ids(kv_loc.to(torch.int64))
-                    bound = int((ids > 0).sum())
-                    tail = tails[name]
-                    # Each window binds the tokens of its own tail, no more.
-                    self.assertEqual(bound, tail, name)
-                    # The pages the decode receives for the window are all
-                    # bound, as many as the prefill sends.
-                    resume = storage.resume_units(
-                        name, req, token_start=0, token_boundary=seq_len
+        for keep_insert_boundary in (False, True):
+            for seq_len in (5, 20, 23, 37, 64):
+                with self.subTest(
+                    keep_insert_boundary=keep_insert_boundary, seq_len=seq_len
+                ):
+                    req = SimpleNamespace(kv=ReqKvInfo())
+                    row = storage.acquire([req])[0]
+                    tails = storage.window_tails(
+                        seq_len, keep_insert_boundary=keep_insert_boundary
                     )
-                    self.assertTrue(bool(torch.all(resume.unit_ids > 0)), name)
-                    self.assertEqual(len(resume.unit_ids), sent[name], name)
-                    self.assertEqual(
-                        req.kv.get_evicted_seqlen(name),
-                        seq_len - tail,
-                        name,
+                    kv_loc = alloc_for_decode_prealloc(
+                        storage,
+                        allocator,
+                        req=req,
+                        fill_len=seq_len,
+                        delta_len=seq_len,
+                        prefix_len=0,
+                        total_prefix_len=0,
+                        prefix_indices=None,
+                        uses_swa_tail=True,
+                        window_tails=tails,
                     )
-                allocator.free(kv_loc)
-                storage.requests.free(req)
+                    self.assertIsNotNone(kv_loc)
+                    storage.requests.req_to_token[row, :seq_len] = kv_loc.to(
+                        torch.int32
+                    )
+                    sent = _prefill_pages(
+                        _storage(device="cuda"),
+                        seq_len,
+                        keep_insert_boundary=keep_insert_boundary,
+                    )
+                    for band in allocator.window_allocators.values():
+                        name = band.sub_pool_name
+                        ids = allocator.id_spaces()[name].ids(kv_loc.to(torch.int64))
+                        bound = int((ids > 0).sum())
+                        tail = tails[name]
+                        # Each window binds the tokens of its own tail, no more.
+                        self.assertEqual(bound, tail, name)
+                        # The pages the decode receives for the window are all
+                        # bound, and cover every page marked live by evicted_seqlen.
+                        resume = storage.resume_units(
+                            name,
+                            req,
+                            token_start=0,
+                            token_boundary=seq_len,
+                            keep_insert_boundary=keep_insert_boundary,
+                        )
+                        self.assertTrue(bool(torch.all(resume.unit_ids > 0)), name)
+                        self.assertEqual(
+                            resume.token_start, req.kv.get_evicted_seqlen(name), name
+                        )
+                        self.assertEqual(len(resume.unit_ids), -(-bound // _PAGE), name)
+                        self.assertEqual(len(resume.unit_ids), sent[name], name)
+                        self.assertEqual(
+                            req.kv.get_evicted_seqlen(name),
+                            seq_len - tail,
+                            name,
+                        )
+                    allocator.free(kv_loc)
+                    storage.requests.free(req)
 
 
 if __name__ == "__main__":
