@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Optional
 
+import torch
+
 from sglang.srt.hardware_backend.sail.attention.gdn_triton import SailTritonGDNKernel
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
@@ -29,12 +31,14 @@ class SailGDNKernelDispatcher(GDNKernelDispatcher):
         verify_backend: Optional[LinearAttnKernelBackend] = None,
         *,
         round_beta_to_input_dtype: bool = False,
+        ssm_state_dtype: Optional[torch.dtype] = None,
     ):
         super().__init__(
             decode_backend,
             prefill_backend,
             verify_backend,
             round_beta_to_input_dtype=round_beta_to_input_dtype,
+            ssm_state_dtype=ssm_state_dtype,
         )
         sail_triton = SailTritonGDNKernel(
             round_beta_to_input_dtype=round_beta_to_input_dtype
