@@ -905,10 +905,12 @@ class C_SchedulerHook(BaseHook):
 
                 if timing is None:
                     hicache_l2_load_dur = StateManager.pop_hicache_l2_load_dur()
+                    hicache_l2_visible_load_dur = hicache_l2_load_dur
                     hicache_l2_load_stats = StateManager.pop_hicache_l2_load_stats()
                     preprocess = C_SchedulerHook.GET_NEW_BATCH_PREFILL_TIME_COST
                 else:
                     hicache_l2_load_dur = timing.load_duration
+                    hicache_l2_visible_load_dur = timing.visible_load
                     hicache_l2_load_stats = result.simulation_l2_stats
                     preprocess = result.simulation_preprocess
                 hicache_l2_backup_dur = StateManager.pop_hicache_l2_backup_dur()
@@ -951,6 +953,7 @@ class C_SchedulerHook(BaseHook):
                     "requests": timing.batch.request_info() if timing else [],
                     "forward_latency": current_inference_dur,
                     "l2_load_latency": hicache_l2_load_dur,
+                    "l2_visible_load_latency": hicache_l2_visible_load_dur,
                     "l2_blocking_wall_latency": timing.blocked_load_wall
                     if timing
                     else 0.0,
