@@ -576,6 +576,44 @@ class TestPrepareServerArgs(CustomTestCase):
         self.assertTrue(joined._radix_eviction_policy_explicitly_set)
         self.assertTrue(configured._radix_eviction_policy_explicitly_set)
 
+    def test_tlru_rejects_nonfinite_token_budgets(self):
+        for config in (
+            '{"threshold": 1e400, "next_prompt_estimate": 2}',
+            '{"threshold": NaN, "next_prompt_estimate": 2}',
+            '{"threshold": 6, "next_prompt_estimate": NaN}',
+        ):
+            with self.subTest(config=config):
+                args = prepare_server_args(
+                    [
+                        "--model-path",
+                        "dummy",
+                        "--radix-eviction-policy",
+                        "tlru",
+                        "--radix-eviction-policy-config",
+                        config,
+                    ]
+                )
+                with self.assertRaisesRegex(ValueError, "finite"):
+                    handle_cache_compatibility(args)
+
+    def test_tlru_accepts_valid_token_budgets(self):
+        for config in (
+            '{"threshold": 6, "next_prompt_estimate": 2}',
+            '{"threshold": 6, "next_prompt_estimate": 2.5}',
+        ):
+            with self.subTest(config=config):
+                args = prepare_server_args(
+                    [
+                        "--model-path",
+                        "dummy",
+                        "--radix-eviction-policy",
+                        "tlru",
+                        "--radix-eviction-policy-config",
+                        config,
+                    ]
+                )
+                handle_cache_compatibility(args)
+
     def test_elastic_ep_backend_none_leaves_elastic_ep_off(self):
         """`--elastic-ep-backend none` is the documented off choice: it must
         resolve to None, which is what every reader tests, on the command line
