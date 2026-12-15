@@ -184,6 +184,16 @@ export const config = {
           stripPrefixes: ["--mm-feature-transport"],
           flags: ["--mm-feature-transport cpu"],
         },
+        {
+          id: "cuda-ipc",
+          label: "CUDA IPC",
+          subtitle: "Lower TTFT",
+          disabled: (s) => ["mi355x", "tpu7x"].includes(s.hw),
+          disableReason: "CUDA IPC transport requires NVIDIA GPUs.",
+          stripPrefixes: ["--mm-feature-transport"],
+          flags: ["--mm-feature-transport cuda_ipc"],
+          hints: ["Measured on H200: lower median TTFT than CPU transport on image requests; the IPC pool reserves 1 GiB on the base GPU by default."],
+        },
       ],
     },
     {
@@ -726,7 +736,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -1279,7 +1289,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache)
           ? (s.kvDsaPair === "bf16-q8-prefill" ? "in-progress" : "verified")
           : "unverified",
@@ -1330,7 +1340,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache)
           ? (s.kvDsaPair === "bf16-q8-prefill" ? "in-progress" : "verified")
           : "unverified",
@@ -1353,7 +1363,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -1375,7 +1385,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache) ? "in-progress" : "unverified",
       env: [],
       flags: [
@@ -1394,7 +1404,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache) ? "in-progress" : "unverified",
       env: [],
       flags: [
