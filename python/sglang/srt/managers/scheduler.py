@@ -2334,6 +2334,9 @@ class Scheduler(
                 ls.mark("smp")
                 ls.meta["mode"] = int(batch is not None and batch.forward_mode.is_extend())
                 ls.meta["nwait"] = len(self.waiting_queue)
+                if ls.meta["mode"]:
+                    ls.meta["ntok"] = batch.extend_num_tokens
+                    ls.meta["ncached"] = sum(batch.prefix_lens)
                 ls.end(batch)
 
             # Update last_batch

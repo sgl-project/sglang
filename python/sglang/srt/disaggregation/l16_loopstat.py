@@ -10,6 +10,13 @@ SGLANG_TRTL16_AB_WIN / _AB_POLL ("base,treat") / _AB_COARSE and _AB_TREAT_BS
 bucket) / _AB_DEFER=1 (deferred metadata send) alternate knobs per window of
 forward_ct, identical on every TP rank, so all ranks switch together; the row's
 knob bits mark the treatment.
+
+Same-server A/B of an env-gated path (TP 1 only: the switch follows the host clock):
+SGLANG_TRTL16_AB_PHASE_S=<s> flips arms in A B B A order every <s> seconds;
+SGLANG_TRTL16_AB_ENV="KEY=a/b,..." sets each KEY to a (arm 0) or b (arm 1) in os.environ
+at each flip, then calls the on_flip hooks so code that read KEY once re-reads it;
+SGLANG_TRTL16_AB_CTL=<file> containing 0 or 1 pins that arm (anything else: the schedule).
+Flips go to <base>.ab.csv (wall clock); rows carry the arm as knob bit 3.
 """
 
 from __future__ import annotations
@@ -19,7 +26,7 @@ import os
 import socket
 import threading
 import time
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import torch
 
@@ -33,7 +40,14 @@ _HOST_COLS = (
     "pf", "in", "pq", "pq_rel", "pq_res", "pp", "pp_rs", "pp_hs", "pp_alloc", "pp_send",
     "px", "px_poll", "ar", "nb", "rb", "prw", "pr", "smp",
 )
-_COLS = ("it", "t_ms", "fct", "B", "gbs", "nnew", "npa", "npre", "nxfer", "nwait", "idle", "ar_n", "knob", "mode") + _HOST_COLS
+_COLS = ("it", "t_ms", "fct", "B", "gbs", "nnew", "npa", "npre", "nxfer", "nwait", "idle", "ar_n", "knob", "mode") + _HOST_COLS + ("ntok", "ncached")
+_ABBA = (0, 1, 1, 0)
+_FLIP_HOOKS: List[Callable[[int], None]] = []
+
+
+def on_flip(fn: Callable[[int], None]) -> None:
+    """Register fn(arm), called after each same-server A/B flip has set the arm's env."""
+    _FLIP_HOOKS.append(fn)
 
 
 def coarse_pad(raw_size: int, buckets) -> Optional[int]:
@@ -88,6 +102,22 @@ class LoopStat:
         self.defer_on = False
         self.sync_counts = {}
         self.knob = 0
+        self.ab_period = int(float(os.environ.get("SGLANG_TRTL16_AB_PHASE_S", "0") or 0) * 1e9)
+        self.ab_env = [
+            (k, *v.split("/", 1))
+            for k, v in (x.split("=", 1) for x in os.environ.get("SGLANG_TRTL16_AB_ENV", "").split(",") if x)
+        ]
+        assert all(len(e) == 3 for e in self.ab_env), "SGLANG_TRTL16_AB_ENV: KEY=a/b,..."
+        self.ab_ctl = os.environ.get("SGLANG_TRTL16_AB_CTL", "")
+        self.ab_arm = -1
+        self.ab_phase = -1
+        self.ab_pin = -1
+        self.ab_ctl_next = 0
+        if self.ab_period:
+            assert get_parallel().tp_size == 1, "SGLANG_TRTL16_AB_PHASE_S follows the host clock: TP 1 only"
+            self.fab = open(base + ".ab.csv", "a") if self.write else None
+            if self.fab:
+                self.fab.write("unix_s,t_ms,fct,phase,arm,pinned\n")
         if os.environ.get("SGLANG_TRTL16_SYNC_DEBUG", "") == "1" and self.write:
             self._install_sync_debug()
 
@@ -130,6 +160,8 @@ class LoopStat:
     def apply_knobs(self) -> None:
         """Call before process_decode_queue; forward_ct is identical across TP ranks."""
         global COARSE_ACTIVE
+        if self.ab_period:
+            self._ab_tick()
         if not self.win:
             return
         w = self.sched.forward_ct // self.win
@@ -153,7 +185,33 @@ class LoopStat:
             b = (w >> pos) & 1
             k |= b << 2
             self.defer_on = bool(b)
-        self.knob = k
+        self.knob = k | (self.knob & 8)
+
+    def _ab_tick(self) -> None:
+        now = _now()
+        if self.ab_ctl and now >= self.ab_ctl_next:
+            self.ab_ctl_next = now + 1_000_000_000
+            try:
+                with open(self.ab_ctl) as fh:
+                    v = fh.read().strip()
+            except OSError:
+                v = ""
+            self.ab_pin = int(v) if v in ("0", "1") else -1
+        phase = (now - self.t0) // self.ab_period
+        arm = self.ab_pin if self.ab_pin >= 0 else _ABBA[phase % 4]
+        if arm == self.ab_arm and phase == self.ab_phase:
+            return
+        self.ab_phase = phase
+        if arm != self.ab_arm:
+            self.ab_arm = arm
+            for key, a, b in self.ab_env:
+                os.environ[key] = b if arm else a
+            for fn in _FLIP_HOOKS:
+                fn(arm)
+        self.knob = (self.knob & 7) | (arm << 3)
+        if self.fab:
+            self.fab.write(f"{time.time():.3f},{(now - self.t0) / 1e6:.3f},{self.sched.forward_ct},{phase},{arm},{int(self.ab_pin >= 0)}\n")
+            self.fab.flush()
 
     # ---- GPU events -----------------------------------------------------------
     def _ev(self) -> torch.cuda.Event:
@@ -202,6 +260,7 @@ class LoopStat:
                 f"{self.it},{(_now() - self.t0) / 1e6:.3f},{self.sched.forward_ct},{bs},{gbs},"
                 f"{m.get('nnew', 0)},{m.get('npa', 0)},{m.get('npre', 0)},{m.get('nxfer', 0)},{m.get('nwait', 0)},{self.idle},{self.ar_n},{self.knob},{m.get('mode', 0)},"
                 + ",".join(str(r[k] // 1000) for k in _HOST_COLS)
+                + f",{m.get('ntok', 0)},{m.get('ncached', 0)}"
             )
         for k in self.row:
             self.row[k] = 0
