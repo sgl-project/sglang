@@ -19,6 +19,8 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class _PlainBuffer:
+    num_sms = 20  # DeepEP's default
+
     @staticmethod
     def get_low_latency_rdma_size_hint(tokens, hidden, ranks, experts):
         return tokens * hidden * ranks * experts
