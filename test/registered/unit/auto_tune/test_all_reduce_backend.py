@@ -264,7 +264,7 @@ class MainTest(CustomTestCase):
 
     PLAN = {BACKEND: {"opener": "scanned", "params": {"qualname": BACKEND}}}
 
-    def run_main(self, tmp, sizes_rows, opened=True, collect_error=None, unscanned=""):
+    def run_main(self, tmp, sizes_rows, opened=True, collect_error=None, unscanned="", mode="eager", capture=None):  # fmt: skip
         def gather(out, local, group=None):
             out[:] = [local, local]
 
@@ -273,10 +273,10 @@ class MainTest(CustomTestCase):
             if collect_error
             else {"return_value": {"tp_size": "2"}}
         )
-        comm = backend() if opened else None
+        comm = backend(capture=capture) if opened else None
         printed = io.StringIO()
         argv = ["--reduce-backend", BACKEND, "--sizes", "1024", "--timeout", "0", "--raw-results-dir", tmp,
-                "--round", "2"]  # fmt: skip
+                "--round", "2", "--mode", mode]  # fmt: skip
         env = {"RANK": "0", "WORLD_SIZE": "2", "LOCAL_RANK": "0"}
         with mock.patch.dict(os.environ, env), \
              mock.patch.object(worker.torch.cuda, "set_device"), \
@@ -305,6 +305,24 @@ class MainTest(CustomTestCase):
             self.assertEqual(len(frame), 2 * 2)
             self.assertEqual(set(frame["round"]), {2})
             self.assertEqual(read_meta(files[0][2]), {"tp_size": "2"})
+
+    def test_a_graph_run_says_whether_the_class_captured_in_a_scope_of_its_own(self):
+        for capture, meta, said in (
+            (contextlib.nullcontext, "own", "own capture()"),
+            (None, "none", "captured plainly"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                files, printed = self.run_main(
+                    tmp, [row(1, 1.0, 1.5)], mode="graph", capture=capture
+                )
+                self.assertEqual(read_meta(files[0][2])["capture"], meta)
+                self.assertIn(said, printed)
+
+    def test_an_eager_run_says_nothing_about_a_capture_it_never_made(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files, printed = self.run_main(tmp, [row(1, 1.0, 1.5)])
+            self.assertNotIn("capture", read_meta(files[0][2]))
+            self.assertNotIn("capture", printed)
 
     def test_a_backend_that_declines_every_size_writes_nothing_and_is_noted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -370,8 +388,8 @@ class ReadFactsTest(CustomTestCase):
             (False, False, False),
         )
         self.assertTrue(facts.has_plain_all_reduce)
-        with facts.capture():
-            facts.close()
+        self.assertIsNone(facts.capture)
+        facts.close()
 
     class Destroys:
         torn_down = False
@@ -633,11 +651,25 @@ class OpenBackendTest(CustomTestCase):
         self.assertEqual((why, opened.name), ("", "fake.Comm"))
         self.assertEqual(opened.check(torch.zeros(4)), None)
 
-    def test_a_class_without_a_capture_context_of_its_own_captures_plainly(self):
+    def test_a_class_without_a_capture_context_of_its_own_brings_none(self):
         opened, _ = self.open(("all_reduce",))
-        with opened.capture():
-            pass
+        self.assertIsNone(opened.capture)
         opened.close()
+
+    def test_a_subclass_is_built_from_the_constructor_it_inherited(self):
+        class Inherits(self.Comm):
+            pass
+
+        self.assertEqual(self.open(("all_reduce",), comm=Inherits)[1], "")
+
+    def test_the_capture_context_a_class_brings_is_the_one_the_graph_is_captured_in(
+        self,
+    ):
+        class Captures(self.Comm):
+            capture = contextlib.nullcontext
+
+        opened, _ = self.open(("all_reduce",), comm=Captures)
+        self.assertIs(opened.capture, Captures.capture)
 
     def test_a_class_that_reports_disabled_is_not_opened_and_says_why(self):
         opened, why = self.open(("all_reduce",), disabled=True)

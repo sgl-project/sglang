@@ -91,7 +91,8 @@ class CommFacts(msgspec.Struct, frozen=True):
     ``min_bytes`` is the size the kernel starts at, ``staging_bytes`` the IPC pool a call that bypasses the class's
     own size check copies through, and ``disabled`` and ``available`` are what the class reports about itself, or
     None when it reports neither. ``enable`` is the scope that turns the collective on for a class that keeps one,
-    else None. The ``has_`` fields say which optional method the class brings;
+    and ``capture`` the scope a graph is captured in, both None for a class that brings neither. The ``has_`` fields
+    say which optional method the class brings;
     ``tracks_capturing`` says it keeps a ``_IS_CAPTURING`` flag, whose value changes when ``capture`` is entered and
     so is read at call time, not here.
     """
@@ -110,7 +111,7 @@ class CommFacts(msgspec.Struct, frozen=True):
     has_symm_mem_check: bool
     has_mscclpp_check: bool
     has_custom_ar_check: bool
-    capture: Callable[[], ContextManager[None]]
+    capture: Optional[Callable[[], ContextManager[None]]]
     enable: Optional[Callable[[], ContextManager[None]]]
     close: Callable[[], None]
 
@@ -150,7 +151,7 @@ def read_facts(comm: Any) -> CommFacts:
         has_symm_mem_check=hasattr(comm, "should_torch_symm_mem_allreduce"),
         has_mscclpp_check=hasattr(comm, "should_mscclpp_allreduce"),
         has_custom_ar_check=hasattr(comm, "should_custom_ar"),
-        capture=getattr(comm, "capture", contextlib.nullcontext),
+        capture=getattr(comm, "capture", None),
         # A class whose collective stays off until a scope turns it on, PyNccl and PyMscclpp: the server enters that
         # scope around the call, so the worker times the call inside it.
         enable=(
@@ -166,14 +167,16 @@ class Backend(msgspec.Struct):
     """One opened all-reduce.
 
     ``check`` returns why a tensor cannot run, or None. ``call`` runs one out-of-place all-reduce and returns its
-    output. ``capture`` is entered around a graph capture, the way ``GroupCoordinator.graph_capture`` enters each
-    communicator's ``capture()``. ``prepare`` gets every size before the first one is timed.
+    output. ``capture`` is the class's own capture scope, entered around a graph capture the way
+    ``GroupCoordinator.graph_capture`` enters each communicator's ``capture()``, and None for a class that brings
+    none: its graph is captured plainly, with no buffer of it registered with the peers. ``prepare`` gets every size
+    before the first one is timed.
     """
 
     check: Callable[[torch.Tensor], Optional[str]]
     call: Callable[[torch.Tensor], Optional[torch.Tensor]]
     close: Callable[[], None] = lambda: None
-    capture: Callable[[], ContextManager[None]] = contextlib.nullcontext
+    capture: Optional[Callable[[], ContextManager[None]]] = None
     prepare: Optional[Callable[[List[int]], None]] = None
     name: str = ""
 
@@ -287,6 +290,8 @@ def _custom_ar_call(
 def _constructor_parameters(cls: type) -> Dict[str, inspect.Parameter]:
     """Parameters ``cls`` can be called with, including the ones it forwards through ``**kwargs`` to a base."""
     merged: Dict[str, inspect.Parameter] = {}
+    # The first ``__init__`` of the MRO is the one a call runs, whether ``cls`` wrote it or inherited it.
+    called = True
     accepts_var_keyword = False
     for klass in cls.__mro__:
         init = klass.__dict__.get("__init__")
@@ -299,9 +304,10 @@ def _constructor_parameters(cls: type) -> Dict[str, inspect.Parameter]:
         var_keyword = any(
             param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()
         )
-        if klass is cls:
+        if called:
             merged.update(parameters)
             accepts_var_keyword = var_keyword
+            called = False
             if not var_keyword:
                 break
             continue
@@ -774,12 +780,15 @@ def time_bursts(
 
 def capture_graph(
     step: Callable[[], torch.Tensor],
-    capture: Callable[[], ContextManager[None]],
+    capture: Optional[Callable[[], ContextManager[None]]],
     ingraph_calls: int,
     barrier: Callable[[], None],
     n_warmup: int,
 ) -> Tuple[CUDAGraph, torch.Tensor]:
     """Warm ``step`` up eagerly, then capture ``ingraph_calls`` back-to-back calls of it into a graph.
+
+    A class that brings no ``capture`` scope is captured plainly, with nothing registered with the peers; whether its
+    replay then reads what it should is what ``graph_error`` measures.
 
     Returns the graph and the output buffer of its last captured call, which a replay writes and ``graph_error`` reads.
     """
@@ -793,7 +802,7 @@ def capture_graph(
     stream.wait_stream(torch.cuda.current_stream())
     # Exiting ``capture`` registers the captured inputs with the peers. That is a collective, so it runs after the
     # capture ends, on every rank.
-    with capture():
+    with capture() if capture is not None else contextlib.nullcontext():
         with torch.cuda.graph(graph, stream=stream):
             for _ in range(ingraph_calls):
                 out = step()
@@ -1242,10 +1251,24 @@ def main(argv: Optional[List[str]] = None) -> None:
             return
         # Collected before the CSV is written: a setup that cannot be collected must not leave a CSV without a meta file.
         meta = collect_meta(args, world_size)
+        said = ""
+        if args.mode == "graph":
+            # Only the class's own capture scope registers the captured buffers with the peers, and most classes
+            # bring none. Both are timed, so both are said here and kept beside the rows: a graph captured plainly
+            # is a weaker measurement, even when its ``precision_error`` comes out small.
+            own = backend.capture is not None
+            meta["capture"] = "own" if own else "none"
+            said = (
+                " (captured in the class's own capture())"
+                if own
+                else " (captured plainly: the class brings no capture())"
+            )
         path = write_results(
             every_row, meta, args.raw_results_dir, args.reduce_backend, args.mode
         )
-        print(f"[{args.reduce_backend}] {args.mode}: written to {path}", flush=True)
+        print(
+            f"[{args.reduce_backend}] {args.mode}: written to {path}{said}", flush=True
+        )
     finally:
         # Close together: a rank that frees its IPC buffers early can leave a peer still using them.
         torch.cuda.synchronize()
