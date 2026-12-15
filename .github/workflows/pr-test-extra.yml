@@ -154,12 +154,13 @@ jobs:
     secrets: inherit
 
   simulator-test-cpu:
-    needs: [check-changes, call-gate, rust-ext-build]
+    needs: [check-changes, call-gate, rust-ext-build, sgl-router-build]
     if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
     uses: ./.github/workflows/_pr-test-simulator-cpu.yml
     with:
       check_changes: ${{ toJson(needs.check-changes.outputs) }}
       caller_inputs: ${{ toJson(inputs) }}
+      sgl_router_artifact: ${{ needs.sgl-router-build.outputs.artifact_name }}
       rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
     # No `secrets: inherit`: this hosted CPU job has no secret consumer.
 
