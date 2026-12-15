@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU H.264/AAC output with bounded parallel frame conversion."""
+
+import os
+import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from fractions import Fraction
+from functools import lru_cache
+
+import numpy as np
+
+from sglang.multimodal_gen.runtime.postprocess.ffmpeg_video_encoder import X264_PRESET
+
+_MAX_CONVERSION_THREADS = 8
+_MAX_PENDING_FRAMES = 16
+_frame_state = threading.local()
+
+
+@lru_cache(maxsize=1)
+def _frame_executor() -> ThreadPoolExecutor:
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return ThreadPoolExecutor(
+        max_workers=min(_MAX_CONVERSION_THREADS, cpus), thread_name_prefix="video-yuv"
+    )
+
+
+def _prepare_frame(frame: np.ndarray, width: int, height: int):
+    import av
+    from av.video.reformatter import VideoReformatter
+
+    channels = frame.shape[2] if frame.ndim == 3 else 1
+    pixel_format = {1: "gray", 3: "rgb24", 4: "rgba"}[channels]
+    if channels == 1:
+        frame = frame.reshape(frame.shape[:2])
+    source = av.VideoFrame.from_ndarray(
+        np.ascontiguousarray(frame), format=pixel_format
+    )
+    reformatter = getattr(_frame_state, "reformatter", None)
+    if reformatter is None:
+        reformatter = _frame_state.reformatter = VideoReformatter()
+    return reformatter.reformat(
+        source, width=width, height=height, format="yuv420p", interpolation="BICUBIC"
+    )
+
+
+def _iter_prepared_frames(frames: list, width: int, height: int):
+    executor = _frame_executor()
+    pending = deque()
+    shape = np.asarray(frames[0]).shape
+    try:
+        for frame in frames:
+            frame = np.asarray(frame)
+            if frame.shape != shape or frame.dtype != np.uint8:
+                raise ValueError(
+                    "video frames must have matching shapes and uint8 dtype"
+                )
+            pending.append(executor.submit(_prepare_frame, frame, width, height))
+            if len(pending) == _MAX_PENDING_FRAMES:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+    finally:
+        for future in pending:
+            future.cancel()
+
+
+def _encode_audio(container, audio: np.ndarray, sample_rate: int) -> None:
+    import av
+    from av.codec import Codec
+
+    samples = np.asarray(audio, dtype=np.float32)
+    if samples.ndim == 1:
+        samples = samples[:, None]
+    layout = av.AudioLayout(f"{samples.shape[1]}c").name
+    rates = Codec("aac", "w").audio_rates
+    output_rate = min(rates, key=lambda rate: abs(rate - sample_rate))
+    stream = container.add_stream("aac", rate=output_rate)
+    stream.layout = layout
+    frame = av.AudioFrame.from_ndarray(
+        np.ascontiguousarray(samples.T), format="fltp", layout=layout
+    )
+    frame.sample_rate = sample_rate
+    frame.pts = 0
+    frame.time_base = Fraction(1, sample_rate)
+    for packet in stream.encode(frame):
+        container.mux(packet)
+    for packet in stream.encode():
+        container.mux(packet)
+
+
+def save_video_pyav(
+    save_file_path: str,
+    frames: list,
+    *,
+    fps: int,
+    quality: float,
+    x264_preset: str | None = None,
+    audio: np.ndarray | None = None,
+    audio_sample_rate: int | None = None,
+) -> None:
+    """Encode uint8 frames and optional sample-major audio directly into an MP4.
+
+    Prepare up to 16 frames ahead, with one reformatter per conversion thread.
+    Encode and mux on the calling thread to preserve frame order.
+    """
+    import av
+
+    if not frames:
+        raise ValueError("video output requires at least one frame")
+    if not 1 <= quality <= 10:
+        raise ValueError("video quality must be between 1 and 10")
+    height, width = np.asarray(frames[0]).shape[:2]
+    # Preserve the existing output's macroblock alignment.
+    output_width = (width + 15) // 16 * 16
+    output_height = (height + 15) // 16 * 16
+    rate = Fraction(str(fps)).limit_denominator(10000)
+    with av.open(save_file_path, mode="w", format="mp4") as container:
+        video_stream = container.add_stream("libx264", rate=rate)
+        video_stream.width = output_width
+        video_stream.height = output_height
+        video_stream.pix_fmt = "yuv420p"
+        video_stream.options = {
+            "preset": x264_preset or X264_PRESET,
+            "crf": str(int((1 - quality / 10.0) * 51)),
+        }
+        if audio is not None and audio.size:
+            if not audio_sample_rate:
+                raise ValueError("audio output requires a sample rate")
+            # Encode audio first so muxing need not retain the entire video
+            # while waiting for the audio stream's initial packets.
+            _encode_audio(container, audio, audio_sample_rate)
+
+        with closing(
+            _iter_prepared_frames(frames, output_width, output_height)
+        ) as prepared:
+            for index, frame in enumerate(prepared):
+                frame.pts = index
+                frame.time_base = 1 / rate
+                for packet in video_stream.encode(frame):
+                    container.mux(packet)
+        for packet in video_stream.encode():
+            container.mux(packet)

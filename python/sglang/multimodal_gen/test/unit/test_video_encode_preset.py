@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     save_outputs,
 )
 from sglang.multimodal_gen.runtime.postprocess import ffmpeg_video_encoder as x264
+from sglang.multimodal_gen.runtime.postprocess.pyav_video_encoder import save_video_pyav
 
 FPS = 8
 FRAMES = 8
@@ -33,6 +34,12 @@ SIZE = 64
 # Options libx264 derives from the preset alone, so a reference encode pins them
 # without hard-coding values that move with the x264 build.
 PRESET_DERIVED_KEYS = ("subme", "ref", "rc_lookahead", "me", "trellis")
+
+
+@pytest.fixture(autouse=True)
+def use_default_video_encoder():
+    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(False):
+        yield
 
 
 @pytest.mark.skipif(os.name != "posix", reason="fixture uses an executable script")
@@ -277,6 +284,88 @@ def test_materialized_video_uses_ffmpeg(tmp_path, monkeypatch, with_audio, compr
 def test_ffmpeg_failure_is_reported(tmp_path):
     with pytest.raises(RuntimeError, match="ffmpeg video encoding failed"):
         x264.save_video_ffmpeg(
+            str(tmp_path / "invalid.mp4"),
+            [np.zeros((16, 16, 3), dtype=np.uint8)],
+            fps=FPS,
+            quality=5,
+            x264_preset="invalid",
+        )
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+@pytest.mark.parametrize("with_audio", [False, True])
+@pytest.mark.parametrize("compression", [10, 100])
+@pytest.mark.parametrize("channels", [1, 3, 4])
+@pytest.mark.parametrize("sample_rate", [32000, 13000])
+def test_materialized_video_uses_pyav(
+    tmp_path, monkeypatch, with_audio, compression, channels, sample_rate
+):
+    def reject_imageio(*args, **kwargs):
+        raise AssertionError("video output must use PyAV directly")
+
+    monkeypatch.setattr(output_utils.imageio, "mimsave", reject_imageio)
+    rng = np.random.default_rng(3)
+    # Exercise non-contiguous RGB input and macroblock-aligned scaling.
+    frames = rng.integers(0, 256, (FRAMES, 30, 34, channels), dtype=np.uint8)[
+        :, :, ::-1
+    ]
+    saved = tmp_path / "materialized.mp4"
+    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(True):
+        save_materialized_output(
+            MaterializedOutput(
+                sample=None,
+                frames=list(frames),
+                audio=np.zeros((sample_rate, 2), dtype=np.float32)
+                if with_audio
+                else None,
+                fps=FPS,
+            ),
+            DataType.VIDEO,
+            str(saved),
+            audio_sample_rate=sample_rate,
+            output_compression=compression,
+            x264_preset="ultrafast",
+        )
+    streams = json.loads(
+        subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-count_frames",
+                "-show_streams",
+                "-of",
+                "json",
+                str(saved),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )["streams"]
+    video = next(stream for stream in streams if stream["codec_type"] == "video")
+    assert (video["width"], video["height"]) == (48, 32)
+    assert video["codec_name"] == "h264"
+    assert int(video["nb_read_frames"]) == FRAMES
+    assert video["r_frame_rate"] == f"{FPS}/1"
+    options = _x264_options(saved)
+    if compression == 100:
+        assert options["qp"] == "0"
+    else:
+        assert options["crf"] == f"{int((1 - compression / 100) * 51):.1f}"
+    audio = [stream for stream in streams if stream["codec_type"] == "audio"]
+    assert bool(audio) == with_audio
+    if with_audio:
+        assert audio[0]["codec_name"] == "aac"
+        assert audio[0]["sample_rate"] == str(32000 if sample_rate == 32000 else 12000)
+        assert audio[0]["channels"] == 2
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_pyav_failure_is_reported(tmp_path):
+    av = pytest.importorskip("av")
+    with pytest.raises(av.error.FFmpegError):
+        save_video_pyav(
             str(tmp_path / "invalid.mp4"),
             [np.zeros((16, 16, 3), dtype=np.uint8)],
             fps=FPS,

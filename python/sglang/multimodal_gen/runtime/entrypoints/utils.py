@@ -40,6 +40,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
 )
 from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
 from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
+from sglang.srt.environ import envs as runtime_envs
 from sglang.srt.observability.trace import TraceReqContext
 
 logger = init_logger(__name__)
@@ -1162,31 +1163,57 @@ def save_materialized_output(
     os.makedirs(os.path.dirname(save_file_path), exist_ok=True)
     if data_type == DataType.VIDEO:
         quality = output_compression / 10 if output_compression is not None else 5
-        saved_with_audio = _try_save_video_with_audio(
-            save_file_path=save_file_path,
-            frames=materialized.frames,
-            fps=materialized.fps,
-            audio=materialized.audio,
-            audio_sample_rate=audio_sample_rate,
-            quality=quality,
-            x264_preset=x264_preset,
-        )
-        if not saved_with_audio:
-            x264.save_video_ffmpeg(
+        if runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.get():
+            from sglang.multimodal_gen.runtime.postprocess.pyav_video_encoder import (
+                save_video_pyav,
+            )
+
+            audio_np = _normalize_audio_to_numpy(materialized.audio)
+            selected_sr = (
+                _pick_audio_sample_rate(
+                    audio_np=audio_np,
+                    audio_sample_rate=audio_sample_rate,
+                    fps=materialized.fps,
+                    num_frames=len(materialized.frames),
+                )
+                if audio_np is not None
+                else None
+            )
+            save_video_pyav(
                 save_file_path,
                 materialized.frames,
                 fps=materialized.fps,
                 quality=quality,
                 x264_preset=x264_preset,
+                audio=audio_np,
+                audio_sample_rate=selected_sr,
             )
-
-            _maybe_mux_audio_into_mp4(
+        else:
+            saved_with_audio = _try_save_video_with_audio(
                 save_file_path=save_file_path,
-                audio=materialized.audio,
                 frames=materialized.frames,
                 fps=materialized.fps,
+                audio=materialized.audio,
                 audio_sample_rate=audio_sample_rate,
+                quality=quality,
+                x264_preset=x264_preset,
             )
+            if not saved_with_audio:
+                x264.save_video_ffmpeg(
+                    save_file_path,
+                    materialized.frames,
+                    fps=materialized.fps,
+                    quality=quality,
+                    x264_preset=x264_preset,
+                )
+
+                _maybe_mux_audio_into_mp4(
+                    save_file_path=save_file_path,
+                    audio=materialized.audio,
+                    frames=materialized.frames,
+                    fps=materialized.fps,
+                    audio_sample_rate=audio_sample_rate,
+                )
     elif len(materialized.frames) > 1:
         for i, image in enumerate(materialized.frames):
             parts = save_file_path.rsplit(".", 1)
