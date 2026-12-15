@@ -199,6 +199,8 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
             create=True,
         ):
             video = self._load(b"video", Modality.VIDEO)
+            # The CPU retry after a GPU OOM keys on this; a pinned cuda:N counts.
+            self.assertTrue(video.decodes_on_cuda)
             # Processors read frames on the event-loop thread, which stays on cuda:0.
             video.get_frames_as_tensor([0, 1, 2, 3])
             video.get_frames_at([0])

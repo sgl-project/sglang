@@ -1,6 +1,10 @@
 import asyncio
+import multiprocessing
+import sys
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -30,14 +34,56 @@ from sglang.srt.disaggregation.encoder.server import (
     MMError,
     meta_registry,
 )
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.plugins import GENERAL_PLUGINS_GROUP
+from sglang.srt.utils import video_decoder
 from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+
+_PLUGIN = "encoder_worker_video_backend"
+_PLUGIN_MODULE = f"""\
+from sglang.srt.utils import video_decoder
+
+
+def register():
+    video_decoder.register_video_decoder_backend(
+        "{_PLUGIN}", video_decoder.DecordBackend
+    )
+"""
+_WORKER_ENTRIES = ("launch_encoder", "launch_dp_worker")
+
+
+def _report_worker_plugin_backend(entry: str, out) -> None:
+    async def report(*args):
+        out.put((entry, _PLUGIN in video_decoder._VIDEO_DECODER_BACKENDS))
+
+    # The real worker entry points, minus the loop that loads the model.
+    with (
+        patch.object(encoder_server, "publish"),
+        patch.object(encoder_server, "run_encoder", report),
+        patch.object(encoder_runtime, "publish"),
+        patch.object(encoder_runtime, "configure_logger"),
+        patch.object(encoder_runtime, "run_dp_worker", report),
+    ):
+        if entry == "launch_encoder":
+            encoder_server.launch_encoder(
+                server_args=None, schedule_path=None, dist_init_method=None, rank=1
+            )
+        else:
+            encoder_runtime.launch_dp_worker(
+                server_args=None,
+                dp_rank=0,
+                gpu_id=0,
+                dispatch_path=None,
+                release_path=None,
+                result_path=None,
+            )
 
 
 class TestEncoderMessagePack(CustomTestCase):
@@ -614,6 +660,42 @@ class TestMooncakeTransferShutdown(CustomTestCase):
             self.assertEqual(deregistration, [(embedding.data_ptr(), True)])
 
         asyncio.run(run())
+
+
+class TestEncoderWorkerPlugins(CustomTestCase):
+    def test_spawned_workers_load_general_plugins(self):
+        """A video decoder backend registered by an installed general plugin is
+        available in spawned TP and DP encoder workers, not only in their launcher."""
+        context = multiprocessing.get_context("spawn")
+        out = context.Queue()
+        with tempfile.TemporaryDirectory() as site_dir:
+            Path(site_dir, f"{_PLUGIN}.py").write_text(_PLUGIN_MODULE)
+            dist_info = Path(site_dir, f"{_PLUGIN}-0.dist-info")
+            dist_info.mkdir()
+            (dist_info / "METADATA").write_text(f"Name: {_PLUGIN}\nVersion: 0\n")
+            (dist_info / "entry_points.txt").write_text(
+                f"[{GENERAL_PLUGINS_GROUP}]\n{_PLUGIN} = {_PLUGIN}:register\n"
+            )
+            # A spawned child starts from its parent's sys.path and environment.
+            with (
+                patch.object(sys, "path", [site_dir, *sys.path]),
+                envs.SGLANG_PLUGINS.override(_PLUGIN),
+            ):
+                workers = [
+                    context.Process(
+                        target=_report_worker_plugin_backend,
+                        args=(entry, out),
+                        daemon=True,
+                    )
+                    for entry in _WORKER_ENTRIES
+                ]
+                for worker in workers:
+                    worker.start()
+                    self.addCleanup(worker.kill)
+            for worker in workers:
+                worker.join(timeout=120)
+            registered = dict(out.get(timeout=5) for _ in _WORKER_ENTRIES)
+        self.assertEqual(registered, dict.fromkeys(_WORKER_ENTRIES, True))
 
 
 if __name__ == "__main__":
