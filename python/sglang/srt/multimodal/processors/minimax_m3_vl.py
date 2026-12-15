@@ -472,6 +472,7 @@ def _media_token_runs(input_ids: List[int], token_id: int) -> List[Tuple[int, in
 
 
 class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
+    pixel_values_in_model_dtype = True
     models = [MiniMaxM3SparseForConditionalGeneration]
 
     gpu_image_decode = False
