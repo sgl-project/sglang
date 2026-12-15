@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 from collections.abc import Mapping
@@ -41,6 +42,8 @@ from sglang.srt.lora.moe.plan import (
     GateUpOverlap,
     MoeLoraLaunchConfig,
     MoePlan,
+    RouteBuilderFamily,
+    RouteRequirement,
     SelectedPlan,
     Site,
     resolve_plans,
@@ -59,6 +62,22 @@ from sglang.srt.lora.workspace import (
 logger = logging.getLogger(__name__)
 
 _BASE_ONLY_ROWS = {Phase.PREFILL: "route_major", Phase.DECODE: "expert_major"}
+
+
+@functools.cache
+def _beside_base_routes(
+    plan: MoePlan,
+) -> tuple[frozenset[RouteRequirement], frozenset[RouteRequirement]]:
+    """Split a plan's routes for building beside the base stage: the ones gate/up
+    LoRA-A waits for, and the ones a second side stream builds beside it."""
+    every = plan.route_requirements()
+    own = plan.gate_up_a.route_requirements()
+    rest = every - own
+    # Raw routes are host-side views; only the others launch a GPU kernel.
+    if rest <= {RouteRequirement.RAW_PER_EXPERT, RouteRequirement.RAW_SHARED_OUTER}:
+        return every, frozenset()
+    return own, rest
+
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -407,21 +426,10 @@ class MoeLoraRunner:
         num_tokens: int,
     ) -> torch.Tensor:
         topk_ids = topk_output.topk_ids
-        routes = build_moe_routes(
-            selected.plan,
-            topk_ids=topk_ids,
-            token_lora_mapping=batch.token_lora_mapping,
-            num_local_experts=self.num_local_experts,
-            max_loras=batch.max_loras,
-            block_size=launch_config.routing_block_size,
-            workspace=self.workspace,
-        )
-
-        gate_up, base_gemm_state, gateup_out = self._run_gate_up(
+        routes, gate_up, base_gemm_state, gateup_out = self._run_gate_up(
             selected.plan,
             launch_config,
             provider,
-            routes,
             hidden_states,
             topk_ids,
             batch,
@@ -837,15 +845,37 @@ class MoeLoraRunner:
         plan: MoePlan,
         launch_config: MoeLoraLaunchConfig,
         provider: MoeBaseProvider,
-        routes: MoeLoraRoutes,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         batch: MoeLoraBatch,
         num_tokens: int,
-    ) -> tuple[_LoraStageState, object, torch.Tensor]:
+    ) -> tuple[MoeLoraRoutes, _LoraStageState, object, torch.Tensor]:
         state = _LoraStageState()
+        routes = MoeLoraRoutes()
+        build_routes = functools.partial(
+            build_moe_routes,
+            plan,
+            topk_ids=topk_ids,
+            token_lora_mapping=batch.token_lora_mapping,
+            num_local_experts=self.num_local_experts,
+            max_loras=batch.max_loras,
+            block_size=launch_config.routing_block_size,
+            workspace=self.workspace,
+            out=routes,
+        )
+        if (
+            plan.route_builder is RouteBuilderFamily.BESIDE_BASE
+            and plan.gate_up_overlap is not GateUpOverlap.NONE
+            and provider.routes_beside_base
+        ):
+            a_routes, other_routes = _beside_base_routes(plan)
+        else:
+            build_routes()
+            a_routes = other_routes = None
 
         def gate_up_a() -> None:
+            if a_routes:
+                build_routes(requirements=a_routes)
             state.rank = self._run_a(
                 launch_config,
                 plan.gate_up_a,
@@ -892,6 +922,15 @@ class MoeLoraRunner:
             provider.gateup(base_gemm_state, gateup_out)
             return base_gemm_state, gateup_out
 
+        side_a = gate_up_a
+        if other_routes:
+            side_a = functools.partial(
+                self.workspace.run_parallel,
+                name="route:beside_a",
+                device=hidden_states.device,
+                compute=gate_up_a,
+                side=lambda: build_routes(requirements=other_routes),
+            )
         if plan.gate_up_overlap is GateUpOverlap.NONE:
             gate_up_a()
             if plan.gate_up_b is not None:
@@ -902,14 +941,14 @@ class MoeLoraRunner:
                 name=plan.gate_up_overlap.value,
                 device=hidden_states.device,
                 compute=base,
-                side=gate_up_a,
+                side=side_a,
             )
             if plan.gate_up_b is not None:
                 gate_up_b()
         else:
 
             def gate_up_a_b() -> None:
-                gate_up_a()
+                side_a()
                 gate_up_b()
 
             base_gemm_state, gateup = self.workspace.run_parallel(
@@ -918,7 +957,7 @@ class MoeLoraRunner:
                 compute=base,
                 side=gate_up_a_b,
             )
-        return state, base_gemm_state, gateup
+        return routes, state, base_gemm_state, gateup
 
     def _run_act(
         self,
