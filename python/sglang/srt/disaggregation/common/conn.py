@@ -6,6 +6,7 @@ import dataclasses
 import logging
 import threading
 import time
+import uuid
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
@@ -117,6 +118,19 @@ from sglang.srt.utils.network import (
 )
 
 logger = logging.getLogger(__name__)
+
+# HTTP response header emitted by CommonKVBootstrapServer to identify a single
+# prefill server process lifetime so decode heartbeats detect fast restarts.
+BOOTSTRAP_INSTANCE_ID_HEADER = "X-SGLang-Instance-Id"
+
+
+def _get_response_instance_id(response) -> str:
+    """Return the ``X-SGLang-Instance-Id`` header value, or ``""`` if absent."""
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return ""
+    value = headers.get(BOOTSTRAP_INSTANCE_ID_HEADER, "")
+    return value if isinstance(value, str) else ""
 
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
@@ -511,6 +525,7 @@ class CommonKVManager(BaseKVManager):
             self.required_prefill_response_num_table: Dict[int, int] = {}
             self.prefill_info_table: Dict[str, PrefillServerInfo] = {}
             self.heartbeat_failures: Dict[str, int] = {}
+            self.prefill_instance_ids: Dict[str, str] = {}
             self.session_pool: Dict = defaultdict(requests.Session)
             self.session_pool_lock = threading.Lock()
             self.addr_to_rooms_tracker: Dict[str, Set[int]] = defaultdict(set)
@@ -1928,6 +1943,7 @@ class CommonKVManager(BaseKVManager):
             return True
 
         info: PrefillServerInfo = None
+        instance_id = ""
         try:
             url = (
                 f"http://{bootstrap_addr}/route?"
@@ -1936,6 +1952,7 @@ class CommonKVManager(BaseKVManager):
             )
             response = requests.get(url, timeout=5)
             if response.status_code == 200:
+                instance_id = _get_response_instance_id(response)
                 data = response.json()
                 # Drop fields from newer prefills.
                 known = {f.name for f in dataclasses.fields(PrefillServerInfo)}
@@ -2114,7 +2131,12 @@ class CommonKVManager(BaseKVManager):
                 )
 
         self._resolve_rank_mapping(info)
-        self.prefill_info_table[bootstrap_addr] = info
+        lock = getattr(self, "connection_lock", None)
+        with lock if lock is not None else nullcontext():
+            self.prefill_info_table[bootstrap_addr] = info
+            prefill_instance_ids = getattr(self, "prefill_instance_ids", None)
+            if prefill_instance_ids is not None and instance_id:
+                prefill_instance_ids[bootstrap_addr] = instance_id
         logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
         return True
 
@@ -2738,6 +2760,20 @@ class CommonKVManager(BaseKVManager):
                         )
                         if response.status_code == 200:
                             self.heartbeat_failures[bootstrap_addr] = 0
+                            new_instance_id = _get_response_instance_id(response)
+                            old_instance_id = self._detect_prefill_restart(
+                                bootstrap_addr, new_instance_id
+                            )
+                            if old_instance_id is not None:
+                                logger.warning(
+                                    f"Prefill instance {bootstrap_addr} restarted "
+                                    f"(instance_id changed: {old_instance_id or 'legacy'} -> "
+                                    f"{new_instance_id or 'legacy'}), "
+                                    f"evicting stale connection pool entries"
+                                )
+                                self._handle_node_failure(bootstrap_addr)
+                                self._close_and_remove_session(bootstrap_addr)
+                                continue
                             self._on_heartbeat_success(bootstrap_addr)
                         else:
                             logger.info(
@@ -2757,9 +2793,7 @@ class CommonKVManager(BaseKVManager):
                         >= self.max_failures
                     ):
                         self._handle_node_failure(bootstrap_addr)
-                        with self.session_pool_lock:
-                            if bootstrap_addr in self.session_pool:
-                                del self.session_pool[bootstrap_addr]
+                        self._close_and_remove_session(bootstrap_addr)
 
         t = threading.Thread(
             target=heartbeat_checker,
@@ -2790,6 +2824,41 @@ class CommonKVManager(BaseKVManager):
                 self._dropped_aux_rooms.add(room)
                 self.request_status[room] = KVPoll.Failed
 
+    def _detect_prefill_restart(
+        self, bootstrap_addr: str, new_instance_id: str
+    ) -> Optional[str]:
+        """Track a prefill server's instance ID and detect fast restarts.
+
+        Returns the previous instance ID string (possibly ``""`` if the previous
+        peer did not emit ``X-SGLang-Instance-Id``) when a change is observed,
+        or ``None`` when the peer is unchanged or newly observed.
+        """
+        with self.connection_lock:
+            if bootstrap_addr not in self.prefill_info_table:
+                return None
+            prefill_instance_ids = getattr(self, "prefill_instance_ids", None)
+            if prefill_instance_ids is None:
+                prefill_instance_ids = {}
+                self.prefill_instance_ids = prefill_instance_ids
+            old_instance_id = prefill_instance_ids.get(bootstrap_addr)
+            if old_instance_id is None:
+                prefill_instance_ids[bootstrap_addr] = new_instance_id
+                return None
+            if old_instance_id != new_instance_id:
+                return old_instance_id
+            return None
+
+    def _close_and_remove_session(self, bootstrap_addr: str) -> None:
+        with self.session_pool_lock:
+            session = self.session_pool.pop(bootstrap_addr, None)
+        if session is not None:
+            close = getattr(session, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
     def _on_heartbeat_success(self, bootstrap_addr: str):
         """Hook called on successful heartbeat. Override for backend-specific cleanup."""
         pass
@@ -2817,6 +2886,9 @@ class CommonKVManager(BaseKVManager):
             # A prefill that a later request reaches again starts with no
             # misses; a kept count would drop it at its first missed heartbeat.
             self.heartbeat_failures.pop(failed_bootstrap_addr, None)
+            prefill_instance_ids = getattr(self, "prefill_instance_ids", None)
+            if prefill_instance_ids is not None:
+                prefill_instance_ids.pop(failed_bootstrap_addr, None)
 
             possible_affected_rooms = list(
                 self.addr_to_rooms_tracker.get(failed_bootstrap_addr, [])
@@ -3909,6 +3981,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         ] = {}
         self.room_to_dp_rank: Dict[int, Dict[str, Union[int, float]]] = {}
         self._registered_count = 0
+        self.instance_id: str = uuid.uuid4().hex
         self.entry_cleanup_interval = (
             envs.SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL.get()
         )
@@ -3943,7 +4016,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.app.router.add_get("/health", self._handle_health_check)
 
     async def _handle_health_check(self, request):
-        return web.Response(text="OK", status=200)
+        return web.Response(
+            text="OK",
+            status=200,
+            headers={BOOTSTRAP_INSTANCE_ID_HEADER: self.instance_id},
+        )
 
     async def _handle_route(self, request: web.Request):
         method = request.method
@@ -4196,7 +4273,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("state_wires")
             if info.aux_item_lens is None:
                 payload.pop("aux_item_lens")
-            return web.json_response(payload, status=200)
+            return web.json_response(
+                payload,
+                status=200,
+                headers={BOOTSTRAP_INSTANCE_ID_HEADER: self.instance_id},
+            )
 
         if not self._is_ready():
             return web.Response(
@@ -4218,7 +4299,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 status=404,
             )
 
-        return web.json_response(dataclasses.asdict(bootstrap_info), status=200)
+        return web.json_response(
+            dataclasses.asdict(bootstrap_info),
+            status=200,
+            headers={BOOTSTRAP_INSTANCE_ID_HEADER: self.instance_id},
+        )
 
     async def _handle_register_dp_rank(self, request: web.Request):
         data = await request.json()
