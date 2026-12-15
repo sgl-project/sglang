@@ -165,6 +165,35 @@ class TestLatePlacementBroker(CustomTestCase):
         self.assertIsInstance(actions[1].obj, AbortReq)
         self.assertEqual(broker.num_pending(), 0)
 
+    def test_expired_entries_leave_from_the_front_and_aborts_skip_placed(self):
+        """Entries expire in arrival order, placed or not; a client abort marks only
+        requests not placed yet, as the placed rank receives the abort itself."""
+        now = [100.0]
+        broker = LatePlacementBroker(2)
+        with (
+            patch.object(
+                late_dp_placement, "time", SimpleNamespace(monotonic=lambda: now[0])
+            ),
+            patch.object(late_dp_placement, "_room_ttl_s", return_value=10.0),
+        ):
+            for rid in ("r0", "r1", "r2"):  # expire at 110, 111, 112
+                broker.remember(_gen_req(rid=rid))
+                now[0] += 1.0
+            (placed,) = broker.on_placement_msg(_ready("r0"), [0, 1])
+            self.assertEqual(placed.obj.rid, "r0")
+            now[0] = 111.5
+            broker.remember(_gen_req(rid="r3"))
+            self.assertEqual(broker.num_pending(), 2)
+            broker.note_abort(AbortReq(abort_all=True))
+            failed = DecodePlacementReq(
+                rid="r0", bootstrap_room=7, home_dp_rank=0, failure_reason="boom"
+            )
+            self.assertEqual(broker.on_placement_msg(failed, [0, 1]), [])
+            req, abort = broker.on_placement_msg(_ready("r2"), [0, 1])
+            self.assertEqual((req.obj.rid, abort.obj.rid), ("r2", "r2"))
+            self.assertIsInstance(abort.obj, AbortReq)
+            self.assertEqual(broker.num_pending(), 1)
+
 
 class TestKvRoom(CustomTestCase):
     def test_count_placement_skips_ranks_without_kv_room_for_the_prompt(self):

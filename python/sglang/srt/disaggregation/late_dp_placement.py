@@ -30,7 +30,7 @@ import collections
 import logging
 import threading
 import time
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, List, Optional, Sequence
 
 import msgspec
 import zmq
@@ -270,7 +270,12 @@ class LatePlacementBroker:
 
     def __init__(self, num_dp_ranks: int) -> None:
         self.num_dp_ranks = num_dp_ranks
-        self._pending: Dict[str, _Pending] = {}
+        # In expiry order: every entry gets the same TTL and is appended when added.
+        self._pending: collections.OrderedDict[str, _Pending] = (
+            collections.OrderedDict()
+        )
+        # Entries not placed yet: a client abort can only miss these.
+        self._unplaced: set[str] = set()
         self._held: collections.deque[str] = collections.deque()
         # Per rank: running + waiting + transfer-queue + ready prealloc requests from
         # its latest snapshot, plus this broker's placements since that snapshot.
@@ -286,12 +291,15 @@ class LatePlacementBroker:
             return
         now = time.monotonic()
         self._prune(now)
+        self._pending.pop(req.rid, None)
         self._pending[req.rid] = _Pending(req=req, expires_at=now + _room_ttl_s())
+        self._unplaced.add(req.rid)
 
     def note_abort(self, abort: AbortReq) -> None:
-        for rid, pending in self._pending.items():
+        # A placed request's rank receives the broadcast abort itself.
+        for rid in self._unplaced:
             if abort.matches(rid):
-                pending.aborted = True
+                self._pending[rid].aborted = True
 
     def update_loads(self, loads: Sequence[LoadSnapshot]) -> None:
         for load in loads:
@@ -385,18 +393,24 @@ class LatePlacementBroker:
     def _prune(self, now: float) -> None:
         # A request that never reaches readiness (aborted or failed on its home
         # rank) is never handed back; its entry expires with the tombstones.
-        if self._pending and next(iter(self._pending.values())).expires_at <= now:
-            kept = {}
-            for rid, pending in self._pending.items():
-                if pending.expires_at > now:
-                    kept[rid] = pending
-                elif pending.held:
-                    # No rank holds it any more: the next drain aborts it on one.
-                    pending.failure_reason = pending.failure_reason or (
-                        "Late DP placement: held past the bootstrap timeout"
-                    )
-                    kept[rid] = pending
-            self._pending = kept
+        # Expired entries lead the expiry order, so only those are visited.
+        expired_held = []
+        while self._pending:
+            rid, pending = next(iter(self._pending.items()))
+            if pending.expires_at > now:
+                break
+            del self._pending[rid]
+            if pending.held:
+                expired_held.append((rid, pending))
+            else:
+                self._unplaced.discard(rid)
+        for rid, pending in expired_held:
+            # No rank holds it any more: the next drain aborts it on one.
+            pending.failure_reason = pending.failure_reason or (
+                "Late DP placement: held past the bootstrap timeout"
+            )
+            pending.expires_at = now + _room_ttl_s()
+            self._pending[rid] = pending
 
     def _place(self, rid: str, rank: int) -> List[PlacementAction]:
         pending = self._pending.get(rid)
@@ -412,6 +426,7 @@ class LatePlacementBroker:
             req.time_stats = wrap_as_pickle(req.time_stats)
         pending.held = False
         pending.placed_rank = rank
+        self._unplaced.discard(rid)
         self._load[rank] += 1
         if self._kv_free[rank] is not None:
             self._kv_free[rank] -= _prompt_tokens(req)
@@ -439,6 +454,7 @@ class LatePlacementBroker:
             pending.failure_reason = msg.failure_reason
             return []
         self._pending.pop(msg.rid, None)
+        self._unplaced.discard(msg.rid)
         if pending.placed_rank is None:
             # The hand-back for this rid has not arrived yet: the home rank sends
             # its hand-back before it can see a failure for the room.
