@@ -180,6 +180,13 @@ class DecodeLatePlacement:
         # controller's book.
         return not req.decode_late_placed and not is_rebootstrap and not is_fake
 
+    @staticmethod
+    def skips_bootstrap(req: Req, *, is_rebootstrap: bool) -> bool:
+        # Prefill bound a placed request's room when it signaled readiness. A
+        # rebootstrap after a retraction registers the room again, as prefill
+        # recomputes it, so decode waits for readiness instead of reserving.
+        return req.decode_late_placed and not is_rebootstrap
+
     def hand_back(self, *, rid: str, room: int, prefill_dp_rank: Optional[int]) -> None:
         self.rooms.add(room=room, rid=rid)
         if self._socket is None:
