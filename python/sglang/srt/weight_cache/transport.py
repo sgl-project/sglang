@@ -666,6 +666,9 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         )
 
     def import_tensor(self, entry: Dict[str, Any]) -> torch.Tensor:
+        if entry["alloc_index"] is None:
+            storage = torch.UntypedStorage(0, device=self._device)
+            return view_from_entry(storage, entry, self._device)
         if self._reservation is None:
             raise RuntimeError("vmm_fd: no allocation is mapped")
         key = (entry["alloc_index"], entry["offset"], entry["storage_nbytes"])

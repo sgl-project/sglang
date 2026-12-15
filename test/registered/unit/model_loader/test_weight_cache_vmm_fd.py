@@ -229,6 +229,7 @@ class _TinyModel(torch.nn.Module):
         self.proj_t = torch.nn.Parameter(torch.randn(6, 4).t(), requires_grad=False)
         self.register_buffer("scale", torch.tensor([0.5]))
         self.register_buffer("empty", torch.empty(0, 3))
+        self.register_buffer("empty_t", torch.empty(4, 0, dtype=torch.bfloat16).t())
         self.register_buffer(
             "cache",
             torch.arange(12, dtype=torch.bfloat16).reshape(3, 4),
@@ -303,6 +304,27 @@ class TestVmmPackPlan(CustomTestCase):
             [0, 1, 2],
         )
         self.assertEqual(plan.alloc_sizes, [4096, 20480, 4096])
+
+    def test_empty_storages_get_no_slot_and_no_allocation(self):
+        state = {
+            "e0": (torch.empty(0, 3), False),
+            "big": (torch.zeros(5000), True),
+            "e1": (torch.empty(0), False),
+            "e2": (torch.empty(4, 0, dtype=torch.bfloat16).t(), False),
+        }
+        plan = self._plan(state, max_alloc_bytes=4096)
+        self.assertEqual(len(plan.slots), 1)
+        self.assertEqual(plan.alloc_sizes, [20480])
+        for name in ("e0", "e1", "e2"):
+            self.assertEqual(_slot_key(plan.entries[name]), (None, None, 0))
+        e2 = state["e2"][0]
+        self.assertEqual(plan.entries["e2"]["shape"], list(e2.shape))
+        self.assertEqual(plan.entries["e2"]["stride"], list(e2.stride()))
+        validate_vmm_layout(plan.entries, plan.alloc_sizes)
+
+        plan = self._plan({"e0": state["e0"], "e1": state["e1"]})
+        self.assertEqual((plan.slots, plan.alloc_sizes), ([], []))
+        validate_vmm_layout(plan.entries, plan.alloc_sizes)
 
     def test_tied_and_view_tensors_share_one_slot(self):
         base = torch.arange(24, dtype=torch.float32).reshape(4, 6)
@@ -394,6 +416,8 @@ class TestVmmExportAndImport(CustomTestCase):
         reservation = backend._reservation
 
         self.assertEqual(list(entries), names)
+        for name in ("empty", "empty_t"):
+            self.assertEqual(_slot_key(entries[name]), (None, None, 0))
         self.assertGreater(len(backend._alloc_sizes), 3)
         self.assertEqual(
             reservation.mapped, list(zip(backend._alloc_offsets, backend._alloc_sizes))
@@ -615,7 +639,12 @@ class TestValidateVmmLayout(CustomTestCase):
     def setUp(self):
         base = torch.arange(24, dtype=torch.float32).reshape(4, 6)
         plan = plan_vmm_pack(
-            {"w": (base, True), "w_t": (base.t(), True), "b": (torch.ones(3), False)},
+            {
+                "w": (base, True),
+                "w_t": (base.t(), True),
+                "b": (torch.ones(3), False),
+                "e": (torch.empty(0, 3), False),
+            },
             device=CPU,
             granularity=GRANULARITY,
             max_alloc_bytes=1 << 20,
@@ -640,11 +669,26 @@ class TestValidateVmmLayout(CustomTestCase):
         for mutate in (
             set_field("alloc_index", 1),
             set_field("alloc_index", -1),
+            set_field("alloc_index", None),
             set_field("offset", self.sizes[0]),
             set_field("offset", 8),  # not slot-aligned
+            set_field("offset", -SLOT_ALIGNMENT),
             set_field("storage_nbytes", self.sizes[0] + 1),
             set_field("storage_offset", -1),
             set_field("offset", True),
+        ):
+            self._assert_rejected(mutate)
+
+    def test_an_entry_without_an_allocation_must_be_an_empty_view(self):
+        validate_vmm_layout(self.entries, self.sizes)
+        for mutate in (
+            lambda e: e["e"].update(alloc_index=-1, offset=-1),
+            lambda e: e["e"].update(offset=0),
+            lambda e: e["e"].update(storage_nbytes=12),
+            lambda e: e["e"].update(storage_nbytes=False),
+            lambda e: e["e"].update(storage_offset=1 << 70),
+            lambda e: e["e"].update(shape=[1, 3]),
+            lambda e: e["w"].update(alloc_index=None, offset=None, storage_nbytes=0),
         ):
             self._assert_rejected(mutate)
 

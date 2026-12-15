@@ -107,7 +107,9 @@ def plan_vmm_pack(
 
     Each entry holds ``alloc_index``, ``offset`` (slot start, bytes),
     ``storage_nbytes`` (slot size), ``storage_offset`` (elements, relative to
-    the slot), ``shape``, ``stride``, ``dtype`` and ``is_param``. The plan
+    the slot), ``shape``, ``stride``, ``dtype`` and ``is_param``. An empty
+    storage gets no slot: its entry has ``alloc_index`` and ``offset`` None and
+    ``storage_nbytes`` 0, so it needs no allocation and no fd. The plan
     owns the source storages until pack_slot() copies and releases each slot.
     It does not retain model tensors or need to rebind them.
     """
@@ -119,13 +121,12 @@ def plan_vmm_pack(
         raise ValueError(f"max_alloc_bytes must be positive, got {max_alloc_bytes}")
 
     # Storage span (start pointer, nbytes) behind every tensor. Empty storages
-    # get a zero-byte slot each.
+    # get no slot.
     tensor_spans: Dict[str, Tuple[int, int]] = {}
     span_first_use: Dict[int, int] = {}  # start -> index of the first tensor
     # start -> (nbytes, name): the largest storage at that start is the one
     # copied, as it covers every smaller storage that starts there too.
     span_source: Dict[int, Tuple[int, str]] = {}
-    empty_names: List[Tuple[int, str]] = []
     for index, (name, (tensor, _)) in enumerate(state_tensors.items()):
         if tensor.device != device:
             raise ValueError(
@@ -135,7 +136,6 @@ def plan_vmm_pack(
         start, nbytes = storage.data_ptr(), storage.nbytes()
         tensor_spans[name] = (start, nbytes)
         if nbytes == 0:
-            empty_names.append((index, name))
             continue
         span_first_use.setdefault(start, index)
         if nbytes > span_source.get(start, (0, ""))[0]:
@@ -174,10 +174,6 @@ def plan_vmm_pack(
     ordered: List[Tuple[int, VmmSlot]] = [
         (groups[i][2], slot) for i, slot in enumerate(group_slots)
     ]
-    for index, name in empty_names:
-        slot = VmmSlot(alloc_index=-1, offset=-1, nbytes=0, sources=[])
-        ordered.append((index, slot))
-        tensor_slot[name] = (slot, 0)
     ordered.sort(key=lambda item: item[0])
     slots = [slot for _, slot in ordered]
 
@@ -197,7 +193,7 @@ def plan_vmm_pack(
 
     entries: Dict[str, Dict[str, Any]] = {}
     for name, (tensor, is_param) in state_tensors.items():
-        slot, byte_offset = tensor_slot[name]
+        slot, byte_offset = tensor_slot.get(name, (None, 0))
         itemsize = tensor.element_size()
         if byte_offset % itemsize:
             raise ValueError(
@@ -206,9 +202,9 @@ def plan_vmm_pack(
                 f"element size"
             )
         entries[name] = {
-            "alloc_index": slot.alloc_index,
-            "offset": slot.offset,
-            "storage_nbytes": slot.nbytes,
+            "alloc_index": None if slot is None else slot.alloc_index,
+            "offset": None if slot is None else slot.offset,
+            "storage_nbytes": 0 if slot is None else slot.nbytes,
             "storage_offset": byte_offset // itemsize + tensor.storage_offset(),
             "shape": list(tensor.shape),
             "stride": list(tensor.stride()),
@@ -301,17 +297,29 @@ def validate_vmm_layout(
         except (KeyError, TypeError, ValueError) as e:
             raise ValueError(f"malformed vmm_fd entry {name!r}: {e!r}") from e
 
-        if not (
-            all(_is_int(v) for v in (alloc_index, offset, nbytes, storage_offset))
-            and 0 <= alloc_index < len(alloc_sizes)
-            and offset >= 0
-            and nbytes >= 0
-            # An empty view needs no bytes, so nothing below would bound a
-            # storage_offset that overflows the driver's size_t.
-            and 0 <= storage_offset <= MAX_WIRE_INT
-            and offset % SLOT_ALIGNMENT == 0
-            and offset + nbytes <= alloc_sizes[alloc_index]
-        ):
+        # An entry without an allocation is an empty storage: the view check
+        # below then requires the view to need no bytes.
+        if alloc_index is None:
+            fits = (
+                offset is None
+                and _is_int(nbytes)
+                and nbytes == 0
+                and _is_int(storage_offset)
+                and 0 <= storage_offset <= MAX_WIRE_INT
+            )
+        else:
+            fits = (
+                all(_is_int(v) for v in (alloc_index, offset, nbytes, storage_offset))
+                and 0 <= alloc_index < len(alloc_sizes)
+                and offset >= 0
+                and nbytes >= 0
+                # An empty view needs no bytes, so nothing below would bound a
+                # storage_offset that overflows the driver's size_t.
+                and 0 <= storage_offset <= MAX_WIRE_INT
+                and offset % SLOT_ALIGNMENT == 0
+                and offset + nbytes <= alloc_sizes[alloc_index]
+            )
+        if not fits:
             raise ValueError(
                 f"vmm_fd entry {name!r} does not fit its allocation: "
                 f"alloc_index={alloc_index!r} offset={offset!r} "
