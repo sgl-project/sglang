@@ -14,6 +14,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
+    DevicePoolInfo,
     IndexKeyBufferInfo,
     IndexKeyLayout,
     MambaStateBufferInfo,
@@ -21,6 +22,9 @@ from sglang.srt.mem_cache.device_pool_info import (
     MLASplitBuffers,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+    _mamba_host_mirror_bytes,
+)
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     MambaPool,
@@ -593,6 +597,67 @@ class TestLazyHostPoolRelease(CustomTestCase):
             pool.alloc(1)
         with self.assertRaises(ValueError):
             pool.free(torch.tensor([0]))
+
+
+class TestMambaHostMirrorBytes(CustomTestCase):
+    """A fixed --hicache-size is split by the bytes each host pool mirrors."""
+
+    SLOTS, CAPACITY = 5, 4
+
+    def _mamba_pool(self, layers):
+        info = DevicePoolInfo(
+            pool_name=PoolName.MAMBA,
+            indices_from_pool=PoolName.MAMBA,
+            layer_ids=tuple(range(layers)),
+            buffer_info=MambaStateBufferInfo(
+                temporal=torch.zeros(layers, self.SLOTS, 2, 3),
+                conv=(torch.zeros(layers, self.SLOTS, 4, 5),),
+            ),
+        )
+        return SimpleNamespace(
+            size=self.CAPACITY,
+            host_capacity_tokens=None,
+            host_capacity_bytes=None,
+            get_device_pool_infos=lambda: (info,),
+            # The device footprint, speculative verify scratch included.
+            get_kv_size_bytes=lambda: 1 << 30,
+        )
+
+    def test_slot_bytes_match_host_row(self):
+        # 24 temporal + 80 conv bytes per layer, over two target layers and
+        # one draft layer, plus a 28-byte side-state row.
+        target = MambaStateBufferInfo(
+            temporal=torch.zeros(2, self.SLOTS, 2, 3),
+            conv=(torch.zeros(2, self.SLOTS, 4, 5),),
+            extra_checkpoint_buffers=(torch.zeros(self.SLOTS, 7),),
+        )
+        draft = MambaStateBufferInfo(
+            temporal=torch.zeros(1, self.SLOTS, 2, 3),
+            conv=(torch.zeros(1, self.SLOTS, 4, 5),),
+        )
+        host = MambaPoolHost(
+            target,
+            host_to_device_ratio=1,
+            host_size=0,
+            device_capacity=self.CAPACITY,
+            layout="page_first",
+            pin_memory=False,
+            mtp_draft_buffer_infos=(draft,),
+        )
+        try:
+            self.assertEqual(MambaPoolHost.slot_bytes((target, draft)), 340)
+            self.assertEqual(host.size_per_token, 340)
+        finally:
+            host.destroy()
+
+    def test_speculative_scratch_is_not_counted(self):
+        pool, draft = self._mamba_pool(layers=2), self._mamba_pool(layers=1)
+        self.assertEqual(_mamba_host_mirror_bytes(pool), 2 * 104 * self.CAPACITY)
+        self.assertEqual(
+            _mamba_host_mirror_bytes(pool, (draft,)), 3 * 104 * self.CAPACITY
+        )
+        pool.host_capacity_bytes = 1000
+        self.assertEqual(_mamba_host_mirror_bytes(pool, (draft,)), 1000)
 
 
 class TestHostMemoryBudget(CustomTestCase):
