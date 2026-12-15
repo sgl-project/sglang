@@ -1023,7 +1023,6 @@ class DeepseekSparseAttnBackend(
             and self.qk_rope_head_dim == 64
         )
         self._trtllm_q_pad_eager: dict[int, torch.Tensor] = {}
-        self._attn_out_in_place = envs.SGLANG_OPT_DSA_ATTN_OUT_IN_PLACE.get()
         # prims_ts: the trtllm route with Prims-TS as the kernel
         self._prims_ts: Optional[PrimsTSSparseMLA] = None
         if "prims_ts" in (self.dsa_prefill_impl, self.dsa_decode_impl):
@@ -5309,8 +5308,7 @@ class DeepseekSparseAttnBackend(
 
         out_target = None
         if (
-            self._attn_out_in_place
-            and is_prefill
+            is_prefill
             and kernel_heads == layer.tp_q_head_num
             and not (row_plan.q_pad_rows or row_plan.meta_pad_rows)
         ):

@@ -49,7 +49,6 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
         workspace_buffer=None,
         dsa_index_topk=dsa_index_topk,
         _multi_ctas_kv_counter_buffer=None,
-        _attn_out_in_place=False,
         device="cpu",
         num_q_heads=2,
         num_dcp_q_heads=2,
@@ -240,7 +239,6 @@ class TestDSABackendDPPadding(CustomTestCase):
         self,
         attn_output,
         *,
-        in_place=True,
         mode=ForwardMode.EXTEND,
         is_prefill=True,
         bs=1,
@@ -258,11 +256,7 @@ class TestDSABackendDPPadding(CustomTestCase):
             cu_seqlens_q=torch.arange(0, real_rows + 1, extend_len, dtype=torch.int32),
             max_seq_len_k=12,
         )
-        backend = _trtllm_backend(
-            metadata,
-            dsa_index_topk=2,
-            _attn_out_in_place=in_place,
-        )
+        backend = _trtllm_backend(metadata, dsa_index_topk=2)
         layer = SimpleNamespace(
             layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
         )
@@ -331,8 +325,8 @@ class TestDSABackendDPPadding(CustomTestCase):
         return SimpleNamespace(output=output, out=captured["out"])
 
     def test_trtllm_prefill_writes_into_the_attention_output(self):
-        """SGLANG_OPT_DSA_ATTN_OUT_IN_PLACE: an exactly matching bf16 output buffer is
-        trtllm-gen's out=, so the eager attention step has nothing to copy."""
+        """An exactly matching bf16 output buffer is trtllm-gen's out=, so the eager
+        attention step has nothing to copy."""
         buf = torch.zeros((4, 2 * 2), dtype=torch.bfloat16)
         run = self._trtllm_attn_out(buf)
         self.assertIsNotNone(run.out)
@@ -348,7 +342,6 @@ class TestDSABackendDPPadding(CustomTestCase):
         the named condition declines."""
         bf16 = dict(dtype=torch.bfloat16)
         cases = {
-            "flag off": (torch.zeros((4, 4), **bf16), dict(in_place=False)),
             "no output buffer": (None, {}),
             "float32 buffer": (torch.zeros((4, 4)), {}),
             "fewer rows": (torch.zeros((3, 4), **bf16), {}),
