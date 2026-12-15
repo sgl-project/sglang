@@ -1005,6 +1005,8 @@ class ChatCompletionRequest(PDRoutingFields):
     _format_add_special_tokens: bool = PrivateAttr(default=False)
     _continuation_prefix: Optional[str] = PrivateAttr(default=None)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+    # Set when _apply_request_defaults merged the operator's chat_template in.
+    _chat_template_from_defaults: bool = PrivateAttr(default=False)
 
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create

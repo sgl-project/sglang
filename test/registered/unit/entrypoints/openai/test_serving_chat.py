@@ -30,6 +30,7 @@ from transformers.utils.chat_template_utils import _compile_jinja_template
 from xgrammar import Grammar
 from xgrammar.testing import _is_grammar_accept_string
 
+from sglang.srt.entrypoints.openai.chat_encoding_adapters import NativePrompt
 from sglang.srt.entrypoints.openai.kimi_k3_wire import (
     GENERATION_STUB_TOKENS,
     KimiK3ChatWire,
@@ -4947,6 +4948,45 @@ class TestRequestChatTemplateTrustGate(CustomTestCase):
                     )
                 )
             )
+
+    def test_rejected_at_the_merge_even_when_it_matches_the_default(self):
+        for template in ("{{ messages }}", "", None):
+            with self.subTest(template=template):
+                self.chat.default_chat_template_kwargs = {"chat_template": template}
+                request = self._request(
+                    chat_template_kwargs={"chat_template": template}
+                )
+                self.assertIn(
+                    "--trust-request-chat-template",
+                    self.chat._validate_request(request),
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "--trust-request-chat-template"
+                ):
+                    self.chat._apply_request_defaults(request)
+
+    def test_merged_default_passes_later_checks(self):
+        # Native preparation merges the operator's chat_template before
+        # validation, and _process_messages merges again.
+        self.chat.default_chat_template_kwargs = {"chat_template": "{{ messages }}"}
+        encoder = Mock()
+        encoder.encode_native.return_value = NativePrompt(prompt_ids=[7, 8], tools=[])
+        self.chat._encoding_adapter = Mock(
+            spec=["native_encoder", "validate_request"],
+            native_encoder=encoder,
+            validate_request=Mock(return_value=None),
+        )
+        request = self._request()
+        self.chat.prepare_native_prompt(request, protocol="messages", body={})
+        self.assertIsNone(self.chat._validate_request(request))
+        processed = self.chat._process_messages(request, is_multimodal=False)
+        self.assertEqual(processed.prompt_ids, [7, 8])
+        request.chat_template_kwargs["chat_template"] = "{{ 1 }}"
+        self.assertIn(
+            "--trust-request-chat-template", self.chat._validate_request(request)
+        )
+        with self.assertRaisesRegex(ValueError, "--trust-request-chat-template"):
+            self.chat._process_messages(request, is_multimodal=False)
 
 
 class TestStreamNullFieldsOutsideK3(CustomTestCase):
