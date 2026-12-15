@@ -63,6 +63,23 @@ from sglang.test.test_utils import CustomTestCase, enter_override
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
+class RequestChatTemplateTrustTestCase(CustomTestCase):
+    def test_request_chat_template_needs_trust(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        request = ResponsesRequest(
+            model="x",
+            input="hi",
+            store=False,
+            chat_template_kwargs={"chat_template": "{{ messages }}"},
+        )
+        response = asyncio.run(make_serving().create_responses(request))
+        self.assertEqual(response.status_code, 400)
+        error = meteorjson.loads(response.body)["error"]
+        self.assertIn("--trust-request-chat-template", error["message"])
+        self.assertEqual(error["param"], "chat_template_kwargs")
+
+
 class InputMessageConstructionTestCase(CustomTestCase):
     @staticmethod
     def _history_call(arguments, **extra):
