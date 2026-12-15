@@ -426,6 +426,8 @@ class PageInterleaveKVPoolMixin:
             seq_lens_cpu = seq_lens_cpu.tolist()
         max_len = max(seq_lens_cpu, default=0)
         pages = req_to_token[req_pool_indices, :max_len:ps].long() // ps
+        # Reuse one row view per request for both slices of the dense gather.
+        page_rows = pages.unbind(0)
         empty = pages.new_empty(0)
         prefix_parts = []
         chunk_parts = []
@@ -439,7 +441,7 @@ class PageInterleaveKVPoolMixin:
             )
             prefix_end = prefix_len // ps
             if prefix_len:
-                pages_i = pages[i, :prefix_end]
+                pages_i = page_rows[i][:prefix_end]
                 prefix_parts.append(pages_i)
                 block_pages += ceil_div(prefix_end, shard_size)
                 if self._debug_plan_checks:
@@ -461,7 +463,7 @@ class PageInterleaveKVPoolMixin:
                         f"(owners[:16]={owners[:16].tolist()})"
                     )
             if seq_len > prefix_len:
-                chunk_parts.append(pages[i, prefix_end : ceil_div(seq_len, ps)])
+                chunk_parts.append(page_rows[i][prefix_end : ceil_div(seq_len, ps)])
 
         # Keep shared prefix pages until the owner-major sort below. Chunk
         # pages are fresh allocations, disjoint by construction.
