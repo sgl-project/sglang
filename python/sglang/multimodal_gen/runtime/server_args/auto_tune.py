@@ -359,6 +359,14 @@ class ServerArgsAutoTuner:
                 if all_resident
                 else deployment_config.keep_resident_components
             )
+            components.update(
+                component
+                for component, device_gb in (
+                    args.pipeline_config.resident_component_gb(args).items()
+                )
+                if min_available_gb is not None
+                and min_available_gb >= disable_threshold_gb + device_gb
+            )
             if args.pipeline_config.task_type.is_image_gen():
                 components.add(LAYERWISE_OFFLOAD_DIT_GROUP)
             if (

@@ -36,6 +36,7 @@ from sglang.srt.arg_groups.arg_utils import (
 from sglang.srt.arg_groups.argparse_actions import (
     DeprecatedAction,
     DeprecatedAliasStoreAction,
+    print_deprecated_warning,
 )
 from sglang.srt.arg_groups.choices import reject_removed_choice
 from sglang.srt.arg_groups.model_override_base import (
@@ -239,6 +240,31 @@ REMOVED_FLAGS = {
     "--show-time-cost": "it had no effect, drop it",
     "--triton-attention-reduce-in-fp32": "it had no effect, drop it",
 }
+
+
+# Keywords renamed with their CLI flags, old -> new. The old CLI flags are
+# registered in `add_cli_args`; the old flag and the old keyword both warn until
+# they are removed in a future release.
+RENAMED_KWARGS = {
+    "max_loaded_loras": "max_host_loras",
+    "max_loras_per_batch": "max_device_loras",
+    "lora_eviction_policy": "device_lora_eviction_policy",
+}
+
+
+def translate_renamed_kwargs(kwargs: dict) -> None:
+    """Move each keyword in `RENAMED_KWARGS` to its new name, in place, with a
+    deprecation warning worded like the old CLI flag's."""
+    for old_key, new_key in RENAMED_KWARGS.items():
+        if old_key not in kwargs:
+            continue
+        if new_key in kwargs:
+            raise TypeError(f"Pass only {new_key}; {old_key} is its deprecated name.")
+        print_deprecated_warning(
+            f"'{old_key}' is deprecated and will be removed in a future release. "
+            f"Use '{new_key}' instead."
+        )
+        kwargs[new_key] = kwargs.pop(old_key)
 
 
 def reject_removed_kwargs(server_args_class: type, kwargs: dict) -> None:
@@ -460,6 +486,34 @@ class ServerArgs:
             type=int,
             default=argparse.SUPPRESS,
             help="Deprecated. Use --dense-dwdp-size instead.",
+        )
+        parser.add_argument(
+            "--max-loaded-loras",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--max-host-loras",
+            dest="max_host_loras",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="Deprecated. Use --max-host-loras instead.",
+        )
+        parser.add_argument(
+            "--max-loras-per-batch",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--max-device-loras",
+            dest="max_device_loras",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="Deprecated. Use --max-device-loras instead.",
+        )
+        parser.add_argument(
+            "--lora-eviction-policy",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--device-lora-eviction-policy",
+            dest="device_lora_eviction_policy",
+            type=str,
+            choices=["lru", "fifo"],
+            default=argparse.SUPPRESS,
+            help="Deprecated. Use --device-lora-eviction-policy instead.",
         )
 
     @classmethod
