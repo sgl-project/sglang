@@ -252,10 +252,10 @@ def fused_routing_split(
     md0,
     md1,
 ) -> None:
-    """Fills x_fp4 / x_sf / ids / weights and the two halves' metadata (from split_metadata_pair). 33-512 rows;
+    """Fills x_fp4 / x_sf / ids / weights and the two halves' metadata (from split_metadata_pair). 1-512 rows;
     caller checked covered(). md0.expanded_idx_to_permuted_idx is the combined map (half-1 rows + h1_row_offset)."""
     M = x.shape[0]
-    assert MAX_TOKENS < M <= MAX_ROWS
+    assert 1 <= M <= MAX_ROWS
     wide = bool(_WIDE_MIN_ROWS and M >= _WIDE_MIN_ROWS and int(_jit_module_wide().cluster_ctas()) == 16)
     _jit_module_k39(wide).run(
         router_logits,

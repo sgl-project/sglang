@@ -20,6 +20,9 @@ import torch
 logger = logging.getLogger(__name__)
 
 ENABLED = os.environ.get("SGLANG_K39_MOE_DIE_LOCAL", "0") == "1"
+# Smallest row count (tokens) that takes the die-local split; below it the stock MoE reads the die-placed weights.
+# Default 33 keeps the original 33-512 range; 1 splits at every decode bucket (the cluster routing kernel then
+# also builds the split metadata at 1-32 rows).
 SPLIT_MIN_ROWS = int(os.environ.get("SGLANG_K39_SPLIT_MIN_ROWS", "33"))
 _COSCHED = int(os.environ.get("SGLANG_K39_LD_COSCHED", "2"))
 NUM_EXPERTS = 512

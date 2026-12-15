@@ -266,7 +266,7 @@ def run(*, hidden_states, topk_output, quant_info, moe_kwargs: dict) -> Optional
 
     if (
         k39_die_local.ENABLED
-        and max(op.MAX_TOKENS + 1, k39_die_local.SPLIT_MIN_ROWS) <= num_tokens
+        and k39_die_local.SPLIT_MIN_ROWS <= num_tokens
         and k39_die_local.is_placed(quant_info.w13_weight)
     ):
         return _run_die_local(

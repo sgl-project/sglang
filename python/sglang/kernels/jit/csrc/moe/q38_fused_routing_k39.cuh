@@ -730,8 +730,7 @@ struct Q38FusedRoutingK39Kernel {
     RuntimeCheck(cta_idx_xy_to_mn_limit.size(0) >= max_ctas, "q38_fused_routing_k39: CTA limit map too small");
     RuntimeCheck(num_non_exiting_ctas.size(0) >= 1 && total_num_padded_tokens.size(0) >= 1, "q38_fused_routing_k39: scalars");
     RuntimeCheck(num_tokens_per_expert.size(0) >= R::kNumExperts, "q38_fused_routing_k39: per-expert counts too small");
-    // The die-local split metadata is built by the 33-512 row cluster kernel only; each half sized as the full map.
-    RuntimeCheck(M > R::kMaxTokens, "q38_fused_routing_k39: the split needs 33-512 rows");
+    // The die-local split metadata is built by the cluster kernel only (1-512 rows); each half sized as the full map.
     RuntimeCheck(
         h1_permuted_idx_to_token_idx.size(0) >= max_ctas * tile_tokens + 1 && h1_cta_idx_xy_to_batch_idx.size(0) >= max_ctas &&
             h1_cta_idx_xy_to_mn_limit.size(0) >= max_ctas && h1_num_non_exiting_ctas.size(0) >= 1 &&
@@ -774,7 +773,7 @@ struct Q38FusedRoutingK39Kernel {
         .h1_total_num_padded_tokens = static_cast<int32_t*>(h1_total_num_padded_tokens.data_ptr()),
         .h1_num_tokens_per_expert = static_cast<int32_t*>(h1_num_tokens_per_expert.data_ptr()),
     };
-    if (M <= R::kMaxTokens) {
+    if (M <= R::kMaxTokens && !params.split) {
       const auto grid = static_cast<uint32_t>(1 + div_ceil(M * R::kBlocksPerRow, int64_t{R::kThreads}));
       LaunchKernel(grid, R::kThreads, device.unwrap()).enable_pdl(kUsePDL)(q38_fused_routing_k39_kernel<kUsePDL>, params);
     } else {
