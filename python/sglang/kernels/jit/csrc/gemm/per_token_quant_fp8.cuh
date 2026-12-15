@@ -118,10 +118,17 @@ __global__ void per_token_quant_fp8_cta_kernel(
 
 template <typename T, int kVecSize>
 void launch_per_token_quant_fp8(
-    DLDevice device, const T* input, fp8_e4m3_t* output_q, float* output_s, uint32_t hidden_dim, uint32_t num_tokens) {
+    DLDevice device,
+    const T* input,
+    fp8_e4m3_t* output_q,
+    float* output_s,
+    uint32_t hidden_dim,
+    uint32_t num_tokens,
+    int64_t dispatch_num_tokens = -1) {
   constexpr uint32_t kBlockSize = 256;
   const uint32_t sm_count = host::runtime::get_sm_count(device.device_id);
-  const bool use_warp_kernel = num_tokens >= sm_count * 2 * kPerTokenQuantTokensPerCTA;
+  const auto dispatch_rows = dispatch_num_tokens < 0 ? num_tokens : dispatch_num_tokens;
+  const bool use_warp_kernel = dispatch_rows >= sm_count * 2 * kPerTokenQuantTokensPerCTA;
   if (use_warp_kernel) {
     const uint32_t grid = host::div_ceil(num_tokens, kPerTokenQuantTokensPerCTA);
     host::LaunchKernel(grid, kBlockSize, device)(
@@ -134,7 +141,11 @@ void launch_per_token_quant_fp8(
 
 /** \brief Validate and launch dynamic per-token FP8 E4M3 quantization. */
 template <typename T>
-void per_token_quant_fp8(tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s) {
+void per_token_quant_fp8_impl(
+    tvm::ffi::TensorView input,
+    tvm::ffi::TensorView output_q,
+    tvm::ffi::TensorView output_s,
+    int64_t dispatch_num_tokens) {
   using namespace host;
   auto M = SymbolicSize{"num_tokens"};
   auto MOutput = SymbolicSize{"output_num_tokens"};
@@ -146,6 +157,8 @@ void per_token_quant_fp8(tvm::ffi::TensorView input, tvm::ffi::TensorView output
   TensorMatcher({MOutput, K}).with_dtype<fp8_e4m3_t>().with_device(device).verify(output_q);
   TensorMatcher({MOutput, 1}).with_dtype<float>().with_device(device).verify(output_s);
 
+  CHECK_HOST(dispatch_num_tokens >= -1 && dispatch_num_tokens <= UINT32_MAX)
+      << "per_token_quant_fp8: invalid dispatch token count";
   CHECK_HOST(M.unwrap() > 0) << "per_token_quant_fp8: num_tokens must be positive";
   CHECK_HOST(MOutput.unwrap() >= M.unwrap())
       << "per_token_quant_fp8: output buffers must have at least " << M.unwrap() << " rows, got " << MOutput.unwrap();
@@ -164,7 +177,8 @@ void per_token_quant_fp8(tvm::ffi::TensorView input, tvm::ffi::TensorView output
         static_cast<fp8_e4m3_t*>(output_q.data_ptr()),
         static_cast<float*>(output_s.data_ptr()),
         hidden_dim,
-        num_tokens);
+        num_tokens,
+        dispatch_num_tokens);
   } else {
     launch_per_token_quant_fp8<T, 4>(
         device.unwrap(),
@@ -172,8 +186,27 @@ void per_token_quant_fp8(tvm::ffi::TensorView input, tvm::ffi::TensorView output
         static_cast<fp8_e4m3_t*>(output_q.data_ptr()),
         static_cast<float*>(output_s.data_ptr()),
         hidden_dim,
-        num_tokens);
+        num_tokens,
+        dispatch_num_tokens);
   }
+}
+
+/** \brief Quantize contiguous rows using their own token count for dispatch. */
+template <typename T>
+void per_token_quant_fp8(tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s) {
+  per_token_quant_fp8_impl<T>(input, output_q, output_s, -1);
+}
+
+/** \brief Quantize a local shard using the global token count for dispatch. */
+template <typename T>
+void per_token_quant_fp8_with_dispatch(
+    tvm::ffi::TensorView input,
+    tvm::ffi::TensorView output_q,
+    tvm::ffi::TensorView output_s,
+    int64_t dispatch_num_tokens) {
+  using namespace host;
+  CHECK_HOST(dispatch_num_tokens >= 0) << "per_token_quant_fp8: dispatch count must be nonnegative";
+  per_token_quant_fp8_impl<T>(input, output_q, output_s, dispatch_num_tokens);
 }
 
 }  // namespace sglang
