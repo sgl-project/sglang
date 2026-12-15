@@ -1568,16 +1568,28 @@ class _ExclusiveL3Suite:
         self.assertEqual(backend.batch_remove_v2(chain), 0)
 
     def test_move_on_reload_needs_exclusive_l3_and_a_backend_that_removes(self):
-        for build, reason in (
-            ({"exclusive": False}, "needs --enable-hicache-exclusive-l3 engaged"),
-            ({}, "HiCacheFile cannot remove pages"),
+        for build, patch, reason in (
+            (
+                {"exclusive": False},
+                None,
+                "needs --enable-hicache-exclusive-l3 engaged",
+            ),
+            (
+                {},
+                (UnifiedRadixCache, "_uses_sharded_storage", True),
+                "KV-sharded storage",
+            ),
+            (
+                {},
+                (HiCacheFile, "supports_batch_remove", False),
+                "HiCacheFile cannot remove pages",
+            ),
         ):
             with self.subTest(reason=reason), contextlib.ExitStack() as stack:
-                if build == {}:
+                if patch is not None:
+                    target, name, value = patch
                     stack.enter_context(
-                        mock.patch.object(
-                            HiCacheFile, "supports_batch_remove", return_value=False
-                        )
+                        mock.patch.object(target, name, return_value=value)
                     )
                 with self.assertLogs(_CACHE_LOGGER, level="WARNING") as logs:
                     self._build(move_on_reload=True, **build)

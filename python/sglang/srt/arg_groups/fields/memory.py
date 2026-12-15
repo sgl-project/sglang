@@ -257,9 +257,9 @@ class Memory(msgspec.Struct):
         bool,
         Arg(
             help=(
-                "With --enable-hicache-exclusive-l3 and a storage backend that "
+                "With --enable-hicache-exclusive-l3, a storage backend that "
                 "can remove pages (Mooncake; the file backend without a size "
-                "limit): a page reloaded from storage into the host tier is "
+                "limit) and no --enable-kv-cache-sharding: a page reloaded from storage into the host tier is "
                 "removed from storage once the backend's read lease has expired, "
                 "unless it left the host tier or was written again first, and is "
                 "written again ahead of its host eviction like any host-only "
