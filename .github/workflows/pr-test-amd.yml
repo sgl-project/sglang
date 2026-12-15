@@ -1353,6 +1353,33 @@ jobs:
       - name: Install dependencies
         run: bash scripts/ci/amd/amd_ci_install_dependency.sh
 
+      - name: Probe RDMA and PeerDirect (read-only)
+        continue-on-error: true
+        run: |
+          set +e
+          cat > /tmp/rdma_probe.sh <<'PROBE'
+          echo "== $(hostname) kernel=$(uname -r)"
+          echo "-- uverbs abi_version=$(cat /sys/class/infiniband_verbs/abi_version 2>/dev/null)"
+          for m in bnxt_re bnxt_en mlx5_ib mlx5_core ib_core ib_uverbs ib_peer_mem amdgpu mlx_compat peer_mem; do
+            [ -d /sys/module/$m ] && echo "module $m version=$(cat /sys/module/$m/version 2>/dev/null) srcversion=$(cat /sys/module/$m/srcversion 2>/dev/null) refcnt=$(cat /sys/module/$m/refcnt 2>/dev/null) holders=$(ls /sys/module/$m/holders 2>/dev/null | tr '\n' ,)" || echo "module $m: not loaded"
+          done
+          echo "-- /sys/kernel/mm: $(ls /sys/kernel/mm | tr '\n' ' ')"; ls /sys/kernel/mm/memory_peers 2>/dev/null
+          echo "-- peer/dmabuf symbols in kallsyms:"
+          grep -E '[[:space:]](ib_register_peer_memory_client|ib_umem_dmabuf_get|ib_umem_dmabuf_get_pinned|kfd_init_peer_direct|amd_get_pages|amdkfd_query_rdma_interface)([[:space:]]|$)' /proc/kallsyms | awk '{print $3" "$4}' | sort -u
+          echo "-- modules containing peer:"; grep -iE 'peer|p2p' /proc/modules | awk '{print $1" refcnt="$3" usedby="$4}'
+          for d in /sys/class/infiniband/*; do n=$(basename $d)
+            echo "-- $n hca=$(cat $d/hca_type 2>/dev/null) fw=$(cat $d/fw_ver 2>/dev/null) driver=$(basename $(readlink -f $d/device/driver) 2>/dev/null) pci=$(basename $(readlink -f $d/device)) numa=$(cat $d/device/numa_node 2>/dev/null) vendor=$(cat $d/device/vendor):$(cat $d/device/device)"
+            for p in $d/ports/*; do echo "   port $(basename $p) state=$(cat $p/state) rate=$(cat $p/rate) link=$(cat $p/link_layer) netdev=$(ls $d/device/net 2>/dev/null | tr '\n' ,) gid0=$(cat $p/gids/0 2>/dev/null) gid3=$(cat $p/gids/3 2>/dev/null)"; done
+          done
+          echo "-- userspace verbs providers:"; ls -la /usr/lib/x86_64-linux-gnu/libibverbs/ 2>/dev/null | grep -iE 'bnxt|mlx5'; cat /etc/libibverbs.d/bnxt_re.driver 2>/dev/null
+          (dpkg -l 2>/dev/null | grep -iE 'rdma-core|ibverbs|libbnxt|bnxt|mlnx|ofed' | awk '{print $2" "$3}') 
+          echo "-- ibv_devices:"; ibv_devices 2>&1 | head -20
+          echo "-- GPUs: $(ls /sys/class/kfd/kfd/topology/nodes 2>/dev/null | wc -l) kfd nodes; amdgpu module version=$(cat /sys/module/amdgpu/version 2>/dev/null)"
+          echo "-- END"
+          PROBE
+          echo "######## runner pod"; bash /tmp/rdma_probe.sh
+          echo "######## ci_sglang container"; docker cp /tmp/rdma_probe.sh ci_sglang:/tmp/rdma_probe.sh && docker exec ci_sglang bash /tmp/rdma_probe.sh
+
       - name: Verify NIXL in Container
         run: |
           docker exec ci_sglang bash -lc '
@@ -1414,8 +1441,6 @@ jobs:
           bash scripts/ci/amd/amd_ci_exec.sh \
             -e SGLANG_TEST_RDMA_DEVICE="${{ env.SGLANG_TEST_RDMA_DEVICE }}" \
             -e MC_LOG_LEVEL=TRACE \
-            -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-            -e UCX_ROCM_COPY_DMABUF=no \
             -e GLOG_logtostderr=1 \
             -w "/sglang-checkout/test" python3 run_suite.py --hw amd --suite base-b-disaggregation-test-large-8-gpu-amd-mi35x --timeout-per-file 1800 ${{ needs.check-changes.outputs.continue_on_error == 'true' && '--continue-on-error' || '' }}
 
