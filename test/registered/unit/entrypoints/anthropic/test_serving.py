@@ -594,6 +594,30 @@ class TestAnthropicServing(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "document"):
                     self._serving()._convert_to_chat_completion_request(request)
 
+    def test_document_image_with_unusable_source_is_rejected(self):
+        image_sources = {
+            "empty base64 data": {"type": "base64", "media_type": "image/png"},
+            "file source": {"type": "file", "file_id": "file_1"},
+            "non-dict source": "iVBORw0KGgo=",
+        }
+        for name, image_source in image_sources.items():
+            document = {
+                "type": "document",
+                "title": "Chart",
+                "source": {
+                    "type": "content",
+                    "content": [{"type": "image", "source": image_source}],
+                },
+            }
+            requests = {
+                "user message": self._document_request(document),
+                "tool result": self._tool_result_request([document]),
+            }
+            for placement, request in requests.items():
+                with self.subTest(name, placement=placement):
+                    with self.assertRaisesRegex(ValueError, "document image source"):
+                        self._serving()._convert_to_chat_completion_request(request)
+
     def test_unsupported_document_source_in_tool_result_is_rejected(self):
         request = self._tool_result_request(
             [{"type": "document", "source": {"type": "file", "file_id": "file_1"}}]

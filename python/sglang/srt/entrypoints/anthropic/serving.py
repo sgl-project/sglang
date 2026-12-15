@@ -596,8 +596,11 @@ class AnthropicServing:
                     block = _convert_anthropic_image_source_to_openai_part(
                         block["source"]
                     )
-                if block is not None:
-                    parts.append(block)
+                    if block is None:
+                        raise ValueError(
+                            "document image source requires base64 data or a url"
+                        )
+                parts.append(block)
             return parts
 
         def _convert_tool_result_content(
