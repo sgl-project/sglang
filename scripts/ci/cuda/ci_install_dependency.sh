@@ -662,10 +662,13 @@ install_sglang() {
     fi
     echo "Installing python extras: [${EXTRAS}]"
     # editable checkout paths are identical across runner containers; keep
-    # distribution locks separate while reusing each runner's warm cache
+    # distribution locks separate while reusing each runner's warm cache.
+    # Keep these caches outside the shared uv cache root: `uv cache prune`
+    # (ci_cleanup_venv.sh) deletes any unknown directory there, including
+    # caches other runners are installing from.
     local editable_cache_dir="${UV_CACHE_DIR:-${CI_CACHE_DIR}/uv}"
     if [ -n "${RUNNER_NAME:-}" ]; then
-        editable_cache_dir="${editable_cache_dir}/runners/${RUNNER_NAME}"
+        editable_cache_dir="${editable_cache_dir}-runners/${RUNNER_NAME}"
     fi
     # The extra index keeps the cu134 torch build in scope for pip, which
     # ignores the pyproject's [tool.uv.sources] entry for torch.
