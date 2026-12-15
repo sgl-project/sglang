@@ -3957,6 +3957,13 @@ class DeepseekV4AscendAttnBackend(
             forward_batch.positions = previous_positions
 
     def _init_dsv4_graph_buffers(self, *, max_bs: int, max_num_tokens: int) -> None:
+        # Reset per-buffer tracking whenever graph buffers are freshly allocated
+        # (here and in init_cuda_graph_state) so recycled allocator addresses
+        # never inherit stale watermarks or clean flags.
+        self._graph_table_high_water = {}
+        self._block_table_row_hwm = {}
+        self._graph_pos_cmp_clean = {}
+
         device = self.device
         block_tables_shape = self.graph_metadata["block_tables"].shape
         max_pages = block_tables_shape[1]
