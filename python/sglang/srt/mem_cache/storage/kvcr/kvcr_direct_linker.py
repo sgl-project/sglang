@@ -111,7 +111,7 @@ _FORWARD_WAIT_SECONDS = 0.02
 # Deliveries in flight per owner, and how long the owner blocks on its queue
 # between completion polls while they are in flight.
 _DELIVERY_WINDOW = 64
-_ACTIVE_WAIT_SECONDS = 0.0002
+_ACTIVE_WAIT_SECONDS = 0.001
 
 
 class _SplitLayerGather:
