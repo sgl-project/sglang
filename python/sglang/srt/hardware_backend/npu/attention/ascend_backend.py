@@ -3890,8 +3890,6 @@ class AscendAttnBackend(AttentionBackend):
                             dim=1,
                         )
 
-            mask = self.forward_metadata.ngram_attn_mask if is_ngram else self.mtp_mask
-            sparse_mode = 0 if is_ngram else 3
             num_query_heads = q_nope.shape[1]
             if self.use_fias_v2_bsnd:
                 # The existing paged MLA cache is [block, KV_N, page, D].
@@ -3958,8 +3956,8 @@ class AscendAttnBackend(AttentionBackend):
                         softmax_scale=layer.scaling,
                         block_table=block_table,
                         block_size=self.page_size,
-                        sparse_mode=sparse_mode,
-                        atten_mask=mask,
+                        sparse_mode=3,
+                        atten_mask=self.mtp_mask,
                         actual_seq_qlen=(
                             None
                             if modelslim_kv_scheme is not None
@@ -4002,13 +4000,18 @@ class AscendAttnBackend(AttentionBackend):
                     value_quant_mode=0,
                 )
             else:
+                if is_ngram:
+                    verify_sparse_mode = 0
+                    verify_mask = self.forward_metadata.ngram_attn_mask
+                    verify_pre_tokens = FULL_ATTENTION_WINDOW
+                    verify_next_tokens = 0
                 # DFLASH draft blocks are ENCODER_ONLY: mutually visible
                 # (non-causal) with a per-layer look-back window. sparse_mode=4
                 # bands off the tril diagonal in atten_mask and widens by
                 # pre/next tokens, so the tril mtp_mask with pre=window /
                 # next=FULL yields keys [p - window, end] per row; a maskless
                 # sparse_mode=4 is rejected by the kernel.
-                if layer.attn_type == AttentionType.ENCODER_ONLY:
+                elif layer.attn_type == AttentionType.ENCODER_ONLY:
                     is_swa_verify = layer.sliding_window_size != -1
                     verify_sparse_mode = 4 if is_swa_verify else 0
                     verify_mask = self.mtp_mask if is_swa_verify else None
@@ -4026,11 +4029,6 @@ class AscendAttnBackend(AttentionBackend):
                         if layer.sliding_window_size != -1
                         else FULL_ATTENTION_WINDOW
                     )
-                    verify_next_tokens = 0
-                if is_ngram:
-                    verify_sparse_mode = sparse_mode
-                    verify_mask = mask
-                    verify_pre_tokens = FULL_ATTENTION_WINDOW
                     verify_next_tokens = 0
                 workspace = fused_infer_attention_score_get_max_workspace(
                     q_nope,

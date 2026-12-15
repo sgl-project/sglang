@@ -224,10 +224,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         runner = self._decode_runner
         if runner is None or forward_batch.needs_forward_metadata_init():
             return False
-        if runner.model_runner.spec_algorithm.is_ngram():
-            # A preplanned batch can have a new tree even at the same shape.
-            forward_batch.forward_metadata_ready = False
-            return False
         if not runner.model_runner.spec_algorithm.is_dflash():
             # Preserve the NPU pre-planned path without refreshing metadata
             # or running the common load_batch preparation.

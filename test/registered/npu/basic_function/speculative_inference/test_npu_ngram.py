@@ -55,7 +55,11 @@ class TestNpuNgram(unittest.TestCase):
             outputs = [
                 engine.generate(
                     self.prompts,
-                    sampling_params={"temperature": 0, "max_new_tokens": 48},
+                    sampling_params={
+                        "temperature": 0,
+                        "max_new_tokens": 48,
+                        "ignore_eos": True,
+                    },
                     return_logprob=True,
                 )
                 for _ in range(2)
