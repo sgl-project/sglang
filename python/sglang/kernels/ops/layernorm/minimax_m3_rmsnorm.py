@@ -34,7 +34,7 @@ def _gemma_rmsnorm_kernel(
     eps,
     BLOCK_N: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
     mask = cols < n_cols
     x = tl.load(x_ptr + row * stride_row + cols * stride_col, mask=mask, other=0.0).to(
@@ -67,7 +67,7 @@ def _gemma_fused_add_rmsnorm_kernel(
     BLOCK_N: tl.constexpr,
     ROUND_SUM: tl.constexpr = False,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
     mask = cols < n_cols
     x = tl.load(
