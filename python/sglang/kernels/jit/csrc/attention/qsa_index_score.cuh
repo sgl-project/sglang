@@ -33,7 +33,6 @@ constexpr int kN = 16;
 constexpr int kBBytes = kN * kD * 2;
 constexpr int kKBlockBytes = kN * 128;
 constexpr int kGroupCols = 128;
-constexpr unsigned kFull = 0xffffffffu;
 
 constexpr int kGroups = 4;
 constexpr int kStages = 8;
@@ -200,7 +199,7 @@ __global__ void __launch_bounds__(kThreads, 1) decode_kernel(const __grid_consta
         const int s = i % kStages;
         const int pid = device::warp::broadcast(cur, 8 * j + (lane & 7));
         const bool ok = device::warp::broadcast(cur_ok, 8 * j + (lane & 7)) && lane < 8;
-        const unsigned valid = __ballot_sync(kFull, ok);
+        const unsigned valid = __ballot_sync(device::warp::kFullMask, ok);
         device::ptx::mbar_wait_parity(&sh.empty[s], ((i / kStages) & 1) ^ 1);
         if (lane == 0) device::ptx::mbar_arrive_expect_tx(&sh.full[s], __popc(valid) * kPageBytes);
         __syncwarp();
@@ -252,21 +251,20 @@ __global__ void __launch_bounds__(kThreads, 1) decode_kernel(const __grid_consta
                 device::ptx::to_shared(dst + row * 128 + ((chunk ^ (row & 7)) << 4)), src + x * 512);
           }
         }
-        asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(device::ptx::to_shared(&sh.full[s]))
-                     : "memory");
+        device::ptx::cp_async_mbarrier_arrive_noinc(&sh.full[s]);
       }
     }
-    asm volatile("cp.async.wait_all;" ::: "memory");
+    device::ptx::cp_async_wait_all();
   } else {
     const int w = warp >> 2;
     const int m = (warp & 3) * 32 + lane;
     const bool issuer = (warp & 3) == (w & 3);
-    const uint32_t tmem_a = sh.tmem + w * kGroupCols;
-    const uint32_t a_tmem = tmem_a + (static_cast<uint32_t>((warp & 3) * 32) << 16);
+    const uint32_t group_tmem = sh.tmem + w * kGroupCols;
+    const uint32_t a_tmem = group_tmem + (static_cast<uint32_t>((warp & 3) * 32) << 16);
     const uint32_t d_tmem = a_tmem + 64;
     uint8_t* s_b = s_b_all + w * kBBytes;
     const uint64_t bdesc0 = tcgen05::make_desc_kmajor_sw128(s_b).bits;
-    const uint32_t idesc = tcgen05::make_instr_desc_f16<128, kN, false>().bits;
+    const uint32_t idesc = tcgen05::make_instr_desc_f16<128, kN>().bits;
     const int qn = m >> 3;
     const int qchunk = m & 7;
     const float inv_scale = __fdividef(1.f, p.scale);
@@ -333,8 +331,8 @@ __global__ void __launch_bounds__(kThreads, 1) decode_kernel(const __grid_consta
 #pragma unroll
           for (int u = 0; u < 8; ++u) {
             tcgen05::mma_f16_ts(
-                tmem_a + 64 + (u >> 1) * kN,
-                tmem_a + u * 8,
+                group_tmem + 64 + (u >> 1) * kN,
+                group_tmem + u * 8,
                 bdesc0 + (((u >> 2) * kKBlockBytes + (u & 3) * 32) >> 4),
                 idesc,
                 u & 1);
@@ -413,7 +411,7 @@ struct QsaIndexScoreDecode {
     RuntimeCheck(reinterpret_cast<uintptr_t>(k.data_ptr()) % 16 == 0, "key pages must be 16-byte aligned");
     if (rows == 0 || P_.unwrap() == 0) return;
     const int64_t groups = (rows + group_rows - 1) / group_rows;
-    const std::size_t smem = 1024 + kOpBytes + sizeof(Shared) + 4 * (2 * groups + 1 + rows);
+    const std::size_t smem = 1024 + kOpBytes + sizeof(Shared) + sizeof(int32_t) * (2 * groups + 1 + rows);
     const DLDevice dev = device.unwrap();
     RuntimeCheck(smem <= runtime::get_max_smem_per_block(dev.device_id), "too many rows for the shared memory");
     const auto params = Params{

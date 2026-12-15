@@ -276,14 +276,13 @@ struct TCGen05Common {
     return desc;
   }
 
-  /// f16 or bf16 operands (kind::f16), f32 accumulate, both K-major.
-  template <uint32_t M, uint32_t N, bool kBf16>
+  /// f16 x f16 (kind::f16, formats 0 = F16), f32 accumulate, both K-major.
+  template <uint32_t M, uint32_t N>
   SGL_DEVICE static InstrDesc make_instr_desc_f16() {
-    static_assert(N <= 256 && (M == 64 ? N % 8 == 0 && N >= 8 : (M == 128 || M == 256) && N % 16 == 0 && N >= 16));
+    static_assert(M == 64 || M == 128 || M == 256);
+    static_assert(N >= 8 && N <= 256 && N % (M == 64 ? 8 : 16) == 0);
     InstrDesc desc{};
     desc.c_format = 1;
-    desc.a_format = kBf16;
-    desc.b_format = kBf16;
     desc.n_dim = N >> 3;
     desc.m_dim = M >> 4;
     return desc;
@@ -432,8 +431,8 @@ struct TCGen05 : TCGen05Common {
         : "memory");
   }
 
-  /// kind::f16: D [+]= A x B with A (128 lanes x K / 2 columns, two 16-bit values per 32-bit column, the lower k
-  /// in the low half) from TMEM and B from smem; `idesc` from make_instr_desc_f16.
+  /// D [+]= A x B with A from TMEM and B from smem; `idesc` from make_instr_desc_f16 or make_instr_desc_bf16.
+  /// A is 128 lanes x K / 2 columns, two 16-bit values per 32-bit column with the lower k in the low half.
   SGL_DEVICE static void
   mma_f16_ts(uint32_t taddr_d, uint32_t taddr_a, uint64_t bdesc, uint32_t idesc, uint32_t accumulate) {
     asm volatile(

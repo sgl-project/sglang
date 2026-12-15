@@ -355,6 +355,12 @@ _register_op(
     module="linear.gdn_replayssm_verify_cuda",
     capabilities=_SM100_OR_SM103,
 )
+_register_op(
+    "attention.qsa_index_score_decode",
+    KernelBackend.JIT,
+    module="qsa_index_score",
+    capabilities=_SM100_OR_SM103,
+)
 _register_op("attention.fast_topk", KernelBackend.JIT, capabilities=CUDA_ONLY)
 register_kernel(
     KernelSpec(
@@ -367,13 +373,6 @@ register_kernel(
             for sm in ((9, 0), (10, 0), (10, 3), (10, 7))
         ),
     )
-)
-# tcgen05 scoring; built and checked on SM100 and SM103.
-_register_op(
-    "attention.qsa_index_score_decode",
-    KernelBackend.JIT,
-    module="qsa_index_score",
-    capabilities=_SM100_OR_SM103,
 )
 for _op in (
     "attention.fused_k_indexer_norm_rope",
