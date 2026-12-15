@@ -9,6 +9,7 @@ from sglang.srt.eplb.expert_location_dispatch import (
     topk_ids_logical_to_physical,
     topk_ids_logical_to_physical_and_record,
 )
+from sglang.srt.hardware_backend.npu.moe.eplb import map_and_record
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -148,19 +149,28 @@ def _map_and_record_routes(
 ) -> torch.Tensor:
     """Count routed slots before adding shared experts. Dispatch keeps padded IDs."""
     recorder = get_global_expert_distribution_recorder()
-    # On Ascend 910C the histogram launch costs more than scatter for small
-    # decode batches. Fuse larger static maps directly into the pass buffer.
     if (
         info is not None
         and info.ep_dispatch_algorithm == "static"
-        and topk_ids.numel() >= 1024
+        and topk_ids.device.type == "npu"
+        and topk_ids.numel() > 0
         and get_exec().moe.eplb_async_rebalance
     ):
         counts = recorder.get_current_pass_count_buffer()
         if counts is not None:
-            return topk_ids_logical_to_physical_and_record(
-                topk_ids, info, counts, num_token_non_padded
-            )
+            # Each tile scans the routes. Bound the scan and keep the
+            # existing histogram for larger tables or long prefill chunks.
+            dispatch = info.partial_logical_to_rank_dispatch_physical_map
+            if (
+                dispatch is not None
+                and counts.numel() <= 256
+                and topk_ids.numel() <= 32768
+            ):
+                return map_and_record(topk_ids, dispatch, counts, num_token_non_padded)
+            if topk_ids.numel() >= 1024:
+                return topk_ids_logical_to_physical_and_record(
+                    topk_ids, info, counts, num_token_non_padded
+                )
 
     log2phy_prob = solve_lplb_prob(topk_ids, info, layer_id)
     routed_ids = topk_ids_logical_to_physical(topk_ids, info, log2phy_prob)

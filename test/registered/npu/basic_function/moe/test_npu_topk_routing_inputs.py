@@ -85,9 +85,9 @@ class TestNPURoutingInputs(CustomTestCase):
         _, info = self._router().routing_inputs()
         dispatch = self.metadata.logical_to_rank_dispatch_physical_map[0].npu()
         info.partial_logical_to_rank_dispatch_physical_map = dispatch
-        ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32).repeat(257, 1).npu()
+        ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32).repeat(769, 1).npu()
         counts = torch.ones(4, dtype=torch.int32, device="npu")
-        valid = torch.tensor(511, dtype=torch.int32, device="npu")
+        valid = torch.tensor(1501, dtype=torch.int32, device="npu")
         with patch.object(
             npu_topk, "get_global_expert_distribution_recorder"
         ) as get_recorder:
@@ -97,8 +97,57 @@ class TestNPURoutingInputs(CustomTestCase):
             recorder.on_select_experts.assert_not_called()
         expected = dispatch.cpu()[ids.cpu()].int()
         torch.testing.assert_close(routed.cpu(), expected)
-        histogram = torch.bincount(expected[:511].flatten().long(), minlength=4)
+        histogram = torch.bincount(expected[:1501].flatten().long(), minlength=4)
         torch.testing.assert_close(counts.cpu(), 1 + histogram.int())
+
+    def test_decode_counts_follow_live_dispatch_on_graph_replay(self):
+        _, info = self._router().routing_inputs()
+        # Non-power-of-two logical table and a partial final counter tile.
+        dispatch = torch.arange(19, dtype=torch.int64, device="npu")
+        info.partial_logical_to_rank_dispatch_physical_map = dispatch
+        ids = (torch.arange(32 * 8, dtype=torch.int32) % 19).view(32, 8).npu()
+        counts = torch.zeros(23, dtype=torch.int32, device="npu")
+        valid = torch.tensor([32], dtype=torch.int32, device="npu")
+        with patch.object(
+            npu_topk, "get_global_expert_distribution_recorder"
+        ) as get_recorder:
+            recorder = get_recorder.return_value
+            recorder.get_current_pass_count_buffer.return_value = counts
+            npu_topk._map_and_record_routes(ids, info, 0, valid)
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                routed = npu_topk._map_and_record_routes(ids, info, 0, valid)
+            recorder.on_select_experts.assert_not_called()
+
+        counts.fill_(1)
+        expected_counts = torch.ones_like(counts, device="cpu")
+        for shift, rows in [(0, 32), (4, 13), (1, 0)]:
+            mapping = torch.arange(19) + shift
+            dispatch.copy_(mapping)
+            valid.fill_(rows)
+            graph.replay()
+            expected = mapping[ids.cpu()].int()
+            expected_counts += torch.bincount(
+                expected[:rows].flatten().long(), minlength=counts.numel()
+            ).int()
+            torch.testing.assert_close(routed.cpu(), expected)
+            torch.testing.assert_close(counts.cpu(), expected_counts)
+
+    def test_static_counts_without_padding_mask(self):
+        _, info = self._router().routing_inputs()
+        dispatch = self.metadata.logical_to_rank_dispatch_physical_map[0].npu()
+        info.partial_logical_to_rank_dispatch_physical_map = dispatch
+        ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32).npu()
+        counts = torch.zeros(4, dtype=torch.int32, device="npu")
+        with patch.object(
+            npu_topk, "get_global_expert_distribution_recorder"
+        ) as get_recorder:
+            get_recorder.return_value.get_current_pass_count_buffer.return_value = (
+                counts
+            )
+            routed = npu_topk._map_and_record_routes(ids, info, 0, None)
+        torch.testing.assert_close(routed.cpu(), dispatch.cpu()[ids.cpu()].int())
+        torch.testing.assert_close(counts.cpu(), torch.ones(4, dtype=torch.int32))
 
     def test_npu_routes_keep_valid_ids_and_zero_only_padded_contributions(self):
         """NPU padding must stay inert without inventing invalid or duplicate routes."""
