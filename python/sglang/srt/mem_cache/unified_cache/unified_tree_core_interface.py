@@ -804,7 +804,9 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
-    def mark_external_linker_offload_pending(self, node_id: NodeId) -> None:
+    def mark_external_linker_offload_pending(
+        self, node_id: NodeId, publish_kv: bool = True
+    ) -> None:
         """Publish an accepted external offload as pending."""
         ...
 
