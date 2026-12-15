@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import pytest
 import torch
+from fastapi import HTTPException
+from starlette.datastructures import FormData
 from torch.nn import functional as F
 
 from sglang.multimodal_gen.configs.pipeline_configs.abot_world_iris import (
@@ -8,16 +10,30 @@ from sglang.multimodal_gen.configs.pipeline_configs.abot_world_iris import (
 )
 from sglang.multimodal_gen.configs.sample.abot_world_iris import IrisSamplingParams
 from sglang.multimodal_gen.registry import get_model_info
+from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
+    VideoGenerationsRequest,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.video_api import (
+    _build_video_sampling_params,
+    _multipart_video_extras,
+)
 from sglang.multimodal_gen.runtime.models.dits.abot_world_iris import (
     REF_TOKENS,
     IrisActionAdapter,
     IrisLayerCache,
 )
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_self_forcing_flow_match import (
+    SelfForcingFlowMatchScheduler,
+)
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
     WanResample,
     forward_context,
 )
-from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.abot_world_iris import (
+    IrisDenoisingStage,
+)
+from sglang.multimodal_gen.runtime.server_args import ServerArgs, set_global_server_args
 
 
 @pytest.fixture
@@ -49,6 +65,79 @@ def test_iris_rejects_parallelism_before_worker_startup(
 ):
     with pytest.raises(ValueError, match=error):
         ServerArgs.from_kwargs(model_path=iris_model_path, num_gpus=2, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "flag", ["return_trajectory_latents", "return_trajectory_decoded"]
+)
+def test_iris_rejects_unsupported_trajectory_outputs(flag):
+    with pytest.raises(ValueError, match=flag):
+        IrisSamplingParams(**{flag: True})
+
+
+def test_iris_multipart_action_sequence():
+    """The OpenAI SDK sends a repeated bracketed field with an uploaded image."""
+    form = FormData(
+        [("action_sequence[]", "W"), ("action_sequence[]", "D"), ("unknown[]", "X")]
+    )
+    extras = _multipart_video_extras(
+        form, extra_body=None, extra_params=None, sampling_params_cls=IrisSamplingParams
+    )
+    assert extras == {"action_sequence": ["W", "D"]}
+
+
+def test_iris_video_request_duration(cuda_platform, iris_model_path):
+    """The generic four-second default must not override the action count."""
+    set_global_server_args(ServerArgs.from_kwargs(model_path=iris_model_path))
+
+    def build(**kwargs):
+        request = VideoGenerationsRequest(
+            prompt="A hiker",
+            input_reference="first.png",
+            action_sequence=["W", "D"],
+            **kwargs,
+        )
+        return _build_video_sampling_params("iris", request)
+
+    params = build()
+    assert (params.num_frames, params.fps) == (25, 12)
+    assert build(fps=24).fps == 24
+    assert build(seconds=2).num_frames == 25
+    with pytest.raises(HTTPException, match="Expected 25 frames"):
+        build(seconds=1)
+    with pytest.raises(HTTPException, match="Expected 25 frames"):
+        build(num_frames=13)
+
+
+def test_iris_multi_output_denoising(cuda_platform, iris_model_path):
+    """Both prefill and denoising need one set of conditioning per output."""
+    server_args = ServerArgs.from_kwargs(model_path=iris_model_path)
+    set_global_server_args(server_args)
+    request = VideoGenerationsRequest(
+        prompt="A hiker", input_reference="first.png", n=2, num_frames=13
+    )
+    batch = Req(
+        sampling_params=_build_video_sampling_params("iris", request),
+        prompt_embeds=[torch.ones(1, 3, 4)],
+        image_latent=torch.ones(1, 2, 1, 2, 2),
+        generator=[torch.Generator().manual_seed(seed) for seed in (42, 43)],
+    )
+
+    class Transformer:
+        blocks = []
+
+        def act_control_adapter(self, keys, height, width):
+            return None
+
+        def __call__(self, latent, timestep, context, action, cache, *, commit=False):
+            assert latent.shape[0] == timestep.shape[0] == context.shape[0] == 2
+            return torch.zeros_like(latent)
+
+    scheduler = SelfForcingFlowMatchScheduler(num_inference_steps=1000)
+    result = IrisDenoisingStage(Transformer(), scheduler).forward(batch, server_args)
+    assert result.latents.shape == (2, 2, 4, 2, 2)
+    torch.testing.assert_close(result.latents[0, :, 0], result.latents[1, :, 0])
+    assert not torch.equal(result.latents[0, :, 1:], result.latents[1, :, 1:])
 
 
 def test_held_action_matches_pixel_unshuffle():

@@ -68,6 +68,7 @@ class IrisDenoisingStage(PipelineStage):
         ]
 
     def forward(self, batch, server_args):
+        batch = server_args.pipeline_config.expand_conditioning_to_sample_batch(batch)
         with (
             self.use_declared_component(
                 component_name="transformer", module=self.transformer
