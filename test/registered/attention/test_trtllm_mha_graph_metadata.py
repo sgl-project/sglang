@@ -31,7 +31,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 
 # trtllm_mha kernels are sm100-only; run this kernel-unit test on Blackwell.
-register_cuda_ci(est_time=14, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=24, stage="base-b", runner_config="4-gpu-b200")
 
 DEVICE = "cuda"
 PAGE_SIZE = 128
@@ -48,11 +48,13 @@ def _routed(pool):
 def make_xqa_backend(monkeypatch):
     def parent_init(self, model_runner, *args, **kwargs):
         self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = model_runner.req_to_token_pool.row_width
         self.kv_cache_quant_method = SimpleNamespace(
             resolve_attention_access=lambda *args: SimpleNamespace(
                 kind=trtllm_mha_backend.KVCacheAttentionAccessKind.PLAIN
             )
         )
+        self.runner_ids = SimpleNamespace(is_fused_draft=False)
 
     monkeypatch.setattr(
         trtllm_mha_backend.FlashInferAttnBackend, "__init__", parent_init
@@ -514,7 +516,7 @@ def _make_backend_for_hook_test(speculative_num_draft_tokens=None):
 
     backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
     backend.device = torch.device("cpu")
-    backend.req_to_token_pool = SimpleNamespace(row_width=1024)
+    backend.max_kv_len = 1024
     backend.page_size = PAGE_SIZE
     backend.max_num_pages = 8
     backend.req_to_token = torch.zeros(4, 1024, dtype=torch.int32)

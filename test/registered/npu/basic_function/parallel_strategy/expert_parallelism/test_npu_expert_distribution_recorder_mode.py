@@ -19,7 +19,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_npu_ci(est_time=400, suite="extra-b-test-2-npu-a3")
+register_npu_ci(est_time=400, suite="extra-b-test-2-npu-a3", nightly=True)
 register_npu_ci(est_time=400, suite="nightly-test-2-npu-a3", nightly=True)
 
 
@@ -33,6 +33,15 @@ class TestExpertDistributionRecorderModeStatic(CustomTestCase):
 
     expert_distribution_recorder_mode = "stat"
     enable_eplb = True
+
+    a2a_args = [
+        "--moe-a2a-backend",
+        "ascend_ops",
+        "--moe-ascend-ops-config",
+        '{"prefill": "alltoallv", "decode": "low_latency"}',
+    ]
+    # Extra env vars only needed by subclasses whose A2A backend still depends on DeepEP.
+    extra_env = {}
 
     path = "/tmp/pt"
 
@@ -55,10 +64,7 @@ class TestExpertDistributionRecorderModeStatic(CustomTestCase):
                 "--expert-parallel-size",
                 "2",
                 *(["--enable-eplb"] if cls.enable_eplb else []),
-                "--moe-a2a-backend",
-                "deepep",
-                "--deepep-mode",
-                "normal",
+                *cls.a2a_args,
                 "--expert-distribution-recorder-mode",
                 cls.expert_distribution_recorder_mode,
                 *ADMIN_LAUNCH_ARGS_FOR_TEST,
@@ -67,9 +73,9 @@ class TestExpertDistributionRecorderModeStatic(CustomTestCase):
                 "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
                 "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "1",
                 "HCCL_BUFFSIZE": "1024",
-                "DEEPEP_HYBRID_DEPLOYMENT": "1",
                 "SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR": f"{cls.path}",
                 "TRANSFORMERS_VERBOSITY": "error",
+                **cls.extra_env,
             },
         )
 
@@ -128,6 +134,9 @@ class TestExpertDistributionRecorderModeStatic(CustomTestCase):
 class TestExpertDistributionRecorderModeStatApprox(
     TestExpertDistributionRecorderModeStatic
 ):
+    # stat_approx still relies on DeepEP's normal-mode dispatch statistics.
+    a2a_args = ["--moe-a2a-backend", "deepep", "--deepep-mode", "normal"]
+    extra_env = {"DEEPEP_HYBRID_DEPLOYMENT": "1"}
     expert_distribution_recorder_mode = "stat_approx"
 
 
