@@ -1435,10 +1435,9 @@ class VisionIntelXPUAttention(nn.Module):
         cu_seqlens = resolve_seqlens(cu_seqlens_source, bsz, seq_len, device=q.device)
         cu_seqlens = cu_seqlens.to(dtype=torch.int32).to(q.device)
         seqused = None
-        if bsz > 1 and cu_seqlens.numel() == bsz + 1:
-            # rows are padded per image to seq_len while cu_seqlens holds the real lengths
-            seqused = cu_seqlens[1:] - cu_seqlens[:-1]
-            cu_seqlens = _get_cu_seqlens_for_shape(bsz, seq_len, device=q.device)
+        padded = _padded_batch_layout(cu_seqlens, bsz, seq_len, q.device)
+        if padded is not None:
+            cu_seqlens, seqused = padded
             max_seqlen = seq_len
         else:
             max_seqlen = resolve_max_seqlen(cu_seqlens_source, cu_seqlens)
