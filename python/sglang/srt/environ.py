@@ -1365,7 +1365,8 @@ class Envs:
     # target-verify kept running the norm+RoPE as separate kernels. Set to 0 to
     # go back to the unfused chain on the verify path.
     SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY = EnvBool(True)
-    # Pooled prefill-logits budget of the HIP FP4 indexer, in MiB.
+    # Size of the pooled logits block the HIP DSV4 indexers (FP4 and FP8) score
+    # into, in MiB; larger forwards are scored in row chunks that fit it.
     SGLANG_DSV4_FP4_LOGITS_BUDGET_MB = EnvInt(2048)
     # Split-K for HCA streams in the HIP unified-KV paged decode; 0 keeps the heuristic.
     SGLANG_MLA_HCA_KV_SPLITS = EnvInt(4)
