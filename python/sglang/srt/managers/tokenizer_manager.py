@@ -3913,6 +3913,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 logger.warning(f"Received output for {rid=} before its request stats.")
                 continue
 
+            reason = recv_obj.finished_reasons[i]
+            if reason and (missing := reason.pop("encoder_timeout_parts", None)):
+                router = getattr(self.mm_receiver, "affinity_router", None)
+                if router is not None:
+                    router.record_delivery_timeout(state.obj, missing)
+
             if (hook := self.canary_info_hook) is not None and isinstance(
                 recv_obj, (BatchStrOutput, BatchTokenIDOutput)
             ):
