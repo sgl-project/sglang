@@ -406,7 +406,8 @@ class TestFlashInferLinearGDNBackendCorrectness(CustomTestCase):
         fixture = self._tracked_checkpoint_fixture()
         linear_backend = fixture.backend.linear_attn_backend
         cache = fixture.runner.req_to_token_pool.mamba_pool.mamba2_layer_cache(0)
-        initial = cache.conv[0].clone(), cache.temporal.clone()
+        initial_conv = cache.conv[0].clone()
+        initial_ssm = cache.temporal.clone()
         # Three sequences of four heads fit FlashInfer's context-parallel bound;
         # a zero bound forces sparse checkpoints.
         linear_backend._max_context_parallel_prefill_seqs = 0
@@ -416,8 +417,8 @@ class TestFlashInferLinearGDNBackendCorrectness(CustomTestCase):
             flashinfer.gdn_prefill, "should_use_cp_host", return_value=False
         ):
             for prefill_fusion in (False, True):
-                cache.conv[0].copy_(initial[0])
-                cache.temporal.copy_(initial[1])
+                cache.conv[0].copy_(initial_conv)
+                cache.temporal.copy_(initial_ssm)
                 linear_backend._flashinfer_prefill_fusion = prefill_fusion
                 output = run_gdn_fixture_eager(fixture)
                 results.append((output, cache.conv[0].clone(), cache.temporal.clone()))

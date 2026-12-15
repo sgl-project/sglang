@@ -70,7 +70,7 @@ class TestSplitConvOutput(CustomTestCase):
             )
             if not split:
                 return output.T.split(planes, dim=-1)
-            return output if "output_split_tail" in split_kwargs else output.unbind(0)
+            return output if isinstance(output, tuple) else output.unbind(0)
 
         expected, actual = run(False), run(True)
         for before, after in zip(expected, actual):

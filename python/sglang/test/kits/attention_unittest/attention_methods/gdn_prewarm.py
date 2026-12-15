@@ -58,7 +58,7 @@ def assert_prewarm_leaves_nothing_to_compile(test, cases, *, prefill_fusion=Fals
             )
             for case, _ in cases
         ]
-    num_sparse_runs = 0
+    stored_sparse = False
     with contextlib.ExitStack() as stack:
         # Start from empty compile caches, as a new server process does.
         stack.enter_context(
@@ -103,7 +103,7 @@ def assert_prewarm_leaves_nothing_to_compile(test, cases, *, prefill_fusion=Fals
             run_gdn_fixture_eager(fixture)
             metadata = fixture.backend.linear_attn_backend.forward_metadata
             test.assertGreater(metadata.num_state_checkpoints, 0)
-            num_sparse_runs += metadata.state_checkpoint_indices is not None
+            stored_sparse |= metadata.state_checkpoint_indices is not None
             test.assertEqual([count() for count in compiled], prewarmed, case.name)
     # With the fusion, at least one batch stores sparse checkpoints; without it, none.
-    test.assertEqual(num_sparse_runs > 0, prefill_fusion)
+    test.assertEqual(stored_sparse, prefill_fusion)

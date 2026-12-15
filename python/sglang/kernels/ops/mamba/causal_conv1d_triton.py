@@ -458,8 +458,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                     o_ptr
                     + plane_start.to(tl.int64) * total_tokens
                     + output_token * plane_width
-                    + (block_start - plane_start)
-                    + tl.arange(0, BLOCK_N)
+                    + (idx_feats - plane_start)
                 )
             elif OUTPUT_SPLIT_SIZE:
                 # Store each channel group as a contiguous [tokens, channels] plane.
@@ -743,13 +742,12 @@ def _causal_conv1d_fn_triton(
         num_warps=2,
     )
     if output_split_tail:
-        widths = [output_split_size] * ((dim - output_split_tail) // output_split_size)
-        planes = out.split(
-            [width * cu_seqlen for width in (*widths, output_split_tail)]
-        )
+        num_planes = (dim - output_split_tail) // output_split_size
+        plane_widths = [output_split_size] * num_planes + [output_split_tail]
+        planes = out.split([plane_width * cu_seqlen for plane_width in plane_widths])
         return tuple(
-            plane.view(cu_seqlen, width)
-            for plane, width in zip(planes, (*widths, output_split_tail))
+            plane.view(cu_seqlen, plane_width)
+            for plane, plane_width in zip(planes, plane_widths)
         )
     return out
 
@@ -938,11 +936,8 @@ def causal_conv1d_fn(
     validate_data=False,
     block_table: Optional[torch.Tensor] = None,
     output_split_size: int = 0,
-    output_split_tail: int = 0,
     **kwargs,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
-    if output_split_tail:
-        kwargs["output_split_tail"] = output_split_tail
     return _CAUSAL_CONV1D_OP(
         x,
         weight,

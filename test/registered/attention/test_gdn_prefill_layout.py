@@ -195,8 +195,9 @@ class TestGdnPrefillLayout(unittest.TestCase):
         with patch.object(l2norm, "l2norm_fwd", wraps=l2norm.l2norm_fwd) as launch:
             q_out, k_out, v_out = gdn_prefill_qkv_prepare_fwd(q, k, v, qk_planes=True)
             self.assertEqual(launch.call_count, 1)
-            gdn_prefill_qkv_prepare_fwd(q, k, v)  # without the flag: two launches
-            self.assertEqual(launch.call_count, 3)
+            launch.reset_mock()
+            gdn_prefill_qkv_prepare_fwd(q, k, v)
+            self.assertEqual(launch.call_count, 2)
 
         self.assertIs(v_out, v)
         torch.testing.assert_close(q_out, l2norm_fwd(q), rtol=0, atol=0)

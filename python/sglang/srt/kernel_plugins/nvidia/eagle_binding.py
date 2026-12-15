@@ -171,8 +171,8 @@ class LinearPrefillView(msgspec.Struct, frozen=True):
     state_checkpoint_cu_starts: Optional[torch.Tensor]
     num_state_checkpoints: int
     state_checkpoint_every_n_tokens: int
-    # Stored row of each packed checkpoint, -1 if skipped; None stores all in packed
-    # order. num_state_checkpoints and track_ssm_h_src refer to the stored rows.
+    # Stored row of each packed checkpoint, or -1 if skipped; None stores every row.
+    # num_state_checkpoints and track_ssm_h_src refer to the stored rows.
     state_checkpoint_indices: Optional[torch.Tensor]
     output: Optional[torch.Tensor] = None
     # A prefill graph bucket's static tables (GDNPrefillGraphMetadata for GDN).

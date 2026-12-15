@@ -137,13 +137,12 @@ def maybe_build_flashinfer_checkpoint_plan(
 
     num_state_checkpoints = int(checkpoint_cu_starts[-1])
     if max_dense_seqs is not None and checkpoint_counts.numel() > max_dense_seqs:
+        num_tracked = track_checkpoint_src.numel()
         rows = torch.full((num_state_checkpoints,), -1, dtype=torch.int32)
-        rows[track_checkpoint_src] = torch.arange(
-            track_checkpoint_src.numel(), dtype=torch.int32
-        )
+        rows[track_checkpoint_src] = torch.arange(num_tracked, dtype=torch.int32)
         forward_metadata.state_checkpoint_indices = rows.to(device, non_blocking=True)
-        track_checkpoint_src = torch.arange(track_checkpoint_src.numel())
-        num_state_checkpoints = track_checkpoint_src.numel()
+        track_checkpoint_src = torch.arange(num_tracked)
+        num_state_checkpoints = num_tracked
     forward_metadata.track_ssm_h_src = track_checkpoint_src.to(
         device, non_blocking=True
     )
@@ -559,6 +558,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         state_checkpoint_cu_starts: Optional[torch.Tensor] = None,
         num_state_checkpoints: int = 0,
         state_checkpoint_every_n_tokens: int = 0,
+        state_checkpoint_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> tuple:
         from sglang.kernels.ops.attention.fla.l2norm import (
@@ -629,7 +629,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             state_checkpoints=state_checkpoints,
             checkpoint_cu_starts=state_checkpoint_cu_starts,
             checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
-            checkpoint_state_indices=kwargs.get("state_checkpoint_indices"),
+            checkpoint_state_indices=state_checkpoint_indices,
         )
 
         # Write back state to pool

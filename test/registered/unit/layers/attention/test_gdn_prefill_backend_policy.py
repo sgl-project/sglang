@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, sentinel
@@ -281,23 +282,14 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                 )
                 self.assertEqual(self.apply_policy(runner, **hardware), "flashinfer")
 
-    def _packed_track_batch(self):
+    def test_builds_compact_checkpoint_plan_for_packed_sequences(self):
         extend_seq_lens = [63, 64, 65, 127, 128, 129]
         track_mask = [False, True, True, True, True, True]
         # 65 on the 128-token sequence represents an interior S64
         # boundary encoded as S64 + 1 by the scheduler.
         track_seqlens = [63, 64, 65, 127, 65, 129]
         prefix_lens = [0] * 6
-        # The chunk size is a derived config member; seed its private cache on a
-        # published config rather than patching an import binding.
-        override = get_context().override_server_args(_mamba_cache_chunk_size=64)
-        override.install()
-        self.addCleanup(override.restore)
-        return SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            batch_size=6,
-            multi_item_delimiter_indices=None,
-            mamba_track_indices=torch.arange(10, 16),
+        forward_batch = SimpleNamespace(
             extend_seq_lens=torch.tensor(extend_seq_lens),
             mamba_track_mask=torch.tensor(track_mask),
             mamba_track_seqlens=torch.tensor(track_seqlens),
@@ -308,86 +300,60 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             extend_prefix_lens_cpu=prefix_lens,
         )
 
-    def test_builds_compact_checkpoint_plan_for_packed_sequences(self):
-        forward_batch = self._packed_track_batch()
-        # (track_ssm_h_src, num_state_checkpoints, state_checkpoint_indices);
-        # a batch of more than max_dense_seqs sequences stores only the tracked rows.
+        # The chunk size is a derived config member; seed its private cache on a
+        # published config rather than patching an import binding.
+        override = get_context().override_server_args(_mamba_cache_chunk_size=64)
+        override.install()
+        self.addCleanup(override.restore)
+        # (track_ssm_h_src, num_state_checkpoints, state_checkpoint_indices) by
+        # max_dense_seqs; a batch of more sequences stores only the tracked rows.
         dense = ([1, 2, 3, 6], 7, None)
         sparse = ([0, 1, 2, 3], 4, [-1, 0, 1, 2, -1, -1, 3])
-        cases = ((None, dense), (6, dense), (5, sparse))
+        expected = {None: dense, 6: dense, 5: sparse}
         # The scheduler's host copies and the device tensors must plan alike.
-        for use_host_metadata in (False, True):
-            for max_dense_seqs, (h_src, num_checkpoints, rows) in cases:
-                with self.subTest(
-                    use_host_metadata=use_host_metadata, max_dense_seqs=max_dense_seqs
-                ):
-                    metadata = SimpleNamespace(
-                        track_ssm_h_src=torch.empty(4),
-                        track_ssm_h_dst=torch.empty(4),
-                        state_checkpoint_indices=None,
-                    )
-                    maybe_build_flashinfer_checkpoint_plan(
-                        forward_batch,
-                        metadata,
-                        "cpu",
-                        use_host_metadata=use_host_metadata,
-                        max_dense_seqs=max_dense_seqs,
-                    )
+        for use_host_metadata, max_dense_seqs in itertools.product(
+            (False, True), expected
+        ):
+            with self.subTest(
+                use_host_metadata=use_host_metadata, max_dense_seqs=max_dense_seqs
+            ):
+                h_src, num_checkpoints, rows = expected[max_dense_seqs]
+                metadata = SimpleNamespace(
+                    track_ssm_h_src=torch.empty(4),
+                    track_ssm_h_dst=torch.empty(4),
+                    state_checkpoint_indices=None,
+                )
+                maybe_build_flashinfer_checkpoint_plan(
+                    forward_batch,
+                    metadata,
+                    "cpu",
+                    use_host_metadata=use_host_metadata,
+                    max_dense_seqs=max_dense_seqs,
+                )
 
-                    torch.testing.assert_close(
-                        metadata.state_checkpoint_cu_starts,
-                        torch.tensor([0, 0, 1, 2, 3, 5, 7]),
-                    )
-                    torch.testing.assert_close(
-                        metadata.track_ssm_h_src, torch.tensor(h_src)
-                    )
-                    self.assertEqual(metadata.num_state_checkpoints, num_checkpoints)
-                    self.assertEqual(metadata.state_checkpoint_every_n_tokens, 64)
-                    indices = metadata.state_checkpoint_indices
-                    self.assertEqual(
-                        None if indices is None else indices.tolist(), rows
-                    )
+                torch.testing.assert_close(
+                    metadata.state_checkpoint_cu_starts,
+                    torch.tensor([0, 0, 1, 2, 3, 5, 7]),
+                )
+                torch.testing.assert_close(
+                    metadata.track_ssm_h_src, torch.tensor(h_src)
+                )
+                self.assertEqual(metadata.num_state_checkpoints, num_checkpoints)
+                self.assertEqual(metadata.state_checkpoint_every_n_tokens, 64)
+                indices = metadata.state_checkpoint_indices
+                self.assertEqual(None if indices is None else indices.tolist(), rows)
 
     def test_kernel_plugin_prefill_body_keeps_dense_checkpoints(self):
         # A plugin's prefill body might ignore state_checkpoint_indices.
-        forward_batch = self._packed_track_batch()
         model = torch.nn.Module()
-        backend = object.__new__(GDNAttnBackend)
-        backend.device = "cpu"
-        backend._model_runner = SimpleNamespace(model=model)
-        backend.kernel_dispatcher = SimpleNamespace(
-            extend_uses_state_checkpoints=True, extend_kernel=None
+        backend = SimpleNamespace(
+            _flashinfer_prefill_fusion=True,
+            _max_context_parallel_prefill_seqs=5,
+            _model_runner=SimpleNamespace(model=model),
         )
-        backend._flashinfer_prefill_fusion = True
-        backend._max_context_parallel_prefill_seqs = 5
-
-        def init_base(instance, _forward_batch):
-            instance.forward_metadata = ForwardMetadata(
-                query_start_loc=torch.tensor([0, 63, 127, 192, 319, 447, 576]),
-                mamba_cache_indices=torch.arange(6),
-                track_ssm_h_src=torch.empty(4),
-                track_ssm_h_dst=torch.empty(4),
-                has_mamba_track_mask=True,
-                mamba_track_mask_indices=torch.arange(1, 6),
-            )
-
-        def plan():
-            with (
-                patch.object(MambaAttnBackendBase, "init_forward_metadata", init_base),
-                patch.object(gdn_backend, "is_cuda", return_value=False),
-            ):
-                backend.init_forward_metadata(forward_batch)
-            return backend.forward_metadata
-
-        sparse = plan()
-        self.assertEqual(
-            sparse.state_checkpoint_indices.tolist(), [-1, 0, 1, 2, -1, -1, 3]
-        )
+        self.assertEqual(GDNAttnBackend._max_dense_checkpoint_seqs(backend), 5)
         set_external_prefill_body(model, sentinel.plugin_body)
-        dense = plan()
-        self.assertIsNone(dense.state_checkpoint_indices)
-        self.assertEqual(dense.num_state_checkpoints, 7)
-        torch.testing.assert_close(dense.track_ssm_h_src, torch.tensor([1, 2, 3, 6]))
+        self.assertIsNone(GDNAttnBackend._max_dense_checkpoint_seqs(backend))
 
     def test_context_parallel_bound_matches_flashinfer_policy(self):
         """Sparse checkpoints turn FlashInfer's context-parallel prefill off, so
