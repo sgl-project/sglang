@@ -542,6 +542,111 @@ class TestEstimateLayerwiseLayerUses:
         assert any("transformer.blocks" in message for message in messages)
 
 
+def _single_step_count_records():
+    phases = {
+        "0:TextEncodingStage:use:text_encoder": ("text_encoder",),
+        "1:DenoisingStage:use:transformer": ("transformer",),
+    }
+    return [
+        # Warm and cold requests at the largest shape, both at 2 steps.
+        _record(
+            num_inference_steps=2,
+            total_duration_ms=1_200,
+            stage_duration_ms={"TextEncodingStage": 100, "DenoisingStage": 1_000},
+            step_duration_ms=(600, 200),
+            phase_active_components=phases,
+            layerwise_layer_uses={
+                "transformer": {"blocks": (6, 6), "token_refiner": (1, 1)},
+                "custom_refiner": {"blocks": (4,)},
+            },
+        ),
+        _record(
+            num_inference_steps=2,
+            total_duration_ms=3_000,
+            stage_duration_ms={"TextEncodingStage": 400, "DenoisingStage": 2_500},
+            phase_active_components=phases,
+            layerwise_layer_uses={
+                "transformer": {"blocks": (7, 6), "token_refiner": (1, 1)}
+            },
+        ),
+        # A smaller shape at 4 steps with declared per-stage iterations.
+        _record(
+            width=512,
+            height=512,
+            num_frames=1,
+            num_inference_steps=4,
+            total_duration_ms=500,
+            stage_duration_ms={"PaintStage": 300, "DecodingStage": 100},
+            stage_iterations={"PaintStage": (4, 30)},
+            phase_used_components={"0:PaintStage:use:paint_dit": ("paint_dit",)},
+            layerwise_layer_uses={"paint_dit": {"blocks": (9, 9), "head": (2, 2)}},
+            layerwise_layer_uses_by_stage={
+                "PaintStage": {"paint_dit": {"blocks": (4, 4), "head": (1, 1)}}
+            },
+        ),
+    ]
+
+
+_MAIN_TIMING_AT = {
+    50: (
+        63_000_000_000,
+        {"TextEncodingStage": 400_000_000, "DenoisingStage": 62_500_000_000},
+    ),
+    8: (
+        10_500_000_000,
+        {"TextEncodingStage": 400_000_000, "DenoisingStage": 10_000_000_000},
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "target_units,steps,expected_uses",
+    [
+        (
+            None,
+            50,
+            {
+                "transformer": {"blocks": (175, 150), "token_refiner": (1, 1)},
+                "custom_refiner": {"blocks": (4,)},
+                "paint_dit": {"blocks": (35, 35), "head": (2, 2)},
+            },
+        ),
+        (
+            832 * 480 * 17,
+            8,
+            {
+                "transformer": {"blocks": (28, 24), "token_refiner": (1, 1)},
+                "custom_refiner": {"blocks": (4,)},
+            },
+        ),
+    ],
+)
+def test_one_step_count_per_shape_matches_the_ratio_scaling_on_main(
+    monkeypatch, target_units, steps, expected_uses
+):
+    """Expected values are origin/main's output before the step-count fit.
+
+    Runtime re-planning only has ordinary warmups, one step count per shape,
+    so this path must stay bit-identical.
+    """
+    messages = _debug_messages(monkeypatch)
+    records = _single_step_count_records()
+    kwargs = dict(
+        records=records, target_units=target_units, target_num_inference_steps=steps
+    )
+
+    uses = estimate_layerwise_layer_uses(**kwargs)
+    request_ns, stage_ns, component_stages = estimate_default_workload_timing(**kwargs)
+
+    assert uses == expected_uses
+    assert (request_ns, stage_ns) == _MAIN_TIMING_AT[steps]
+    assert component_stages == {
+        "text_encoder": ("TextEncodingStage",),
+        "transformer": ("DenoisingStage",),
+    }
+    assert sum("two step counts" in message for message in messages) == 2
+
+
 class TestEstimateDefaultWorkloadPeak:
     def test_same_shape_uses_measured_peak(self):
         record = _record()
