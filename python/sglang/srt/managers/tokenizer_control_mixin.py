@@ -938,7 +938,8 @@ class TokenizerControlMixin:
 
     @staticmethod
     def _resolve_memory_tags(tags: Optional[List[str]]) -> frozenset[str]:
-        return frozenset(tags) if tags else frozenset(GPU_MEMORY_ALL_TYPES)
+        all_tags = frozenset(GPU_MEMORY_ALL_TYPES)
+        return (frozenset(tags) & all_tags) if tags else all_tags
 
     async def release_memory_occupation(
         self: TokenizerManager,
@@ -984,21 +985,21 @@ class TokenizerControlMixin:
                     raise
 
             try:
-                results = await self.release_memory_occupation_communicator(obj)
-            except BaseException:
-                # Release was already dispatched; mark target_tags offloaded so
-                # inference stays gated until an explicit resume_memory_occupation().
+                try:
+                    results = await self.release_memory_occupation_communicator(obj)
+                except BaseException:
+                    # Release was already dispatched; mark target_tags offloaded so
+                    # inference stays gated until an explicit resume_memory_occupation().
+                    self._offloaded_tags = self._offloaded_tags | target_tags
+                    raise
+                success, message = FanOutCommunicator.merge_results(results)
+                if not success:
+                    raise RuntimeError(message)
                 self._offloaded_tags = self._offloaded_tags | target_tags
-                raise
             finally:
                 self._sleep_draining = False
                 if writer_acquired:
                     await self.model_update_lock.release_writer()
-
-            success, message = FanOutCommunicator.merge_results(results)
-            if not success:
-                raise RuntimeError(message)
-            self._offloaded_tags = self._offloaded_tags | target_tags
 
     async def resume_memory_occupation(
         self: TokenizerManager,
