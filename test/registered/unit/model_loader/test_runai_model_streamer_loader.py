@@ -90,6 +90,18 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         # A RunAI-tagged view is consumed inline before the buffer is reused.
         self.assertEqual(consume_view(mark_as_runai=True), ([1], 0))
 
+    def test_deepseek_v4_bf16_wo_a_streams_without_scale(self):
+        name = "layers.0.attn.wo_a.weight"
+        weight = torch.ones((2, 4), dtype=torch.bfloat16)
+
+        def weights():
+            yield name, weight
+            self.fail("BF16 wo_a must not wait for a scale or the end of the stream")
+
+        key, tensor = next(_dequant_fp8_wo_a_streaming(weights()))
+        self.assertEqual(key, name)
+        self.assertIs(tensor, weight)
+
     def test_deepseek_v4_streaming_dequant_fp8_wo_a_pairs_weight_and_scale(self):
         weight = torch.eye(128, dtype=torch.float32).to(torch.float8_e4m3fn)
         scale = torch.ones((1, 1), dtype=torch.float32)
