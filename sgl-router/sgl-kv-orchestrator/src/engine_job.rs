@@ -195,16 +195,7 @@ impl Job {
             && !self.cancel_sent
             && !self.terminal()
         {
-            let command = Command::Cancel {
-                r#ref: &self.receipt["ref"],
-            };
-            let reply = client.command(&self.url, &command).await?;
-            self.cancel_sent = true;
-            if reply.get("results").is_some() {
-                self.update(&context, &reply)?;
-            } else if reply.get("update").is_some() {
-                self.update(&context, &json!({"results": [reply]}))?;
-            }
+            self.cancel_transfer(client, &context).await?;
             if self.stopped || self.claim_id().is_none() || !self.terminal() {
                 return Ok(());
             }
@@ -224,19 +215,38 @@ impl Job {
                 return Err("operation expired".into());
             }
         }
+        self.reconcile_claim(client, &context).await
+    }
+
+    async fn cancel_transfer(
+        &mut self,
+        client: &EngineClient,
+        context: &Value,
+    ) -> Result<(), String> {
+        let command = Command::Cancel {
+            r#ref: &self.receipt["ref"],
+        };
+        let reply = client.command(&self.url, &command).await?;
+        self.cancel_sent = true;
+        if reply.get("results").is_some() {
+            self.update(context, &reply)?;
+        } else if reply.get("update").is_some() {
+            self.update(context, &json!({"results": [reply]}))?;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_claim(
+        &mut self,
+        client: &EngineClient,
+        context: &Value,
+    ) -> Result<(), String> {
         let Some(claim_id) = self.claim_id() else {
             return Ok(());
         };
         if !self.can_release_observed_claim() {
-            let claim = client
-                .command(
-                    &self.url,
-                    &Command::Claim {
-                        context: &context,
-                        claim_id,
-                    },
-                )
-                .await?;
+            let command = Command::Claim { context, claim_id };
+            let claim = client.command(&self.url, &command).await?;
             self.observe_claim(claim)?;
         }
         if self.done() || !self.cancel_requested {
@@ -255,23 +265,21 @@ impl Job {
             .filter(|r| *r < MAX_INTEGER)
             .ok_or("claim revision leaves no room for release")?
             + 1;
-        let mut payload = if self.caps.public["hash_only_execution"] == true {
-            json!({"claim_id": self.claim_id(), "location": self.payload["location"]})
-        } else {
-            self.payload.as_ref().clone()
-        };
-        payload["mode"] = json!(PinMode::Release);
-        payload["revision"] = json!(revision);
-        let fields = payload.as_object_mut().expect("PIN payload");
-        for key in ["ttl_seconds", "priority", "required_protection"] {
-            fields.remove(key);
+        let mut payload = json!({
+            "mode": PinMode::Release,
+            "revision": revision,
+            "claim_id": self.claim_id(),
+            "location": self.payload["location"],
+        });
+        if self.caps.public["hash_only_execution"] != true {
+            payload["target"] = self.payload["target"].clone();
         }
         self.release_attempt += 1;
         self.release = Some((
             format!("{}-release-{}", self.id, self.release_attempt),
             Arc::new(payload),
         ));
-        self.submit(client, &context).await
+        self.submit(client, context).await
     }
 
     fn observe_claim(&mut self, claim: Value) -> Result<(), String> {

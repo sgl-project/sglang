@@ -143,6 +143,69 @@ pub enum Error {
     Unsupported,
 }
 
+pub(crate) fn validate_input(value: &Value) -> Result<(), String> {
+    if value
+        .get("ttl_ms")
+        .is_some_and(|v| v.as_u64().is_none_or(|n| n > MAX_TIME_MS))
+    {
+        return Err(format!("ttl_ms requires an integer in 0..{MAX_TIME_MS}"));
+    }
+    if value.get("delay_ms").is_some() {
+        return Err("send prepare when the prefetch should start".into());
+    }
+    for key in ["revision", "branch_revision"] {
+        if value
+            .get(key)
+            .is_some_and(|n| n.as_u64().is_none_or(|n| n > MAX_INTEGER))
+        {
+            return Err(format!("{key} exceeds the safe integer domain"));
+        }
+    }
+    // Leave a representable successor for closing a session or releasing a PIN.
+    if value["revision"].as_u64() == Some(MAX_INTEGER) {
+        let needs_finish = tag(&value["kind"]) == Some(ControlKind::SessionEvent)
+            && !matches!(
+                tag(&value["event"]),
+                Some(SessionEvent::TaskFinished | SessionEvent::TaskCancelled)
+            );
+        let needs_release = tag(&value["action"]) == Some(Action::Pin)
+            && tag(&value["mode"]) != Some(PinMode::Release);
+        if needs_finish || needs_release {
+            return Err("revision leaves no room for cleanup".into());
+        }
+    }
+    let ttl = &value["ttl_seconds"];
+    if !ttl.is_null()
+        && ttl
+            .as_f64()
+            .is_none_or(|n| !(n > 0.0 && n <= MAX_TTL_SECONDS))
+    {
+        return Err("invalid ttl_seconds".into());
+    }
+    let priority = &value["priority"];
+    if !priority.is_null() && i32::deserialize(priority).is_err() {
+        return Err("invalid priority".into());
+    }
+    for tokens in [
+        value.get("input_ids"),
+        value.get("target").and_then(|v| v.get("token_ids")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_null())
+    {
+        let tokens = tokens.as_array().ok_or("tokens must be a flat array")?;
+        if tokens.len() > MAX_SCOPE_TOKENS
+            || tokens
+                .iter()
+                .any(|token| token.as_u64().is_none_or(|n| n > u32::MAX as u64))
+        {
+            return Err("token capacity/type violation".into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_action_payload(action: Action, payload: &Value) -> Result<(), Error> {
     use Error::InvalidPayload;
     let decode_error = |_| InvalidPayload;
