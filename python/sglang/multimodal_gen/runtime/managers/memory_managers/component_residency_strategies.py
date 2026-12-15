@@ -199,6 +199,10 @@ class ComponentResidencyStrategy:
     # differs from the load dtype runs on copies instead of casting in place.
     keep_load_dtype: bool = False
 
+    def supports_auto_residency(self) -> bool:
+        """Whether runtime placement may change underneath this strategy."""
+        return False
+
     def prepare_for_use(
         self,
         module: nn.Module,
@@ -312,7 +316,21 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
         use: ComponentUse,
         state: ResidencyState,
     ) -> None:
-        self._load_component(module, use)
+        try:
+            self._load_component(module, use)
+        except BaseException:
+            self._restore_cpu_after_failed_transfer(module)
+            raise
+
+    def _restore_cpu_after_failed_transfer(
+        self, module: nn.Module, *, stream: object | None = None
+    ) -> None:
+        """Undo a partial ``Module.to(device)``; a weight snapshot avoids the D2H."""
+        if stream is not None:
+            stream.synchronize()
+        if not restore_weight_snapshot(module):
+            module.to("cpu", non_blocking=False)
+        _empty_device_cache()
 
     def wait_for_use(
         self,
@@ -342,10 +360,17 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
             self._prefetch_stream = torch.get_device_module().Stream(
                 device=get_local_torch_device()
             )
-        with torch.get_device_module().stream(self._prefetch_stream):
-            self._load_component(module, use)
-            event = torch.get_device_module().Event()
-            event.record(self._prefetch_stream)
+        try:
+            with torch.get_device_module().stream(self._prefetch_stream):
+                self._load_component(module, use)
+                event = torch.get_device_module().Event()
+                event.record(self._prefetch_stream)
+        except BaseException:
+            self._ready_events.pop(use.component_name, None)
+            self._restore_cpu_after_failed_transfer(
+                module, stream=self._prefetch_stream
+            )
+            raise
         self._ready_events[use.component_name] = event
         return True
 
