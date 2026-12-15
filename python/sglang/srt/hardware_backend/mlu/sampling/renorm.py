@@ -84,6 +84,7 @@ def _top_k_top_p_pivot_kernel(
     top_p_stride,
     width,
     rows_per_request,
+    RETURN_RANK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     row_idx = tl.program_id(0)
@@ -119,7 +120,10 @@ def _top_k_top_p_pivot_kernel(
                 index = tl.minimum(index, tl.minimum(hit, start + BLOCK_SIZE - 1))
             remaining -= block_mass
             start += BLOCK_SIZE
-    tl.store(pivot_ptr + row_idx, tl.load(row + index))
+    if RETURN_RANK:
+        tl.store(pivot_ptr + row_idx, index + 1)
+    else:
+        tl.store(pivot_ptr + row_idx, tl.load(row + index))
 
 
 def _pivot_cache_key(args, kwargs):
@@ -135,6 +139,7 @@ def _pivot_cache_key(args, kwargs):
         top_p.data_ptr() % 16 == 0,
         pivot.data_ptr() % 16 == 0,
         *((v == 1, v % 16 == 0, v >= 2**31) for v in layout),
+        kwargs["RETURN_RANK"],
         kwargs["BLOCK_SIZE"],
     )
 
@@ -148,11 +153,15 @@ def top_k_top_p_pivot(
     top_p: torch.Tensor | float,
     *,
     rows_per_request: int = 1,
+    return_rank: bool = False,
 ) -> torch.Tensor:
-    """Return one cutoff per descending row, including ties at the cutoff.
+    """Compute the joint top-k and top-p cutoff for each descending row.
 
-    Each request shares its thresholds across rows_per_request consecutive
-    rows. Both cutoffs use the original probabilities.
+    If return_rank is True, return the number of tokens to keep for rank-based
+    sampling. Otherwise, return the cutoff probability to retain all ties
+    during renormalization.
+
+    Each request shares thresholds across rows_per_request consecutive rows.
     """
     sorted_desc = sorted_desc.contiguous()
     num_rows, width = sorted_desc.shape
@@ -160,7 +169,8 @@ def top_k_top_p_pivot(
     if top_k is not None:
         k = _as_per_request_tensor(top_k, sorted_desc, torch.int32, rows_per_request)
     p = _as_per_request_tensor(top_p, sorted_desc, torch.float32, rows_per_request)
-    pivot = sorted_desc.new_empty((num_rows, 1))
+    dtype = torch.int32 if return_rank else sorted_desc.dtype
+    pivot = sorted_desc.new_empty((num_rows, 1), dtype=dtype)
     _cached_pivot_kernel[(num_rows,)](
         sorted_desc,
         k,
@@ -170,35 +180,11 @@ def top_k_top_p_pivot(
         p.stride(0),
         width,
         rows_per_request,
+        RETURN_RANK=return_rank,
         BLOCK_SIZE=1024,
         num_warps=1,
         num_stages=2,
     )
-    return pivot
-
-
-def sorted_probs_cutoff(
-    sorted_desc: torch.Tensor,
-    top_k: torch.Tensor | int | None = None,
-    top_p: torch.Tensor | float | None = None,
-    min_p: torch.Tensor | None = None,
-    *,
-    rows_per_request: int = 1,
-) -> torch.Tensor | None:
-    """Return the joint [num_rows, 1] cutoff for descending-sorted rows, or None."""
-    if top_p is not None:
-        pivot = top_k_top_p_pivot(
-            sorted_desc, top_k, top_p, rows_per_request=rows_per_request
-        )
-    elif top_k is not None:
-        pivot = top_k_cutoff_from_sorted_probs(
-            sorted_desc, top_k, rows_per_request=rows_per_request
-        )
-    else:
-        pivot = None
-    if min_p is not None:
-        min_p_cutoff = sorted_desc[:, :1] * min_p.reshape(-1, 1)
-        pivot = min_p_cutoff if pivot is None else torch.maximum(pivot, min_p_cutoff)
     return pivot
 
 
@@ -233,9 +219,16 @@ def top_k_top_p_weights(
         sorted_desc = probs.topk(max_top_k, dim=1).values
     else:
         sorted_desc = probs.sort(dim=1, descending=True).values
-    pivot = sorted_probs_cutoff(
-        sorted_desc, top_k, top_p, min_p, rows_per_request=rows_per_request
-    )
+    if top_p is not None:
+        pivot = top_k_top_p_pivot(
+            sorted_desc, top_k, top_p, rows_per_request=rows_per_request
+        )
+    else:
+        pivot = top_k_cutoff_from_sorted_probs(
+            sorted_desc, top_k, rows_per_request=rows_per_request
+        )
+    if min_p is not None:
+        pivot = torch.maximum(pivot, sorted_desc[:, :1] * min_p.reshape(-1, 1))
     return probs.masked_fill(probs < pivot, 0)
 
 

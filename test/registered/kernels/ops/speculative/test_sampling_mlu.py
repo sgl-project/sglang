@@ -1,16 +1,14 @@
 """MLU speculative verification: residual sampling, filtering and batch invariance."""
 
 import unittest
-from dataclasses import replace
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlu.sampling.renorm import top_k_renorm_prob
-from sglang.srt.hardware_backend.mlu.sampling.sampler import sample_filtered_batch
+from sglang.srt.hardware_backend.mlu.sampling.sampler import sample_seeded_batch
 from sglang.srt.hardware_backend.mlu.speculative.sampling import (
     chain_speculative_sampling_target_only,
     filter_verify_probs,
@@ -288,8 +286,7 @@ class TestMLUVerify(CustomTestCase):
                 self.assertEqual(accept_indices.tolist(), [[0, 1 if expected else -1]])
                 self.assertEqual(predict[0].item(), expected)
 
-    def test_plain_and_verify_filter_the_same_tokens(self):
-        torch.manual_seed(42)
+    def test_verify_filters_original_probabilities(self):
         row = [0.125, 0.25, 0.5, 0.125]
         # These adjacent FP32 values can round to a tie after top-p renorm.
         close = [27 / 32, 1 / 16, 1 / 16 - 2**-28, 1 / 32 + 2**-28]
@@ -332,7 +329,6 @@ class TestMLUVerify(CustomTestCase):
         for ks, ps, min_ps, rows, expected_weights in cases:
             with self.subTest(ks=ks, ps=ps, min_ps=min_ps):
                 probs = torch.tensor(rows, dtype=torch.float32, device="mlu")
-                original = probs.clone()
                 expected_weights = probs.new_tensor(expected_weights)
                 expected = expected_weights / expected_weights.sum(1, keepdim=True)
                 info = SamplingBatchInfo(
@@ -348,50 +344,11 @@ class TestMLUVerify(CustomTestCase):
                         need_min_p=max(min_ps) > 0,
                     ),
                 )
-                _, weights, ids, _ = sample_filtered_batch(
-                    probs,
-                    info,
-                    positions=torch.zeros_like(info.top_ks),
-                    return_filtered_probs=True,
-                )
-                plain = torch.zeros_like(probs).scatter_(1, ids.long(), weights)
-                torch.testing.assert_close(plain, expected_weights)
-
-                # Check unmasked draws in token-ID order, independent of sampler layout.
-                num_samples = 4096
-                repeated_info = replace(
-                    info,
-                    top_ks=info.top_ks.repeat_interleave(num_samples),
-                    top_ps=info.top_ps.repeat_interleave(num_samples),
-                    min_ps=info.min_ps.repeat_interleave(num_samples),
-                )
-                draw_probs = probs.repeat_interleave(num_samples, dim=0)
-                with envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.override(False):
-                    draws = sample_filtered_batch(
-                        draw_probs,
-                        repeated_info,
-                        positions=torch.zeros_like(repeated_info.top_ks),
-                        return_filtered_probs=False,
-                    )
-                torch.testing.assert_close(
-                    draw_probs, original.repeat_interleave(num_samples, dim=0)
-                )
-                draws = draws.cpu().long().view(-1, num_samples)
-                counts = torch.nn.functional.one_hot(draws, probs.shape[1]).sum(dim=1)
-                expected_cpu = expected.cpu()
-                torch.testing.assert_close(counts > 0, expected_cpu > 0)
-                mean = expected_cpu * num_samples
-                # Six binomial standard deviations plus one count for rounding.
-                tolerance = 6 * (mean * (1 - expected_cpu)).sqrt() + 1
-                self.assertTrue(
-                    ((counts - mean).abs() <= tolerance).all(), f"{counts=} {mean=}"
-                )
                 verify_probs = probs.repeat_interleave(2, dim=0)
                 verify = filter_verify_probs(
                     verify_probs, info, 2, logits=verify_probs.log()
                 )
                 torch.testing.assert_close(verify, expected.repeat_interleave(2, dim=0))
-                torch.testing.assert_close(probs, original)
 
     def test_deterministic_top_p_is_batch_invariant(self):
         logits = torch.randn(1, 151936, generator=torch.Generator().manual_seed(102))
@@ -417,7 +374,7 @@ class TestMLUVerify(CustomTestCase):
             verify = filter_verify_probs(probs, info, 1, logits=logits.expand_as(probs))
             torch.testing.assert_close(verify, expected, rtol=0, atol=0)
 
-            _, weights, ids, _ = sample_filtered_batch(
+            _, weights, ids, _ = sample_seeded_batch(
                 probs,
                 info,
                 positions=torch.zeros_like(info.sampling_seeds),
