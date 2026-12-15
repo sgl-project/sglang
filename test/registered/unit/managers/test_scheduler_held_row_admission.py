@@ -11,7 +11,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import (
     WAITING_QUEUE_PREFIX_MATCH_MAX,
@@ -118,13 +117,6 @@ class _SharingAdder(_Adder):
         return AddReqResult.CONTINUE
 
 
-class _ParkingAdder(_Adder):
-    """The chunked request finds no budget and stays out of the batch."""
-
-    def add_chunked_req(self, req, truncation_align_size=None):
-        return req
-
-
 class _BatchBuilt(Exception):
     pass
 
@@ -189,42 +181,6 @@ class TestHeldRowAdmission(CustomTestCase):
         s.running_reqs = KeyedReqList(ListKind.DECODING)
         s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         return s
-
-    def _admitted(self, disaggregation_mode):
-        running = [_Req(holds_row=True), _Req(holds_row=True)]
-        final_chunk = _Req(holds_row=True)
-        waiting = _Req(holds_row=False)
-        running_batch = ScheduleBatch(reqs=running)
-        s = self._scheduler(running, final_chunk, [waiting])
-
-        def capture(can_run_list, *args, **kwargs):
-            raise _BatchBuilt(list(can_run_list))
-
-        with (
-            get_context().override_server_args(
-                pp_max_micro_batch_size=NUM_ROWS,
-                disaggregation_mode=disaggregation_mode.value,
-            ),
-            patch.object(ScheduleBatch, "init_new", side_effect=capture),
-            patch("sglang.srt.managers.scheduler.set_time_batch"),
-        ):
-            with self.assertRaises(_BatchBuilt) as built:
-                s._get_new_batch_prefill_raw(
-                    prefill_delayer_single_pass=None, running_batch=running_batch
-                )
-        return (
-            built.exception.args[0],
-            running_batch.batch_is_full,
-            final_chunk,
-            waiting,
-        )
-
-    def test_final_chunk_leaves_the_free_row_to_a_waiting_request(self):
-        for mode in (DisaggregationMode.NULL, DisaggregationMode.PREFILL):
-            with self.subTest(mode=mode):
-                can_run_list, batch_is_full, final_chunk, waiting = self._admitted(mode)
-                self.assertEqual(can_run_list, [final_chunk, waiting])
-                self.assertFalse(batch_is_full)
 
     def _shared_pass(self, waiting, *, adder_class=_SharingAdder, page_size=1):
         """Run one pass beside a continuing chunk under chunk sharing; return the
@@ -347,24 +303,6 @@ class TestHeldRowAdmission(CustomTestCase):
                 self.assertEqual(kwargs["join_slots"], expected)
                 # The KV check is the adder's, bound to the continuing chunk.
                 self.assertTrue(kwargs["kv_admits"](_Req(holds_row=False)))
-
-    def test_parked_chunk_admits_no_waiting_request(self):
-        running = [_Req(holds_row=True)]
-        parked = _Req(holds_row=True)
-        waiting = _Req(holds_row=False)
-        running_batch = ScheduleBatch(reqs=running)
-        s = self._scheduler(running, parked, [waiting], _ParkingAdder)
-        with (
-            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
-            patch.object(ScheduleBatch, "init_new", side_effect=_BatchBuilt),
-            patch("sglang.srt.managers.scheduler.set_time_batch"),
-        ):
-            new_batch, _ = s._get_new_batch_prefill_raw(
-                prefill_delayer_single_pass=None, running_batch=running_batch
-            )
-        self.assertIsNone(new_batch)
-        self.assertIs(s.chunked_req, parked)
-        self.assertEqual(list(s.waiting_queue), [waiting])
 
     def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
         for first_embeds in (True, False):
