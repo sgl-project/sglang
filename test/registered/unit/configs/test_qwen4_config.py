@@ -85,13 +85,15 @@ class TestQwen4Config(CustomTestCase):
         flat = copy.deepcopy(_QWEN4_MOE_CONFIG["text_config"])
         flat["model_type"] = "qwen4_exp"
         flat["architectures"] = ["Qwen4ExpForConditionalGeneration"]
-        flat["rope_parameters"]["partial_rotary_factor"] = 0.5
-        config = get_config(self._write(flat), trust_remote_code=False)
-        self.assertEqual(config.text_config.rope_theta, 10000000)
-        self.assertEqual(config.text_config.partial_rotary_factor, 0.5)
-        self.assertEqual(
-            config.text_config.rope_parameters["mrope_section"], [11, 11, 10]
-        )
+        # Qwen4-35B-A3B BF16 and FP8 share this text config's RoPE fields.
+        # Also check a non-default factor so falling back to 0.25 cannot pass.
+        for factor in (0.25, 0.5):
+            with self.subTest(partial_rotary_factor=factor):
+                flat["rope_parameters"]["partial_rotary_factor"] = factor
+                text = get_config(self._write(flat), trust_remote_code=False).text_config
+                self.assertEqual(text.rope_theta, 10000000)
+                self.assertEqual(text.partial_rotary_factor, factor)
+                self.assertEqual(text.rope_parameters, flat["rope_parameters"])
 
     def test_nested_text_rope_parameters_take_precedence(self):
         checkpoint = copy.deepcopy(_QWEN4_MOE_CONFIG)
