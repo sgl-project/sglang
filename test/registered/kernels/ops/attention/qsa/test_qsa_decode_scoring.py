@@ -1,4 +1,4 @@
-"""SM100 test of the tcgen05 QSA decode index-scoring kernel."""
+"""SM100 / SM103 test of the tcgen05 QSA decode index-scoring kernel."""
 
 import math
 import sys
@@ -11,14 +11,15 @@ from sglang.kernels.ops.attention import qsa_index_score
 from sglang.kernels.ops.attention.qsa_index_score import qsa_index_score_decode
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa import mqa
-from sglang.srt.utils.device import is_sm100_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
-    not mqa.HAS_TILELANG or not is_sm100_supported(),
-    reason="needs TileLang and an SM100 GPU",
+    not mqa.HAS_TILELANG
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="needs TileLang and an SM100 / SM103 GPU",
 )
 
 HEAD_DIM = 128

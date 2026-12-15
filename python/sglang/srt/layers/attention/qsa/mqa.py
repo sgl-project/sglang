@@ -830,8 +830,8 @@ def tilelang_qsa_mqa_decode(
     return logits
 
 
-# The tcgen05 scorer keeps 3 ints per row in shared memory beside its 144 KiB stage
-# ring; 4096 rows fit in the 227 KiB of an SM100 / SM103 block at any grouping.
+# The tcgen05 scorer keeps 3 ints per row in shared memory beside 144 KiB of key
+# stages and q tiles; 4096 rows fit in the 227 KiB of an SM100 / SM103 block.
 _CUDA_DECODE_MAX_ROWS = 4096
 
 
