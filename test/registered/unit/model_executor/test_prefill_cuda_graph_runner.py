@@ -34,7 +34,7 @@ from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend impor
     BreakableCudaGraphBackend,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -406,9 +406,11 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         self.assertEqual(static_batch.token_ids_logprobs, [[7]])
 
     def test_breakable_static_batch_carries_bidir_blocks_and_req_pool_indices_cpu(self):
-        runner = _load_batch_runner(
-            BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend)
-        )
+        with get_parallel().override(tp_group=SimpleNamespace(world_size=1)):
+            backend = BreakableCudaGraphBackend(
+                SimpleNamespace(model_runner=None, device_module=None)
+            )
+        runner = _load_batch_runner(backend)
         bidir_blocks = [(2, 3)]
         forward_batch = _three_token_extend(
             runner, bidir_blocks=bidir_blocks, req_pool_indices_cpu=[7]
