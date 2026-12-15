@@ -65,6 +65,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_cache_chunk_size,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
 def _validate_flashinfer_kda_prefill(
@@ -595,20 +596,32 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # traversal). Reject EAGLE tree verify (topk > 1) early at setup, keyed on the
         # verify backend (not decode). The kernel keeps a per-call
         # retrieve_parent_token backstop that also covers ngram tree.
-        speculative_topk = get_spec().speculative_eagle_topk or 1
+        spec = get_spec()
+        speculative_topk = spec.speculative_eagle_topk or 1
+        speculative_algo = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
+        has_replayssm_ring = (
+            getattr(self.state_pool.mamba_cache, "replayssm_rawv", None) is not None
+        )
         if verify_backend.is_flashinfer() and speculative_topk > 1:
             raise ValueError(
                 "KDA FlashInfer speculative decoding only supports topk=1 "
                 "(EAGLE tree verify / retrieve_parent_token is unsupported)."
             )
-        if (
-            verify_backend.is_flashinfer()
-            and getattr(self.state_pool.mamba_cache, "replayssm_rawv", None) is not None
-        ):
+        if has_replayssm_ring and verify_backend.is_flashinfer():
             raise ValueError(
                 "KDA FlashInfer verify does not support ReplaySSM rings "
                 "(--enable-linear-replayssm-spec); use "
                 "--linear-attn-verify-backend triton or nv_cutedsl."
+            )
+        # KDA ReplaySSM fold-every-commit replays ring prefix 0..accept_len
+        # linearly, so tree verify (topk > 1, or NGRAM whose multi-anchor trie
+        # can branch even at max_bfs_breadth=1) would fold rejected siblings.
+        if has_replayssm_ring and (speculative_topk > 1 or speculative_algo.is_ngram()):
+            raise ValueError(
+                "KDA ReplaySSM speculative decoding (--enable-linear-replayssm-spec) "
+                "only supports linear chain verify (topk=1, non-NGRAM); got "
+                f"algorithm={spec.speculative_algorithm!r}, "
+                f"speculative_eagle_topk={speculative_topk}."
             )
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
         _validate_flashinfer_kda_state_offsets(

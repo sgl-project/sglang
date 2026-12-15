@@ -305,31 +305,20 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
-        intermediate_states_buffer: Optional[torch.Tensor],
+        intermediate_states_buffer: torch.Tensor,
         intermediate_state_indices: torch.Tensor,
         cache_steps: int,
-        retrieve_parent_token: Optional[torch.Tensor],
+        retrieve_parent_token: torch.Tensor,
         lower_bound: Optional[float] = None,
         fused_accept_state_indices: Optional[torch.Tensor] = None,
         fused_accept_num_accepted: Optional[torch.Tensor] = None,
         verify_state_indices: Optional[torch.Tensor] = None,
-        cache_ring: bool = False,
         **kwargs,
     ) -> torch.Tensor:
         if retrieve_parent_token is not None:
             raise RuntimeError(
                 "FlashInfer KDA verify kernel only supports topk=1 "
                 "(retrieve_parent_token must be None)."
-            )
-        if cache_ring:
-            raise NotImplementedError(
-                "FlashInfer KDA verify kernel does not support ReplaySSM rings "
-                "(--enable-linear-replayssm-spec)."
-            )
-        if intermediate_states_buffer is None:
-            raise ValueError(
-                "FlashInfer KDA verify kernel requires a non-None "
-                "intermediate_states_buffer."
             )
 
         seq_len = q.shape[1]

@@ -18,9 +18,6 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     MambaAttnBackendBase,
 )
 from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
-from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
-    FlashInferKDAKernel,
-)
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.mem_cache.kv.decl import TensorPartDecl
@@ -71,7 +68,13 @@ def _arena_state(slots: int, device: str) -> MambaPool.SpeculativeState:
     )
 
 
-def _build_backend(mamba_cache, *, verify=LinearAttnKernelBackend.FLASHINFER):
+def _build_backend(
+    mamba_cache,
+    *,
+    verify=LinearAttnKernelBackend.FLASHINFER,
+    topk: int = 1,
+    algorithm=None,
+):
     def base_init(self, model_runner):
         self.state_pool = SimpleNamespace(mamba_cache=mamba_cache)
         self.req_to_token_pool = SimpleNamespace(size=3)
@@ -81,7 +84,7 @@ def _build_backend(mamba_cache, *, verify=LinearAttnKernelBackend.FLASHINFER):
         prefill=LinearAttnKernelBackend.TRITON,
         verify=verify,
     )
-    spec = SimpleNamespace(speculative_eagle_topk=1, speculative_algorithm=None)
+    spec = SimpleNamespace(speculative_eagle_topk=topk, speculative_algorithm=algorithm)
     with (
         patch.object(MambaAttnBackendBase, "__init__", base_init),
         patch(f"{_KDA}.bound_linear_attn_backends", return_value=backends),
@@ -145,40 +148,25 @@ class TestKDAFlashInferStateOffsets(CustomTestCase):
         )
         self.assertIsInstance(backend.kernel_dispatcher.verify_kernel, TritonKDAKernel)
 
-    def test_flashinfer_target_verify_rejects_replayssm_and_none_scratch(self):
-        kernel = object.__new__(FlashInferKDAKernel)
-        kernel._gate_cache = {}
-        kernel._verify_idx_cache = {}
-        heads, dim, steps = 2, 16, 4
-        common = dict(
-            A_log=torch.zeros(1, 1, heads, 1),
-            dt_bias=torch.zeros(heads * dim),
-            q=torch.zeros(1, steps, heads, dim, dtype=torch.bfloat16),
-            k=torch.zeros(1, steps, heads, dim, dtype=torch.bfloat16),
-            v=torch.zeros(1, steps, heads, dim, dtype=torch.bfloat16),
-            a=torch.zeros(1, steps, heads, dim, dtype=torch.bfloat16),
-            b=torch.zeros(1, steps, heads, dtype=torch.bfloat16),
-            ssm_states=torch.zeros(2, heads, dim, dim, dtype=torch.bfloat16),
-            cache_indices=torch.tensor([0], dtype=torch.int32),
-            query_start_loc=torch.tensor([0, steps], dtype=torch.int32),
-            intermediate_state_indices=torch.tensor([0], dtype=torch.int32),
-            cache_steps=steps,
-            retrieve_parent_token=None,
+    def test_replayssm_pool_rejects_tree_verify_even_on_triton(self):
+        mamba_cache = MambaPool.SpeculativeState(
+            conv=[torch.empty(1, 2, *_CONV, device="meta")],
+            temporal=torch.empty(1, 2, _HV, _DIM, _DIM, device="meta"),
+            intermediate_ssm=None,
+            intermediate_conv_window=[],
+            replayssm_rawv=torch.empty(1, 2, _HV, _DRAFT_TOKENS, _DIM, device="meta"),
         )
-        with self.assertRaisesRegex(NotImplementedError, "ReplaySSM"):
-            kernel.target_verify(
-                **common, intermediate_states_buffer=None, cache_ring=True
-            )
-        with self.assertRaisesRegex(NotImplementedError, "ReplaySSM"):
-            kernel.target_verify(
-                **common,
-                intermediate_states_buffer=torch.zeros(2, steps, heads, dim, dim),
-                cache_ring=True,
-            )
-        with self.assertRaisesRegex(ValueError, "intermediate_states_buffer"):
-            kernel.target_verify(
-                **common, intermediate_states_buffer=None, cache_ring=False
-            )
+        for case, kwargs in (
+            ("topk>1", {"topk": 10}),
+            ("ngram breadth-1", {"topk": 1, "algorithm": "NGRAM"}),
+        ):
+            with (
+                self.subTest(case=case),
+                self.assertRaisesRegex(ValueError, "linear chain verify"),
+            ):
+                _build_backend(
+                    mamba_cache, verify=LinearAttnKernelBackend.TRITON, **kwargs
+                )
 
 
 if __name__ == "__main__":
