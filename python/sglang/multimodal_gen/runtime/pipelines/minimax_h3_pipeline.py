@@ -202,6 +202,11 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
         return os.path.join(self.model_path, release_metadata.pdd_fused_heads)
 
     def create_pipeline_stages(self, server_args: ServerArgs) -> None:
+        if self.deployment_plan is not None:
+            # H3 serving has no stage contracts; a deployment places its
+            # encoder-only training stages.
+            self._add_sft_encoding_stage_factories(server_args)
+            return
         # Per-model sigma override from model_index.json; contract tests
         # construct the pipeline without model_path, hence the guard.
         release_metadata = getattr(self, "release_metadata", None)
@@ -278,6 +283,35 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                 video_vae=self.get_module("video_vae"),
                 audio_vae=self.get_module("audio_vae"),
             )
+        )
+
+    def _add_sft_encoding_stage_factories(self, server_args: ServerArgs) -> None:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.sft_encoding import (
+            MINIMAX_H3_SFT_TARGET_ENCODE_STAGE_NAME,
+            MINIMAX_H3_SFT_TEXT_ENCODE_STAGE_NAME,
+            MiniMaxH3SftTargetEncodingStage,
+            MiniMaxH3SftTextEncodingStage,
+        )
+
+        pipeline_config = server_args.pipeline_config
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: MiniMaxH3SftTextEncodingStage(
+                text_encoder=self.get_module("text_encoder"),
+                tokenizer=self.get_module("tokenizer"),
+                processor=self.get_module("processor"),
+            ),
+            MINIMAX_H3_SFT_TEXT_ENCODE_STAGE_NAME,
+        )
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: MiniMaxH3SftTargetEncodingStage(
+                video_vae=self.get_module("video_vae"),
+                audio_vae=self.get_module("audio_vae"),
+                video_vae_arch_config=pipeline_config.vae_config.arch_config,
+                audio_vae_arch_config=pipeline_config.audio_vae_config.arch_config,
+            ),
+            MINIMAX_H3_SFT_TARGET_ENCODE_STAGE_NAME,
         )
 
     def create_comfyui_stages(self, server_args: ServerArgs) -> None:
