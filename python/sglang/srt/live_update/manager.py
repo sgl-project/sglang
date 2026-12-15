@@ -15,7 +15,7 @@ no error kills ``Scheduler`` with ``SIGQUIT`` (while letting
 from __future__ import annotations
 
 import enum
-from typing import Mapping, Optional, Protocol, Sequence
+from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 import msgspec
 
@@ -45,6 +45,7 @@ class EngineState(str, enum.Enum):
 
 
 class RankStep(str, enum.Enum):
+    SNAPSHOT = "snapshot"
     QUIESCE = "quiesce"
     ABORT = "abort"
     SWAP_AND_FLUSH = "swap_and_flush"
@@ -151,11 +152,15 @@ class RankUpdater:
         scheduler: RankScheduler,
         kernels: Sequence[KernelAdapter] = (),
         resets: Optional[ResetRegistry] = None,
+        generation: int = 0,
+        snapshot_fn: Optional[Callable[[], Optional[StageRecord]]] = None,
     ):
         self._rank = rank
         self._scheduler = scheduler
         self._kernels = kernels
         self._resets = resets
+        self._generation = generation
+        self._snapshot_fn = snapshot_fn
 
     def handle_step(
         self,
@@ -178,10 +183,14 @@ class LiveUpdateManager:
         source_tree: SourceTree,
         supervisor: WorkerSupervisor,
         kernels: Sequence[KernelAdapter] = (),
+        backend_certified: bool = False,
+        allow_live_runtime: bool = False,
     ):
         self._source_tree = source_tree
         self._supervisor = supervisor
         self._kernels = kernels
+        self._backend_certified = backend_certified
+        self._allow_live_runtime = allow_live_runtime
 
     def execute(
         self,
@@ -251,3 +260,23 @@ class LiveUpdateManager:
     def status(self) -> LiveUpdateStatus:
         """Reported in ``/server_info``."""
         raise NotImplementedError
+
+
+def handle_scheduler_live_update_step(
+    updater: Optional[RankUpdater],
+    recv_req: Any,
+    tp_rank: int = 0,
+    all_gather: Optional[Callable[[Any], list[Any]]] = None,
+) -> Any:
+    """Dispatch one ``LiveUpdateWorkerReqInput`` on a TP scheduler rank."""
+    raise NotImplementedError
+
+
+def decode_rank_step_replies(wire_outputs: Sequence[Any]) -> list[RankStepReply]:
+    """Decode ``LiveUpdateWorkerReqOutput`` replies from the worker communicator."""
+    raise NotImplementedError
+
+
+def format_live_update_reply(reply: LiveUpdateReply) -> Any:
+    """Convert a ``LiveUpdateReply`` into the HTTP ``LiveUpdateReqOutput`` payload."""
+    raise NotImplementedError

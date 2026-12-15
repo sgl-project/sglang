@@ -50,6 +50,10 @@ class SourceTree:
         non-UTF-8/binary asset recovery), or None if absent."""
         raise NotImplementedError
 
+    def read_all_bytes(self) -> dict[str, bytes]:
+        """Snapshot raw bytes of every tracked file in the tree."""
+        raise NotImplementedError
+
     def stage(self, files: Mapping[str, Optional[str]], base_digest: str) -> SourceTree:
         """Apply UTF-8 ``files`` into a scratch copy without mutating ``self``.
 
@@ -61,6 +65,10 @@ class SourceTree:
         self, files: Mapping[str, Optional[bytes]], base_digest: str
     ) -> SourceTree:
         """Apply raw-byte ``files`` into a scratch copy without mutating ``self``."""
+        raise NotImplementedError
+
+    def discard_staged(self) -> None:
+        """Remove a scratch tree created by ``stage`` or ``stage_bytes``."""
         raise NotImplementedError
 
     def write(

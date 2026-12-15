@@ -44,6 +44,16 @@ class ResetRegistry:
         raise NotImplementedError
 
 
+def capture_module_tree_signature(model: Any) -> bytes:
+    """Snapshot parameter/buffer storage pointers and attributes of ``model``."""
+    raise NotImplementedError
+
+
+def verify_module_tree_signature(model: Any, baseline: bytes) -> None:
+    """Verify ``model`` matches ``baseline``; raise ``WeightCorruptedError`` if weights moved."""
+    raise NotImplementedError
+
+
 def teardown_before_swap(
     scheduler: RankScheduler,
     invalidate_archive: bool = False,

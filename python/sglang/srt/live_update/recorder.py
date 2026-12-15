@@ -71,6 +71,10 @@ STAGE_MARKERS: dict[tuple[str, str], Stage] = {
     (IPC_LOADER, "WeightCacheModelLoader.load_model"): Stage.WEIGHTS,
     (WEIGHT_DAEMON, "WeightCacheDaemon.load"): Stage.WEIGHTS,
     (LOADER, "*.load_weights_and_postprocess"): Stage.WEIGHTS,
+    # Startup weight-load overlap (disallowed in v1, but explicitly mapped to
+    # WEIGHTS so overlap weight-loading edits never fall into POST_CAPTURE).
+    (RUNNER, "ModelRunner.start_startup_weight_load"): Stage.WEIGHTS,
+    (RUNNER, "ModelRunner.finalize_startup_weight_load"): Stage.WEIGHTS,
     (SCHED, "Scheduler.init_memory_pools"): Stage.POOLS,
     (SCHED, "Scheduler.init_all_attention_backends"): Stage.BACKENDS,
     (SCHED, "Scheduler.init_all_cuda_graphs"): Stage.GRAPHS,
@@ -141,6 +145,26 @@ def capture_scope(stage: Stage = Stage.GRAPHS) -> Iterator[None]:
 
 def snapshot() -> Optional[StageRecord]:
     """The current or sealed ``StageRecord`` of this process, or None if ``arm()`` never ran."""
+    raise NotImplementedError
+
+
+def bind_process(role: ProcessRole, rank: int = 0) -> None:
+    """Bind this process's ``ProcessRole`` and ``rank`` on the armed recorder."""
+    raise NotImplementedError
+
+
+def generation() -> int:
+    """Current live-update worker generation recorded for this process."""
+    raise NotImplementedError
+
+
+def finish_warmup() -> bool:
+    """Mark startup + warmup complete on this process and flush its record."""
+    raise NotImplementedError
+
+
+def serving_snapshot() -> StageRecord:
+    """Return the serving ``StageRecord`` for this process; raise if not armed."""
     raise NotImplementedError
 
 

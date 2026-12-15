@@ -11,6 +11,8 @@ from sglang.srt.live_update.manager import (
     LiveUpdateReply,
     LiveUpdateStatus,
     PreparedUpdate,
+    RankStep,
+    RankStepReply,
 )
 from sglang.srt.live_update.plan import STAGE_LEVEL, FunctionPlan, Level, Plan
 from sglang.srt.live_update.recorder import (
@@ -97,10 +99,20 @@ class TestLiveUpdateInterface(CustomTestCase):
             ),
             seconds={"commit": 0.5},
         )
+        snap_reply = RankStepReply(
+            rank=0,
+            pid=123,
+            generation=0,
+            tx_id="tx0",
+            step=RankStep.SNAPSHOT,
+            ok=True,
+            record=rec,
+        )
         for obj, cls in (
             (rec, StageRecord),
             (p, Plan),
             (prep, PreparedUpdate),
+            (snap_reply, RankStepReply),
             (reply, LiveUpdateReply),
         ):
             decoded = msgspec.convert(msgspec.to_builtins(obj), cls)
