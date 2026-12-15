@@ -231,6 +231,91 @@ class TestKvStoreDeclines(CustomTestCase):
         # one write slot per row, or the stock write
         self.assertFalse(prologue.fp8_ds_mla_store(pool, buf, loc[:3], nope, rope))
 
+    def test_declines_unequal_rope_rows_and_odd_tile_counts(self):
+        pool = SimpleNamespace(_write_loc_dcp_span=1, kv_scale_ue8m0=True)
+        loc = torch.arange(8)
+        nope = torch.zeros(8, 512, dtype=torch.bfloat16)
+        buf = torch.zeros(16, 656, dtype=torch.uint8)
+        # the stock quantizer raises on unequal token counts, so the plan leaves it
+        for rows in (7, 9):
+            with self.subTest(rope_rows=rows):
+                rope = torch.zeros(rows, 64, dtype=torch.bfloat16)
+                self.assertIsNone(
+                    prologue.fp8_ds_mla_store_plan(pool, buf, loc, nope, rope)
+                )
+        # tl.arange(0, TILES) needs a power of two: 3 and 5 tiles take the stock write
+        for width in (384, 640):
+            with self.subTest(nope_width=width):
+                n = torch.zeros(8, width, dtype=torch.bfloat16)
+                r = torch.zeros(8, 64, dtype=torch.bfloat16)
+                b = torch.zeros(16, width + 4 * (width // 128) + 128, dtype=torch.uint8)
+                self.assertIsNone(prologue.fp8_ds_mla_store_plan(pool, b, loc, n, r))
+
+
+class TestKOnlyKeyReuse(CustomTestCase):
+    """Short unsharded decode (eager, or the DSA_DENSE capture variant) takes the
+    indexer's K-only path; it reuses the merged front's raw key instead of a second
+    wk projection, then normalizes, rotates and stores it as before."""
+
+    def _key(self, front):
+        from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
+        wk_key = torch.full((3, KEY), 2.0)
+        indexer = SimpleNamespace(
+            rocm_nope_prologue=SimpleNamespace(front_key_gate=front),
+            use_dsa_indexer_fusion=False,
+            wk=mock.Mock(return_value=(wk_key, None)),
+            k_norm=lambda key: key + 1,
+            skip_rope=True,
+            _maybe_rotate=lambda key: key,
+        )
+        key = Indexer._get_k_bf16(indexer, torch.zeros(3, HIDDEN), None)
+        return key, indexer
+
+    def test_merged_key_skips_wk(self):
+        front_key = torch.full((3, KEY), 5.0)
+        key, indexer = self._key((front_key, torch.zeros(3, HEADS)))
+        indexer.wk.assert_not_called()
+        self.assertTrue(torch.equal(key, front_key + 1))  # k_norm as before
+        self.assertIsNone(indexer.rocm_nope_prologue.front_key_gate)  # consumed
+
+    def test_without_a_front_wk_runs_once(self):
+        key, indexer = self._key(None)
+        indexer.wk.assert_called_once()
+        self.assertTrue(torch.equal(key, torch.full((3, KEY), 3.0)))
+
+
+class TestKvStoreLauncherGuards(CustomTestCase):
+    """The one-launch fp8_ds_mla writer checks token counts before anything else and
+    returns on zero rows before reshaping, launching nothing in either case."""
+
+    def _store(self, nope, rope, loc, buf):
+        from sglang.kernels.ops.attention.dsa import dsa_prologue_hip as kernels
+
+        with mock.patch.object(kernels, "_fp8_ds_mla_store_kernel") as launch:
+            kernels.fp8_ds_mla_store(buf, loc, nope, rope, scale_ue8m0=True)
+        return launch
+
+    def test_unequal_rope_rows_raise_without_launching(self):
+        buf = torch.full((16, 656), 7, dtype=torch.uint8)
+        nope = torch.zeros(8, 512, dtype=torch.bfloat16)
+        for rows in (7, 9):
+            with self.subTest(rope_rows=rows), self.assertRaises(ValueError):
+                self._store(nope, torch.zeros(rows, 64), torch.arange(8), buf)
+        self.assertTrue(torch.all(buf == 7))
+
+    def test_empty_writes_launch_nothing(self):
+        buf = torch.full((16, 656), 7, dtype=torch.uint8)
+        loc = torch.arange(0)
+        for nope, rope in (
+            (torch.zeros(0, 1, 512), torch.zeros(0, 1, 64)),
+            (torch.zeros(0, 512), torch.zeros(0, 64)),
+        ):
+            with self.subTest(rank=nope.ndim):
+                nope, rope = nope.bfloat16(), rope.bfloat16()
+                self._store(nope, rope, loc, buf).__getitem__.assert_not_called()
+        self.assertTrue(torch.all(buf == 7))
+
 
 class TestKvStorePlan(CustomTestCase):
     """fp8_ds_mla_store_plan on its success path: the pool's own DCP span and scale
