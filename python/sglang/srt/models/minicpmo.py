@@ -16,6 +16,7 @@
 """Inference-only MiniCPM-o model compatible with HuggingFace weights."""
 
 import math
+import types
 from array import array
 from dataclasses import dataclass
 from typing import Any, Iterable, List, Literal, Optional, Tuple, Union
@@ -49,6 +50,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.idefics2 import Idefics2VisionTransformer
 from sglang.srt.models.minicpmv import MiniCPMBaseModel
 from sglang.srt.models.qwen2 import Qwen2ForCausalLM
+from sglang.srt.models.qwen3 import Qwen3ForCausalLM
 from sglang.srt.utils import flatten_nested_list, logger
 
 try:
@@ -1373,6 +1375,12 @@ class MiniCPMO(MiniCPMBaseModel):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
     ) -> nn.Module:
+        if self.version >= (4, 5):
+            llm = Qwen3ForCausalLM(config=config, quant_config=quant_config, prefix=prefix)
+            llm.get_input_embeddings = types.MethodType(
+                lambda self: self.model.get_input_embeddings(), llm
+            )
+            return llm
         return Qwen2ForCausalLM(config=config, quant_config=quant_config, prefix=prefix)
 
     def init_vision_module(
