@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import logging
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple
@@ -11,6 +12,11 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
+from sglang.kernels.ops.attention.dsv4.wo_a import MAX_M as _FUSED_WO_A_MAX_TOKENS
+from sglang.kernels.ops.attention.dsv4.wo_a import (
+    can_use_fused_wo_a,
+    fused_rope_wo_a_bf16,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
@@ -21,7 +27,10 @@ from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
-from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.dp_attention import (
+    is_dp_attention_enabled,
+    lm_head_vp_spans_replicas,
+)
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -32,11 +41,13 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import (
     remap_dspark_weight_name_npu,
 )
+from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+    lm_head_vp_group,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -54,6 +65,7 @@ from sglang.srt.models.deepseek_v4 import (
     MqaAttentionBase,
     _apply_wo_a_bf16_matmul,
     _dequant_fp8_wo_a_streaming,
+    _fused_wo_a_arch_supported,
     hc_head_torch,
     make_hc_head_params,
 )
@@ -195,12 +207,16 @@ class DSparkAttention(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
-        q = self.q_norm(q)
-        q, _ = self.wq_b(q)
+        _, q_for_wqb = self._normalize_q_lora(q)
+        q, _ = self.wq_b(q_for_wqb)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         # The no-head-norm path indexes complex RoPE frequencies, unsupported on arch22.
         if not self.q_head_norm and not self._is_npu_arch22:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
+                fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
+                return q_out
+            if _is_cuda and q_out is not None:
+                # RoPE written straight into q_out (eps None: no norm), no copy.
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
                 return q_out
             if not _is_npu:
@@ -336,6 +352,13 @@ class DSparkAttention(MqaAttentionBase):
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
 
+        if (
+            _is_cuda
+            and self._use_fused_wo_a
+            and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
+        ):
+            return self._fused_rope_wo_a_wo_b(o, positions, defer_all_reduce)
+
         if not _is_npu:
             fused_rope_inplace(
                 o[..., -rd:], None, self.freqs_cis, positions=positions, inverse=True
@@ -383,8 +406,43 @@ class DSparkAttention(MqaAttentionBase):
             else out
         )
 
+    @functools.cached_property
+    def _use_fused_wo_a(self) -> bool:
+        """The target's inverse-RoPE + WO-A launch (MQALayer.use_fused_wo_a) fits
+        this draft stage; read after the weights load."""
+        return (
+            self.is_dsv41
+            and _fused_wo_a_arch_supported()
+            and self.wo_a.weight.dtype == torch.bfloat16
+            and self.wo_a.weight.shape == (self.n_local_groups * self.o_lora_rank, 4096)
+            and can_use_fused_wo_a(self.n_local_groups, self.o_lora_rank)
+        )
+
+    def _fused_rope_wo_a_wo_b(
+        self, o: torch.Tensor, positions: torch.Tensor, defer_all_reduce: bool
+    ):
+        """o [T, heads, head_dim] before its inverse RoPE -> the wo_b output; the
+        WO-A epilogue quantizes for wo_b when wo_b takes FlashInfer MXFP8."""
+        fuse_mxfp8_quant = self.use_flashinfer_mxfp8_wo_b
+        out = fused_rope_wo_a_bf16(
+            o.view(o.shape[0], self.n_local_groups, -1),
+            self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1),
+            torch.view_as_real(self.freqs_cis).flatten(1),
+            positions,
+            out_mxfp8=fuse_mxfp8_quant,
+        )
+        value = Mxfp8SwizzledInput(*out) if fuse_mxfp8_quant else out[0]
+        out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
+        return (
+            mhc.AttnOutput(out) if defer_all_reduce and self.attn_tp_size > 1 else out
+        )
+
     @staticmethod
     def accepts_mxfp8_swizzled_input():
+        return False
+
+    @staticmethod
+    def accepts_deepgemm_mxfp8_input():
         return False
 
 
@@ -449,12 +507,10 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
             )
         # Follow lm_head's group choice; attn_tp_group degenerates to size 1
         # under prefill CP while lm_head still shards over the full TP group.
-        parallel = get_parallel()
-        shard_group = (
-            parallel.attn_tp_group
-            if getattr(lm_head, "use_attn_tp_group", False)
-            else parallel.tp_group
-        )
+        if isinstance(lm_head, VocabParallelEmbedding) and lm_head.tp_group is not None:
+            shard_group = lm_head.tp_group
+        else:
+            shard_group = get_parallel().tp_group
         shard_group_size = shard_group.world_size
         if shard_group_size != tp_size:
             raise ValueError(
@@ -591,7 +647,9 @@ class DSparkV4StageMixin:
             prefix=prefix,
             is_nextn=True,
             boundary_pre_from_prev=config.hc_pre_from_prev_sublayer,
-            boundary_mhc_fusions=False,
+            # The target's fused all-reduce + mHC post at each stage boundary; the
+            # draft's numerics only move acceptance, greedy verify decides outputs.
+            boundary_mhc_fusions=True,
             alt_streams=alt_streams,
             hc_stats_stream=hc_stats_stream,
             moe_routed_quant_stream=moe_routed_quant_stream,
@@ -837,6 +895,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
         if not self.uses_own_vocab_modules:
+            if lm_head_vp_spans_replicas():
+                raise ValueError(
+                    "DSpark does not support an --lm-head-vp-size group wider than "
+                    "one attention replica."
+                )
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
@@ -1012,6 +1075,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             local_logits = project_through_lm_head(x, self.lm_head)
         if self._opt_markov_w2_tp_shard:
             return local_logits
+        vp_group = lm_head_vp_group()
+        if (
+            vp_group is not None
+            and isinstance(self.lm_head, VocabParallelEmbedding)
+            and self.lm_head.tp_group is vp_group
+        ):
+            return vp_group.all_gather(local_logits, dim=-1)[
+                ..., : self.lm_head.org_vocab_size
+            ]
         return gather_and_crop_vocab(local_logits, self.lm_head)
 
     def compute_confidence(
