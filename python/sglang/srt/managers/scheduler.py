@@ -28,6 +28,7 @@ from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Deque,
     Dict,
     List,
@@ -203,6 +204,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
     LoadLoRAAdapterReqOutput,
+    LoRAUpdateOutput,
     MMInputsProcessError,
     OpenSessionReqInput,
     OpenSessionReqOutput,
@@ -299,6 +301,10 @@ from sglang.srt.managers.scheduler_components.idle_sleeper import (
     IdleSleeper,
     RustServerIdleSleeper,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import (
+    InflightStep,
+    InflightSteps,
+)
 from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
 )
@@ -310,6 +316,7 @@ from sglang.srt.managers.scheduler_components.ipc_channels import SchedulerIpcCh
 from sglang.srt.managers.scheduler_components.kv_events_publisher import (
     SchedulerKvEventsPublisher,
 )
+from sglang.srt.managers.scheduler_components.kv_release_gate import KVReleaseGate
 from sglang.srt.managers.scheduler_components.load_inquirer import SchedulerLoadInquirer
 from sglang.srt.managers.scheduler_components.load_publisher import (
     SchedulerLoadPublisher,
@@ -335,6 +342,9 @@ from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
+from sglang.srt.managers.scheduler_components.post_capture_transient import (
+    measure_post_capture_transient,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -357,6 +367,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.managers.scheduler_components.shm_tag_exchange import get_shm_exchange
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
@@ -826,6 +837,7 @@ class Scheduler(
 
         self.init_weight_updater()
         self.init_checkpoint_manager()
+        self.maybe_init_kv_release_gate()
 
         # Init request dispatcher
         self.init_request_dispatcher()
@@ -1355,6 +1367,8 @@ class Scheduler(
                 model_runner.prewarm_sampling()
             else:
                 self.draft_worker.prewarm_sampling()
+            if model_runner.token_to_kv_pool.post_capture_active:
+                measure_post_capture_transient(self)
         if model_runner.token_to_kv_pool.post_capture_active:
             tic = time.perf_counter()
             model_runner.post_capture_resize_kv_pool(
@@ -1504,8 +1518,6 @@ class Scheduler(
                     else self.draft_worker.graph_memory_usage
                 ),
             ),
-            # TODO: max_running_requests_under_SLO has no setter — dead chain.
-            max_running_requests_under_SLO=None,
             page_size=self.page_size,
             num_pages=self.max_total_num_tokens
             // self.token_to_kv_pool_allocator.page_size,
@@ -1552,9 +1564,8 @@ class Scheduler(
         # The last prefill admission pass refused a request with NO_TOKEN; the
         # PD prefill parked-yield rule reads and clears it.
         self.prefill_admission_no_token = False
-        self.result_queue: deque[
-            tuple[ScheduleBatch, GenerationBatchResult | EmbeddingBatchResult]
-        ] = deque()
+        # Launched steps whose results are not processed yet (overlap loops).
+        self.inflight_steps = InflightSteps()
         self.enable_continuous_input_polling = False
         self.enable_skip_finishing_decode = False
         self.forward_ct = 0
@@ -2037,7 +2048,7 @@ class Scheduler(
             # MLX uses its own overlap loop and does not create CUDA streams,
             # but the normal non-overlap scheduler path still relays decode
             # input IDs through FutureMap.
-            self.result_queue: Deque = deque()
+            self.mlx_pending_jobs: Deque = deque()
             return
 
         # forward_stream_ctx / copy_stream are also used by PP (non-overlap)
@@ -2479,14 +2490,11 @@ class Scheduler(
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
         self.enable_skip_finishing_decode = True
-        self.result_queue: Deque[
-            Tuple[ScheduleBatch, Union[GenerationBatchResult, EmbeddingBatchResult]]
-        ] = deque()
 
         def pop_and_process():
             # Process the results of the last batch
-            tmp_batch, tmp_result = self.result_queue.popleft()
-            self.process_batch_result(tmp_batch, tmp_result)
+            step = self.inflight_steps.popleft()
+            self.process_batch_result(step.batch, step.result)
 
         while True:
             if self.gracefully_exit:
@@ -2527,7 +2535,7 @@ class Scheduler(
                 batch_result = self.run_batch(batch)
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
-                self.result_queue.append((batch.copy(), batch_result))
+                self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
                 self._sched_idled = True
 
@@ -2579,7 +2587,8 @@ class Scheduler(
         """
         emit_output = self._emits_output_at_grammar_barrier()
         pending_output_ids: Dict[Req, List[int]] = {}
-        for prev_batch, prev_result in self.result_queue:
+        for step in self.inflight_steps:
+            prev_batch, prev_result = step.batch, step.result
             mode = prev_batch.forward_mode
             # A prefill-only batch wrote placeholder tokens, not output ids.
             if prev_batch.is_prefill_only or not (mode.is_decode() or mode.is_extend()):
@@ -2715,8 +2724,15 @@ class Scheduler(
         self._linker_ingress_pending = (
             [] if linker is not None and linker.supports_ingress_batching else None
         )
+        # Every rank and pipeline stage releases and resumes the KV cache in
+        # the same iteration, so each holds and dispatches the same inputs.
+        inputs = (
+            recv_reqs
+            if self.kv_release_gate is None
+            else self.kv_release_gate.admit(recv_reqs)
+        )
         try:
-            for recv_req in recv_reqs:
+            for recv_req in inputs:
                 self._process_input_request(recv_req)
             self._flush_linker_ingress_batch()
         finally:
@@ -2830,6 +2846,20 @@ class Scheduler(
             # all_gather_object still pickles and runs two collectives on a
             # one-rank group, on the scheduler thread for every multimodal request.
             return [local_error]
+        # One fixed-size flag on every request; the object gather (two
+        # collectives plus pickling) runs only when some rank failed.
+        failed = int(local_error is not None)
+        exchange = get_shm_exchange(self.dp_tp_cpu_group, kind="vmm_errors")
+        if exchange is not None:
+            any_failed = any(row[0] for row in exchange.allgather([failed]))
+        else:
+            flag = torch.tensor([failed], dtype=torch.int32)
+            torch.distributed.all_reduce(
+                flag, op=torch.distributed.ReduceOp.MAX, group=self.dp_tp_cpu_group
+            )
+            any_failed = bool(flag.item())
+        if not any_failed:
+            return [None] * world_size
         errors = [None] * world_size
         torch.distributed.all_gather_object(
             errors,
@@ -2928,6 +2958,17 @@ class Scheduler(
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
         )
 
+    def maybe_init_kv_release_gate(self) -> None:
+        """Hold generation and embedding inputs while the KV cache is released."""
+        self.kv_release_gate: Optional[KVReleaseGate] = None
+        # Only the memory saver unmaps a released KV cache; without it the
+        # inputs may run.
+        if not get_exec().features.enable_memory_saver:
+            return
+        self.kv_release_gate = KVReleaseGate(
+            offload_tags=self.weight_updater.offload_tags
+        )
+
     def init_lora_drainer(self) -> None:
         if get_lora().lora_drain_wait_threshold > 0.0:
             self.lora_drainer = LoRADrainer(
@@ -2954,6 +2995,10 @@ class Scheduler(
                 # Reserved per rank out of the KV budget by mm_runtime_reservation_gb.
                 gpu_budget_bytes=envs.SGLANG_MM_FEATURE_CACHE_MB.get() << 20,
             )
+            # The error-consensus exchange is collective on first use: create it
+            # here, where every rank is in step, so a failure shows at startup
+            # instead of hanging the first multimodal request.
+            get_shm_exchange(self.dp_tp_cpu_group, kind="vmm_errors")
 
     def maybe_init_scripted_scheduler_hook(self) -> None:
         if envs.SGLANG_TEST_SCRIPTED_RUNTIME.get():
@@ -3233,7 +3278,7 @@ class Scheduler(
             kv_events_config=get_observability().kv_events_config,
             tree_cache=self.tree_cache,
             send_metrics_from_scheduler=self.ipc_channels.send_metrics_from_scheduler,
-            max_running_requests=self.max_running_requests,
+            get_max_running_requests=self.get_max_running_requests,
             max_total_num_tokens=self.max_total_num_tokens,
             get_stats=lambda: self.metrics_reporter.stats,
         )
@@ -3252,6 +3297,7 @@ class Scheduler(
     def init_load_inquirer(self) -> None:
         self.total_prefill_uncached_tokens = 0
         self.total_prefill_busy_us = 0
+        self.total_prefill_steps = 0
         self.decode_moment_totals: list[float] = [0.0] * 6
         self._prev_step: Optional[Tuple[int, float, bool]] = None
         self._prev_prefill_end_ts: Optional[float] = None
@@ -3259,10 +3305,12 @@ class Scheduler(
         global_tokens = self.max_total_num_tokens * self.kv_shard_widening
         if is_cp_sharded_padded():
             global_tokens = from_cp_sharded(global_tokens)
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
         self.load_inquirer = SchedulerLoadInquirer(
             # The worker reports logical DCP capacity; add KV shard widening.
             max_total_num_tokens=global_tokens,
-            max_running_requests=self.max_running_requests,
+            get_max_running_requests=self.get_max_running_requests,
             pool_stats_observer=self.pool_stats_observer,
             tp_worker=self.tp_worker,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
@@ -3289,6 +3337,7 @@ class Scheduler(
                 self.total_prefill_uncached_tokens
             ),
             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
+            get_total_prefill_steps=lambda: self.total_prefill_steps,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             # The embedded Rust listener counts its generations as it drains
@@ -3300,6 +3349,14 @@ class Scheduler(
             ),
             get_storage_metrics_collector=lambda: (
                 self.tree_cache.storage_metrics_collector
+            ),
+            get_gpu_cache_eviction_age_s=getattr(
+                self.tree_cache, "gpu_cache_eviction_age_s", None
+            ),
+            get_prefetch_load_stats=(
+                self.tree_cache.get_prefetch_load_stats
+                if isinstance(self.tree_cache, UnifiedRadixCache)
+                else None
             ),
         )
 
@@ -3753,6 +3810,9 @@ class Scheduler(
         if req.session:
             if isinstance(req.finished_reason, FINISH_ABORT):
                 req.release_mm_inputs_on_abort()
+            else:
+                # The session outlives the request; its EmbeddingPool slot must not.
+                mm_inputs.offload_embedding_pool_views()
             return
         # For non-session requests, clear features and mm_inputs
         mm_inputs.release_features()
@@ -3857,6 +3917,7 @@ class Scheduler(
                 time_stats=recv_req.time_stats,
                 multi_item_delimiter_indices=recv_req.multi_item_delimiter_indices,
                 token_indices_to_pool=recv_req.token_indices_to_pool,
+                decision_layout=recv_req.decision_layout,
                 filler_seed=recv_req.filler_seed,
             )
             req.tokenizer = self.tokenizer
@@ -5089,18 +5150,38 @@ class Scheduler(
     def init_min_free_slots_delayer(self):
         # DFlash auto-enables the legacy formula; other workloads opt in via
         # --min-free-slots-delay. Built independently of the prefill delayer.
-        # Re-run when pp_max_micro_batch_size changes, which sizes the default.
+        # Re-run when the admission cap changes, which sizes the default.
         self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
         min_free_slots = resolve_min_free_slots(
             get_schedule().min_free_slots_delay,
-            self.max_running_requests,
+            self.get_admission_cap(),
             is_dflash_family=self.spec_algorithm.is_dflash_family(),
-            admission_cap=get_parallel().pp_max_micro_batch_size,
         )
         if min_free_slots is not None:
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
                 min_free_slots=min_free_slots
             )
+
+    def get_max_running_requests(self) -> int:
+        """The most running requests this scheduler holds right now.
+
+        Memory is sized by max_running_requests at startup; the cap, which
+        /set_internal_state can change, only lowers it. Like
+        --max-running-requests, the cap is global and split across the
+        attention-DP ranks.
+        """
+        cap = get_schedule().max_running_requests_cap
+        if cap is None:
+            return self.max_running_requests
+        per_rank_cap = max(1, cap // get_parallel().attn_dp_size)
+        return min(per_rank_cap, self.max_running_requests)
+
+    def get_admission_cap(self) -> int:
+        """The most running requests one running batch admits right now: the
+        scheduler's limit, lowered by the pipeline micro-batch size."""
+        return min(
+            get_parallel().pp_max_micro_batch_size, self.get_max_running_requests()
+        )
 
     def get_num_allocatable_reqs(
         self,
@@ -5110,7 +5191,7 @@ class Scheduler(
         num_held_rows: int = 0,
         admitted_reqs: Sequence[Req] = (),
     ) -> int:
-        pp_budget = get_parallel().pp_max_micro_batch_size - running_bs
+        slot_budget = self.get_admission_cap() - running_bs
         # Rows the counted requests may occupy: the free rows, plus the rows that
         # counted requests already hold (a continuing chunk, a session borrow),
         # minus the rows promised to beam members, both of running groups and of
@@ -5123,7 +5204,7 @@ class Scheduler(
             - self.beam_coordinator.pending_member_rows_of(admitted_reqs),
             0,
         )
-        res = min(pp_budget, row_budget)
+        res = min(slot_budget, row_budget)
         if beam_width is not None:
             # A beam candidate owns beam_width rows once decoding.
             res = min(res, row_budget // beam_width)
@@ -5371,7 +5452,7 @@ class Scheduler(
             num_mixed_decode_tokens,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
-            max_running_requests=self.max_running_requests,
+            max_running_requests=self.get_max_running_requests(),
             prefill_max_requests=get_schedule().prefill_max_requests,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             dllm_config=self.dllm_config,
@@ -5391,7 +5472,7 @@ class Scheduler(
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
-            if adder.add_chunked_req(resumed_req) is None:
+            if adder.add_chunked_req(resumed_req, self.truncation_align_size) is None:
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
 
@@ -6686,6 +6767,7 @@ class Scheduler(
         if is_prefill:
             self.total_prefill_busy_us += step_us
             self.total_prefill_uncached_tokens += batch.extend_num_tokens
+            self.total_prefill_steps += 1
         else:
             batch_size = len(batch.reqs)
             _accumulate_decode_moment(
@@ -6910,8 +6992,8 @@ class Scheduler(
     def _pending_results(self, ignore_idle_batches: bool) -> int:
         """Results still to process, optionally excluding request-free batches."""
         if not ignore_idle_batches:
-            return len(self.result_queue)
-        return sum(1 for batch, _ in self.result_queue if not batch.is_empty())
+            return len(self.inflight_steps)
+        return sum(1 for step in self.inflight_steps if not step.batch.is_empty())
 
     def is_fully_idle(
         self, for_health_check=False, ignore_waiting=False, ignore_idle_batches=False
@@ -6975,16 +7057,7 @@ class Scheduler(
             # destructive operations like attach/detach/flush_cache.
             if self.enable_hierarchical_cache:
                 tc = self.tree_cache
-                idle &= len(tc.ongoing_write_through) == 0
-                idle &= len(tc.ongoing_load_back) == 0
-                if tc.enable_storage:
-                    idle &= len(tc.ongoing_prefetch) == 0
-                    idle &= len(tc.ongoing_backup) == 0
-                    if get_memory().hicache_host_memory_mode == "buffer_only":
-                        # Queued writes, staged prefetches, and in-flight
-                        # storage writes still hold host staging
-                        # (buffer-mode unified tree only).
-                        idle &= tc.buffer_pipeline.is_idle()
+                idle &= not tc.transfers_in_flight()
                 if idle:
                     # Waited, not polled, so every rank agrees on idle.
                     tc.wait_fenced_writes()
@@ -7350,9 +7423,9 @@ class Scheduler(
             inflight_batches = [self.running_batch, self.last_batch]
         else:
             inflight_batches = [*self.running_mbs, *self.mbs]
-        if self.enable_continuous_input_polling and self.result_queue:
+        if self.enable_continuous_input_polling and self.inflight_steps:
             # Polling can run intake before the newest queued batch becomes last_batch.
-            inflight_batches.extend(batch for batch, _ in self.result_queue)
+            inflight_batches.extend(step.batch for step in self.inflight_steps)
         return inflight_batches
 
     def _abort_waiting(self, recv_req: AbortReq) -> None:
@@ -7417,7 +7490,7 @@ class Scheduler(
         if recv_req.mode == "in_place":
             # In-place pause: just set the flag and return immediately.
             # All scheduler state (running_batch, last_batch, chunked_req,
-            # result_queue) is left untouched. On resume, the normal event
+            # inflight_steps) is left untouched. On resume, the normal event
             # loop (get_next_batch_to_run) handles last_batch merge,
             # chunked_req cleanup, and overlap result processing through
             # the standard code paths. This avoids duplicating batch
@@ -7439,8 +7512,8 @@ class Scheduler(
             ):
                 # Retract skips the chunk step that sets this result's KV send boundary.
                 req.end_send_idx = min(req.extend_end, len(req.origin_input_ids))
-            tmp_batch, tmp_result = self.result_queue.popleft()
-            self.process_batch_result(tmp_batch, tmp_result)
+            step = self.inflight_steps.popleft()
+            self.process_batch_result(step.batch, step.result)
         elif self.enable_overlap_mlx:
             self._drain_mlx_pending_jobs()
         # The pause starts once the in-flight result has drained.
@@ -7767,7 +7840,7 @@ class Scheduler(
     ) -> LoadLoRAAdapterReqOutput:
         """In-place loading a new lora adapter from disk or huggingface."""
 
-        result = self.tp_worker.load_lora_adapter(recv_req)
+        result = self._run_lora_update(self.tp_worker.load_lora_adapter, recv_req)
         if result.success:
             self.kv_event_lora_names.register(
                 lora_id=recv_req.lora_id, lora_name=recv_req.lora_name
@@ -7779,7 +7852,9 @@ class Scheduler(
     ) -> LoadLoRAAdapterFromTensorsReqOutput:
         """In-place loading a new lora adapter from serialized tensors."""
 
-        result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
+        result = self._run_lora_update(
+            self.tp_worker.load_lora_adapter_from_tensors, recv_req
+        )
         if result.success:
             self.kv_event_lora_names.register(
                 lora_id=recv_req.lora_id, lora_name=recv_req.lora_name
@@ -7794,8 +7869,36 @@ class Scheduler(
         # The unload zeroes the adapter's pool slot on this stream; a step
         # launched before this request may still run that adapter.
         self.wait_for_launched_forward()
-        result = self.tp_worker.unload_lora_adapter(recv_req)
-        return result
+        return self._run_lora_update(self.tp_worker.unload_lora_adapter, recv_req)
+
+    def _run_lora_update(self, update: Callable, recv_req) -> LoRAUpdateOutput:
+        try:
+            result = update(recv_req)
+        except Exception as e:
+            logger.exception("%s failed", type(recv_req).__name__)
+            result = LoRAUpdateOutput(success=False, error_message=str(e))
+        # Only the group's first rank replies, so it must carry any rank's failure.
+        results = control_request_all_gather_object(result)
+        failed = [r for r in results if not r.success]
+        if not failed:
+            return result
+        error_message = " | ".join(
+            dict.fromkeys(r.error_message for r in failed if r.error_message)
+        )
+        if not self.pp_group.is_first_rank:
+            # Only the first stage replies, so a later stage's failure would go
+            # unreported; stop the server instead.
+            raise RuntimeError(
+                f"{type(recv_req).__name__} failed on a later PP stage: {error_message}"
+            )
+        loaded_adapters = {}
+        for r in results:
+            loaded_adapters.update(r.loaded_adapters or {})
+        return LoRAUpdateOutput(
+            success=False,
+            error_message=error_message,
+            loaded_adapters=loaded_adapters,
+        )
 
     def init_weights_send_group_for_remote_instance(
         self, recv_req: InitWeightsSendGroupForRemoteInstanceReqInput

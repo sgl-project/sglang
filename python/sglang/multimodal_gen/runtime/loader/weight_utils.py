@@ -9,6 +9,7 @@ import os
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -27,8 +28,12 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_readers import (
     FALLBACK_READER,
+    ParallelSafetensorsReader,
     RunaiStreamerReader,
     select_weight_reader,
+)
+from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    checkpoint_metadata_check,
 )
 from sglang.multimodal_gen.runtime.loader.weight_readers.runai_streamer import (
     HAS_RUNAI_MODEL_STREAMER,
@@ -233,8 +238,13 @@ def safetensors_weights_iterator(
     key_filter: Callable[[str], bool] | None = None,
     clone_streamed_tensors: bool = True,
     weight_load_plan: WeightLoadPlan | None = None,
+    load_group: torch.distributed.ProcessGroup | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Iterate over the weights in the model safetensor files."""
+    """Iterate over the weights in the model safetensor files.
+
+    `load_group` names ranks that all load these files now; a reader may split the
+    reads across them.
+    """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -265,16 +275,23 @@ def safetensors_weights_iterator(
     )
 
     # validation must not modify checkpoints or shared cache blobs
-    unreadable_files, duplicate_files_by_key = _scan_safetensors_files(hf_weights_files)
-    if unreadable_files:
-        raise RuntimeError(
-            f"Cannot read {len(unreadable_files)} safetensors file(s): "
-            f"{[os.path.basename(f) for f in unreadable_files]}. "
-            "Files were not modified. Check permissions and checkpoint integrity; "
-            "repair or re-download the checkpoint if needed."
+    with (
+        checkpoint_metadata_check(torch.device(device), load_group)
+        if isinstance(backend, ParallelSafetensorsReader) and load_group is not None
+        else nullcontext()
+    ):
+        unreadable_files, duplicate_files_by_key = _scan_safetensors_files(
+            hf_weights_files
         )
+        if unreadable_files:
+            raise RuntimeError(
+                f"Cannot read {len(unreadable_files)} safetensors file(s): "
+                f"{[os.path.basename(f) for f in unreadable_files]}. "
+                "Files were not modified. Check permissions and checkpoint integrity; "
+                "repair or re-download the checkpoint if needed."
+            )
 
-    _raise_if_duplicate_safetensors_keys(duplicate_files_by_key)
+        _raise_if_duplicate_safetensors_keys(duplicate_files_by_key)
 
     yield from backend.iter_weights(
         hf_weights_files,
@@ -283,6 +300,7 @@ def safetensors_weights_iterator(
         key_filter=key_filter,
         clone_tensors=clone_streamed_tensors,
         show_progress=enable_tqdm,
+        load_group=load_group,
     )
 
 
