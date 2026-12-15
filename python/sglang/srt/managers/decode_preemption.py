@@ -11,6 +11,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     CLIP_MAX_NEW_TOKENS,
     running_request_token_reserve,
 )
+from sglang.srt.runtime_context import get_serving
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -35,6 +36,11 @@ def is_preemptible(req: Req, *, quantum_tokens: int, max_per_req: int) -> bool:
     # A streaming-session turn parks its KV row in the session slot on release,
     # so releasing it frees nothing.
     if req.session is not None and req.session.streaming:
+        return False
+    # Resume relies on checkpointing decoded KV.
+    if req.skip_radix_cache_insert or (
+        req.reasoning_tokens > 0 and get_serving().strip_thinking_cache
+    ):
         return False
     if req.num_preemptions >= max_per_req:
         return False
