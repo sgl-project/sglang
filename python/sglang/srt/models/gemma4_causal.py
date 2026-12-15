@@ -256,6 +256,19 @@ class Gemma4Router(nn.Module):
         return router_logits
 
 
+def gemma4_moe_activation(
+    config: Gemma4TextConfig, quant_config: Optional[QuantizationConfig]
+) -> str:
+    """MoE runner activation matching HF's ACT2FN[config.hidden_activation]."""
+    if config.hidden_activation != "gelu_pytorch_tanh":
+        return "gelu"
+    # The FlashInfer MoE paths used for ModelOpt checkpoints only accept "gelu"
+    # (TRT-LLM-gen exposes no tanh GeGLU kernel), so they keep erf GELU.
+    if quant_config is not None and quant_config.get_name().startswith("modelopt"):
+        return "gelu"
+    return "gelu_tanh"
+
+
 class Gemma4MoE(nn.Module):
     """Mixture of Experts for Gemma4.
 
@@ -704,6 +717,7 @@ class Gemma4DecoderLayer(nn.Module):
                 config=config,
                 quant_config=quant_config,
                 prefix=add_prefix("moe", prefix),
+                activation=gemma4_moe_activation(config, quant_config),
                 reduce_results=False,
             )
 
