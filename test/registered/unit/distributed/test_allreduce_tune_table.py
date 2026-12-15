@@ -12,6 +12,7 @@ from sglang.srt.distributed.device_communicators.allreduce_tune_table import (
 )
 from sglang.srt.distributed.device_communicators.tuned_allreduce import (
     _collective_method,
+    _TableSpec,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -21,6 +22,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 AITER_CAR = "aiter.dist.device_communicators.custom_all_reduce.CustomAllreduce"
 PYNCCL = "sglang.srt.distributed.device_communicators.pynccl.PyNcclCommunicator"
 FLY = "aiter.ops.flydsl.quick_allreduce.FlyQuickAllReduce"
+QUICK = "sglang.srt.distributed.device_communicators.quick_all_reduce.QuickAllReduce"
 HEADER = "size,champion,timing_champion,runner_up,timing_runner_up\n"
 SETUP_HEADER = HEADER.rstrip() + ",gain_pct,tp_size,gfx,partition,aiter_pin,qr_quant,qr_cast_bf16_to_fp16,fly_algorithm\n"
 
@@ -42,16 +44,26 @@ class TestAllreduceTuneTable(CustomTestCase):
             HEADER + f"262144,{PYNCCL},14.2,{AITER_CAR},15.1\n" f"16384,{AITER_CAR},3.9,{PYNCCL},4.4\n"
         )
         table = load_allreduce_tune_table(path, 8, "eager")
-        self.assertEqual([(r.size_bytes, r.class_name) for r in table.rows], [(16384, AITER_CAR), (262144, PYNCCL)])
-        self.assertEqual(table.class_names(), (AITER_CAR, PYNCCL))
+        self.assertEqual([(r.size_bytes, r.champion) for r in table.rows], [(16384, AITER_CAR), (262144, PYNCCL)])
+        self.assertEqual(table.champions(), (AITER_CAR, PYNCCL))
 
     def test_a_size_uses_the_largest_measured_size_that_does_not_exceed_it(self):
         path = self.write(HEADER + f"16384,{AITER_CAR},1,,\n262144,{PYNCCL},1,,\n2097152,{FLY},1,,\n")
         table = load_allreduce_tune_table(path, 8, "eager")
-        self.assertEqual(table.class_for(1024, "torch.bfloat16"), AITER_CAR)  # below every row: the smallest row
-        self.assertEqual(table.class_for(262143, "torch.bfloat16"), AITER_CAR)
-        self.assertEqual(table.class_for(262144, "torch.bfloat16"), PYNCCL)
-        self.assertEqual(table.class_for(10**9, "torch.float16"), FLY)  # the CSV has no dtype: every dtype matches
+        self.assertEqual(table.champion_for(1024, "torch.bfloat16"), AITER_CAR)  # below every row: the smallest row
+        self.assertEqual(table.champion_for(262143, "torch.bfloat16"), AITER_CAR)
+        self.assertEqual(table.champion_for(262144, "torch.bfloat16"), PYNCCL)
+        self.assertEqual(table.champion_for(10**9, "torch.float16"), FLY)  # the CSV has no dtype: every dtype matches
+
+    def test_a_class_timed_at_two_regimes_is_two_champions_with_their_codecs(self):
+        path = self.write(HEADER + f"16384,{QUICK}@INT4,1,,\n262144,{QUICK}@FP,1,,\n1048576,{FLY},1,,\n")
+        table = load_allreduce_tune_table(path, 8, "eager")
+        self.assertEqual(table.champion_for(16384, "torch.bfloat16"), f"{QUICK}@INT4")
+        self.assertEqual(table.champion_for(262144, "torch.bfloat16"), f"{QUICK}@FP")
+        specs = [_TableSpec(champion) for champion in table.champions()]
+        self.assertEqual(
+            [(spec.class_name, spec.regime) for spec in specs], [(QUICK, "INT4"), (QUICK, "FP"), (FLY, None)]
+        )
 
     def test_a_file_without_the_champion_column_or_without_rows_is_refused(self):
         self.assertIsNone(load_allreduce_tune_table(self.write("size,winner\n1024,x\n"), 8, "eager"))
@@ -62,7 +74,7 @@ class TestAllreduceTuneTable(CustomTestCase):
         path = self.write(HEADER + f"abc,{PYNCCL},1,,\n1024,,1,,\n2048,{AITER_CAR},1,,\n")
         with self.assertLogs(allreduce_tune_table.logger, level=logging.WARNING) as logs:
             table = load_allreduce_tune_table(path, 8, "eager")
-        self.assertEqual([r.class_name for r in table.rows], [AITER_CAR])
+        self.assertEqual([r.champion for r in table.rows], [AITER_CAR])
         self.assertEqual(len(logs.records), 2)
 
     def test_missing_file_and_unset_path_keep_the_built_in_order(self):
