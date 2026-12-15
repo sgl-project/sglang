@@ -19,6 +19,7 @@ import contextlib
 import functools
 import inspect
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Union
@@ -123,13 +124,18 @@ from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.attention.linear.verify_scratch_writers import (
     check_verify_scratch_writers,
 )
+from sglang.srt.layers.cp.padding import get_cp_padding_align_size
 from sglang.srt.layers.cp.utils import (
     get_cp_strategy,
     is_cp_active,
     is_mla_cp_enabled,
 )
 from sglang.srt.layers.dcp.prefill_route import init_dcp_prefill_crossover
-from sglang.srt.layers.dp_attention import get_dp_tp_group, require_gathered_buffer
+from sglang.srt.layers.dp_attention import (
+    get_dp_tp_group,
+    require_gathered_buffer,
+    require_mlp_sync,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
 from sglang.srt.layers.offloader import (
@@ -298,6 +304,7 @@ from sglang.srt.utils import (
     slow_rank_detector,
 )
 from sglang.srt.utils.aiter_tuned_tables import install_aiter_tuned_tables
+from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.nvtx_pytorch_hooks import PytHooks
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
@@ -1064,12 +1071,11 @@ class ModelRunner:
             self
         )
 
-    def max_decode_logits_rows(self) -> int:
-        """Rows the shared logits buffer needs."""
+    def _decode_draft_token_counts(self) -> list[Optional[int]]:
         # Resolution can turn speculative_adaptive off, so the effective value
         # lives in the bags while the startup record keeps the CLI input.
         spec = get_spec()
-        draft_token_counts = [max_speculative_num_draft_tokens()]
+        draft_token_counts: list[Optional[int]] = [max_speculative_num_draft_tokens()]
         if spec.speculative_adaptive:
             draft_token_counts.extend(
                 steps + 1
@@ -1077,9 +1083,12 @@ class ModelRunner:
                     spec.speculative_adaptive_config
                 )
             )
+        return draft_token_counts
 
+    def max_decode_logits_rows(self) -> int:
+        """Rows the shared logits buffer needs."""
         max_rows = 0
-        for draft_tokens in draft_token_counts:
+        for draft_tokens in self._decode_draft_token_counts():
             num_tokens_per_req = self.decode_num_tokens_per_req(
                 num_draft_tokens=draft_tokens
             )
@@ -1090,6 +1099,34 @@ class ModelRunner:
             )
             max_rows = max(max_rows, max(capture_bs) * num_tokens_per_req)
         return max_rows
+
+    def _max_decode_capture_tokens(self) -> int:
+        mlp_sync = require_mlp_sync()
+        attn_tp_size = get_parallel().attn_tp_size if mlp_sync else 1
+        cp_align = get_cp_padding_align_size() if mlp_sync else 1
+        spec_algo = getattr(self, "spec_algorithm", None)
+        is_dspark = spec_algo is not None and spec_algo.is_dspark()
+        max_tokens = 0
+        for draft_tokens in self._decode_draft_token_counts():
+            width = self.decode_num_tokens_per_req(num_draft_tokens=draft_tokens)
+            tokens = self.max_running_requests * width
+            if mlp_sync:
+                align = (
+                    math.lcm(attn_tp_size, width)
+                    if is_dspark and width > 1
+                    else attn_tp_size
+                )
+                tokens = ceil_align(ceil_align(tokens, align), cp_align)
+            max_tokens = max(max_tokens, tokens)
+        graph_cfg = get_exec().graph.cuda_graph_config
+        if (
+            not get_exec().graph.disable_cuda_graph
+            and graph_cfg is not None
+            and graph_cfg.decode.backend != Backend.DISABLED
+            and graph_cfg.decode.bs
+        ):
+            max_tokens = max(max_tokens, self.max_decode_logits_rows())
+        return max_tokens
 
     @property
     def preloaded_weights_bytes(self) -> int:
@@ -1516,6 +1553,7 @@ class ModelRunner:
                 stage_start_layer=self.layer_info.start_layer,
                 stage_end_layer=self.layer_info.end_layer,
                 device=self.device,
+                max_decode_tokens=self._max_decode_capture_tokens(),
             )
         )
 

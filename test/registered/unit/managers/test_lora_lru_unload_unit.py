@@ -20,7 +20,7 @@ step that ran it is done, frees weights that request is reading."""
 
 import asyncio
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
@@ -210,12 +210,19 @@ class TestSchedulerLoRAUnload(CustomTestCase):
             events.append(("wait_stream", stream))
         )
         scheduler.tp_worker = Mock()
-        scheduler.tp_worker.unload_lora_adapter.side_effect = lambda req: events.append(
-            ("unload", req)
-        )
+
+        def unload(req):
+            events.append(("unload", req))
+            return LoRAUpdateOutput(success=True)
+
+        scheduler.tp_worker.unload_lora_adapter.side_effect = unload
         request = UnloadLoRAAdapterReqInput(lora_name="a", lora_id="a-id")
 
-        scheduler.unload_lora_adapter(request)
+        with patch(
+            "sglang.srt.managers.scheduler.control_request_all_gather_object",
+            side_effect=lambda result: [result],
+        ):
+            scheduler.unload_lora_adapter(request)
 
         self.assertEqual(
             events,

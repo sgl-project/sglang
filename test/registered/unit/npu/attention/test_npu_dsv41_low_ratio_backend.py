@@ -37,6 +37,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DSV41_INDEX_PAGE_SIZE,
+    DeepSeekV4TokenToKVPool,
     get_dsv4_indexer_bytes_per_token,
 )
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
@@ -322,6 +323,45 @@ class TestPoolFactory(CustomTestCase):
         for key, value in extra.items():
             setattr(pool, key, value)
         return pool
+
+    def test_decode_radix_cache_layouts(self):
+        from sglang.srt.mem_cache.kv_cache_builder import validate_decode_radix_cache
+
+        def validate(pool):
+            validate_decode_radix_cache(
+                model_config=SimpleNamespace(
+                    is_compressed_kv_arch=True, is_hybrid_swa_compress=False
+                ),
+                token_to_kv_pool=pool,
+                is_hybrid_swa=True,
+                enable_hierarchical_cache=False,
+            )
+
+        pool = object.__new__(DeepSeekV4TokenToKVPool)
+        pool._unified_kv = True
+        validate(pool)
+        pool._unified_kv = False
+        with self.assertRaisesRegex(ValueError, "KV layout"):
+            validate(pool)
+        with self.assertRaisesRegex(ValueError, "KV layout"):
+            validate(SimpleNamespace(_unified_kv=True, compression_ratios=(0, 1, 2)))
+
+        for ratios in ((0, 1), (0, 2), (0, 1, 2)):
+            with self.subTest(ratios=ratios):
+                validate(self._pool(ratios, _unified_kv=False))
+
+        for ratios, generation in (
+            ((0, 4, 128), "v4"),
+            ((0, 1, 128), "v41"),
+            ((0,), "v41"),
+            ((0, 1, 2), "v4"),
+        ):
+            pool = self._pool(ratios, _npu_window_generation=generation)
+            with (
+                self.subTest(ratios=ratios, generation=generation),
+                self.assertRaisesRegex(ValueError, "KV layout"),
+            ):
+                validate(pool)
 
     def test_window_layout_resolves_the_row_format(self):
         fake = self._pool((0, 1, 2))
