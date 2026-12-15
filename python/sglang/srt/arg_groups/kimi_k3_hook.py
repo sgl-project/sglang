@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from sglang.srt.arg_groups.attention_hook import pin_deterministic_kda_verify_backend
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.runtime_context import get_platform
@@ -23,10 +24,16 @@ def apply_kimi_k3_spec_backend_defaults(server_args: ServerArgs) -> None:
     # Use the fused Kimi-K3/DSPARK CuTeDSL kernel for KDA target verification.
     # Decode is left free (its bf16-ssm SM100+ flashinfer default is fine -- the
     # target only verifies under spec); the verify backend is pinned directly.
-    # CuTeDSL is CUDA-only; gfx950 keeps the Triton verify kernel. Deterministic
-    # mode verifies on Triton, the only KDA kernel checked batch-invariant.
-    if cfg.linear_attn_verify_backend is None and not get_platform().is_gfx95:
-        if get_platform().is_sm100 and not cfg.enable_deterministic_inference:
+    # CuTeDSL is CUDA-only; gfx950 keeps the Triton verify kernel.
+    pinned = pin_deterministic_kda_verify_backend(
+        server_args, "apply_kimi_k3_spec_backend_defaults"
+    )
+    if (
+        not pinned
+        and cfg.linear_attn_verify_backend is None
+        and not get_platform().is_gfx95
+    ):
+        if get_platform().is_sm100:
             declare_resolution(
                 server_args,
                 "apply_kimi_k3_spec_backend_defaults",
@@ -46,14 +53,10 @@ def apply_kimi_k3_spec_backend_defaults(server_args: ServerArgs) -> None:
                 "apply_kimi_k3_spec_backend_defaults",
                 linear_attn_verify_backend="triton",
             )
-            reason = (
-                "deterministic inference"
-                if cfg.enable_deterministic_inference
-                else "nv_cutedsl is CUDA-only"
-            )
             logger.info(
                 "Kimi hybrid model with speculative decoding: pinning "
-                f"--linear-attn-verify-backend to triton ({reason})."
+                "--linear-attn-verify-backend to triton (nv_cutedsl is "
+                "CUDA-only)."
             )
 
     # dspark's draft is dense MQA; trtllm_mha avoids flashinfer's blocking

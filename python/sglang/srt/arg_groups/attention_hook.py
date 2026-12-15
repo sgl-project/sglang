@@ -706,6 +706,30 @@ def handle_multi_item_scoring(server_args: Any):
     )
 
 
+def deterministic_inference_requested(cfg) -> bool:
+    """Whether deterministic inference is on once handle_deterministic_inference
+    has run. Model hooks run before it, so they ask this, not the flag alone."""
+    return cfg.enable_deterministic_inference or cfg.rl_on_policy_target is not None
+
+
+def pin_deterministic_kda_verify_backend(server_args: Any, hook: str) -> bool:
+    """Deterministic speculative decoding verifies KDA on triton when no verify
+    backend is set: check_deterministic_kda refuses the others. True if it pinned."""
+    cfg = resolving_view(server_args)
+    if (
+        cfg.speculative_algorithm is None
+        or cfg.linear_attn_verify_backend is not None
+        or not deterministic_inference_requested(cfg)
+    ):
+        return False
+    declare_resolution(server_args, hook, linear_attn_verify_backend="triton")
+    logger.info(
+        "Speculative decoding with deterministic inference: pinning "
+        "--linear-attn-verify-backend to triton."
+    )
+    return True
+
+
 def handle_deterministic_inference(server_args: Any):
     from sglang.srt.arg_groups.choices import (
         RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND,
