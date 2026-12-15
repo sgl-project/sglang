@@ -89,7 +89,6 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def plan(
-    *,
     changes: Sequence[FileChange],
     records: Sequence[StageRecord],
     source_tree: Optional[SourceTree] = None,

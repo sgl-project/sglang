@@ -29,7 +29,6 @@ class ResetRegistry:
     def register_derived_check(
         self,
         name: str,
-        *,
         recompute: Callable[[], Any],
         current: Callable[[], Any],
     ) -> None:
@@ -46,7 +45,6 @@ class ResetRegistry:
 
 
 def teardown_before_swap(
-    *,
     scheduler: RankScheduler,
     invalidate_archive: bool = False,
     release_graphs: bool = True,
@@ -56,7 +54,6 @@ def teardown_before_swap(
 
 
 def rebuild(
-    *,
     scheduler: RankScheduler,
     rerun: Sequence[Stage],
     baseline_signature: bytes,

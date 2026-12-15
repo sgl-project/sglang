@@ -110,12 +110,11 @@ class WorkerSupervisor(Protocol):
     def expected_processes(self) -> Sequence[tuple[ProcessRole, int, int, int]]:
         """Authoritative live ``(role, rank, pid, generation)`` roster."""
 
-    def collect_records(self, *, deadline_s: float = 30.0) -> list[StageRecord]:
+    def collect_records(self, deadline_s: float = 30.0) -> list[StageRecord]:
         """Snapshot StageRecords of HTTP, Detokenizer, all TP ranks, and WeightDaemon."""
 
     def run_rank_step(
         self,
-        *,
         tx_id: str,
         step: RankStep,
         old_files: Optional[Mapping[str, Optional[str]]] = None,
@@ -128,7 +127,6 @@ class WorkerSupervisor(Protocol):
 
     def warm_restart(
         self,
-        *,
         tree_digest: str,
         weight_digest: str,
         forward_digest: str,
@@ -149,7 +147,6 @@ class RankUpdater:
 
     def __init__(
         self,
-        *,
         rank: int,
         scheduler: RankScheduler,
         kernels: Sequence[KernelAdapter] = (),
@@ -162,7 +159,6 @@ class RankUpdater:
 
     def handle_step(
         self,
-        *,
         tx_id: str,
         step: RankStep,
         old_files: Optional[Mapping[str, Optional[str]]] = None,
@@ -179,7 +175,6 @@ class LiveUpdateManager:
 
     def __init__(
         self,
-        *,
         source_tree: SourceTree,
         supervisor: WorkerSupervisor,
         kernels: Sequence[KernelAdapter] = (),
@@ -190,7 +185,6 @@ class LiveUpdateManager:
 
     def execute(
         self,
-        *,
         phase: Phase,
         base_digest: str = "",
         target_digest: str = "",
@@ -203,14 +197,13 @@ class LiveUpdateManager:
         raise NotImplementedError
 
     def check(
-        self, *, files: Mapping[str, Optional[str]], deadline_s: float = 30.0
+        self, files: Mapping[str, Optional[str]], deadline_s: float = 30.0
     ) -> LiveUpdateReply:
         """Plan ``files`` against every process's stage records; changes nothing."""
         raise NotImplementedError
 
     def prepare(
         self,
-        *,
         files: Mapping[str, Optional[str]],
         base_digest: str,
         deadline_s: float = 120.0,
@@ -220,7 +213,6 @@ class LiveUpdateManager:
 
     def commit(
         self,
-        *,
         base_digest: str,
         tx_id: str = "",
         files: Optional[Mapping[str, Optional[str]]] = None,
@@ -237,7 +229,6 @@ class LiveUpdateManager:
 
     def rollback(
         self,
-        *,
         tx_id: str = "",
         base_digest: str = "",
         deadline_s: float = 120.0,
@@ -248,7 +239,6 @@ class LiveUpdateManager:
 
     def restart(
         self,
-        *,
         base_digest: str = "",
         target_digest: str = "",
         files: Optional[Mapping[str, Optional[str]]] = None,

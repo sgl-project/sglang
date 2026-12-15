@@ -35,7 +35,6 @@ class KernelAdapter(ABC):
     @abstractmethod
     def prepare(
         self,
-        *,
         staged_tree: SourceTree,
         changed_paths: Sequence[str],
         active_kernels: Sequence[str],

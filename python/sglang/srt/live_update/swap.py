@@ -35,7 +35,7 @@ class SwapReport(msgspec.Struct, frozen=True, kw_only=True):
     replaced_attrs: tuple[tuple[types.ModuleType, str, object], ...] = ()
 
 
-def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport:
+def apply(module: types.ModuleType, old_src: str, new_src: str) -> SwapReport:
     """Swap the functions of ``module`` whose body or literal defaults differ.
 
     Updates ``__code__``, ``__defaults__``, and ``__kwdefaults__`` together and
@@ -49,7 +49,6 @@ def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport
 
 
 def verify(
-    *,
     module: types.ModuleType,
     expected_src: str,
     targets: Optional[Sequence[str]] = None,
