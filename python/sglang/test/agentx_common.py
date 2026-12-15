@@ -43,7 +43,7 @@ from sglang.test.test_utils import (
 from sglang.utils import wait_for_http_ready
 
 INFERENCEX_REPO = "https://github.com/SemiAnalysisAI/InferenceX.git"
-INFERENCEX_COMMIT = "32da29d820e322e142c192a939f5c26b949e2888"
+INFERENCEX_COMMIT = "4d9cdcd103a708ea0459c2d89b897a53f4d6245b"
 # What InferenceX's benchmark workflow sets for every AgentX point.
 THINKING_MODE = "thinking_on"
 
