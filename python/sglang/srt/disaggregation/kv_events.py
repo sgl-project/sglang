@@ -428,7 +428,11 @@ class ZmqEventPublisher(EventPublisher):
     ) -> None:
         # Storage
         self._event_queue = Queue[Optional[EventBatch]](maxsize=max_queue_size)
-        self._buffer = deque[tuple[int, bytes]](maxlen=buffer_steps)
+        # Only the replay ROUTER socket reads this history; without a replay
+        # endpoint, keeping the last buffer_steps payloads just pins host memory.
+        self._buffer = deque[tuple[int, bytes]](
+            maxlen=buffer_steps if replay_endpoint else 0
+        )
 
         # ZMQ sockets
         self._ctx = zmq.Context.instance()

@@ -211,6 +211,18 @@ class TestReplay(CustomTestCase):
             self.assertEqual(batch.attn_dp_rank, 0)
         self.assertEqual(frames[2][3], b"")
 
+    def test_no_replay_endpoint_keeps_no_history(self):
+        publisher = ZmqEventPublisher(
+            attn_dp_rank=0, endpoint="inproc://kv-no-replay-test"
+        )
+        try:
+            for _ in range(3):
+                publisher.publish(KVEventBatch(ts=1.0, events=[AllBlocksCleared()]))
+            publisher._event_queue.join()
+        finally:
+            publisher.shutdown()
+        self.assertEqual(len(publisher._buffer), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
