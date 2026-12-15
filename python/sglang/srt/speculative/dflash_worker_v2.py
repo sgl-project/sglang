@@ -986,7 +986,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_runner.attn_backend if self._need_mamba_verify_commit else None
             ),
             model=target_runner.model,
-            track_interval=mamba_track_grid(target_runner.page_size),
         )
         target_runner.capture_tail_hooks.append(epilogue.capture_hook)
         return epilogue
@@ -4083,9 +4082,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         run_compact = self._verify_planner is not None and (
             self._verify_planner.should_run_compact(layout=layout)
         )
-        fold_armed = False
         if run_compact:
-            self._arm_verify_epilogue(armed=False, tracks=False)
+            self._arm_verify_epilogue(armed=False, track_interval=None)
             target_out = self._run_compact_verify(
                 batch=batch,
                 layout=layout,
@@ -4127,10 +4125,13 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             if not (_is_npu or get_parallel().attn_dp_enabled):
                 verify_forward_batch.mark_forward_metadata_ready()
-            fold_armed = layout is None and self._accept_is_target_argmax(verify)
             self._arm_verify_epilogue(
-                armed=fold_armed,
-                tracks=verify_forward_batch.mamba_track_indices is not None,
+                armed=layout is None and self._accept_is_target_argmax(verify),
+                track_interval=(
+                    None
+                    if batch.mamba_track_indices is None
+                    else mamba_track_grid(batch.tree_cache.page_size)
+                ),
             )
             target_out = self.target_worker.forward_batch_generation(
                 batch=None,
@@ -4143,9 +4144,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         folded_accept = self._verify_epilogue is not None and (
-            self._verify_epilogue.serves(
-                bs=bs, armed=fold_armed, ran_graph=can_run_cuda_graph
-            )
+            self._verify_epilogue.serves(bs=bs, ran_graph=can_run_cuda_graph)
         )
         if folded_accept:
             accept = self._read_folded_accept(
@@ -4308,9 +4307,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             and self._can_skip_verify_logits(verify)
         )
 
-    def _arm_verify_epilogue(self, *, armed: bool, tracks: bool) -> None:
+    def _arm_verify_epilogue(
+        self, *, armed: bool, track_interval: Optional[int]
+    ) -> None:
         if self._verify_epilogue is not None:
-            self._verify_epilogue.begin_step(armed=armed, tracks=tracks)
+            self._verify_epilogue.begin_step(armed=armed, track_interval=track_interval)
 
     def _read_folded_accept(
         self, *, bs: int, verify: VerifyStep, logits_output

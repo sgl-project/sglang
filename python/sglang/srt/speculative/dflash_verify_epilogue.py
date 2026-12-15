@@ -27,20 +27,19 @@ class DFlashVerifyEpilogue:
         logits_processor,
         commit_backend: Optional[object],
         model,
-        track_interval: int,
     ) -> None:
         self.max_bs = max_bs
         self.block_size = block_size
         self._logits_processor = logits_processor
         self._commit_backend = commit_backend
         self._model = model
-        self._track_interval = track_interval
 
         def ints(*shape, dtype=torch.int32):
             return torch.zeros(shape, dtype=dtype, device=device)
 
         self.gate = ints(1)
         self.track_gate = ints(1, dtype=torch.int64)
+        self.track_interval = torch.ones(1, dtype=torch.int64, device=device)
         self.num_correct_drafts = ints(max_bs)
         self.accept_lens = ints(max_bs)
         self.bonus_tokens = ints(max_bs, dtype=torch.int64)
@@ -50,6 +49,8 @@ class DFlashVerifyEpilogue:
         self.track_steps = ints(max_bs, dtype=torch.int64)
         self.captured_bs: set[int] = set()
         self.folds_commit = False
+        self.folds_checkpoint = False
+        self._armed = False
         self._step_state: Optional[tuple] = None
         self._logged_first_serve = False
 
@@ -69,12 +70,17 @@ class DFlashVerifyEpilogue:
         if not capturing:
             self.gate.zero_()
             self._step_state = None
-        self._record(out, forward_batch)
+        # Replay refreshes the backend's checkpoint buffer exactly when this is set.
+        checkpoints = runner._verify_checkpoint_ids is not None
+        self._record(out, forward_batch, checkpoints=checkpoints)
         if capturing:
             self.captured_bs.add(forward_batch.batch_size)
             self.folds_commit = self._commit_backend is not None
+            self.folds_checkpoint = self.folds_commit and checkpoints
 
-    def _record(self, out: LogitsProcessorOutput, forward_batch) -> None:
+    def _record(
+        self, out: LogitsProcessorOutput, forward_batch, *, checkpoints: bool
+    ) -> None:
         bs = forward_batch.batch_size
         logits = out.next_token_logits
         layout = out.next_token_logits_layout
@@ -94,11 +100,13 @@ class DFlashVerifyEpilogue:
             new_seq_lens_out=self.new_seq_lens[:bs],
         )
         if self._commit_backend is not None:
-            self._commit(forward_batch, prefix_lens)
+            self._commit(forward_batch, prefix_lens, checkpoints=checkpoints)
 
-    def _commit(self, forward_batch, prefix_lens) -> None:
+    def _commit(self, forward_batch, prefix_lens, *, checkpoints: bool) -> None:
         bs = forward_batch.batch_size
-        track_ids = forward_batch.mamba_track_indices
+        backend = self._commit_backend
+        slots = backend.forward_state_slots(bs, None)
+        track = backend.graph_checkpoint_slots(bs) if checkpoints else None
         last_steps = self.last_steps[:bs]
         track_steps = self.track_steps[:bs]
         _prepare_dflash_mamba_commit(
@@ -106,46 +114,50 @@ class DFlashVerifyEpilogue:
             self.accept_lens[:bs],
             last_steps,
             track_steps,
-            self._track_interval,
-            track_ids is not None,
+            self.track_interval,
+            track is not None,
         )
-        backend = self._commit_backend
-        slots = backend.forward_state_slots(bs, track_ids)
         # A row commits only when armed: every commit kernel skips the -1 padding
         # slot, and fused accept writes skipped rows to the padding sink, row 0.
         live = self.gate.bool() & (slots.working >= 0)
+        if track is not None:
+            # Step -1 skips the checkpoint copy, like an eager row crossing no boundary.
+            track_steps.masked_fill_(~(live & self.track_gate.bool()), -1)
+        units = slots.request_units
         backend.update_mamba_state_after_mtp_verify(
             last_correct_step_indices=last_steps,
-            mamba_track_indices=track_ids,
-            mamba_steps_to_track=track_steps if track_ids is not None else None,
+            mamba_track_indices=track,
+            mamba_steps_to_track=None if track is None else track_steps,
             model=self._model,
             req_pool_indices=torch.where(live, forward_batch.req_pool_indices[:bs], 0),
-            state_slots=self._gated_slots(slots, live),
+            state_slots=ForwardStateSlots(
+                torch.where(live, slots.working, -1),
+                track,
+                None if units is None else torch.where(live, units, 0),
+            ),
         )
 
-    def _gated_slots(
-        self, slots: ForwardStateSlots, live: torch.Tensor
-    ) -> ForwardStateSlots:
-        units = slots.request_units
-        track = slots.track
-        if track is not None:
-            track = torch.where(live & self.track_gate.bool(), track, -1)
-        return ForwardStateSlots(
-            torch.where(live, slots.working, -1),
-            track,
-            None if units is None else torch.where(live, units, 0),
+    def begin_step(self, *, armed: bool, track_interval: Optional[int]) -> None:
+        tracks = track_interval is not None
+        # A graph restored without a capture (or captured without checkpoints) cannot
+        # do this step's commit: leave it to the eager path.
+        armed = (
+            armed
+            and bool(self.captured_bs)
+            and (not tracks or self.folds_checkpoint or not self.folds_commit)
         )
-
-    def begin_step(self, *, armed: bool, tracks: bool) -> None:
-        state = (armed, tracks)
+        self._armed = armed
+        state = (armed, track_interval)
         if self._step_state == state:
             return
         self.gate.fill_(int(armed))
         self.track_gate.fill_(int(tracks))
+        if tracks:
+            self.track_interval.fill_(track_interval)
         self._step_state = state
 
-    def serves(self, *, bs: int, armed: bool, ran_graph: bool) -> bool:
-        served = armed and ran_graph and any(b >= bs for b in self.captured_bs)
+    def serves(self, *, bs: int, ran_graph: bool) -> bool:
+        served = self._armed and ran_graph and any(b >= bs for b in self.captured_bs)
         if served and not self._logged_first_serve:
             logger.info(
                 "DFLASH verify epilogue serves its first round: bs=%d, state commit %s",

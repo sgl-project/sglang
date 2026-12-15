@@ -25,19 +25,40 @@ class _Backend:
         self.calls = []
 
     def forward_state_slots(self, bs, track_ids):
+        assert track_ids is None
         return ForwardStateSlots(
-            torch.tensor(_WORKING[:bs]),
-            None if track_ids is None else torch.tensor(_TRACK[:bs]),
-            torch.tensor(_UNITS[:bs]),
+            torch.tensor(_WORKING[:bs]), None, torch.tensor(_UNITS[:bs])
         )
 
+    def graph_checkpoint_slots(self, bs):
+        return torch.tensor(_TRACK[:bs])
+
     def update_mamba_state_after_mtp_verify(self, **kwargs):
-        self.calls.append((kwargs["state_slots"], kwargs["req_pool_indices"]))
+        steps = kwargs["mamba_steps_to_track"]
+        self.calls.append(
+            (
+                kwargs["state_slots"],
+                kwargs["req_pool_indices"],
+                None if steps is None else steps.tolist(),
+            )
+        )
 
 
 def _fake_accept(**kw):
     kw["num_accept_tokens_out"].copy_(torch.tensor(_ACCEPT_LENS, dtype=torch.int32))
     kw["new_seq_lens_out"].copy_(kw["prefix_lens"] + kw["num_accept_tokens_out"])
+
+
+def _fake_prepare(prefix_lens, commit_lens, last_steps, track_steps, interval, track):
+    track_steps.fill_(int(interval))
+
+
+def _runner():
+    return SimpleNamespace(
+        model_runner=SimpleNamespace(is_draft_worker=False),
+        ragged_verify_mode=False,
+        _verify_checkpoint_ids=torch.zeros(8),
+    )
 
 
 def _verify_batch():
@@ -47,7 +68,6 @@ def _verify_batch():
         seq_lens=torch.full((_BUCKET,), 10, dtype=torch.int64),
         input_ids=torch.zeros(_BUCKET * _BLOCK, dtype=torch.int64),
         req_pool_indices=torch.tensor([3, 4, 0, 0]),
-        mamba_track_indices=torch.arange(_BUCKET),
     )
 
 
@@ -61,58 +81,76 @@ class TestDFlashVerifyEpilogue(CustomTestCase):
             logits_processor=None,
             commit_backend=self.backend,
             model=None,
-            track_interval=4,
         )
         self.out = LogitsProcessorOutput(
             next_token_logits=torch.zeros(_BUCKET * _BLOCK, 5)
         )
         for name, fake in (
             ("_compute_dflash_accept_bonus_triton_unchecked", _fake_accept),
-            ("_prepare_dflash_mamba_commit", lambda *args: None),
+            ("_prepare_dflash_mamba_commit", _fake_prepare),
         ):
             patcher = patch.object(ve, name, fake)
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def _committed_slots(self):
-        slots, rows = self.backend.calls[-1]
+    def _captured(self, checkpoints=True):
+        self.epilogue.captured_bs.add(_BUCKET)
+        self.epilogue.folds_commit = True
+        self.epilogue.folds_checkpoint = checkpoints
+
+    def _commit(self):
+        self.epilogue._record(self.out, _verify_batch(), checkpoints=True)
+        slots, rows, steps = self.backend.calls[-1]
         return (
             slots.working.tolist(),
-            slots.track.tolist(),
             slots.request_units.tolist(),
             rows.tolist(),
+            steps,
         )
 
     def test_only_armed_live_rows_commit(self):
-        self.epilogue.begin_step(armed=True, tracks=True)
-        self.epilogue._record(self.out, _verify_batch())
+        self._captured()
+        self.epilogue.begin_step(armed=True, track_interval=64)
         self.assertEqual(
-            self._committed_slots(),
-            ([5, 6, -1, -1], [7, 8, -1, -1], [11, 12, 0, 0], [3, 4, 0, 0]),
+            self._commit(),
+            ([5, 6, -1, -1], [11, 12, 0, 0], [3, 4, 0, 0], [64, 64, -1, -1]),
         )
 
-        self.epilogue.begin_step(armed=True, tracks=False)
-        self.epilogue._record(self.out, _verify_batch())
-        self.assertEqual(self._committed_slots()[1], [-1] * 4)
+        self.epilogue.begin_step(armed=True, track_interval=None)
+        self.assertEqual(self._commit()[3], [-1] * 4)
 
-        self.epilogue.begin_step(armed=False, tracks=True)
-        self.epilogue._record(self.out, _verify_batch())
-        self.assertEqual(
-            self._committed_slots(), ([-1] * 4, [-1] * 4, [0] * 4, [0] * 4)
-        )
+        self.epilogue.begin_step(armed=False, track_interval=64)
+        self.assertEqual(self._commit(), ([-1] * 4, [0] * 4, [0] * 4, [-1] * 4))
+
+    def test_graph_never_captured_never_arms(self):
+        """A graph restored from a persisted archive ran no capture hook; arming it
+        would commit in the graph and again on the eager path."""
+        self.epilogue.begin_step(armed=True, track_interval=None)
+        self.assertEqual(self.epilogue.gate.item(), 0)
+        self.assertFalse(self.epilogue.serves(bs=2, ran_graph=True))
+
+    def test_tracked_round_needs_captured_checkpoints(self):
+        """A graph captured without checkpoint slots cannot write the checkpoint a
+        boundary-crossing round publishes to the radix cache."""
+        self._captured(checkpoints=False)
+        self.epilogue.begin_step(armed=True, track_interval=64)
+        self.assertEqual(self.epilogue.gate.item(), 0)
+        self.assertFalse(self.epilogue.serves(bs=2, ran_graph=True))
+        self.epilogue.begin_step(armed=True, track_interval=None)
+        self.assertTrue(self.epilogue.serves(bs=2, ran_graph=True))
 
     def test_warmup_forward_commits_nothing(self):
-        self.epilogue.begin_step(armed=True, tracks=True)
-        runner = SimpleNamespace(
-            model_runner=SimpleNamespace(is_draft_worker=False),
-            ragged_verify_mode=False,
-        )
-        self.epilogue.capture_hook(runner, self.out, _verify_batch(), 0)
-        self.assertEqual(self._committed_slots()[0], [-1] * 4)
+        self._captured()
+        self.epilogue.begin_step(armed=True, track_interval=64)
+        self.epilogue.capture_hook(_runner(), self.out, _verify_batch(), 0)
+        slots, _, steps = self.backend.calls[-1]
+        self.assertEqual(slots.working.tolist(), [-1] * 4)
+        self.assertEqual(steps, [-1] * 4)
 
     def test_read_accept_survives_next_replay(self):
-        self.epilogue.begin_step(armed=True, tracks=True)
-        self.epilogue._record(self.out, _verify_batch())
+        self._captured()
+        self.epilogue.begin_step(armed=True, track_interval=None)
+        self.epilogue._record(self.out, _verify_batch(), checkpoints=True)
         dsts = (
             torch.empty(2, dtype=torch.int32),
             torch.empty(2, dtype=torch.int32),
