@@ -192,12 +192,14 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
 
         with (
             envs.SGLANG_VIDEO_DECODER_BACKEND.override("torchcodec"),
+            patch("sglang.srt.platforms.current_platform.device_type", "cuda"),
             patch.dict(
                 "sys.modules",
                 {"torchcodec.decoders": SimpleNamespace(VideoDecoder=FakeVideoDecoder)},
             ),
         ):
             video = self._load(b"video", Modality.VIDEO)
+            self.assertEqual(video.device, "cuda:1")
             # The CPU retry after a GPU OOM keys on this; a pinned cuda:N counts.
             self.assertTrue(video.decodes_on_cuda)
             # Processors read frames on the event-loop thread, which stays on cuda:0.
