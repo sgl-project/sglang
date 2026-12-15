@@ -92,19 +92,17 @@ def _use_flashinfer_prefill_topk(
     if _flashinfer_prefill_topk_failed or max_row_keys is None:
         return False
     if max_row_keys > _FLASHINFER_PREFILL_TOPK_MAX_ROW_KEYS:
-        # Rows of the longest request, or without the host count a lower bound:
-        # blocks of the other requests that are not their own rows are cached
-        # prefix. For a single request this is the row count.
-        longest_rows = longest_request_rows
-        if longest_rows is None:
-            other_blocks = max(compressed_keys.shape[0] - max_row_keys, 0)
-            longest_rows = q.shape[0] - config[2] * other_blocks
+        # The row count of the longest request comes from host lengths; the
+        # tensor shapes do not determine it, so without it the call stays
+        # in-tree (FlashInfer declines such a call).
+        if longest_request_rows is None:
+            return False
         min_rows = (
             _FLASHINFER_PREFILL_TOPK_MIN_ROWS_FP8
             if q.dtype == torch.float8_e4m3fn
             else _FLASHINFER_PREFILL_TOPK_MIN_ROWS
         )
-        if longest_rows < min_rows:
+        if longest_request_rows < min_rows:
             return False
     return (
         config == _FLASHINFER_PREFILL_TOPK_CONFIG

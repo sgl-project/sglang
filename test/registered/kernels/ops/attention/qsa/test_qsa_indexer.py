@@ -471,30 +471,34 @@ def test_select_prefill_tokens_flashinfer_route_gate(monkeypatch, dtype):
     module = _patch_flashinfer_route(monkeypatch, fake)
     indexer = SimpleNamespace(token_topk=2048, compress_ratio=RATIO, block_topk=512)
     inputs, width = _flashinfer_route_case(torch.device("cuda"), dtype)
+    rows = inputs[0].shape[0]
+    known = dict(max_row_keys=width, longest_request_rows=rows)
     select = QSAIndexer.select_prefill_tokens
 
-    routed = select(indexer, *inputs, max_row_keys=width)
+    routed = select(indexer, *inputs, **known)
     assert calls == [width] and bool((routed == -7).all())
     # q and keys of different dtypes are never routed.
     assert not module._use_flashinfer_prefill_topk(
-        inputs[0], inputs[1].float(), width, config=(512, 2048, RATIO)
+        inputs[0], inputs[1].float(), width, rows, config=(512, 2048, RATIO)
     )
 
     few_rows = tuple(t if i == 1 else t[:100] for i, t in enumerate(inputs))
     not_routed = [
         lambda: select(indexer, *inputs),
-        lambda: select(indexer, *few_rows, max_row_keys=width),
-        lambda: select(indexer, *inputs, max_row_keys=width, defer_expansion=True),
+        lambda: select(
+            indexer, *few_rows, max_row_keys=width, longest_request_rows=100
+        ),
+        lambda: select(indexer, *inputs, **known, defer_expansion=True),
     ]
     for call in not_routed:
         assert not bool((call() == -7).all())
     assert not module._use_flashinfer_prefill_topk(
-        inputs[0], inputs[1], width, config=(256, 1024, RATIO)
+        inputs[0], inputs[1], width, rows, config=(256, 1024, RATIO)
     )
     with envs.SGLANG_ENABLE_QSA_FLASHINFER_PREFILL_TOPK.override(False):
-        assert not bool((select(indexer, *inputs, max_row_keys=width) == -7).all())
+        assert not bool((select(indexer, *inputs, **known) == -7).all())
     monkeypatch.setattr(module, "_flashinfer_prefill_topk_fn", lambda: None)
-    assert not bool((select(indexer, *inputs, max_row_keys=width) == -7).all())
+    assert not bool((select(indexer, *inputs, **known) == -7).all())
     assert len(calls) == 1
 
     # A short context is routed at any row count.
@@ -507,31 +511,26 @@ def test_select_prefill_tokens_flashinfer_route_gate(monkeypatch, dtype):
     select(indexer, *short_inputs, (seq_lens - 1).long(), seq_lens, max_row_keys=300)
     assert calls == [width, short_width]
 
-    # Several requests: routed when the longest one is known to bring 512 rows
-    # (the others have no cached prefix), not when it brings few of the rows or
-    # when another request's prefix hides how many it brings.
+    # A long context is routed on the host row count of its longest request,
+    # whatever the other requests of the batch bring; fp8 inputs need 1024 such
+    # rows instead of 512.
     config = (512, 2048, RATIO)
 
-    def gate(rows, num_keys, width):
+    def gate(rows, num_keys, width, longest_request_rows=None):
         q = torch.empty(rows, 4, 128, device="cuda", dtype=dtype)
         keys = torch.empty(num_keys, 1, 128, device="cuda", dtype=dtype)
-        return module._use_flashinfer_prefill_topk(q, keys, width, config=config)
+        return module._use_flashinfer_prefill_topk(
+            q, keys, width, longest_request_rows, config=config
+        )
 
-    # fp8 inputs need 1024 rows of the longest request instead of 512.
     fp8 = dtype == torch.float8_e4m3fn
-    assert gate(1500, 7650 + 225, 7650) != fp8  # 600 rows at 7650 blocks + 900 uncached
-    assert gate(1924, 7650 + 225, 7650)  # 1024 rows at 7650 blocks + 900 uncached
-    assert gate(600, 20000, 20000) != fp8 and gate(1024, 20000, 20000)
-    assert gate(24000, 6000, 2000)  # three uncached requests
-    assert not gate(2064, 7516 + 500, 7516)  # 64 long rows + 2000 uncached
-    assert not gate(1200, 7650 + 2150, 7650)  # second request has a prefix
-    assert gate(4000, 100000, 512)  # short contexts at any mix
-    # The host row count of the longest request replaces the bound.
-    q = torch.empty(1200, 4, 128, device="cuda", dtype=dtype)
-    keys = torch.empty(7650 + 2150, 1, 128, device="cuda", dtype=dtype)
-    assert module._use_flashinfer_prefill_topk(q, keys, 7650, 1024, config=config)
-    assert module._use_flashinfer_prefill_topk(q, keys, 7650, 600, config=config) != fp8
-    assert not module._use_flashinfer_prefill_topk(q, keys, 7650, 511, config=config)
+    assert gate(1200, 7650 + 2150, 7650, 1024)
+    assert gate(1200, 7650 + 2150, 7650, 600) != fp8
+    assert not gate(1200, 7650 + 2150, 7650, 511)
+    assert not gate(2064, 7516 + 500, 7516, 64)  # 64 long rows + 2000 uncached
+    # Without the count a long context is not routed, at any row count.
+    assert not gate(1924, 7650 + 225, 7650) and not gate(24000, 6000, 2000)
+    assert gate(4000, 100000, 512)  # short contexts need no count
     batch = SimpleNamespace(
         seq_lens_cpu=torch.tensor([30600, 8600]), extend_seq_lens_cpu=[600, 600]
     )
@@ -542,10 +541,34 @@ def test_select_prefill_tokens_flashinfer_route_gate(monkeypatch, dtype):
     # Any GPU other than SM107 keeps the in-tree path.
     monkeypatch.setattr(module, "_is_sm107", lambda device_index: False)
     assert not module._use_flashinfer_prefill_topk(
-        inputs[0], inputs[1], width, config=(512, 2048, RATIO)
+        inputs[0], inputs[1], width, rows, config=(512, 2048, RATIO)
     )
-    assert not bool((select(indexer, *inputs, max_row_keys=width) == -7).all())
+    assert not bool((select(indexer, *inputs, **known) == -7).all())
     assert calls == [width, short_width]
+
+
+def test_select_prefill_tokens_flashinfer_needs_longest_request_rows(monkeypatch):
+    """Without the longest request's row count a long-context call is served
+    in-tree: FlashInfer is not called and the route stays available."""
+    calls = []
+
+    def fake(*inputs, out, longest_request_rows=None):
+        calls.append(longest_request_rows)
+        if longest_request_rows is None:
+            raise NotImplementedError("longest_request_rows is required")
+        return out.fill_(-7)
+
+    module = _patch_flashinfer_route(monkeypatch, fake)
+    indexer = SimpleNamespace(token_topk=2048, compress_ratio=RATIO, block_topk=512)
+    inputs, width = _flashinfer_route_case(torch.device("cuda"))
+    select = QSAIndexer.select_prefill_tokens
+
+    selected = select(indexer, *inputs, max_row_keys=width)
+    assert not bool((selected == -7).any())
+    assert calls == [] and not module._flashinfer_prefill_topk_failed
+    rows = inputs[0].shape[0]
+    routed = select(indexer, *inputs, max_row_keys=width, longest_request_rows=rows)
+    assert calls == [rows] and bool((routed == -7).all())
 
 
 def test_select_prefill_tokens_flashinfer_failure_latches_off(monkeypatch):
@@ -563,7 +586,10 @@ def test_select_prefill_tokens_flashinfer_failure_latches_off(monkeypatch):
     inputs, width = _flashinfer_route_case(torch.device("cuda"))
     for _ in range(2):
         selected = QSAIndexer.select_prefill_tokens(
-            indexer, *inputs, max_row_keys=width
+            indexer,
+            *inputs,
+            max_row_keys=width,
+            longest_request_rows=inputs[0].shape[0],
         )
         assert not bool((selected == -7).any())
     assert len(calls) == 1 and module._flashinfer_prefill_topk_failed
@@ -598,10 +624,11 @@ def test_select_prefill_tokens_flashinfer_dispatches_on_sm107(monkeypatch, dtype
     inputs, width = _flashinfer_route_case(torch.device("cuda"), dtype)
     q, k, starts, ends = inputs[:4]
 
-    routed = QSAIndexer.select_prefill_tokens(indexer, *inputs, max_row_keys=width)
+    known = dict(max_row_keys=width, longest_request_rows=q.shape[0])
+    routed = QSAIndexer.select_prefill_tokens(indexer, *inputs, **known)
     assert calls == [1] and not qsa_indexer_module._flashinfer_prefill_topk_failed
     with envs.SGLANG_ENABLE_QSA_FLASHINFER_PREFILL_TOPK.override(False):
-        in_tree = QSAIndexer.select_prefill_tokens(indexer, *inputs, max_row_keys=width)
+        in_tree = QSAIndexer.select_prefill_tokens(indexer, *inputs, **known)
     assert calls == [1]
 
     scores = tilelang_qsa_mqa_prefill(q, k, starts, ends)
