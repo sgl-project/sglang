@@ -19,6 +19,7 @@ from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import (
@@ -266,6 +267,10 @@ class ErgoMoEFeedForward(nn.Module):
         # Per-expert norm precedes route reduction, so experts cannot shard across TP.
         if p.moe_tp_size != 1:
             raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
+        if p.dwdp_size > 1:
+            raise ValueError(
+                f"Ergo MoE does not support DWDP (got dwdp_size={p.dwdp_size})."
+            )
         h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
         self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
         self.allreduce_ep = p.moe_ep_size > 1 and get_moe_a2a_backend().is_none()
@@ -289,6 +294,11 @@ class ErgoMoEFeedForward(nn.Module):
                 f"(got attn_cp_size={p.attn_cp_size}, "
                 f"attn_tp_size={p.attn_tp_size}, attn_dp_size={p.attn_dp_size}, "
                 f"ep_size={p.moe_ep_size})."
+            )
+        if self.dp_allreduce_ep and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
+            raise ValueError(
+                "Ergo all-reduce EP with attention DP requires scheduler all-gather "
+                "metadata (SGLANG_SCHEDULER_SKIP_ALL_GATHER is unsupported)."
             )
         self.use_mega_moe = use_ergo_mega_moe()
         if self.use_mega_moe:

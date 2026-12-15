@@ -6,6 +6,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.configs.quant_utils import get_quantization_config
+from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.runtime_context import get_platform
 
@@ -123,6 +124,11 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             "Ergo with --quantization mxfp4 requires a Blackwell GPU "
             "or Hopper (SM90) with --moe-runner-backend marlin."
         )
+    if cfg.dwdp_size > 1:
+        raise ValueError(
+            "Ergo does not support DWDP (--dwdp-size > 1): DWDP skips the "
+            "cross-DP metadata exchange required by Ergo's token gather."
+        )
     a2a_backend = cfg.moe_a2a_backend or "none"
     a2a_explicit = server_args.moe_a2a_backend is not None
     if a2a_backend == "megamoe":
@@ -194,6 +200,17 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
                 "(default), megamoe, or none (all-reduce EP); "
                 f"got {a2a_backend!r}."
             )
+    resolved_a2a = overrides.get("moe_a2a_backend", a2a_backend)
+    if (
+        cfg.ep_size > 1
+        and cfg.attn_dp_size > 1
+        and resolved_a2a == "none"
+        and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+    ):
+        raise ValueError(
+            "Ergo all-reduce EP with attention DP requires scheduler all-gather "
+            "metadata (SGLANG_SCHEDULER_SKIP_ALL_GATHER is unsupported)."
+        )
     if not cfg._speculative_draft_quantization_explicitly_set:
         overrides["speculative_draft_model_quantization"] = None
     # Draft context-projection values exceed FP8 E4M3 range; keep draft KV in BF16.
