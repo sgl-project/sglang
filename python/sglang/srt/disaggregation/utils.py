@@ -1876,6 +1876,49 @@ def slice_dsa_tail_dst_ptrs_for_pp(
     )
 
 
+def dsa_tail_segments(
+    indices: Sequence[int], tail_size: int, side: str
+) -> List[Tuple[int, int]]:
+    """The live ``(slot offset, slot count)`` segments of a DSA tail payload
+    (`get_dsa_tail_state_indices`), in token order."""
+    segments = []
+    for seg in (1, 2):
+        off = int(indices[seg * 2 - 1])
+        n = int(indices[seg * 2])
+        if min(off, n) < 0:
+            raise ValueError(
+                f"DSA tail {side} offsets and lengths must be non-negative"
+            )
+        if off + n > tail_size:
+            raise ValueError(
+                f"DSA tail {side} segment {seg} exceeds ring size "
+                f"{tail_size}: ({off}, {n})"
+            )
+        if n:
+            segments.append((off, n))
+    return segments
+
+
+def dsa_tail_slot_rows(indices: Sequence[int]) -> Tuple[np.ndarray, int]:
+    """The ring slots a DSA tail payload's transfer copies, in token order, as
+    rows of ``row bytes // tail_size`` bytes: ``(slot rows, tail_size)``. An
+    empty payload copies nothing."""
+    if len(indices) == 0:
+        return np.empty((0,), dtype=np.int64), 1
+    if len(indices) != 6:
+        raise ValueError(f"DSA tail slot indices must be 6-tuples, got {indices}")
+    tail_size = int(indices[5])
+    if tail_size <= 0:
+        raise ValueError(f"DSA tail ring size must be positive, got {tail_size}")
+    base = int(indices[0]) * tail_size
+    slots = [
+        base + off + i
+        for off, n in dsa_tail_segments(indices, tail_size, "local")
+        for i in range(n)
+    ]
+    return np.asarray(slots, dtype=np.int64), tail_size
+
+
 def build_dsa_tail_transfer_blocks(
     src_ptrs: List[int],
     src_item_lens: List[int],
@@ -1914,26 +1957,8 @@ def build_dsa_tail_transfer_blocks(
             f"src={src_tail_size}, dst={dst_tail_size}"
         )
 
-    def parse_segments(indices: List[int], tail_size: int, side: str):
-        segments = []
-        for seg in (1, 2):
-            off = int(indices[seg * 2 - 1])
-            n = int(indices[seg * 2])
-            if min(off, n) < 0:
-                raise ValueError(
-                    f"DSA tail {side} offsets and lengths must be non-negative"
-                )
-            if off + n > tail_size:
-                raise ValueError(
-                    f"DSA tail {side} segment {seg} exceeds ring size "
-                    f"{tail_size}: ({off}, {n})"
-                )
-            if n:
-                segments.append((off, n))
-        return segments
-
-    src_segments = parse_segments(src_indices, src_tail_size, "source")
-    dst_segments = parse_segments(dst_indices, dst_tail_size, "destination")
+    src_segments = dsa_tail_segments(src_indices, src_tail_size, "source")
+    dst_segments = dsa_tail_segments(dst_indices, dst_tail_size, "destination")
     src_count = sum(n for _, n in src_segments)
     dst_count = sum(n for _, n in dst_segments)
     if src_count != dst_count:

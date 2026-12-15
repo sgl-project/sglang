@@ -33,6 +33,9 @@ Choose it for interactive exploration and continuous control, not one-shot cinem
 
 <a id="2-deployment" />
 
+The registry also recognizes `IPostYellow/lingbot-world-fast-diffusers`.
+The commands below use `robbyant/lingbot-world-fast-diffusers`.
+
 ## 3. Deployment
 
 ```bash Command

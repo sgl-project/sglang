@@ -28,7 +28,7 @@ image decoder. Its native pipeline accepts natural-language prompts and structur
 layout descriptions through the same Images API. Structured prompts are passed
 to the text encoder as text, not interpreted as a separate rendering language.
 
-Choose Base for reproducing the reference comparison. The SFT identifier resolves
+Choose Base for reproducing the reference comparison. `OpenMOSS-Team/MOSS-Image-SFT` resolves
 to the same pipeline family, but its checkpoint has not been validated here.
 Generation is supported; image editing is not implemented. Keep the scheduler,
 guidance recipe, attention backend, and precision fixed when comparing outputs.

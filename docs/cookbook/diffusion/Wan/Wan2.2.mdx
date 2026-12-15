@@ -36,6 +36,15 @@ for image-to-video generation. Use `Wan-AI/Wan2.2-I2V-A14B-Diffusers` when I2V
 quality is the priority.
 </Warning>
 
+The registry also recognizes these variants. Check their requirements before
+reusing a deployment command for the standard checkpoints.
+
+| Variant | Checkpoint IDs |
+| --- | --- |
+| FastWan | `FastVideo/FastWan2.2-TI2V-5B-Diffusers`<br/>`FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers` |
+| TurboWan | `IPostYellow/TurboWan2.2-I2V-A14B-Diffusers` |
+| NVFP4 | `nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4` |
+
 ## 3. Model Deployment
 
 This section provides deployment configurations optimized for different hardware platforms and use cases.
