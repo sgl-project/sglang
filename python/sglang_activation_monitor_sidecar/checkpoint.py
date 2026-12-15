@@ -38,12 +38,9 @@ class OutputSpec(BaseOutputSpec, forbid_unknown_fields=True):
     pass
 
 
-def _validate_specs(config):
-    if len(config.tap_ids) != 1 or not config.tap_ids[0]:
+def _validate_tap(tap_ids):
+    if len(tap_ids) != 1 or not tap_ids[0]:
         raise ValueError("Sidecar probes require one nonempty activation tap")
-    validate_monitor_specs(config.tap_ids, config.outputs)
-    if Path(config.weights).is_absolute():
-        raise ValueError("Probe weights must be relative to the checkpoint")
 
 
 class MLPCheckpoint(BaseMLPCheckpoint):
@@ -52,7 +49,7 @@ class MLPCheckpoint(BaseMLPCheckpoint):
     outputs: tuple[OutputSpec, ...]
 
     def __post_init__(self):
-        _validate_specs(self)
+        _validate_tap(self.tap_ids)
         super().__post_init__()
 
     def tensor_shapes(self):
@@ -65,7 +62,7 @@ class CovarianceCheckpoint(BaseCovarianceCheckpoint):
     outputs: tuple[OutputSpec, ...]
 
     def __post_init__(self):
-        _validate_specs(self)
+        _validate_tap(self.tap_ids)
         super().__post_init__()
 
     def tensor_shapes(self):
@@ -95,7 +92,10 @@ class ProbeCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
     query_scale_exponent: float = 0.1
 
     def __post_init__(self):
-        _validate_specs(self)
+        _validate_tap(self.tap_ids)
+        validate_monitor_specs(self.tap_ids, self.outputs)
+        if Path(self.weights).is_absolute():
+            raise ValueError("Probe weights must be relative to the checkpoint")
         if min(self.hidden_size, self.feature_size, self.memory_size) <= 0:
             raise ValueError("Probe dimensions must be positive")
         if not math.isfinite(self.rms_epsilon) or self.rms_epsilon <= 0:

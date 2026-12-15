@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
 from sglang_activation_monitor_sidecar.checkpoint import (
+    CovarianceCheckpoint,
     MLPCheckpoint,
     ProbeCheckpoint,
     load_checkpoint,
@@ -65,15 +66,42 @@ def make_checkpoint(
 
 
 def make_mlp_checkpoint(path, dtype="float32", normalization=True, hidden_size=5):
+    return _make_projection_checkpoint(
+        path,
+        MLPCheckpoint,
+        dtype,
+        normalization,
+        hidden_size,
+        architecture="mlp",
+        feature_size=4,
+    )
+
+
+def make_covariance_checkpoint(
+    path, dtype="float32", normalization=True, hidden_size=7, rank=4
+):
+    return _make_projection_checkpoint(
+        path,
+        CovarianceCheckpoint,
+        dtype,
+        normalization,
+        hidden_size,
+        architecture="covariance",
+        rank=rank,
+    )
+
+
+def _make_projection_checkpoint(
+    path, schema_type, dtype, normalization, hidden_size, **fields
+):
     config = {
         "format_version": 1,
-        "architecture": "mlp",
+        **fields,
         "base_model": {"id": None, "revision": None},
         "weights": "model.safetensors",
         "tap_ids": ["layer.1.input"],
         "outputs": [{"name": name, "score_type": "logit"} for name in ("a", "b")],
         "hidden_size": hidden_size,
-        "feature_size": 4,
         "compute_dtype": dtype,
         "normalization": {
             "type": "rms_norm",
@@ -84,7 +112,7 @@ def make_mlp_checkpoint(path, dtype="float32", normalization=True, hidden_size=5
         if normalization
         else None,
     }
-    schema = msgspec.convert(config, type=MLPCheckpoint)
+    schema = msgspec.convert(config, type=schema_type)
     generator = torch.Generator().manual_seed(43)
     weights = {
         name: torch.randn(shape, generator=generator) * 0.3

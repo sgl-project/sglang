@@ -12,8 +12,12 @@ from sglang_activation_monitor_sidecar.features import FeatureProjector
 from sglang_activation_monitor_sidecar.scorers import ScoreResult, build_scorer
 from sglang_activation_monitor_sidecar.service import Sidecar
 from sglang_activation_monitor_sidecar.store import PrefixStore
-from test_covariance import make_covariance_checkpoint, score_in_calls
-from test_features import make_checkpoint, make_mlp_checkpoint
+from test_covariance import score_in_calls
+from test_features import (
+    make_checkpoint,
+    make_covariance_checkpoint,
+    make_mlp_checkpoint,
+)
 
 from sglang.srt.activation_monitors.base import MonitorAllocation, TapSpec
 from sglang.srt.activation_monitors.sidecar_binding import SidecarBinding
@@ -27,7 +31,7 @@ register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 class TestSidecarCuda(unittest.TestCase):
     def test_concat_projection_cuda_graph_replay(self):
         for checkpoint, streams, dtype in product(
-            (make_checkpoint, make_mlp_checkpoint),
+            (make_checkpoint, make_mlp_checkpoint, make_covariance_checkpoint),
             (1, 2, 3, 5),
             ("float32", "bfloat16"),
         ):
@@ -185,7 +189,7 @@ class TestSidecarCuda(unittest.TestCase):
         it must accept its own features and restored history."""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
-            make_covariance_checkpoint(path, hidden_size=7, rank=4)
+            make_covariance_checkpoint(path, normalization=False)
             hidden = torch.sin(torch.arange(33 * 7, dtype=torch.float32).reshape(33, 7))
             expected = build_scorer(path).score(hidden).scores
             gpu = build_scorer(path, "cuda")
