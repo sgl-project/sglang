@@ -1,5 +1,6 @@
 """CPU coverage for the SHM wire format, ring credits and transport contract."""
 
+import errno
 import os
 import sys
 import threading
@@ -100,6 +101,49 @@ def test_duplicate_and_expired_tickets(area):
         pytest.fail("duplicate read")
     with pytest.raises(InterruptedError):
         area.acquire(1, lambda: True)
+
+
+def test_bind_before_fallocate_and_pin(monkeypatch):
+    monkeypatch.setattr(ring, "SLOT_BYTES", 4096)
+    calls = []
+    allocate = os.posix_fallocate
+
+    def reserve(fd, offset, size):
+        assert os.fstat(fd).st_size == size
+        calls.append("allocate")
+        allocate(fd, offset, size)
+
+    monkeypatch.setattr(ring, "_bind_local", lambda *args: calls.append("bind"))
+    monkeypatch.setattr(ring.os, "posix_fallocate", reserve)
+    cuda = Mock()
+    cuda.cudaHostRegister.side_effect = lambda *args: calls.append("pin")
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: cuda)
+    monkeypatch.setattr(torch.cuda, "check_error", Mock())
+    owner = ring.Ring(0)
+    try:
+        peer = ring.Ring(0, owner.name)
+        peer.close()
+        assert calls == ["bind", "allocate", "pin", "pin"]
+    finally:
+        owner.close()
+
+
+def test_fallocate_failure_unlinks_before_pin(monkeypatch):
+    name = os.urandom(16).hex()
+    monkeypatch.setattr(ring.secrets, "token_hex", lambda n: name)
+    monkeypatch.setattr(ring, "_bind_local", Mock())
+    reserve = Mock(side_effect=OSError(errno.ENOSPC, "SHM full"))
+    monkeypatch.setattr(ring.os, "posix_fallocate", reserve)
+    cuda = Mock()
+    monkeypatch.setattr(torch.cuda, "cudart", cuda)
+    with pytest.raises(OSError) as failure:
+        ring.Ring(0)
+    assert failure.value.errno == errno.ENOSPC
+    cuda.assert_not_called()
+    assert not (Path("/dev/shm") / f"sglang-pd-{name}").exists()
+    with pytest.raises(OSError) as closed:
+        os.fstat(reserve.call_args.args[0])
+    assert closed.value.errno == errno.EBADF
 
 
 def test_failed_pin_unwinds_creator_and_peer(area, monkeypatch):
