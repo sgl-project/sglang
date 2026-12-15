@@ -107,7 +107,7 @@ from sglang.srt.mem_cache.qsa_kv_pool import (
     QSATokenToKVPool,
 )
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.speculative.eagle_disaggregation import (
     build_eagle_disagg_draft_input,
@@ -986,24 +986,10 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertEqual(info["header_vers"], [0])
         self.assertEqual(info["transport_vers"], [[0, 0]])
 
-        reg_mgr = object.__new__(CommonKVManager)
-        reg_mgr.dist_init_addr = None
-        reg_mgr.bootstrap_host = "127.0.0.1"
-        reg_mgr.bootstrap_port = 8998
-        reg_mgr.attn_tp_size = reg_mgr.attn_cp_size = reg_mgr.attn_dp_size = 1
-        reg_mgr.attn_tp_rank = reg_mgr.attn_cp_rank = reg_mgr.attn_dp_rank = 0
-        reg_mgr.pp_size = reg_mgr.system_dp_size = 1
-        reg_mgr.pp_rank = reg_mgr.system_dp_rank = 0
-        reg_mgr.local_ip = "127.0.0.1"
-        reg_mgr.rank_port = 1000
-        reg_mgr.kv_cache_dtype_str = "bfloat16"
-        reg_mgr.kv_layout = None
-        reg_mgr.dsv41_spec_layout = None
-        reg_mgr.spec_kv_layout = None
-        reg_mgr.kv_args = SimpleNamespace(
-            page_size=4,
+        reg_mgr = _construct_common_kv_manager(
+            self,
+            mode=DisaggregationMode.PREFILL,
             aux_item_lens=[8, 64, 128, 64, 64],
-            state_types=None,
         )
         for exchange, checksum, expected_aux in (
             (False, False, [8, 64, 128, 64, 64]),
@@ -1031,21 +1017,11 @@ class TestDisaggregationWire(unittest.TestCase):
             decode_exchange=True,
             decode_checksum=False,
         ):
-            mgr = object.__new__(CommonKVManager)
-            mgr.exchange_aux_item_lens = decode_exchange
-            mgr.customized_info_enabled = False
-            mgr.kv_args = SimpleNamespace(aux_item_lens=decode_aux)
-            mgr.request_status = {}
-            mgr.failure_records = {}
-            mgr.failure_lock = threading.Lock()
-            mgr.deferred_bootstrap = None
-            mgr._deferred_ack_targets = {}
-            mgr._deferred_ack_poisoned_rooms = set()
-            mgr._staging_outstanding = {}
-            mgr.required_prefill_response_num_table = {}
-            mgr.addr_to_rooms_tracker = defaultdict(set)
-            mgr.prefill_response_tracker = defaultdict(set)
-            mgr.enable_staging = False
+            mgr = _construct_common_kv_manager(
+                self,
+                aux_item_lens=decode_aux,
+                exchange_aux_item_lens=decode_exchange,
+            )
             mgr.prefill_info_table = {
                 "prefill:8998": PrefillServerInfo(
                     attn_tp_size=1,
@@ -4696,6 +4672,76 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
             self.assertEqual(pool.get_kv_layer_ids(), [])
 
 
+def _construct_common_kv_manager(
+    test_case,
+    *,
+    manager_cls=CommonKVManager,
+    mode=DisaggregationMode.DECODE,
+    aux_item_lens=(),
+    aux_data_ptrs=(),
+    page_size=4,
+    exchange_aux_item_lens=None,
+    transfer_backend="mooncake",
+):
+    kv_args = SimpleNamespace(
+        kv_cache_dtype_str="bfloat16",
+        kv_layout=None,
+        kv_item_lens=[],
+        state_item_lens=[],
+        state_types=[],
+        system_dp_rank=0,
+        pp_rank=0,
+        page_size=page_size,
+        aux_data_ptrs=list(aux_data_ptrs),
+        aux_item_lens=list(aux_item_lens),
+    )
+
+    class _TestManager(manager_cls):
+        def __init__(self, args, disaggregation_mode, server_args):
+            CommonKVManager.__init__(self, args, disaggregation_mode, server_args)
+
+    with (
+        get_context().override_server_args(
+            host="127.0.0.1",
+            disaggregation_bootstrap_port=8998,
+            disaggregation_transfer_backend=transfer_backend,
+            disaggregation_decode_allocation_policy="early",
+            speculative_algorithm=None,
+            enable_kv_cache_sharding=False,
+        ),
+        get_parallel().override(
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+            attn_dcp_size=1,
+            attn_dcp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            dp_size=1,
+            pp_size=1,
+            pp_group=None,
+            dist_init_addr=None,
+            enable_kv_cache_sharding=False,
+            enable_cp_tp_group_sharing=False,
+        ),
+        patch(
+            "sglang.srt.disaggregation.common.conn.get_local_ip_auto",
+            return_value="127.0.0.1",
+        ),
+        patch(
+            "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+            return_value=(1000, Mock()),
+        ),
+        patch.object(CommonKVManager, "register_to_bootstrap"),
+    ):
+        mgr = _TestManager(kv_args, mode, SimpleNamespace())
+    test_case.addCleanup(mgr._zmq_ctx.destroy, linger=0)
+    if exchange_aux_item_lens is not None:
+        mgr.exchange_aux_item_lens = exchange_aux_item_lens
+    return mgr
+
+
 class TestTcpDroppedAuxRow(CustomTestCase):
     def test_mori(self):
         stub = mori_stub()
@@ -4708,20 +4754,26 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         def deliver(manager, frames):
             manager._on_decode_inbound(mori_legacy.parse_aux_data(frames))
 
-        self.check_room_lifecycle(MoriKVManager, MoriKVReceiver, deliver)
+        self.check_room_lifecycle(MoriKVManager, MoriKVReceiver, deliver, "mori")
 
     def test_mooncake(self):
         def deliver(manager, frames):
             manager._on_decode_inbound(mooncake_legacy.parse_aux_data(frames))
 
-        self.check_room_lifecycle(MooncakeKVManager, MooncakeKVReceiver, deliver)
+        self.check_room_lifecycle(
+            MooncakeKVManager, MooncakeKVReceiver, deliver, "mooncake"
+        )
 
-    def check_room_lifecycle(self, manager_type, receiver_type, deliver):
+    def check_room_lifecycle(
+        self, manager_type, receiver_type, deliver, transfer_backend
+    ):
         rows, markers = (ctypes.c_uint64 * 3)(), (ctypes.c_uint64 * 3)()
-        manager = manager_type.__new__(manager_type)
-        manager.kv_args = SimpleNamespace(
+        manager = _construct_common_kv_manager(
+            self,
+            manager_cls=manager_type,
             aux_data_ptrs=[ctypes.addressof(rows), ctypes.addressof(markers)],
             aux_item_lens=[8, 8],
+            transfer_backend=transfer_backend,
         )
         manager.request_status = {
             0: KVPoll.Success,
@@ -4730,18 +4782,6 @@ class TestTcpDroppedAuxRow(CustomTestCase):
             15: KVPoll.Success,
             17: KVPoll.Success,
         }
-        manager.failure_records = {}
-        manager.failure_lock = threading.Lock()
-        manager._status_lock = threading.Lock()
-        manager.deferred_bootstrap = None
-
-        manager.addr_to_rooms_tracker = defaultdict(set)
-        manager.required_prefill_response_num_table = {}
-        manager.prefill_response_tracker = {}
-        manager._deferred_ack_targets = {}
-        manager._deferred_ack_poisoned_rooms = set()
-        manager._staging_outstanding = {}
-        manager._staging_lock = threading.Lock()
         receiver = receiver_type(manager, "prefill:8998", 0)
         other = receiver_type(manager, "prefill:8998", 13)
         marker_receiver = receiver_type(manager, "prefill:8998", 15)
