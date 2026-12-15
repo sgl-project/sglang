@@ -392,11 +392,11 @@ class TestUnifiedPPSyncBatching(CustomTestCase):
         # means it issues no collective, which the asserts below pin.
         cache.prefetch_stop_policy = "timeout"
         cache.ongoing_prefetch = {}
-        cache.queued_backups = {}
         cache.enable_storage_metrics = False
         cache.storage_metrics_collector = None
         cache.buffer_pipeline = None
         cache.linker = None
+        cache.queued_backups = {}
         cache._all_reduce = MagicMock()
         cache.writing_check = MagicMock()
         cache.loading_check = MagicMock()
