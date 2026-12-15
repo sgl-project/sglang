@@ -204,8 +204,6 @@ class TestQwenVLCpuFallback(CustomTestCase):
         self.addCleanup(gc.enable)
         vr = self._make_cuda_vr(device="cpu")
         backend = TorchCodecBackend.__new__(TorchCodecBackend)
-        backend._source = b"fake-video-bytes"
-        backend._tc_kwargs = {"dimension_order": "NHWC"}
         refs = {}
 
         class _Frame:
@@ -213,9 +211,6 @@ class TestQwenVLCpuFallback(CustomTestCase):
                 self.index = index
 
         class _FakeDecoder:
-            def __init__(self, *args, **kwargs):
-                pass
-
             def get_frames_at(self, chunk):
                 frames = []
                 for index in chunk:
@@ -236,7 +231,7 @@ class TestQwenVLCpuFallback(CustomTestCase):
 
         with (
             patch.object(VideoDecoderWrapper, "decodes_on_cuda", True),
-            patch.object(video_decoder, "VideoDecoder", _FakeDecoder, create=True),
+            patch.object(backend, "_open", _FakeDecoder),
             # A MagicMock would record the failed exception in its call args
             # and pin the very references this test asserts are released.
             patch(
