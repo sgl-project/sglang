@@ -4,9 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import orjson
+import meteorjson
 import pytest
-from fastapi.responses import ORJSONResponse
 from openai.types.responses import (
     ResponseOutputMessage,
     ResponseOutputText,
@@ -57,10 +56,28 @@ from sglang.srt.runtime_context import (
     reset_context,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_override
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+
+class RequestChatTemplateTrustTestCase(CustomTestCase):
+    def test_request_chat_template_needs_trust(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        request = ResponsesRequest(
+            model="x",
+            input="hi",
+            store=False,
+            chat_template_kwargs={"chat_template": "{{ messages }}"},
+        )
+        response = asyncio.run(make_serving().create_responses(request))
+        self.assertEqual(response.status_code, 400)
+        error = meteorjson.loads(response.body)["error"]
+        self.assertIn("--trust-request-chat-template", error["message"])
+        self.assertEqual(error["param"], "chat_template_kwargs")
 
 
 class InputMessageConstructionTestCase(CustomTestCase):
@@ -107,7 +124,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
                     response = asyncio.run(serving.create_responses(request))
                     self.assertIsInstance(response, ORJSONResponse)
                     self.assertEqual(response.status_code, 400)
-                    error = orjson.loads(response.body)["error"]
+                    error = meteorjson.loads(response.body)["error"]
                     self.assertEqual(error["type"], "invalid_request_error")
                     self.assertEqual(error["param"], "input")
                     self.assertEqual(
@@ -835,7 +852,7 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
                     ["reasoning", "function_call"],
                 )
                 call = response["output"][1]
-                self.assertEqual(orjson.loads(call["arguments"]), {"city": "Paris"})
+                self.assertEqual(meteorjson.loads(call["arguments"]), {"city": "Paris"})
 
     def test_automatic_call_needs_a_grammar_from_the_message_start(self):
         """A single automatic call must not go unenforced when output may skip the
@@ -936,7 +953,7 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
         call instead of the answer stays a call."""
         reasoning = "<think>Check the forecast.</think>"
         markup = self._CALL.removeprefix(reasoning)
-        payload = orjson.dumps({"note": markup}).decode()
+        payload = meteorjson.dumps({"note": markup}).decode()
         call = self._output(self._CALL, matched=7)
         text_answer = "A call looks like " + markup.removesuffix("</call>") + "."
         for answer, response_format, reasoning_parsers in (
@@ -1429,7 +1446,7 @@ async def create_response_result(serving, request):
 
 def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, status=400):
     assert response.status_code == status
-    assert orjson.loads(response.body) == {
+    assert meteorjson.loads(response.body) == {
         "error": {
             "message": message,
             "type": "invalid_request_error",
