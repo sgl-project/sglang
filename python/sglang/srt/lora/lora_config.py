@@ -150,7 +150,10 @@ def resolve_regex_target_modules(pattern: str, base_model) -> set[str]:
         unwrapped = unwrap_lora_layer(module)
         if isinstance(unwrapped, FusedMoE):
             for proj in ("gate_proj", "up_proj", "down_proj", "gate_up_proj"):
-                if _matches(f"{name}.0.{proj}") or _matches(f"{name}.{proj}"):
+                if _matches(f"{name}.{proj}") or any(
+                    _matches(f"{name}.{expert_id}.{proj}")
+                    for expert_id in range(unwrapped.num_experts)
+                ):
                     matched_raw.add(proj)
             continue
         if not isinstance(unwrapped, LinearBase):
