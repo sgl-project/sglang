@@ -1,19 +1,20 @@
 ---
 title: SGLang Diffusion
-description: Accelerated image, video, audio, and action generation.
+description: Accelerated image, video, audio, 3D, and action generation.
 ---
 
 import { DiffusionLogo } from '/src/snippets/diffusion/logo.jsx';
 
 <DiffusionLogo />
 
-SGLang Diffusion is SGLang's built-in inference engine for image, video, audio, and action generation. It ships in the same [repository](https://github.com/sgl-project/sglang) and `sglang` Python package, using the shared `sglang generate` and `sglang serve` commands.
+SGLang Diffusion is SGLang's built-in inference engine for image, video, audio, 3D, and action generation. It ships in the same [repository](https://github.com/sgl-project/sglang) and `sglang` Python package, using the shared `sglang generate` and `sglang serve` commands.
 
-It provides native SGLang pipelines, diffusers backend support, a server with OpenAI-compatible media APIs and SGLang action APIs, and an optimized kernel stack built on both precompiled `sgl-kernel` operators and JIT kernels for key inference paths.
+Find your model in the [Diffusion Cookbook](/cookbook/diffusion/intro) for
+checkpoint IDs, hardware-specific commands, and request examples.
 
 ## Key Features
 
-- Broad model support across media generation and robot action policies, including Wan, Hunyuan, Qwen-Image, FLUX, Z-Image, GLM-Image, Cosmos3, Pi0.5, and Praxis-1
+- Native SGLang pipelines and a Diffusers backend
 - Fast inference with `sgl-kernel`, JIT kernels, scheduler improvements, and caching acceleration
 - Multiple interfaces: `sglang generate`, `sglang serve`, OpenAI-compatible media APIs, and action HTTP/WebSocket APIs
 - Multi-platform support for NVIDIA, AMD, Intel XPU, Ascend, Apple Silicon, and Moore Threads
@@ -39,11 +40,11 @@ sglang serve --model-path Qwen/Qwen-Image --host 0.0.0.0 --port 30000
 ## Start Here
 
 - [Installation](/docs/sglang-diffusion/installation): install SGLang Diffusion and platform dependencies
-- [Supported Models](/docs/sglang-diffusion/compatibility_matrix): browse supported model families, tasks, and public checkpoints
 - [CLI](/docs/sglang-diffusion/api/cli): run one-off generation jobs or launch a persistent server
 - [OpenAI-Compatible API](/docs/sglang-diffusion/api/openai_api): send image and video requests to the HTTP server
+- [Mesh generation](/docs/sglang-diffusion/api/openai_api#mesh-generation-sglang-extension): generate 3D assets from images
 - [Action Generation API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension): generate robot action chunks and discover policy metadata
-- [VLA Cookbook](/cookbook/vla/intro): deploy action policies with model-specific observation schemas and control-loop settings
+- [Action policies in the Cookbook](/cookbook/browse/by-modality#action): deploy action policies with model-specific observation schemas and control-loop settings
 - [ComfyUI plugin](/docs/sglang-diffusion/comfyui): use SGLang from ComfyUI in server mode or as a per-step DiT backend
 - [Performance Overview](/docs/sglang-diffusion/performance-optimization): choose speed, memory, parallelism, caching, and quality-tradeoff levers
 - [Caching Acceleration](/docs/sglang-diffusion/caching-acceleration): use Cache-DiT, TeaCache, or Spectrum to reduce denoising cost
@@ -54,10 +55,13 @@ sglang serve --model-path Qwen/Qwen-Image --host 0.0.0.0 --port 30000
 ## Additional Documentation
 
 - [Post-Processing](/docs/sglang-diffusion/api/post_processing): frame interpolation and upscaling
-- [Models with AR Stage](/docs/sglang-diffusion/models_with_ar): run hybrid diffusion pipelines like GLM-Image with a separate AR encoder server
-- [Models with Prompt Enhancement](/docs/sglang-diffusion/models_with_pe): run ERNIE-Image with either built-in PE or a separate PE server
+- [Autoregressive stages](/docs/sglang-diffusion/models_with_ar): choose an in-process or external AR encoder for GLM-Image
+- [Prompt enhancement](/docs/sglang-diffusion/models_with_pe): connect a prompt rewriter or use the enhancer bundled with ERNIE-Image
+- [Disaggregated serving](/docs/sglang-diffusion/disaggregation): deploy encoders, denoisers, and decoders separately
+- [Production metrics](/docs/sglang-diffusion/production_metrics): monitor requests and stage latency
 - [Deployment and Performance Modes](/docs/sglang-diffusion/deployment_cookbook): choose `--performance-mode`, offload, FSDP, CFG parallelism, SP, and TP
 - [Attention Backends](/docs/sglang-diffusion/attention_backends): choose the best backend for your model and hardware
+- [Parallelism overview](/docs/sglang-diffusion/parallelism): choose how to distribute a model and its workload across GPUs
 - [Sequence Parallelism](/docs/sglang-diffusion/ring_sp_performance): configure SP, Ulysses, and ring-based splitting for long sequences
 - [Encoder Parallelism](/docs/sglang-diffusion/encoder_parallel): fold, data-parallel, or replicate the text/image encoders across idle GPUs
 - [Inference Batching](/docs/sglang-diffusion/dynamic_batching): batch compatible native diffusion requests during serving
