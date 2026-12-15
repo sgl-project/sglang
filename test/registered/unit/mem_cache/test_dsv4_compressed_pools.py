@@ -610,10 +610,9 @@ class TestV41KVPoolLayouts(CustomTestCase):
     def test_existing_device_prefix_len_probes_full_device_tree(self):
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
-        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-        cache.disable = False
-        cache.tree_core = MagicMock(is_eagle=False)
+        cache = SimpleNamespace(disable=False, tree_core=MagicMock(is_eagle=False))
         cache.tree_core.match_full_device_prefix.return_value = (256, 1, 256)
+        probe = UnifiedRadixCache.existing_device_prefix_len
         req = SimpleNamespace(
             full_untruncated_fill_ids=list(range(300)),
             extra_key=None,
@@ -622,12 +621,12 @@ class TestV41KVPoolLayouts(CustomTestCase):
             media_prefix_identity=None,
             cache_key_token_ids=lambda ids: ids,
         )
-        self.assertEqual(cache.existing_device_prefix_len(req, 256), 256)
+        self.assertEqual(probe(cache, req, 256), 256)
         (key,) = cache.tree_core.match_full_device_prefix.call_args.args
         self.assertEqual(len(key), 256)
-        self.assertEqual(cache.existing_device_prefix_len(req, 0), 0)
+        self.assertEqual(probe(cache, req, 0), 0)
         cache.disable = True
-        self.assertEqual(cache.existing_device_prefix_len(req, 256), 0)
+        self.assertEqual(probe(cache, req, 256), 0)
 
     def test_host_tier_without_late_rows_sets_the_checkpoint_holdback(self):
         from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
