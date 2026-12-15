@@ -191,6 +191,7 @@ impl CoreHandle {
         &self,
         torch_empty_cache: bool,
     ) -> Result<(), CoreError> {
+        self.refuse_continue_during_checkpoint().await?;
         self.inner.frontend.set_paused(false);
         self.ack("continue-generation", &|| {
             ControlRequest::ContinueGenerationReqInput(ContinueGenerationReqInput::new(

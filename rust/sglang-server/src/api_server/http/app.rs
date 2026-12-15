@@ -10,13 +10,15 @@ use axum::Router;
 use super::generate_body_hook::GenerateBodyHook;
 use super::generate_hook::GenerateHook;
 use super::{
-    anthropic, auth, connections, corpus, hicache, info, loads, metrics, native_api, ollama,
-    openai, parsers, pre_generate, request_decompression, responses, weights, wrappers,
+    anthropic, auth, checkpoint, connections, corpus, hicache, info, loads, metrics, native_api,
+    ollama, openai, parsers, pre_generate, request_decompression, responses, weights, wrappers,
 };
 use crate::HttpLayer;
 use crate::api_server::core::{DrainEnd, FLUSH_INTERVAL};
 use crate::api_server::disaggregation::bootstrap as pd_bootstrap;
-use crate::api_server::handlers::{CoreHandle, HiCacheManager, VlmWarmup, VlmWarmupPrompt};
+use crate::api_server::handlers::{
+    CheckpointState, CoreHandle, HiCacheManager, VlmWarmup, VlmWarmupPrompt,
+};
 use crate::api_server::log;
 use crate::message::config::ServerArgs;
 use crate::message::multimodal::MmItem;
@@ -56,6 +58,10 @@ pub(super) struct AppState {
 /// every later full collection. Python runs `--warmups` before its startup
 /// warmup, so this waits for them first (see
 /// [`CoreHandle::custom_warmups_finished`]); its timeout starts after them.
+///
+/// With `--checkpoint-prepare-on-startup`, the server prepares for a process
+/// checkpoint after the warmup and before health answers 200, so no client
+/// request starts in between. A refused or failed prepare fails the startup.
 async fn startup_warmup(
     core: CoreHandle,
     server_args: Arc<ServerArgs>,
@@ -65,41 +71,59 @@ async fn startup_warmup(
 ) {
     core.custom_warmups_finished().await;
     if !core.is_ready() {
-        // A warmup prompt the chat template cannot render fails the startup,
-        // P/D included: the server is misconfigured.
-        let error = match vlm.transpose() {
-            Err(e) => Some(e),
-            Ok(vlm) => match tokio::time::timeout(
-                timeout,
-                core.warm_up(server_args.skip_tokenizer_init, vlm),
-            )
-            .await
-            {
-                Ok(Ok(())) => {
-                    core.mark_ready();
-                    tracing::info!("The server is fired up and ready to roll!");
-                    None
-                }
-                Ok(Err(e)) if server_args.is_disaggregation() => {
-                    tracing::info!(
-                        "Disaggregation warmup failed (mode={:?}), error: {e}",
-                        server_args.disaggregation_mode
-                    );
-                    core.mark_ready();
-                    None
-                }
-                Ok(Err(e)) => Some(e.to_string()),
-                Err(_) => Some(format!("timed out after {timeout:?}")),
-            },
-        };
-        if let Some(error) = error {
+        let mut result = warm_up(&core, &server_args, vlm, timeout).await;
+        if result.is_ok() && server_args.checkpoint_prepare_on_startup {
+            result = prepare_checkpoint(&core).await;
+        }
+        if let Err(error) = result {
             tracing::error!("Initialization failed. warmup error: {error}");
             let _ = startup_failure.try_send(format!("startup warmup failed: {error}"));
             return;
         }
+        core.mark_ready();
     }
     if let Err(e) = core.freeze_gc(server_args.gc_threshold.clone()).await {
         tracing::error!(error = %e, "post-warmup freeze_gc failed");
+    }
+}
+
+async fn warm_up(
+    core: &CoreHandle,
+    server_args: &ServerArgs,
+    vlm: Option<Result<VlmWarmup, String>>,
+    timeout: Duration,
+) -> Result<(), String> {
+    if server_args.skip_server_warmup {
+        return Ok(());
+    }
+    // A warmup prompt the chat template cannot render fails the startup,
+    // P/D included: the server is misconfigured.
+    let vlm = vlm.transpose()?;
+    match tokio::time::timeout(timeout, core.warm_up(server_args.skip_tokenizer_init, vlm)).await {
+        Ok(Ok(())) => {
+            tracing::info!("The server is fired up and ready to roll!");
+            Ok(())
+        }
+        Ok(Err(e)) if server_args.is_disaggregation() => {
+            tracing::info!(
+                "Disaggregation warmup failed (mode={:?}), error: {e}",
+                server_args.disaggregation_mode
+            );
+            Ok(())
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("timed out after {timeout:?}")),
+    }
+}
+
+async fn prepare_checkpoint(core: &CoreHandle) -> Result<(), String> {
+    match core.checkpoint_prepare("abort").await {
+        Ok(out) if out.success && out.state != CheckpointState::Failed => Ok(()),
+        Ok(out) => Err(format!(
+            "checkpoint prepare on startup failed: {}",
+            out.message
+        )),
+        Err(e) => Err(format!("checkpoint prepare on startup failed: {e}")),
     }
 }
 
@@ -207,6 +231,7 @@ pub async fn serve(
     // Each endpoint module registers its own routes and merges here.
     let mut router = Router::new()
         .merge(info::routes())
+        .merge(checkpoint::routes())
         .merge(weights::routes())
         .merge(parsers::routes())
         .merge(corpus::routes())
@@ -484,6 +509,95 @@ mod tests {
             assert!(core.is_ready(), "{case}");
             assert!(intake_rx.is_empty(), "{case}: froze GC more than once");
             assert!(failure_rx.is_empty(), "{case}: reported a failure");
+        }
+    }
+
+    /// With `--checkpoint-prepare-on-startup` health stays 503 until the
+    /// schedulers accept the prepare, and a refused prepare fails the startup.
+    #[tokio::test]
+    async fn startup_prepares_for_a_checkpoint_before_ready() {
+        for refused in [false, true] {
+            let server_args = Arc::new(ServerArgs {
+                skip_server_warmup: true,
+                checkpoint_prepare_on_startup: true,
+                ..Default::default()
+            });
+            let (intake_tx, intake_rx) = flume::unbounded();
+            let core = CoreHandle::new(
+                intake_tx,
+                flume::unbounded().0,
+                CoreConfig {
+                    response_capacity: 8,
+                    response_activity: Default::default(),
+                    thread_panics: Default::default(),
+                    startup_ready: false,
+                    is_disaggregation: false,
+                    mm_limits: Vec::new(),
+                    multimodal: false,
+                    metadata: CoreMetadata::from(server_args.as_ref()),
+                    metrics: None,
+                    request_log: None,
+                    peer_endpoints: Vec::new(),
+                    generate_validator: None,
+                    abort_hook: None,
+                },
+            );
+            let (failure_tx, failure_rx) = flume::bounded(1);
+            let warmup = tokio::spawn(startup_warmup(
+                core.clone(),
+                server_args,
+                None,
+                Duration::from_secs(60),
+                failure_tx,
+            ));
+            // Two state checks, then the prepare or, once refused, a continue.
+            let mut tags = Vec::new();
+            for _ in 0..3 {
+                let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap()
+                else {
+                    panic!("refused={refused}: expected a control request");
+                };
+                assert!(admission.try_accept());
+                assert!(!core.is_ready(), "refused={refused}: ready before prepared");
+                let RequestKind::Control(control) = &request.kind else {
+                    panic!("refused={refused}: expected a control request");
+                };
+                let header = control.encode().unwrap();
+                let header = rmpv::decode::read_value(&mut &header[..]).unwrap();
+                tags.push(header[0].as_str().unwrap().to_owned());
+                let success = !(refused && tags.len() == 2);
+                let reply = serde_json::json!({
+                    "success": success,
+                    "message": if success { "" } else { "refused" },
+                    "state": if tags.len() == 3 && !refused { "preparing" } else { "running" },
+                });
+                request
+                    .sink
+                    .try_send(ResponseItem::Control(
+                        rmp_serde::to_vec_named(&reply).unwrap().into(),
+                    ))
+                    .unwrap();
+            }
+            let last = if refused {
+                "ContinueGenerationReqInput"
+            } else {
+                "CheckpointReqInput"
+            };
+            assert_eq!(tags, ["CheckpointReqInput", "CheckpointReqInput", last]);
+            if refused {
+                warmup.await.unwrap();
+                assert!(!core.is_ready());
+                assert!(failure_rx.try_recv().unwrap().contains("refused"));
+                continue;
+            }
+            let TmEvent::OneWay { queued, .. } = intake_rx.recv_async().await.unwrap() else {
+                panic!("expected the GC freeze");
+            };
+            queued.send(Ok(())).unwrap();
+            warmup.await.unwrap();
+            assert!(core.is_ready());
+            assert!(core.is_paused(), "serves only after a restore");
+            assert!(failure_rx.is_empty());
         }
     }
 

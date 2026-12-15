@@ -183,6 +183,7 @@ def _build_server_args(
         detokenizer_worker_num=get_serving().detokenizer_worker_num,
         skip_tokenizer_init=get_serving().skip_tokenizer_init,
         skip_server_warmup=get_serving().skip_server_warmup,
+        checkpoint_prepare_on_startup=get_serving().checkpoint_prepare_on_startup,
         vlm_warmup_image_base64=vlm_warmup_image_base64,
         vlm_warmup_prompt=vlm_warmup_prompt,
         gc_threshold=get_device().gc_threshold,

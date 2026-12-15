@@ -488,6 +488,14 @@ const RELAYED_BY: &[(&str, &[&str])] = &[
     ("AbortReq", &["/abort_request"]),
     ("GetInternalStateReq", &["/server_info"]),
     ("FlushCacheReqInput", &["/flush_cache"]),
+    (
+        "CheckpointReqInput",
+        &[
+            "/checkpoint/prepare",
+            "/checkpoint/restore",
+            "/checkpoint/status",
+        ],
+    ),
     ("CheckWeightsReqInput", &["/weights_checker"]),
     ("FreezeGCReq", &["/freeze_gc"]),
     ("SetInternalStateReq", &["/set_internal_state"]),
