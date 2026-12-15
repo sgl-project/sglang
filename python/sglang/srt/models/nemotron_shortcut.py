@@ -767,6 +767,20 @@ class NemotronShortcutTextModel(nn.Module):
         return self.norm(self.residual_readout(streams))
 
 
+def _load_kv_cache_scale(
+    model: nn.Module, name: str, loaded_weight: torch.Tensor
+) -> None:
+    """The checkpoint's NVFP4 KV-cache global scales (`self_attn.k_proj.k_scale`,
+    `self_attn.v_proj.v_scale`), which NVFP4KVCacheMethod reads off the
+    attention layers. Other KV caches run at scale 1."""
+    if get_model().kv_cache_dtype != "nvfp4":
+        return
+    module, _, proj_scale = name.rpartition(".self_attn.")
+    attn = model.get_submodule(f"{module}.self_attn.attn")
+    scale_name = proj_scale.rpartition(".")[2]
+    setattr(attn, scale_name, float(loaded_weight))
+
+
 def _prefill_graph_enabled() -> bool:
     return check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
 
@@ -925,17 +939,6 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         )
         return (is_vision and not self.has_vision) or ".mtp." in name
 
-    def _load_kv_cache_scale(self, name: str, loaded_weight: torch.Tensor) -> None:
-        """The checkpoint's NVFP4 KV-cache global scales (`self_attn.k_proj.k_scale`,
-        `self_attn.v_proj.v_scale`), which NVFP4KVCacheMethod reads off the
-        attention layers. Other KV caches run at scale 1."""
-        if get_model().kv_cache_dtype != "nvfp4":
-            return
-        module, _, proj_scale = name.rpartition(".self_attn.")
-        attn = self.get_submodule(f"{module}.self_attn.attn")
-        scale_name = proj_scale.rpartition(".")[2]
-        setattr(attn, scale_name, float(loaded_weight))
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         expert_params_mapping = nemotron_shortcut_expert_params_mapping(
             self.text_config.n_routed_experts
@@ -948,7 +951,7 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
             if self._skip_weight(name):
                 continue
             if name.endswith((".k_scale", ".v_scale")):
-                self._load_kv_cache_scale(name, loaded_weight)
+                _load_kv_cache_scale(self, name, loaded_weight)
                 continue
             if name.startswith("model.vision_tower."):
                 vision_tower_weights.append(

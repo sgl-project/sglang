@@ -182,7 +182,7 @@ def resolve_sdsa_indexer_dtype(
     default) gives NVFP4 index keys when the checkpoint quantizes the indexer's
     k_proj, and BF16 if not. The model resolves it when it builds its indexers,
     before the KV pool is sized."""
-    dtype = getattr(text_config, "sdsa_indexer_dtype", "auto")
+    dtype = text_config.to_dict().get("sdsa_indexer_dtype", "auto")
     if dtype == "auto":
         dtype = "nvfp4" if k_proj_quantized else "bf16"
     if dtype not in SDSA_INDEXER_DTYPES:
@@ -196,7 +196,7 @@ def resolve_sdsa_indexer_dtype(
 
 def sdsa_index_dtype(hf_config: PretrainedConfig) -> str:
     """The SDSA index keys' format: one of SDSA_INDEXER_DTYPES."""
-    dtype = getattr(hf_config.get_text_config(), "sdsa_indexer_dtype", "auto")
+    dtype = hf_config.get_text_config().sdsa_indexer_dtype
     if dtype not in SDSA_INDEXER_DTYPES:
         raise RuntimeError(
             f"sdsa_indexer_dtype is resolved when the model is built, got {dtype!r}"
