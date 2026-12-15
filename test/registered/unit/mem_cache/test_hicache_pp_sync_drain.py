@@ -417,6 +417,7 @@ class TestUnifiedPPSyncBatching(CustomTestCase):
                 )
                 for ready in load_ready
             ],
+            finish_load_submissions=lambda: None,
         )
         return cache
 
