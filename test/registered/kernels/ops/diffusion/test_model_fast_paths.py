@@ -473,6 +473,42 @@ def test_flux_fused_ln_modulate_rejects_unsupported_hidden():
     assert _flux_fused_ln_modulate(norm, x, scale, shift) is None
 
 
+@unittest.skipUnless(
+    torch.version.cuda
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() == (8, 0),
+    "Requires CUDA SM80",
+)
+class TestPi05PrefixCacheSM80(CustomTestCase):
+    @torch.no_grad()
+    def test_capture_layout_dispatch(self):
+        from sglang.kernels.ops import diffusion
+        from sglang.multimodal_gen.runtime.vla.prefix_cache import VLADensePrefixCache
+
+        def sample(n, stride):
+            return torch.randn(
+                1, 1, n, 256 * stride, device="cuda", dtype=torch.bfloat16
+            )[..., ::stride]
+
+        for stride in (1, 2):
+            pk, pv = sample(918, 1), sample(918, 1)
+            k, v = sample(50, stride), sample(50, stride)
+            cache = VLADensePrefixCache([(pk, pv, None)], read_only=True)
+            append = diffusion.pi05_append_kv
+            self.assertEqual(append(pk, pv, k, v) is not None, stride == 1)
+            cache.update(k, v, 0)
+            graph = torch.cuda.CUDAGraph()
+            with patch.object(diffusion, "pi05_append_kv", wraps=append) as dispatch:
+                with torch.cuda.graph(graph):
+                    keys, values = cache.update(k, v, 0)
+                dispatch.assert_called_once()
+            k.normal_()
+            v.normal_()
+            graph.replay()
+            self.assertTrue(torch.equal(keys, torch.cat([pk, k], -2)))
+            self.assertTrue(torch.equal(values, torch.cat([pv, v], -2)))
+
+
 # -------------------------------------------------------------------------
 # FLUX.2 -- packed norm+modulate and packed SwiGLU views
 # -------------------------------------------------------------------------
