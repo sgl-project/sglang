@@ -173,6 +173,105 @@ def _mix_room_id(room: int) -> int:
     return (mixed ^ (mixed >> 31)) & _UINT64_MASK
 
 
+class _StalledSendGuard:
+    """A transfer worker's part in the stalled-send guard: the deadline past
+    which its own send looks stuck on a dead decode, and the chunks it re-queues
+    behind another worker's stuck send."""
+
+    def __init__(self, manager: MooncakeKVManager, worker_index: int) -> None:
+        self.manager = manager
+        self.worker_index = worker_index
+        # Room -> its first chunk re-queued behind a stalled send; the room's
+        # later chunks queue behind it (all of a room's chunks share this queue).
+        self.deferred_rooms: Dict[int, TransferKVChunk] = {}
+        # First chunk re-queued since one was sent or dropped: meeting it again
+        # means every queued chunk is deferred.
+        self.first_deferred: Optional[TransferKVChunk] = None
+        # Running means of this worker's healthy send time and KV index count;
+        # their ratio weights large chunks by their work (0 before the first).
+        self.sent_s = self.sent_n = self.index_s = 0.0
+        # Start of the send in flight (None: none), and the KV indices it moves:
+        # 0 until it reaches a KV transfer, so only such a send is sampled.
+        self.start: Optional[float] = None
+        self.n = 0
+
+    def deadline(self, start: float, n: int) -> float:
+        """When a send of n KV indices begun at start looks stalled."""
+        return start + max(_STALLED_SEND_MIN_S, _STALLED_SEND_FACTOR * self.index_s * n)
+
+    def record(self, elapsed: float, n: int) -> None:
+        """Add a healthy send of n KV indices that took elapsed seconds."""
+        self.sent_s += 0.1 * (elapsed - self.sent_s)
+        self.sent_n += 0.1 * (n - self.sent_n)
+        self.index_s = self.sent_s / self.sent_n
+
+    def stalled(self, sessions: Set[str]) -> bool:
+        # Caller holds session_lock. A chunk with a failed session is not
+        # deferred: its room fails anyway.
+        if not sessions.isdisjoint(self.manager.failed_sessions):
+            return False
+        now = time.perf_counter()
+        return any(
+            now > deadline and session in sessions
+            for session, deadline in self.manager.sends_in_flight.values()
+        )
+
+    def defer(self, kv_chunk: TransferKVChunk, reqs: list) -> bool:
+        """Whether to re-queue the whole chunk, decided before any send: another
+        worker's send to one of its sessions looks stuck on a dead decode, or an
+        earlier chunk of its room is re-queued."""
+        manager = self.manager
+        sessions = {req.mooncake_session_id for req in reqs if not req.is_dummy}
+        with manager.session_lock:
+            head = self.deferred_rooms.get(kv_chunk.room, kv_chunk)
+            defer = head is not kv_chunk or self.stalled(sessions)
+            if defer and kv_chunk is self.first_deferred:
+                manager.stalled_send_done.wait(_STALLED_SEND_POLL_S)
+                defer = head is not kv_chunk or self.stalled(sessions)
+            if not defer and not sessions.isdisjoint(manager.failed_sessions):
+                # The room fails on its failed session: reach that one
+                # before any send to a stalled session.
+                reqs.sort(key=lambda req: self.stalled({req.mooncake_session_id}))
+        if not defer:
+            self.forget(kv_chunk.room)
+            return False
+        self.deferred_rooms.setdefault(kv_chunk.room, kv_chunk)
+        if self.first_deferred is None:
+            self.first_deferred = kv_chunk
+        return True
+
+    def forget(self, room: int) -> None:
+        """The worker sent or dropped a chunk of room."""
+        self.deferred_rooms.pop(room, None)
+        self.first_deferred = None
+
+    def begin(self, session: str, start: float, n: int) -> None:
+        """Caller holds session_lock: a send to session of a chunk of n KV
+        indices starts."""
+        self.manager.sends_in_flight[self.worker_index] = (
+            session,
+            self.deadline(start, n),
+        )
+        self.start = start
+        self.n = 0
+
+    def end(self, sample: bool) -> None:
+        """The send ended, after any failed_sessions update, so a dead session is
+        always seen as stalled or failed. Samples it if it moved KV to a live
+        session and sample is set (not when its chunk went back to the queue)."""
+        manager = self.manager
+        with manager.session_lock:
+            now = time.perf_counter()
+            session, deadline = manager.sends_in_flight.pop(self.worker_index)
+            if now > deadline:
+                manager.stalled_send_done.notify_all()
+            if self.n and sample and session not in manager.failed_sessions:
+                # Clipped at the deadline, so a stall that recovers moves the
+                # means little.
+                self.record(min(now, deadline) - self.start, self.n)
+        self.start = None
+
+
 @dataclasses.dataclass
 class FailedSessionProbe:
     """Probe schedule of one blacklisted session, in time.monotonic()."""
@@ -3249,30 +3348,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 tp_rank=self.attn_tp_rank,
                 dp_rank=self.attn_dp_rank,
             )
-        # Room -> its first chunk re-queued behind a stalled send; the room's
-        # later chunks queue behind it (all of a room's chunks share this queue).
-        deferred_rooms: Dict[int, TransferKVChunk] = {}
-        # First chunk re-queued since one was sent or dropped: meeting it again
-        # means every queued chunk is deferred.
-        first_deferred = None
-        # Running means of this worker's healthy send time and KV index count;
-        # their ratio weights large chunks by their work (0 before the first).
-        sent_s = sent_n = index_s = 0.0
-
-        def stalled(sessions):
-            # Caller holds session_lock. A chunk with a failed session is not
-            # deferred: its room fails anyway.
-            if not sessions.isdisjoint(self.failed_sessions):
-                return False
-            now = time.perf_counter()
-            return any(
-                now > deadline and session in sessions
-                for session, deadline in self.sends_in_flight.values()
-            )
+        guard = _StalledSendGuard(self, worker_index)
 
         while True:
             kv_chunk: Optional[TransferKVChunk] = None
-            send_start = None
             try:
                 kv_chunk = queue.get()
                 # teardown() pushes a None sentinel to unblock get() and stop
@@ -3332,8 +3411,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
                         self._maybe_ack_drained_abort(kv_chunk.room)
-                    deferred_rooms.pop(kv_chunk.room, None)
-                    first_deferred = None
+                    guard.forget(kv_chunk.room)
                     continue
 
                 if (
@@ -3345,30 +3423,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 reqs_to_be_processed = list(
                     self.transfer_infos.get(kv_chunk.room, {}).values()
                 )
-                # Decided before any send: re-queue the whole chunk if another
-                # worker's send to one of its sessions looks stuck on a dead decode.
-                sessions = {
-                    req.mooncake_session_id
-                    for req in reqs_to_be_processed
-                    if not req.is_dummy
-                }
-                with self.session_lock:
-                    head = deferred_rooms.get(kv_chunk.room, kv_chunk)
-                    defer = head is not kv_chunk or stalled(sessions)
-                    if defer and kv_chunk is first_deferred:
-                        self.stalled_send_done.wait(_STALLED_SEND_POLL_S)
-                        defer = head is not kv_chunk or stalled(sessions)
-                    if not defer and not sessions.isdisjoint(self.failed_sessions):
-                        # The room fails on its failed session: reach that one
-                        # before any send to a stalled session.
-                        reqs_to_be_processed.sort(
-                            key=lambda req: stalled({req.mooncake_session_id})
-                        )
-                if defer:
+                if guard.defer(kv_chunk, reqs_to_be_processed):
                     STALLED_SEND_DEFERRALS.inc()
-                    deferred_rooms.setdefault(kv_chunk.room, kv_chunk)
-                    if first_deferred is None:
-                        first_deferred = kv_chunk
                     if self.enable_trace:
                         kv_chunk.trace_ctx.trace_slice_end(
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND.stage_name,
@@ -3377,8 +3433,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         )
                     queue.put(kv_chunk)
                     continue
-                deferred_rooms.pop(kv_chunk.room, None)
-                first_deferred = None
                 polls = []
                 dst_ranks_infos = []
                 # When staging transfer is not yet ready (watermark/allocation pending),
@@ -3411,16 +3465,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     ),
                                 )
                                 break
-                            send_n = len(kv_chunk.prefill_kv_indices)
-                            self.sends_in_flight[worker_index] = (
+                            guard.begin(
                                 req.mooncake_session_id,
-                                start_ts
-                                + max(
-                                    _STALLED_SEND_MIN_S,
-                                    _STALLED_SEND_FACTOR * index_s * send_n,
-                                ),
+                                start_ts,
+                                len(kv_chunk.prefill_kv_indices),
                             )
-                            send_start = start_ts
 
                         target_rank_registration_info: KVArgsRegisterInfo = (
                             self.decode_kv_args_table[req.mooncake_session_id]
@@ -3431,8 +3480,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 target_rank_registration_info.dst_aux_item_lens,
                             )
                         except ValueError as exc:
-                            # Failed before any transfer: not a sample.
-                            send_n = 0
                             self.conclude_failure(
                                 bootstrap_room=kv_chunk.room, failure_reason=str(exc)
                             )
@@ -3480,14 +3527,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
-                        if (
-                            len(kv_chunk.prefill_kv_indices) == 0
-                            or not self.kv_args.kv_data_ptrs
-                            or skip_kv
-                        ):
+                        # KV indices this send moves; 0 sends aux / state only.
+                        kv_n = len(kv_chunk.prefill_kv_indices)
+                        guard.n = (
+                            kv_n
+                            if kv_n and self.kv_args.kv_data_ptrs and not skip_kv
+                            else 0
+                        )
+                        if not guard.n:
                             ret = 0
-                            # Aux / state only: not a per-index sample.
-                            send_n = 0
                         elif is_dcp_transfer:
                             dcp_token_item_lens = (
                                 target_rank_registration_info.dcp_token_item_lens
@@ -3794,23 +3842,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
                 )
             finally:
-                # After any failed_sessions update, so a dead session is always seen
-                # as stalled or failed. Samples are clipped at the deadline, so a
-                # stall that recovers moves the means little.
-                if send_start is not None:
-                    with self.session_lock:
-                        now = time.perf_counter()
-                        session, deadline = self.sends_in_flight.pop(worker_index)
-                        if now > deadline:
-                            self.stalled_send_done.notify_all()
-                        if (
-                            send_n
-                            and session not in self.failed_sessions
-                            and not staging_deferred
-                        ):
-                            sent_s += 0.1 * (min(now, deadline) - send_start - sent_s)
-                            sent_n += 0.1 * (send_n - sent_n)
-                            index_s = sent_s / sent_n
+                if guard.start is not None:
+                    guard.end(sample=not staging_deferred)
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:

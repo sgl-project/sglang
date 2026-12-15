@@ -26,6 +26,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVSender,
     _mix_room_id,
+    _StalledSendGuard,
 )
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -1087,16 +1088,14 @@ class _CountingQueue(FastQueue):
 
 
 class _Clock:
-    """time.perf_counter() under test control; the rest of time stays real."""
+    """time.perf_counter() under test control; time.monotonic() stays real."""
 
     def __init__(self):
         self.now = 1000.0
+        self.monotonic = time.monotonic
 
     def perf_counter(self):
         return self.now
-
-    def __getattr__(self, name):
-        return getattr(time, name)
 
 
 class TestMooncakeStalledSession(CustomTestCase):
@@ -1429,6 +1428,41 @@ class TestMooncakeStalledSession(CustomTestCase):
         manager, release = self._hold_after([0.01, 10.0])
         self._check_deadline(manager, release, sends_at=0.1, defers_at=1.0)
 
+    def test_guard_deadline_follows_its_samples(self):
+        """The deadline a worker gives its next send of 4 KV indices, after
+        the sends of each row: (KV indices moved, seconds) each."""
+        rows = [
+            # Floor: no sample yet.
+            ("first", [], 0.05),
+            # 4 x 10 ms per index x 4 indices.
+            ("normal", [(4, 0.04), (4, 0.04)], 0.16),
+            # The 10 s send is sampled at its 160 ms deadline, not at 10 s
+            # (that would give 21.1 s).
+            ("slow", [(4, 0.04), (4, 10.0)], 0.4126),
+            # Aux / state only, or failed before any transfer: not a sample.
+            ("no KV", [(4, 0.04), (0, 0.04)], 0.16),
+        ]
+        for case, sends, expected in rows:
+            with self.subTest(case):
+                lock = Lock()
+                manager = SimpleNamespace(
+                    session_lock=lock,
+                    stalled_send_done=Condition(lock),
+                    sends_in_flight={},
+                    failed_sessions=set(),
+                )
+                guard = _StalledSendGuard(manager, 0)
+                for n, seconds in sends:
+                    with lock:
+                        guard.begin("s", self.clock.now, 4)
+                    guard.n = n
+                    self.clock.now += seconds
+                    guard.end(sample=True)
+                with lock:
+                    guard.begin("s", self.clock.now, 4)
+                deadline = manager.sends_in_flight[0][1] - self.clock.now
+                self.assertAlmostEqual(deadline, expected, places=4)
+
     def test_aux_only_chunk_is_not_sampled(self):
         """An empty chunk sends aux / state only: no per-index sample, even
         as the worker's first send."""
@@ -1571,17 +1605,24 @@ class TestMooncakeStalledSession(CustomTestCase):
                 for i in range(count)
             ],
         )
-        for name in (
-            "send_record",
-            "note_send_enqueued",
-            "_forget_sends",
-            "_hold_until_transfer_info",
-            "_notify_bootstrap",
-            "_queue_held_sends",
-            "_queue_transfer_chunk",
-            "update_status",
-        ):
-            setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
+        manager.send_record = partial(MooncakeKVManager.send_record, manager)
+        manager.note_send_enqueued = partial(
+            MooncakeKVManager.note_send_enqueued, manager
+        )
+        manager._forget_sends = partial(MooncakeKVManager._forget_sends, manager)
+        manager._hold_until_transfer_info = partial(
+            MooncakeKVManager._hold_until_transfer_info, manager
+        )
+        manager._notify_bootstrap = partial(
+            MooncakeKVManager._notify_bootstrap, manager
+        )
+        manager._queue_held_sends = partial(
+            MooncakeKVManager._queue_held_sends, manager
+        )
+        manager._queue_transfer_chunk = partial(
+            MooncakeKVManager._queue_transfer_chunk, manager
+        )
+        manager.update_status = partial(MooncakeKVManager.update_status, manager)
 
         def queue(chunk):
             MooncakeKVManager.add_transfer_request(
