@@ -4,6 +4,7 @@ import asyncio
 import threading
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Optional
 
 import msgspec
 import numpy as np
@@ -41,6 +42,8 @@ _PENDING_IDENTITIES = "_pending_host_identities"
 class _PendingIdentities(msgspec.Struct, frozen=True):
     items: list[MultimodalDataItem]
     future: Future
+    # Set once dispatch has gone without the result; the worker stops at the next item.
+    abandoned: threading.Event
 
 
 def _shallow(value):
@@ -58,11 +61,18 @@ def _snapshot(item: MultimodalDataItem) -> MultimodalDataItem:
 
 
 def _identify(
-    snapshots: list[MultimodalDataItem], slots: threading.BoundedSemaphore
-) -> list[tuple[bytes, int]]:
+    snapshots: list[MultimodalDataItem],
+    slots: threading.BoundedSemaphore,
+    abandoned: threading.Event,
+) -> Optional[list[tuple[bytes, int]]]:
     try:
-        _set_pad_values(snapshots)
-        return [(item.identity, item.hash) for item in snapshots]
+        identities = []
+        for item in snapshots:
+            if abandoned.is_set():
+                return None
+            item.set_pad_value()
+            identities.append((item.identity, item.hash))
+        return identities
     finally:
         slots.release()
 
@@ -70,12 +80,12 @@ def _identify(
 def finish_host_identities(mm_inputs: MultimodalProcessorOutput) -> None:
     """Attach the identities that finished; the receivers hash every other item."""
     pending = mm_inputs.__dict__.pop(_PENDING_IDENTITIES, None)
-    if (
-        pending is None
-        or not pending.future.done()
-        or pending.future.cancelled()
-        or pending.future.exception() is not None
-    ):
+    if pending is None:
+        return
+    if not pending.future.done():
+        pending.abandoned.set()
+        return
+    if pending.future.cancelled() or pending.future.exception() is not None:
         return
     for item, (identity, item_hash) in zip(
         pending.items, pending.future.result(), strict=True
@@ -125,15 +135,19 @@ class MultimodalHashExecutor:
         ]
         if not items or not self._background_slots.acquire(blocking=False):
             return
+        abandoned = threading.Event()
         try:
             future = self._executor.submit(
-                _identify, [_snapshot(item) for item in items], self._background_slots
+                _identify,
+                [_snapshot(item) for item in items],
+                self._background_slots,
+                abandoned,
             )
         except BaseException:
             self._background_slots.release()
             raise
         mm_inputs.__dict__[_PENDING_IDENTITIES] = _PendingIdentities(
-            items=items, future=future
+            items=items, future=future, abandoned=abandoned
         )
 
     async def set_pad_values(self, items: list[MultimodalDataItem]) -> None:

@@ -168,20 +168,26 @@ class TestMultimodalHashExecutor(unittest.IsolatedAsyncioTestCase, CustomTestCas
         release = threading.Event()
         identify = hash_executor._identify
 
-        def blocked(snapshots, slots):
+        def blocked(snapshots, slots, abandoned):
             release.wait()
-            return identify(snapshots, slots)
+            return identify(snapshots, slots, abandoned)
 
         late = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
         unadmitted = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
         with patch.object(hash_executor, "_identify", blocked):
             late_inputs = self._start(late)
+            pending = late_inputs.__dict__[hash_executor._PENDING_IDENTITIES]
             # max_workers=1, so the late request still holds the only slot.
             unadmitted_inputs = self._start(unadmitted)
             finish_host_identities(late_inputs)
             release.set()
         self.assertNotIn(hash_executor._PENDING_IDENTITIES, unadmitted_inputs.__dict__)
         self.assertEqual((late.identity, unadmitted.identity), (None, None))
+        # The abandoned job stops instead of hashing what nobody will read.
+        self.assertIsNone(pending.future.result())
+        self.assertIsNotNone(
+            self._start(unadmitted).__dict__.get(hash_executor._PENDING_IDENTITIES)
+        )
 
     async def test_cancelled_native_reader_keeps_capacity_until_finished(self):
         """Repeated cancellation cannot admit another reader or free its input."""
