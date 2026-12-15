@@ -24,6 +24,14 @@ on:
         required: false
         type: boolean
         default: false
+      mega_repo:
+        description: "sgl-nvidia-mega git URL to build from."
+        required: false
+        default: "https://github.com/sgl-project/sgl-nvidia-mega.git"
+      mega_ref:
+        description: "sgl-nvidia-mega commit to build from (40 hex). Empty resolves main of mega_repo."
+        required: false
+        default: ""
   schedule:
     # Offset from the other nightly docker builds; this one runs long.
     - cron: "0 10 * * *"
@@ -96,14 +104,18 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Resolve Mega main
+      - name: Resolve Mega revision
         id: mega
+        env:
+          MEGA_REPO: ${{ inputs.mega_repo || 'https://github.com/sgl-project/sgl-nvidia-mega.git' }}
+          MEGA_REF: ${{ inputs.mega_ref }}
         run: |
           set -euo pipefail
-          MEGA_COMMIT="$(git ls-remote --exit-code https://github.com/sgl-project/sgl-nvidia-mega.git refs/heads/main | cut -f1)"
+          MEGA_COMMIT="${MEGA_REF:-$(git ls-remote --exit-code "$MEGA_REPO" refs/heads/main | cut -f1)}"
           [[ "$MEGA_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          echo "repo=$MEGA_REPO" >> "$GITHUB_OUTPUT"
           echo "commit=$MEGA_COMMIT" >> "$GITHUB_OUTPUT"
-          echo "Mega main: $MEGA_COMMIT" >> "$GITHUB_STEP_SUMMARY"
+          echo "Mega: $MEGA_REPO $MEGA_COMMIT" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build image
         run: |
@@ -117,6 +129,7 @@ jobs:
             --build-arg BUILD_TYPE=all \
             --build-arg BUILD_JOBS="$(nproc)" \
             --build-arg MANYLINUX_IMAGE="${{ matrix.manylinux_image }}" \
+            --build-arg SGL_NVIDIA_MEGA_REPO=${{ steps.mega.outputs.repo }} \
             --build-arg SGL_NVIDIA_MEGA_REF=${{ steps.mega.outputs.commit }} \
             --build-arg SGLANG_BUILD_COMMIT=${{ steps.meta.outputs.commit }} \
             --build-arg SGLANG_BUILD_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
