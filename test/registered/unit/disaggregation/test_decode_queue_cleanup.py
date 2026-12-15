@@ -20,7 +20,10 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
-from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
+from sglang.srt.disaggregation.utils import (
+    ABORT_REASON_REQUEST,
+    ReqToMetadataIdxAllocator,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -330,6 +333,7 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
         queue._commit_transfer_to_req.assert_not_called()
         queue._record_transfer_failure.assert_called_once_with("HiCache restore failed")
         mock_prepare_abort.assert_called_once()
+        self.assertIsNone(mock_prepare_abort.call_args.kwargs.get("err_type"))
 
         mock_prepare_abort.reset_mock()
         decode_req = _gated_decode_req(KVPoll.Success, HiCacheRestoreResult.READY)
@@ -340,6 +344,9 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
             "Failed due to an unknown reason from another rank"
         )
         mock_prepare_abort.assert_called_once()
+        self.assertEqual(
+            mock_prepare_abort.call_args.kwargs.get("err_type"), "KVTransferError"
+        )
 
         mock_prepare_abort.reset_mock()
         decode_req = _gated_decode_req(KVPoll.Transferring, HiCacheRestoreResult.FAILED)
@@ -348,6 +355,16 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
         self.assertEqual(list(queue.queue.items()), [decode_req])
         mock_prepare_abort.assert_not_called()
         queue.request_retirer.release.assert_not_called()
+
+        # A requested abort fails the poll too, but is not a transfer error.
+        decode_req = _gated_decode_req(KVPoll.Failed, HiCacheRestoreResult.READY)
+        decode_req.kv_receiver.failure_exception = MagicMock(
+            side_effect=KVTransferError(7, ABORT_REASON_REQUEST)
+        )
+        queue = make_queue(decode_req, peer_poll=KVPoll.Failed)
+        self.assertEqual(queue.move_transferred(IndexedReqList(ListKind.WAITING)), [])
+        mock_prepare_abort.assert_called_once()
+        self.assertIsNone(mock_prepare_abort.call_args.kwargs.get("err_type"))
 
 
 class _PollingReceiver:
