@@ -1873,18 +1873,17 @@ class QwenSparseAttnBackend(AttentionBackend):
                 q, layer, forward_batch, topk_indices, rows=selected_rows
             )
         if selected_rows is not None:
-            output = q.new_zeros((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
-            return output.index_copy_(
-                0,
-                selected_rows,
-                self._forward_paged_attention(
-                    q[selected_rows],
-                    layer,
-                    forward_batch,
-                    topk_indices,
-                    rows=selected_rows,
-                ),
+            selected_output = self._forward_paged_attention(
+                q[selected_rows],
+                layer,
+                forward_batch,
+                topk_indices,
+                rows=selected_rows,
             )
+            if selected_output.dtype != q.dtype:
+                selected_output = selected_output.to(q.dtype)
+            output = q.new_zeros((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
+            return output.index_copy_(0, selected_rows, selected_output)
         num_output_rows = q.shape[0]
         metadata = self.forward_metadata
         layout = None

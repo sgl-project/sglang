@@ -171,6 +171,78 @@ class TestQSADraftExtendOpts(CustomTestCase):
         self.assertEqual(seen_positions[0].shape, (3, 2))
         torch.testing.assert_close(seen_positions[0], positions_2d[:, select_idx])
 
+    def test_forward_extend_selected_rows_casts_mismatched_paged_output_dtype(self):
+        select_idx = torch.tensor([1, 3], dtype=torch.int64)
+        backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+        backend._fused_kv_pool_eligible = False
+        backend.qsa_profile = None
+        fp8_result = torch.ones((2, 4), dtype=torch.float8_e4m3fn)
+        backend._forward_paged_attention = lambda *args, **kwargs: fp8_result
+        layer = SimpleNamespace(
+            layer_id=0, tp_q_head_num=2, head_dim=2, v_head_dim=2, scaling=1.0
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            spec_info=EagleDraftExtendInput(select_index=select_idx, kv_cached_rows=0),
+            attn_cp_metadata=None,
+            out_cache_loc=torch.arange(4),
+        )
+        q = torch.zeros((4, 4), dtype=torch.bfloat16)
+        topk = torch.zeros((2, 2), dtype=torch.int32)
+        output = backend.forward_extend(
+            q, None, None, layer, batch, save_kv_cache=False, topk_indices=topk
+        )
+        self.assertEqual(output.dtype, torch.bfloat16)
+        torch.testing.assert_close(output[[0, 2]], torch.zeros((2, 4), dtype=torch.bfloat16))
+        torch.testing.assert_close(output[select_idx], torch.ones((2, 4), dtype=torch.bfloat16))
+
+    def test_forward_selected_rows_skips_lm_head_when_hidden_only(self):
+        mtp = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.__new__(
+            qwen4_exp_mtp.Qwen4ExpForCausalLMMTP
+        )
+        mtp._npu_quant_context = lambda: nullcontext()
+        mtp._prepare_input_embeds = lambda ids, fb, emb: torch.ones(ids.numel(), 4)
+        mtp._mtp_input_fusion = lambda emb, hid: emb + hid
+        mtp.hc_count = 2
+        mtp.hidden_size = 4
+        mtp.lm_head = None
+        mtp.draft_extend_hidden_only = True
+        logits_called = False
+
+        def fail_logits(*args, **kwargs):
+            nonlocal logits_called
+            logits_called = True
+            raise AssertionError("logits_processor should be skipped")
+
+        mtp.logits_processor = fail_logits
+        hc_out = torch.arange(16, dtype=torch.float32).reshape(2, 8)
+
+        class FakeModel:
+            def forward_kv_only(self, positions, forward_batch, hidden_states):
+                pass
+
+            def __call__(self, ids, positions, forward_batch, hidden_states):
+                return hidden_states, hc_out, []
+
+        mtp.model = FakeModel()
+        select_idx = torch.tensor([1, 3], dtype=torch.int64)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            spec_info=EagleDraftExtendInput(
+                hidden_states=torch.zeros(5, 4), select_index=select_idx
+            ),
+        )
+        with patch(
+            "sglang.srt.models.qwen4_exp_mtp.get_global_expert_distribution_recorder",
+            return_value=SimpleNamespace(disable_this_region=lambda: nullcontext()),
+        ):
+            out = mtp._forward_selected_rows(
+                torch.arange(5), torch.arange(5), batch, select_idx
+            )
+        self.assertFalse(logits_called)
+        self.assertIsNone(out.next_token_logits)
+        torch.testing.assert_close(out.hidden_states, hc_out)
+
     def test_ple_reset_slots_index_fill_matches_slice_assignment(self):
         conv_a = ShortConvPool(
             size=4, state_shape=(2, 3), layer_ids=[0], dtype=torch.float32, device="cpu"

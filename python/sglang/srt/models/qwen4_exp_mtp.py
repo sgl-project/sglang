@@ -300,11 +300,14 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                     )
             finally:
                 spec_info.kv_cached_rows = 0
-        logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
-        logits_metadata.draft_extend_select_index = None
-        logits_output = self.logits_processor(
-            input_ids[selected_rows], hidden_states, self.lm_head, logits_metadata
-        )
+        if self.draft_extend_hidden_only and hc_hidden_states is not None:
+            logits_output = LogitsProcessorOutput(next_token_logits=None)
+        else:
+            logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            logits_metadata.draft_extend_select_index = None
+            logits_output = self.logits_processor(
+                input_ids[selected_rows], hidden_states, self.lm_head, logits_metadata
+            )
         if hc_hidden_states is not None:
             assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
             logits_output.hidden_states = hc_hidden_states
