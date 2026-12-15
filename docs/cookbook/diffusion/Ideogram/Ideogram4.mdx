@@ -55,7 +55,7 @@ Choose NF4 when memory is the primary constraint, FP8/NVFP4 for supported accele
 
 The fal repositories contain only the transformer component. When either model ID is passed directly to `--model-path`, SGLang loads the text encoder, tokenizer, VAE, and scheduler from the `ideogram-ai/ideogram-4-nf4-diffusers` revision referenced by fal's model cards, then runs the distilled transformer without the unconditional branch.
 
-### BF16 checkpoints
+### BF16 checkpoints for base Ideogram 4
 
 You can use BF16-repackaged base Ideogram 4 weights in a local model directory
 that retains the matching pipeline configuration, tokenizer, scheduler, and VAE.

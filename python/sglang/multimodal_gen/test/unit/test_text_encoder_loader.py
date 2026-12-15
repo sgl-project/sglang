@@ -1282,11 +1282,9 @@ class TestQuantizedTextEncoderPostprocess(unittest.TestCase):
         self.assertEqual(model.unquantized.weight.device, torch.device("cpu"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-@pytest.mark.parametrize("layout", ["fp8", "bf16", "missing_scale", "bitsandbytes"])
+@pytest.mark.parametrize(
+    "layout", ["fp8", "bf16", "missing_scale", "bitsandbytes", "ideogram46"]
+)
 def test_ideogram_checkpoint_layout_before_construction(tmp_path, monkeypatch, layout):
     from contextlib import nullcontext
 
@@ -1297,7 +1295,14 @@ def test_ideogram_checkpoint_layout_before_construction(tmp_path, monkeypatch, l
         text_encoder_loader as module,
     )
 
-    config = Ideogram4TextEncoderConfig()
+    if layout == "ideogram46":
+        from sglang.multimodal_gen.configs.pipeline_configs.ideogram import (
+            Ideogram46PipelineConfig,
+        )
+
+        config = Ideogram46PipelineConfig().text_encoder_configs[0]
+    else:
+        config = Ideogram4TextEncoderConfig()
     if layout == "bitsandbytes":
         config.arch_config.quantization_config = {
             "quant_method": "bitsandbytes",
@@ -1306,7 +1311,7 @@ def test_ideogram_checkpoint_layout_before_construction(tmp_path, monkeypatch, l
     config.post_diffusers_config_update()
     weights = {
         "language_model.layers.0.self_attn.q_proj.weight": torch.zeros(4, 8).to(
-            torch.bfloat16 if layout == "bf16" else torch.float8_e4m3fn
+            torch.bfloat16 if layout in ("bf16", "ideogram46") else torch.float8_e4m3fn
         )
     }
     if layout == "fp8":
@@ -1325,11 +1330,11 @@ def test_ideogram_checkpoint_layout_before_construction(tmp_path, monkeypatch, l
     monkeypatch.setattr(
         module, "use_tensor_parallel_group", lambda group: nullcontext()
     )
-    if layout == "bitsandbytes":
+    if layout in ("bitsandbytes", "ideogram46"):
         monkeypatch.setattr(
             module,
             "inspect_ideogram_safetensors",
-            mock.Mock(side_effect=AssertionError("must preserve bitsandbytes loading")),
+            mock.Mock(side_effect=AssertionError(f"must preserve {layout} loading")),
         )
     server_args = SimpleNamespace(
         pipeline_config=None,
@@ -1374,3 +1379,7 @@ def test_ideogram_checkpoint_layout_before_construction(tmp_path, monkeypatch, l
             linear = model.language_model.layers[0].self_attn.q_proj
             assert isinstance(linear, WeightOnlyFP8Linear) == (layout == "fp8")
             assert (linear.weight.dtype == torch.float8_e4m3fn) == (layout == "fp8")
+
+
+if __name__ == "__main__":
+    unittest.main()

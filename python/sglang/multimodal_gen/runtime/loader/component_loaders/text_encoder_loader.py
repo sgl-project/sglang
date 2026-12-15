@@ -10,6 +10,9 @@ from transformers import AutoConfig, PretrainedConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.multimodal_gen.configs.models import EncoderConfig
+from sglang.multimodal_gen.configs.models.encoders.ideogram import (
+    Ideogram4TextEncoderConfig,
+)
 from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.configs.pipeline_configs.longcat_image import (
     LongCatImageEditPipelineConfig,
@@ -716,8 +719,10 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         local_torch_device = get_local_torch_device()
         quant_config = model_config.quant_config
         param_dtype = PRECISION_TO_TYPE[dtype]
+        # Ideogram 4.6 shares this encoder but declares its layout in the config.
         if (
-            "IdeogramQwen3VLTextEncoder" in model_config.arch_config.architectures
+            isinstance(model_config, Ideogram4TextEncoderConfig)
+            and model_config.default_fp8
             and not model_config.arch_config.ideogram_bnb_4bit_weight_only
             and quant_config is None
         ):
