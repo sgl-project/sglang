@@ -163,6 +163,12 @@ SPEC_ROW_ARGMAX = os.environ.get(SPEC_ROW_ARGMAX_ENV, "").strip().lower() in (
     "yes",
     "on",
 )
+# SGLANG_SPEC_ROW_ARGMAX_VERIFY (read once; unset = SGLANG_SPEC_ROW_ARGMAX): the verify-target site alone.
+# With sampled requests that site runs only for SIMULATE_ACC's synthetic bonus; 0 keeps torch.argmax there.
+SPEC_ROW_ARGMAX_VERIFY_ENV = "SGLANG_SPEC_ROW_ARGMAX_VERIFY"
+SPEC_ROW_ARGMAX_VERIFY = os.environ.get(
+    SPEC_ROW_ARGMAX_VERIFY_ENV, os.environ.get(SPEC_ROW_ARGMAX_ENV, "")
+).strip().lower() in ("1", "true", "yes", "on")
 _INT32_MAX = 2**31 - 1
 _noted = set()
 
@@ -199,10 +205,10 @@ def argmax_like_torch(x: torch.Tensor) -> Optional[torch.Tensor]:
     return out
 
 
-def spec_row_argmax(x: torch.Tensor, site: str) -> torch.Tensor:
+def spec_row_argmax(x: torch.Tensor, site: str, split: bool = True) -> torch.Tensor:
     """``torch.argmax(x, dim=-1)`` under SGLANG_SPEC_ROW_ARGMAX: the medium split where
-    ``argmax_like_torch`` applies, torch.argmax otherwise. One INFO line per site and outcome."""
-    out = argmax_like_torch(x)
+    ``argmax_like_torch`` applies (and ``split``), torch.argmax otherwise. One INFO line per site and outcome."""
+    out = argmax_like_torch(x) if split else None
     key = (site, out is not None)
     if key not in _noted:
         _noted.add(key)
@@ -210,7 +216,11 @@ def spec_row_argmax(x: torch.Tensor, site: str) -> torch.Tensor:
             "%s: %s argmax %s: rows=%d vocab=%d dtype=%s stride=%s",
             SPEC_ROW_ARGMAX_ENV,
             site,
-            "on the row_argmax medium split" if out is not None else "kept torch.argmax",
+            (
+                "on the row_argmax medium split"
+                if out is not None
+                else "kept torch.argmax" + ("" if split else f" ({SPEC_ROW_ARGMAX_VERIFY_ENV}=0)")
+            ),
             x.shape[0] if x.dim() else 0,
             x.shape[-1] if x.dim() else 0,
             x.dtype,

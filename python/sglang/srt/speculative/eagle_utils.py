@@ -11,7 +11,11 @@ import torch
 from sglang.kernels.ops.sampling import softmax as sampling_softmax
 from sglang.kernels.ops.sampling.renorm import top_k_renorm_prob, top_p_renorm_prob
 from sglang.kernels.ops.speculative import multi_cta_verify_sampling
-from sglang.kernels.ops.speculative.row_argmax import SPEC_ROW_ARGMAX, spec_row_argmax
+from sglang.kernels.ops.speculative.row_argmax import (
+    SPEC_ROW_ARGMAX,
+    SPEC_ROW_ARGMAX_VERIFY,
+    spec_row_argmax,
+)
 from sglang.kernels.ops.speculative.spec_tree import (
     TreeMaskMode,
     build_tree_kernel_efficient_func,
@@ -600,8 +604,9 @@ def _target_argmax(
         # SGLANG_Q38_HEAD_SHARD: column 0 of the merged top-K is the argmax
         return topk_ids[:, 0].contiguous()
     if vocab_shard is None:
-        if SPEC_ROW_ARGMAX:
-            return spec_row_argmax(logits, "verify target")
+        if SPEC_ROW_ARGMAX or SPEC_ROW_ARGMAX_VERIFY:
+            # SGLANG_SPEC_ROW_ARGMAX_VERIFY=0 keeps torch.argmax here and logs it once
+            return spec_row_argmax(logits, "verify target", split=SPEC_ROW_ARGMAX_VERIFY)
         return torch.argmax(logits, dim=-1)
     from sglang.srt.runtime_context import get_parallel
 

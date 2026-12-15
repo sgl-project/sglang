@@ -21,9 +21,11 @@ import os as _os
 # SGLANG_Q38_SPEC_FEWER_LAUNCHES: bitwise-safe launch removals (L70 bundle)
 _SPEC_FEWER_LAUNCHES = _os.environ.get("SGLANG_Q38_SPEC_FEWER_LAUNCHES", "0") == "1"
 # SGLANG_Q38_LOGIT_TOPK (default off): the compact support's top-k on logits_topk (one read of the
-# logits, canonical tie order) instead of flashinfer top_k + sort; its column 0 is then the target
-# argmax, which eagle_sample reuses as the synthetic-acceptance bonus.
+# logits, canonical tie order) instead of flashinfer top_k + sort; its column 0 is then the target argmax.
 _LOGIT_TOPK = _os.environ.get("SGLANG_Q38_LOGIT_TOPK", "0") == "1"
+# SGLANG_Q38_LOGIT_BONUS_COL0 (default off): eagle_sample reuses that column 0 as the synthetic-acceptance
+# bonus. The bonus runs only under SIMULATE_ACC (same site as SGLANG_SPEC_ROW_ARGMAX_VERIFY, ruled B2 12-14).
+_LOGIT_BONUS_COL0 = _os.environ.get("SGLANG_Q38_LOGIT_BONUS_COL0", "0") == "1"
 
 _SPARSE_TOP_K_LIMIT = 128
 
@@ -595,7 +597,7 @@ def sample_uno_tree_target_tokens(
 ):
     """Sample one target token per verify node from compact top-k support. With
     return_support_ids, also the [rows, max_top_k] support ids when they are in canonical
-    order (SGLANG_Q38_LOGIT_TOPK; column 0 is then the argmax), else None."""
+    order (SGLANG_Q38_LOGIT_TOPK; column 0 is then the argmax) and SGLANG_Q38_LOGIT_BONUS_COL0, else None."""
     support_ids, support_probs = _build_sparse_target_support(
         next_token_logits=next_token_logits,
         sampling_info=sampling_info,
@@ -606,7 +608,7 @@ def sample_uno_tree_target_tokens(
     tokens = _sample_from_support(support_ids, support_probs, coins)
     if not return_support_ids:
         return tokens
-    canonical = logit_topk_applies(next_token_logits, max_top_k)
+    canonical = _LOGIT_BONUS_COL0 and logit_topk_applies(next_token_logits, max_top_k)
     return tokens, (support_ids.flatten(0, 1) if canonical else None)
 
 
