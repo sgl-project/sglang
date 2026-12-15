@@ -163,12 +163,12 @@ def _aiter_mxfp8_gemm_available() -> bool:
     return True
 
 
-def _aiter_has_preshuffled_mxfp8() -> bool:
+def _aiter_has_preshuffled_mxfp8(w_scale_block: str) -> bool:
     if not _aiter_mxfp8_gemm_available():
         return False
     from sglang.kernels.ops.gemm import mxfp8_aiter_gfx95
 
-    return mxfp8_aiter_gfx95._aiter_has_preshuffled_mxfp8()
+    return mxfp8_aiter_gfx95._aiter_has_preshuffled_mxfp8(w_scale_block)
 
 
 # decode / verify rows and the dot_scaled buckets the native test covers
@@ -201,7 +201,8 @@ class TestMxfp8AiterRouteGfx95(CustomTestCase):
         self._check_route(AITER_MS)
 
     @unittest.skipUnless(
-        _aiter_has_preshuffled_mxfp8(), "aiter FlyDSL MXFP8 GEMM (ROCm/aiter#5896)"
+        _aiter_has_preshuffled_mxfp8("32x32"),
+        "aiter FlyDSL MXFP8 GEMM (ROCm/aiter#5896)",
     )
     def test_preshuffled_weight_within_one_bf16_ulp_of_the_bf16_route(self):
         # 2049: a prefill row count, which the preshuffled weight also serves
@@ -252,8 +253,8 @@ NATIVE_AITER_MS = (1, 6, 33, 1025, 8320)
 
 
 @unittest.skipUnless(
-    is_hip() and is_gfx95_supported() and _aiter_has_preshuffled_mxfp8(),
-    "gfx950 aiter FlyDSL MXFP8 GEMM (ROCm/aiter#5896)",
+    is_hip() and is_gfx95_supported() and _aiter_mxfp8_gemm_available(),
+    "gfx950 aiter MXFP8 GEMM",
 )
 class TestMxfp8AiterNativeRouteGfx95(CustomTestCase):
     """A native MXFP8 checkpoint (per-row [N, K / 32] ue8m0 scales) through Fp8LinearMethod with
@@ -292,14 +293,28 @@ class TestMxfp8AiterNativeRouteGfx95(CustomTestCase):
         method.process_weights_after_loading(layer)
         return layer, lambda x: method.apply(layer, x)
 
+    @unittest.skipUnless(
+        _aiter_has_preshuffled_mxfp8("1x32"),
+        "aiter FlyDSL MXFP8 GEMM with 1x32 weight scales",
+    )
+    def test_preshuffled_weight_within_one_bf16_ulp_of_the_bf16_route(self):
+        with envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(True):
+            self._check_route(preshuffled=True)
+
     def test_within_one_bf16_ulp_of_the_bf16_route(self):
+        with envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(False):
+            self._check_route(preshuffled=False)
+
+    def _check_route(self, preshuffled):
         for n, k in NATIVE_AITER_SHAPES:
             torch.manual_seed(0)
             w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
             wq, ws = mxfp8_e4m3_quantize(w)
             w_bf16 = dequant_mxfp8_to_bf16(wq, ws)
             layer, route = self._layer(wq, ws)
-            self.assertEqual(layer.mxfp8_aiter_preshuffled, n % 16 == 0, (n, k))
+            self.assertEqual(
+                layer.mxfp8_aiter_preshuffled, preshuffled and n % 16 == 0, (n, k)
+            )
             for m in NATIVE_AITER_MS:
                 x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
                 ref = bf16_dequant_blockscaled_linear(x, w_bf16)

@@ -6,7 +6,6 @@ config from its tuned MXFP8 tables."""
 
 from __future__ import annotations
 
-import importlib.util
 from functools import cache
 from typing import Optional
 
@@ -18,19 +17,32 @@ from sglang.srt.environ import envs
 
 
 @cache
-def _aiter_has_preshuffled_mxfp8() -> bool:
-    # gemm_a8w8_blockscale forwards preshuffled group32 operands to FlyDSL since ROCm/aiter#5896
-    return importlib.util.find_spec("aiter.ops.flydsl.batched_gemm_a8w8") is not None
+def _aiter_has_preshuffled_mxfp8(w_scale_block: str) -> bool:
+    """Whether aiter's FlyDSL GEMM reads a preshuffled weight with this w_scale block:
+    32x32 since ROCm/aiter#5896, 1x32 since ROCm/aiter#6060."""
+    import aiter
+
+    if hasattr(aiter, "gemm_a8w8_blockscale_group32_supported"):  # ROCm/aiter#8086
+        return aiter.gemm_a8w8_blockscale_group32_supported(
+            w_scale_block, bpreshuffle=True
+        )
+    try:
+        from aiter.ops.flydsl.batched_gemm_a8w8 import bmm_a8w8_mxfp8_supported
+    except ImportError:
+        return False
+    return bmm_a8w8_mxfp8_supported(w_scale_block)
 
 
-def aiter_preshuffle_fits(n: int, k: int) -> bool:
-    """Whether aiter's preshuffled MXFP8 GEMM takes an [N, K] weight."""
-    return n % 16 == 0 and k % 32 == 0 and _aiter_has_preshuffled_mxfp8()
-
-
-def aiter_preshuffle_supported(n: int, k: int) -> bool:
-    """Whether an [N, K] weight of the 32x32-block aiter route is kept (16, 16)-preshuffled."""
-    return envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.get() and aiter_preshuffle_fits(n, k)
+def aiter_preshuffle_supported(n: int, k: int, w_scale_block: str) -> bool:
+    """Whether this aiter route keeps an [N, K] weight (16, 16)-preshuffled."""
+    flag = envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE
+    enabled = flag.get() if flag.is_set() else w_scale_block == "1x32"
+    return (
+        enabled
+        and n % 16 == 0
+        and k % 32 == 0
+        and _aiter_has_preshuffled_mxfp8(w_scale_block)
+    )
 
 
 def aiter_mxfp8_blockscaled_linear(
@@ -43,7 +55,7 @@ def aiter_mxfp8_blockscaled_linear(
 ) -> torch.Tensor:
     """Dense linear of the aiter route. input is bf16 (plain or on the fp8 grid, where the per-32
     requant is exact), or fp8 e4m3 with input_scale ue8m0 [M, K/32]. weight_preshuffled: weight is
-    aiter's (16, 16) shuffle of the [N, K] weight (aiter_preshuffle_fits)."""
+    aiter's (16, 16) shuffle of the [N, K] weight (aiter_preshuffle_supported)."""
     input_2d = input.view(-1, input.shape[-1])
     n = weight.shape[0]
     if input_2d.shape[0] == 0:

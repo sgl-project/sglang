@@ -261,6 +261,8 @@ Backend selection applies to **blockwise FP8**, **MXFP8** (dense linear), and **
 
 **MXFP8 dense linear:** `auto` picks `flashinfer_cutedsl` on Blackwell GPUs where FlashInfer's CuTe DSL kernel is supported and `flashinfer_cutlass` on other Blackwell GPUs, DeepGEMM on Hopper (SM90), the gfx95 kernel on ROCm, and `xpu_scaled_mm` on Intel XPU. Other devices have no MXFP8 dense kernel and raise an error. `flashinfer_cutlass` is fastest on most shapes; `flashinfer_trtllm` is faster only at small M.
 
+**MXFP8 dense linear, AMD gfx950:** `auto` uses Triton `dot_scaled`; `aiter` runs every native MXFP8 dense linear on AITER's MXFP8 GEMM with a (16, 16)-preshuffled weight. `SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE=0` keeps the plain weight.
+
 **MXFP8 dense linear, HALOps (opt-in):** `--fp8-gemm-backend halops` routes MXFP8 (group-32) dense linear GEMM through [HALOps](https://github.com/PaddlePaddle/HALOps) w8a8 kernels on SM100. The package is published on PaddlePaddle's CUDA 13.2 package page rather than PyPI; the official Docker image installs it, and outside Docker install it explicitly:
 
 ```bash Command
