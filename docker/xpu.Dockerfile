@@ -98,7 +98,7 @@ RUN echo "Cloning ${SG_LANG_BRANCH} from ${SG_LANG_REPO}" && \
         echo "Invalid SG_LANG_KERNEL_SOURCE=${SG_LANG_KERNEL_SOURCE} (expected wheel or source)" && exit 1; \
     fi && \
     cp pyproject_xpu.toml pyproject.toml && \
-    uv pip install --no-cache ".[dev,diffusion]" && \
+    uv pip install --no-cache ".[dev,diffusion,tracing]" && \
     uv pip install --no-cache --no-deps xgrammar==0.1.33 && \
     uv pip install --no-cache apache-tvm-ffi==0.1.11
 

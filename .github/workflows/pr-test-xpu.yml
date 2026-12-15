@@ -236,7 +236,7 @@ jobs:
           # Fetch tags so setuptools_scm resolves a real version instead of
           # falling back to 0.0.0 on a shallow/tag-less checkout.
           docker exec -w /sglang-checkout "${CONTAINER_NAME}" git fetch origin '+refs/tags/*:refs/tags/*' --force
-          docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache .
+          docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache ".[tracing]"
           docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache --no-deps xgrammar==0.1.33
 
       # Single definition, reused by multimodal-gen-test-1-gpu-xpu below. Here it runs on
@@ -381,7 +381,7 @@ jobs:
           # Fetch tags so setuptools_scm resolves a real version instead of
           # falling back to 0.0.0 on a shallow/tag-less checkout.
           docker exec -w /sglang-checkout "${CONTAINER_NAME}" git fetch origin '+refs/tags/*:refs/tags/*' --force
-          docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache .
+          docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache ".[tracing]"
           docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache --no-deps xgrammar==0.1.33
 
       - *diffusion-tests
