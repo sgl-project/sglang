@@ -41,6 +41,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_co
     _release_device_state,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
+    enter_use_dtype,
     use_dtype_copies_dtype,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
@@ -1321,6 +1322,34 @@ def test_only_components_whose_uses_disagree_keep_load_dtype():
     )
     assert t2v_vae.weight.dtype == torch.bfloat16
     assert use_dtype_copies_dtype(t2v_vae) is None
+
+
+def test_failed_enter_use_dtype_points_every_tensor_back_at_its_original(monkeypatch):
+    """A cast that fails partway must not leave tensors on copies leave_use_dtype cannot
+    find, which would silently run every later use in the copy dtype."""
+    module = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    module[0].register_buffer("scale", torch.ones(4))
+    refs = _tensor_refs(module)
+    original_to = torch.Tensor.to
+    casts = []
+
+    def fail_third_cast(tensor, *args, **kwargs):
+        if kwargs.get("dtype") == torch.float16:
+            casts.append(tensor)
+            if len(casts) == 3:
+                raise torch.OutOfMemoryError("CUDA out of memory")
+        return original_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", fail_third_cast)
+    with pytest.raises(torch.OutOfMemoryError):
+        enter_use_dtype(module, torch.float16)
+    monkeypatch.setattr(torch.Tensor, "to", original_to)
+
+    _assert_points_at_original_tensors(refs)
+    assert {
+        tensor.dtype for tensor in chain(module.parameters(), module.buffers())
+    } == {torch.float32}
+    assert use_dtype_copies_dtype(module) is None
 
 
 @pytest.mark.parametrize(
