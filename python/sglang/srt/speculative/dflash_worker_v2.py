@@ -213,9 +213,9 @@ def _unit_scale_on_hip(scale):
 
 
 class _DflashDraftSampler:
-    """Capture-safe greedy argmax over the target LM head, run inside the draft
-    cuda graph so the draft sampling is captured and counted in fwd_occupancy.
-    DFLASH's draft has no head of its own; it borrows the target `lm_head`.
+    """Capture-safe greedy argmax over a dense LM head, run inside the draft
+    cuda graph so draft sampling is captured and counted in fwd_occupancy.
+    Drafts borrow the target head unless they declare their own.
 
     tp=1: plain argmax over the local (full) vocab shard.
     tp>1: per-rank shard (max, global id) -> all-gather -> first-max select.
@@ -303,6 +303,25 @@ def _resolve_dflash_embedding_module(draft_model, target_model):
             return embed_module
     # The target's embedding is read in the caller's scope.
     return target_model.get_input_embeddings()
+
+
+def _resolve_dflash_sampling_head(
+    draft_model, target_model, *, has_own_lm_head: bool, draft_tp_size: int
+):
+    if not has_own_lm_head:
+        return unwrap_lora_layer(target_model.lm_head)
+
+    lm_head = draft_model.own_lm_head
+    if lm_head is None:
+        raise ValueError("DFLASH drafter declares an lm_head but has no loaded head.")
+    if draft_tp_size != 1:
+        weight = dict(lm_head.named_parameters(recurse=False)).get("weight")
+        if not is_dense_head_weight(weight):
+            raise ValueError(
+                "DFLASH with a quantized draft lm_head is only supported at "
+                f"draft_tp_size=1, got draft_tp_size={draft_tp_size}."
+            )
+    return lm_head
 
 
 def _draft_rows(draft_model, block_hidden):
@@ -408,8 +427,7 @@ class _SelectorDraftSampler:
     def prepare_step(self, *, bs: int, sampling_info) -> None:
         self._force_greedy.set(sampling_info.facts.all_greedy)
 
-    def __call__(self, hidden_states, input_ids, req_pool_indices):
-        bs = hidden_states.shape[0] // self.block_size
+    def _resolve_rows(self, bs, req_pool_indices):
         if self.sampling_enabled:
             resolve_greedy_rows_by_slot(
                 self.sampling_params_table,
@@ -418,6 +436,10 @@ class _SelectorDraftSampler:
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
             )
+
+    def __call__(self, hidden_states, input_ids, req_pool_indices):
+        bs = hidden_states.shape[0] // self.block_size
+        self._resolve_rows(bs, req_pool_indices)
         block_ids = input_ids.view(bs, self.block_size)
         hs = hidden_states.view(bs, self.block_size, -1)
         if self.fused_select is not None:
@@ -578,6 +600,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
     _split_accept_group = None
+    _selector_sampler_cls = _SelectorDraftSampler
 
     @property
     def has_bound_runtime(self) -> bool:
@@ -688,6 +711,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._lilicorr_anchor: Optional[torch.Tensor] = None
         draft_config = parse_dflash_draft_config(
             draft_hf_config=self.draft_model_runner.model_config.hf_config
+        )
+        self._sampling_lm_head = _resolve_dflash_sampling_head(
+            self.draft_model,
+            target_worker.model_runner.model,
+            has_own_lm_head=draft_config.has_own_lm_head,
+            draft_tp_size=self.draft_parallel_layout.attn_tp_size,
         )
         self.corrector = getattr(self.draft_model, "corrector", None)
         self._corrector_sampler: Optional[CorrectorDraftSampler] = None
@@ -1435,9 +1464,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self.block_size <= 1:
             return _eager("block_size<=1")
         target_model = self._target_worker.model_runner.model
-        lm_head = unwrap_lora_layer(getattr(target_model, "lm_head", None))
+        lm_head = self._sampling_lm_head
         if lm_head is None:
-            return _eager("no target lm_head")
+            return _eager("no sampling lm_head")
         sampling_params_table = self.draft_model_runner.sampling_params_pool.table
 
         # A gate-admitted quantized head is capture-safe: the target's own
@@ -1463,7 +1492,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "(sampling_enabled=%s).",
                     self._selector_sampling_enabled,
                 )
-            return _SelectorDraftSampler(
+            return self._selector_sampler_cls(
                 draft_model=self.draft_model,
                 block_size=self.block_size,
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
@@ -2221,7 +2250,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         lm_head,
         chunk_size: int,
     ) -> torch.Tensor:
-        """Greedy argmax over a target LM head that has no dense ``weight``.
+        """Greedy argmax over a sampling LM head that has no dense ``weight``.
 
         A GGUF head stores packed ``qweight`` plus a type tag, so the dense path's
         ``weight[:num_org]`` slicing has nothing to slice. Logits come from the
@@ -2232,7 +2261,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         tp_size = int(get_parallel().tp_group.world_size)
         if tp_size != 1:
             raise RuntimeError(
-                "DFLASH with a quantized target lm_head is only supported at "
+                "DFLASH with a quantized sampling lm_head is only supported at "
                 f"tp=1, got tp_size={tp_size}."
             )
 
@@ -2257,7 +2286,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         lm_head,
         chunk_size: int = 256,
     ) -> torch.Tensor:
-        """Greedy argmax over the target LM head in a TP-safe way.
+        """Greedy argmax over the sampling LM head in a TP-safe way.
 
         We cannot materialize full logits for large vocabularies efficiently, and with
         TP>1 each rank only owns a shard of the LM head weight. This computes the
@@ -3442,8 +3471,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             else:
                 # The draft KV goes to the slots the target prefill just wrote.
                 draft_cache_loc = self._draft_write_ids(iteration_ids)
+            target_hidden, extra_hidden = self._split_target_hidden(
+                logits_output.hidden_states
+            )
             self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
+                target_hidden=target_hidden,
                 cache_loc=draft_cache_loc,
                 swa_cache_loc=(
                     None
@@ -3468,6 +3500,13 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+            self._after_target_prefill(
+                batch,
+                extra_hidden,
+                next_token_ids,
+                logits_output.mm_input_embeds,
+                iteration_ids,
+            )
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -3558,13 +3597,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         embed_module = unwrap_lora_layer(
             _resolve_dflash_embedding_module(self.draft_model, target_model)
         )
-        lm_head = unwrap_lora_layer(getattr(target_model, "lm_head", None))
+        lm_head = self._sampling_lm_head
         if lm_head is None or not (
             hasattr(lm_head, "weight")
             or callable(getattr(getattr(lm_head, "quant_method", None), "apply", None))
         ):
             raise RuntimeError(
-                "DFLASH requires the target model to expose `lm_head` with either "
+                "DFLASH requires the selected sampling head to expose either "
                 "`weight` or a `quant_method` that can produce logits."
             )
 
@@ -3636,6 +3675,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 device=device,
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
+        self._fill_draft_block(batch, block_ids)
 
         if self._full_embed_gpu is not None:
             # A borrowed embedding may use target-wide collectives, while
@@ -3647,7 +3687,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             noise_embedding = embed_module(block_ids)
         if self._noise_embed_scale != 1.0:
             noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+        input_embeds = self._condition_draft_embeds(
+            noise_embedding.view(-1, noise_embedding.shape[-1])
+        )
 
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
@@ -4144,7 +4186,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
-        hidden = logits_output.hidden_states
+        hidden, extra_hidden = self._split_target_hidden(logits_output.hidden_states)
         if hidden is None:
             raise RuntimeError(
                 "DFLASH verify requires target hidden states, but got None."
@@ -4182,6 +4224,14 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
+        self._after_target_verify(
+            batch,
+            extra_hidden,
+            accept.tokens,
+            accept.accept_lens,
+            accept.new_seq_lens,
+            iteration_ids,
+        )
 
         next_draft_input = self._make_next_draft_input_decode(
             bonus_tokens=accept.bonus_tokens,
@@ -4211,6 +4261,25 @@ class DFlashWorkerV2(BaseSpecWorker):
             indexer_topk_output=indexer_topk_output,
             kv_weight_version_record=kv_weight_version_record,
         )
+
+    def _split_target_hidden(self, hidden):
+        return hidden, None
+
+    def _fill_draft_block(self, batch: ScheduleBatch, block_ids: torch.Tensor) -> None:
+        pass
+
+    def _condition_draft_embeds(self, input_embeds: torch.Tensor) -> torch.Tensor:
+        return input_embeds
+
+    def _after_target_prefill(
+        self, batch, extra_hidden, next_token_ids, mm_input_embeds, iteration_ids
+    ) -> None:
+        pass
+
+    def _after_target_verify(
+        self, batch, extra_hidden, out_tokens, commit_lens, new_seq_lens, iteration_ids
+    ) -> None:
+        pass
 
     def _note_non_decode_step(self) -> None:
         self._info_dumper.note_non_decode_step()

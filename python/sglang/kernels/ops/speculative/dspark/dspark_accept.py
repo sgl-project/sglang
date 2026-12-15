@@ -385,6 +385,7 @@ def _split_eligible(
     num_logits: int,
     has_predrawn_coins: bool = False,
 ) -> bool:
+    """Return whether to split dense top-p accept sampling across DP-TP ranks."""
     # Pre-drawn coins indicate the caller already sliced requests (e.g. rows layout);
     # never split a second time.
     if (
