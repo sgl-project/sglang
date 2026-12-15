@@ -103,6 +103,7 @@ from sglang.srt.configs.all_configs import (
     Step3VLConfig,
     Step5Config,
     Step5VLConfig,
+    VILAConfig,
     Xing4_0Config,
     XllmConfig,
 )

@@ -104,6 +104,7 @@ from sglang.srt.configs.step3p5 import Step3p5Config
 from sglang.srt.configs.step3p7 import Step3p7Config
 from sglang.srt.configs.step5 import Step5Config, Step5VLConfig
 from sglang.srt.configs.unlimited_ocr import UnlimitedVLConfig
+from sglang.srt.configs.vila import VILAConfig
 from sglang.srt.configs.xing4_0 import Xing4_0Config
 from sglang.srt.configs.zaya import ZayaConfig
 
@@ -203,6 +204,7 @@ __all__ = [
     "InklingModelConfig",
     "InklingVisionConfig",
     "UnlimitedVLConfig",
+    "VILAConfig",
     "Xing4_0Config",
     "ZayaConfig",
 ]
