@@ -248,9 +248,10 @@ def collect_meta(args: argparse.Namespace, world_size: int) -> Dict[str, str]:
 
     A champion is only the right choice on the machine and configuration it was measured on, so the server can refuse a
     table that does not match the setup it runs in. The timing options are recorded so that runs timed differently are
-    not pooled, and so that the summary knows how many all-reduces a graph replay holds. The commands that read the
-    setup are not bounded here: the launcher kills a run that stops making progress after ``--run-timeout``. Needs
-    torch.
+    not pooled, and so that the summary knows how many all-reduces a graph replay holds. The caller can add a key of
+    its own, which is written to the meta file but takes no part in the pooling: only ``META_KEYS`` decides whether
+    two runs belong together. The commands that read the setup are not bounded here: the launcher kills a run that
+    stops making progress after ``--run-timeout``. Needs torch.
     """
     import torch
 
