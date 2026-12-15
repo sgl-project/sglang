@@ -296,6 +296,9 @@ class ErgoMoEFeedForward(nn.Module):
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
+        # The AITER runner keeps global expert ids and masks the experts of other
+        # ranks, while the per-expert norm indexes this rank's scale table.
+        self.keeps_global_expert_ids = get_moe_runner_backend().is_aiter()
         if get_moe_runner_backend().is_flashinfer_mxfp4():
             raise ValueError(
                 "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
@@ -322,6 +325,22 @@ class ErgoMoEFeedForward(nn.Module):
         ex |= {"quant_config": ex_qcfg, "prefix": pf("experts")}
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
         self.experts = FusedMoE(**ex, no_combine=True, no_combine_rows=True)
+        if (
+            isinstance(self.experts.quant_method, Mxfp4MoEMethod)
+            and self.experts.quant_method.use_marlin
+        ):
+            if h % 256 != 0 or c.moe_intermediate_size % 128 != 0:
+                raise ValueError(
+                    "Ergo MXFP4 with --moe-runner-backend marlin requires "
+                    "hidden_size divisible by 256 and moe_intermediate_size "
+                    f"divisible by 128 (got hidden_size={h}, "
+                    f"moe_intermediate_size={c.moe_intermediate_size})."
+                )
+            self._derived_weight_cache_error = (
+                "Ergo MXFP4 with --moe-runner-backend marlin repacks expert "
+                "weights and scales in place after loading and does not "
+                "support online weight updates."
+            )
         self.expert_output_norm = ErgoNormScale((ne, h))
         sh_tp = (p.shared_experts_tp_size or 1) > 1
         self.shard_shared_expert = sh_tp
@@ -522,6 +541,15 @@ class ErgoMoEFeedForward(nn.Module):
             combine_input=self._finalize_routes(dispatch_output, routes)
         )
 
+    def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Expert ids as slots of this rank's experts.
+
+        Ids of other ranks' experts fall outside [0, n_local), which the finalize kernels
+        already treat as "not on this rank".
+        """
+        ids = topk_ids.to(torch.int32)
+        return ids - self.first_local_expert_id if self.keeps_global_expert_ids else ids
+
     def _finalize_routes(
         self, d_out: DispatchOutput, routes: CombineInput
     ) -> CombineInput:
@@ -530,7 +558,7 @@ class ErgoMoEFeedForward(nn.Module):
         ]
         if isinstance(routes, StandardCombineInput):
             local_topk = d_out.topk_output
-            local_ids = local_topk.topk_ids.to(torch.int32)
+            local_ids = self._local_expert_ids(local_topk.topk_ids)
             if routes.route_index is not None:
                 return StandardCombineInput(
                     hidden_states=_ep.expert_rmsnorm_weighted_sum_indexed(
