@@ -848,7 +848,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
         return True
 
     def _ucache_fused_conv_supported(self) -> bool:
-        if not envs.SGLANG_ENABLE_GDN_UCACHE_FUSED_CONV.get() or self.is_draft_worker:
+        flag = envs.SGLANG_ENABLE_GDN_UCACHE_FUSED_CONV
+        # On by default on SM107; an explicit setting wins.
+        if not (flag.get() if flag.is_set() else is_sm107()) or self.is_draft_worker:
             return False
         reason = None
         if self._gdn_ucache_verifier is None:
@@ -861,7 +863,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 "SGLANG_ENABLE_GDN_UCACHE_PDL=1"
             )
         if reason is not None:
-            logger.warning("SGLANG_ENABLE_GDN_UCACHE_FUSED_CONV not taken: %s", reason)
+            if flag.is_set():
+                logger.warning("SGLANG_ENABLE_GDN_UCACHE_FUSED_CONV not taken: %s", reason)
             return False
         return True
 

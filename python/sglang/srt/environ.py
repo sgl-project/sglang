@@ -2677,7 +2677,7 @@ class Envs:
     # --enable-gdn-replayssm-ucache with Q38_GDN_FRONT and the strided / PDL flush (SM107): the
     # target-verify conv runs inside the u-cache flush kernel, each (key head, row) CTA convolving
     # its own q / k / v channels before it reads them (same results); launches whose CTAs split a
-    # key head keep the separate conv.
+    # key head keep the separate conv. Unset: on on SM107, off elsewhere (gdn_backend.py).
     SGLANG_ENABLE_GDN_UCACHE_FUSED_CONV = EnvBool(False)
     # The same flush launch applies the verify's gated RMSNorm to its output before storing it
     # (16-lane x 8-row partial sums, as the Triton norm reduces a 128-wide row; not shown bitwise).
