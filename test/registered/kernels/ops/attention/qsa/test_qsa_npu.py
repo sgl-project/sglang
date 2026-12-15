@@ -1,17 +1,23 @@
 """NPU QSA selection, KV layout and graph metadata updates."""
 
 import sys
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend_module
-from sglang.srt.layers.attention.qsa import kernel, mqa
-from sglang.srt.layers.attention.qsa.metadata import build_qsa_row_ranges
+from sglang.srt.layers.attention.qsa import kernel, mqa, qsa_indexer
+from sglang.srt.layers.attention.qsa.metadata import (
+    QSAIndexerMetadata,
+    build_qsa_row_ranges,
+)
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
+from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+from sglang.srt.mem_cache.qsa_kv_pool import qsa_pending_ring_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -78,6 +84,88 @@ def test_qwen38_packed_prefill_selection():
     _check_selected(actual, scores, starts.cpu(), ends.cpu(), positions, row_lengths)
 
 
+def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
+    # Rank 7 exchanges compact blocks with three KV groups and pads three rows.
+    rows = 8192 - 3
+    layout = QSAPrefillTPLayout.build(rows, tp_size=8, rank=7, num_kv_groups=4)
+    positions = torch.arange(rows, dtype=torch.int32, device="npu")
+    request_ids = torch.zeros_like(positions)
+    lengths = positions.new_tensor([rows])
+    q = torch.ones(rows, 4, 128, dtype=torch.bfloat16, device="npu")
+    keys = _index_keys(rows // 4)
+    # Supply precomputed projections and compressed keys; exercise the real
+    # metadata, row selection, scoring and exchange through the NPU entry point.
+    indexer = SimpleNamespace(
+        layer_id=0,
+        index_n_heads=q.shape[1],
+        token_topk=2048,
+        block_topk=512,
+        compress_ratio=4,
+        project_qk=lambda hidden, positions, query_slice, **_: (
+            hidden[query_slice],
+            None,
+            False,
+        ),
+        update_key_state_and_compress=lambda *args, **kwargs: None,
+    )
+    indexer._forward_impl = partial(QSAIndexer._forward_impl, indexer)
+    indexer.select_prefill_tokens = partial(QSAIndexer.select_prefill_tokens, indexer)
+    indexer._exchange_prefill_blocks = partial(
+        QSAIndexer._exchange_prefill_blocks, indexer
+    )
+    metadata = QSAIndexerMetadata(
+        sequence_lengths=lengths,
+        token_to_batch_idx=request_ids,
+        token_slot_table=positions.unsqueeze(0),
+        out_cache_loc=positions,
+        token_to_kv_pool=SimpleNamespace(get_qsa_compressed_k_buffer=lambda _: keys),
+        compress_ratio=4,
+        block_topk=512,
+        pending_ring_slots=positions,
+        prefill_sequence_lengths_cpu=(rows,),
+        prefill_tp_layout=layout,
+    )
+    full_blocks = indexer.select_prefill_tokens(
+        q,
+        keys,
+        request_ids,
+        (positions + 1) // 4,
+        positions,
+        lengths.expand(rows),
+        defer_expansion=True,
+    )
+
+    def exchange(blocks, splits):
+        assert splits == [0, 1024, 0, 1024, 0, 1024, 0, 0]
+        sent = blocks.view(3, 1024, 512)
+        torch.testing.assert_close(sent[1:], sent[0].expand_as(sent[1:]))
+        assert (sent[:, -3:] == -1).all().item()
+        return full_blocks[4096:7168]
+
+    monkeypatch.setattr(qsa_indexer, "qsa_all_to_all", exchange)
+    actual = QSAIndexer.forward_npu(
+        indexer,
+        q,
+        positions,
+        SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+        metadata,
+    )
+    expected = kernel.torch_expand_qsa_block_indices(
+        full_blocks[4096:].cpu(),
+        positions[4096:].cpu(),
+        lengths.expand(rows - 4096).cpu(),
+        4,
+        2048,
+    )
+    # The shard can select a different Top-K implementation. Compare membership.
+    torch.testing.assert_close(
+        actual.cpu().sort(dim=-1).values,
+        expected.sort(dim=-1).values,
+        atol=0,
+        rtol=0,
+    )
+
+
 @pytest.mark.parametrize(
     "mode,batch_size,heads",
     [
@@ -106,6 +194,7 @@ def test_qsa_graph_request_updates(mode, batch_size, heads, runtime_context):
     index_q = torch.ones(rows, 4, 128, device="npu", dtype=k.dtype)
     pool = SimpleNamespace(
         qsa_compress_ratio=4,
+        qsa_ring_size=qsa_pending_ring_size(4, 4),
         qsa_block_topk=512,
         qsa_index_kv_heads=1,
         qsa_index_head_dim=128,
