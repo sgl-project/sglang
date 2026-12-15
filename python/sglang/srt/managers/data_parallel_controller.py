@@ -41,6 +41,7 @@ from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
 from sglang.srt.managers.decode_rank_binder import (
     DecodeRankBinder,
     keeps_home_rank,
+    late_rank_bind_by_tokens,
     late_rank_bind_enabled,
 )
 from sglang.srt.managers.io_struct import (
@@ -271,6 +272,7 @@ class DataParallelController:
                 get_parallel().num_dp_ranks,
                 stay_slack=envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_STAY_SLACK.get(),
                 pin_cap=envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_PIN_CAP.get(),
+                by_tokens=late_rank_bind_by_tokens(self.load_balance_method),
             )
             if not get_parallel().attn_dp_enabled:
                 # Plain DP: an ipc name every scheduler's PortArgs carries. With

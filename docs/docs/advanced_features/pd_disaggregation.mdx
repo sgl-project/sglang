@@ -83,18 +83,24 @@ policy on both sides.
 ### Choosing the decode DP rank at prefill completion
 
 With several decode DP ranks, the DP controller picks a request's rank when the
-request arrives. Under `prefill_complete` the request holds no decode KV until
-its prefill is done, which can be seconds later, so the rank picked at arrival
-says little about that rank's load when the request starts to decode. Set
+request arrives: the request goes to prefill and decode together so that the
+bootstrap handshake starts early. Under `prefill_complete` the request holds no
+decode KV until its prefill is done, and how long that takes varies widely with
+how much of the prompt the prefill cache already holds, so the rank picked at
+arrival says little about that rank's load when the request starts to decode. Set
 `SGLANG_DISAGG_DECODE_LATE_RANK_BIND=1` on the decode server (default off) to
 pick again at that moment: when prefill reports readiness, the rank that waited
 for it asks the DP controller, which keeps the request there or re-sends it to
-the rank bound to the fewest requests. The new rank takes over the bootstrap
+the least loaded rank by the decode server's `--load-balance-method`:
+`total_requests` counts the requests bound to each rank, and `total_tokens` the
+KV tokens they hold, then the requests. Any other method falls back to
+`total_requests`, with a warning. The new rank takes over the bootstrap
 room with one control message to prefill; nothing was allocated or published on
 the first rank.
 
-- `SGLANG_DISAGG_DECODE_LATE_RANK_BIND_STAY_SLACK` (default 0): keep the arrival
-  rank when it holds at most this many requests more than the least loaded rank.
+- `SGLANG_DISAGG_DECODE_LATE_RANK_BIND_STAY_SLACK` (default 0): with
+  `total_requests`, keep the arrival rank when it holds at most this many
+  requests more than the least loaded rank.
 - `SGLANG_DISAGG_DECODE_LATE_RANK_BIND_PIN_CAP` (default 16): a request the
   router pinned to a rank (`routed_dp_rank`) leaves it only when that rank
   already holds this many requests.
@@ -105,8 +111,9 @@ runtime PD role switching or elastic EP; elsewhere the variable has no effect.
 It needs the Mooncake transfer backend and is ignored, with a warning, with
 another backend or under Ray. The hand-over message is part of Mooncake's
 control-plane Transport Ver 2, which a decode server offers only with this
-variable set. Requests whose prefill worker negotiated an older version, and
-multimodal or session requests, stay on the rank they arrived on.
+variable set. Requests whose prefill worker negotiated an older version,
+multimodal requests and session requests stay on the rank they arrived on; a
+bare `session_id` counts as a session only with `--enable-session-radix-cache`.
 
 ## Profiling in PD Disaggregation Mode
 

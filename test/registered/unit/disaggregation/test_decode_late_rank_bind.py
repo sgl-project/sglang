@@ -50,6 +50,7 @@ from sglang.srt.managers.data_parallel_controller import (
 from sglang.srt.managers.decode_rank_binder import (
     PARKED_TTL_MARGIN_S,
     DecodeRankBinder,
+    late_rank_bind_by_tokens,
     late_rank_bind_enabled,
 )
 from sglang.srt.managers.io_struct import (
@@ -94,6 +95,13 @@ def _binder(bounds, **kwargs):
     binder = DecodeRankBinder(len(bounds), **kwargs)
     binder.update([_load(r, bound=b) for r, b in enumerate(bounds)], now=0.0)
     return binder
+
+
+def _session_radix_cache(enabled):
+    return patch(
+        "sglang.srt.managers.decode_rank_binder.get_memory",
+        return_value=SimpleNamespace(enable_session_radix_cache=enabled),
+    )
 
 
 class TestRule(CustomTestCase):
@@ -145,6 +153,67 @@ class TestRule(CustomTestCase):
         self.assertEqual(binder.choose(0, range(3), pinned=True), 1)
         binder = _binder([17, 17, 18], pin_cap=16)
         self.assertEqual(binder.choose(0, range(3), pinned=True), 0)
+
+
+class TestTokenRule(CustomTestCase):
+    """--load-balance-method total_tokens: KV tokens first, then bound requests."""
+
+    def binder(self, loads, **kwargs):
+        binder = DecodeRankBinder(len(loads), by_tokens=True, **kwargs)
+        binder.update(
+            [_load(r, bound=b, tokens=t) for r, (b, t) in enumerate(loads)], now=0.0
+        )
+        return binder
+
+    def test_moves_to_the_rank_with_the_fewest_tokens(self):
+        binder = self.binder([(2, 900), (9, 100), (4, 300)])
+        self.assertEqual(binder.choose(0, range(3)), 1)
+
+    def test_equal_tokens_go_to_the_rank_with_fewer_requests(self):
+        binder = self.binder([(5, 500), (7, 100), (3, 100)])
+        self.assertEqual(binder.choose(0, range(3)), 2)
+
+    def test_home_stays_when_it_holds_the_fewest_tokens(self):
+        binder = self.binder([(9, 100), (1, 100), (2, 300)])
+        self.assertEqual(binder.choose(0, range(3)), 1)
+        binder = self.binder([(9, 50), (1, 100), (2, 300)])
+        self.assertEqual(binder.choose(0, range(3)), 0)
+
+    def test_unconfirmed_binds_count_their_prompt_tokens(self):
+        binder = self.binder([(0, 1000), (0, 400), (0, 500)])
+        req = SimpleNamespace(rid="a", bootstrap_room=1, input_ids=[0] * 300)
+        binder.park(req, 0, now=0.0)
+        self.assertEqual(binder.decide("a", 0, range(3), room=1, now=0.0)[0], 1)
+        # Rank 1 now holds 400 + 300 unconfirmed tokens: rank 2 is lighter.
+        self.assertEqual(binder.choose(0, range(3)), 2)
+
+    def test_a_pinned_request_still_leaves_only_at_the_cap(self):
+        binder = self.binder([(15, 900), (2, 100)], pin_cap=16)
+        self.assertEqual(binder.choose(0, range(2), pinned=True), 0)
+        binder = self.binder([(16, 900), (2, 100)], pin_cap=16)
+        self.assertEqual(binder.choose(0, range(2), pinned=True), 1)
+
+
+class TestLoadBalanceMethod(CustomTestCase):
+    def test_the_decode_load_balance_method_picks_the_rule(self):
+        with patch("sglang.srt.managers.decode_rank_binder.print_warning_once") as warn:
+            self.assertTrue(late_rank_bind_by_tokens(LoadBalanceMethod.TOTAL_TOKENS))
+            self.assertFalse(late_rank_bind_by_tokens(LoadBalanceMethod.TOTAL_REQUESTS))
+        warn.assert_not_called()
+
+    def test_other_methods_fall_back_to_requests_with_a_warning(self):
+        for method in (
+            LoadBalanceMethod.ROUND_ROBIN,
+            LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM,
+        ):
+            with (
+                self.subTest(method=method),
+                patch(
+                    "sglang.srt.managers.decode_rank_binder.print_warning_once"
+                ) as warn,
+            ):
+                self.assertFalse(late_rank_bind_by_tokens(method))
+                warn.assert_called_once()
 
 
 class TestInFlightAccounting(CustomTestCase):
@@ -684,11 +753,18 @@ class TestController(CustomTestCase):
         mm.mm_inputs = {"mm_items": []}
         session = _tokenized("session")
         session.session_params = {"id": "s"}
-        session_id = _tokenized("session-id")
-        session_id.session_id = "s"
-        for req in (mm, session, session_id):
+        for req in (mm, session):
             ctl.round_robin_scheduler(req)
         self.assertEqual(ctl.rank_binder.parked, {})
+
+    def test_a_bare_session_id_pins_only_with_the_session_radix_cache(self):
+        for enabled, parked in ((False, ["session-id"]), (True, [])):
+            with self.subTest(enabled=enabled), _session_radix_cache(enabled):
+                ctl = _controller(2)
+                req = _tokenized("session-id")
+                req.session_id = "s"
+                ctl.round_robin_scheduler(req)
+                self.assertEqual(list(ctl.rank_binder.parked), parked)
 
     def test_switch_off_parks_nothing(self):
         ctl = _controller(2)
@@ -1472,7 +1548,7 @@ class TestDecodeRank(CustomTestCase):
         self.assertFalse(entry.late_bound)
 
     def test_multimodal_and_session_requests_stay_home_without_asking(self):
-        for name in ("multimodal_inputs", "session_id", "session"):
+        for name in ("multimodal_inputs", "session"):
             with self.subTest(name=name):
                 entry = self.entry()
                 setattr(entry.req, name, object())
@@ -1480,6 +1556,16 @@ class TestDecodeRank(CustomTestCase):
                 self.poll(queue)
                 self.assertEqual(self.questions, [])
                 self.assertTrue(entry.waiting_for_input)
+
+    def test_a_bare_session_id_asks_unless_the_session_radix_cache_is_on(self):
+        for enabled, asks in ((False, True), (True, False)):
+            with self.subTest(enabled=enabled), _session_radix_cache(enabled):
+                self.questions = []
+                entry = self.entry()
+                entry.req.session_id = "s"
+                queue = self.queue_with(entry)
+                self.poll(queue)
+                self.assertEqual(len(self.questions) == 1, asks)
 
     def test_a_rank_without_the_controller_socket_does_not_ask(self):
         entry = self.entry()
