@@ -92,13 +92,8 @@ class _SpellingEncoder:
                 if self.backend.pre_tokenizer is not None
                 else [(text, None)]
             )
-            # The pieces need not join back to the spelling: ByteLevel rewrites
-            # the characters of every one of them, and the decode check below
-            # compares against the spelling as it was added. What a decode check
-            # alone cannot tell apart -- a word separator injected at position 0
-            # that the decoder strips again -- is a backend that rewrites the
-            # start of a sequence, and `_cut_safe` rejects those before an
-            # encoder is built for one.
+            # ByteLevel rewrites the characters of every piece, so they need not
+            # join back; sequence-start rewrites are rejected by `_cut_safe`.
             ids = [
                 t.id for piece, _ in pieces for t in self.backend.model.tokenize(piece)
             ]
@@ -119,11 +114,8 @@ def _normalizer_safe(cfg: Optional[Dict[str, Any]]) -> bool:
 
 
 def _prefixes_sequence_start(cfg: Optional[Dict[str, Any]]) -> bool:
-    """Whether a pre-tokenizer prepends its word separator to whatever starts a
-    sequence. ByteLevel does when ``add_prefix_space`` is on, exactly like
-    Metaspace with ``prepend_scheme="first"`` or ``"always"``, so every slice cut
-    after a placeholder would gain a leading space. `_pre_tokenizer_safe` accepts
-    ByteLevel whatever its settings are, so read them here."""
+    """Whether the pre-tokenizer prepends a space to whatever starts a sequence;
+    `_pre_tokenizer_safe` accepts ByteLevel regardless of ``add_prefix_space``."""
     if cfg is None:
         return False
     if cfg.get("type") == "Sequence":
@@ -132,9 +124,8 @@ def _prefixes_sequence_start(cfg: Optional[Dict[str, Any]]) -> bool:
 
 
 def _cut_safe(backend: Any) -> bool:
-    """Whether the rendered prompt can be cut at a spelling and each slice
-    encoded on its own: the normalizer and the pre-tokenizer must act on each
-    piece independently of its place in the sequence."""
+    """Whether the prompt can be cut at a spelling: the normalizer and the
+    pre-tokenizer must act on each piece independently of its place."""
     try:
         cfg = json.loads(backend.to_str())
     except Exception:

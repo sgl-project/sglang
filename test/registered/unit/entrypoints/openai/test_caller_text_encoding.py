@@ -67,7 +67,7 @@ TOOL_CALL_CLOSE = _LT + "/tool_call>"
 _SPECIAL = [IM_START, IM_END]
 _ADDED = [THINK_OPEN, THINK_CLOSE, TOOL_CALL_OPEN, TOOL_CALL_CLOSE]
 # A DeepSeek-style fullwidth spelling: no ASCII at all, so ByteLevel remaps
-# every byte of it. Spelled from pieces, like the markers above.
+# every byte of it.
 _FULLVBAR = "\uff5c"
 FULLWIDTH_USER = _LT + _FULLVBAR + "User" + _FULLVBAR + ">"
 _NONASCII_ADDED = [FULLWIDTH_USER]
@@ -176,10 +176,8 @@ def _tokenizer(add_prefix_space: bool = False):
 
 @lru_cache(maxsize=4)
 def _sp_backend_json(scheme: str, prepend: bool):
-    """A SentencePiece-style backend, like LlamaTokenizerFast's. Metaspace marks
-    word boundaries, and with ``prepend_scheme="first"`` or ``"always"`` it
-    prepends the marker to whatever starts a sequence; a ``Prepend`` normalizer
-    does the same at the normalization step."""
+    """A SentencePiece-style backend, like LlamaTokenizerFast's: Metaspace and
+    ``Prepend`` both rewrite whatever starts a sequence."""
     backend = Tokenizer(models.Unigram())
     backend.pre_tokenizer = pre_tokenizers.Metaspace(
         replacement=_METASPACE, prepend_scheme=scheme
@@ -318,10 +316,8 @@ class TestCallerTextEncoding(CustomTestCase):
                 )
 
     def test_nonascii_spelling_in_caller_text_is_ordinary_text(self):
-        """ByteLevel rewrites the characters of every piece it cuts: a space
-        becomes its byte-level G, non-ASCII bytes are remapped, so the pieces
-        never join back to the spelling. A fullwidth spelling such as DeepSeek's
-        must still become ordinary ids."""
+        """A fullwidth spelling with no ASCII at all must still become ordinary
+        ids, with the prompt decoding to the same text."""
         quote = FULLWIDTH_USER
         messages = _agent_turns(quote)
         ids = _encode(self.tokenizer, messages, _TOOLS)
@@ -395,9 +391,8 @@ class TestCallerTextEncoding(CustomTestCase):
         self.assertEqual(tokenizer.decode(ids), tokenizer.decode(today))
 
     def test_sentencepiece_tokenizer_keeps_todays_encoding(self):
-        """Metaspace and Prepend rewrite the start of a sequence, so cutting the
-        rendered prompt at a spelling would add a space around it. On such a
-        tokenizer a spelling in caller text keeps today's ids."""
+        """On a tokenizer that rewrites the start of a sequence, a spelling in
+        caller text keeps today's ids and its unchanged text."""
         for scheme, prepend in (("first", False), ("always", False), ("first", True)):
             tokenizer = _sp_tokenizer(scheme, prepend)
             for quote in _SPECIAL + _ADDED:
@@ -405,10 +400,8 @@ class TestCallerTextEncoding(CustomTestCase):
                     self._assert_keeps_todays_encoding(tokenizer, quote)
 
     def test_byte_level_prefix_space_keeps_todays_encoding(self):
-        """ByteLevel with ``add_prefix_space`` prepends a space to whatever
-        starts a sequence, exactly like Metaspace with ``prepend_scheme="first"``,
-        so every slice the prompt is cut into would gain a leading space and the
-        mask is left off."""
+        """ByteLevel with ``add_prefix_space`` gains a leading space on every
+        slice the prompt is cut into, so the mask is left off there."""
         tokenizer = _tokenizer(add_prefix_space=True)
         for quote in _SPECIAL + _ADDED + _NONASCII_ADDED:
             with self.subTest(quote=quote):
