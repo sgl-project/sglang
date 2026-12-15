@@ -8,6 +8,7 @@ from functools import lru_cache
 from itertools import accumulate, groupby
 
 import torch
+import torch.nn.functional as F
 from sgl_kernel_npu.operators import attention
 from sgl_kernel_npu.operators.indexer import (
     lightning_indexer_v2,
@@ -20,11 +21,13 @@ from sglang.srt.layers.attention.qsa.metadata import compressed_decode_view
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QSAMTPSharedSparseIndices,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.common import round_up
 
 # Path selection (token counts).
 _ROPE_LOOKUP_MAX_ROWS = 128
+_INDEXER_TP_MIN_QUERY_ROWS = 1024
 _GBSA_PREFILL_MIN_PREFIX_TOKENS = 24 * 1024
 _MAX_TESTED_DIRECT_VERIFY_TOKENS = 8
 
@@ -296,6 +299,18 @@ class LightningIndexerMetadata:
         return blocks
 
 
+def _slice_prefill_requests(sizes, lengths, rows):
+    """Count local queries and trim each request to its last local query."""
+    local_sizes, local_lengths = [], []
+    for start, size, length in zip(accumulate(sizes, initial=0), sizes, lengths):
+        end = start + size
+        stop = min(end, rows.stop)
+        count = max(0, stop - max(start, rows.start))
+        local_sizes.append(count)
+        local_lengths.append(length - (end - stop) if count else 0)
+    return local_sizes, local_lengths
+
+
 def prepare_qsa_metadata(backend, indexer_metadata, batch, mode, spec_info):
     """Use one page table and one set of lengths to prepare both NPU operators."""
     config = backend.runner.model_config
@@ -390,8 +405,11 @@ def prepare_qsa_metadata(backend, indexer_metadata, batch, mode, spec_info):
     else:
         sizes = batch.extend_seq_lens_cpu
         ends = list(accumulate(sizes, initial=0))
+        layout = (
+            indexer_metadata.prefill_tp_layout if mode == ForwardMode.EXTEND else None
+        )
         selection.prepare_prefill(
-            indexer_metadata, sizes, ends, pages, visible, profile
+            indexer_metadata, sizes, ends, pages, visible, profile, layout=layout
         )
         attention_plan.prepare_prefill(
             indexer_metadata, sizes, ends, pages, heads, profile
@@ -415,13 +433,32 @@ class NPUQSAIndexerMetadata:
         self.indexer = None
         self.short_blocks = None
         self.width = 1
+        self.prefill_layout = None
+        self.num_prefill_rows = 0
 
-    def prepare_prefill(self, indexer_metadata, sizes, ends, pages, visible, profile):
+    def prepare_prefill(
+        self, indexer_metadata, sizes, ends, pages, visible, profile, *, layout=None
+    ):
         """Only score query rows with more visible blocks than top-k."""
         lengths = indexer_metadata.prefill_sequence_lengths_cpu
-        scoring_rows, requests, scoring_sizes = [], [], []
         # Ranking starts when one more complete block is visible than we can keep.
         first_scored_length = (profile.block_topk + 1) * profile.compress_ratio
+        # Skip the collective for small batches or when nobody needs to rank blocks.
+        if (
+            layout is not None
+            and visible.numel() >= _INDEXER_TP_MIN_QUERY_ROWS
+            and any(
+                size and length >= first_scored_length
+                for size, length in zip(sizes, lengths)
+            )
+        ):
+            self.prefill_layout = layout
+            self.num_prefill_rows = visible.numel()
+            rows = layout.indexer_slice
+            sizes, lengths = _slice_prefill_requests(sizes, lengths, rows)
+            ends = list(accumulate(sizes, initial=0))
+            visible = visible[rows]
+        scoring_rows, requests, scoring_sizes = [], [], []
         for i, (size, length) in enumerate(zip(sizes, lengths)):
             count = min(size, max(0, length - first_scored_length + 1))
             if count:
@@ -429,7 +466,7 @@ class NPUQSAIndexerMetadata:
                 scoring_sizes.append(count)
                 scoring_rows.append(range(ends[i + 1] - count, ends[i + 1]))
         total = sum(scoring_sizes)
-        if total < ends[-1]:
+        if total < ends[-1] or not total:
             ranks = torch.arange(
                 profile.block_topk, device=pages.device, dtype=torch.int32
             )
@@ -454,9 +491,17 @@ class NPUQSAIndexerMetadata:
                 device=pages.device,
                 dtype=torch.int32,
             )
+            if self.prefill_layout is None:
+                key_lengths = indexer_metadata.sequence_lengths.index_select(0, req)
+            else:
+                key_lengths = torch.tensor(
+                    [lengths[i] for i in requests],
+                    device=pages.device,
+                    dtype=torch.int32,
+                )
             self.indexer = LightningIndexerMetadata(
                 pages.index_select(0, req),
-                indexer_metadata.sequence_lengths.index_select(0, req),
+                key_lengths,
                 visible,
                 cu_q,
                 profile,
@@ -491,15 +536,33 @@ class NPUQSAIndexerMetadata:
 
     def select(self, q, pool, layer_id):
         """Keep all blocks when they fit, or let the indexer choose up to 512."""
-        if self.indexer is None:
-            return self.short_blocks
-        cache = pool.get_qsa_compressed_k_buffer(layer_id).view(
-            -1,
-            pool.qsa_compressed_page_size,
-            pool.qsa_index_kv_heads,
-            pool.qsa_index_head_dim,
+        blocks = self.short_blocks
+        if self.indexer is not None:
+            cache = pool.get_qsa_compressed_k_buffer(layer_id).view(
+                -1,
+                pool.qsa_compressed_page_size,
+                pool.qsa_index_kv_heads,
+                pool.qsa_index_head_dim,
+            )
+            blocks = self.indexer.select(q, cache)
+        layout = self.prefill_layout
+        if layout is None:
+            return blocks
+
+        width = layout.rows_per_rank
+        if blocks.size(0) != width:
+            blocks = F.pad(
+                blocks, (0, 0, 0, width - blocks.size(0)), value=_INVALID_BLOCK_ID
+            )
+        group = get_parallel().attn_tp_group
+        gathered = blocks.new_empty((group.world_size * width, blocks.size(1)))
+        group.all_gather_into_tensor(gathered, blocks.contiguous())
+        # The collective orders ranks by KV-head group. Restore query order.
+        return (
+            gathered.view(layout.num_kv_groups, -1, width, blocks.size(1))
+            .transpose(0, 1)
+            .reshape(-1, blocks.size(1))[: self.num_prefill_rows]
         )
-        return self.indexer.select(q, cache)
 
 
 class NPUQSAAttentionMetadata:

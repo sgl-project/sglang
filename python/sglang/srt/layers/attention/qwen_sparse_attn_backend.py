@@ -976,8 +976,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         if (
             _is_npu
             and self.qsa_profile is not None
-            # The FIA/GBSA block plan uses full-request query rows and page tables.
-            and not self.use_npu_qsa_block_path
             and forward_batch.forward_mode.is_context_parallel_extend()
             and forward_batch.attn_cp_metadata is None
             and not self.runner.is_draft_worker
@@ -1049,7 +1047,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         selection, attention = prepare_qsa_metadata(
             self, indexer_metadata, batch, mode, spec_info
         )
-        return msgspec.structs.replace(indexer_metadata, npu_qsa=selection), attention
+        return (
+            msgspec.structs.replace(
+                indexer_metadata,
+                npu_qsa=selection,
+                prefill_tp_layout=selection.prefill_layout,
+            ),
+            attention,
+        )
 
     def init_forward_metadata(self, forward_batch):
         if self._cp_kv_pending is not None:
@@ -1860,7 +1865,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         num_output_rows = q.shape[0]
         metadata = self.forward_metadata
         layout = None
-        if self.qsa_profile is not None and metadata is not None:
+        if (
+            self.qsa_profile is not None
+            and metadata is not None
+            # The block indexer gathers all rows before FIA/GBSA.
+            and metadata.indexer_metadata.npu_qsa is None
+        ):
             layout = metadata.indexer_metadata.prefill_tp_layout
             if layout is not None and layout.num_kv_groups >= len(
                 layout.attention_splits

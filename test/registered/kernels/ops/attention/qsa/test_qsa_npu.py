@@ -457,5 +457,78 @@ def test_qsa_pool_write_and_padding(monkeypatch, fia):
             torch.testing.assert_close(flat[locations.long()], updates, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("parts", (2, 8))
+def test_prefill_indexer_shard_keeps_query_endpoints(parts, monkeypatch):
+    from itertools import accumulate
+
+    from sglang.srt.hardware_backend.npu.attention import qsa
+    from sglang.srt.layers.attention.qsa.config import QSAProfile
+
+    # The first shard starts below top-k. The last row of the long request and
+    # the first of the next request can land on the same rank.
+    sizes = [1025, 0, 7, 11]
+    prefixes = [2049, 0, 2, 4095]
+    lengths = [prefix + size for prefix, size in zip(prefixes, sizes)]
+    ends = list(accumulate(sizes, initial=0))
+    visible = torch.tensor(
+        [p + row + 1 for p, size in zip(prefixes, sizes) for row in range(size)],
+        dtype=torch.int32,
+        device="npu",
+    )
+    pages_per_request = (max(lengths) + 127) // 128
+    pages = torch.arange(
+        len(sizes) * pages_per_request, dtype=torch.int32, device="npu"
+    ).view(len(sizes), -1)
+    cache = _index_keys(pages.numel() * 32).view(-1, 32, 1, 128)
+    q = torch.ones(ends[-1], 4, 128, dtype=torch.bfloat16, device="npu")
+    profile = QSAProfile(
+        n_heads=4, kv_heads=1, head_dim=128, budget=2048, compress_ratio=4
+    )
+    metadata = SimpleNamespace(
+        prefill_sequence_lengths_cpu=lengths,
+        sequence_lengths=visible.new_tensor(lengths),
+    )
+    pool = SimpleNamespace(
+        get_qsa_compressed_k_buffer=lambda _: cache,
+        qsa_compressed_page_size=32,
+        qsa_index_kv_heads=1,
+        qsa_index_head_dim=128,
+    )
+
+    def prepare(layout=None):
+        plan = qsa.NPUQSAIndexerMetadata(False, ForwardMode.EXTEND, None)
+        plan.prepare_prefill(
+            metadata, sizes, ends, pages, visible, profile, layout=layout
+        )
+        return plan
+
+    gathered = []
+    for rank in range(parts):
+        layout = QSAPrefillTPLayout.build(ends[-1], parts, rank, num_kv_groups=2)
+        plan = prepare(layout)
+        assert plan.prefill_layout == layout
+        local_q = q[layout.indexer_slice]
+        blocks = (
+            plan.short_blocks
+            if plan.indexer is None
+            else plan.indexer.select(local_q, cache)
+        )
+        gathered.append(
+            torch.nn.functional.pad(
+                blocks, (0, 0, 0, layout.rows_per_rank - blocks.size(0)), value=-1
+            )
+        )
+
+    def gather(output, blocks):
+        torch.testing.assert_close(blocks.sort(1).values, gathered[-1].sort(1).values)
+        output.copy_(torch.cat(gathered))
+
+    group = SimpleNamespace(world_size=parts, all_gather_into_tensor=gather)
+    monkeypatch.setattr(qsa, "get_parallel", lambda: SimpleNamespace(attn_tp_group=group))
+    actual = plan.select(local_q, pool, 0)
+    expected = prepare().select(q, pool, 0)
+    assert torch.equal(actual.sort(1).values, expected.sort(1).values)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
