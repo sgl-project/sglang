@@ -270,13 +270,16 @@ class TestNgramAttention(unittest.TestCase):
             live_bs = 1 if prefixes[1] == 1 else bs
             trees = tree.repeat(live_bs, 1, 1)
             metadata.seq_lens.copy_(torch.tensor(prefixes, device="npu"))
-            with patch(
-                "sglang.srt.hardware_backend.npu.attention.ascend_backend.get_parallel",
-                return_value=SimpleNamespace(dcp_enabled=False),
-            ), patch(
-                "sgl_kernel_npu.operators.attention.build_ngram_attention_mask",
-                wraps=build_ngram_attention_mask,
-            ) as build_mask:
+            with (
+                patch(
+                    "sglang.srt.hardware_backend.npu.attention.ascend_backend.get_parallel",
+                    return_value=SimpleNamespace(dcp_enabled=False),
+                ),
+                patch(
+                    "sgl_kernel_npu.operators.attention.build_ngram_attention_mask",
+                    wraps=build_ngram_attention_mask,
+                ) as build_mask,
+            ):
                 backend._apply_cuda_graph_metadata(
                     bs=bs,
                     req_pool_indices=torch.arange(bs, device="npu"),

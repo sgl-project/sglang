@@ -1655,23 +1655,6 @@ def _handle_ngram(server_args: ServerArgs) -> None:
 
     _disable_overlap_schedule_for_cpu(server_args)
 
-    if cfg.device == "npu":
-        from sglang.srt.model_executor.cuda_graph_config import (
-            Backend,
-            Phase,
-            with_phase,
-        )
-
-        declare_resolution(
-            server_args,
-            "_handle_ngram",
-            cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
-            ),
-            disable_overlap_schedule=True,
-        )
-        logger.warning("NGRAM on NPU uses synchronous scheduling.")
-
     if cfg.max_running_requests is None:
         declare_resolution(
             server_args,
@@ -1682,14 +1665,12 @@ def _handle_ngram(server_args: ServerArgs) -> None:
             "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
         )
 
+    if cfg.speculative_ngram_max_bfs_breadth <= 0:
+        raise ValueError("--speculative-ngram-max-bfs-breadth must be positive.")
     declare_resolution(
         server_args,
         "_handle_ngram",
         enable_mixed_chunk=False,
-    )
-    declare_resolution(
-        server_args,
-        "_handle_ngram",
         speculative_eagle_topk=cfg.speculative_ngram_max_bfs_breadth,
     )
     if cfg.speculative_num_draft_tokens is None:
@@ -1706,11 +1687,8 @@ def _handle_ngram(server_args: ServerArgs) -> None:
         declare_resolution(
             server_args,
             "_handle_ngram",
-            speculative_num_steps=(
-                max(1, cfg.speculative_num_draft_tokens // cfg.speculative_eagle_topk)
-                if cfg.device == "npu"
-                else cfg.speculative_num_draft_tokens // cfg.speculative_eagle_topk
-            ),
+            speculative_num_steps=cfg.speculative_num_draft_tokens
+            // cfg.speculative_eagle_topk,
         )
     if cfg.speculative_ngram_external_corpus_path is not None:
         if cfg.speculative_ngram_external_sam_budget <= 0:
@@ -1738,20 +1716,30 @@ def _handle_ngram(server_args: ServerArgs) -> None:
 
     view = resolved_view(server_args)
     if cfg.device == "npu":
-        if attention_backends_of(view) != ("ascend", "ascend"):
-            raise ValueError("NGRAM on NPU requires the ascend attention backend.")
         if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
             raise ValueError(
                 "NGRAM on NPU does not support pipeline or context parallelism."
             )
         if cfg.speculative_use_rejection_sampling:
-            raise ValueError(
-                "NGRAM on NPU uses tree target-only sampling; chain rejection sampling "
-                "cannot verify irregular NGRAM trees."
-            )
-    if (
-        cfg.device != "npu"
-        and cfg.speculative_eagle_topk > 1
+            raise ValueError("NGRAM on NPU does not support chain rejection sampling.")
+
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            Phase,
+            with_phase,
+        )
+
+        declare_resolution(
+            server_args,
+            "_handle_ngram",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+            ),
+            disable_overlap_schedule=True,
+        )
+        logger.warning("NGRAM on NPU uses synchronous scheduling.")
+    elif (
+        cfg.speculative_eagle_topk > 1
         and view.page_size > 1
         and view.attention_backend != "flashinfer"
     ):

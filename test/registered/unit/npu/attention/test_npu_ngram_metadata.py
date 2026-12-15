@@ -24,7 +24,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.srt.speculative.spec_info import SpecInputType, SpeculativeAlgorithm
 
 
 class TestNpuNgramMetadata(unittest.TestCase):
@@ -66,12 +66,16 @@ class TestNpuNgramMetadata(unittest.TestCase):
                     args.cuda_graph_config.prefill.backend, Backend.DISABLED
                 )
                 self.assertEqual(args.speculative_num_draft_tokens, 12)
-                self.assertGreaterEqual(args.speculative_num_steps, 1)
+                self.assertEqual(args.speculative_num_steps, 1)
+
+        narrow = resolve(speculative_num_draft_tokens=4)
+        self.assertEqual(narrow.speculative_num_steps, 0)
 
         disabled = resolve(disable_cuda_graph=True)
         self.assertTrue(disabled.disable_cuda_graph)
         self.assertEqual(disabled.cuda_graph_config.decode.backend, Backend.DISABLED)
         for invalid in (
+            dict(speculative_ngram_max_bfs_breadth=0),
             dict(speculative_ngram_external_corpus_path="corpus.jsonl"),
             dict(
                 speculative_ngram_external_corpus_path="corpus.jsonl",
@@ -87,6 +91,20 @@ class TestNpuNgramMetadata(unittest.TestCase):
         ):
             with self.subTest(options=invalid), self.assertRaises(ValueError):
                 resolve(**invalid)
+
+    def test_quantized_kv_cannot_apply_tree_mask(self):
+        for layout in ("gqa_mxfp8", "mla_fp8"):
+            runner = SimpleNamespace(
+                spec_algorithm=SpeculativeAlgorithm.NGRAM,
+                kv_cache_configurator=SimpleNamespace(
+                    modelslim_cache_layout=SimpleNamespace(layout=layout)
+                ),
+            )
+            with (
+                self.subTest(layout=layout),
+                self.assertRaisesRegex(ValueError, "ModelSlim quantized KV"),
+            ):
+                AscendAttnBackend(runner)
 
     def test_graph_replay_reuses_mask_and_blocks_padding(self):
         bs, width, page = 2, 4, 128

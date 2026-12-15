@@ -41,10 +41,12 @@ from sglang.srt.speculative.sharded_verify import (
     sharded_target_tokens,
     spec_allows_vocab_shards,
 )
+from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_npu,
     is_xpu,
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
@@ -64,6 +66,7 @@ if TYPE_CHECKING:
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
@@ -805,7 +808,6 @@ def eagle_sample(
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
     local_keys: Optional[LocalKeysFn] = None,
-    is_ngram: bool = False,
 ):
     """
     Verify and find accepted tokens: the tree accept over `logits` and
@@ -850,7 +852,6 @@ def eagle_sample(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
-        is_ngram=is_ngram,
     )
 
 
@@ -869,7 +870,6 @@ def _tree_accept(
     simulated_acc_len_rng: Optional[torch.Generator],
     sparse_bonus_argmax: bool,
     local_keys: Optional[LocalKeysFn],
-    is_ngram: bool,
 ):
     """A gather it still needs is published to ``logits_output``."""
     from sglang.srt.layers.dp_attention import (
@@ -972,7 +972,8 @@ def _tree_accept(
                 retrieve_next_token=verify_input.retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
-                is_ngram=is_ngram,
+                is_ngram=_is_npu
+                and verify_input.spec_input_type == SpecInputType.NGRAM_VERIFY,
             )
 
         if _is_hip:
@@ -1016,7 +1017,6 @@ def _tree_accept(
                 retrieve_next_token=verify_input.retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
-                is_ngram=is_ngram,
             )
     elif sparse:
         from sglang.srt.speculative.uno_utils import (
@@ -1053,7 +1053,6 @@ def _tree_accept(
                 retrieve_next_token=verify_input.retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
-                is_ngram=is_ngram,
             )
 
         tp_group = (

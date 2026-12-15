@@ -60,6 +60,8 @@ class TestNpuNgram(unittest.TestCase):
                 )
                 for _ in range(2)
             ]
+            for batch in outputs:
+                self.assertEqual(len(batch), len(self.prompts))
             if options:
                 sampled = engine.generate(
                     self.prompts[1],
@@ -93,8 +95,8 @@ class TestNpuNgram(unittest.TestCase):
         )
         expected = self.generate(**options, disable_cuda_graph=True)
         actual = self.generate(**options, disable_cuda_graph=False)
-        for expected_batch, actual_batch in zip(expected, actual):
-            for reference, output in zip(expected_batch, actual_batch):
+        for expected_batch, actual_batch in zip(expected, actual, strict=True):
+            for reference, output in zip(expected_batch, actual_batch, strict=True):
                 self.assertEqual(output["output_ids"], reference["output_ids"])
 
     def test_eight_options_match_greedy_baseline(self):
@@ -104,7 +106,8 @@ class TestNpuNgram(unittest.TestCase):
         model = os.environ.get("SGLANG_TEST_NGRAM_MODEL", QWEN3_0_6B_WEIGHTS_PATH)
         tokenizer = AutoTokenizer.from_pretrained(model)
         documents = [
-            prompt + output["text"] for prompt, output in zip(self.prompts, baseline[0])
+            prompt + output["text"]
+            for prompt, output in zip(self.prompts, baseline[0], strict=True)
         ]
         token_count = (
             sum(
@@ -138,21 +141,21 @@ class TestNpuNgram(unittest.TestCase):
                     external, speculative_ngram_external_corpus_max_tokens=token_count
                 ),
             }
+            defaults = dict(
+                speculative_algorithm="NGRAM", speculative_ngram_capacity=10000
+            )
             for name, options in cases.items():
                 with self.subTest(option=name):
-                    actual = self.generate(
-                        **dict(
-                            {
-                                "speculative_algorithm": "NGRAM",
-                                "speculative_ngram_capacity": 10000,
-                            },
-                            **options,
-                        )
-                    )
+                    actual = self.generate(**(defaults | options))
                     accepts = []
                     max_logprob_diff = 0.0
-                    for expected_batch, actual_batch in zip(baseline, actual):
-                        for expected, output in zip(expected_batch, actual_batch):
+                    checked_tokens = 0
+                    for expected_batch, actual_batch in zip(
+                        baseline, actual, strict=True
+                    ):
+                        for expected, output in zip(
+                            expected_batch, actual_batch, strict=True
+                        ):
                             self.assertEqual(
                                 output["output_ids"], expected["output_ids"]
                             )
@@ -161,12 +164,13 @@ class TestNpuNgram(unittest.TestCase):
                             self.assertEqual(
                                 [row[1] for row in logprobs], output["output_ids"]
                             )
+                            checked_tokens += len(logprobs)
                             reference = expected["meta_info"]["output_token_logprobs"]
                             max_logprob_diff = max(
                                 max_logprob_diff,
                                 max(
                                     abs(a[0] - b[0])
-                                    for a, b in zip(logprobs, reference)
+                                    for a, b in zip(logprobs, reference, strict=True)
                                 ),
                             )
                             accepts.append(output["meta_info"]["spec_accept_length"])
@@ -175,7 +179,7 @@ class TestNpuNgram(unittest.TestCase):
                         "prompts": self.prompts,
                         "options": options,
                         "greedy_output_ids_equal": True,
-                        "checked_tokens": 288,
+                        "checked_tokens": checked_tokens,
                         "accept_lengths": accepts,
                         "max_logprob_difference": max_logprob_diff,
                         "stochastic_generation": True,

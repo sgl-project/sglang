@@ -222,13 +222,11 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
     def prepare_replay(self, forward_batch):
         runner = self._decode_runner
-        # NGRAM's tree mask changes even when the batch was already planned.
-        # The common runner also skips full staging for a planned batch, so
-        # invalidate that plan before it enters load_batch.
-        if runner is not None and runner.model_runner.spec_algorithm.is_ngram():
-            forward_batch.forward_metadata_ready = False
-            return False
         if runner is None or forward_batch.needs_forward_metadata_init():
+            return False
+        if runner.model_runner.spec_algorithm.is_ngram():
+            # A preplanned batch can have a new tree even at the same shape.
+            forward_batch.forward_metadata_ready = False
             return False
         if not runner.model_runner.spec_algorithm.is_dflash():
             # Preserve the NPU pre-planned path without refreshing metadata

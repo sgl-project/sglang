@@ -487,7 +487,6 @@ class NGRAMWorker(BaseSpecWorker):
                 verify_input=verify_input,
                 logits_output=logits_output,
                 speculative_runtime_hooks=self._speculative_runtime_hooks,
-                is_ngram=True,
             )
             accept = verify.commit(accept, logits_output=logits_output)
             predict, accept_lens, accept_index = (
