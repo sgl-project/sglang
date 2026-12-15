@@ -3,7 +3,10 @@ title: Mistral Large 4
 description: "Deploy Mistral Large 4 with SGLang — the 1T-parameter (52B active) multimodal MoE with DSA sparse attention, served in FP8 on 8× NVIDIA B300 or as NVFP4 on 4× NVIDIA GB300."
 tag: NEW
 modalities: [text]
+capabilities: [vlm, mllm, vqa, moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 
@@ -72,7 +75,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 ## 2. Benchmarks
 
-Accuracy uses `sgl-eval` at temperature 1.0, top-p 0.95, at most 8,192 output tokens and `reasoning_effort` `low`, unless noted. Speed uses `bench_serving` with 1,024-token random prompts and 512 output tokens, 64 requests per concurrency point and a flushed cache; total tok/s/GPU counts input and output tokens. The benchmark card of each recipe carries the full protocol and a ⚡ Reproduce button.
+Accuracy uses `sgl-eval` at temperature 1.0, top-p 0.95, at most 8,192 output tokens and `reasoning_effort` `low`, unless noted. Speed uses `server_traffic` with 1,024-token random prompts and 512 output tokens, 64 requests per concurrency point and a flushed cache; total tok/s/GPU counts input and output tokens. The benchmark card of each recipe carries the full protocol and a ⚡ Reproduce button.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <thead>
