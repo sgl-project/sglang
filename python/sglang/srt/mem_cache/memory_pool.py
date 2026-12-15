@@ -5246,6 +5246,79 @@ def _prefix_valid_mla_write_loc(loc_2d, commit_lens, cache_k_nope):
     return KVWriteLoc(loc, physical=True)
 
 
+def want_mla_seg_page_layout(
+    pool_cls: type,
+    *,
+    dtype: torch.dtype,
+    page_size: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    use_dsa: bool,
+    kv_cache_dim: int,
+) -> bool:
+    """Seg-packed pages for the gfx1250 asm MLA decode (see mla_seg_buffer)."""
+    # with DCP, "asm" stays the DCP asm decode, which reads token-major pages
+    if not (
+        _is_hip
+        and is_gfx1250_supported()
+        and envs.SGLANG_AITER_MLA_DECODE_BACKEND.get().lower() == "asm"
+        and not get_parallel().dcp_enabled
+    ):
+        return False
+    ok = (
+        dtype == torch.float8_e4m3fn
+        and page_size == 64
+        and kv_lora_rank == 512
+        and qk_rope_head_dim == 64
+        and not use_dsa
+        and kv_cache_dim == 576
+        and pool_cls is MLATokenToKVPool
+    )
+    if not ok:
+        raise ValueError(
+            "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs an fp8_e4m3 "
+            "MLA pool with page size 64 and a 512 + 64 latent, got "
+            f"{pool_cls.__name__} dtype={dtype} "
+            f"page_size={page_size} kv_lora_rank={kv_lora_rank} "
+            f"qk_rope_head_dim={qk_rope_head_dim} use_dsa={use_dsa}"
+        )
+    # Only the aiter backend and this pool's own copy paths know the layout;
+    # other attention backends and the host-pool transfers copy token rows.
+    backends = attention_backends()
+    if backends != ("aiter", "aiter"):
+        raise ValueError(
+            "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs the aiter "
+            "attention backend for both prefill and decode; set "
+            "--attention-backend aiter (got "
+            f"prefill={backends[0]!r}, decode={backends[1]!r})."
+        )
+    disagg = get_disagg()
+    if disagg.disaggregation_mode != "null":
+        raise ValueError(
+            "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 does not support "
+            "PD disaggregation yet: KV pages move verbatim and nothing checks "
+            "that both servers use the same layout."
+        )
+    host_pool_features = {
+        "--enable-hierarchical-cache": get_memory().enable_hierarchical_cache,
+        "--disaggregation-decode-enable-offload-kvcache": (
+            disagg.disaggregation_decode_enable_offload_kvcache
+        ),
+        "--disaggregation-decode-retraction-backup host_pool": (
+            disagg.disaggregation_decode_retraction_backup == "host_pool"
+        ),
+    }
+    enabled = [name for name, on in host_pool_features.items() if on]
+    if enabled:
+        raise ValueError(
+            "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 does not support "
+            "host KV pools yet; "
+            f"disable {', '.join(enabled)}."
+        )
+    logger.info("MLA KV pool uses seg-packed 64-token pages for asm decode")
+    return True
+
+
 class MLATokenToKVPool(KVCache, MLAKVView):
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
@@ -5327,67 +5400,15 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             self._finalize_allocation_log(size)
 
     def _want_mla_seg_page_layout(self) -> bool:
-        """Seg-packed pages for the gfx1250 asm MLA decode (see mla_seg_buffer)."""
-        # with DCP, "asm" stays the DCP asm decode, which reads token-major pages
-        if not (
-            _is_hip
-            and is_gfx1250_supported()
-            and envs.SGLANG_AITER_MLA_DECODE_BACKEND.get().lower() == "asm"
-            and not get_parallel().dcp_enabled
-        ):
-            return False
-        ok = (
-            self.dtype == torch.float8_e4m3fn
-            and self.page_size == 64
-            and self.kv_lora_rank == 512
-            and self.qk_rope_head_dim == 64
-            and not self.use_dsa
-            and self.kv_cache_dim == 576
-            and type(self) is MLATokenToKVPool
+        return want_mla_seg_page_layout(
+            type(self),
+            dtype=self.dtype,
+            page_size=self.page_size,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            use_dsa=self.use_dsa,
+            kv_cache_dim=self.kv_cache_dim,
         )
-        if not ok:
-            raise ValueError(
-                "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs an fp8_e4m3 "
-                "MLA pool with page size 64 and a 512 + 64 latent, got "
-                f"{type(self).__name__} dtype={self.dtype} "
-                f"page_size={self.page_size} kv_lora_rank={self.kv_lora_rank} "
-                f"qk_rope_head_dim={self.qk_rope_head_dim} use_dsa={self.use_dsa}"
-            )
-        # Only the aiter backend and this pool's own copy paths know the layout;
-        # other attention backends and the host-pool transfers copy token rows.
-        backends = attention_backends()
-        if backends != ("aiter", "aiter"):
-            raise ValueError(
-                "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs the aiter "
-                "attention backend for both prefill and decode; set "
-                "--attention-backend aiter (got "
-                f"prefill={backends[0]!r}, decode={backends[1]!r})."
-            )
-        disagg = get_disagg()
-        if disagg.disaggregation_mode != "null":
-            raise ValueError(
-                "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 does not support "
-                "PD disaggregation yet: KV pages move verbatim and nothing checks "
-                "that both servers use the same layout."
-            )
-        host_pool_features = {
-            "--enable-hierarchical-cache": get_memory().enable_hierarchical_cache,
-            "--disaggregation-decode-enable-offload-kvcache": (
-                disagg.disaggregation_decode_enable_offload_kvcache
-            ),
-            "--disaggregation-decode-retraction-backup host_pool": (
-                disagg.disaggregation_decode_retraction_backup == "host_pool"
-            ),
-        }
-        enabled = [name for name, on in host_pool_features.items() if on]
-        if enabled:
-            raise ValueError(
-                "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 does not support "
-                "host KV pools yet; "
-                f"disable {', '.join(enabled)}."
-            )
-        logger.info("MLA KV pool uses seg-packed 64-token pages for asm decode")
-        return True
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
