@@ -1720,6 +1720,7 @@ mod tests {
                 vision_start_token_id: None,
                 vision_end_token_id: None,
                 video: None,
+                exif_transpose: false,
             }),
             video: None,
             audio: None,

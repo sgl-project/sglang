@@ -41,7 +41,7 @@ deepseek-recipe-core = { package = "sgl-deepseek-recipe-core", version = "=0.3.0
 deepseek-recipe-encoding = { package = "sgl-deepseek-recipe-encoding", version = "=0.3.0", optional = true }
 # DeepSeek prompt ids as recipe encodes them; the version is recipe's.
 tokenizers = { version = "=1.0.0", default-features = false, features = ["regex"], optional = true }
-dynamo-multimodal = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "6629da5dacde45d17f71f35c7623456e9c5225c2", default-features = false, features = ["audio-decode", "video-decode"], optional = true }
+dynamo-multimodal = { path = "/home/kprashanth/code/dyn/frontend-crates-sgl-d5-dmm/multimodal", default-features = false, features = ["audio-decode", "video-decode"], optional = true }
 dynamo-parsers = { version = "=13.1.1", optional = true }
 dynamo-protocols = { version = "12.0.0", optional = true }
 dynamo-renderer = { version = "12.0.2", optional = true }

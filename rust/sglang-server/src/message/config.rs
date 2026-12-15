@@ -1394,6 +1394,7 @@ impl MmSpec {
                 vision_start_token_id: None,
                 vision_end_token_id: None,
                 video: video.as_ref().map(|v| v.family.clone()),
+                exif_transpose: false,
             }),
         };
         Self {
@@ -1546,6 +1547,7 @@ impl MmSpec {
                     vision_max_n_token,
                     vision_max_wh_ratio,
                 },
+                exif_transpose: false,
             }),
             video: None,
             audio: None,
