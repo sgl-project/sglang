@@ -5,7 +5,10 @@ metatags:
 tag: WAM
 modalities: [action]
 use_cases: [robotics]
+capabilities: [moe]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=wam">WAM</a></div>
 
 ## 1. Model Introduction
 
