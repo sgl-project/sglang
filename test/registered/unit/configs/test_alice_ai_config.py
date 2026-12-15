@@ -2,8 +2,10 @@
 
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 from sglang.srt.configs.alice_ai import AliceAIConfig
+from sglang.srt.configs.hybrid_arch import hybrid_kda_config
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.hf_transformers import get_config, get_rope_config
 from sglang.srt.runtime_context import get_context
@@ -30,6 +32,20 @@ class TestAliceAIConfig(CustomTestCase):
         )
         self.assertEqual(config.linear_layer_ids, [1])
         self.assertEqual(config.full_attention_layer_ids, [0, 2])
+
+    def test_kda_detection_for_speculative_replay(self):
+        config = AliceAIConfig()
+        model = SimpleNamespace(hf_config=config, is_draft_model=False)
+        self.assertIs(hybrid_kda_config(model), config)
+
+        model.is_draft_model = True
+        self.assertIsNone(hybrid_kda_config(model))
+
+        model.is_draft_model = False
+        model.hf_config = AliceAIConfig(
+            num_hidden_layers=1, layer_types=["full_attention"]
+        )
+        self.assertIsNone(hybrid_kda_config(model))
 
     def test_kda_cache_geometry_is_sharded_per_head(self):
         config = AliceAIConfig()
