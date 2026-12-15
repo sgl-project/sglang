@@ -136,9 +136,9 @@ def test_fold_batched_matches_per_layer(
     )
 
 
-# (block_v, transposed_tile, num_stages) of every arch's fold launch
-TILE_CONFIGS = [(8, False, 3), (16, False, 3), (16, True, 2), (8, True, 3)]
-TILE_IDS = ["k-major-bv8", "k-major-bv16", "v-major-bv16-hip", "v-major-bv8"]
+# Compare each tile against the K-major BV=8 reference.
+TILE_CONFIGS = [(16, False, 3), (16, True, 2), (8, True, 3)]
+TILE_IDS = ["k-major-bv16", "v-major-bv16-hip", "v-major-bv8"]
 
 
 @pytest.mark.parametrize("config", TILE_CONFIGS, ids=TILE_IDS)
@@ -156,7 +156,7 @@ def test_fold_tile_layout_is_bit_identical(
     B = num_slots - 2
     slots = torch.arange(1, B + 1, device=DEV, dtype=torch.int32)
     accept = torch.tensor(
-        [[1, L // 2, L][i % 3] for i in range(B)], device=DEV, dtype=torch.int32
+        [[L, 1, L // 2][i % 3] for i in range(B)], device=DEV, dtype=torch.int32
     )
     track_idx = track_step = None
     if has_track:
@@ -185,6 +185,8 @@ def test_fold_tile_layout_is_bit_identical(
 
     ref, got = fold((8, False, 3)), fold(config)
     assert not torch.equal(ref, r["temporal"])
+    if has_track:
+        assert not torch.equal(ref[:, -1], r["temporal"][:, -1])
     assert torch.equal(ref, got), f"max abs diff {(ref - got).abs().max().item():.3e}"
 
 
