@@ -1,8 +1,9 @@
-"""Load test of --enable-xpu-monokernel (sgl-kernel-xpu's Qwen3.5 / Qwen3.6 MoE
-monokernels): a 4-layer Qwen3.6-35B-A3B-FP8 (3 GatedDeltaNet + 1 full-attention
-layer, dummy weights) at TP2 on two Xe2 GPUs with 32 Xe cores. The server must
-start with the monokernels, route its decode (and the MTP drafter's draft decode and
-draft extend) steps to them, and give the stock path's greedy tokens and logprobs.
+"""Load test of --enable-xpu-monokernel (sgl-kernel-xpu's Qwen3.5 / Qwen3.6 MoE and
+Qwen4 MoE monokernels): a 4-layer Qwen3.6-35B-A3B-FP8 and a 4-layer Qwen4-35B-A3B
+with online FP8 (3 GatedDeltaNet + 1 full-attention layer each, dummy weights) at
+TP2 on two Xe2 GPUs with 32 Xe cores. The server must start with the monokernels,
+route its decode (and, for Qwen3.6, the MTP drafter's draft decode and draft extend)
+steps to them, and give the stock path's greedy tokens and logprobs.
 
 Usage:
 python3 -m unittest test_xpu_monokernel
@@ -25,9 +26,23 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_xpu_ci(est_time=900, suite="nightly-kernel-main-test-2-gpu-xpu", nightly=True)
+register_xpu_ci(est_time=1250, suite="nightly-kernel-main-test-2-gpu-xpu", nightly=True)
 
 MODEL = os.environ.get("SGLANG_TEST_XPU_MONO_MODEL", "Qwen/Qwen3.6-35B-A3B-FP8")
+QWEN4_MODEL = os.environ.get("SGLANG_TEST_XPU_MONO_QWEN4_MODEL", "Qwen/Qwen4-35B-A3B")
+QWEN35_ARGS = ["--attention-backend", "intel_xpu"]
+# the deployment of the Qwen4 monokernels: QSA full attention, online FP8 of the
+# bf16 checkpoint, the PLE table on the host
+QWEN4_ARGS = [
+    "--attention-backend",
+    "qsa",
+    "--linear-attn-backend",
+    "intel_xpu",
+    "--quantization",
+    "fp8",
+    "--ple-offload-embedding",
+    "--trust-remote-code",
+]
 LAYERS = ["linear_attention"] * 3 + ["full_attention"]
 PROMPTS = [
     "The capital of France is",
@@ -57,6 +72,18 @@ def _two_mono_gpus() -> bool:
     return all(qwen35_decode.is_supported(torch.device("xpu", i)) for i in range(2))
 
 
+def _two_qwen4_mono_gpus() -> bool:
+    if not torch.xpu.is_available() or torch.xpu.device_count() < 2:
+        return False
+    try:
+        from sgl_kernel.monokernel.qwen4 import ops
+    except ImportError:
+        return False
+    return ops.is_available() and all(
+        ops.is_supported(torch.device("xpu", i)) for i in range(2)
+    )
+
+
 def _generate(base_url: str) -> list:
     out = []
     for prompt in PROMPTS:
@@ -80,7 +107,9 @@ def _generate(base_url: str) -> list:
     return out
 
 
-def _serve(mono: bool, extra: list) -> tuple:
+def _serve(
+    mono: bool, extra: list, model: str = MODEL, backend: list = QWEN35_ARGS
+) -> tuple:
     log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
     args = [
         "--load-format",
@@ -91,8 +120,7 @@ def _serve(mono: bool, extra: list) -> tuple:
         ),
         "--tp-size",
         "2",
-        "--attention-backend",
-        "intel_xpu",
+        *backend,
         "--page-size",
         "64",
         "--disable-radix-cache",
@@ -112,7 +140,7 @@ def _serve(mono: bool, extra: list) -> tuple:
     if mono:
         args.append("--enable-xpu-monokernel")
     process = popen_launch_server(
-        MODEL,
+        model,
         DEFAULT_URL_FOR_TEST,
         timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
         other_args=args,
@@ -134,16 +162,7 @@ class TestXPUMonokernel(CustomTestCase):
         stock, _ = _serve(False, extra)
         mono, log = _serve(True, extra)
         self.assertIn("XPU monokernel: 4 layers (1 full attention)", log)
-        for pattern in routed:
-            self.assertRegex(log, pattern)
-        agree = 0
-        for s, m in zip(stock, mono):
-            for (ls, ts), (lm, tm) in zip(s, m):
-                if ts != tm:  # a near tie may go either way; the rest diverges
-                    break
-                agree += 1
-                self.assertLess(abs(ls - lm), 0.02, f"logprob {lm} vs stock {ls}")
-        self.assertGreaterEqual(agree, 0.75 * sum(len(s) for s in stock))
+        _assert_routed_and_close(self, stock, mono, log, routed)
 
     def test_decode(self):
         self._compare(
@@ -162,6 +181,37 @@ class TestXPUMonokernel(CustomTestCase):
                 r"MTP drafter runs a draft_extend step of \d+ rows",
             ],
         )
+
+
+@unittest.skipUnless(
+    _two_qwen4_mono_gpus(),
+    "needs two Xe2 GPUs with 32 Xe cores and the Qwen4 mono decode kernels",
+)
+class TestXPUMonokernelQwen4(CustomTestCase):
+    def test_decode(self):
+        stock, _ = _serve(False, [], model=QWEN4_MODEL, backend=QWEN4_ARGS)
+        mono, log = _serve(True, [], model=QWEN4_MODEL, backend=QWEN4_ARGS)
+        self.assertIn("XPU monokernel: 4 layers (1 full-attention kernels", log)
+        _assert_routed_and_close(
+            self,
+            stock,
+            mono,
+            log,
+            [r"monokernel qwen4_moe_35b_a3b_fp8 on xe2 runs decode steps"],
+        )
+
+
+def _assert_routed_and_close(test, stock: list, mono: list, log: str, routed: list):
+    for pattern in routed:
+        test.assertRegex(log, pattern)
+    agree = 0
+    for s, m in zip(stock, mono):
+        for (ls, ts), (lm, tm) in zip(s, m):
+            if ts != tm:  # a near tie may go either way; the rest diverges
+                break
+            agree += 1
+            test.assertLess(abs(ls - lm), 0.02, f"logprob {lm} vs stock {ls}")
+    test.assertGreaterEqual(agree, 0.75 * sum(len(s) for s in stock))
 
 
 if __name__ == "__main__":

@@ -398,6 +398,20 @@ def is_metadata_unread(
     return metadata in unread and shape_key(forward_batch) in served
 
 
+def monokernel_can_run_graph(
+    model: torch.nn.Module, forward_batch: ForwardBatch
+) -> bool:
+    """Whether the monokernel forward installed on the model serves this step.
+
+    A built monokernel may answer ``can_run_step(forward_batch)``: False for a step
+    its kernels do not serve (e.g. a request's context above their max context). The
+    decode graph runner asks it where it chooses a graph (see ``_CaptureCheck``), and
+    the installed forward asks it again for the eager steps; a refused step runs the
+    model's standard forward eagerly."""
+    can_run = model.__dict__.get("_monokernel_can_run_step")
+    return can_run is None or bool(can_run(forward_batch))
+
+
 def install_monokernel_forward(
     *,
     model: torch.nn.Module,
@@ -570,7 +584,9 @@ class _CaptureCheck:
     """Check the captured decode graphs, not the configured sizes, once all are in.
 
     Logs the steps that run the monokernels, captured and eager, and refuses a
-    runner none of whose graphs run them.
+    runner none of whose graphs run them. It also puts the built monokernel's
+    per-step answer (``monokernel_can_run_graph``) in front of the runner's graph
+    choice, so a step the kernels do not serve replays no graph.
     """
 
     def __init__(
@@ -600,6 +616,7 @@ class _CaptureCheck:
             # checked here (a draft decode is 1 token a request, a draft extend is no
             # decode or verify step) and routes and reports its own steps.
             return
+        _guard_graph_choice(runner)
         self.captured[int(forward_batch.batch_size)] = shape_key(forward_batch)
         if not set(runner.capture_bs) <= set(self.captured):
             return
@@ -622,6 +639,26 @@ class _CaptureCheck:
             len(self.captured),
             f", and eagerly {_format_steps(eager)}" if eager else "",
         )
+
+
+def _guard_graph_choice(runner: DecodeCudaGraphRunner) -> None:
+    """Ask the monokernel forward where the runner chooses a graph for a step.
+
+    The runner's own ``can_run_graph`` decides graph or eager for each step; a step the
+    monokernel does not serve (``monokernel_can_run_graph`` is False) must not replay a
+    graph captured with the kernels in it, so it is refused here and runs eagerly."""
+    if getattr(runner, "_monokernel_guarded", False):
+        return
+    model = runner.model_runner.model
+    runner_can_run_graph = runner.can_run_graph
+
+    def can_run_graph(forward_batch: ForwardBatch):
+        return monokernel_can_run_graph(model, forward_batch) and runner_can_run_graph(
+            forward_batch
+        )
+
+    runner.can_run_graph = can_run_graph
+    runner._monokernel_guarded = True
 
 
 def _eager_keys(
@@ -682,6 +719,8 @@ def _install_forward(
     original = model.forward
     allowed = spec.requires.attention_backends
     is_backend_checked = not allowed
+    # a built monokernel may refuse single steps its kernels do not serve
+    can_run_step = getattr(built, "can_run_step", None)
 
     # Graph runners inspect the original parameters to select forward arguments.
     @functools.wraps(original)
@@ -690,7 +729,7 @@ def _install_forward(
         # model forwards take (input_ids, positions, forward_batch, ...)
         batch = kwargs["forward_batch"] if "forward_batch" in kwargs else args[2]
         key = shape_key(batch)
-        if key not in served:
+        if key not in served or (can_run_step is not None and not can_run_step(batch)):
             return original(*args, **kwargs)
         if not is_backend_checked:
             # a draft runner may override the backend the launcher checked: read the
@@ -709,6 +748,8 @@ def _install_forward(
     model.forward = forward
     # attention backends ask is_metadata_unread before building per-step metadata
     model._monokernel_unread_metadata = (served, spec.unread_metadata)
+    # the graph runner asks monokernel_can_run_graph where it chooses a graph
+    model._monokernel_can_run_step = can_run_step
 
 
 def _format_steps(keys: Iterable[ShapeKey]) -> str:
