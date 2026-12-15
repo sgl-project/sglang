@@ -298,6 +298,53 @@ class TestPrefillAdder(CustomTestCase):
                 if cap is not None and admitted == ["long"]:
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
+    def test_chunk_reservation_preserves_dcp_checkpoint(self):
+        """A reservation alone must not force an off-grid cut on DCP.
+        A smaller actual budget may still require the best-effort cut."""
+        planner = SchedulePlanner(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        self.create_shortest_prefill_adder()
+        for grid, budget, reserve, available, want in (
+            (64, 256, 248, 256, 64),
+            (64, 256, 200, 256, 64),
+            (64, 256, 128, 256, 128),
+            (64, 48, 40, 48, 8),
+            (64, 256, 248, 32, 8),
+            (1, 256, 248, 256, 8),
+        ):
+            with self.subTest(
+                grid=grid, budget=budget, reserve=reserve, available=available
+            ):
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=8, rem_chunk_tokens=budget
+                )
+                adder.mamba_chunk_grid = grid
+                self.assertFalse(adder.strict_chunk_grid)
+                req = self.create_shared_req("continuation")
+                req.full_untruncated_fill_ids = list(range(1024))
+                req.prefix_len = 64
+                short = self.create_shared_req("waiting")
+                short.origin_input_ids = list(range(reserve))
+                short.full_untruncated_fill_ids = short.origin_input_ids
+                short.num_matched_prefix_tokens = 0
+                adder.chunked_req_limit = planner.chunked_req_limit(
+                    req, [short], budget, adder.page_size, processed_tokens=0
+                )
+                self.assertEqual(adder.chunked_req_limit, budget - reserve)
+                with patch.object(
+                    adder.memory_budget,
+                    "available_chunk_tokens",
+                    return_value=available,
+                ):
+                    self.assertIs(adder.add_chunked_req(req), req)
+                self.assertEqual(req.extend_len, want)
+                self.assertEqual(adder.rem_chunk_tokens, budget - want)
+
     def test_shortest_prefill_limit_leaves_room_for_waiting_requests(self):
         """The continuation's chunk limit leaves room for the shorter waiting
         requests, encoder replay rows of a hit included, so each is admitted

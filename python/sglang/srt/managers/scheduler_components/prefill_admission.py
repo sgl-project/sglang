@@ -948,9 +948,12 @@ class PrefillAdder:
         if self.chunked_req_limit is not None:
             assert self.chunked_req_limit > 0
             limit = self.chunked_req_limit
-            if self.strict_chunk_grid and not self.windows_retire_behind_checkpoints:
-                # A cut below the grid waits: the room kept for shorter
-                # requests must leave the continuation one grid unit.
+            if not self.windows_retire_behind_checkpoints and (
+                self.strict_chunk_grid or _rem_tokens >= self.mamba_chunk_grid
+            ):
+                # A reservation must leave one checkpoint interval when it fits.
+                # Even on a best-effort DCP grid, a shorter cut can lose every
+                # later donation. Preserve the actual budget below the grid.
                 limit = max(limit, self.mamba_chunk_grid)
             _rem_tokens = min(_rem_tokens, limit)
 
