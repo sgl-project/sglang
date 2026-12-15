@@ -29,6 +29,7 @@ from sglang.srt.disaggregation.encoder.preprocessor import (
     _mm_grid_attrs,
 )
 from sglang.srt.disaggregation.encoder.receiver import (
+    RDMA_ENCODER_TRANSFER_BACKENDS,
     EmbeddingData,
     is_epd_accelerator,
     video_meta_attrs_for,
@@ -390,6 +391,12 @@ class SendDestination:
         return cls(endpoint=NetworkAddress.parse(url).to_host_port_str())
 
 
+def _session_label(session_id) -> str:
+    """A NIXL session id carries agent metadata; log only its readable head."""
+    text = str(session_id)
+    return text if len(text) <= 48 else f"{text[:48]}..."
+
+
 class TensorWrapper:
     """Wrapper to keep tensor alive while exposing buffer for zero-copy."""
 
@@ -430,7 +437,10 @@ class EncoderDelivery(ABC):
     async def release(self, state: ReqState) -> None: ...
 
 
-class MooncakeDelivery(EncoderDelivery):
+class RDMADelivery(EncoderDelivery):
+    """Mooncake and NIXL: each /send writes the staged embedding into the
+    landing buffer its caller registered."""
+
     async def send(
         self,
         state: ReqState,
@@ -544,7 +554,7 @@ class MMEncoder:
         logger.info(f"init MMEncoder {rank}/{get_parallel().tp_size}")
         configure_worker_media_policy(get_mm())
         self.transfer_backend = get_disagg().encoder_transfer_backend
-        self.use_mooncake = self.transfer_backend == "mooncake"
+        self.use_rdma_transfer = self.transfer_backend in RDMA_ENCODER_TRANSFER_BACKENDS
         self.rank = rank
         self.profiler = EncoderProfiler(rank)
 
@@ -677,6 +687,16 @@ class MMEncoder:
                             or get_exec().moe.mooncake_ib_device
                         ),
                     )
+            elif get_disagg().encoder_transfer_backend == "nixl":
+                from sglang.srt.disaggregation.encoder.nixl_engine import (
+                    NixlEmbeddingEngine,
+                )
+
+                self.engine = NixlEmbeddingEngine.create(
+                    device_type=self.device,
+                    gpu_id=self.gpu_id,
+                    ib_device=get_disagg().disaggregation_ib_device,
+                )
 
             self.req_states: Dict[str, ReqState] = {}
             # A DP caller can disappear before its encode creates ReqState.
@@ -685,8 +705,8 @@ class MMEncoder:
             # Need to ensure the NCCL launch order on rank0 matches the dispatch order rank>0
             self.encode_dispatch_lock = asyncio.Lock()
 
-            if get_disagg().encoder_transfer_backend == "mooncake":
-                self.delivery = MooncakeDelivery(self)
+            if self.use_rdma_transfer:
+                self.delivery = RDMADelivery(self)
                 # Embeddings live here, so registry cleanup uses the common release.
                 meta_registry.on_release = self.release_request
                 meta_registry.sweep_timeout = self.send_timeout
@@ -1913,12 +1933,13 @@ class MMEncoder:
         session_id=None,
         buffer_address=None,
     ):
-        if get_disagg().encoder_transfer_backend == "mooncake":
+        backend = get_disagg().encoder_transfer_backend
+        if backend in RDMA_ENCODER_TRANSFER_BACKENDS:
             # Encode is synchronous, so mm_data was staged before /encode returned.
             req_id = mm_data.req_id
             if embedding is None:
                 raise InternalError(
-                    f"No embedding available for Mooncake GPU-direct transfer: {req_id}"
+                    f"No embedding for {backend} GPU-direct transfer: {req_id}"
                 )
 
             expected_nbytes = mm_data.shape[0] * mm_data.shape[1] * self._element_size
@@ -1935,7 +1956,7 @@ class MMEncoder:
             transfer_error = None
             try:
                 _t_xfer_start = time.monotonic()
-                xfer_ret = await self._run_mooncake_transfer(
+                xfer_ret = await self._run_rdma_transfer(
                     session_id,
                     embedding.data_ptr(),
                     buffer_address,
@@ -1959,18 +1980,18 @@ class MMEncoder:
             xfer_ms = (time.monotonic() - _t_xfer_start) * 1000.0
             if encoder_metrics_collector is not None:
                 encoder_metrics_collector.observe_transfer(
-                    xfer_ms / 1000.0, backend="mooncake"
+                    xfer_ms / 1000.0, backend=backend
                 )
             if xfer_ret < 0:
                 raise InternalError(
-                    f"Mooncake transfer_sync failed for {req_id} "
-                    f"(session={session_id}, nbytes={embedding.nbytes}, "
-                    f"ret={xfer_ret})"
+                    f"{backend} transfer_sync failed for {req_id} "
+                    f"(session={_session_label(session_id)}, "
+                    f"nbytes={embedding.nbytes}, ret={xfer_ret})"
                 )
             # Emit at INFO for slow transfers or per-send registrations.
             if xfer_ms > 200.0 or not mr_already_registered:
                 logger.info(
-                    f"[{req_id}] mooncake transfer_sync={xfer_ms:.1f}ms "
+                    f"[{req_id}] {backend} transfer_sync={xfer_ms:.1f}ms "
                     f"nbytes={embedding.nbytes} shared_mr={mr_already_registered}"
                 )
 
@@ -1981,8 +2002,8 @@ class MMEncoder:
         logger.info(f"{endpoint = }")
 
         # Serialize data
-        if get_disagg().encoder_transfer_backend == "mooncake":
-            # Mooncake already pushed the embedding via RDMA;
+        if backend in RDMA_ENCODER_TRANSFER_BACKENDS:
+            # The embedding already landed in the receiver's buffer.
             new_mm_data = mm_data.copy_without_embedding()
             serialized_data = pickle.dumps(new_mm_data)
             buffer = None
@@ -2077,14 +2098,14 @@ class MMEncoder:
         )
         if (
             encoder_metrics_collector is not None
-            and get_disagg().encoder_transfer_backend != "mooncake"
+            and backend not in RDMA_ENCODER_TRANSFER_BACKENDS
         ):
             encoder_metrics_collector.observe_transfer(
                 time.perf_counter() - transfer_start,
-                backend=get_disagg().encoder_transfer_backend,
+                backend=backend,
             )
 
-    async def _run_mooncake_transfer(
+    async def _run_rdma_transfer(
         self,
         session_id,
         source_address: int,
@@ -2103,7 +2124,7 @@ class MMEncoder:
                 destination_address,
                 size,
             ),
-            f"Mooncake transfer to session={session_id}",
+            f"Embedding transfer to session={_session_label(session_id)}",
         )
 
     def _register_shared_mr(self, mm_data: EmbeddingData, embedding: torch.Tensor):
@@ -2238,7 +2259,7 @@ class MMEncoder:
         is_health_check = all(
             is_health_check_request(req["req_id"]) for req in requests
         )
-        keep_on_gpu = self.use_mooncake and not is_health_check
+        keep_on_gpu = self.use_rdma_transfer and not is_health_check
         use_global_cache = self.mm_global_cache_enabled and not is_health_check
         try:
             if self.rank == 0:
