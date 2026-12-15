@@ -111,21 +111,35 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
         # Supply a CPU stand-in for the packed FP8 host pages registered by decode.
         host_kv = torch.empty((78, 1, 128, 1, 656), dtype=torch.uint8)
         decode.pd_host_pool = SimpleNamespace(buffers=[host_kv])
-        dst_ids = decode.get_kv_layer_ids()
-        _, _, dst_sizes = decode.get_contiguous_buf_infos()
-        self.assertEqual(dst_ids, [*range(78), *owners, *owners])
-        received = []
-        for stage in prefill:
-            src_ids = stage.get_kv_layer_ids()
-            _, _, src_sizes = stage.get_contiguous_buf_infos()
-            for src, dst in build_transfer_entry_pairs(
-                src_ids, dst_ids, len(src_ids), len(dst_ids)
-            ):
-                self.assertEqual(
-                    (src_ids[src], src_sizes[src]), (dst_ids[dst], dst_sizes[dst])
-                )
-                received.append(dst)
-        self.assertCountEqual(received, range(len(dst_ids)))
+
+        def packed_kv(pool):
+            _, _, page_sizes = pool.get_contiguous_buf_infos()
+            return pool.get_kv_layer_ids(), page_sizes
+
+        def indexer_state(pool):
+            ptrs, _, page_sizes = pool.get_state_buf_infos()
+            buffers = [*pool.index_k_buffer, *pool.index_k_scale_buffer]
+            self.assertEqual(ptrs, [buf.data_ptr() for buf in buffers])
+            return pool.get_state_layer_ids(), page_sizes
+
+        def assert_paired(entries, expected_ids):
+            dst_ids, dst_sizes = entries(decode)
+            self.assertEqual(dst_ids, expected_ids)
+            received = []
+            for stage in prefill:
+                src_ids, src_sizes = entries(stage)
+                for src, dst in build_transfer_entry_pairs(
+                    src_ids, dst_ids, len(src_sizes), len(dst_sizes)
+                ):
+                    self.assertEqual(
+                        (src_ids[src], src_sizes[src]), (dst_ids[dst], dst_sizes[dst])
+                    )
+                    received.append(dst)
+            self.assertCountEqual(received, range(len(dst_ids)))
+
+        # Mooncake pairs packed KV and replicated DSA state independently.
+        assert_paired(packed_kv, list(range(78)))
+        assert_paired(indexer_state, [*owners, *owners])
 
     def test_arch35_pd_compact_layout_uses_same_owners_on_both_roles(self):
         memory = SimpleNamespace(
