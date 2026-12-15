@@ -22,7 +22,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     GDN_SPLIT_CONV_LAUNCH,
     causal_conv1d_fn_split_qkv,
     warmup_prefill_conv_strip,
-    warmup_split_block_table,
+    warmup_prefill_conv_launches,
 )
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
@@ -1922,7 +1922,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         """_convolve_prefill + q / k / v split in one conv launch."""
         _log_split_conv_once("eager", mixed_qkv.shape[0])
         has_initial_state = self._prefill_has_initial_state(forward_batch)
-        warmup_split_block_table(
+        warmup_prefill_conv_launches(
             mixed_qkv.transpose(0, 1), layer.conv_weights, layer.bias, conv_states, cache_indices,
             has_initial_state, layer.q_dim, layer.k_dim, layer.activation,
         )
