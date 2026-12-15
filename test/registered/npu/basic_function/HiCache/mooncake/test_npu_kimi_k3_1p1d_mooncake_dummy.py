@@ -323,8 +323,7 @@ class TestNPUKimiK3_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
 
         result = "".join(output)
         logger.info(
-            "basic completion result: status=%s chunks=%d finish_reason=%s "
-            "output=%r",
+            "basic completion result: status=%s chunks=%d finish_reason=%s output=%r",
             resp.status_code,
             len(chunks),
             finish_reasons,
