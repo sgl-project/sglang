@@ -268,10 +268,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         draft_tensor: Optional[torch.Tensor],
         target_tensor: Optional[torch.Tensor],
     ) -> bool:
-        if target_tensor is None:
+        if not isinstance(target_tensor, torch.Tensor):
             return False
         if draft_tensor is None:
             return True
+        if not isinstance(draft_tensor, torch.Tensor):
+            return False
         return (
             draft_tensor.shape == target_tensor.shape
             and draft_tensor.dtype == target_tensor.dtype
@@ -527,7 +529,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             else:
                 embed_ok = self._is_compatible_shared_tensor(draft_embed_w, embed)
                 head_ok = self._is_compatible_shared_tensor(draft_head_w, head)
-                if hasattr(draft_model, "set_embed_and_head") and embed_ok:
+                if hasattr(draft_model, "set_embed_and_head") and (
+                    embed_ok or (embed is None and head_ok)
+                ):
                     if head_ok:
                         draft_model.set_embed_and_head(embed, head)
                         maybe_share_target_lm_head()
@@ -540,10 +544,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     else:
                         logger.debug(
                             "Draft lm_head tensor differs from target; delegating to "
-                            "%s.set_embed_and_head() without replacing lm_head module.",
+                            "%s.set_embed_and_head().",
                             draft_model.__class__.__name__,
                         )
                         draft_model.set_embed_and_head(embed, head)
+                        if draft_head_w is None:
+                            maybe_share_target_lm_head()
                     shared = True
                 elif hasattr(draft_model, "set_embed") and embed_ok:
                     logger.debug(

@@ -106,6 +106,52 @@ class _MockNemotronHMTPDraftModel(nn.Module):
         self.lm_head = target_lm_head
 
 
+class _MockPPHeadOnlyDraftModel(nn.Module):
+    """Simulates Qwen3_5ForCausalLMMTP under PP last-stage head-only sharing."""
+
+    def __init__(self, vocab: int = 128, hidden: int = 16):
+        super().__init__()
+        self.model = SimpleNamespace(
+            embed_tokens=_MockEmbedding(vocab, hidden, torch.bfloat16)
+        )
+        self.lm_head = _MockEmbedding(vocab, hidden, torch.bfloat16)
+        self.set_embed_and_head_calls = 0
+        self.set_lm_head_from_target_calls = 0
+
+    def set_embed_and_head(self, embed, head):
+        self.set_embed_and_head_calls += 1
+        if embed is not None:
+            del self.model.embed_tokens.weight
+            self.model.embed_tokens.weight = embed
+        if head is not None:
+            del self.lm_head.weight
+            self.lm_head.weight = head
+
+    def set_lm_head_from_target(self, target_lm_head):
+        self.set_lm_head_from_target_calls += 1
+        self.lm_head = target_lm_head
+
+
+class _MockShortcutMTPDraftModel(nn.Module):
+    """Simulates NemotronShortcutForCausalLMMTP with lm_head=None adopted from target."""
+
+    def __init__(self, vocab: int = 128, hidden: int = 16):
+        super().__init__()
+        self.embed_tokens = _MockEmbedding(vocab, hidden, torch.bfloat16)
+        self.lm_head = None
+        self.set_embed_and_head_calls = 0
+        self.set_lm_head_from_target_calls = 0
+
+    def set_embed_and_head(self, embed, head):
+        self.set_embed_and_head_calls += 1
+        del self.embed_tokens.weight
+        self.embed_tokens.weight = embed
+
+    def set_lm_head_from_target(self, target_lm_head):
+        self.set_lm_head_from_target_calls += 1
+        self.lm_head = target_lm_head
+
+
 def _make_worker(
     target_model: nn.Module,
     draft_model: nn.Module,
@@ -506,6 +552,114 @@ class TestEagleEarlyShareEmbed(CustomTestCase):
         self.assertIs(draft.lm_head.weight, orig_head_weight)
         mock_ec.assert_called_once()
         self.assertTrue(any("delegating to" in msg for msg in cm.output))
+
+    def test_pp_last_rank_head_only_sharing_when_embed_is_none(self):
+        # Under PP last-stage head-only sharing (e.g. Qwen3_5ForCausalLMMTP),
+        # embed can be None while head is compatible; lm_head must still be shared.
+        target = _MockTargetModel(vocab=128, hidden=16, dtype=torch.bfloat16)
+        draft = _MockPPHeadOnlyDraftModel(vocab=128, hidden=16)
+        orig_embed = draft.model.embed_tokens.weight
+        worker = _make_worker(target, draft, SpeculativeAlgorithm.from_string("NEXTN"))
+
+        with (
+            mock.patch.object(
+                eagle_worker_v2,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_token_map=None),
+            ),
+            mock.patch.object(
+                worker,
+                "_resolve_shared_embed_and_head",
+                return_value=(None, target.lm_head.weight),
+            ),
+            mock.patch.object(
+                eagle_worker_v2, "get_available_gpu_memory", side_effect=[0.85, 1.35]
+            ),
+            mock.patch.object(
+                eagle_worker_v2.current_platform, "empty_cache"
+            ) as mock_ec,
+            mock.patch.object(eagle_worker_v2, "log_info_on_rank0"),
+        ):
+            worker._maybe_share_embed_before_pool_sizing()
+
+        self.assertTrue(worker.target_embed_and_head_shared)
+        self.assertEqual(draft.set_embed_and_head_calls, 1)
+        self.assertEqual(draft.set_lm_head_from_target_calls, 1)
+        self.assertIs(draft.model.embed_tokens.weight, orig_embed)
+        self.assertIs(draft.lm_head, target.lm_head)
+        mock_ec.assert_called_once()
+
+    def test_draft_without_lm_head_adopts_target_lm_head_when_head_tensor_is_none(self):
+        # Simulates NemotronShortcutForCausalLMMTP (lm_head=None, embed at self.embed_tokens)
+        # when target returns (embed, None) and shares its quantized lm_head module via
+        # set_lm_head_from_target().
+        target = _MockTargetModel(vocab=128, hidden=16, dtype=torch.bfloat16)
+        draft = _MockShortcutMTPDraftModel(vocab=128, hidden=16)
+        worker = _make_worker(target, draft, SpeculativeAlgorithm.from_string("NEXTN"))
+
+        with (
+            mock.patch.object(
+                eagle_worker_v2,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_token_map=None),
+            ),
+            mock.patch.object(
+                worker,
+                "_resolve_shared_embed_and_head",
+                return_value=(target.model.embed_tokens.weight, None),
+            ),
+            mock.patch.object(
+                eagle_worker_v2, "get_available_gpu_memory", side_effect=[0.85, 1.35]
+            ),
+            mock.patch.object(
+                eagle_worker_v2.current_platform, "empty_cache"
+            ) as mock_ec,
+            mock.patch.object(eagle_worker_v2, "log_info_on_rank0"),
+        ):
+            worker._maybe_share_embed_before_pool_sizing()
+
+        self.assertTrue(worker.target_embed_and_head_shared)
+        self.assertEqual(draft.set_embed_and_head_calls, 1)
+        self.assertEqual(draft.set_lm_head_from_target_calls, 1)
+        self.assertIs(draft.embed_tokens.weight, target.model.embed_tokens.weight)
+        self.assertIs(draft.lm_head, target.lm_head)
+        mock_ec.assert_called_once()
+
+    def test_incompatible_embed_not_bound_even_when_draft_has_no_lm_head(self):
+        # Draft has no lm_head (draft_head_w=None -> head_ok=True), but embed dtype
+        # is incompatible (embed is not None and embed_ok=False): must NOT call
+        # set_embed_and_head with an incompatible embed tensor.
+        target = _MockTargetModel(vocab=128, hidden=16, dtype=torch.bfloat16)
+        draft = _MockDraftModel(
+            embed_vocab=128, head_vocab=0, hidden=16, dtype=torch.float16
+        )
+        orig_embed = draft.model.embed_tokens.weight
+        worker = _make_worker(target, draft, SpeculativeAlgorithm.from_string("NEXTN"))
+
+        with (
+            mock.patch.object(
+                eagle_worker_v2,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_token_map=None),
+            ),
+            mock.patch.object(
+                eagle_worker_v2, "get_available_gpu_memory", return_value=1.0
+            ),
+            mock.patch.object(
+                eagle_worker_v2.current_platform, "empty_cache"
+            ) as mock_ec,
+            mock.patch.object(
+                draft, "set_embed_and_head", wraps=draft.set_embed_and_head
+            ) as mock_set_both,
+            self.assertLogs(eagle_worker_v2.logger, level="DEBUG") as cm,
+        ):
+            worker._maybe_share_embed_before_pool_sizing()
+
+        self.assertFalse(worker.target_embed_and_head_shared)
+        mock_set_both.assert_not_called()
+        mock_ec.assert_not_called()
+        self.assertIs(draft.model.embed_tokens.weight, orig_embed)
+        self.assertTrue(any("Skipping" in msg for msg in cm.output))
 
 
 if __name__ == "__main__":
