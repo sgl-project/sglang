@@ -7,9 +7,9 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.memory_pool import (
@@ -26,7 +26,7 @@ from sglang.test.kernels.prefix_valid import (
     make_kv_cache,
 )
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import arena_of
+from sglang.test.unified_allocator_fixtures import arena_of, draft_part
 
 # Preserve the original GPU lanes; the kernel file holds the other 35 seconds.
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -94,12 +94,11 @@ class TestPrefixValidFp8Pool(CustomTestCase):
         host rows, other draft lanes and rejected rows must stay byte-identical."""
         for dtype in (torch.bfloat16, fp8_dtype):
             with self.subTest(dtype=dtype):
-                region = DenseDraftRegion(
-                    lane_num=2,
-                    head_num=1,
-                    head_dim=64,
-                    store_dtype=torch.uint8 if dtype == fp8_dtype else dtype,
-                    kv_dtype=dtype,
+                part = draft_part(
+                    MHAGeometry(
+                        head_num=1, head_dim=64, v_head_dim=64, kv_cache_dtype=dtype
+                    ),
+                    lanes=2,
                 )
                 host = MHASubPoolSpec(
                     name="full",
@@ -108,7 +107,7 @@ class TestPrefixValidFp8Pool(CustomTestCase):
                     head_dim=8,
                     store_dtype=torch.bfloat16,
                     grow_direction="down",
-                    draft_region=region,
+                    draft_part=part,
                 )
                 peer = MHASubPoolSpec(
                     name="swa",
@@ -123,10 +122,7 @@ class TestPrefixValidFp8Pool(CustomTestCase):
                     total_bytes=16 * (host.entry_bytes() + peer.entry_bytes()),
                     device=DEVICE,
                     page_size=4,
-                    fused_draft=FusedDraftPlacement.from_counts(
-                        counts={"full": [2]},
-                        regions={"full": region},
-                    ),
+                    fused_draft=FusedDraftPlacement.from_parts({"full": part}),
                 )
                 pool = DraftMHAView(
                     arena=arena,

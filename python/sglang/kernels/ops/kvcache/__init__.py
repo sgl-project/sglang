@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import _register_op, register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
+from sglang.kernels.spec import CUDA_SM89_PLUS, KernelBackend, KernelSpec
 
 if TYPE_CHECKING:
     import torch
@@ -64,33 +64,22 @@ _TRITON_KERNELS = [
     ("cache_move", "copy_all_layer_kv_cache_tiled"),
     ("mla_buffer", "set_mla_kv_buffer_triton"),
     ("mla_buffer", "get_mla_kv_buffer_triton"),
+    ("dsa_quant_mxfp4", "set_mla_kv_buffer_mxfp4"),
     ("mxfp8_dequant_paged", "mxfp8_dequant_paged"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
-    register_kernel(
-        KernelSpec(
-            op=f"kvcache.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.kvcache.{_mod}:{_fn}",
-        )
-    )
+    _register_op(f"kvcache.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
-register_kernel(
-    KernelSpec(
-        op="kvcache.set_kv_buffer_tiled_fp8",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.kvcache.cache_move:set_kv_buffer_tiled_fp8",
-        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
-    )
+_register_op(
+    "kvcache.set_kv_buffer_tiled_fp8",
+    KernelBackend.TRITON,
+    module="cache_move",
+    capabilities=CUDA_SM89_PLUS,
 )
 
-register_kernel(
-    KernelSpec(
-        op="kvcache.store_fp4_index_k_cache",
-        backend=KernelBackend.TRITON,
-        target=(
-            "sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache:store_fp4_index_k_cache"
-        ),
-    )
+_register_op(
+    "kvcache.store_fp4_index_k_cache",
+    KernelBackend.TRITON,
+    module="dsv4_fp4_index_k_cache",
 )
