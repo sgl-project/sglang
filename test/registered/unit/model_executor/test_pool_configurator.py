@@ -198,6 +198,7 @@ def _make_model_runner(
         eagle_draft_num_layers=None,
         eagle_draft_swa_num_layers=None,
         dflash_draft_num_layers=None,
+        draft_model_config=None,
     )
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
@@ -1923,6 +1924,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
             mr.spec_aux_config = SimpleNamespace(
                 eagle_draft_num_layers=None,
                 dflash_draft_num_layers=5,
+                draft_model_config=None,
             )
             with mock_cpu_env():
                 from sglang.srt.model_executor.pool_configurator import (
