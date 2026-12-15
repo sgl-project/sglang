@@ -1,0 +1,8 @@
+{
+  "model_type": "muse_spark",
+  "image_token_id": 200092,
+  "vision_config": {
+    "patch_size": 14,
+    "merge_size": 2
+  }
+}

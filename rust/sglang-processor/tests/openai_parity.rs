@@ -72,7 +72,7 @@ impl Checkpoint {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        if let Some(ids) = self.formatter.encode_request(request.clone(), &defaults) {
+        if let Some(ids) = self.formatter.encode_request(request, &defaults) {
             return ids.ok();
         }
         let (prompt, prefix) = self

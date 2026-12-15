@@ -1,0 +1,8 @@
+{
+  "video_processor": {
+    "num_frames": 600,
+    "max_video_frame_tokens": 256,
+    "frame_timestamp_format": "Time: {timestamp:.2f}s",
+    "fps": 2.0
+  }
+}
