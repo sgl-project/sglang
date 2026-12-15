@@ -2288,22 +2288,42 @@ class DeepseekSparseAttnBackend(
         # `_topk_transform_v2_paged` -- otherwise the legacy transform would read a
         # dropped (None) table. Hence: SGL top-k backend AND fused top-k AND v2
         # enabled AND index_topk in the kernel's supported range, on CUDA with
-        # page_size>1. Excludes HIP (its indexer reads page_table_1), hisparse
-        # (needs page_size=1 loc translation), and spec decoding (MTP precompute
-        # fast-path + target-verify/draft-extend still consume the wide table).
+        # page_size>1. The gfx950 DCP branch below has a separate compact
+        # indexer. Both branches keep the wide table when top-k is unfused
+        # or hisparse needs page_size=1 location translation.
         # Computed once from stable config; the graph is captured once per process.
         self.dsa_drop_wide_page_table = (
-            is_cuda()
-            and not _is_hip
-            and self.physical_page_size > 1
-            and self.hisparse_coordinator is None
-            and not self.speculative_num_draft_tokens
-            # kpool's PAGED fused-topk mapping still reads page_table_1.
-            and self.dsa_index_kpool <= 1
-            and self.use_fused_topk
-            and self.dsa_topk_backend.should_use_topk_v2()
-            and self.dsa_index_topk is not None
-            and 0 < self.dsa_index_topk <= 2048
+            (
+                is_cuda()
+                and not _is_hip
+                and self.physical_page_size > 1
+                and self.hisparse_coordinator is None
+                and not self.speculative_num_draft_tokens
+                # kpool's PAGED fused-topk mapping still reads page_table_1.
+                and self.dsa_index_kpool <= 1
+                and self.use_fused_topk
+                and self.dsa_topk_backend.should_use_topk_v2()
+                and self.dsa_index_topk is not None
+                and 0 < self.dsa_index_topk <= 2048
+            )
+            or (
+                # On HIP DCP sharded FP4 index-K with DFLASH target-verify,
+                # fp4_topk_paged and dcp_local_topk consume real_page_table
+                # (get_page_table_64) and sparse_mla_decode consumes topk_indices,
+                # so the wide [max_num_tokens, max_kv_len] page_table_1 is unread.
+                _is_hip
+                and _IS_GFX95
+                and self.dsa_decode_impl == "triton"
+                and self.use_fused_topk
+                and self.dsa_shards_index_k
+                and self.dsa_fp4_index_k
+                and self.physical_page_size > 1
+                and self.hisparse_coordinator is None
+                and self.dsa_index_kpool <= 1
+                and self.dsa_index_topk is not None
+                and 0 < self.dsa_index_topk <= 2048
+                and get_spec().speculative_algorithm == "DFLASH"
+            )
         )
 
         # rewritten in full before every replay; the init-once metadata below would resume zeroed

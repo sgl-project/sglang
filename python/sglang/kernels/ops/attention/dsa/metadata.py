@@ -330,7 +330,11 @@ def _fused_dsa_target_verify_metadata_kernel(
     # Launching one program per max-context block otherwise costs millions of
     # empty CTAs for short requests in a long-context server. max_splits grows
     # when there are few rows, so a small batch of long requests keeps the grid busy.
-    num_col_blocks = tl.minimum(tl.cdiv(max_seqlen_k, BLOCK_N), max_splits)
+    if HAS_PAGE_TABLE_1:
+        num_col_blocks = tl.minimum(tl.cdiv(max_seqlen_k, BLOCK_N), max_splits)
+    else:
+        max_pages = tl.cdiv(max_seqlen_k, physical_page_size)
+        num_col_blocks = tl.minimum(tl.cdiv(max_pages, BLOCK_N), max_splits)
     page_pid = pid - 1
     out_row = page_pid // num_col_blocks
     col_block = page_pid - out_row * num_col_blocks
@@ -352,21 +356,23 @@ def _fused_dsa_target_verify_metadata_kernel(
         ).to(tl.int32)
         + next_n
     )
-    for start in range(
-        col_block * BLOCK_N, tl.minimum(kv_len, max_seqlen_k), num_col_blocks * BLOCK_N
-    ):
-        offs_n = start + tl.arange(0, BLOCK_N)
-        mask = (out_row < expanded_size) & (offs_n < max_seqlen_k)
-        vals = tl.load(
-            req_to_token
-            + req_idx * req_to_token_stride_0
-            + offs_n * req_to_token_stride_1,
-            mask=mask,
-            other=0,
-        ).to(tl.int32)
-        if HAS_V2P:
-            vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
-        if HAS_PAGE_TABLE_1:
+    if HAS_PAGE_TABLE_1:
+        for start in range(
+            col_block * BLOCK_N,
+            tl.minimum(kv_len, max_seqlen_k),
+            num_col_blocks * BLOCK_N,
+        ):
+            offs_n = start + tl.arange(0, BLOCK_N)
+            mask = (out_row < expanded_size) & (offs_n < max_seqlen_k)
+            vals = tl.load(
+                req_to_token
+                + req_idx * req_to_token_stride_0
+                + offs_n * req_to_token_stride_1,
+                mask=mask,
+                other=0,
+            ).to(tl.int32)
+            if HAS_V2P:
+                vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
             tl.store(
                 page_table_1
                 + out_row.to(tl.int64) * page_table_stride_0
@@ -375,15 +381,46 @@ def _fused_dsa_target_verify_metadata_kernel(
                 mask=mask,
             )
 
-        if HAS_REAL_PAGE_TABLE:
-            real_mask = mask & ((offs_n % physical_page_size) == 0)
-            real_cols = offs_n // physical_page_size
+            if HAS_REAL_PAGE_TABLE:
+                real_mask = mask & ((offs_n % physical_page_size) == 0)
+                real_cols = offs_n // physical_page_size
+                tl.store(
+                    real_page_table
+                    + out_row.to(tl.int64) * real_page_table_stride_0
+                    + real_cols * real_page_table_stride_1,
+                    vals // physical_page_size,
+                    mask=real_mask,
+                )
+    elif HAS_REAL_PAGE_TABLE:
+        # Page-strided fast path: sample only physical_page_size-aligned slots
+        # from req_to_token instead of scanning every token (64x less HBM traffic).
+        max_pages = tl.cdiv(max_seqlen_k, physical_page_size)
+        kv_pages = tl.cdiv(tl.minimum(kv_len, max_seqlen_k), physical_page_size)
+        for start in range(
+            col_block * BLOCK_N, kv_pages, num_col_blocks * BLOCK_N
+        ):
+            page_offs = start + tl.arange(0, BLOCK_N)
+            tok_offs = page_offs * physical_page_size
+            mask = (
+                (out_row < expanded_size)
+                & (page_offs < kv_pages)
+                & (tok_offs < max_seqlen_k)
+            )
+            vals = tl.load(
+                req_to_token
+                + req_idx * req_to_token_stride_0
+                + tok_offs * req_to_token_stride_1,
+                mask=mask,
+                other=0,
+            ).to(tl.int32)
+            if HAS_V2P:
+                vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
             tl.store(
                 real_page_table
                 + out_row.to(tl.int64) * real_page_table_stride_0
-                + real_cols * real_page_table_stride_1,
+                + page_offs * real_page_table_stride_1,
                 vals // physical_page_size,
-                mask=real_mask,
+                mask=mask,
             )
 
 
@@ -455,7 +492,12 @@ def fused_dsa_target_verify_metadata(
     block_n = 512
     # At least 16 programs per row; with few rows, spread about 8192 programs.
     max_splits = max(16, triton.cdiv(8192, expanded_size))
-    num_col_blocks = min(triton.cdiv(max_seqlen_k, block_n), max_splits)
+    col_span = (
+        max_seqlen_k
+        if has_page_table_1
+        else triton.cdiv(max_seqlen_k, physical_page_size)
+    )
+    num_col_blocks = min(triton.cdiv(col_span, block_n), max_splits)
     grid = (1 + expanded_size * num_col_blocks,)
 
     _fused_dsa_target_verify_metadata_kernel[grid](

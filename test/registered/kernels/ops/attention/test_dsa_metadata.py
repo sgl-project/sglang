@@ -144,6 +144,7 @@ class TestDSAMetadataKernels(CustomTestCase):
         physical_page_size: int,
         next_n: int,
         fill_ctx_lens: bool,
+        drop_wide: bool = False,
     ):
         bs = len(seq_lens_values)
         expanded_size = bs * next_n
@@ -190,7 +191,7 @@ class TestDSAMetadataKernels(CustomTestCase):
             req_to_token=req_to_token,
             cache_seqlens=cache_seqlens,
             cu_seqlens_k=cu_seqlens_k,
-            page_table_1=page_table_1,
+            page_table_1=None if drop_wide else page_table_1,
             seqlens_expanded=seqlens_expanded,
             dsa_cache_seqlens=dsa_cache_seqlens,
             dsa_cu_seqlens_k=dsa_cu_seqlens_k,
@@ -223,11 +224,12 @@ class TestDSAMetadataKernels(CustomTestCase):
 
         _assert_equal(cache_seqlens, expected_cache, "target cache_seqlens")
         _assert_equal(cu_seqlens_k, _cu_seqlens(expected_cache), "target cu_seqlens_k")
-        _assert_equal(
-            page_table_1[live_mask],
-            expected_page_table[live_mask],
-            "target page_table_1 (live [:seq_len + next_n] prefix)",
-        )
+        if not drop_wide:
+            _assert_equal(
+                page_table_1[live_mask],
+                expected_page_table[live_mask],
+                "target page_table_1 (live [:seq_len + next_n] prefix)",
+            )
         _assert_equal(seqlens_expanded, expected_expanded, "target seqlens_expanded")
         _assert_equal(dsa_cache_seqlens, expected_dsa, "target dsa_cache_seqlens")
         _assert_equal(
@@ -406,6 +408,20 @@ class TestDSAMetadataKernels(CustomTestCase):
                     physical_page_size=physical_page_size,
                     next_n=4,
                     fill_ctx_lens=fill_ctx_lens,
+                )
+
+    def test_target_verify_without_wide_table(self):
+        # Include a partial final page and cross a block of 512 real pages.
+        for fill_ctx in (False, True):
+            with self.subTest(fill_ctx_lens=fill_ctx):
+                self._check_target_verify(
+                    [0, 58, 59, 32762, 32763, 164994, 262137],
+                    max_seqlen_k=262143,
+                    dsa_index_topk=2048,
+                    physical_page_size=64,
+                    next_n=6,
+                    fill_ctx_lens=fill_ctx,
+                    drop_wide=True,
                 )
 
     def test_target_verify_long_context_and_dcp_pages(self):
