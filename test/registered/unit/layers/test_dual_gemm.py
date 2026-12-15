@@ -114,6 +114,53 @@ def _make_qwen2_moe_mlp(dtype=torch.bfloat16, execution=_EXECUTION):
     return _initialize_mlp_weights(mlp, dtype)
 
 
+class _SplitGateUpQuantConfig:
+    """Stands in for a ModelSlim config that keeps gate and up as separate layers."""
+
+    def get_name(self):
+        return "modelslim"
+
+    def should_split_merged_linear(self, prefix, shard_prefixes):
+        return True
+
+    def get_quant_method(self, layer, prefix):
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        return UnquantizedLinearMethod()
+
+
+def _make_qwen2_moe_split_mlp(dtype=torch.bfloat16):
+    from sglang.srt.models.qwen2_moe import Qwen2MoeMLP
+
+    original_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        with (
+            get_parallel().override(tp_rank=0, tp_size=1),
+            patch("sglang.srt.layers.dual_gemm.get_exec", return_value=_EXECUTION),
+        ):
+            mlp = Qwen2MoeMLP(
+                _HIDDEN_SIZE,
+                _INTERMEDIATE_SIZE,
+                "silu",
+                quant_config=_SplitGateUpQuantConfig(),
+                reduce_results=False,
+                allow_mixed_precision=True,
+            ).cuda()
+    finally:
+        torch.set_default_dtype(original_dtype)
+    generator = torch.Generator(device="cuda").manual_seed(20261010)
+    with torch.no_grad():
+        for layer in (mlp.gate_proj, mlp.up_proj, mlp.down_proj):
+            layer.weight.copy_(
+                torch.randn(
+                    layer.weight.shape, device="cuda", dtype=dtype, generator=generator
+                )
+                * 0.02
+            )
+    return mlp, generator
+
+
 def _make_gemma3_mlp(dtype=torch.bfloat16, execution=_EXECUTION):
     from sglang.srt.models.gemma3_causal import Gemma3MLP
 
@@ -626,6 +673,40 @@ class TestDualGemm(CustomTestCase):
                 actual = mlp(prequantized_x)
 
         torch.testing.assert_close(actual, expected, rtol=1e-1, atol=5e-1)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class TestDualGemmSplitGateUp(CustomTestCase):
+    def test_split_gate_up_keeps_dual_gemm_off(self):
+        """A Qwen2MoeMLP with gate_up_proj None builds on CUDA and forwards the split layers."""
+        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+            mlp, generator = _make_qwen2_moe_split_mlp()
+        self.assertIsNone(mlp.gate_up_proj)
+        self.assertFalse(mlp.dual_gemm.enabled)
+        self.assertIsNone(mlp.dual_gemm.mode)
+        self.assertIsNone(mlp.dual_gemm.quack_prefill_min_tokens)
+        x = torch.randn(
+            (256, _HIDDEN_SIZE),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        with (
+            torch.inference_mode(),
+            get_parallel().override(tp_group=object()),
+            _forward_mode(ForwardMode.EXTEND),
+        ):
+            gate, _ = mlp.gate_proj(x)
+            up, _ = mlp.up_proj(x)
+            expected, _ = mlp.down_proj(mlp.act_fn(torch.cat((gate, up), dim=-1)))
+            with patch(
+                "sglang.kernels.ops.gemm.dual_gemm_swiglu_quack_prefill",
+                side_effect=AssertionError(
+                    "QuACK prefill GEMM used without gate_up_proj"
+                ),
+            ):
+                actual = mlp(x)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")

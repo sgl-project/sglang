@@ -82,7 +82,7 @@ class DualGemm:
 
     def __init__(
         self,
-        gate_up_proj: "MergedColumnParallelLinear",
+        gate_up_proj: Optional["MergedColumnParallelLinear"],
         down_proj: "RowParallelLinear",
         hidden_size: int,
         *,
@@ -92,7 +92,9 @@ class DualGemm:
         """``prefill_only``: take only the SM100/SM90 QuACK prefill path and leave
         smaller batches, and the decode dual GEMM, to the caller's unfused path. ``activation``
         is the gated activation the caller's ``act_fn`` computes: "swiglu"
-        (SiluAndMul) or "geglu" (GeluAndMul(approximate="tanh"), prefill_only)."""
+        (SiluAndMul) or "geglu" (GeluAndMul(approximate="tanh"), prefill_only).
+        ``gate_up_proj`` is None when the MLP keeps gate and up as separate layers
+        (ModelSlim mixed precision); every path is then off."""
         assert prefill_only or activation == "swiglu", activation
         self.down_proj = down_proj
         self.tp_size = get_parallel().tp_size
@@ -125,8 +127,10 @@ class DualGemm:
         self.enabled = False
 
     @staticmethod
-    def _use_quack_swiglu_gemm(gate_up_proj: "MergedColumnParallelLinear") -> bool:
-        if not is_cuda():
+    def _use_quack_swiglu_gemm(
+        gate_up_proj: Optional["MergedColumnParallelLinear"],
+    ) -> bool:
+        if gate_up_proj is None or not is_cuda():
             return False
 
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -142,8 +146,10 @@ class DualGemm:
         )
 
     @staticmethod
-    def _quack_prefill_eligible(gate_up_proj: "MergedColumnParallelLinear") -> bool:
-        if not is_cuda():
+    def _quack_prefill_eligible(
+        gate_up_proj: Optional["MergedColumnParallelLinear"],
+    ) -> bool:
+        if gate_up_proj is None or not is_cuda():
             return False
 
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -160,10 +166,10 @@ class DualGemm:
 
     def _select_mode(
         self,
-        gate_up_proj: "MergedColumnParallelLinear",
+        gate_up_proj: Optional["MergedColumnParallelLinear"],
         hidden_size: int,
     ) -> Optional["DualGemmQuantMode"]:
-        if not is_cuda():
+        if gate_up_proj is None or not is_cuda():
             return None
 
         from sglang.kernels.ops.gemm.cutedsl_dual_gemm import (
