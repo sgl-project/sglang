@@ -19,6 +19,7 @@ from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingPar
 from sglang.multimodal_gen.configs.sample.minimax_h3_image import (
     MiniMaxH3ImageSamplingParams,
 )
+from sglang.multimodal_gen.runtime.disaggregation.deployment.plan import StageSpec
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
@@ -33,6 +34,12 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     MiniMaxH3TextEncodingStage,
     MiniMaxH3TimestepPreparationStage,
     MiniMaxH3VisualEncodingStage,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+    MINIMAX_H3_SFT_TARGET_ENCODE_STAGE_NAME,
+    MINIMAX_H3_SFT_TARGET_EXTRA_KEY,
+    MINIMAX_H3_SFT_TEXT_ENCODE_STAGE_NAME,
+    MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.material_io import (
     minimax_h3_cleanup_temp_dirs,
@@ -58,6 +65,22 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_config_cls = MiniMaxH3PipelineConfig
     sampling_params_cls = MiniMaxH3SamplingParams
     supported_rollout_extra_streams = frozenset({AUDIO_STREAM})
+    # H3 serving has no stage contracts; a deployment places these encoder-only
+    # training stages. The text stage's constructor needs the processor.
+    stage_specs = (
+        StageSpec(
+            MINIMAX_H3_SFT_TEXT_ENCODE_STAGE_NAME,
+            outputs=(f"extra.{MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY}",),
+            components=("text_encoder", "tokenizer", "processor"),
+            after=(),
+        ),
+        StageSpec(
+            MINIMAX_H3_SFT_TARGET_ENCODE_STAGE_NAME,
+            outputs=(f"extra.{MINIMAX_H3_SFT_TARGET_EXTRA_KEY}",),
+            components=("video_vae", "audio_vae"),
+            after=(),
+        ),
+    )
     _required_config_modules = [
         "processor",
         "text_encoder",
@@ -203,8 +226,7 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
 
     def create_pipeline_stages(self, server_args: ServerArgs) -> None:
         if self.deployment_plan is not None:
-            # H3 serving has no stage contracts; a deployment places its
-            # encoder-only training stages.
+            # stage_specs holds every stage H3 offers a deployment
             self._add_sft_encoding_stage_factories(server_args)
             return
         # Per-model sigma override from model_index.json; contract tests
@@ -287,8 +309,6 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
 
     def _add_sft_encoding_stage_factories(self, server_args: ServerArgs) -> None:
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.sft_encoding import (
-            MINIMAX_H3_SFT_TARGET_ENCODE_STAGE_NAME,
-            MINIMAX_H3_SFT_TEXT_ENCODE_STAGE_NAME,
             MiniMaxH3SftTargetEncodingStage,
             MiniMaxH3SftTextEncodingStage,
         )

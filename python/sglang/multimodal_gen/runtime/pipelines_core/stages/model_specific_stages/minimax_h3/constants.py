@@ -10,6 +10,12 @@ logger = init_logger(__name__)
 # Direct-encode text embeddings: {"positive":
 #   {"hidden_states": Tensor[text_len, 5120] bf16 cpu, "text_len": int}}
 MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY = "minimax_h3_text_embeddings"
+MINIMAX_H3_SFT_TEXT_ENCODE_STAGE_NAME = "minimax_h3_sft_text_encode"
+MINIMAX_H3_SFT_TARGET_ENCODE_STAGE_NAME = "minimax_h3_sft_target_encode"
+# request: {"path", "num_frames", "width", "height"} plus, for a clip with a
+# soundtrack, "audio": {"start_time_seconds", "max_duration_seconds", "source_sample_rate"}
+MINIMAX_H3_SFT_TARGET_CLIP_EXTRA_KEY = "minimax_h3_sft_target_clip"
+MINIMAX_H3_SFT_TARGET_EXTRA_KEY = "minimax_h3_sft_target"
 # Direct keyframe encode: {"rows": Tensor[n_rows, 96] fp32 cpu,
 #   "latent_h": int, "latent_w": int, "canvas_height": int,
 #   "canvas_width": int, "keyframes": [...],
