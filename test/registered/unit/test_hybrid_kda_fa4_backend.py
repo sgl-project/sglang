@@ -20,14 +20,20 @@ from sglang.srt.runtime_context import override_platform
 from sglang.test.test_utils import CustomTestCase
 
 # The three config shapes `hybrid_kda_config` matches, each with the architecture
-# name the refusal quotes.
+# name the refusal quotes. Bailing needs a linear layer as well as `use_kda`:
+# `kimi_linear_config` accepts it only through `_bailing_has_linear_layers`.
 KDA_CONFIGS = (
     (
         KimiLinearConfig(architectures=["KimiLinearForCausalLM"]),
         "KimiLinearForCausalLM",
     ),
     (
-        BailingHybridConfig(use_kda=True, architectures=["BailingMoeV3ForCausalLM"]),
+        BailingHybridConfig(
+            use_kda=True,
+            num_hidden_layers=2,
+            layer_group_size=[1, 0],
+            architectures=["BailingMoeV3ForCausalLM"],
+        ),
         "BailingMoeV3ForCausalLM",
     ),
     (
@@ -37,6 +43,16 @@ KDA_CONFIGS = (
         ),
         "Glm5NextForConditionalGeneration",
     ),
+)
+
+# `use_kda` alone is not a KDA hybrid any more: with every block a plain attention
+# layer the family predicate declines it, and this gate must decline with it rather
+# than refuse a launch that has no linear-attention path to break.
+BAILING_WITHOUT_LINEAR = BailingHybridConfig(
+    use_kda=True,
+    num_hidden_layers=2,
+    layer_group_size=[0, 0],
+    architectures=["BailingMoeV3ForCausalLM"],
 )
 
 
@@ -66,14 +82,25 @@ def _run(view):
 
 class TestHybridKdaFa4BackendConstraint(CustomTestCase):
     def test_sm120_refuses_fa4_for_every_kda_shape(self):
-        # Red if the family predicate drops an arm: KimiLinear, Bailing with
-        # use_kda and GLM-5-Next are the three `hybrid_kda_config` accepts.
+        # Red if the family predicate drops an arm: KimiLinear (which also covers
+        # a Bailing hybrid with `use_kda` and a linear layer) and GLM-5-Next are
+        # what `hybrid_kda_config` accepts.
         for hf_config, arch in KDA_CONFIGS:
             with self.subTest(arch=arch):
                 with _sm120():
                     with self.assertRaises(ValueError) as ctx:
                         _run(_view(hf_config, attention_backend="fa4"))
                     self.assertIn(arch, str(ctx.exception))
+
+    def test_bailing_without_a_linear_layer_is_not_refused(self):
+        # The gate delegates to `hybrid_kda_config`, so it inherits that
+        # classification rather than widening it: `use_kda` with no
+        # linear_attention block is not a KDA hybrid, and refusing fa4 there would
+        # reject a launch that has no linear-attention path at all.
+        with _sm120():
+            self.assertEqual(
+                _run(_view(BAILING_WITHOUT_LINEAR, attention_backend="fa4")), {}
+            )
 
     def test_refusal_names_the_side_that_resolved_to_fa4(self):
         # One report row ran `--prefill-attention-backend fa4` with triton
