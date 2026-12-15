@@ -22,7 +22,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
-    CommonKVSender,
+    DeferredPrefixKVSender,
 )
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
@@ -4235,22 +4235,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
 
 
-class MooncakeKVSender(CommonKVSender):
+class MooncakeKVSender(DeferredPrefixKVSender):
     supports_host_tensor_indices = True
-    defer_prefix = False
-    parkable_states = {
-        StateType.MAMBA,
-        StateType.DSA,
-        StateType.DSA_TAIL,
-        StateType.BLOCK_SCALE,
-        StateType.SWA,
-        StateType.BLOCK_SCALE_SWA,
-        StateType.SWA_RING,
-        StateType.DSV4_REQUEST_STATE,
-        StateType.REQUEST_ROW,
-        StateType.DRAFT_RING,
-        StateType.CORRECTOR_RING,
-    }
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(
@@ -4261,39 +4247,13 @@ class MooncakeKVSender(CommonKVSender):
         indices_event: Optional[object] = None,
         send_aux: bool = True,
     ):
-        if not self.defer_prefix:
-            return super().send(
-                kv_indices, state_indices, num_kv_tokens, indices_event, send_aux
-            )
-
-        self.defer_prefix = False
-        mgr, room = self.kv_mgr, self.bootstrap_room
-        if mgr.is_dummy_cp_rank:
-            return
-
-        send = super().send
-
-        def send_suffix(prefix: int) -> None:
-            args = mgr.kv_args
-            if not 0 <= prefix <= num_kv_tokens or prefix % args.page_size:
-                raise ValueError(f"Invalid decode prefix length {prefix}")
-            peers = mgr.transfer_infos[room].values()
-            if any(p.decode_prefix_len not in (None, prefix) for p in peers):
-                raise ValueError("Decode ranks disagree on the cached prefix")
-            # Slice logical pages before the usual CP/shard split.
-            skip = prefix // args.page_size
-            pages = kv_indices[skip:]
-            for i, kind in enumerate(args.state_types):
-                if kind in (StateType.DSA, StateType.BLOCK_SCALE):
-                    state_indices[i] = state_indices[i][skip:]
-            self.init(len(pages), self.aux_index)
-            send(pages, state_indices, num_kv_tokens - prefix, indices_event, send_aux)
-
-        with mgr._status_lock:
-            record = mgr.send_record(room)
-            record.held = send_suffix
-            record.queued += 1
-        mgr._queue_held_sends(room)
+        super().send(
+            kv_indices=kv_indices,
+            state_indices=state_indices,
+            num_kv_tokens=num_kv_tokens,
+            indices_event=indices_event,
+            send_aux=send_aux,
+        )
 
 
 class MooncakeKVReceiver(CommonKVReceiver):

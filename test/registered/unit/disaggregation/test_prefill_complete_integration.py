@@ -24,7 +24,6 @@ from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVSender
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
-    MooncakeKVManager,
     MooncakeKVReceiver,
     MooncakeKVSender,
 )
@@ -35,8 +34,10 @@ from sglang.srt.disaggregation.prefill import (
     SchedulerDisaggregationPrefillMixin,
 )
 from sglang.srt.disaggregation.utils import (
+    KVClassType,
     TransferBackend,
     align_window_tails,
+    get_kv_class,
     poll_and_all_reduce_prefill_pp_sections,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
@@ -118,8 +119,9 @@ class TestAllocationIntegration(CustomTestCase):
         self.decode = self.manager("decode", 2)
         self.endpoints = {("prefill", 1): self.prefill, ("decode", 2): self.decode}
 
-    def manager(self, ip, port):
-        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+    def manager(self, ip, port, backend=TransferBackend.MOONCAKE):
+        cls = get_kv_class(backend, KVClassType.MANAGER)
+        mgr = cls.__new__(cls)
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         mgr.local_ip, mgr.rank_port = ip, port
@@ -737,20 +739,27 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
-    def early_parked(self, tokens=9, states=(), event=None):
+    def early_parked(
+        self, tokens=9, states=(), event=None, backend=TransferBackend.MOONCAKE
+    ):
         override = get_context().override_server_args(
             disaggregation_decode_allocation_policy="early"
         )
         override.install()
         self.addCleanup(override.restore)
-        mgr = self.prefill = self.early_prefill_manager()
+        mgr = self.prefill = self.early_prefill_manager(backend=backend)
         mgr.kv_args.page_size = 4
         mgr.kv_args.state_types = [kind for kind, _ in states]
         mgr.kv_args.state_sub_pools = [None] * len(states)
         puts = self.transfer_queue_puts(mgr)
-        sender = self.sender()
+        sender = get_kv_class(backend, KVClassType.SENDER)(mgr, "prefill:8998", 1)
         scheduler, req = self.scheduler_with_parked_req(sender)
+        scheduler.transfer_backend = backend
+        scheduler.enable_staging = False
+        scheduler.kv_checksum_computer = None
+        req.start_send_idx = 0
         req.origin_input_ids = list(range(tokens))
+        self.assertTrue(scheduler._can_park_suffix(req))
         pages = np.arange((tokens + 3) // 4)
         rows = [indices for _, indices in states]
         scheduler.send_kv.side_effect = lambda r: sender.send(
@@ -819,6 +828,25 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(chunk.prefill_aux_index, req.metadata_buffer_index)
         self.assertEqual(chunk.num_kv_tokens, 0)
         self.assertEqual(len(chunk.prefill_kv_indices), 0)
+
+    def test_nixl_deferred_prefix(self):
+        scheduler, req, puts = self.early_parked(7, backend=TransferBackend.NIXL)
+        scheduler.send_kv_on_transfer_info(req)
+        self.assertFalse(puts)
+        self.prefill.is_mla_backend = False
+        self.prefill._on_transfer(
+            SimpleNamespace(
+                room=1,
+                agent_name="agent",
+                dst_port=7,
+                required_dst_info_num=1,
+                decode_prefix_len=4,
+            )
+        )
+        [(chunk, _)] = puts
+        np.testing.assert_array_equal(chunk.prefill_kv_indices, [1])
+        self.assertEqual(chunk.num_kv_tokens, 3)
+        self.assertEqual(self.prefill.send_counts(1), (1, 0))
 
     def test_transfer_info_during_withdrawal(self):
         def vote(flags, cp, tp):
@@ -1704,8 +1732,8 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertFalse(entry.waiting_for_input)
         self.assertEqual(req.disagg_prefill_dp_rank, 0)
 
-    def early_prefill_manager(self, port=1):
-        mgr = self.manager("prefill", port)
+    def early_prefill_manager(self, port=1, backend=TransferBackend.MOONCAKE):
+        mgr = self.manager("prefill", port, backend)
         mgr.defer_decode_allocation = False
         mgr.deferred_bootstrap = None
         mgr._staging_outstanding = defaultdict(int)

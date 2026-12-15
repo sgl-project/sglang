@@ -2002,12 +2002,10 @@ class SchedulerDisaggregationPrefillMixin:
         supported = getattr(type(sender), "parkable_states", None)
         return (
             supported is not None
-            and self.transfer_backend == TransferBackend.MOONCAKE
             and supported.issuperset(sender.kv_mgr.kv_args.state_types)
             and self._can_send_kv_on_transfer_info()
             and not self.enable_staging
             and self.kv_checksum_computer is None
-            and req.extend_end >= len(req.origin_input_ids)
             and req.start_send_idx == 0
         )
 

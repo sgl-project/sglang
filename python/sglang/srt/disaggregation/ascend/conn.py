@@ -518,7 +518,8 @@ class AscendKVManager(MooncakeKVManager):
 
 
 class AscendKVSender(MooncakeKVSender):
-    pass
+    # NPU-specific state payloads need the prefix when building the send.
+    parkable_states = None
 
 
 class AscendKVReceiver(MooncakeKVReceiver):

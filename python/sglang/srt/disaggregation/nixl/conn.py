@@ -20,7 +20,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
-    CommonKVSender,
+    DeferredPrefixKVSender,
 )
 from sglang.srt.disaggregation.common.header import has_wire_header
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG
@@ -1783,6 +1783,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_state_layer_ids=dst_info.dst_state_layer_ids,
                                 packer=packer,
                                 packed_handles=handles,
+                                full_prompt=kv_chunk.full_prompt_states,
                             )
                             for state_xfer_handle in state_xfer_handles:
                                 handles.append(state_xfer_handle)
@@ -1845,7 +1846,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     )
                 ):
                     self.transfer_infos.pop(room, None)
-                    self.req_to_decode_prefix_len.pop(room, None)
+                    if not kv_chunk.full_prompt_states:
+                        self.req_to_decode_prefix_len.pop(room, None)
                     if self.enable_staging and self._staging_ctx is not None:
                         self._staging_ctx.prefetched_rooms.discard(room)
                         # Snapshot first: the scheduler thread adds concurrently.
@@ -3181,6 +3183,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_state_layer_ids: List[List[int]] | None = None,
         packer=None,
         packed_handles=None,
+        full_prompt=False,
     ):
         """Yield each state handle to the chunk owner; completion is announced there."""
         rejection = self._state_layout_rejections.get(peer_name)
@@ -3190,7 +3193,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
         state_types = getattr(self.kv_args, "state_types", []) or []
         prefill_state_indices = align_window_tails(
-            self.kv_args, prefill_state_indices, dst_state_indices
+            self.kv_args,
+            prefill_state_indices,
+            dst_state_indices,
+            include_static=full_prompt,
         )
         src_state_data_ptrs = self.kv_args.state_data_ptrs or []
         src_state_item_lens = self.kv_args.state_item_lens or []
@@ -3820,7 +3826,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
 
 
-class NixlKVSender(CommonKVSender):
+class NixlKVSender(DeferredPrefixKVSender):
     @property
     def supports_host_tensor_indices(self) -> bool:
         # Enable only for the whole-entry path; other layouts may inspect or
