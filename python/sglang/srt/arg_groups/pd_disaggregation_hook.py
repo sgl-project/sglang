@@ -45,7 +45,10 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
         )
 
-    if cfg.disaggregation_decode_allocation_policy in DEFERRED_DECODE_ALLOCATION_POLICIES:
+    if (
+        cfg.disaggregation_decode_allocation_policy
+        in DEFERRED_DECODE_ALLOCATION_POLICIES
+    ):
         _validate_deferred_decode_allocation(server_args)
         if (
             cfg.disaggregation_mode == "prefill"

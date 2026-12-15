@@ -395,8 +395,8 @@ class TestPrefillCompleteResult(CustomTestCase):
                 side_effect=lambda *args: order.append("aux")
             )
             scheduler.send_kv = Mock(side_effect=lambda r: order.append("send"))
-            req.disagg_kv_sender.signal_decode_readiness.side_effect = (
-                lambda: order.append("ready")
+            req.disagg_kv_sender.signal_decode_readiness.side_effect = lambda: (
+                order.append("ready")
             )
             result = GenerationBatchResult(
                 next_token_ids=torch.tensor([11]),
