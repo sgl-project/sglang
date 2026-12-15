@@ -455,9 +455,6 @@ class TestCheckpointStateSlots(CustomTestCase):
         self.assertEqual(sum(value is not None for _, _, value in tree), 1)
 
     def test_deferred_checkpoints_lease_no_state_slot(self):
-        """With the decode policy a running request away from a branching
-        point publishes no state, so its checkpoint takes no slot and the batch
-        leases none, as with one take per request."""
         takes, tree, available = _checkpoint_batch(lease=True, level=2)
         self.assertEqual(takes, [])
         self.assertEqual(

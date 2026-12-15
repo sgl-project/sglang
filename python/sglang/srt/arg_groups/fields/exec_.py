@@ -588,9 +588,7 @@ class ExecMamba(msgspec.Struct):
     )
     mamba_path_state_cap = Derived(
         fn="sglang.srt.arg_groups.overrides.mamba_path_state_cap_of",
-        doc="Mamba states kept per root-to-tail path (-1 is unlimited): an "
-        "explicit --mamba-max-states-per-path, else 2 for both endpoints, "
-        "1 for a single endpoint, or unlimited at level 3.",
+        doc="Soft cap on Mamba states per path (-1 for unlimited).",
     )
     mamba_backend: A[
         str,
@@ -622,23 +620,19 @@ class ExecMamba(msgspec.Struct):
     hybrid_cache_checkpoints_level: A[
         int,
         Arg(
-            help="Where a hybrid model's prefix cache checkpoints recurrent "
-            "state. Level 2 keeps branch points and the endpoints selected by "
-            "--hybrid-cache-checkpoint-policy. Models with sliding-window layers "
-            "still checkpoint every prefill chunk. Level 3 keeps every prefill "
-            "chunk and decode tracking boundary.",
+            help="Level 2 keeps branch points and the checkpoints selected by "
+            "--hybrid-cache-checkpoint-policy. Level 3 keeps every prefill chunk "
+            "and decode boundary. Sliding-window models always keep every chunk.",
             choices=[2, 3],
         ),
     ] = 2
     hybrid_cache_checkpoint_policy: A[
         str,
         Arg(
-            help="At hybrid checkpoint level 2, 'prefill' keeps the last tracked "
-            "prompt state. 'decode' keeps the last valid state at request finish, "
-            "falling back to the prompt state if no decode checkpoint exists. "
-            "'both' (default) keeps both when distinct. The soft path cap is "
-            "two for 'both' and one otherwise. Disaggregated prefill always "
-            "checkpoints the prompt.",
+            help="At level 2, keep the last prompt checkpoint (prefill), the last "
+            "decode checkpoint (decode, falling back to the prompt), or both "
+            "(default). The soft cap is two per path for both, one otherwise. "
+            "Disaggregated prefill always checkpoints the prompt.",
             choices=["both", "prefill", "decode"],
         ),
     ] = "both"

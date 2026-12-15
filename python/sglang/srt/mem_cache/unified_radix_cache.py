@@ -1878,7 +1878,6 @@ class UnifiedRadixCache(BasePrefixCache):
         is_finished = req.finished()
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
         if is_finished:
-            # A skipped final checkpoint leaves the last prefill insert in place.
             if self.enable_session_radix_cache and req.kv.cache_inserted_len > 0:
                 from sglang.srt.managers.req_types import FINISH_ABORT
 
@@ -1975,8 +1974,7 @@ class UnifiedRadixCache(BasePrefixCache):
         insert_params.key = radix_key
         insert_params.value = values
         if insert_params.mamba_reuse_value is not None:
-            # Use the normal duplicate-insert path. Cleanup owns only the original
-            # params, so it never frees the tree's slot.
+            # Cleanup must not free the tree's borrowed slot.
             insert_params = replace(
                 insert_params, mamba_value=insert_params.mamba_reuse_value
             )

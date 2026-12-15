@@ -105,11 +105,9 @@ class MambaComponent(TreeComponent):
         mamba = get_exec().mamba
         self.mamba_max_states_per_path = mamba.mamba_path_state_cap
         self.checkpoints_level = mamba.hybrid_cache_checkpoints_level
-        self.publishes_prompt_end = mamba.hybrid_cache_checkpoint_policy != "decode"
-        self.prompt_only = (
-            self.checkpoints_level == 2
-            and mamba.hybrid_cache_checkpoint_policy == "prefill"
-        )
+        policy = mamba.hybrid_cache_checkpoint_policy
+        self.publishes_prompt_end = policy != "decode"
+        self.prompt_only = self.checkpoints_level == 2 and policy == "prefill"
         # --radix-eviction-policy state_cost: None keeps the LRU walk.
         self.state_cost = (
             StateCostStrategy(**(params.eviction_policy_config or {}))
@@ -860,13 +858,14 @@ class MambaComponent(TreeComponent):
         insert_params: Optional[InsertParams] = None,
         cache_len: int = 0,
     ) -> Optional[torch.Tensor]:
-        """Allocate a slot after eviction, or return None if all states are locked."""
         storage, sub_pool = self._state()
         slot = storage.take_state_slots(sub_pool, 1)
         if slot is None:
             if insert_params is not None:
                 assert req is not None
-                if self._reuse_checkpoint(req, insert_params, cache_len):
+                if self._reuse_checkpoint(
+                    req=req, params=insert_params, length=cache_len
+                ):
                     return None
             if req is not None and get_exec().mamba.enable_mamba_extra_buffer_lazy:
                 lock = req.lock
@@ -937,17 +936,11 @@ class MambaComponent(TreeComponent):
         storage, sub_pool = self._state()
         return storage.quantizes_checkpoints(sub_pool)
 
-    def _reuse_checkpoint(self, req: Req, params: InsertParams, cache_len: int) -> bool:
-        # Before evicting, check whether a batch peer published this exact key.
-        key = RadixKey.from_req(
-            req,
-            req.full_untruncated_fill_ids,
-            limit=cache_len,
-            is_bigram=self.tree_core.is_eagle,
-        ).page_aligned(self.tree_core.page_size)
-        matched, node, pinned = self.tree_core.match_full_device_prefix(key)
-        # A match ending inside a longer edge has no state at this depth.
-        if matched != len(key) or pinned != matched:
+    def _reuse_checkpoint(self, *, req: Req, params: InsertParams, length: int) -> bool:
+        length -= length % self.tree_core.page_size
+        key = RadixKey.from_req(req, req.full_untruncated_fill_ids, limit=length)
+        matched, node, depth = self.tree_core.match_full_device_prefix(key)
+        if matched != length or depth != length:
             return False
         params.mamba_reuse_value = self.tree_core.get_component_device_value(
             node, self.component_type
@@ -962,28 +955,23 @@ class MambaComponent(TreeComponent):
         *,
         finished_state: Optional[torch.Tensor] = None,
     ) -> int:
-        if (
-            finished_state is not None
-            and self.cache.enable_mamba_extra_buffer
-            and req.kv.mamba_last_track_seqlen is None
-        ):
-            # The only usable state is the committed prefix. Allocating a new
-            # int8 slot for the untracked buffer could evict that very state.
-            params.mamba_reuse_value = self.tree_core.get_component_device_value(
-                req.last_node, self.component_type
-            )
-            return cache_len
-        # Keep the request's tracked state until both pools can commit.
         replacement = None
-        if finished_state is None and self.cache.enable_mamba_extra_buffer:
-            replacement = self._try_alloc_mamba_slot(req)
-            if replacement is None:
-                return self._checkpoint_without_slot(params, cache_len)
+        if self.cache.enable_mamba_extra_buffer:
+            if finished_state is None:
+                replacement = self._try_alloc_mamba_slot(req)
+                if replacement is None:
+                    return self._skip_checkpoint(params=params, cache_len=cache_len)
+            elif req.kv.mamba_last_track_seqlen is None:
+                params.mamba_reuse_value = self.tree_core.get_component_device_value(
+                    req.last_node, self.component_type
+                )
+                return cache_len
 
         storage, sub_pool = self._state()
         slot = storage.take_checkpoint_slot(sub_pool)
-        if slot is None and not self._reuse_checkpoint(req, params, cache_len):
-            # Checkpoints use their own pool, outside the active state budget.
+        if slot is None and not self._reuse_checkpoint(
+            req=req, params=params, length=cache_len
+        ):
             self.cache.evict(EvictParams(mamba_num=1))
             slot = storage.take_checkpoint_slot(sub_pool)
         if slot is None:
@@ -991,7 +979,7 @@ class MambaComponent(TreeComponent):
                 storage.free_state_slots(sub_pool, replacement)
             if finished_state is not None:
                 return cache_len if params.mamba_reuse_value is not None else 0
-            return self._checkpoint_without_slot(params, cache_len)
+            return self._skip_checkpoint(params=params, cache_len=cache_len)
 
         if replacement is not None:
             src = storage.donate_tracking_slot(sub_pool, req, replacement)
@@ -1005,11 +993,9 @@ class MambaComponent(TreeComponent):
         params.mamba_value = slot
         return cache_len
 
-    def _checkpoint_without_slot(self, params: InsertParams, cache_len: int) -> int:
+    def _skip_checkpoint(self, params: InsertParams, cache_len: int) -> int:
         if params.mamba_reuse_value is not None:
             return cache_len
-        # A short reply can still publish a tracked prompt at finish. Sliding
-        # windows need the live frontier when this checkpoint cannot be kept.
         if (
             self.checkpoints_level == 2
             and self.publishes_prompt_end
@@ -1065,26 +1051,23 @@ class MambaComponent(TreeComponent):
     def _defers_checkpoint(
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
-        # SWA frees window rows behind accepted checkpoints. Streaming turns
-        # that share history skip final insertion.
         if (
             self.checkpoints_level >= 3
             or self.cache.is_swa_enabled
             or req.shares_history
+            or checkpoint_len == req.mamba_branching_seqlen
         ):
             return False
         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only
         # checkpoints are supported. Session handoff bypasses final insertion,
         # so deferred prompts currently remain private to their session.
-        branching_seqlen = req.mamba_branching_seqlen
-        if branching_seqlen is not None and checkpoint_len == branching_seqlen:
-            return False
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
         prompt_len = len(req.origin_input_ids)
-        return completed_len < prompt_len or not (
-            get_disagg().disaggregation_mode == "prefill"
-            or (self.publishes_prompt_end and checkpoint_len <= prompt_len)
-        )
+        if completed_len < prompt_len:
+            return True
+        if get_disagg().disaggregation_mode == "prefill":
+            return False
+        return not self.publishes_prompt_end or checkpoint_len > prompt_len
 
     # A state-only block-bidirectional prefill ends where its key ends,
     # so keeping its exact state spares later questions a recompute.
@@ -1122,8 +1105,6 @@ class MambaComponent(TreeComponent):
         if self.cache.enable_mamba_extra_buffer:
             cache_len = req.kv.mamba_last_track_seqlen
         else:
-            # Prompt-only caching and stop handling can shorten the key without
-            # rewinding the live state. Always settle a finished replay cursor.
             cache_len = req.kv.kv_committed_len if is_finished else req.extend_end
             if is_finished:
                 storage, sub_pool = self._state()
@@ -1134,7 +1115,6 @@ class MambaComponent(TreeComponent):
                     req.bidir_prefix_len >= 0 and replay_lag > 0
                 ):
                     return 0
-                # ReplaySSM temporal state covers the last flushed boundary.
                 cache_len -= replay_lag
 
         if is_finished:
@@ -1150,7 +1130,6 @@ class MambaComponent(TreeComponent):
                 slot = req.kv.mamba_ping_pong_track_buffer[keep_idx]
             else:
                 slot = req.kv.mamba_pool_idx
-            # A speculative stop can move the selected state back into the prompt.
             if self.prompt_only and cache_len > len(req.origin_input_ids):
                 return 0
             active_value = slot.unsqueeze(-1).clone()
@@ -1159,17 +1138,19 @@ class MambaComponent(TreeComponent):
                 return cache_len
             if self.quantizes_checkpoints:
                 return self._commit_int8_checkpoint(
-                    req, insert_params, cache_len, finished_state=active_value
+                    req=req,
+                    params=insert_params,
+                    cache_len=cache_len,
+                    finished_state=active_value,
                 )
             insert_params.mamba_value = active_value
             return cache_len
         else:
             if cache_len is None:
                 return 0
-            if cache_len > token_ids_len:
-                insert_params.mamba_checkpoint_deferred = True
-                return 0
-            if self._defers_checkpoint(req, token_ids_len, cache_len):
+            if cache_len > token_ids_len or self._defers_checkpoint(
+                req, token_ids_len, cache_len
+            ):
                 insert_params.mamba_checkpoint_deferred = True
                 return 0
             if self._mamba_host_only_checkpoint():
@@ -1188,13 +1169,15 @@ class MambaComponent(TreeComponent):
                 self._stash_host_checkpoint_source(insert_params, src_slot)
                 return cache_len
             if self.quantizes_checkpoints:
-                return self._commit_int8_checkpoint(req, insert_params, cache_len)
+                return self._commit_int8_checkpoint(
+                    req=req, params=insert_params, cache_len=cache_len
+                )
 
             slot = self._try_alloc_mamba_slot(
                 req, insert_params=insert_params, cache_len=cache_len
             )
             if slot is None:
-                return self._checkpoint_without_slot(insert_params, cache_len)
+                return self._skip_checkpoint(params=insert_params, cache_len=cache_len)
             storage, sub_pool = self._state()
             if self.cache.enable_mamba_extra_buffer:
                 slot = storage.donate_tracking_slot(sub_pool, req, slot)

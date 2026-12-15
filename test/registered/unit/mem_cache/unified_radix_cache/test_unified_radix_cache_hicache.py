@@ -863,7 +863,6 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         """Cap 1: the state a longer insert supersedes loses its device value and
         its write-through host copy, and its host slot returns to the Mamba host
         pool."""
-        # Both tree cores read the single-endpoint cap before HiCache init.
         cfg = replace(
             self.cfg,
             hybrid_cache_checkpoints_level=2,

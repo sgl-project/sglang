@@ -63,11 +63,9 @@ class _BoundedMambaAllocator:
 
 class _RatioCache:
     tree_components = (ComponentType.FULL, ComponentType.MAMBA)
-    is_eagle = False
     page_size = 1
 
     def match_full_device_prefix(self, key):
-        # The peak uses distinct prefixes.
         return 0, self.root_node.id, 0
 
     def __init__(self, pool_size: int):

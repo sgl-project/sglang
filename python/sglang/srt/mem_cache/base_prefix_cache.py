@@ -104,7 +104,6 @@ class InsertParams:
     mamba_host_src: Optional[torch.Tensor] = None
     # Both mamba values stay empty and the leaf already holds the checkpoint.
     allow_missing_mamba: bool = False
-    # Reuse an exact tree hit without donating or freeing its slot.
     mamba_reuse_value: Optional[torch.Tensor] = dataclasses.field(
         default=None, kw_only=True
     )
