@@ -133,26 +133,31 @@ Start with **output tokens minus one**. Compare it with interval `0` and
 shorter intervals using the same prompts and arrival times. The setting
 applies to the whole server, so replay mixed output lengths together.
 
-**Without a trie**, interval `2` cut end-to-end P99 by **27%** and raised
-throughput by **11%** for three output tokens. For five and six tokens,
-throughput changed by less than 1%.
+Changing the interval can alter batch composition and cause **top-1 mismatches**
+for the same prompts, so compare the top-ranked results across runs.
 
-**Total** and **Queue** show end-to-end and queue P99 in milliseconds at
-32 requests/s. We measured **Req/s** separately with eight concurrent clients.
+**Without a trie**, switching from interval `0` to `2` for three output
+tokens reduced P50 latency by **7%** and P99 by **27%**. Throughput rose
+**11%** for three tokens and changed by less than 1% for five and six tokens.
 
-| Tokens | Interval | Total | Queue | Req/s |
-| ---: | ---: | ---: | ---: | ---: |
-| 3 | 0 → 2 | 79.0 → 57.6 | 0.4 → 9.4 | 85.2 → 94.7 |
-| 4 | 0 → 3 | 110.2 → 77.8 | 0.5 → 14.8 | 73.2 → 75.2 |
-| 5 | 0 → 4 | 134.1 → 108.4 | 0.5 → 22.8 | 64.8 → 64.8 |
-| 6 | 0 → 5 | 174.8 → 142.0 | 20.2 → 37.5 | 57.9 → 57.5 |
+**P50** and **P99** show end-to-end latency, and **Queue** shows queue P99,
+all in milliseconds at 32 requests/s. We measured **Req/s** separately
+with eight concurrent clients.
+
+| Tokens | 3 | 4 | 5 | 6 |
+| --- | ---: | ---: | ---: | ---: |
+| Interval | 0 → 2 | 0 → 3 | 0 → 4 | 0 → 5 |
+| P50 | 27.9 → 26.0 | 34.7 → 31.5 | 45.0 → 39.7 | 58.6 → 50.7 |
+| P99 | 79.0 → 57.6 | 110.2 → 77.8 | 134.1 → 108.4 | 174.8 → 142.0 |
+| Queue | 0.4 → 9.4 | 0.5 → 14.8 | 0.5 → 22.8 | 20.2 → 37.5 |
+| Req/s | 85.2 → 94.7 | 73.2 → 75.2 | 64.8 → 64.8 | 57.9 → 57.5 |
 
 For six tokens, try `3`, `4` and `5`. Interval `4` gave lower end-to-end
 P99 (135.6 ms) and queue P99 (28.3 ms) than `5` in this workload.
 
 **With a three-codebook trie**, a separate run at 68 requests/s used
-`n=256`. Raising the interval from `0` to `2` lowered end-to-end P99
-from 147.5 to 136.3 ms.
+`n=256`. Raising the interval from `0` to `2` lowered end-to-end P50
+from 57.6 to 55.3 ms and P99 from 147.5 to 136.3 ms.
 
 <Accordion title="How we measured latency and throughput">
   Both experiments used one NVIDIA RTX PRO 6000 Blackwell Server Edition,
@@ -161,13 +166,15 @@ from 147.5 to 136.3 ms.
   caching disabled. Prompts alternated between 256 and 2,048 random tokens.
 
   After 16 warmups per round, we measured latency from scheduled arrival
-  to the full HTTP response under Poisson arrivals. We report the median
-  of per-round P99s.
+  to the full HTTP response under Poisson arrivals. For each percentile,
+  we report the median of the per-round values.
 
   - **Without a trie** ([ef958e8576](https://github.com/sgl-project/sglang/commit/ef958e8576262bd4e337d54a816df0b9e8958f36)).
-    With `n=16`, each setting ran for six latency rounds of 256 requests
-    using the same three seeds twice. Throughput is the mean completion
-    rate over three unpaced rounds at concurrency eight.
+    We requested 16 candidates and set graph capacity to `6` to cover
+    all four output lengths.
+    Each setting ran for six latency rounds of 256 requests using the same
+    three seeds twice. Throughput is the mean completion rate over three
+    unpaced rounds at concurrency eight.
   - **With a trie** ([4ab3db3b57](https://github.com/sgl-project/sglang/commit/4ab3db3b570f1eaaff2910297dcd109fd0a6b03b)).
     Each interval ran for five rounds of 1,000 requests against a catalog
     of one million three-token SIDs.
@@ -175,24 +182,26 @@ from 147.5 to 136.3 ms.
 
 ### Run a single-GPU example
 
-Use this starting configuration on Linux with one NVIDIA GPU, FlashInfer
-MHA decode and a fixed `beam_width=256`.
+This example serves three-token SIDs (`max_new_tokens=3`) on Linux with one
+NVIDIA GPU, FlashInfer MHA decode and `beam_width=256`.
 
 - **Without a trie**, leave `MODEL_PATH` unset. Full-vocabulary search can
-  return IDs outside your catalog. Set the [graph capacity](/docs/references/environment_variables)
-  to the longest output you want to capture, including the first token.
-  Uncovered steps run eagerly.
+  return IDs outside your catalog. The [graph capacity](/docs/references/environment_variables)
+  of `3` covers the prefill token and two decode steps. For longer outputs,
+  raise `SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY` to the longest output
+  length you want to capture. Uncovered steps run eagerly.
 - **With a trie**, export `MODEL_PATH` pointing to a checkpoint with
   `"beam_trie_output_head": true` in `config.json` and a matching
-  `trie_output_head.safetensors` that supports 256 beams. The head derives
-  capacity from its three codebooks. Use `max_new_tokens=3`.
+  `trie_output_head.safetensors` that supports 256 beams. SGLang derives
+  the capacity from the three codebooks and ignores the environment override.
+  The request must use `max_new_tokens=3`.
 
 ```bash
 SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1 \
 SGLANG_BEAM_SHARED_CONTEXT_KERNEL=split_kv \
 SGLANG_ENABLE_BEAM_DECODE_GRAPH=1 \
 SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH=256 \
-SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY=6 \
+SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY=3 \
 sglang serve --model-path "${MODEL_PATH:-Qwen/Qwen3-0.6B}" \
   --tp-size 1 --page-size 1 --decode-attention-backend flashinfer \
   --max-running-requests 4096 --max-running-requests-cap 8 \
