@@ -584,6 +584,8 @@ def _dense_rowmajor(x: torch.Tensor, linear: nn.Linear) -> bool:
     return (
         _DENSE_TILED and linear.bias is None and rowmajor_gemm_applies(x, linear.weight)
     )
+
+
 def _stage_fp8_weight(linear):
     """``linear.small_m_fp8_weight`` for a prefill GEMM; a pipeline stage keeps the full-width QKV / O copies in
     the FlyDSL preshuffle layout, converted on first use (the loader makes them after ``post_load_weights``)."""
