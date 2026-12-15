@@ -3,7 +3,10 @@ title: DeepSeek-R1
 metatags:
     description: "Deploy DeepSeek-R1 with SGLang on NVIDIA, AMD, CPU, and Ascend A3 hardware, including single-node and disaggregated ModelSlim W4A8 recipes."
 modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 import { DeepSeekR1BasicDeployment } from '/src/snippets/autoregressive/deepseek-r1-basic-deployment.jsx';
 import { DeepSeekR1AdvancedDeployment } from '/src/snippets/autoregressive/deepseek-r1-advanced-deployment.jsx';
