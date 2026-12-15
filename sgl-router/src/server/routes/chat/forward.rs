@@ -293,6 +293,8 @@ async fn dispatch_once<T: Transport>(
         routed_dp_rank: None,
         disagg_prefill_dp_rank: None,
     };
+    let decode_worker = pd.as_ref().map(|(decode, _)| decode.as_ref());
+    request.keep_prefetch_for(std::iter::once(prefill.as_ref()).chain(decode_worker));
     let body = request.outgoing_body(
         &ctx.metrics,
         pd.as_ref().map(|(_, bootstrap)| bootstrap),

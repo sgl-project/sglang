@@ -405,6 +405,11 @@ unset fields inherit the CLI flags. See
   answers a request for at most one token on the prefill engine alone, with no
   decode and no KV transfer; see
   [single-token requests](REFERENCE.md#single-token-requests-on-prefill).
+- **Image prefetch**: the router downloads each http(s) chat image once and
+  sends it inline to every engine, so prefill and decode see the same image;
+  it follows the engines' own media URL policy from `/server_info`, and
+  `--disable-mm-prefetch` turns it off; see
+  [image prefetch](REFERENCE.md#image-prefetch).
 - **Request body size**: inference routes answer `413` past 32 MiB;
   `SGLANG_ROUTER_MAX_BODY_BYTES=<bytes>` raises the cap for large multimodal
   requests, at the cost of more router memory per in-flight request; see

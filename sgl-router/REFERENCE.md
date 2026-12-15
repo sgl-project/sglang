@@ -343,6 +343,106 @@ at startup. The cap does not change the native gRPC server's inbound message
 limit (half of the 64 MiB engine channel), or the 32 MiB cap on a buffered
 non-streaming Anthropic Messages reply.
 
+### Image prefetch
+
+The router downloads each `http(s)` `image_url` of a chat request
+(`/v1/chat/completions`, and `/v1/messages`, which converts to one) once,
+rewrites it to a `data:<mime>;base64,...` URL, and sends that body to every
+engine. In PD mode, prefill and decode would otherwise each download the image,
+and a slow or flaky image host could fail one of them while the other
+succeeds. The download runs before worker selection. If an image cannot be
+loaded, the request gets a 400 `media_load_failed`
+(`Could not load media <url without its query>: <cause>`) and nothing is
+dispatched. The client sees only the class of the failure (`timed out`,
+`connection failed`, `HTTP 403`, ...); the router log has the full error.
+
+Routing sees the original URLs. The engine identifies an image by its bytes,
+not its URL, so its prefix cache matches the same image whichever side
+downloaded it. A response that is not a recognizable image is inlined as
+`application/octet-stream`, so an engine never downloads a URL the router
+checked. A chat body that may name an image but is not valid JSON gets a 400.
+
+Prefetch is on by default; `--disable-mm-prefetch` turns it off, and then the
+router forwards bodies unchanged. The settings:
+
+- `--mm-prefetch-timeout-secs` (20): one download attempt, from connect to the
+  end of the body, across all of its redirects.
+- `--mm-prefetch-retries` (3): more attempts after connection, timeout and body
+  errors and HTTP 5xx, 408 and 429. Each retry uses a new connection. First
+  attempts reuse idle connections (HTTP/2 when the host offers it). The router
+  asks for an uncompressed response; a gzip or deflate response is decompressed,
+  and the size limit applies to the decompressed bytes. Other content encodings
+  are refused.
+- `--mm-prefetch-max-image-bytes` (20 MiB) and
+  `--mm-prefetch-max-request-bytes` (64 MiB): the largest image, and the largest
+  total per request. When the engines report a smaller
+  `--media-url-max-file-size-mb`, that smaller value is the image limit. The total counts an image once for each part that names
+  it, because the body carries it that many times.
+- `--mm-prefetch-max-images` (256): the most images one request may download.
+  Cache hits do not count.
+- `--mm-prefetch-concurrency` (8): parallel downloads per request.
+- `--mm-prefetch-global-concurrency` (256): downloads in flight across the
+  router. One image host can hold at most a quarter of them, so a host that
+  hangs cannot stall the downloads from other hosts. A redirect counts against
+  the host it goes to.
+- `--mm-prefetch-total-timeout-secs` (90): the whole prefetch of one request,
+  including waits for a download slot and every retry. Keep it above
+  `timeout x (retries + 1)`, or the last retries never run.
+- `--mm-prefetch-cache-bytes` (8 GiB, 0 turns the cache off) and
+  `--mm-prefetch-cache-ttl-secs` (3600): downloaded images kept for all
+  requests. The cache key is the whole URL without its fragment. A signed URL
+  that changes on every turn therefore misses the cache and downloads again;
+  the engine still matches the image by its bytes. The image host's
+  `Cache-Control` applies: `no-store`, `no-cache`, `private` and
+  `Pragma: no-cache` keep a response out of the cache, and `s-maxage` or
+  `max-age` (less `Age`) shortens its lifetime. Every redirect on the way
+  counts: the shortest lifetime of the chain applies to the requested URL. A response without these
+  headers is kept for the TTL, so an image that changes under the same URL
+  must send one of them.
+
+The image URLs come from clients, and the router runs inside the cluster
+network, so the router applies the engines' own media URL policy. It reads
+`allowed_media_domains` and `allow_private_media_hosts` from each engine's
+`/server_info`, and prefetches only when every engine of the model reports the
+same values; otherwise it forwards the request unchanged and the engines
+download the images themselves, as before. The workers are checked again when a
+request is dispatched: a worker that joined during the download, with another
+policy or none, gets the original request. A worker whose `/server_info` did not
+answer is asked again on the next reconcile pass. There is no router flag for the
+policy: `--allowed-media-domains` and `--allow-private-media-hosts` on the
+engines decide it for both. The address table is a copy of
+`python/sglang/srt/multimodal/media_networks.json`, which a router test keeps
+equal.
+
+- By default, an image host must resolve only to public addresses. Loopback,
+  private, link-local and other non-public ranges are refused, also for an IPv4
+  address inside IPv6. The check applies to an IP literal, to every DNS answer
+  and to every redirect (at most 5), which the router follows itself.
+- With `--allowed-media-domains` (exact host names or IP literals), only the
+  listed hosts are downloaded, and a listed host may resolve to a private
+  address.
+- With `--allow-private-media-hosts`, private addresses are allowed for all
+  hosts.
+
+A refused image gets a 400
+(`Could not load media <url without its query>: URL not allowed`), and the
+message does not say which check refused it. Downloads do not use
+`HTTP(S)_PROXY`, because a proxy resolves the name itself, after the address
+check; the engines also refuse media through a proxy. The router checks chat
+`image_url` parts only. Video and audio parts, `/generate` `image_data` and
+local paths reach the engines unchanged, and the engines apply their own
+policy to them. Cached images are kept apart by policy.
+
+The rewritten body is larger than the original: base64 adds a third to each
+image.
+
+Metrics: `sgl_router_mm_prefetch_total{outcome}`,
+`sgl_router_mm_prefetch_bytes_total`,
+`sgl_router_mm_prefetch_duration_seconds` (per request; it adds to TTFT),
+`sgl_router_mm_prefetch_attempt_duration_seconds{attempt,result}`,
+`sgl_router_mm_prefetch_dials_total{client}`, and the
+`sgl_router_mm_prefetch_cache_*` gauges and evictions.
+
 ### Engines with `--api-key`
 
 The router reads each worker's `/server_info` and `/model_info` to learn its
