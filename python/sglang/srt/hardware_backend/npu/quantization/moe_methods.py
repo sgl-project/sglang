@@ -1232,19 +1232,19 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
         # layout and every expert weight would be corrupted. The post-update
         # process_weights_after_loading re-packs the weights to NZ again.
         #
-        # ACLGraph note: npu_format_cast returns a new tensor with a
-        # different data_ptr. We copy the result back into the existing
-        # storage to preserve the data_ptr that ACLGraph captured.
-        # However, if the weight storage was *reallocated* by the reload
-        # itself (e.g. a different tensor was assigned), the graph must be
-        # recaptured. Callers that use ACLGraph should treat
-        # update_weights_from_tensor / end_weight_update as a graph
-        # invalidation boundary.
+        # We assign weight.data directly instead of copy_(): copying an ND
+        # tensor into FRACTAL_NZ storage is either a no-op or raises
+        # RuntimeError(ERR01007) on Ascend 950.  Since
+        # process_weights_after_loading reallocates weight.data anyway,
+        # the data_ptr change is expected.  ACLGraph callers must treat
+        # update_weights_from_tensor / end_weight_update as a graph-
+        # invalidation boundary (the subsequent process_weights_after_loading
+        # also reallocates, so the graph would need recapture regardless).
         weight = getattr(layer, f"{weight_prefix}_weight", None)
         if weight is not None and weight.numel() > 0:
-            restored = npu_format_cast(weight.data, NPUACLFormat.ACL_FORMAT_ND)
-            if restored.data_ptr() != weight.data.data_ptr():
-                weight.data.copy_(restored)
+            weight.data = npu_format_cast(
+                weight.data, NPUACLFormat.ACL_FORMAT_ND
+            )
 
     def process_weights_after_loading(
         self, layer: torch.nn.Module, weight_prefix: str
