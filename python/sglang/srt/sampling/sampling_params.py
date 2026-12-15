@@ -324,6 +324,9 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         self.ebnf = self.ebnf or None
         self.structural_tag = self.structural_tag or None
 
+        if type(self.top_k) is not int:
+            raise ValueError(f"top_k must be an integer, got {self.top_k!r}.")
+
         # Process some special cases
         if 0 <= self.temperature < _SAMPLING_EPS:
             # top_k = 1 means greedy sampling
