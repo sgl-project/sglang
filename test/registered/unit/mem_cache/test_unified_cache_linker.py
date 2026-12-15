@@ -963,8 +963,29 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert len(kv_offload.keys) == 1
         self._assert_balanced(cache, allocator)
 
+    def test_prefetch_lookup_miss_is_not_a_failed_read(self):
+        """A miss probes the store but only a submitted read can fail to land."""
+        metrics = _RecordingRadixCacheMetrics()
+        cache, backend, req, _ = self._fixture(metrics=metrics)
+        outcomes = metrics.linker_prefetch_requests
+        backend.restorable = []
+        self._enqueue(cache, req)
+        assert metrics.value(metrics.linker_lookup_tokens) == 6
+        assert metrics.value(outcomes, outcome="failed") == 0
+
+        backend.restorable = [1, 2, 3]
+        with patch.object(backend, "prefetch", return_value=None):
+            self._enqueue(cache, req)
+        assert metrics.value(outcomes, outcome="rejected") == 1
+
+        self._enqueue(cache, req)
+        backend.prefetch_futures[-1].set_result(False)
+        cache.linker.check_prefetch_events()
+        assert metrics.value(outcomes, outcome="failed") == 1
+
     def test_select_prefetch_path_receives_empty_list_on_lookup_error_and_reduces(self):
-        cache, backend, req, allocator = self._fixture(async_lookup=True)
+        metrics = _RecordingRadixCacheMetrics()
+        cache, backend, req, allocator = self._fixture(metrics=metrics)
         seen_results = []
         reduce_calls = []
 
@@ -989,6 +1010,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             cache.linker.check_prefetch_events()
 
         assert seen_results == [[]]
+        assert metrics.value(metrics.linker_failures, stage="lookup") == 1
+        assert metrics.value(metrics.linker_prefetch_requests, outcome="failed") == 0
         assert len(reduce_calls) == 1
         assert all(v == 0 for v in reduce_calls[0])
         assert not backend.prefetch.called

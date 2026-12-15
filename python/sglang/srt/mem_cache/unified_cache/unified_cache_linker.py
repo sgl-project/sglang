@@ -1134,7 +1134,11 @@ class UnifiedCacheLinkerWrapper:
             if future is not None:
                 assert future.done()
         end = len(state.key)
-        if self.metrics is not None:
+        # An async lookup can finish without starting a read. Keep explicit
+        # outcomes such as rejection even when no load future was returned.
+        if self.metrics is not None and (
+            state.load_future is not None or state.stop_reason
+        ):
             outcome = "published" if publish else (state.stop_reason or "failed")
             self.metrics.increment_linker_prefetch_requests(outcome)
         try:
