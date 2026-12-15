@@ -1139,6 +1139,147 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
                     )
                     self.assertTrue(torch.equal(sharded_frames, full_frames))
 
+    def test_dp_sharded_video_applies_clip_budget_after_server_per_frame_cap(self):
+        """Regression: a server max_tokens_per_frame cap (e.g. 512) must not bypass
+        the clip max_image_tokens / size budget when DP sharding sets do_resize=False."""
+
+        class _ImmediateExecutor:
+            def submit(self, fn, *args, **kwargs):
+                fut = concurrent.futures.Future()
+                fut.set_result(fn(*args, **kwargs))
+                return fut
+
+        class _SyntheticVideoReader:
+            avg_fps = 24.0
+            frame_shape = (448, 672)
+
+            def __len__(self):
+                return 32 * 12
+
+            def get_frames_as_tensor(self, indices):
+                out = torch.zeros((len(indices), 448, 672, 3), dtype=torch.uint8)
+                for pos, idx in enumerate(indices):
+                    out[pos, :, :, 0] = (idx * 7) % 256
+                return out
+
+            def close(self):
+                pass
+
+        class _PatchifyVideoProcessor:
+            def __init__(self, *, max_image_tokens=None, size=None):
+                self.temporal_patch_size = 2
+                self.patch_size = 14
+                self.merge_size = 2
+                self.patch_expand_factor = 1
+                self.max_image_tokens = max_image_tokens
+                self.min_image_tokens = 16
+                self.size = size
+                self.do_resize = True
+
+            def __call__(self, videos, **kwargs):
+                assert kwargs.get("do_resize") is False
+                frames = videos[0]
+                t_len, h, w, _ = frames.shape
+                grid_t = t_len // self.temporal_patch_size
+                grid_h = h // self.patch_size
+                grid_w = w // self.patch_size
+                return {
+                    "pixel_values_videos": frames.to(torch.float32),
+                    "video_grid_thw": torch.tensor(
+                        [[grid_t, grid_h, grid_w]], dtype=torch.long
+                    ),
+                }
+
+        sampled = [idx * 12 for idx in range(32)]
+        cases = [
+            # Exact review reproducer: server cap 512 + clip budget 1536 on 32f 448x672 -> 224x336 (1536 tok, not 6144)
+            (
+                "glm5_server_512_clamped_to_1536",
+                512,
+                _PatchifyVideoProcessor(max_image_tokens=1536),
+                (16, 24),
+                1536,
+            ),
+            # Size-budgeted Glm4v: server cap 512 + longest_edge=1536*2*28^2 -> 224x336 (1536 tok, not 6144)
+            (
+                "glm4v_server_512_clamped_to_1536",
+                512,
+                _PatchifyVideoProcessor(
+                    max_image_tokens=None,
+                    size={
+                        "shortest_edge": 112 * 112,
+                        "longest_edge": 1536 * 2 * 28 * 28,
+                    },
+                ),
+                (16, 24),
+                1536,
+            ),
+            # Tighter server cap (64 tok/frame -> 112x224 -> 512 tok <= 1536) is preserved
+            (
+                "glm5_server_64_preserved",
+                64,
+                _PatchifyVideoProcessor(max_image_tokens=1536),
+                (8, 16),
+                512,
+            ),
+        ]
+
+        for label, server_cap, vp, (exp_gh, exp_gw), exp_tokens in cases:
+            with self.subTest(case=label):
+                results = []
+                for tp_rank in (0, 1):
+                    preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+                    preprocessor.model_type = "glm5_next"
+                    preprocessor.server_args = SimpleNamespace(
+                        mm_enable_dp_encoder=True
+                    )
+                    preprocessor.vision_config = {
+                        "video": {"max_tokens_per_frame": server_cap}
+                    }
+                    preprocessor.video_processor = vp
+                    preprocessor.image_processor = SimpleNamespace(merge_size=2)
+                    preprocessor._model_preprocessor = None
+                    preprocessor.io_executor = _ImmediateExecutor()
+                    preprocessor.preproc_executor = None
+
+                    fake_parallel = SimpleNamespace(
+                        attn_tp_rank=tp_rank,
+                        attn_tp_size=2,
+                        attn_tp_group=SimpleNamespace(cpu_group=object()),
+                    )
+
+                    async def _run(prep=preprocessor, par=fake_parallel):
+                        with (
+                            patch(
+                                "sglang.srt.disaggregation.encoder.preprocessor.get_parallel",
+                                return_value=par,
+                            ),
+                            patch(
+                                "sglang.srt.disaggregation.encoder.preprocessor.glm_sample_frame_indices",
+                                return_value=sampled,
+                            ),
+                            patch("torch.distributed.all_reduce"),
+                        ):
+                            prep._load_single_item = lambda data, modality, **kw: (
+                                _SyntheticVideoReader()
+                            )
+                            return await prep.process_mm_items(
+                                ["clip.mp4"], Modality.VIDEO
+                            )
+
+                    results.append(asyncio.run(_run()))
+
+                rank0, rank1 = results
+                self.assertTrue(
+                    torch.equal(
+                        rank0.grid_thw,
+                        torch.tensor([[16, exp_gh, exp_gw]], dtype=torch.long),
+                    )
+                )
+                self.assertTrue(torch.equal(rank0.grid_thw, rank1.grid_thw))
+                self.assertEqual(rank0.token_counts, [exp_tokens])
+                self.assertEqual(rank1.token_counts, [exp_tokens])
+
     def test_single_image_dp_encoder_broadcasts_on_vision_device_not_cpu_input_device(
         self,
     ):

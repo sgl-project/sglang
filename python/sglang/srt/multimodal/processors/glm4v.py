@@ -532,7 +532,14 @@ def _pre_resize_frames_for_processor(
     return nchw.permute(0, 2, 3, 1).contiguous()
 
 
-def glm_decode_frames_at(vr, indices, video_config=None, budget_frame_count=None):
+def glm_decode_frames_at(
+    vr,
+    indices,
+    video_config=None,
+    budget_frame_count=None,
+    *,
+    enforce_clip_budget: bool = False,
+):
     """Decode ``indices`` and resize under the shared token budget."""
     indices = list(indices)
     if not indices:
@@ -547,7 +554,9 @@ def glm_decode_frames_at(vr, indices, video_config=None, budget_frame_count=None
     max_tokens_per_frame = video_config.get("max_tokens_per_frame")
     if max_tokens_per_frame is not None:
         frames = _resize_frames_to_max_tokens(frames, max_tokens_per_frame)
-    elif budget := video_config.get("_presize_budget"):
+    if (enforce_clip_budget or max_tokens_per_frame is None) and (
+        budget := video_config.get("_presize_budget")
+    ):
         frames = _pre_resize_frames_for_processor(
             frames,
             budget_frame_count=budget_frame_count,

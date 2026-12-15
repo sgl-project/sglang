@@ -481,6 +481,7 @@ class EncoderPreprocessor:
         local_indices = global_indices[frame_start:frame_end]
         tail_pad = (frame_end - frame_start) - len(local_indices)
 
+        vp_do_resize = bool(getattr(self.video_processor, "do_resize", True))
         local_error = None
         frames = None
         try:
@@ -490,6 +491,9 @@ class EncoderPreprocessor:
                     glm_decode_frames_at,
                     # Padded full-clip count so all ranks pick one resize canvas.
                     budget_frame_count=padded_frame_count,
+                    # Apply the clip budget even after a server max_tokens_per_frame
+                    # cap because per-shard resizing is disabled below.
+                    enforce_clip_budget=vp_do_resize,
                 ),
                 vr,
                 local_indices,
@@ -516,19 +520,12 @@ class EncoderPreprocessor:
                 "peer encoder rank failed during sharded video decode",
                 code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
-        pre_resized = bool(
-            video_config.get("max_tokens_per_frame") is not None
-            or video_config.get("_presize_budget")
-        )
+        clip_budget_resized = bool(vp_do_resize and video_config.get("_presize_budget"))
         if frames is None:
             height, width = vr.frame_shape
             frames = np.zeros((0, height, width, 3), dtype=np.uint8)
         else:
-            if (
-                not pre_resized
-                and len(frames) > 0
-                and getattr(self.video_processor, "do_resize", True)
-            ):
+            if not clip_budget_resized and len(frames) > 0 and vp_do_resize:
                 vp_size = getattr(self.video_processor, "size", None)
                 shortest_edge = (
                     vp_size.get("shortest_edge")
@@ -551,15 +548,19 @@ class EncoderPreprocessor:
                     expand_factor = (
                         getattr(self.video_processor, "patch_expand_factor", None) or 1
                     )
-                    frames = _glm4v_pre_resize_frames_for_size(
+                    frames = await asyncio.get_running_loop().run_in_executor(
+                        self.io_executor,
+                        functools.partial(
+                            _glm4v_pre_resize_frames_for_size,
+                            num_frames=padded_frame_count,
+                            factor=int(patch_size * merge_size * expand_factor),
+                            temporal_factor=int(temporal_patch_size),
+                            min_pixels=int(shortest_edge),
+                            max_pixels=int(longest_edge),
+                        ),
                         frames,
-                        num_frames=padded_frame_count,
-                        factor=int(patch_size * merge_size * expand_factor),
-                        temporal_factor=int(temporal_patch_size),
-                        min_pixels=int(shortest_edge),
-                        max_pixels=int(longest_edge),
                     )
-                    pre_resized = True
+                    clip_budget_resized = True
             if tail_pad > 0 and len(frames) > 0:
                 # Mirror HF Glm4v/Glm5Next video_processor.patchify() by repeating
                 # the last frame so tail frames reach the encoder as a full patch.
@@ -572,7 +573,7 @@ class EncoderPreprocessor:
 
         video_processor_kwargs["do_sample_frames"] = False
         video_processor_kwargs["return_metadata"] = True
-        if pre_resized:
+        if clip_budget_resized:
             # Frames were already resized to one clip-wide canvas computed from
             # padded_frame_count; skip per-shard resize so ranks keep identical
             # spatial grids even on uneven temporal splits.
