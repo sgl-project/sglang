@@ -1,4 +1,5 @@
 import asyncio
+import importlib.util
 import json
 import re
 import unittest
@@ -12,18 +13,35 @@ register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 REVISION = "1bae0e1088993b9b82de08f59de5be5a34e42170"
+# The V4.1-Flash checkpoints share one tokenizer; 1214's reference encoder is the
+# first to keep control-token boundaries through tokenization (`tokenize_prompt`).
+REFERENCE_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+REFERENCE_REVISION = "1589ebaad349c28fa53ee02584ff0b48c1728522"
 
 
-def _tokenizer_file():
-    """The V4.1 tokenizer; only outside CI does an unreachable Hub skip the test."""
+def _hub_file(model, filename, revision):
+    """A pinned checkpoint file; only outside CI does an unreachable Hub skip the test."""
     from huggingface_hub import hf_hub_download
 
     try:
-        return hf_hub_download(MODEL, "tokenizer.json", revision=REVISION)
+        return hf_hub_download(model, filename, revision=revision)
     except Exception as error:  # noqa: BLE001
         if is_in_ci():
             raise
-        raise unittest.SkipTest(f"the tokenizer is not available: {error}")
+        raise unittest.SkipTest(f"{filename} is not available: {error}")
+
+
+def _tokenizer_file():
+    return _hub_file(MODEL, "tokenizer.json", REVISION)
+
+
+def _reference_encoder():
+    """DeepSeek's reference prompt encoder, `encoding/encoding.py` of the checkpoint."""
+    path = _hub_file(REFERENCE_MODEL, "encoding/encoding.py", REFERENCE_REVISION)
+    spec = importlib.util.spec_from_file_location("dsv41_reference_encoding", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _serving(
@@ -332,6 +350,116 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 )
                 self.assertEqual(token_ids, generated.input_ids)
                 self.assertEqual(engine_prompts, [generated.input_ids])
+
+
+AGENT_SYSTEM = {"role": "system", "content": "You operate the user's computer."}
+CLICK_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "click",
+        "description": "Click a screen element",
+        "parameters": {"type": "object", "properties": {"target": {"type": "string"}}},
+    },
+}
+
+
+def _click(call_id, arguments):
+    function = {"name": "click", "arguments": arguments}
+    return {"id": call_id, "type": "function", "function": function}
+
+
+def _clicked(call_id, reasoning, arguments):
+    return [
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": reasoning,
+            "tool_calls": [_click(call_id, arguments)],
+        },
+        {"role": "tool", "tool_call_id": call_id, "content": "done"},
+    ]
+
+
+class TestReferenceEncoderParity(CustomTestCase):
+    """Prompt ids equal those of DeepSeek's reference encoder for the same messages."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from transformers import PreTrainedTokenizerFast
+
+        cls.tokenizer = PreTrainedTokenizerFast(tokenizer_file=_tokenizer_file())
+        cls.reference = _reference_encoder()
+
+    def _assert_reference_ids(self, *, messages, thinking, tools=None):
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        request = ChatCompletionRequest(
+            model=MODEL,
+            messages=deepcopy(messages),
+            tools=deepcopy(tools),
+            chat_template_kwargs={"thinking": thinking},
+        )
+        processed = _serving(self, self.tokenizer)._process_messages(request, False)
+        reference_messages = deepcopy(messages)
+        # The reference takes request tools on the first (system) message.
+        if tools:
+            reference_messages[0]["tools"] = deepcopy(tools)
+        prompt = self.reference.encode_messages(
+            reference_messages, thinking_mode="thinking" if thinking else "chat"
+        )
+        self.assertEqual(
+            processed.prompt_ids, self.reference.tokenize_prompt(prompt, self.tokenizer)
+        )
+
+    def test_grounding_tokens_in_tool_arguments(self):
+        """Grounding markers in tool-call arguments are control tokens, as in
+        assistant content and reasoning, not text."""
+        arguments = {
+            "target": "<｜ref｜>Settings<｜/ref｜><｜box｜>(1180,30),(1230,58)<｜/box｜>",
+            "path": ["<｜point｜>(300,512)<｜/point｜>"],
+        }
+        self._assert_reference_ids(
+            messages=[
+                AGENT_SYSTEM,
+                {"role": "user", "content": "Open the settings."},
+                *_clicked(
+                    "a",
+                    "The gear is <｜ref｜>Settings<｜/ref｜>.",
+                    json.dumps(arguments, ensure_ascii=False),
+                ),
+            ],
+            thinking=True,
+            tools=[CLICK_TOOL],
+        )
+
+    def test_reasoning_of_the_current_turn_without_tools(self):
+        """Without a tool prompt, reasoning before the last user message is dropped
+        and the reasoning after it is kept; tool results do not start a turn."""
+        messages = [
+            AGENT_SYSTEM,
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello", "reasoning_content": "Greet."},
+            {"role": "user", "content": "Turn on dark mode."},
+            *_clicked("a", "Open the settings first.", '{"target": "settings"}'),
+            *_clicked("b", "Now the toggle.", '{"target": "dark mode"}'),
+        ]
+        self._assert_reference_ids(messages=messages, thinking=True)
+
+    def test_double_encoded_tool_arguments(self):
+        """Arguments sent as a JSON string holding the arguments object render as
+        that object's parameters, as the reference decodes them."""
+        self._assert_reference_ids(
+            messages=[
+                AGENT_SYSTEM,
+                {"role": "user", "content": "Click the search box."},
+                *_clicked(
+                    "a", "Click it.", json.dumps(json.dumps({"x": 120, "y": 44}))
+                ),
+            ],
+            thinking=True,
+            tools=[CLICK_TOOL],
+        )
 
 
 SEARCH_TOOL = {"type": "tool_search", "execution": "client"}
