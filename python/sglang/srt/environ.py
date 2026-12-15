@@ -2439,6 +2439,8 @@ class Envs:
     SGLANG_HIP_DSV41_RADIX_TOPK_MIN_WIDTH = EnvInt(40960)
     # Debug: run both top-k paths on every radix call and log rows whose index sets differ.
     SGLANG_DEBUG_DSV41_RADIX_TOPK = EnvBool(False)
+    # gfx950 DSv4 attention projections: tuned per-M routes for wqkv_a (N=2048, K=7168).
+    SGLANG_HIP_DSV4_WQKV_A_GEMM = EnvBool(False)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)

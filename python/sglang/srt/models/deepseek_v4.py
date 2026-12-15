@@ -5708,6 +5708,9 @@ class DeepseekV4ForCausalLM(
             _hip.prepare_fused_wo_b(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
             )
+            _hip.prepare_attn_proj_gemms(
+                [m for m in self.modules() if isinstance(m, MQALayer)]
+            )
 
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.

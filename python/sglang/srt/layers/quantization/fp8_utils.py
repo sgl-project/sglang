@@ -2340,6 +2340,19 @@ def aiter_w8a8_block_fp8_linear(
             output += bias
         return output.to(dtype=out_dtype).view(*output_shape)
 
+    # A per-shape gfx950 GEMM bound to this weight at load (DeepSeek-V4 attention
+    # projections, deepseek_v4_attn_proj_gfx950); None outside its tuned rows keeps the chain below.
+    proj_gemm = getattr(weight, "_attn_proj_gemm", None)
+    if (
+        proj_gemm is not None
+        and _use_aiter_bpreshuffle_gfx95
+        and input_scale is None
+        and bias is None
+    ):
+        out = proj_gemm(input_2d, weight, weight_scale)
+        if out is not None:
+            return out.view(*output_shape)
+
     n, k = weight.shape
     # gfx942: Fp8LinearMethod passes bpreshuffled for a weight it preshuffled at load.
     use_bp_gemm = _use_aiter_bpreshuffle_gfx95 or bpreshuffled
