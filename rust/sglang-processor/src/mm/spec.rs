@@ -1,15 +1,12 @@
-//! Specs `dynamo-multimodal` resolves from a checkpoint directory, finished
-//! for SGLang's pixel pipeline, with SGLang's video policy for the family.
+//! Specs `dynamo-multimodal` resolves from a checkpoint directory under SGLang's
+//! knobs, given as a merge patch on the spec, with SGLang's video policy for the family.
 
 use std::path::Path;
 
-use dynamo_multimodal::models::gemma4::Gemma4Spec;
-use dynamo_multimodal::models::glm5_next::Glm5NextVideoBudget;
-use dynamo_multimodal::models::nemotron_vl::{
-    NemotronVlBudget, NemotronVlMissingFps, NemotronVlProcessor, NemotronVlTileRule,
-};
+use dynamo_multimodal::engine_fields::FieldNames;
 use dynamo_multimodal::models::qwen_vl::Resampler;
-use dynamo_multimodal::registry::{self, ProcessorSpec};
+use dynamo_multimodal::registry::{MediaSettings, ModalitySettings, ProcessorSpec};
+use serde_json::{Value, json};
 
 use super::{SourceFrames, VideoPolicy, mm_error};
 use crate::ProcessorError;
@@ -56,120 +53,160 @@ pub fn spec_from_model_dir(
     dir: &Path,
     resample: Resampler,
 ) -> Result<(ProcessorSpec, Option<VideoPolicy>), ProcessorError> {
-    match (
-        family,
-        registry::spec_from_model_dir(dir).map_err(mm_error)?,
-    ) {
-        (MmDirFamily::Glm5Next, ProcessorSpec::Glm5NextImage(mut spec)) => {
-            // `--image-processor-backend` can load another class than the checkpoint declares.
-            spec.resample = resample;
-            if let Some(video) = &mut spec.planner.video {
-                // `glm4v.py` splits `max_image_tokens` across a request's videos.
-                video.budget = Glm5NextVideoBudget::Split;
-            }
-            let video = (spec.planner.video.as_ref()).map(|video| {
+    let patch = match family {
+        // `--image-processor-backend` can load another class than the checkpoint declares,
+        // and `glm4v.py` splits `max_image_tokens` across a request's videos.
+        MmDirFamily::Glm5Next => json!({"resample": resample, "video": {"budget": "split"}}),
+        MmDirFamily::NemotronVl {
+            max_model_len,
+            video_target_num_patches,
+            video_maintain_aspect_ratio,
+            video_pruning_rate,
+            ..
+        } => json!({
+            "tile_rule": "native_round",
+            "request_budget": "text_aware",
+            "max_model_len": max_model_len,
+            "video": {
+                "target_num_patches": video_target_num_patches,
+                "maintain_aspect_ratio": video_maintain_aspect_ratio,
+                "pruning_rate": video_pruning_rate,
+                "missing_fps": "zero",
+            },
+        }),
+        MmDirFamily::Gemma4 => json!({"resample": resample}),
+        // Python resizes these with one kernel under every `--image-processor-backend`,
+        // so `resample` does not apply.
+        MmDirFamily::Inkling
+        | MmDirFamily::MuseSpark
+        | MmDirFamily::KimiK25
+        | MmDirFamily::Llama4 => json!({}),
+    };
+    // A video spec the family refuses turns video off; images still serve.
+    let mut image = patch.clone();
+    image["video"] = Value::Null;
+    let settings = |spec_patch| ModalitySettings {
+        spec_patch,
+        ..ModalitySettings::default()
+    };
+    let specs = MediaSettings {
+        image: settings(image),
+        video: settings(patch),
+        ..MediaSettings::default()
+    }
+    .specs(dir);
+    let spec = match specs.video {
+        Ok(video) => video.spec,
+        Err(_) => specs.image.map_err(mm_error)?.spec,
+    };
+    let video = match (family, &spec) {
+        (MmDirFamily::Glm5Next, ProcessorSpec::Glm5NextImage(spec)) => {
+            (spec.planner.video.as_ref()).map(|video| {
                 VideoPolicy::AtSource(SourceFrames::Glm {
                     fps: video.fps,
                     max_frames: video.max_frames,
                 })
-            });
-            Ok((ProcessorSpec::Glm5NextImage(spec), video))
+            })
         }
         (
             MmDirFamily::NemotronVl {
-                max_model_len,
-                video_target_num_patches,
-                video_maintain_aspect_ratio,
-                video_pruning_rate,
                 desired_fps,
                 max_frames,
+                ..
             },
-            ProcessorSpec::NemotronVl(mut spec),
-        ) => {
-            spec.tile_rule = NemotronVlTileRule::NativeRound;
-            spec.request_budget = NemotronVlBudget::TextAware;
-            spec.max_model_len = max_model_len;
-            if let Some(video) = &mut spec.video {
-                video.target_num_patches = video_target_num_patches;
-                video.maintain_aspect_ratio = video_maintain_aspect_ratio;
-                video.pruning_rate = video_pruning_rate;
-                video.missing_fps = NemotronVlMissingFps::Zero;
-            }
-            // A video spec the family refuses turns video off; images still serve.
-            if spec.video.is_some() && NemotronVlProcessor::new(spec.clone()).is_err() {
-                spec.video = None;
-            }
-            let video =
-                (spec.video.is_some()).then_some(VideoPolicy::AtSource(SourceFrames::Nemotron {
-                    fps: desired_fps,
-                    max_frames,
-                }));
-            Ok((ProcessorSpec::NemotronVl(spec), video))
-        }
-        // `--image-processor-backend` can load another class than the checkpoint declares.
-        (MmDirFamily::Gemma4, ProcessorSpec::Gemma4(spec)) => {
-            Ok((ProcessorSpec::Gemma4(Gemma4Spec { resample, ..spec }), None))
-        }
-        // Python resizes these with one kernel under every `--image-processor-backend`,
-        // so `resample` does not apply.
-        (MmDirFamily::Inkling, spec @ ProcessorSpec::Inkling(_))
-        | (MmDirFamily::MuseSpark, spec @ ProcessorSpec::MuseSpark(_))
-        | (MmDirFamily::KimiK25, spec @ ProcessorSpec::KimiK25(_))
-        | (MmDirFamily::Llama4, spec @ ProcessorSpec::Llama4(_)) => Ok((spec, None)),
+            ProcessorSpec::NemotronVl(spec),
+        ) => (spec.video.is_some()).then_some(VideoPolicy::AtSource(SourceFrames::Nemotron {
+            fps: desired_fps,
+            max_frames,
+        })),
         (MmDirFamily::MuseSpark, ProcessorSpec::MuseSparkOmni(spec)) => {
-            let video =
-                (spec.video.clone()).map(|muse| VideoPolicy::AtSource(SourceFrames::Muse(muse)));
-            Ok((ProcessorSpec::MuseSparkOmni(spec), video))
+            (spec.video.clone()).map(|muse| VideoPolicy::AtSource(SourceFrames::Muse(muse)))
         }
-        _ => Err(format!("{} does not hold a {family:?} checkpoint", dir.display()).into()),
-    }
+        (MmDirFamily::Gemma4, ProcessorSpec::Gemma4(_))
+        | (MmDirFamily::Inkling, ProcessorSpec::Inkling(_))
+        | (MmDirFamily::MuseSpark, ProcessorSpec::MuseSpark(_))
+        | (MmDirFamily::KimiK25, ProcessorSpec::KimiK25(_))
+        | (MmDirFamily::Llama4, ProcessorSpec::Llama4(_)) => None,
+        _ => return Err(format!("{} does not hold a {family:?} checkpoint", dir.display()).into()),
+    };
+    Ok((spec, video))
 }
 
-/// Whether SGLang decodes as the family does: GLM's `smart_rgb_conversion` applies the EXIF
-/// orientation, and Inkling reads the raw bytes without it.
-pub(super) fn family_decode(spec: &ProcessorSpec) -> bool {
+/// `spec` as SGLang's loader decodes: the EXIF orientation applied before `convert("RGB")`,
+/// through the spec's `exif_transpose` where it has one.
+pub(super) fn exif_transposed(spec: ProcessorSpec) -> Result<ProcessorSpec, ProcessorError> {
+    let internal = |error: serde_json::Error| ProcessorError::Internal(error.to_string());
+    let mut value = serde_json::to_value(&spec).map_err(internal)?;
+    let Some(flag) = value.get_mut("exif_transpose") else {
+        return Ok(spec);
+    };
+    *flag = Value::Bool(true);
+    serde_json::from_value(value).map_err(internal)
+}
+
+/// Whether SGLang applies the EXIF orientation where the family decodes without it
+/// and its spec has no `exif_transpose`.
+pub(super) fn host_exif(spec: &ProcessorSpec) -> bool {
     matches!(
         spec,
-        ProcessorSpec::Glm5NextImage(_) | ProcessorSpec::Inkling(_)
+        ProcessorSpec::MuseSpark(_) | ProcessorSpec::MuseSparkOmni(_)
     )
 }
 
 /// How SGLang's items take one family's tensors.
 pub(super) struct Binding {
-    /// From the family's engine fields, else from its processed tensors.
-    pub engine_fields: bool,
-    /// The integer tensors SGLang passes as model kwargs, each with its name there.
-    pub kwargs: &'static [(&'static str, &'static str)],
+    /// SGLang's names for the family's engine fields; `None`: the processed tensors,
+    /// whose shape SGLang's items keep where the engine fields flatten them.
+    pub names: Option<FieldNames>,
     /// One SGLang item per feature run, as Python's Llama 4 items.
     pub split_runs: bool,
     /// One SGLang item for all of a request's videos, as Python's Nemotron item.
     pub merge_videos: bool,
 }
 
-/// SGLang's binding for `spec`: the engine fields unless SGLang's items hold the
-/// processed tensors, and the integer kwargs under SGLang's names.
+/// SGLang's binding for `spec`: the float field is the feature, and the named
+/// integer fields are model kwargs under SGLang's names.
 pub(super) fn binding(spec: &ProcessorSpec) -> Binding {
-    const GRIDS: &[(&str, &str)] = &[
-        ("image_grid_thw", "image_grid_thw"),
-        ("video_grid_thw", "video_grid_thw"),
+    type Names = &'static [(&'static str, &'static [&'static str])];
+    const PIXELS: Names = &[("pixel_values", &["pixel_values"])];
+    const GRIDS: Names = &[
+        ("image_grid_thw", &["image_grid_thw"]),
+        ("pixel_values", &["pixel_values"]),
+        ("pixel_values_videos", &["pixel_values_videos"]),
+        ("video_grid_thw", &["video_grid_thw"]),
     ];
-    let (engine_fields, kwargs): (bool, &[(&str, &str)]) = match spec {
-        ProcessorSpec::QwenVl(_) | ProcessorSpec::Glm5NextImage(_) => (true, GRIDS),
-        ProcessorSpec::Qwen3Asr(_) => (
-            true,
-            &[("feature_attention_mask", "feature_attention_mask")],
-        ),
-        ProcessorSpec::DeepseekV41(_) => (false, &[("n_vit_h", "n_vit_h"), ("n_vit_w", "n_vit_w")]),
-        ProcessorSpec::KimiK25(_) => (true, &[("grid_thws", "image_grid_thw")]),
-        ProcessorSpec::MuseSpark(_)
-        | ProcessorSpec::MuseSparkOmni(_)
-        | ProcessorSpec::NemotronVl(_) => (false, &[]),
-        ProcessorSpec::Gemma4(_) => (true, &[("pixel_position_ids", "image_position_ids")]),
-        _ => (true, &[]),
+    let names: Option<Names> = match spec {
+        ProcessorSpec::QwenVl(_) | ProcessorSpec::Glm5NextImage(_) => Some(GRIDS),
+        ProcessorSpec::Qwen3Asr(_) => Some(&[
+            ("feature_attention_mask", &["feature_attention_mask"]),
+            ("input_audio_features", &["input_audio_features"]),
+        ]),
+        ProcessorSpec::DeepseekV41(_) => Some(&[
+            ("patches", &["patches"]),
+            ("vit_grid", &["n_vit_h", "n_vit_w"]),
+        ]),
+        ProcessorSpec::KimiK25(_) => Some(&[
+            ("grid_thws", &["image_grid_thw"]),
+            ("pixel_values", &["pixel_values"]),
+        ]),
+        ProcessorSpec::Gemma4(_) => Some(&[
+            ("pixel_position_ids", &["image_position_ids"]),
+            ("pixel_values", &["pixel_values"]),
+        ]),
+        ProcessorSpec::MuseSpark(_) | ProcessorSpec::MuseSparkOmni(_) => None,
+        // An empty map keeps every field: Nemotron's only one is its feature.
+        ProcessorSpec::NemotronVl(_) => Some(&[]),
+        _ => Some(PIXELS),
     };
     Binding {
-        engine_fields,
-        kwargs,
+        names: names.map(|names| {
+            (names.iter())
+                .map(|(own, sglang)| {
+                    let sglang = sglang.iter().map(|name| name.to_string()).collect();
+                    (own.to_string(), sglang)
+                })
+                .collect()
+        }),
         split_runs: matches!(spec, ProcessorSpec::Llama4(_)),
         merge_videos: matches!(spec, ProcessorSpec::NemotronVl(_)),
     }
