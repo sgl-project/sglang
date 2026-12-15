@@ -308,29 +308,92 @@ impl CoreHandle {
     pub(crate) async fn begin_weight_update(
         &self,
         selector: String,
+        weight_version: Option<String>,
     ) -> Result<WeightUpdateOutcome, CoreError> {
         check_selector(&selector)?;
-        let outcomes: Vec<WeightUpdateOutcome> = self
-            .weight_update("begin-weight-update", false, &|| {
-                ControlRequest::BeginWeightUpdateReqInput(BeginWeightUpdateReqInput::new(
-                    Rid::new().to_string(),
-                    selector.clone(),
-                ))
-            })
-            .await?;
-        Ok(merge_update(&outcomes))
+        if weight_version.is_some() && self.inner.metadata.deployment_info.pp_size > 1 {
+            return Err(CoreError::InvalidArgument(
+                "Versioned weight updates are not supported with pipeline parallelism.".into(),
+            ));
+        }
+        if weight_version.is_some() && self.inner.metadata.deployment_info.dp_size > 1 {
+            return Err(CoreError::InvalidArgument(
+                "Versioned multi-shard updates require frontend version coordination.".into(),
+            ));
+        }
+        self.weight_session_control(Some(selector), weight_version)
+            .await
     }
 
-    /// Close the session opened by [`CoreHandle::begin_weight_update`].
+    /// Close only after every participating shard/stage passed preparation.
     pub(crate) async fn end_weight_update(&self) -> Result<WeightUpdateOutcome, CoreError> {
-        let outcomes: Vec<WeightUpdateOutcome> = self
-            .weight_update("end-weight-update", false, &|| {
-                ControlRequest::EndWeightUpdateReqInput(EndWeightUpdateReqInput::new(
-                    Rid::new().to_string(),
-                ))
-            })
-            .await?;
-        Ok(merge_update(&outcomes))
+        self.weight_session_control(None, None).await
+    }
+
+    async fn weight_session_control(
+        &self,
+        selector: Option<String>,
+        weight_version: Option<String>,
+    ) -> Result<WeightUpdateOutcome, CoreError> {
+        let handle = self.clone();
+        // A disconnected client must not drop the admission hold while another
+        // shard is prepared. The spawned operation owns the complete decision.
+        tokio::spawn(async move {
+            let _hold = handle.inner.frontend.hold_for_update().await;
+            let rid = Rid::new().to_string();
+            let what = if selector.is_some() {
+                "begin-weight-update"
+            } else {
+                "end-weight-update"
+            };
+            let build = |phase: &str| match &selector {
+                Some(selector) => {
+                    ControlRequest::BeginWeightUpdateReqInput(BeginWeightUpdateReqInput::new(
+                        rid.clone(),
+                        selector.clone(),
+                        weight_version.clone(),
+                        phase.into(),
+                    ))
+                }
+                None => ControlRequest::EndWeightUpdateReqInput(EndWeightUpdateReqInput::new(
+                    rid.clone(),
+                    phase.into(),
+                )),
+            };
+            let info = &handle.inner.metadata.deployment_info;
+            if info.dp_size <= 1 || (info.enable_dp_attention && !info.control_broadcast_local) {
+                return handle
+                    .control(&|| build("execute"))
+                    .await
+                    .decode::<WeightUpdateOutcome>(what)
+                    .map(|outcomes| merge_update(&outcomes));
+            }
+            let mut prepared = match handle
+                .control(&|| build("prepare"))
+                .await
+                .decode::<WeightUpdateOutcome>(what)
+            {
+                Ok(outcomes) => outcomes,
+                Err(error) => {
+                    let _ = handle.control(&|| build("cancel")).await;
+                    return Err(error);
+                }
+            };
+            let ready = prepared.iter().all(|outcome| outcome.success);
+            let decision = if ready { "commit" } else { "cancel" };
+            let completed = handle
+                .control(&|| build(decision))
+                .await
+                .decode::<WeightUpdateOutcome>(what)?;
+            if ready {
+                Ok(merge_update(&completed))
+            } else {
+                prepared.extend(completed.into_iter().filter(|outcome| !outcome.success));
+                Ok(merge_update(&prepared))
+            }
+        })
+        .await
+        .map_err(|error| CoreError::Internal(format!("weight session operation failed: {error}")))?
     }
 
     /// Run the platform's named weight-update handler; merged as Python's
@@ -985,10 +1048,129 @@ mod tests {
             .expect("capability rejection must precede scheduler dispatch")
             .unwrap_err();
             assert_eq!(disk.kind(), CoreErrorKind::InvalidArgument);
+            let begin = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                harness
+                    .handle
+                    .begin_weight_update("all".into(), Some("v2".into())),
+            )
+            .await
+            .expect("begin preflight must precede unpacking")
+            .unwrap_err();
+            assert_eq!(begin.kind(), CoreErrorKind::InvalidArgument);
             assert!(harness.intake_rx.try_recv().is_err());
             assert!(harness.abort_rx.try_recv().is_err());
             assert!(!harness.handle.inner.frontend.is_paused());
             assert!(!harness.handle.inner.frontend.is_stale());
+        }
+    }
+
+    #[tokio::test]
+    async fn shard_session_prepares_all_ranks_before_commit_or_cancel() {
+        use crate::api_server::core::fanout::{ControlTarget, RankId, RankReply};
+        use futures::future::BoxFuture;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::sync::Semaphore;
+
+        struct SessionPeer {
+            ready: bool,
+            calls: Arc<AtomicUsize>,
+            entered: Arc<Semaphore>,
+            release: Arc<Semaphore>,
+        }
+        impl ControlTarget for SessionPeer {
+            fn ranks(&self) -> &[RankId] {
+                &[1]
+            }
+            fn control<'a>(
+                &'a self,
+                build: &'a RequestBuilder<'a>,
+            ) -> BoxFuture<'a, Vec<RankReply>> {
+                Box::pin(async move {
+                    let _request = build();
+                    let phase = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if phase == 0 {
+                        self.entered.add_permits(1);
+                        self.release.acquire().await.unwrap().forget();
+                    }
+                    vec![RankReply {
+                        rank: 1,
+                        outcome: Ok(status_reply(
+                            phase != 0 || self.ready,
+                            if phase == 0 && !self.ready {
+                                "peer busy"
+                            } else {
+                                "Success"
+                            },
+                        )),
+                    }]
+                })
+            }
+        }
+
+        for attention_dp in [false, true] {
+            for begin in [false, true] {
+                for ready in [false, true] {
+                    let mut harness = Harness::unbounded(8);
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let entered = Arc::new(Semaphore::new(0));
+                    let release = Arc::new(Semaphore::new(0));
+                    let inner = Arc::get_mut(&mut harness.handle.inner).unwrap();
+                    inner.metadata.deployment_info.dp_size = 2;
+                    inner.metadata.deployment_info.control_broadcast_local = attention_dp;
+                    inner.metadata.deployment_info.enable_dp_attention = attention_dp;
+                    inner.peer_endpoints = vec![Arc::new(SessionPeer {
+                        ready,
+                        calls: calls.clone(),
+                        entered: entered.clone(),
+                        release: release.clone(),
+                    })];
+                    let handle = harness.handle.clone();
+                    let update = tokio::spawn(async move {
+                        if begin {
+                            handle.begin_weight_update("all".into(), None).await
+                        } else {
+                            handle.end_weight_update().await
+                        }
+                    });
+                    let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
+                    let items = wire_items(&request);
+                    let phase_index = if begin { 5 } else { 3 };
+                    assert_eq!(items[phase_index].as_str(), Some("prepare"));
+                    let rid = items[1].clone();
+                    request
+                        .sink
+                        .try_send(ResponseItem::Control(status_reply(true, "Success")))
+                        .unwrap();
+                    entered.acquire().await.unwrap().forget();
+                    assert!(
+                        harness.intake_rx.try_recv().is_err(),
+                        "no decision before the late shard's reply"
+                    );
+                    assert!(harness.handle.inner.frontend.is_paused());
+                    release.add_permits(1);
+                    let decision = accept_intake(harness.intake_rx.recv_async().await.unwrap());
+                    let items = wire_items(&decision);
+                    assert_eq!(
+                        items[phase_index].as_str(),
+                        Some(if ready { "commit" } else { "cancel" })
+                    );
+                    assert_eq!(items[1], rid, "decision identifies its preparation");
+                    assert!(harness.handle.inner.frontend.is_paused());
+                    decision
+                        .sink
+                        .try_send(ResponseItem::Control(status_reply(true, "Success")))
+                        .unwrap();
+                    let result = update.await.unwrap().unwrap();
+                    assert_eq!(result.success, ready);
+                    assert_eq!(calls.load(Ordering::SeqCst), 2);
+                    assert!(!harness.handle.inner.frontend.is_paused());
+                    assert!(harness.abort_rx.try_recv().is_err());
+                }
+            }
         }
     }
 
@@ -999,8 +1181,12 @@ mod tests {
         use crate::message::request::GenerateRequest;
         let harness = Harness::unbounded(8);
         let handle = harness.handle.clone();
-        let update =
-            tokio::spawn(async move { handle.begin_weight_update("all".into()).await.unwrap() });
+        let update = tokio::spawn(async move {
+            handle
+                .begin_weight_update("all".into(), None)
+                .await
+                .unwrap()
+        });
         let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
         assert_eq!(wire_items(&request)[3].as_str(), Some("all"));
         assert!(harness.handle.inner.frontend.is_paused());
@@ -1129,7 +1315,7 @@ mod tests {
         assert_eq!(
             harness
                 .handle
-                .begin_weight_update("sideways".into())
+                .begin_weight_update("sideways".into(), None)
                 .await
                 .unwrap_err()
                 .kind(),

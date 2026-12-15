@@ -636,7 +636,23 @@ class TokenizerControlMixin:
             # No await between publishing the path and version. /model_info
             # reads them in one event-loop turn, without the update lock.
             self._update_model_path_info(obj.model_path, obj.load_format)
+        if success and obj.flush_cache and self.mm_processor is not None:
+            self.mm_processor.clear_preprocess_cache()
         return success, message, num_paused_requests
+
+    @staticmethod
+    async def _await_weight_update_completion(operation):
+        """Retain admission until the operation completes despite caller cancellation."""
+        operation = asyncio.ensure_future(operation)
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            while not operation.done():
+                try:
+                    await asyncio.shield(operation)
+                except asyncio.CancelledError:
+                    continue
+            raise
 
     async def _weight_update_session_replies(
         self: TokenizerManager, communicator, obj
@@ -646,10 +662,10 @@ class TokenizerControlMixin:
             is_paused = self.is_pause
             # whoever paused the engine holds the writer lock; taking it again deadlocks
             if is_paused:
-                results = await communicator(obj)
+                results = await self._await_weight_update_completion(communicator(obj))
         if not is_paused:
             async with self.model_update_lock.writer_lock:
-                results = await communicator(obj)
+                results = await self._await_weight_update_completion(communicator(obj))
         return results
 
     async def begin_weight_update(
@@ -659,8 +675,12 @@ class TokenizerControlMixin:
     ) -> Tuple[bool, str]:
         if error := self._native_weight_update_error(obj):
             return False, error
+        # The version here is a capability preflight, not a completed load.
         results = await self._weight_update_session_replies(
-            self.begin_weight_update_communicator, obj
+            lambda request: self._coordinate_session_control(
+                self.begin_weight_update_communicator, request
+            ),
+            obj,
         )
         return FanOutCommunicator.merge_results(results)
 
@@ -669,9 +689,47 @@ class TokenizerControlMixin:
         obj: EndWeightUpdateReqInput,
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
-        return await self._weight_update_session_call(
-            self.end_weight_update_communicator, obj
+        results = await self._weight_update_session_replies(
+            lambda request: self._coordinate_session_control(
+                self.end_weight_update_communicator, request
+            ),
+            obj,
         )
+        return FanOutCommunicator.merge_results(results)
+
+    async def _coordinate_session_control(self, communicator, request):
+        request = msgspec.structs.replace(request, phase="execute")
+        parallel = get_parallel()
+        # Plain-DP replicas have separate TP groups; they also need a
+        # frontend decision before any replica opens or closes its session.
+        if parallel.num_dp_ranks == 1 or (
+            parallel.attn_dp_enabled and not is_control_broadcast_local()
+        ):
+            return await communicator(request)
+
+        async def coordinate():
+            prepared = msgspec.structs.replace(
+                request, rid=uuid.uuid4().hex, phase="prepare"
+            )
+            try:
+                results = await communicator(prepared)
+            except Exception:
+                await communicator(msgspec.structs.replace(prepared, phase="cancel"))
+                raise
+            ready = all(result.success for result in results)
+            decision = msgspec.structs.replace(
+                prepared, phase="commit" if ready else "cancel"
+            )
+            completed = await communicator(decision)
+            return (
+                completed
+                if ready
+                else [*results, *(result for result in completed if not result.success)]
+            )
+
+        # Keep the surrounding writer/paused lock through the decision even
+        # when the HTTP client disconnects while a shard holds a preparation.
+        return await self._await_weight_update_completion(coordinate())
 
     async def plugin_weight_update(
         self: TokenizerManager,
