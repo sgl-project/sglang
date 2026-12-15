@@ -818,7 +818,7 @@ class Fp8LinearMethod(LinearMethodBase):
         )
 
     def restore_weights_before_loading(self, layer: Module) -> None:
-        if self.block_quant:
+        if self.block_quant and not self.use_marlin:
             restore_block_scale_ue8m0_for_deepgemm(
                 weight=layer.weight,
                 weight_scale=layer.weight_scale_inv,

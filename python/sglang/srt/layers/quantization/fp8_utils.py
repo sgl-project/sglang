@@ -2946,7 +2946,6 @@ def requant_block_scale_ue8m0_for_deepgemm(
     ):
         return False
 
-    # Set by restore_block_scale_ue8m0_for_deepgemm before a weight reload.
     packed = getattr(weight_scale, "ue8m0_packed", None)
     weight_storage = weight.data
     requant_weight_ue8m0_inplace(weight, weight_scale, weight_block_size)
@@ -2972,9 +2971,9 @@ def restore_block_scale_ue8m0_for_deepgemm(
     """
     if not getattr(weight_scale, "ue8m0_requanted", False):
         return
-    n, k = weight.shape[-2:]
+    k = weight.shape[-1]
     packed = weight_scale.data
-    scale = inverse_transform_scale_ue8m0(packed, mn=n)
+    scale = _inverse_transform_scale_ue8m0_impl(packed, validate=False)
     weight_scale.data = scale[..., : ceil_div(k, weight_block_size[1])].contiguous()
     weight_scale.ue8m0_packed = packed
     weight_scale.format_ue8m0 = False
@@ -3207,7 +3206,7 @@ def inverse_transform_scale_ue8m0(sf_packed, mn):
 
 
 # Inverse impl can refer to DeepGEMM's torch impl in get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl
-def _inverse_transform_scale_ue8m0_impl(sf_packed):
+def _inverse_transform_scale_ue8m0_impl(sf_packed, validate: bool = True):
     """
     NOTE: We assume k is aligned
     :param sf_packed: (scale_mn, scale_k/4) int32
@@ -3215,7 +3214,11 @@ def _inverse_transform_scale_ue8m0_impl(sf_packed):
     """
     if len(sf_packed.shape) == 3:
         return torch.stack(
-            [_inverse_transform_scale_ue8m0_impl(x) for x in sf_packed], dim=0
+            [
+                _inverse_transform_scale_ue8m0_impl(x, validate=validate)
+                for x in sf_packed
+            ],
+            dim=0,
         )
 
     block_size = 128
@@ -3232,13 +3235,14 @@ def _inverse_transform_scale_ue8m0_impl(sf_packed):
 
     # remove repeat; the last block may be partial
     sf_unrepeated = sf_fp32[::block_size].contiguous()
-    sf_reshaped = sf_unrepeated.repeat_interleave(block_size, dim=0)[:mn_repeat_128]
-    if not torch.all(sf_reshaped == sf_fp32):
-        from sglang.srt.debug_utils.dumper import get_tensor_info
+    if validate:
+        sf_reshaped = sf_unrepeated.repeat_interleave(block_size, dim=0)[:mn_repeat_128]
+        if not torch.all(sf_reshaped == sf_fp32):
+            from sglang.srt.debug_utils.dumper import get_tensor_info
 
-        raise AssertionError(
-            f"sf_unrepeated != sf_reshaped ({get_tensor_info(sf_unrepeated)=} {get_tensor_info(sf_reshaped)=})"
-        )
+            raise AssertionError(
+                f"sf_unrepeated != sf_reshaped ({get_tensor_info(sf_unrepeated)=} {get_tensor_info(sf_reshaped)=})"
+            )
 
     assert sf_unrepeated.shape == (mn, k)
     return sf_unrepeated

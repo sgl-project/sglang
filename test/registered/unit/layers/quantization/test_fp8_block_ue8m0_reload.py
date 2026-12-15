@@ -2,6 +2,8 @@
 
 import socket
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from transformers import Qwen3Config
@@ -17,7 +19,12 @@ from sglang.srt.layers.dp_attention import initialize_dp_attention
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
-from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _unsupported_derived_weight_cache_error,
+)
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.models.qwen3 import Qwen3ForCausalLM
 from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
@@ -30,7 +37,11 @@ register_cuda_ci(est_time=30, stage="base-b", runner_config="4-gpu-b200")
 
 DEVICE = torch.device("cuda")
 # 640 = 5 K blocks, so the packed scales carry K padding.
-HIDDEN, INTERMEDIATE, HEAD_DIM, HEADS, KV_HEADS = 640, 1024, 64, 8, 2
+HIDDEN = 640
+INTERMEDIATE = 1024
+HEAD_DIM = 64
+HEADS = 8
+KV_HEADS = 2
 LINEARS = {
     "self_attn.q_proj": (HEADS * HEAD_DIM, HIDDEN),
     "self_attn.k_proj": (KV_HEADS * HEAD_DIM, HIDDEN),
@@ -175,15 +186,7 @@ class TestFp8BlockUe8m0Reload(CustomTestCase):
             with self.subTest(fmt=fmt):
                 self._check_reload(make_config, scale_name)
 
-    def _check_reload(self, make_config, scale_name):
-        model = build_model(checkpoint(0, scale_name), make_config)
-        scale = getattr(model.model.layers[0].mlp.gate_up_proj, scale_name)
-        self.assertEqual(scale.dtype, torch.int32)  # the UE8M0 repack ran
-        pointers = {n: p.data_ptr() for n, p in model.named_parameters()}
-
-        reload(model, checkpoint(1, scale_name))
-
-        cold = build_model(checkpoint(1, scale_name), make_config)
+    def _assert_matches_cold(self, model, pointers, cold):
         expected = dict(cold.named_parameters())
         for name, param in model.named_parameters():
             # Captured CUDA graphs keep reading these storages.
@@ -192,6 +195,18 @@ class TestFp8BlockUe8m0Reload(CustomTestCase):
             self.assertEqual(param.shape, expected[name].shape, name)
             self.assertEqual(param.stride(), expected[name].stride(), name)
             self.assertTrue(torch.equal(_bytes(param), _bytes(expected[name])), name)
+
+    def _check_reload(self, make_config, scale_name):
+        model = build_model(checkpoint(0, scale_name), make_config)
+        scale = getattr(model.model.layers[0].mlp.gate_up_proj, scale_name)
+        self.assertEqual(scale.dtype, torch.int32)  # the UE8M0 repack ran
+        pointers = {n: p.data_ptr() for n, p in model.named_parameters()}
+
+        reload(model, checkpoint(1, scale_name))
+
+        self._assert_matches_cold(
+            model, pointers, build_model(checkpoint(1, scale_name), make_config)
+        )
 
     def test_partial_reload_keeps_untouched_layers(self):
         model = build_model(checkpoint(0))
@@ -204,6 +219,59 @@ class TestFp8BlockUe8m0Reload(CustomTestCase):
 
         for got, want in zip(forward(model, x), before):
             self.assertTrue(torch.equal(got, want))
+
+    def test_reload_after_randomized_packed_scales(self):
+        model = build_model(checkpoint(0))
+        pointers = {n: p.data_ptr() for n, p in model.named_parameters()}
+        for name, param in model.named_parameters():
+            if name.endswith(".weight_scale_inv"):
+                param.data.copy_(torch.randint_like(param, -1 << 31, 1 << 31))
+
+        reload(model, checkpoint(1))
+
+        self._assert_matches_cold(model, pointers, build_model(checkpoint(1)))
+
+    def test_restore_skips_marlin_without_weight_scale_inv(self):
+        method = Fp8LinearMethod(fp8_config())
+        method.use_marlin = True
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(
+            torch.empty(128, 128, dtype=torch.int32), requires_grad=False
+        )
+        method.restore_weights_before_loading(layer)
+
+    def test_dcp_replicated_q_proj_rejects_online_weight_update(self):
+        class _FakeDcpGroup:
+            world_size = 2
+            rank_in_group = 0
+
+            def all_gather(self, tensor, dim=0):
+                return torch.cat([tensor, tensor], dim=dim)
+
+        q_proj = torch.nn.Module()
+        q_proj.quant_method = UnquantizedLinearMethod()
+        q_proj.weight = torch.nn.Parameter(
+            torch.zeros(4, 4, dtype=torch.bfloat16), requires_grad=False
+        )
+        mla = torch.nn.Module()
+        mla.supports_dcp_replicated_q_proj = True
+        mla.has_q_b_proj = True
+        mla.q_b_proj = q_proj
+        mla.w_kc = torch.zeros(4, 4, dtype=torch.bfloat16)
+        mla.w_vc = torch.zeros(4, 4, dtype=torch.bfloat16)
+        mla.w_scale = None
+
+        runner = SimpleNamespace(model=mla)
+        fake_parallel = SimpleNamespace(dcp_group=_FakeDcpGroup())
+        with patch(
+            "sglang.srt.model_executor.model_runner.get_parallel",
+            return_value=fake_parallel,
+        ):
+            ModelRunner._prepare_replicated_q_proj(runner)
+
+        error = _unsupported_derived_weight_cache_error(mla)
+        self.assertIsNotNone(error)
+        self.assertIn("--dcp-replicate-q-proj", error)
 
 
 if __name__ == "__main__":
