@@ -268,6 +268,9 @@ class ErgoMoEFeedForward(nn.Module):
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
+        # The AITER runner keeps global expert ids and masks the experts of other
+        # ranks, while the per-expert norm indexes this rank's scale table.
+        self.keeps_global_expert_ids = get_moe_runner_backend().is_aiter()
         if get_moe_runner_backend().is_flashinfer_mxfp4():
             raise ValueError(
                 "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
@@ -460,6 +463,15 @@ class ErgoMoEFeedForward(nn.Module):
             combine_input=self._finalize_routes(dispatch_output, routes)
         )
 
+    def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Expert ids as slots of this rank's experts, -1 for experts of other ranks."""
+        ids = topk_ids.to(torch.int32)
+        if not self.keeps_global_expert_ids:
+            return ids
+        local = ids - self.first_local_expert_id
+        n_loc = self.end_local_expert_id - self.first_local_expert_id
+        return torch.where((local >= 0) & (local < n_loc), local, -1)
+
     def _finalize_routes(
         self, d_out: DispatchOutput, routes: CombineInput
     ) -> CombineInput:
@@ -468,7 +480,7 @@ class ErgoMoEFeedForward(nn.Module):
         ]
         if isinstance(routes, StandardCombineInput):
             local_topk = d_out.topk_output
-            local_ids = local_topk.topk_ids.to(torch.int32)
+            local_ids = self._local_expert_ids(local_topk.topk_ids)
             if routes.route_index is not None:
                 return StandardCombineInput(
                     hidden_states=_ep.expert_rmsnorm_weighted_sum_indexed(

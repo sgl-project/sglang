@@ -409,6 +409,10 @@ def _resolve_local_or_cached_file(model_name_or_path, filename, revision=None):
     local_path = Path(model_name_or_path) / filename
     if local_path.is_file():
         return str(local_path)
+    if Path(model_name_or_path).is_dir():
+        # A local checkpoint directory is not a hub repo id: newer huggingface_hub
+        # rejects it with HFValidationError instead of a missing-file error.
+        raise FileNotFoundError(str(local_path))
     from huggingface_hub import hf_hub_download
 
     return hf_hub_download(
