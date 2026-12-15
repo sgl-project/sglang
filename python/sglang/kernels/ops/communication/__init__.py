@@ -11,6 +11,7 @@ from sglang.kernels.spec import (
     CUDA_SM10X,
     CUDA_SM90_PLUS,
     CUDA_SM100_PLUS,
+    HIP_ONLY,
     KernelBackend,
     KernelSpec,
 )
@@ -111,7 +112,7 @@ register_kernel(
         op="communication.muse_spark_attn_all_reduce_boundary",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.communication.muse_spark_attn_all_reduce_boundary:attn_all_reduce_boundary",
-        capabilities=frozenset({CapabilityRequirement.HIP}),
+        capabilities=HIP_ONLY,
     )
 )
 

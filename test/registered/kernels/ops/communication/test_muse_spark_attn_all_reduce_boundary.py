@@ -193,7 +193,11 @@ def test_boundary_within_bounds_of_triton(group, op, rows, fp8_out):
     # One BF16 ulp of the post-norm row, carried into the new stream (times beta) and on through the pre-norm.
     post = reduced.float() * torch.rsqrt(reduced.float().square().mean(-1, True))
     stream_err = beta.abs() * post.abs() * 2.0**-7
-    assert ((new_stream - ref_stream).abs() <= stream_err).all()
+    # plus one FP32 rounding of the new stream on each side (where beta or the post-norm row is ~0)
+    assert (
+        (new_stream - ref_stream).abs()
+        <= stream_err + torch.maximum(new_stream.abs(), ref_stream.abs()) * 2.0**-23
+    ).all()
     rstd2 = torch.rsqrt(ref_stream.square().mean(-1, True) + 1e-5)
     pre_err = stream_err * rstd2 * pre_weight.float().abs()
     out_f, ref_f = out.float(), ref_out.float()
@@ -286,7 +290,10 @@ def _check_attn(b, form, reduced, got, want):
     pre_weight, _, beta, _, _ = b.kernel_operands(torch.bfloat16)
     post = reduced.float() * torch.rsqrt(reduced.float().square().mean(-1, True))
     stream_err = beta.abs() * post.abs() * 2.0**-7
-    assert ((new_stream - ref_stream).abs() <= stream_err).all()
+    assert (
+        (new_stream - ref_stream).abs()
+        <= stream_err + torch.maximum(new_stream.abs(), ref_stream.abs()) * 2.0**-23
+    ).all()
     rstd2 = torch.rsqrt(ref_stream.square().mean(-1, True) + 1e-5)
     pre_err = stream_err * rstd2 * pre_weight.float().abs()
     out_f, ref_f = out.float(), ref_out.float()
