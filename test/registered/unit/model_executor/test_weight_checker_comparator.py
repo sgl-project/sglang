@@ -25,6 +25,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.model_executor.weight_checker_comparator import (
     ComparableWeight,
     Fp8BlockComparable,
+    RawComparable,
     compare_weights,
     select_comparable_weight,
 )
@@ -181,6 +182,19 @@ class TestCompareQuantPair(CustomTestCase):
 # ---------------------------------------------------------------------------
 # select_comparable_weight
 # ---------------------------------------------------------------------------
+
+
+class TestCompareRawInteger(CustomTestCase):
+    def test_int32_low_bit_diff_is_detected(self):
+        """DeepGEMM-packed UE8M0 scales are int32; a diff below float32's
+        24-bit mantissa must still compare unequal."""
+        expect = torch.tensor([1 << 24, 1 << 30], dtype=torch.int32)
+        actual = expect + 1
+        equal, max_err, _, num_exceed = compare_weights(
+            RawComparable(expect), RawComparable(actual)
+        )
+        self.assertFalse(equal)
+        self.assertEqual((max_err, num_exceed), (1.0, 2))
 
 
 class TestSelectComparableWeight(CustomTestCase):
