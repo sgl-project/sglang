@@ -420,6 +420,7 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
     def test_decode_abort_releases_cache_without_committing_token(self):
         processor = _make_processor(self)
         req = _DecodeReq()
+        req.rid = "decode-abort"
         req.output_ids = [7]
         req.return_sampling_mask = True
         req.multimodal_inputs = None
