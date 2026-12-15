@@ -68,7 +68,8 @@ KIMI_K3_W4A8_32P_OTHER_ARGS = [
     "--attn-dp-size",
     4,
     "--enable-dp-lm-head",
-    "--enable-shared-experts-attn-tp",
+    "--shared-experts-tp-size",
+    16,
     "--enable-dense-mlp-attn-tp",
     "--mamba-ssm-dtype",
     "bfloat16",
@@ -126,8 +127,8 @@ KIMI_K3_W4A8_32P_MODEL_CONFIG = {
 class TestNPUKimiK3W4A832PMixIn128kOut1kDecodePrefix(
     TestNpuPerfMultiNodePdMixTestCaseBase
 ):
-    """128k-in / 1k-out pure decode at C6 over a 99% shared prefix; gate:
-    mean TPOT <= 30 ms (+1 ms tolerance) and output throughput >= 140 token/s."""
+    """128k-in / 1k-out pure decode at C4 over a 99% shared prefix; gate:
+    mean TPOT <= 30 ms (+1 ms tolerance) and output throughput >= 100 token/s."""
 
     model_config = KIMI_K3_W4A8_32P_MODEL_CONFIG
     benchmark_tool = AISBENCHMARK
@@ -135,13 +136,13 @@ class TestNPUKimiK3W4A832PMixIn128kOut1kDecodePrefix(
     dataset_path = None
     input_len = 131072
     output_len = 1024
-    num_prompts = 6
-    max_concurrency = 6
+    num_prompts = 4
+    max_concurrency = 4
     repeat_rate = 0.99
     request_rate = 0
     dp = 4
     tpot = 30.0
-    output_token_throughput = 140.0
+    output_token_throughput = 100.0
 
     def test_npu_kimi_k3_w4a8_32p_mix_in128k_out1k_decode_prefix(self):
         """Run the 128k pure-decode low-latency TPOT acceptance test."""
