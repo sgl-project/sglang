@@ -7,7 +7,7 @@ Step 1 lists the communicator classes in the AITER and SGLang source trees, and 
 Run it inside the container:
 
 ```bash
-python3 /workspace/sglang/python/sglang/auto_tune/aiter_comms.py \
+python3 /sgl-workspace/sglang/python/sglang/auto_tune/aiter_comms.py \
   --sglang-dir /sgl-workspace/sglang/python \
   --qr-quant INT4 \
   --output /workspace/tuner_results/
@@ -155,25 +155,30 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --devices 0,1,2,3,4,5,6,7 \
   --qr-quant INT4 \
   --sizes 16384 40960 65536 98304 131072 196608 262144 393216 524288 786432 1048576 1572864 2097152 3145728 4194304 6291456 8388608 12582912 16777216 25165824 33554432 50331648 67108864 100663296 134217728 201326592 268435456 \
-  --modes eager \
+  --modes graph \
   --n-rounds 3 \
   --n-iter 64 \
   --allow-lossy \
-  --raw-results-dir /workspace/raw_results_tp8_eager \
-  --output-dir /workspace/tune_out_tp8_eager
+  --raw-results-dir /workspace/raw_results_tp8_graph \
+  --output-dir /workspace/tune_out_tp8_graph
 ```
-
 
 
 ```bash
+cd /workspace/sglang/python
 python3 -m sglang.auto_tune.all_reduce_tuner \
-  --devices 4,5,6,7 \
-  --sizes 16384 65536 262144 1048576 4194304 16777216 \
-  --n-rounds 5 --seeds 1 2 3 4 5 --n-iter 80 --burst 4 --spin-time 1000 \
-  --raw-results-dir /workspace/raw_results_tp4
-
-python3 -m sglang.auto_tune.summary_round /workspace/raw_results_tp4 --output-dir /workspace/tune_out_tp4
+  --devices 0,1,2,3,4,5,6,7 \
+  --qr-quant INT4 \
+  --sizes 16384 268435456 \
+  --modes graph \
+  --n-rounds 3 \
+  --n-iter 64 \
+  --allow-lossy \
+  --raw-results-dir /workspace/raw_results_tp8_graph \
+  --output-dir /workspace/tune_out_tp8_graph
 ```
+
+
 
 | Option | Meaning |
 | --- | --- |
@@ -254,6 +259,10 @@ flowchart TD
     skipmsg --> close
 ```
 
+**Who captures its own graph.** Only a class with a `capture()` scope of its own registers its captured buffers with the peers: in SGLang that is `CustomAllreduce` and `CustomAllReduceV2`, and QuickReduce, PyNccl and PyMscclpp bring none. A class without one is captured plainly and still timed, so a graph run says which it was: `written to <csv> (captured in the class's own capture())` or `(captured plainly: the class brings no capture())`, and the same is `capture: own` or `capture: none` in the `.meta.json` beside the rows. It takes no part in the pooling, where only `META_KEYS` decides. Whether a plain capture replayed what it should is what the graph half of `precision_error` measures.
+
+**What one timed call is.** One out-of-place all-reduce, the call a server makes: the backends compete on the same job, and `GroupCoordinator.all_reduce` hands its result on rather than reducing in place. A backend that reduces into its input instead, which `eager_error` sees when its output is the tensor it was given, is called on a copy, the way `_all_reduce_out_place` clones for PyMscclpp and for its own in-place fallback. That copy is part of what such a backend costs a server, so it is timed with it.
+
 **The flow of one size.** This is `time_size`, with the work in `run_backend`.
 
 ```mermaid
@@ -263,7 +272,7 @@ flowchart TD
     ok -- "no" --> declined["rank 0 prints skipped, no rows for this size"]
     ok -- "yes" --> acc["run_backend: eager_error, the backend on a clone against a float32 dist.all_reduce"]
     acc --> mode{"--mode"}
-    mode -- "graph" --> cap["capture_graph: eager warmup, capture --ingraph-calls calls inside backend.capture, barrier"]
+    mode -- "graph" --> cap["capture_graph: eager warmup, capture --ingraph-calls calls inside backend.capture if it has one, barrier"]
     cap --> rep["--warmup replays, then graph_error: a replay against the same calls launched eagerly; precision_error is the larger error"]
     rep --> rung["run = graph.replay"]
     mode -- "eager" --> warm["--warmup eager calls"]
