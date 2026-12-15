@@ -70,10 +70,16 @@ def _aiter_module(cls=None) -> types.ModuleType:
     return module
 
 
+def _new_quick_reduce() -> QuickAllReduce:
+    # Without a supported ROCm arch the constructor returns before it reads the group.
+    with patch(f"{_QR_MODULE}.qr_rocm_arch_available", return_value=False):
+        return QuickAllReduce(group=None, device="cpu")
+
+
 def _make_dispatcher_quick_reduce(
     dispatcher: _FakeAiterQuickAllReduce,
 ) -> QuickAllReduce:
-    quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
+    quick_reduce = _new_quick_reduce()
     quick_reduce.disabled = False
     quick_reduce._flydsl_int4 = dispatcher
     quick_reduce.world_size = 4
@@ -84,7 +90,7 @@ def _make_dispatcher_quick_reduce(
 
 
 def _make_uninitialized_quick_reduce() -> QuickAllReduce:
-    quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
+    quick_reduce = _new_quick_reduce()
     quick_reduce.disabled = True
     quick_reduce._flydsl_int4 = None
     quick_reduce.group = None
