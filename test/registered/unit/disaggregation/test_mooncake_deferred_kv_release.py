@@ -8,7 +8,6 @@ import threading
 import time
 import unittest
 from collections import defaultdict
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -32,7 +31,7 @@ from sglang.srt.disaggregation.utils import is_abort_failure_reason
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -240,6 +239,10 @@ class TestMooncakeAbortNotification(
         manager = _manager()
         manager.enable_shutdown_drain()
         self._prepare_worker(manager)
+        manager.is_dummy_cp_rank = False
+        with published_topology():
+            sender = CommonKVSender(manager, "127.0.0.1:8998", ROOM)
+        manager.update_status(ROOM, KVPoll.WaitingForInput)
         completed = []
 
         def after_write(room, record):
@@ -257,15 +260,8 @@ class TestMooncakeAbortNotification(
         self.assertIn(ROOM, manager.transfer_infos)
         self.assertNotIn(ROOM, manager._staging_outstanding)
 
-        sender = SimpleNamespace(
-            kv_mgr=manager,
-            bootstrap_room=ROOM,
-            conclude_state=None,
-            trace_ctx=MagicMock(),
-        )
-        sender._retire_sends = partial(CommonKVSender._retire_sends, sender)
-        CommonKVSender.abort(sender)
-        CommonKVSender.clear(sender)
+        sender.abort()
+        sender.clear()
         self.assertNotIn(ROOM, manager.request_status)
         self.assertNotIn(ROOM, manager.transfer_infos)
         self.assertTrue(manager.is_shutdown_quiescent())

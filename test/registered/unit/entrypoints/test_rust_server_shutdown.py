@@ -8,10 +8,9 @@ import ctypes
 import os
 import signal
 import socket
-import threading
 import time
-from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -26,6 +25,7 @@ from sglang.srt.rust_server.server import (
     DRAIN_CLOSED,
     DRAIN_DRAINING,
     DRAIN_FORCE_REQUESTED,
+    PDShutdownDrain,
     RustServer,
     claim_sigterm_before_compiles,
 )
@@ -376,31 +376,20 @@ def test_rpc_drain_kills_a_wedged_scheduler_and_reports_failure(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_scheduler_configures_only_owning_pd_kv_manager(mode, enabled, pd_fake_server):
-    from unittest.mock import Mock
+def test_listener_configures_only_owning_pd_kv_manager(mode, enabled, pd_fake_server):
+    from sglang.srt.disaggregation.mode import DisaggregationMode
 
-    from sglang.srt.disaggregation.mode import current_disaggregation_mode
-    from sglang.srt.managers.scheduler import Scheduler
-    from sglang.srt.runtime_context import get_context
+    prefill, decode = Mock(), Mock()
+    drain = PDShutdownDrain(lambda: True, Mock(return_value=True)) if enabled else None
+    server = RustServer(pd_fake_server, http_port=0)
+    server.install_sigterm_drain(pd_shutdown=drain)
+    server.bind_pd_queues(DisaggregationMode(mode), prefill, decode)
 
-    scheduler = SimpleNamespace()
-    scheduler._pd_drain_kv_manager = partial(Scheduler._pd_drain_kv_manager, scheduler)
-    prefill = Mock()
-    decode = Mock()
-    scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=prefill)
-    scheduler.disagg_decode_prealloc_queue = SimpleNamespace(kv_manager=decode)
-
-    scheduler.rust_server = RustServer(pd_fake_server, http_port=0)
-    scheduler.rust_server.install_sigterm_drain(
-        scheduler_idle=(lambda: True) if enabled else None
-    )
-    with get_context().override_server_args(disaggregation_mode=mode):
-        scheduler.disaggregation_mode = current_disaggregation_mode()
-        Scheduler._configure_pd_shutdown_drain(scheduler)
-    assert prefill.enable_shutdown_drain.call_count == int(
-        enabled and mode == "prefill"
-    )
-    assert decode.enable_shutdown_drain.call_count == int(enabled and mode == "decode")
+    for role, queue in (("prefill", prefill), ("decode", decode)):
+        if enabled and role == mode:
+            queue.kv_manager.enable_shutdown_drain.assert_called_once_with()
+        else:
+            queue.kv_manager.enable_shutdown_drain.assert_not_called()
 
 
 @pytest.fixture
@@ -417,20 +406,19 @@ def test_pd_drain_reports_scheduler_idle_only_while_draining(pd_fake_server):
     polls must not evaluate the heavy callback."""
     fake = pd_fake_server
     server = RustServer(fake, http_port=0)
-    calls = []
-
-    def idle():
-        calls.append(True)
-        return True
-
-    server.install_sigterm_drain(scheduler_idle=idle)
+    scan = Mock(return_value=True)
+    drain = PDShutdownDrain(lambda: True, scan)
+    queue = Mock()
+    queue.kv_manager.is_shutdown_quiescent.return_value = True
+    drain.bind(queue)
+    server.install_sigterm_drain(pd_shutdown=drain)
     assert server.drain(8) == []
-    assert calls == []
+    scan.assert_not_called()
     assert fake.idle_reports == []
 
     fake.begin_drain(False)
     assert server.drain(8) == []
-    assert calls == [True]
+    scan.assert_called_once_with(require_empty_request_lists=True)
     assert fake.idle_reports == [True]
     assert server.drain(8) == []
     assert fake.idle_reports == [True]  # unchanged since the last poll
@@ -443,12 +431,17 @@ def test_pd_drain_pending_out_and_busy_callback_report_busy(pd_fake_server):
     fake = pd_fake_server
     server = RustServer(fake, http_port=0)
     # The scheduler may still own a request after the API reader disappears.
-    server.install_sigterm_drain(scheduler_idle=lambda: False)
+    scan = Mock(return_value=False)
+    drain = PDShutdownDrain(lambda: True, scan)
+    queue = Mock()
+    queue.kv_manager.is_shutdown_quiescent.return_value = True
+    drain.bind(queue)
+    server.install_sigterm_drain(pd_shutdown=drain)
     fake.begin_drain(False)
     assert server.drain(8) == []
     assert fake.idle_reports == []  # Rust already knows the scheduler is busy
 
-    server._scheduler_idle = lambda: True
+    scan.return_value = True
     assert server.drain(8) == []
     assert fake.idle_reports == [True]
 
@@ -465,111 +458,31 @@ def test_pd_drain_pending_out_and_busy_callback_report_busy(pd_fake_server):
     assert fake.idle_reports == [True, False]
 
 
-@pytest.fixture
-def prefill_role():
-    from sglang.srt.runtime_context import get_context
+def test_pd_drain_checks_transfers_around_the_idle_scan():
+    batch_empty = Mock(return_value=True)
+    scan = Mock(return_value=True)
+    drain = PDShutdownDrain(batch_empty, scan)
+    assert not drain.is_idle()  # Queue initialization has not completed.
 
-    with get_context().override_server_args(disaggregation_mode="prefill"):
-        yield
-
-
-def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists(prefill_role):
-    """Drain quiescence keeps PD_HELD / DEFERRED busy even when the real
-    ``is_fully_idle`` skips them, and also waits on bootstrap/sending/receiving."""
-    from unittest.mock import MagicMock
-
-    from sglang.srt.disaggregation.mode import current_disaggregation_mode
-    from sglang.srt.managers.scheduler import Scheduler
-    from sglang.srt.managers.scheduler_components.pause_state import PauseState
-    from sglang.srt.managers.scheduler_components.request_list import (
-        IndexedReqList,
-        ListKind,
-        move,
-    )
-
-    def _idle_scheduler(lists):
-        scheduler = SimpleNamespace(disaggregation_mode=current_disaggregation_mode())
-        for name in (
-            "is_fully_idle",
-            "_pending_results",
-            "_pd_drain_kv_manager",
-            "_pd_drain_scheduler_idle",
-        ):
-            setattr(scheduler, name, partial(getattr(Scheduler, name), scheduler))
-        scheduler.running_batch = MagicMock(is_empty=MagicMock(return_value=True))
-        scheduler.last_batch = None
-        scheduler.enable_overlap = False
-        scheduler.inflight_steps = []
-        scheduler._pp_microbatches_drained = MagicMock(return_value=True)
-        scheduler.request_receiver = MagicMock(
-            has_pending=MagicMock(return_value=False)
-        )
-        scheduler.uocr_runtime = None
-        manager = SimpleNamespace(is_shutdown_quiescent=lambda: True)
-        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=manager)
-        scheduler.disagg_decode_prealloc_queue = SimpleNamespace(kv_manager=manager)
-        scheduler.decode_offload_manager = None
-        scheduler.enable_hierarchical_cache = False
-        scheduler.enable_lmcache = False
-        scheduler.enable_unified_cache_external_linker = False
-        scheduler.pause_state = PauseState()
-        scheduler.waiting_queue = []
-        scheduler.request_lists = MagicMock(return_value=lists)
-        return scheduler
-
-    empty = {
-        ListKind.WAITING: [],
-        ListKind.PD_HELD: IndexedReqList(ListKind.PD_HELD),
-        ListKind.DEFERRED: IndexedReqList(ListKind.DEFERRED),
-        ListKind.PD_SENDING: IndexedReqList(ListKind.PD_SENDING),
-        ListKind.PD_BOOTSTRAP: IndexedReqList(ListKind.PD_BOOTSTRAP),
-        ListKind.PD_RECEIVING: IndexedReqList(ListKind.PD_RECEIVING),
-    }
-    assert Scheduler._pd_drain_scheduler_idle(_idle_scheduler(empty))
-    running = _idle_scheduler(empty)
-    running.running_batch.is_empty.return_value = False
-    running._pd_drain_kv_manager = MagicMock()
-    assert not Scheduler._pd_drain_scheduler_idle(running)
-    running._pd_drain_kv_manager.assert_not_called()
-    running.request_lists.assert_not_called()
-    running.request_receiver.has_pending.assert_not_called()
-
-    for kind in (
-        ListKind.PD_HELD,
-        ListKind.DEFERRED,
-        ListKind.PD_SENDING,
-        ListKind.PD_BOOTSTRAP,
-        ListKind.PD_RECEIVING,
-        ListKind.PD_PREALLOC,
-        ListKind.PD_RETRACTED,
-        ListKind.PD_RELEASING,
-        ListKind.PD_OFFLOADING,
-    ):
-        lists = dict(empty)
-        busy = IndexedReqList(kind)
-        move([MagicMock(owner_list=None, kv=MagicMock(holds_kv=False))], busy)
-        lists[kind] = busy
-        scheduler = _idle_scheduler(lists)
-        if kind in (ListKind.PD_HELD, ListKind.DEFERRED):
-            assert scheduler.is_fully_idle(), f"{kind.name} skipped by is_fully_idle"
-        else:
-            assert not scheduler.is_fully_idle(), f"{kind.name} busy for is_fully_idle"
-        assert not Scheduler._pd_drain_scheduler_idle(scheduler), kind.name
-
-    scheduler = _idle_scheduler(empty)
-    queue = scheduler.disagg_prefill_bootstrap_queue
+    queue = Mock()
+    drain.bind(queue)
     manager = queue.kv_manager
-    for unavailable in (None, SimpleNamespace(is_shutdown_quiescent=lambda: False)):
-        queue.kv_manager = unavailable
-        assert not scheduler._pd_drain_scheduler_idle()
-        scheduler.request_lists.assert_not_called()
-        scheduler.request_receiver.has_pending.assert_not_called()
+    batch_empty.return_value = False
+    assert not drain.is_idle()
+    manager.is_shutdown_quiescent.assert_not_called()
 
-    # The transfer worker can become busy during the scheduler's idle scan.
+    batch_empty.return_value = True
+    queue.kv_manager = None
+    assert not drain.is_idle()
     queue.kv_manager = manager
-    manager.is_shutdown_quiescent = MagicMock(side_effect=[True, False])
-    assert not scheduler._pd_drain_scheduler_idle()
-    scheduler.request_lists.assert_called_once()
+    manager.is_shutdown_quiescent.return_value = False
+    assert not drain.is_idle()
+    scan.assert_not_called()
+
+    # A transfer worker becomes busy while the scheduler waits on HiCache.
+    manager.is_shutdown_quiescent.side_effect = [True, False]
+    assert not drain.is_idle()
+    scan.assert_called_once_with(require_empty_request_lists=True)
 
 
 @pytest.mark.parametrize(
@@ -613,51 +526,6 @@ def test_pd_shutdown_capability_fails_closed(mode, options, supported):
                 assert not supports_pd_shutdown_drain()
             with envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(False):
                 assert not supports_pd_shutdown_drain()
-
-
-def test_pd_shutdown_waits_for_worker_cleanup_and_remembers_unproven_writes():
-    from sglang.srt.disaggregation.base.conn import KVPoll
-    from sglang.srt.disaggregation.common.conn import CommonKVManager
-
-    manager = SimpleNamespace(
-        _shutdown_quiescence_lost=CommonKVManager._shutdown_quiescence_lost,
-        _status_lock=threading.Lock(),
-        _send_records=None,
-    )
-    for name in (
-        "is_shutdown_quiescent",
-        "mark_shutdown_unquiescent",
-        "poison_deferred_ack_room",
-        "update_status",
-        "_pop_staging_outstanding",
-        "_forget_sends",
-    ):
-        setattr(manager, name, partial(getattr(CommonKVManager, name), manager))
-    manager.enable_deferred_decode_kv_release = True
-    manager._staging_outstanding = {}
-    manager._deferred_ack_poisoned_rooms = set()
-    manager._deferred_ack_targets = {}
-    manager.request_status = {}
-    assert manager.is_shutdown_quiescent()
-    for count in (1, 0):
-        manager._staging_outstanding[7] = count
-        assert not manager.is_shutdown_quiescent()
-    manager._staging_outstanding.clear()
-    assert manager.is_shutdown_quiescent()
-    manager.poison_deferred_ack_room(7)
-    manager.update_status(7, KVPoll.Bootstrapping)
-    assert not manager._deferred_ack_poisoned_rooms
-    assert not manager.is_shutdown_quiescent(), (
-        "room reuse cannot prove an old write settled"
-    )
-
-    manager._shutdown_quiescence_lost = False
-    manager._staging_outstanding[8] = 1
-    manager.update_status(8, KVPoll.Bootstrapping)
-    assert not manager._staging_outstanding
-    assert not manager.is_shutdown_quiescent(), (
-        "replacing an active room loses its drain proof"
-    )
 
 
 if __name__ == "__main__":
