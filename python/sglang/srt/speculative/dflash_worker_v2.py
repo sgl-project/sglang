@@ -426,8 +426,7 @@ class _SelectorDraftSampler:
     def prepare_step(self, *, bs: int, sampling_info) -> None:
         self._force_greedy.set(sampling_info.facts.all_greedy)
 
-    def __call__(self, hidden_states, input_ids, req_pool_indices):
-        bs = hidden_states.shape[0] // self.block_size
+    def _resolve_rows(self, bs, req_pool_indices):
         if self.sampling_enabled:
             resolve_greedy_rows_by_slot(
                 self.sampling_params_table,
@@ -436,6 +435,10 @@ class _SelectorDraftSampler:
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
             )
+
+    def __call__(self, hidden_states, input_ids, req_pool_indices):
+        bs = hidden_states.shape[0] // self.block_size
+        self._resolve_rows(bs, req_pool_indices)
         block_ids = input_ids.view(bs, self.block_size)
         hs = hidden_states.view(bs, self.block_size, -1)
         if self.fused_select is not None:
@@ -595,6 +598,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     _megakernel_dflash_runtime = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
+    _selector_sampler_cls = _SelectorDraftSampler
 
     @property
     def has_bound_runtime(self) -> bool:
@@ -1485,7 +1489,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "(sampling_enabled=%s).",
                     self._selector_sampling_enabled,
                 )
-            return _SelectorDraftSampler(
+            return self._selector_sampler_cls(
                 draft_model=self.draft_model,
                 block_size=self.block_size,
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
@@ -3463,8 +3467,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             else:
                 # The draft KV goes to the slots the target prefill just wrote.
                 draft_cache_loc = self._draft_write_ids(iteration_ids)
+            target_hidden, extra_hidden = self._split_target_hidden(
+                logits_output.hidden_states
+            )
             self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
+                target_hidden=target_hidden,
                 cache_loc=draft_cache_loc,
                 swa_cache_loc=(
                     None
@@ -3489,6 +3496,13 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+            self._after_target_prefill(
+                batch,
+                extra_hidden,
+                next_token_ids,
+                logits_output.mm_input_embeds,
+                iteration_ids,
+            )
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -3657,6 +3671,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 device=device,
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
+        self._fill_draft_block(batch, block_ids)
 
         if self._full_embed_gpu is not None:
             # A borrowed embedding may use target-wide collectives, while
@@ -3668,7 +3683,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             noise_embedding = embed_module(block_ids)
         if self._noise_embed_scale != 1.0:
             noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+        input_embeds = self._condition_draft_embeds(
+            noise_embedding.view(-1, noise_embedding.shape[-1])
+        )
 
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
@@ -4165,7 +4182,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
-        hidden = logits_output.hidden_states
+        hidden, extra_hidden = self._split_target_hidden(logits_output.hidden_states)
         if hidden is None:
             raise RuntimeError(
                 "DFLASH verify requires target hidden states, but got None."
@@ -4203,6 +4220,14 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
+        self._after_target_verify(
+            batch,
+            extra_hidden,
+            accept.tokens,
+            accept.accept_lens,
+            accept.new_seq_lens,
+            iteration_ids,
+        )
 
         next_draft_input = self._make_next_draft_input_decode(
             bonus_tokens=accept.bonus_tokens,
@@ -4232,6 +4257,25 @@ class DFlashWorkerV2(BaseSpecWorker):
             indexer_topk_output=indexer_topk_output,
             kv_weight_version_record=kv_weight_version_record,
         )
+
+    def _split_target_hidden(self, hidden):
+        return hidden, None
+
+    def _fill_draft_block(self, batch: ScheduleBatch, block_ids: torch.Tensor) -> None:
+        pass
+
+    def _condition_draft_embeds(self, input_embeds: torch.Tensor) -> torch.Tensor:
+        return input_embeds
+
+    def _after_target_prefill(
+        self, batch, extra_hidden, next_token_ids, mm_input_embeds, iteration_ids
+    ) -> None:
+        pass
+
+    def _after_target_verify(
+        self, batch, extra_hidden, out_tokens, commit_lens, new_seq_lens, iteration_ids
+    ) -> None:
+        pass
 
     def _note_non_decode_step(self) -> None:
         self._info_dumper.note_non_decode_step()
