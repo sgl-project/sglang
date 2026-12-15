@@ -1,4 +1,4 @@
-from typing import Tuple, Union
+from typing import Tuple
 
 import torch
 import triton
@@ -11,13 +11,11 @@ def _prepare_dflash_mamba_commit_kernel(
     commit_lens,
     last_steps,
     track_steps,
-    track_interval_ptr,
     prefix_stride: tl.constexpr,
     commit_stride: tl.constexpr,
     batch_size: tl.constexpr,
     track_interval: tl.constexpr,
     HAS_TRACK: tl.constexpr,
-    INTERVAL_FROM_PTR: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.arange(0, BLOCK)
@@ -25,14 +23,10 @@ def _prepare_dflash_mamba_commit_kernel(
     commit = tl.load(commit_lens + row * commit_stride, valid, 0).to(tl.int64)
     tl.store(last_steps + row, commit - 1, valid)
     if HAS_TRACK:
-        if INTERVAL_FROM_PTR:
-            interval = tl.load(track_interval_ptr).to(tl.int64)
-        else:
-            interval = track_interval
         prefix = tl.load(prefix_lens + row * prefix_stride, valid, 0).to(tl.int64)
         post = prefix + commit
-        crossed = prefix // interval != post // interval
-        step = tl.maximum(post // interval * interval - prefix - 1, 0)
+        crossed = prefix // track_interval != post // track_interval
+        step = tl.maximum(post // track_interval * track_interval - prefix - 1, 0)
         step = tl.where(crossed & (step < commit), step, -1)
         tl.store(track_steps + row, step, valid)
 
@@ -42,11 +36,9 @@ def _prepare_dflash_mamba_commit(
     commit_lens: torch.Tensor,
     last_steps_out: torch.Tensor,
     track_steps_out: torch.Tensor,
-    track_interval: Union[int, torch.Tensor],
+    track_interval: int,
     has_track: bool,
 ) -> None:
-    # A tensor interval is read on the device, so a captured graph follows refills.
-    interval_from_ptr = isinstance(track_interval, torch.Tensor)
     bs = commit_lens.numel()
     if bs:
         _prepare_dflash_mamba_commit_kernel[(1,)](
@@ -54,13 +46,11 @@ def _prepare_dflash_mamba_commit(
             commit_lens,
             last_steps_out,
             track_steps_out,
-            track_interval if interval_from_ptr else last_steps_out,
             prefix_lens.stride(0),
             commit_lens.stride(0),
             bs,
-            1 if interval_from_ptr else track_interval,
+            track_interval,
             has_track,
-            interval_from_ptr,
             triton.next_power_of_2(bs),
             num_warps=1,
         )

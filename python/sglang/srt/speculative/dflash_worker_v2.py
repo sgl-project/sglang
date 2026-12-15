@@ -982,10 +982,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             block_size=int(self.block_size),
             device=self.device,
             logits_processor=self._target_logits_processor,
-            commit_backend=(
-                target_runner.attn_backend if self._need_mamba_verify_commit else None
-            ),
-            model=target_runner.model,
         )
         target_runner.capture_tail_hooks.append(epilogue.capture_hook)
         return epilogue
@@ -4083,7 +4079,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._verify_planner.should_run_compact(layout=layout)
         )
         if run_compact:
-            self._arm_verify_epilogue(armed=False, track_interval=None)
+            self._arm_verify_epilogue(armed=False)
             target_out = self._run_compact_verify(
                 batch=batch,
                 layout=layout,
@@ -4126,12 +4122,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not (_is_npu or get_parallel().attn_dp_enabled):
                 verify_forward_batch.mark_forward_metadata_ready()
             self._arm_verify_epilogue(
-                armed=layout is None and self._accept_is_target_argmax(verify),
-                track_interval=(
-                    None
-                    if batch.mamba_track_indices is None
-                    else mamba_track_grid(batch.tree_cache.page_size)
-                ),
+                armed=layout is None and self._accept_is_target_argmax(verify)
             )
             target_out = self.target_worker.forward_batch_generation(
                 batch=None,
@@ -4173,9 +4164,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
             )
 
-        if self._need_mamba_verify_commit and not (
-            folded_accept and self._verify_epilogue.folds_commit
-        ):
+        if self._need_mamba_verify_commit:
             assert seq_lens_pre_verify is not None
             self._update_target_mamba_state_after_verify(
                 batch=batch,
@@ -4307,11 +4296,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             and self._can_skip_verify_logits(verify)
         )
 
-    def _arm_verify_epilogue(
-        self, *, armed: bool, track_interval: Optional[int]
-    ) -> None:
+    def _arm_verify_epilogue(self, *, armed: bool) -> None:
         if self._verify_epilogue is not None:
-            self._verify_epilogue.begin_step(armed=armed, track_interval=track_interval)
+            self._verify_epilogue.begin_step(armed=armed)
 
     def _read_folded_accept(
         self, *, bs: int, verify: VerifyStep, logits_output
