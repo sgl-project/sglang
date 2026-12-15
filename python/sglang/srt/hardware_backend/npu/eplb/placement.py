@@ -246,6 +246,7 @@ def plan_migration(
         spec.local_experts,
         known_gains,
         observed_peaks=observed_peaks,
+        charge_transfers=spec.nodes == 1 and spec.dispatch_mode == "unique",
     )
     if not layers_to_move:
         return None
@@ -715,7 +716,15 @@ def _admit_dispatch_layers(
 
 
 def _select_layers_for_migration(
-    candidate_rows, old, physical, counts, local_experts, known_gains, *, observed_peaks
+    candidate_rows,
+    old,
+    physical,
+    counts,
+    local_experts,
+    known_gains,
+    *,
+    observed_peaks,
+    charge_transfers,
 ):
     """Order admitted layers by load saved per estimated migration cost."""
     load = counts.numpy()
@@ -735,6 +744,17 @@ def _select_layers_for_migration(
         peak_receive_rows = max(
             len(set(dst) - set(src)) for src, dst in zip(live, target, strict=True)
         )
-        priorities[layer] = gain / (peak_receive_rows + _LAYER_INSTALL_OVERHEAD_ROWS)
+        cost = peak_receive_rows + _LAYER_INSTALL_OVERHEAD_ROWS
+        if charge_transfers:
+            # A single host with one copy per expert has no replica or
+            # cross-node locality benefit. Scale the existing admission floor
+            # by the same bottleneck cost used to order the transfers.
+            ideal = load[:, layer].sum() / len(live)
+            if (
+                gain * _LAYER_INSTALL_OVERHEAD_ROWS
+                <= MIN_RANK_LOAD_SAVING * ideal * cost
+            ):
+                continue
+        priorities[layer] = gain / cost
 
     return tuple(sorted(priorities, key=priorities.get, reverse=True))

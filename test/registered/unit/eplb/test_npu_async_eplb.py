@@ -154,6 +154,29 @@ class TestAsyncEplbPlanning(unittest.TestCase):
             )
         compute.assert_not_called()
 
+    def test_charge_the_busiest_receiver_only_for_unique_local_plans(self):
+        old = torch.arange(8).repeat(3, 1)
+        target = old.clone()
+        target[0, [0, 4]] = target[0, [4, 0]]
+        target[1:, :4], target[1:, 4:] = old[1:, 4:], old[1:, :4]
+
+        # Ideal rank load is 400. Six saved assignments clear the five
+        # needed for one receive, but not the eight needed for four.
+        def selected(charge):
+            return placement._select_layers_for_migration(
+                (0, 1, 2),
+                old,
+                target,
+                torch.full((1, 3, 8), 100),
+                4,
+                {0: 6, 1: 6, 2: 10},
+                observed_peaks=None,
+                charge_transfers=charge,
+            )
+
+        self.assertEqual(selected(True), (2, 0))
+        self.assertEqual(selected(False), (2, 0, 1))
+
     def test_follow_a_moving_hotspot_in_physical_slot_order(self):
         # Two hot logical experts start on the same rank. After each move,
         # a different pair becomes hot at the first rank's current slots.
