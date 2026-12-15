@@ -3009,6 +3009,11 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             reduce_results=False,
             alt_stream=alt_stream,
         )
+        # On HIP, alt_stream is exclusively for forward_mla_rocm.py's
+        # overlap_qrep_bmm (running w_kc_qrep beside self.indexer); keep
+        # self.indexer.alt_stream=None so the indexer never contends with it.
+        if _is_hip and getattr(self, "indexer", None) is not None:
+            self.indexer.alt_stream = None
         if split_gguf_kv_b:
             del self.fused_qkv_a_proj_with_mqa
             del self.kv_b_proj
@@ -3925,8 +3930,14 @@ class KimiK3LinearModel(nn.Module):
         #   [1] DeepseekV2AttentionMLA base internals (forwarded; unused by K3)
         #   [2] MLA output-gate GEMM, overlaps the attention core
         #   [3] MegaMoE shared-expert AG / MLP / RS
-        # Disable on HIP code path.
-        self.alt_streams = None if _is_hip else [torch.cuda.Stream() for _ in range(4)]
+        # On HIP, keep slots [0]/[2]/[3] disabled (no MoE/gate/shared CUDA side
+        # streams) while enabling slot [1] so forward_mla_rocm.py's
+        # overlap_qrep_bmm hides w_kc_qrep behind the 24L DSA indexer + top-k.
+        self.alt_streams = (
+            [None, torch.cuda.Stream(), None, None]
+            if _is_hip
+            else [torch.cuda.Stream() for _ in range(4)]
+        )
 
         # The attention-residual bank of one forward, which every layer's
         # stage boundaries read.
