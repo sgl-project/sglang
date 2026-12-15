@@ -124,7 +124,8 @@ _TILELANG_DTYPES = {
 
 # Pipeline depth of the prefill kernels. On ROCm one stage: TileLang's HIP codegen
 # rejects a pipelined loop with a symbolic trip count at two or more stages
-# (tile-ai/tilelang#4424).
+# (tile-ai/tilelang#4424). Go back to 3 once the ROCm image ships TileLang v0.1.16+,
+# which has tile-ai/tilelang#3356 and #3547.
 _PREFILL_NUM_STAGES = 1 if is_hip() else 3
 
 
