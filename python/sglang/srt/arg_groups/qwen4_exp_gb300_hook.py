@@ -426,6 +426,10 @@ _GB300_ENV_DEFAULTS = (
 # Rubin TP/EP decode: these win over the GB300 values of the same names.
 _RUBIN_TP_DEFAULTS = {
     "SGLANG_BF16_GEMM_PIN_FILE": "qwen38next_bf16_vr200_gemm_pins.json.py",
+    # Stock's padded PLE extend conv OOMs TEP4 B128 prefill (17 seqs to a 14656-token longest: 4.75 GiB x3);
+    # the fused conv is stock's bytes and needs only the [T, C] rows.
+    "SGLANG_PLE_FUSED_EXTEND_CONV": "1",
+    "SGLANG_PLE_FUSED_EXTEND_CONV_CUDNN_SHAPES": "1",
 }
 
 

@@ -20,7 +20,7 @@ hands that shape to cuDNN), as does every non-EXTEND/MIXED pass, stream capture,
 non-CUDA tensors and host lengths that disagree with the pass.
 
 ``SGLANG_PLE_FUSED_EXTEND_CONV_CUDNN_SHAPES=1`` (default off; only with the switch above):
-the fused conv also takes those cuDNN-shape passes when they hold at most 16 sequences and
+the fused conv also takes those cuDNN-shape passes when they hold at most 128 sequences and
 the longest is at most 32768 tokens. Stock there materializes the padded input three times
 (``new_zeros`` [B, W, C], the ``cat`` [B, C, S + W] and the conv output [B, C, W]: 22.8 GiB
 for 15 sequences with a 26,606-token longest at C 10240), which is the prefill OOM this
@@ -28,7 +28,10 @@ removes; the fused path needs the [T, C] rows. Over that envelope, cuDNN's conv
 (``conv2d_grouped_direct_kernel``, torch 2.15.0+cu134 / cuDNN 9.26) was measured byte-equal
 to the native kernel's forward tap order on crafted tap-order, random, signed-zero and
 subnormal data, and this kernel computes that order, so the outputs are stock's bytes.
-Passes outside the envelope keep the stock code, as without the switch.
+17-128 sequences (C 10240, kernel 4, dilation 3, longest 2048-14656) were measured byte-equal
+on Rubin (SM107): a TEP4 B128 prefill admitted 17 sequences to a 14656-token longest, and
+stock's 4.75 GiB padded input OOMed. Passes outside the envelope keep the stock code, as
+without the switch.
 
 It logs one INFO line the first time it engages (logger
 ``sglang.srt.models.qwen4_exp_ple_fused``) and one per decline reason.
@@ -61,7 +64,7 @@ CUDNN_SHAPES_ENABLED = _flag(CUDNN_SHAPES_ENV)
 _INT32_MAX = 2**31 - 1
 _MAX_STATE_LEN = 16
 # The cuDNN-shape envelope whose stock bytes were measured equal to the forward tap order.
-_CUDNN_SHAPES_MAX_SEQS = 16
+_CUDNN_SHAPES_MAX_SEQS = 128
 _CUDNN_SHAPES_MAX_ROW = 32768
 
 STATS = {
