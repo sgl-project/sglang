@@ -183,6 +183,7 @@ async fn rejection_and_load_switches_rebind_the_session() {
                         num_waiting_reqs: 1,
                         num_tokens: 10,
                         max_total_num_tokens: 100,
+                        telemetry: None,
                     },
                     Instant::now(),
                 );
@@ -239,6 +240,7 @@ async fn balanced_sessions_count_every_prompt_in_a_batch() {
                     num_waiting_reqs: 1,
                     num_tokens: 10,
                     max_total_num_tokens: 100,
+                    telemetry: None,
                 },
                 Instant::now(),
             );
@@ -405,6 +407,7 @@ async fn admission_receives_fresh_load_on_assignment_and_reuse() {
                 num_tokens: 10,
                 max_total_num_tokens: 100,
                 native_cache: None,
+                telemetry: None,
             },
             Instant::now(),
         );
