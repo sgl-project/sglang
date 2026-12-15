@@ -4,9 +4,15 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.jit.utils import get_jit_cuda_arch, is_hip_runtime
+from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils import is_hip_runtime
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_from_byte,
+    fp8_loads_from_bytes,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.kernels.ops.quantization.fp8_utils import ue8m0_to_fp32 as _ue8m0_to_fp32
 from sglang.srt.utils import is_gfx95_supported
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
@@ -61,7 +67,14 @@ def dequantize_k_cache_paged_dsv4(
     s_offset_bytes = page_size * NOPE_ROPE_BYTES
 
     # Three typed views over the same underlying bytes.
-    buf_fp8 = quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    # Triton rejects an fp8e4nv argument before SM89 even if it is never loaded,
+    # so the byte-decode path gets the uint8 view in its place; the kernels pick
+    # the decode from this pointer's type, with no argument of their own.
+    buf_fp8 = (
+        quant_k_cache_u8.reshape(-1)
+        if fp8_loads_from_bytes()
+        else quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    )
     buf_bf16 = quant_k_cache_u8.view(torch.bfloat16).reshape(-1)
     buf_uint8 = quant_k_cache_u8.reshape(-1)
 
@@ -75,13 +88,15 @@ def dequantize_k_cache_paged_dsv4(
         assert out.shape == (num_tokens, 1, DIM_NOPE + DIM_ROPE)
         assert out.dtype == torch.bfloat16
 
-    _dequantize_k_cache_paged_kernel[(num_tokens,)](
+    tokens_per_prog = 4
+    _dequantize_k_cache_paged_kernel[(triton.cdiv(num_tokens, tokens_per_prog),)](
         out,
         buf_fp8,
         buf_bf16,
         buf_uint8,
         page_table_1_flattened,
         out.stride(0),
+        num_tokens,
         BYTES_PER_PAGE=bytes_per_page,
         PAGE_SIZE=page_size,
         DIM_NOPE=DIM_NOPE,
@@ -91,6 +106,7 @@ def dequantize_k_cache_paged_dsv4(
         NOPE_ROPE_BYTES=NOPE_ROPE_BYTES,
         PADDED_SCALE_PER_TOKEN=PADDED_SCALE_PER_TOKEN,
         S_OFFSET_BYTES=s_offset_bytes,
+        TOKENS_PER_PROG=tokens_per_prog,
     )
     return out
 
@@ -112,10 +128,11 @@ def dequantize_k_cache_paged_v41(
     if is_hip_runtime():
         supported = is_gfx95_supported()
     else:
-        supported = get_jit_cuda_arch().major >= 10
+        # Without FP8 types (SM80, SM86) the e4m3 bytes are decoded with integer ops.
+        supported = current_arch().is_sm_at_least(8)
     if not supported:
         raise RuntimeError(
-            "DeepSeek V4.1 KV cache dequantization requires CUDA SM100 or newer, or gfx950"
+            "DeepSeek V4.1 KV cache dequantization requires CUDA SM80 or newer, or gfx950"
         )
     assert quant_k_cache.is_contiguous()
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
@@ -126,7 +143,14 @@ def dequantize_k_cache_paged_v41(
     assert bytes_per_page >= page_size * layout.bytes_per_token, (
         f"{bytes_per_page=} cannot hold {page_size} tokens of {layout}"
     )
-    buf_fp8 = quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    # Triton rejects an fp8e4nv argument before SM89 even if it is never loaded,
+    # so the byte-decode path gets the uint8 view in its place; the kernels pick
+    # the decode from this pointer's type, with no argument of their own.
+    buf_fp8 = (
+        quant_k_cache_u8.reshape(-1)
+        if fp8_loads_from_bytes()
+        else quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    )
     buf_uint8 = quant_k_cache_u8.reshape(-1)
 
     if out is None:
@@ -147,11 +171,13 @@ def dequantize_k_cache_paged_v41(
         else _dequantize_k_cache_paged_v41_fp4_kernel
     )
     data_stride, scale_base, scale_stride = layout.row_addressing(page_size)
-    kernel[(num_tokens,)](
+    tokens_per_program = 8
+    kernel[(triton.cdiv(num_tokens, tokens_per_program),)](
         out,
         buf_fp8,
         buf_uint8,
         page_table_1_flattened,
+        num_tokens,
         out.stride(0),
         BYTES_PER_PAGE=bytes_per_page,
         PAGE_SIZE=page_size,
@@ -162,6 +188,8 @@ def dequantize_k_cache_paged_v41(
         SCALE_BASE=scale_base,
         SCALE_STRIDE=scale_stride,
         IS_HIP=is_hip_runtime(),
+        TOKENS_PER_PROGRAM=tokens_per_program,
+        num_warps=2,
     )
     return out
 
@@ -240,6 +268,7 @@ def _dequantize_k_cache_paged_kernel(
     buf_uint8_ptr,
     page_table_ptr,
     output_stride_0,
+    num_tokens,
     BYTES_PER_PAGE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     DIM_NOPE: tl.constexpr,
@@ -249,11 +278,18 @@ def _dequantize_k_cache_paged_kernel(
     NOPE_ROPE_BYTES: tl.constexpr,
     PADDED_SCALE_PER_TOKEN: tl.constexpr,
     S_OFFSET_BYTES: tl.constexpr,
+    TOKENS_PER_PROG: tl.constexpr,
 ):
-    # One program per token: load page_table[token_id] once and emit all
-    # NUM_SCALE_TILES nope tiles + rope tail via tl.static_range.
-    token_id = tl.program_id(0).to(tl.int64)
-    loc = tl.load(page_table_ptr + token_id).to(tl.int64)
+    # TOKENS_PER_PROG tokens per program: one [T, NUM_SCALE_TILES, TILE_SIZE]
+    # fp8 load, one [T, NUM_SCALE_TILES] scale load, one [T, DIM_ROPE] bf16
+    # load. The one-token-per-program shape issued 64-element loads and left
+    # the pass at ~12% of HBM peak; the dequant itself is elementwise, so the
+    # grid shape does not change any output bit.
+    token_ids = tl.program_id(0).to(tl.int64) * TOKENS_PER_PROG + tl.arange(
+        0, TOKENS_PER_PROG
+    ).to(tl.int64)
+    tmask = token_ids < num_tokens
+    loc = tl.load(page_table_ptr + token_ids, mask=tmask, other=0).to(tl.int64)
     page_idx = loc // PAGE_SIZE
     in_page = loc % PAGE_SIZE
     page_byte_base = page_idx * BYTES_PER_PAGE
@@ -261,38 +297,51 @@ def _dequantize_k_cache_paged_kernel(
     token_scale_base = (
         page_byte_base + S_OFFSET_BYTES + in_page * PADDED_SCALE_PER_TOKEN
     )
-    out_row_base = token_id * output_stride_0
+    out_row_base = token_ids * output_stride_0
 
-    nope_offs = tl.arange(0, TILE_SIZE)
-    for tile_id in tl.static_range(NUM_SCALE_TILES):
-        fp8_off = token_data_base + tile_id * TILE_SIZE + nope_offs
-        fp8_vals = tl.load(buf_fp8_ptr + fp8_off).to(tl.float32)
-
-        scale_u8 = tl.load(buf_uint8_ptr + token_scale_base + tile_id).to(tl.int32)
-        scale_pow2 = tl.exp2((scale_u8 - 127).to(tl.float32))
-
-        out_off = out_row_base + tile_id * TILE_SIZE + nope_offs
-        tl.store(
-            output_ptr + out_off,
-            (fp8_vals * scale_pow2).to(output_ptr.dtype.element_ty),
+    # tl.arange needs a power of two; iterate the 8-padded scale row and mask
+    # the pad tile off (NUM_SCALE_TILES == 7).
+    tiles = tl.arange(0, PADDED_SCALE_PER_TOKEN)
+    inner = tl.arange(0, TILE_SIZE)
+    tile_mask = tmask[:, None, None] & (tiles < NUM_SCALE_TILES)[None, :, None]
+    fp8_off = (
+        token_data_base[:, None, None]
+        + tiles[None, :, None] * TILE_SIZE
+        + inner[None, None, :]
+    )
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        fp8_vals = e4m3_from_byte(
+            tl.load(buf_uint8_ptr + fp8_off, mask=tile_mask, other=0)
         )
+    else:
+        fp8_vals = tl.load(buf_fp8_ptr + fp8_off, mask=tile_mask, other=0.0).to(
+            tl.float32
+        )
+    scale_u8 = tl.load(
+        buf_uint8_ptr + token_scale_base[:, None] + tiles[None, :],
+        mask=tmask[:, None],
+        other=0,
+    ).to(tl.int32)
+    scale_pow2 = tl.exp2((scale_u8 - 127).to(tl.float32))
+    out_off = (
+        out_row_base[:, None, None]
+        + tiles[None, :, None] * TILE_SIZE
+        + inner[None, None, :]
+    )
+    tl.store(
+        output_ptr + out_off,
+        (fp8_vals * scale_pow2[:, :, None]).to(output_ptr.dtype.element_ty),
+        mask=tile_mask,
+    )
 
     rope_offs = tl.arange(0, DIM_ROPE)
-    bf16_off = (token_data_base + DIM_NOPE) // 2 + rope_offs
-    rope_data = tl.load(buf_bf16_ptr + bf16_off)
-    tl.store(output_ptr + out_row_base + DIM_NOPE + rope_offs, rope_data)
-
-
-@triton.jit
-def _ue8m0_to_fp32(scale_u8):
-    # Follows torch.float8_e8m0fnu: byte 0 is the denormal 2 ** -127, byte 255
-    # is NaN, otherwise 2 ** (byte - 127).
-    normal = (scale_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-    denormal = tl.full(scale_u8.shape, 0x00400000, tl.int32).to(
-        tl.float32, bitcast=True
+    bf16_off = (token_data_base[:, None] + DIM_NOPE) // 2 + rope_offs[None, :]
+    rope_data = tl.load(buf_bf16_ptr + bf16_off, mask=tmask[:, None], other=0.0)
+    tl.store(
+        output_ptr + out_row_base[:, None] + DIM_NOPE + rope_offs[None, :],
+        rope_data,
+        mask=tmask[:, None],
     )
-    scale = tl.where(scale_u8 == 0, denormal, normal)
-    return tl.where(scale_u8 == 255, float("nan"), scale)
 
 
 @triton.jit
@@ -326,6 +375,7 @@ def _dequantize_k_cache_paged_v41_fp8_kernel(
     buf_fp8_ptr,
     buf_uint8_ptr,
     page_table_ptr,
+    num_tokens,
     output_stride_0,
     BYTES_PER_PAGE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -336,11 +386,15 @@ def _dequantize_k_cache_paged_v41_fp8_kernel(
     SCALE_BASE: tl.constexpr,
     SCALE_STRIDE: tl.constexpr,
     IS_HIP: tl.constexpr,
+    TOKENS_PER_PROGRAM: tl.constexpr,
 ):
     # V41: 512 e4m3 values per token, then 16 ue8m0 scales (one per 32 values).
     tl.static_assert(DATA_BYTES == 512 and SCALE_BYTES == 16 and TILE_SIZE == 32)
-    token_id = tl.program_id(0).to(tl.int64)
-    loc = tl.load(page_table_ptr + token_id).to(tl.int64)
+    token_id = tl.program_id(0).to(tl.int64) * TOKENS_PER_PROGRAM + tl.arange(
+        0, TOKENS_PER_PROGRAM
+    ).to(tl.int64)
+    token_mask = token_id < num_tokens
+    loc = tl.load(page_table_ptr + token_id, mask=token_mask, other=0).to(tl.int64)
     page_idx = loc // PAGE_SIZE
     in_page = loc % PAGE_SIZE
     page_byte_base = page_idx * BYTES_PER_PAGE
@@ -348,12 +402,29 @@ def _dequantize_k_cache_paged_v41_fp8_kernel(
     token_scale_base = page_byte_base + SCALE_BASE + in_page * SCALE_STRIDE
 
     offs = tl.arange(0, DATA_BYTES)
-    vals = tl.load(buf_fp8_ptr + token_data_base + offs).to(tl.float32)
-    scale_u8 = tl.load(buf_uint8_ptr + token_scale_base + offs // TILE_SIZE)
+    mask = token_mask[:, None]
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        vals = e4m3_from_byte(
+            tl.load(
+                buf_uint8_ptr + token_data_base[:, None] + offs[None, :],
+                mask=mask,
+                other=0,
+            )
+        )
+    else:
+        vals = tl.load(
+            buf_fp8_ptr + token_data_base[:, None] + offs[None, :], mask=mask
+        ).to(tl.float32)
+    scale_u8 = tl.load(
+        buf_uint8_ptr + token_scale_base[:, None] + (offs // TILE_SIZE)[None, :],
+        mask=mask,
+        other=0,
+    )
     out = vals * _ue8m0_to_fp32(scale_u8)
     tl.store(
-        output_ptr + token_id * output_stride_0 + offs,
+        output_ptr + token_id[:, None] * output_stride_0 + offs[None, :],
         _v41_dequant_to_bf16(out, IS_HIP),
+        mask=mask,
     )
 
 
@@ -363,6 +434,7 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
     buf_fp8_ptr,
     buf_uint8_ptr,
     page_table_ptr,
+    num_tokens,
     output_stride_0,
     BYTES_PER_PAGE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -373,12 +445,16 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
     SCALE_BASE: tl.constexpr,
     SCALE_STRIDE: tl.constexpr,
     IS_HIP: tl.constexpr,
+    TOKENS_PER_PROGRAM: tl.constexpr,
 ):
     # V41_FP4: 512 e2m1 codes packed two per byte (even index in the low nibble),
     # then 32 e4m3 scales (one per 16 values).
     tl.static_assert(DATA_BYTES == 256 and SCALE_BYTES == 32 and TILE_SIZE == 16)
-    token_id = tl.program_id(0).to(tl.int64)
-    loc = tl.load(page_table_ptr + token_id).to(tl.int64)
+    token_id = tl.program_id(0).to(tl.int64) * TOKENS_PER_PROGRAM + tl.arange(
+        0, TOKENS_PER_PROGRAM
+    ).to(tl.int64)
+    token_mask = token_id < num_tokens
+    loc = tl.load(page_table_ptr + token_id, mask=token_mask, other=0).to(tl.int64)
     page_idx = loc // PAGE_SIZE
     in_page = loc % PAGE_SIZE
     page_byte_base = page_idx * BYTES_PER_PAGE
@@ -386,16 +462,24 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
     token_scale_base = page_byte_base + SCALE_BASE + in_page * SCALE_STRIDE
 
     boffs = tl.arange(0, DATA_BYTES)
-    packed = tl.load(buf_uint8_ptr + token_data_base + boffs)
-    # Byte j holds elements 2j (low nibble) and 2j + 1, both in tile (2j) // 16.
-    scale = tl.load(buf_fp8_ptr + token_scale_base + (2 * boffs) // TILE_SIZE).to(
-        tl.float32
+    mask = token_mask[:, None]
+    packed = tl.load(
+        buf_uint8_ptr + token_data_base[:, None] + boffs[None, :], mask=mask, other=0
     )
-    lo = _e2m1_code_to_fp32(packed & 0xF) * scale
-    hi = _e2m1_code_to_fp32(packed >> 4) * scale
-    out_base = output_ptr + token_id * output_stride_0
-    tl.store(out_base + 2 * boffs, _v41_dequant_to_bf16(lo, IS_HIP))
-    tl.store(out_base + 2 * boffs + 1, _v41_dequant_to_bf16(hi, IS_HIP))
+    # Byte j holds elements 2j (low nibble) and 2j + 1, both in tile (2j) // 16.
+    scale_off = token_scale_base[:, None] + ((2 * boffs) // TILE_SIZE)[None, :]
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        scale = e4m3_from_byte(tl.load(buf_uint8_ptr + scale_off, mask=mask, other=0))
+    else:
+        scale = tl.load(buf_fp8_ptr + scale_off, mask=mask).to(tl.float32)
+    lo = _v41_dequant_to_bf16(_e2m1_code_to_fp32(packed & 0xF) * scale, IS_HIP)
+    hi = _v41_dequant_to_bf16(_e2m1_code_to_fp32(packed >> 4) * scale, IS_HIP)
+    cols = tl.arange(0, 2 * DATA_BYTES)
+    tl.store(
+        output_ptr + token_id[:, None] * output_stride_0 + cols[None, :],
+        tl.interleave(lo, hi),
+        mask=mask,
+    )
 
 
 @triton.jit

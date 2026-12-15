@@ -2,8 +2,9 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn.functional as F
@@ -17,8 +18,11 @@ from sglang.multimodal_gen.configs.models.encoders.ideogram import (
     Ideogram4TextEncoderConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.ideogram import (
+    LATENT_SCALE,
+    LATENT_SHIFT,
     Ideogram4DistilledPipelineConfig,
     Ideogram4PipelineConfig,
+    Ideogram46PipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.ideogram import (
     IDEOGRAM4_PRESETS,
@@ -133,6 +137,9 @@ class DummyTokenizer:
 
 
 class FakeIdeogramTransformer(torch.nn.Module):
+    def project_llm_features(self, llm_features, indicator):
+        return llm_features
+
     def forward(self, *, x, **kwargs):
         return torch.zeros_like(x)
 
@@ -197,6 +204,138 @@ def _fake_ideogram_pipeline(transformer, unconditional_transformer):
 
 
 class TestIdeogram4(unittest.TestCase):
+    def test_loaded_rope_matches_checkpoint_precision_at_image_positions(self):
+        position_ids = torch.tensor([[[65536, 65537, 65538]]])
+        for config, dtype in (
+            (Ideogram4DiTConfig(), torch.bfloat16),
+            (Ideogram4DistilledDiTConfig(), torch.float32),
+        ):
+            cfg = config.arch_config
+            cfg.num_layers = 0
+            with torch.device("meta"):
+                model = Ideogram4Transformer2DModel(config, {})
+            model.embed_image_indicator = torch.nn.Embedding(2, 1, dtype=torch.bfloat16)
+            reference = Qwen3VLTextRotaryEmbedding(
+                cfg.attention_head_dim, cfg.rope_theta, cfg.mrope_section
+            )
+            original = reference.inv_freq
+            reference = reference.to(dtype)
+            x = torch.empty((), dtype=torch.bfloat16)
+            expected = reference(x, position_ids)
+            for device in ("meta", "cpu"):
+                with self.subTest(config=type(config).__name__, buffer=device):
+                    model.rotary_emb.inv_freq = original.to(device)
+                    model.post_load_weights()
+                    self.assertEqual(model.rotary_emb.inv_freq.dtype, dtype)
+                    self.assertNotIn("inv_freq", model.rotary_emb.state_dict())
+                    actual = model.rotary_emb(x, position_ids)
+                    for result, target in zip(actual, expected):
+                        torch.testing.assert_close(result, target, rtol=0, atol=0)
+
+    def test_ideogram46_checkpoint_resolution_and_precision(self):
+        from sglang.multimodal_gen.configs.sample.ideogram import (
+            Ideogram46SamplingParams,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, "model_index.json"), "w") as fp:
+                json.dump(
+                    {
+                        "_class_name": "Ideogram46Pipeline",
+                        "_diffusers_version": "0.40.0.dev0",
+                    },
+                    fp,
+                )
+            for subfolder in (
+                "transformer",
+                "vae",
+                "tokenizer",
+                "text_encoder",
+                "scheduler",
+            ):
+                os.mkdir(os.path.join(directory, subfolder))
+            info = get_model_info(directory, backend="sglang")
+            self.assertEqual(info.pipeline_cls.__name__, "Ideogram46Pipeline")
+            self.assertIs(info.sampling_param_cls, Ideogram46SamplingParams)
+            self.assertIs(info.pipeline_config_cls, Ideogram46PipelineConfig)
+        for metadata, expected in [
+            ({}, (False, False)),
+            ({"ideogram_fp8_weight_only": True}, (True, False)),
+            (
+                {
+                    "quantization_config": {
+                        "quant_method": "bitsandbytes",
+                        "load_in_4bit": True,
+                    }
+                },
+                (False, True),
+            ),
+        ]:
+            encoder = Ideogram46PipelineConfig().text_encoder_configs[0]
+            encoder.update_model_arch(metadata)
+            encoder.post_diffusers_config_update()
+            arch = encoder.arch_config
+            self.assertEqual(
+                (arch.ideogram_fp8_weight_only, arch.ideogram_bnb_4bit_weight_only),
+                expected,
+            )
+        params = Ideogram46SamplingParams()
+        self.assertEqual((params.num_inference_steps, params.guidance_scale), (12, 1.0))
+        with self.assertRaises(ValueError):
+            Ideogram46SamplingParams(preset="V4_DEFAULT_20")
+        with self.assertRaises(ValueError):
+            Ideogram4SamplingParams(preset="V4_6_TURBO_12")
+
+    def test_ideogram46_reference_grid_and_resolution(self):
+        from PIL import Image
+
+        cfg = Ideogram46PipelineConfig()
+        image = Image.new("RGB", (1000, 750))
+        self.assertEqual(cfg.reference_size(image), (992, 736))
+        cfg.validate_canvas(4096, 4096)
+        cfg.validate_canvas(6144, 1024)
+        for size in [(4096, 4112), (256, 1552), (257, 256)]:
+            with self.assertRaises(ValueError):
+                cfg.validate_canvas(*size)
+
+    def test_ideogram46_compact_conditioning_preserves_reference_order(self):
+        from sglang.multimodal_gen.runtime.models.dits.ideogram import (
+            Ideogram46Transformer2DModel,
+        )
+
+        model = Ideogram46Transformer2DModel.__new__(Ideogram46Transformer2DModel)
+        torch.nn.Module.__init__(model)
+        model.embed_image_indicator = torch.nn.Embedding(2, 2)
+        model.llm_cond_proj = model.llm_cond_norm = model.ref_latent_proj = (
+            torch.nn.Identity()
+        )
+        tokens = torch.tensor([[[11.0, 12.0], [21.0, 22.0]]])
+        refs = torch.tensor([[[31.0, 32.0], [41.0, 42.0]]])
+        indicator = torch.tensor([[0, 3, 5, 5, 2, 2]])
+        cond = model.project_conditioning(tokens, indicator, refs)
+        torch.testing.assert_close(cond[:, 1], tokens[:, 1])
+        torch.testing.assert_close(cond[:, 2:4], refs)
+        self.assertEqual(torch.count_nonzero(cond[:, [0, 4, 5]]).item(), 0)
+        flipped = model.project_conditioning(tokens, indicator, refs.flip(1))
+        torch.testing.assert_close(flipped[:, 2:4], refs.flip(1))
+
+    def test_ideogram46_pixel_rounding_and_snapback(self):
+        from PIL import Image
+
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ideogram import (
+            Ideogram46DecodingStage,
+        )
+
+        decoded = torch.linspace(-1.5, 1.5, 1000).to(torch.bfloat16)
+        pixels = (Ideogram46DecodingStage._normalize_pixels(decoded) * 255).round()
+        torch.testing.assert_close(
+            pixels, ((decoded.float().clamp(-1, 1) + 1) * 127.5).round()
+        )
+        reference = Image.new("RGB", (256, 256), (30, 60, 80))
+        minor = Image.new("RGB", reference.size, (32, 62, 78))
+        restored = Ideogram46DecodingStage._snapback(minor, reference)
+        self.assertEqual(restored.tobytes(), reference.tobytes())
+
     def test_lossless_norm_postprocess_preserves_cpu_reference(self):
         norm = Ideogram4RMSNorm(16, eps=1e-5)
         x = torch.randn(1, 7, 16)
@@ -793,7 +932,11 @@ class TestIdeogram4(unittest.TestCase):
         config = Ideogram4DiTConfig()
         self.assertEqual(
             Ideogram4Transformer2DModel._supported_attention_backends,
-            {AttentionBackendEnum.FA, AttentionBackendEnum.TORCH_SDPA},
+            {
+                AttentionBackendEnum.FA,
+                AttentionBackendEnum.TORCH_SDPA,
+                AttentionBackendEnum.AMX_ATTN,
+            },
         )
         prev_args = server_args_module._global_server_args
         try:
@@ -1570,6 +1713,7 @@ class TestIdeogram4(unittest.TestCase):
                     ),
                     "ideogram4_neg_attn_mask_meta": None,
                     "ideogram4_neg_llm_features": torch.zeros(1, 2, 8, device=device),
+                    "ideogram4_llm_cond": {},
                 },
             )
             step = DenoisingStepState(
@@ -1582,7 +1726,7 @@ class TestIdeogram4(unittest.TestCase):
                 attn_metadata=None,
             )
 
-            def fake_run(current_model, call_kwargs):
+            def fake_run(current_model, call_kwargs, *_):
                 if current_model is transformer:
                     out = torch.zeros(1, 5, 128, device=device)
                     out[:, 1:3] = 4.0
@@ -1659,6 +1803,186 @@ class TestIdeogram4(unittest.TestCase):
                 stage._build_inputs(["11"], 128, 256, args)
         finally:
             set_global_server_args(prev_args)
+
+
+class TestIdeogram4RequestSizeAlignment(unittest.TestCase):
+    @staticmethod
+    def _server_args():
+        return SimpleNamespace(
+            model_path="ideogram-ai/ideogram-4-fp8",
+            model_id=None,
+            backend="sglang",
+            performance_mode="manual",
+            pipeline_class_name=None,
+            pipeline_config=Ideogram4PipelineConfig(),
+            output_path=None,
+            comfyui_mode=False,
+            enable_cfg_parallel=False,
+            enable_breakable_cuda_graph=False,
+            enable_torch_compile=False,
+            enable_trace=False,
+            attention_backend_config={},
+            num_gpus=1,
+            warmup_steps=1,
+            warmup_num_frames=None,
+        )
+
+    def test_http_size_aligns_to_the_patch_grid(self):
+        import sglang.multimodal_gen.runtime.server_args as server_args_module
+        from sglang.multimodal_gen.configs.sample.sampling_params import (
+            SamplingParams,
+        )
+        from sglang.multimodal_gen.configs.task_type import DataType
+        from sglang.multimodal_gen.runtime.entrypoints.openai import (
+            utils as openai_utils,
+        )
+
+        cases = [
+            ({"size": "1920x1080"}, (1920, 1072)),
+            ({"size": "854x480"}, (848, 480)),
+            ({"size": "1000x1000"}, (992, 992)),
+            ({"width": 1080, "height": 1920}, (1072, 1920)),
+            ({"size": "1280x720"}, (1280, 720)),
+            ({"size": "1024x1024"}, (1024, 1024)),
+        ]
+        args = self._server_args()
+        prev_args = server_args_module._global_server_args
+        try:
+            set_global_server_args(args)
+            stage = Ideogram4TextEncodingStage(
+                text_encoder=None, tokenizer=DummyTokenizer()
+            )
+            for fields, expected in cases:
+                with self.subTest(fields=fields):
+                    with (
+                        patch.object(
+                            openai_utils, "get_global_server_args", return_value=args
+                        ),
+                        patch.object(
+                            SamplingParams,
+                            "from_pretrained",
+                            return_value=Ideogram4SamplingParams(),
+                        ),
+                    ):
+                        sampling = openai_utils.build_sampling_params(
+                            "size",
+                            prompt="11",
+                            request_data_type=DataType.IMAGE,
+                            num_frames=1,
+                            **fields,
+                        )
+                    self.assertEqual((sampling.width, sampling.height), expected)
+                    stage._build_inputs(["11"], sampling.height, sampling.width, args)
+        finally:
+            set_global_server_args(prev_args)
+
+    def test_warmup_resolution_aligns_to_the_patch_grid(self):
+        from sglang.multimodal_gen.runtime.warmup_request_builder import (
+            build_warmup_reqs,
+        )
+
+        with patch(
+            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            return_value=Ideogram4SamplingParams(),
+        ):
+            reqs = build_warmup_reqs(
+                self._server_args(),
+                warmup_resolutions=["1920x1080"],
+                warmup_input_path=None,
+                server_based_warmup=True,
+            )
+        self.assertEqual([(r.width, r.height) for r in reqs], [(1920, 1072)])
+
+
+def _tiny_ideogram_dit():
+    config = Ideogram4DistilledDiTConfig()
+    for key, value in dict(
+        adaln_dim=16,
+        attention_head_dim=16,
+        in_channels=8,
+        intermediate_size=32,
+        llm_features_dim=24,
+        mrope_section=(4, 2, 2),
+        num_attention_heads=2,
+        num_layers=2,
+    ).items():
+        setattr(config.arch_config, key, value)
+    with patch(
+        "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
+        return_value=1,
+    ):
+        model = Ideogram4Transformer2DModel(config, {})
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for param in model.parameters():
+            param.copy_(0.2 * torch.randn(param.shape, generator=generator))
+    model.post_load_weights()
+    return model.to(torch.bfloat16)
+
+
+def test_llm_conditioning_is_projected_once_per_branch(request):
+    """The masked LLM projection (a K=53248 GEMM at full size) is request-constant:
+    the stage projects it on a branch's first step and reuses it bitwise."""
+    request.getfixturevalue("single_process_model_parallel")
+    set_global_server_args(_fake_server_args())
+    model = _tiny_ideogram_dit()
+    generator = torch.Generator().manual_seed(1)
+    indicator = torch.tensor([[LLM_TOKEN_INDICATOR] * 3 + [OUTPUT_IMAGE_INDICATOR] * 4])
+    inputs = dict(
+        llm_features=torch.randn(1, 7, 24, generator=generator),
+        position_ids=torch.arange(7).view(1, 7, 1).expand(1, 7, 3),
+        segment_ids=torch.ones(1, 7, dtype=torch.long),
+        indicator=indicator,
+    )
+    steps = [
+        (torch.randn(1, 7, 8, generator=generator), torch.tensor([value]))
+        for value in (0.9, 0.5, 0.1)
+    ]
+    stage = object.__new__(Ideogram4DenoisingStage)
+    stage._maybe_get_bcg_runner = lambda current_model: None
+    cache = {}
+    with torch.no_grad(), set_forward_context(current_timestep=0, attn_metadata=None):
+        expected = [model(x=x, t=t, **inputs) for x, t in steps]
+        with patch.object(
+            model, "project_llm_features", wraps=model.project_llm_features
+        ) as project:
+            actual = [
+                stage._run_ideogram_transformer(
+                    model, dict(inputs, x=x, t=t), cache, "positive"
+                )
+                for x, t in steps
+            ]
+    assert project.call_count == 1
+    for out, reference in zip(actual, expected):
+        torch.testing.assert_close(out, reference, atol=0, rtol=0)
+
+    # BCG replays pad the raw features with the sequence, so they pass through
+    stage._maybe_get_bcg_runner = lambda current_model: object()
+    stage._bcg_run = Mock(return_value=expected[0])
+    call_kwargs = dict(inputs, x=steps[0][0], t=steps[0][1])
+    stage._run_ideogram_transformer(model, call_kwargs, {}, "positive")
+    assert stage._bcg_run.call_args.args[1] is call_kwargs
+
+
+def test_decode_reuses_uploaded_latent_constants():
+    stage = Ideogram4DecodingStage(vae=FakeIdeogramVAE())
+    stage.use_declared_component = lambda **kwargs: nullcontext(stage.vae)
+    args = _fake_server_args()
+    latents = torch.randn(1, 4, 128, generator=torch.Generator().manual_seed(0))
+    stats = []
+    for _ in range(2):
+        batch = Req(sampling_params=Ideogram4SamplingParams(prompt="x"))
+        batch.latents = latents
+        batch.extra["ideogram4"] = {"grid_h": 2, "grid_w": 2}
+        output = stage.forward(batch, args).output
+        stats.append(stage.latent_stats[(latents.dtype, get_local_torch_device())])
+    scale, shift = (torch.tensor(v) for v in (LATENT_SCALE, LATENT_SHIFT))
+    z = (latents * scale + shift).view(1, 2, 2, 2, 2, 32)
+    z = z.permute(0, 5, 1, 3, 2, 4).reshape(1, 32, 4, 4)[:, :3]
+    expected = (z.to(torch.bfloat16) / 2 + 0.5).clamp(0, 1)
+    torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
+    # the second request scales with the first request's device tensors
+    assert stats[0] is stats[1]
 
 
 if __name__ == "__main__":

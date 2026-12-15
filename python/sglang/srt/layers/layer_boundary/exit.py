@@ -25,6 +25,7 @@ from sglang.srt.distributed import GroupCoordinator
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     can_use_dp_reduce_scatter,
+    dp_gather_is_variable,
     is_dp_attention_enabled,
     is_enable_moe_cp_allgather,
 )
@@ -39,10 +40,10 @@ from sglang.srt.layers.layer_boundary.layout import (
     _sum_group,
 )
 from sglang.srt.layers.layer_boundary.ops import (
-    _dp_scatter_step,
     all_reduce_to_dp_local,
     dp_reduce_scatter,
     dp_reduce_scatterv,
+    return_to_dp_local,
     sum_output,
     to_dp_local,
 )
@@ -73,22 +74,30 @@ from sglang.srt.runtime_context import (
 )
 
 
-def _select_dp_reduce_scatter(
+def select_dp_return(
     forward_batch: ForwardBatch,
     *,
     may_reduce_scatter: bool,
+    may_reduce_scatterv: bool,
     reduce_scatterv: bool,
 ) -> Optional[Callable[[torch.Tensor, torch.Tensor, ForwardBatch], None]]:
     """The reduce-scatter that brings an FFN output gathered over attention
     DP back to this rank's tokens when the FFN leaves its sum to it (see
     OutputContract); None when the FFN reduces the output and only a scatter
-    remains. Whether the reduce-scatter is usable follows the DP group, which
-    an elastic scale-up changes, so it is read for each batch."""
-    if reduce_scatterv:
+    remains. ``reduce_scatterv`` is whether the parallel configuration allows
+    the reduce-scatterv; a batch gathered with the variable-length all-gather
+    takes it too, as that gather's inverse, when ``may_reduce_scatterv``.
+    Whether the reduce-scatter is usable follows the DP group, which an
+    elastic scale-up changes, so it is read for each batch."""
+    if reduce_scatterv or (
+        may_reduce_scatterv and dp_gather_is_variable(forward_batch)
+    ):
         return dp_reduce_scatterv
+    padding = forward_batch.dp_padding_mode
     if (
         may_reduce_scatter
-        and forward_batch.dp_padding_mode.is_max_len()
+        and padding is not None
+        and padding.is_max_len()
         and can_use_dp_reduce_scatter()
     ):
         return dp_reduce_scatter
@@ -104,13 +113,19 @@ def exit_facts(kind, plan, variant, path) -> ExitFacts:
         return ExitFacts()
     output = path.output
     scattered = variant is BatchVariant.INPUT_SCATTERED
+    cp_active = variant is not BatchVariant.ORDINARY
     tp = get_parallel().tp_size > 1
     if kind is StageKind.ATTENTION:
         return ExitFacts(
             defers_mixer_sum=output.may_defer_to_next
             and tp
             and not is_dp_attention_enabled()
-            and _sum_deferral_allowed(plan, output, scattered=scattered)
+            and _sum_deferral_allowed(
+                plan,
+                output,
+                scattered=scattered,
+                cp_active=cp_active,
+            )
         )
     sum_in_reduce_scatter = output.may_reduce_scatter and (
         path.output_move_completes_sum or (scattered and not plan.terminal)
@@ -118,7 +133,12 @@ def exit_facts(kind, plan, variant, path) -> ExitFacts:
     may_defer_sum = (
         tp
         and (not plan.terminal or output.may_defer_to_next)
-        and _sum_deferral_allowed(plan, output, scattered=scattered)
+        and _sum_deferral_allowed(
+            plan,
+            output,
+            scattered=scattered,
+            cp_active=cp_active,
+        )
         # Under attention DP the next layer must also run postprocess's
         # scatter back to this rank's tokens, and nothing more.
         and (
@@ -147,10 +167,14 @@ def exit_facts(kind, plan, variant, path) -> ExitFacts:
     )
 
 
-def _sum_deferral_allowed(plan, output, *, scattered: bool) -> bool:
+def _sum_deferral_allowed(
+    plan, output, *, scattered: bool, cp_active: bool = True
+) -> bool:
     # Under the MoE-CP all-gather the fusion path would skip complete_now
     # and its MoE-CP scatter, leaving hidden_states longer than the residual.
-    if is_enable_moe_cp_allgather() or output.group is None:
+    # Ordinary decode/verify batches hold the same rows on every CP rank.
+    # A launch configured for prefill CP must not disable their fused consumer.
+    if (cp_active and is_enable_moe_cp_allgather()) or output.group is None:
         return False
 
     # The fused residual+LN reduces over a single group. Hybrid EP+TP spans
@@ -248,9 +272,11 @@ class ExitPolicy:
         only scatter, or does not move tokens."""
         if not steps.returns_over_dp:
             return None
-        return _select_dp_reduce_scatter(
+        return select_dp_return(
             forward_batch,
             may_reduce_scatter=steps.output.may_reduce_scatter,
+            # A variable gather does not change this path's return policy.
+            may_reduce_scatterv=False,
             reduce_scatterv=steps.exit.reduce_scatterv,
         )
 
@@ -384,9 +410,7 @@ class ExitPolicy:
         if steps.output.transform is not None:
             hidden_states = steps.output.transform.apply(hidden_states)
         if steps.returns_over_dp:
-            hidden_states = to_dp_local(
-                dp_step or _dp_scatter_step, forward_batch, hidden_states
-            )
+            hidden_states = return_to_dp_local(hidden_states, forward_batch, dp_step)
         else:
             hidden_states, residual = output_move(
                 hidden_states=hidden_states,

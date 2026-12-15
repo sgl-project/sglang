@@ -13,7 +13,7 @@ from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-small")
 
 
 class DualStreamOperand:
@@ -23,6 +23,7 @@ class DualStreamOperand:
 
     def __init__(self, replicated):
         self.layer_id = 0
+        self.moe_runner_backend = MoeRunnerBackend.FLASHINFER_TRTLLM
         self._shared_expert_tp1 = replicated
         self.alt_stream = torch.cuda.Stream()
         self.num_fused_shared_experts = 0
@@ -73,11 +74,6 @@ class TestDualStreamOutputs(CustomTestCase):
                     patch.object(deepseek_v2, "_enable_pcg_dsv2_dual_stream", True),
                     patch.object(
                         deepseek_v2, "is_in_breakable_cuda_graph", return_value=True
-                    ),
-                    patch.object(
-                        deepseek_v2,
-                        "get_moe_runner_backend",
-                        return_value=MoeRunnerBackend.FLASHINFER_TRTLLM,
                     ),
                     patch.object(
                         deepseek_v2,

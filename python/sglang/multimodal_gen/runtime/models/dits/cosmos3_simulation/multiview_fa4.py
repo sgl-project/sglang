@@ -15,8 +15,8 @@ carries the id of its run; the answer for a pair is one bit at
 ``(q_run, k_run)``. The rules stay in Python, and this kernel never learns what
 a view or a frame is.
 
-Everything CuTe/CUTLASS is imported lazily: ``flash-attn-4`` is an optional
-Hopper/Blackwell-only dependency, and the multiview module must stay importable on
+Everything CuTe/CUTLASS is imported lazily: the vendored FA4 CuTe kernels are
+Hopper/Blackwell-only, and the multiview module must stay importable on
 CPU-only hosts.
 """
 
@@ -71,21 +71,8 @@ _entry: _Fa4Entry | None = None
 
 
 def _build_mask_mod(cutlass, cute, fa_utils):
-    """Multiview mask_mod over the packed run truth table.
-
-    ``aux_tensors`` are, in order:
-
-    * ``q_word_base`` ``(seqlen_q,)`` int32: ``q_run * words_per_row``.
-    * ``k_group_ids`` ``(seqlen_k,)`` int32: the key token's run id.
-    * ``allowed_words`` ``(q_runs * words_per_row,)`` int32: the truth table
-      over run pairs, bit-packed 32 keys per word.
-
-    FA4 wraps the indices modulo ``seqlen_q``/``seqlen_k`` before calling a
-    mask_mod that has aux tensors, so reads on out-of-range padded lanes stay
-    in bounds; those lanes are force-masked afterwards. That holds only while
-    the aux tensors are exactly ``seqlen_q``/``seqlen_k`` long, which
-    ``multiview_fa4_attention`` checks.
-    """
+    # FA4 wraps indices modulo seqlen_q and seqlen_k before calling a mask_mod
+    # with aux tensors, so q_word_base and k_group_ids must match padded lengths.
 
     @cute.jit
     def multiview_mask_mod(
@@ -117,25 +104,22 @@ def _build_mask_mod(cutlass, cute, fa_utils):
 
 
 def _load_fa4() -> _Fa4Entry:
-    """Import FA4 and build the mask_mod once per process.
-
-    Raises rather than falling back: ``backend='fa4'`` is an explicit request,
-    and silently running a different kernel would invalidate any comparison
-    against the Triton path.
-    """
     global _entry
     if _entry is not None:
         return _entry
     try:
         import cutlass
         import cutlass.cute as cute
-        from flash_attn.cute import flash_attn_func
-        from flash_attn.cute import utils as fa_utils
-        from flash_attn.cute.block_sparsity import BlockSparseTensorsTorch
+
+        from sglang.kernels.ops.attention.flash_attn.cute import flash_attn_func
+        from sglang.kernels.ops.attention.flash_attn.cute import utils as fa_utils
+        from sglang.kernels.ops.attention.flash_attn.cute.block_sparsity import (
+            BlockSparseTensorsTorch,
+        )
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(
-            "Cosmos3 multiview backend='fa4' requires the FlashAttention-4 CuTe "
-            "package (flash-attn-4), which needs CUDA 13 and an SM90 or SM100 GPU. "
+            "Cosmos3 multiview backend='fa4' requires the vendored FlashAttention-4 "
+            "CuTe kernels, which need CUDA 13 and an SM90 or SM100 GPU. "
             f"Import failed: {exc}"
         ) from exc
 
