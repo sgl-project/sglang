@@ -17,6 +17,12 @@ from sglang.srt.utils import (
 
 _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
+if _is_hip and _is_gfx95:
+    # Workaround for llvm/llvm-project#232016 (gfx950-invalid v_pk_fma_f32 op_sel in
+    # this kernel); drop once ROCm images ship Triton >= 3.10.
+    from sglang.kernels.jit.utils import gfx950_pk_f32_opsel
+
+    gfx950_pk_f32_opsel.enable("fused_sigmoid_gating_delta_rule_update_kernel")
 # The narrow-tile PTX add below has no AMDGCN form and is CUDA-only;
 # other backends (e.g. Ascend NPU) must keep the generic add.
 _PTX_NARROW_KDA_ADD = tl.constexpr(is_cuda() and not _is_hip)
