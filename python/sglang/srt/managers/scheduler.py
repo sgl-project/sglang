@@ -1404,6 +1404,12 @@ class Scheduler(
                 "S17 SPF_PREPASS on (mode %s): SPF matching runs during the decode result wait",
                 s17_prepass,
             )
+        # SGLANG_S17_PLAN_STAT=1: ns per stage of prefill batch formation (priority, setup,
+        # re-match, add, rest of admission, build, load, extend), logged every 500 batches.
+        self._s17_plan_stat = os.environ.get("SGLANG_S17_PLAN_STAT", "0") == "1"
+        self._s17_plan_ns = [0] * 8
+        self._s17_plan_batches = self._s17_plan_reqs = self._s17_plan_seen = 0
+        self._s17_plan_tries = 0
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
@@ -1461,6 +1467,26 @@ class Scheduler(
 
         self._prefill_decode_interval_remaining -= 1
         return True
+
+    def _s17_plan_mark(self, stage: int, since: int) -> int:
+        now = time.perf_counter_ns()
+        self._s17_plan_ns[stage] += now - since
+        return now
+
+    def _s17_plan_done(self, since: int, num_reqs: int) -> None:
+        self._s17_plan_mark(stage=7, since=since)
+        self._s17_plan_batches += 1
+        self._s17_plan_reqs += num_reqs
+        if self._s17_plan_batches % 500 == 0:
+            logger.info(
+                "S17 PLAN: batches=%d tries=%d reqs=%d considered=%d ms priority=%d setup=%d rematch=%d"
+                " add=%d admit_rest=%d build=%d load=%d extend=%d",
+                self._s17_plan_batches,
+                self._s17_plan_tries,
+                self._s17_plan_reqs,
+                self._s17_plan_seen,
+                *(ns // 1_000_000 for ns in self._s17_plan_ns),
+            )
 
     def _s17_maybe_spf_prepass(self, batch: ScheduleBatch) -> None:
         """Match the waiting queue for shortest-prefill-first while the host waits on the
@@ -4388,6 +4414,7 @@ class Scheduler(
             return None, running_batch
 
         # Get priority queue
+        s17_t = time.perf_counter_ns() if self._s17_plan_stat else 0
         self.policy.calc_priority(
             self.waiting_queue,
             running_batch,
@@ -4398,6 +4425,9 @@ class Scheduler(
                 else []
             ),
         )
+        if s17_t:
+            s17_t = self._s17_plan_mark(stage=0, since=s17_t)
+            self._s17_plan_tries += 1
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -4467,6 +4497,9 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        s17_rematch = s17_add = 0
+        if s17_t:
+            s17_t = self._s17_plan_mark(stage=1, since=s17_t)
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
@@ -4524,7 +4557,12 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
+            if s17_t:
+                s17_a = time.perf_counter_ns()
             req.init_next_round_input(self.tree_cache)
+            if s17_t:
+                s17_rematch += time.perf_counter_ns() - s17_a
+                self._s17_plan_seen += 1
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
@@ -4534,11 +4572,15 @@ class Scheduler(
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     continue
+            if s17_t:
+                s17_a = time.perf_counter_ns()
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+            if s17_t:
+                s17_add += time.perf_counter_ns() - s17_a
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -4567,6 +4609,12 @@ class Scheduler(
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
+        if s17_t:
+            s17_now = time.perf_counter_ns()
+            self._s17_plan_ns[2] += s17_rematch
+            self._s17_plan_ns[3] += s17_add
+            self._s17_plan_ns[4] += s17_now - s17_t - s17_rematch - s17_add
+            s17_t = s17_now
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -4609,6 +4657,9 @@ class Scheduler(
             chunked_req=self.chunked_req,
         )
 
+        if s17_t:
+            s17_t = self._s17_plan_mark(stage=5, since=s17_t)
+
         new_batch.contains_last_prefill_chunk = (
             self.chunked_req is None or len(can_run_list) != 1
         )
@@ -4619,8 +4670,12 @@ class Scheduler(
             new_batch.hicache_consumer_index = (
                 self.tree_cache.ready_to_load_host_cache()
             )
+        if s17_t:
+            s17_t = self._s17_plan_mark(stage=6, since=s17_t)
 
         new_batch.prepare_for_extend()
+        if s17_t:
+            self._s17_plan_done(since=s17_t, num_reqs=len(can_run_list))
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
