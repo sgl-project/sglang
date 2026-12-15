@@ -1166,12 +1166,22 @@ class ExecOffload(msgspec.Struct):
         str,
         Arg(
             help="Role of this server for --ple-offload-backend shared. 'auto': "
-            "whoever takes the node's lock first creates the table. 'creator' / "
-            "'attacher': fixed, for servers started together with different host "
-            "memory budgets (required with SGLANG_PLE_COMPRESS).",
+            "whoever takes the node's lock first creates the table; with "
+            "SGLANG_PLE_COMPRESS, the server on the node's GPU 0 creates it. "
+            "'creator' / 'attacher': fixed.",
             choices=["auto", "creator", "attacher"],
         ),
     ] = "auto"
+    ple_offload_shared_creator_hicache_size: A[
+        Optional[int],
+        "--hicache-size for the server that creates the shared PLE table (it "
+        "holds the table, the attachers do not). Defaults to --hicache-size.",
+    ] = None
+    ple_offload_shared_creator_hicache_mamba_size_gb: A[
+        Optional[float],
+        "--hicache-mamba-size-gb for the server that creates the shared PLE "
+        "table. Defaults to --hicache-mamba-size-gb.",
+    ] = None
     engram_config: A[
         Optional[Dict[str, Any]],
         Arg(

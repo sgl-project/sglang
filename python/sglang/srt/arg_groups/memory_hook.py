@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 from typing import Any
 
 from sglang.srt.arg_groups.overrides import (
@@ -47,6 +48,26 @@ def handle_offload_compatibility(server_args: Any) -> None:
             "--ple-offload-backend shared requires --ple-offload-embedding: "
             "the shared table is the offloaded table."
         )
+    if cfg.ple_offload_backend != "shared":
+        return
+    role = cfg.ple_offload_shared_role
+    compress = os.environ.get("SGLANG_PLE_COMPRESS", "0").strip().lower()
+    if role == "auto" and compress in ("1", "true", "yes", "on"):
+        # The compressed table needs a fixed role: the server on the node's GPU 0 creates it.
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        gpu = visible.split(",")[cfg.base_gpu_id] if visible else str(cfg.base_gpu_id)
+        role = "creator" if gpu.strip() == "0" else "attacher"
+        declare_resolution(
+            server_args, "handle_offload_compatibility", ple_offload_shared_role=role
+        )
+    if role == "creator":
+        sizes = {
+            "hicache_size": cfg.ple_offload_shared_creator_hicache_size,
+            "hicache_mamba_size_gb": cfg.ple_offload_shared_creator_hicache_mamba_size_gb,
+        }
+        sizes = {k: v for k, v in sizes.items() if v is not None}
+        if sizes:
+            declare_resolution(server_args, "handle_offload_compatibility", **sizes)
 
 
 def handle_gpu_memory_settings(server_args: Any):
