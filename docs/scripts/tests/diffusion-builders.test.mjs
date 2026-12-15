@@ -34,7 +34,7 @@ const migrated = [...configs.values()].filter((config) =>
 );
 
 test("every diffusion model uses one shared builder before model capabilities", () => {
-  const models = pages.filter((path) => readFileSync(path, "utf8").includes("<DiffusionModelTags"));
+  const models = pages.filter((path) => readFileSync(path, "utf8").includes("## 1. Quick start"));
   assert.ok(models.length >= 29);
   for (const page of models) {
     const content = readFileSync(page, "utf8");
@@ -645,7 +645,7 @@ test("structured prompts and realtime protocols remain model-specific", () => {
 
 test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating, and quoted paths", async () => {
   const page = readFileSync(join(docs, "cookbook/diffusion/GensPI/Motubrain-2.0.mdx"), "utf8")
-  assert.match(page, /<DiffusionModelTags\s+tags=\{\[/)
+  assert.match(page, /href="\/cookbook\/browse\/by-modality\?tag=wam">WAM</)
   assert.ok(page.indexOf("## 1. Quick start") < page.indexOf("<Deployment config={config} />"))
   assert.ok(page.indexOf("<Deployment config={config} />") < page.indexOf("## 2. Model capabilities"))
   const src = readFileSync(join(docs, "src/snippets/configs/GensPI/motubrain2.jsx"), "utf8")
