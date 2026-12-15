@@ -30,7 +30,12 @@ from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import LoRABatchInfo
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import LoRABatchLayout, get_forward, get_parallel
+from sglang.srt.runtime_context import (
+    LoRABatchLayout,
+    get_context,
+    get_forward,
+    get_parallel,
+)
 from sglang.test.boundary_fixtures import prepare_input, stub_plan, stub_stage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import COMMUNICATOR_MODULES
@@ -203,6 +208,62 @@ def test_all_base_batch_clears_stale_routing_before_graph_metadata():
 
     assert backend.batch_info is None
     assert not backend.prepare_called
+
+
+def _base_model(inputs_whole):
+    """A base model that declares, or not (None), whether its LoRA inputs stay
+    whole under attention TP."""
+    model = torch.nn.Linear(2, 2)
+    if inputs_whole is not None:
+        model.lora_inputs_whole_under_attn_tp = lambda: inputs_whole
+    return model
+
+
+def _make_manager(*, base_model, attention_widths):
+    with (
+        get_context().override_server_args(
+            tp_size=4, attn_dp_size=2, enable_lora_overlap_loading=False
+        ) as args,
+        get_parallel().override(
+            tp_size=4, attn_dp_size=2, moe_tp_size=4, **attention_widths
+        ),
+    ):
+        return LoRAManager(
+            base_model=base_model,
+            base_hf_config=SimpleNamespace(),
+            max_loras_per_batch=2,
+            load_config=None,
+            dtype=torch.float32,
+            server_args=args,
+            lora_backend="triton",
+        )
+
+
+@pytest.mark.parametrize(
+    "attention_widths, inputs_whole",
+    [
+        ({"attn_tp_size": 2, "attn_cp_size": 1}, None),
+        ({"attn_tp_size": 2, "attn_cp_size": 1}, False),
+        ({"attn_tp_size": 1, "attn_cp_size": 2}, True),
+    ],
+    ids=["attn-tp", "attn-tp-inputs-split", "attn-cp"],
+)
+def test_manager_rejects_dp_attention_with_multi_rank_attention_groups(
+    attention_widths, inputs_whole
+):
+    with pytest.raises(ValueError, match="requires --attn-dp-size equal to --tp-size"):
+        _make_manager(
+            base_model=_base_model(inputs_whole), attention_widths=attention_widths
+        )
+
+
+def test_manager_accepts_attention_tp_when_lora_inputs_stay_whole(monkeypatch):
+    monkeypatch.setattr(LoRAManager, "init_state", lambda self, **kwargs: None)
+    manager = _make_manager(
+        base_model=_base_model(True),
+        attention_widths={"attn_tp_size": 2, "attn_cp_size": 1},
+    )
+    assert manager.attn_dp_enabled and manager.attn_tp_size == 2
 
 
 @pytest.mark.parametrize("gathered_over_dp", [True, False])
