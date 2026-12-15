@@ -17,10 +17,7 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.cuda is None
     or not supports_early_pdl_mhc_post(),
-    reason=(
-        "Early-PDL mHC post-combine-norm requires SM100, SM103, "
-        "or SM107 with CUDA 13.4+"
-    ),
+    reason="Early-PDL mHC post-combine-norm requires SM100 or SM103",
 )
 
 HIDDEN = 5120
