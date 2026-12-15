@@ -313,6 +313,29 @@ class TestIsPreemptible(CustomTestCase):
         r.preempt_resume_output_len = 0
         self.assertFalse(is_preemptible(r, **kw))
 
+    def test_decode_preemption_requires_cacheable_output_kv(self):
+        """A released decode must be able to reuse its output KV on resume."""
+        for skip_insert, reasoning_tokens, strip_thinking, eligible in (
+            (True, 0, False, False),
+            (False, 4, True, False),
+            (False, 4, False, True),
+            (False, 0, True, True),
+        ):
+            with (
+                self.subTest(
+                    skip_insert=skip_insert,
+                    reasoning_tokens=reasoning_tokens,
+                    strip_thinking=strip_thinking,
+                ),
+                get_context().override_server_args(strip_thinking_cache=strip_thinking),
+            ):
+                req = _running("r", input_len=PAGE, output_len=8)
+                req.skip_radix_cache_insert = skip_insert
+                req.reasoning_tokens = reasoning_tokens
+                self.assertEqual(
+                    is_preemptible(req, quantum_tokens=4, max_per_req=2), eligible
+                )
+
     def test_streaming_session_turn_is_not_preemptible(self):
         kw = dict(quantum_tokens=512, max_per_req=2)
         for streaming in (False, True):
