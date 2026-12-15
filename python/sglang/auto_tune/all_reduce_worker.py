@@ -1123,7 +1123,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--reduce-backend",
         required=True,
-        help="Full class name of the communicator to time, as the scan names it.",
+        help="The communicator to time, as the scan names it: a full class name, or <class name>@<regime> for a "
+        "class that competes at two regimes.",
     )
     parser.add_argument(
         "--mode",
@@ -1155,11 +1156,14 @@ def main(argv: Optional[List[str]] = None) -> None:
             "--reduce-backend <class name> ..."
         )
     # The openers read a class's attributes the way the scanned source declares them, so the source the scan read has
-    # to be the source this process imports. Before anything is timed, because the timings would mean nothing.
+    # to be the source this process imports. Before anything is timed, because the timings would mean nothing. A tree
+    # the run did not name was not scanned, so it brings no class to check.
     for package, scanned_dir in (
         ("aiter", args.aiter_dir),
         ("sglang", args.sglang_dir),
     ):
+        if scanned_dir is None:
+            continue
         mismatch = unscanned_source(package, scanned_dir)
         if mismatch:
             sys.exit(f"the results cannot be guaranteed correct: {mismatch}")
