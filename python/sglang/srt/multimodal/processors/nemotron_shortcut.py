@@ -11,22 +11,121 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Multimodal processor for Nemotron Shortcut: the checkpoint's processor
-expands each image into rows of image tokens for the Pixtral tower."""
+expands each image into rows of image tokens for the Pixtral tower; a video is
+a list of timestamped frames, each embedded as an image."""
 
-from typing import Any, List, Union
+import bisect
+import math
+from typing import Any, Callable, List, Sequence, Tuple, Union
 
-from sglang.srt.managers.req_types import MultimodalProcessorOutput
+import cv2
+import msgspec
+import numpy as np
+import torch
+
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+)
 from sglang.srt.models.nemotron_shortcut import Nemotron4ForConditionalGeneration
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
 from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
 
+# Training video geometry: a square of 1024 patches (32 x 32, 448 px at patch 14),
+# the aspect ratio not kept.
+_VIDEO_TARGET_NUM_PATCHES = 1024
+
+
+class VideoSampling(msgspec.Struct, frozen=True):
+    """The training frame rule; override with --mm-process-config '{"video": {...}}'."""
+
+    max_frames: int = 64
+    sampling_fps: float = 2.0
+    min_frames: int = 8
+
+
+def sample_training_frames(
+    *, num_frames: int, fps: float, sampling: VideoSampling
+) -> Tuple[List[int], List[float]]:
+    """Source frame index and time in seconds of each sampled frame (temporal patch 1).
+
+    The checkpoint's `sample_video_frames`: the times are float32, as in training,
+    so the two-decimal labels match. An index can repeat.
+    """
+    if num_frames < 1:
+        raise ValueError("A video needs at least one frame.")
+    if not fps > 0:
+        raise ValueError(f"Frame sampling needs a known video fps, got {fps!r}.")
+    duration = num_frames / fps
+    if num_frames < sampling.min_frames:
+        count = min(num_frames, sampling.max_frames)
+    else:
+        count = min(
+            max(int(sampling.sampling_fps * duration), sampling.min_frames),
+            sampling.max_frames,
+        )
+    step = float(duration - 1) / count
+    times = (step * (torch.arange(count, dtype=torch.float32) + 0.5)).tolist()
+    indices = [min(max(math.floor(t * fps), 0), num_frames - 1) for t in times]
+    return indices, times
+
+
+def video_frame_pixels(
+    frame: np.ndarray, *, side: int, rescale_factor: float, mean, std
+) -> torch.Tensor:
+    """One HWC uint8 RGB frame to normalized CHW float32 at side x side.
+
+    Same numerics as the image processor: rescale in float32, then INTER_AREA.
+    """
+    pixels = frame.astype(np.float32) / np.float32(1.0 / rescale_factor)
+    if pixels.shape[:2] != (side, side):
+        pixels = cv2.resize(pixels, (side, side), interpolation=cv2.INTER_AREA)
+    pixels = torch.from_numpy(np.ascontiguousarray(pixels)).permute(2, 0, 1)
+    mean = torch.tensor(mean, dtype=torch.float32)[:, None, None]
+    std = torch.tensor(std, dtype=torch.float32)[:, None, None]
+    return (pixels - mean) / std
+
+
+def video_prompt_ids(
+    *,
+    encode: Callable[[str], List[int]],
+    times: Sequence[float],
+    grid_rows: int,
+    grid_cols: int,
+    image_token_id: int,
+    break_token_id: int,
+    end_token_id: int,
+) -> Tuple[List[int], List[Tuple[int, int]]]:
+    """Token ids of one video and the inclusive span of each row of image tokens.
+
+    The checkpoint's `get_video_prompt` at temporal patch 1. The text between
+    frames is encoded segment by segment, as training does around its media marker.
+    """
+    grid = ([image_token_id] * grid_cols + [break_token_id]) * grid_rows
+    grid[-1] = end_token_id
+    ids, rows = [], []
+    for index, time in enumerate(times):
+        head = "This is a video:\n" if index == 0 else "\n"
+        ids += encode(f"{head}Frame {index + 1} sampled at {float(time):.2f} seconds: ")
+        start = len(ids)
+        rows += [
+            (start + r * (grid_cols + 1), start + r * (grid_cols + 1) + grid_cols - 1)
+            for r in range(grid_rows)
+        ]
+        ids += grid
+    ids += encode("\n")
+    return ids, rows
+
 
 class NemotronShortcutMMProcessor(PixtralProcessor):
     models = [Nemotron4ForConditionalGeneration]
     gpu_image_decode = False
+    # Frames are resized with cv2 on the CPU, as in training.
+    gpu_video_decode = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         # Pixtral's __init__ registers a <pad> special token; this tokenizer
@@ -38,9 +137,28 @@ class NemotronShortcutMMProcessor(PixtralProcessor):
         self.image_token = _processor.image_token
         self._merged_patch = _processor.patch_size * _processor.spatial_merge_size
         self._longest_edge = _processor.image_processor.size.longest_edge
+        tokenizer = _processor.tokenizer
+        self.video_token = "<nemo:video>"
+        self.VIDEO_TOKEN_ID = tokenizer.convert_tokens_to_ids(self.video_token)
+        self._img_break_id = tokenizer.convert_tokens_to_ids(
+            _processor.image_break_token
+        )
+        self._img_end_id = tokenizer.convert_tokens_to_ids(_processor.image_end_token)
+        if hf_config.video_temporal_patch_size != 1:
+            raise NotImplementedError(
+                "Nemotron Shortcut video needs video_temporal_patch_size 1, got "
+                f"{hf_config.video_temporal_patch_size}"
+            )
+        side_patches = math.isqrt(_VIDEO_TARGET_NUM_PATCHES)
+        side_patches -= side_patches % _processor.spatial_merge_size
+        self._video_side = side_patches * _processor.patch_size
+        self._video_grid = side_patches // _processor.spatial_merge_size
+        self._video_sampling = msgspec.convert(self.video_config, VideoSampling)
         self.mm_tokens = MultimodalSpecialTokens(
             image_token=self.image_token,
             image_token_id=self.IM_TOKEN_ID,
+            video_token=self.video_token,
+            video_token_id=self.VIDEO_TOKEN_ID,
         ).build(_processor)
 
     async def process_mm_data_async(
@@ -55,18 +173,113 @@ class NemotronShortcutMMProcessor(PixtralProcessor):
             prompt=input_text,
             multimodal_tokens=self.mm_tokens,
             image_data=image_data,
+            video_data=request_obj.video_data,
             return_text=True,
             # The image processor composites transparency onto white.
             discard_alpha_channel=False,
         )
+        # The checkpoint's processor knows only images: each <nemo:video> stays
+        # one token, which _splice_videos expands into timestamped frames.
+        videos, mm_data.videos = mm_data.videos, []
         mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
             mm_data, self.mm_tokens
         )
+        input_ids = input_ids.tolist()
+        if videos:
+            if self.mm_processor_executor is None:
+                input_ids = self._splice_videos(input_ids, videos, mm_items)
+            else:
+                input_ids = await self.mm_processor_executor.run(
+                    self._splice_videos, input_ids, videos, mm_items
+                )
         return MultimodalProcessorOutput(
             mm_items=mm_items,
-            input_ids=input_ids.tolist(),
+            input_ids=input_ids,
             im_token_id=self.IM_TOKEN_ID,
+            # Frames fill image-token positions, as images do.
+            video_token_id=self.IM_TOKEN_ID,
         )
+
+    def _splice_videos(
+        self,
+        input_ids: List[int],
+        videos: List[Any],
+        mm_items: List[MultimodalDataItem],
+        processor=None,
+    ) -> List[int]:
+        """Replace each <nemo:video> id by its frames; appends one VIDEO item per video."""
+        positions = [i for i, t in enumerate(input_ids) if t == self.VIDEO_TOKEN_ID]
+        if len(positions) != len(videos):
+            raise ValueError(
+                f"Prompt has {len(positions)} {self.video_token} tokens for "
+                f"{len(videos)} videos"
+            )
+        tokenizer = (processor or self._processor).tokenizer
+        out: List[int] = []
+        growth: List[int] = []
+        cursor = 0
+        for pos, video in zip(positions, videos):
+            out += input_ids[cursor:pos]
+            ids, rows, pixels = self._video_frames(video, tokenizer=tokenizer)
+            mm_items.append(
+                MultimodalDataItem(
+                    modality=Modality.VIDEO,
+                    feature=pixels,
+                    offsets=[(len(out) + s, len(out) + e) for s, e in rows],
+                    model_specific_data={
+                        "image_sizes": [(self._video_side, self._video_side)]
+                        * pixels.shape[0]
+                    },
+                )
+            )
+            out += ids
+            growth.append(len(out) - pos - 1)
+            cursor = pos + 1
+        out += input_ids[cursor:]
+
+        def moved(index: int) -> int:
+            before = bisect.bisect_left(positions, index)
+            return index + (growth[before - 1] if before else 0)
+
+        for item in mm_items:
+            if item.modality == Modality.IMAGE:
+                item.offsets = [(moved(s), moved(e)) for s, e in item.offsets]
+        return out
+
+    def _video_frames(
+        self, video: Any, *, tokenizer
+    ) -> Tuple[List[int], List[Tuple[int, int]], torch.Tensor]:
+        """Prompt ids, image-token row spans and [frames, 3, side, side] pixels."""
+        indices, times = sample_training_frames(
+            num_frames=len(video), fps=video.avg_fps, sampling=self._video_sampling
+        )
+        unique = sorted(set(indices))
+        decoded = video.get_frames_at(unique)
+        frame_of = {index: decoded[k] for k, index in enumerate(unique)}
+        image_processor = self._processor.image_processor
+        pixels = torch.stack(
+            [
+                video_frame_pixels(
+                    frame_of[index],
+                    side=self._video_side,
+                    rescale_factor=image_processor.rescale_factor,
+                    mean=image_processor.image_mean,
+                    std=image_processor.image_std,
+                )
+                for index in indices
+            ]
+        )
+        ids, rows = video_prompt_ids(
+            encode=lambda text: tokenizer.encode(text, add_special_tokens=False),
+            times=times,
+            grid_rows=self._video_grid,
+            grid_cols=self._video_grid,
+            image_token_id=self.IM_TOKEN_ID,
+            break_token_id=self._img_break_id,
+            end_token_id=self._img_end_id,
+        )
+        # The tower casts to its weight dtype; bf16 halves the transport.
+        return ids, rows, pixels.to(torch.bfloat16)
 
     def _get_image_nrows(self, images: List[Any]) -> List[int]:
         """Rows of image tokens per image: one contiguous run per row."""

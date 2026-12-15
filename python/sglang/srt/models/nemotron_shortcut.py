@@ -868,6 +868,10 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
             items=items,
         )
 
+    def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        # Temporal patch 1: every frame is embedded as an image.
+        return self.get_image_feature(items)
+
     @torch.no_grad()
     def forward(
         self,
