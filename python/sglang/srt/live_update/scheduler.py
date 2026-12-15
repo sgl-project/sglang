@@ -40,7 +40,8 @@ class RankScheduler(Protocol):
         """Release every captured decode, prefill, and metadata-glue CUDA graph."""
 
     def capture_model_signature(self) -> bytes:
-        """Snapshot ``self.model`` parameters, buffers, and module attributes.
+        """Snapshot parameters, buffers, and module attributes across all active
+        model runners (including target and draft runners).
 
         Reuses ``srt/weight_cache``'s ``nn.Module`` traversal to record
         weight/buffer storage pointers (e.g. RoPE ``cos_sin_cache``) and
@@ -48,8 +49,9 @@ class RankScheduler(Protocol):
         """
 
     def verify_model_signature(self, baseline: bytes) -> None:
-        """Raise ``WeightCorruptedError`` if shared weight pointers moved, or
-        ``RuntimeError`` if model buffers or lazy module attributes drifted."""
+        """Raise ``WeightCorruptedError`` if shared weight pointers moved on any
+        active model runner, or ``RuntimeError`` if buffers or lazy module
+        attributes drifted."""
 
     def request_event_loop_reentry(self) -> None:
         """Leave the event loop after this step and enter it again."""
