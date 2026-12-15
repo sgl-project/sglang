@@ -35,6 +35,7 @@ def _wrapper() -> NemotronShortcutModel:
     text = torch.nn.Module()
     text.config = SimpleNamespace(layer_types=list(LAYER_TYPES))
     text.layers = torch.nn.ModuleList([torch.nn.Identity() for _ in LAYER_TYPES])
+    text.embed_tokens = torch.nn.Identity()
     text.forward = MagicMock(return_value="hidden")
     wrapper.language_model = text
     return wrapper
@@ -44,14 +45,15 @@ class TestPrefillGraphAdapter(CustomTestCase):
     def test_layers_hidden_unless_breakable_backend(self):
         wrapper = _wrapper()
         with patch(f"{_MODEL}._prefill_graph_enabled", return_value=False):
-            self.assertFalse(hasattr(wrapper, "layers"))
+            with self.assertRaises(AttributeError):
+                wrapper.layers
         with patch(f"{_MODEL}._prefill_graph_enabled", return_value=True):
             self.assertIs(wrapper.layers, wrapper.language_model.layers)
 
     def test_capability_flag_and_dense_layers(self):
         wrapper = _wrapper()
         self.assertTrue(wrapper.supports_hybrid_prefill_graph)
-        self.assertEqual(wrapper.hybrid_prefill_graph_dense_layers, {1})
+        self.assertEqual(wrapper.hybrid_prefill_graph_dense_layers, frozenset({1}))
 
     def test_forward_delegates_to_text_stack(self):
         wrapper = _wrapper()
@@ -112,10 +114,23 @@ class TestForwardRouting(CustomTestCase):
         self.assertEqual(self._run(model, False), "eager_hidden")
         model.model.assert_not_called()
 
-    def test_multimodal_batch_keeps_the_direct_path(self):
+    def test_image_batch_goes_through_the_wrapper(self):
         model = self._model()
-        self.assertEqual(self._run(model, True, mm=True), "eager_hidden")
-        model.model.assert_not_called()
+        model.has_vision = True
+        with patch(
+            f"{_MODEL}.general_mm_embed_routine", return_value="hidden"
+        ) as routine:
+            self.assertEqual(self._run(model, True, mm=True), "hidden")
+        kwargs = routine.call_args.kwargs
+        self.assertIs(kwargs["language_model"], model.model)
+        self.assertIn("positions", kwargs)
+        model.model.language_model.assert_not_called()
+
+    def test_wrapper_exposes_input_embeddings(self):
+        wrapper = _wrapper()
+        self.assertIs(
+            wrapper.get_input_embeddings(), wrapper.language_model.embed_tokens
+        )
 
 
 if __name__ == "__main__":

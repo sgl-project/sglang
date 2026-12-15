@@ -797,13 +797,16 @@ class NemotronShortcutModel(nn.Module):
         return True
 
     @property
-    def hybrid_prefill_graph_dense_layers(self) -> set[int]:
+    def hybrid_prefill_graph_dense_layers(self) -> frozenset[int]:
         """Plain MLP blocks: no attention or MoE handler to hand to the graph."""
-        return {
+        return frozenset(
             i
             for i, layer_type in enumerate(self.language_model.config.layer_types)
             if layer_type == "mlp"
-        }
+        )
+
+    def get_input_embeddings(self):
+        return self.language_model.embed_tokens
 
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
         return self.language_model(input_ids, forward_batch, input_embeds)
@@ -866,14 +869,27 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        if _prefill_graph_enabled() and not forward_batch.contains_mm_inputs():
+        if _prefill_graph_enabled():
             # The prefill graph replaces self.model.forward: go through it, not
-            # language_model directly.
-            if input_embeds is None:
-                input_embeds = self.model.language_model.embed_tokens(input_ids)
-            hidden_states = self.model(
-                input_ids, positions, forward_batch, input_embeds=input_embeds
-            )
+            # language_model directly, for text and image batches alike.
+            if (
+                self.has_vision
+                and input_embeds is None
+                and forward_batch.contains_mm_inputs()
+            ):
+                hidden_states = general_mm_embed_routine(
+                    input_ids=input_ids,
+                    forward_batch=forward_batch,
+                    language_model=self.model,
+                    multimodal_model=self,
+                    positions=positions,
+                )
+            else:
+                if input_embeds is None:
+                    input_embeds = self.model.language_model.embed_tokens(input_ids)
+                hidden_states = self.model(
+                    input_ids, positions, forward_batch, input_embeds=input_embeds
+                )
         elif self.has_vision and input_embeds is None:
             hidden_states = general_mm_embed_routine(
                 input_ids=input_ids,
