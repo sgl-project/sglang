@@ -1,6 +1,6 @@
-"""gfx950 DeepSeek-V4 wqkv_a GEMM: every tuned route stays within fp32 summation error of the
-fp64 product of the operands it multiplies, its quant is aiter's, and graph replays of the
-counter-based routes are stable."""
+"""gfx950 DeepSeek-V4 attention projection GEMMs: every tuned route of wqkv_a, wo_a and wo_b
+stays within fp32 summation error of the fp64 product of the operands it multiplies, the
+quant feeding wqkv_a is aiter's, and graph replays of the counter-based routes are stable."""
 
 import unittest
 
@@ -10,7 +10,7 @@ from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 FP8 = torch.float8_e4m3fn
 
@@ -34,9 +34,16 @@ def _dequant_weight(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 
 
 def _dequant_act(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """fp8 [M, K] with an fp32 per-1x128 scale [M, K/128]."""
+    """fp8 [M, K] with a per-1x128 scale [M, K/128] (fp32 values or e8m0 exponents)."""
     m, k = q.shape
-    return (q.double().view(m, k // 128, 128) * scale.double()[..., None]).view(m, k)
+    s = scale.double() if scale.dtype == torch.float32 else scale
+    return (q.double().view(m, k // 128, 128) * s[..., None]).view(m, k)
+
+
+def _e8m0_physical_t(scale: torch.Tensor, m: int) -> torch.Tensor:
+    """aiter transpose_scale e8m0 bytes ([K/128, M] order) -> fp64 [M, K/128]."""
+    raw = scale.view(torch.uint8).reshape(-1)[: scale.numel()]
+    return torch.exp2(raw.view(-1, m).t().double() - 127)
 
 
 def _assert_close_to_product(test, out, a, b, ctx, bf16_partials=False):
@@ -129,6 +136,109 @@ class TestWqkvAGemm(CustomTestCase):
                 ref = self.m.wqkv_a_gemm(static_x, self.w_shuf, self.ws)
             torch.cuda.synchronize()
             self.assertTrue(torch.equal(out, ref), m_rows)
+
+
+@unittest.skipUnless(is_hip() and is_gfx95_supported(), "gfx950 only")
+class TestOProjGemm(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        from sglang.kernels.ops.gemm import dsv4_o_proj_gfx950 as m
+
+        cls.m = m
+        m.warmup_o_proj(
+            torch.device("cuda"), wo_a_groups=(2, 16), wo_b_ks=(2048, 16384)
+        )
+
+    def _wo_a_operands(self, groups, tokens, seed):
+        from sglang.srt.models.deepseek_common.amd.deepseek_v4_wo_a_fp8 import (
+            quant_wo_a_act_mxfp8,
+            wo_a_weight_scale_to_e8m0,
+        )
+
+        w, s = _block_fp8_weight(groups * 1024, 4096, seed=seed)
+        w_deq = _dequant_weight(w, s).view(groups, 1024, 4096)
+        wq, e = wo_a_weight_scale_to_e8m0(w, s, groups, 1024)
+        g = torch.Generator(device="cuda").manual_seed(seed + 1)
+        o = torch.randn(tokens, groups, 4096, device="cuda", generator=g).bfloat16()
+        oq, os_ = quant_wo_a_act_mxfp8(o, 128)
+        o_deq = (
+            oq.double().view(tokens, groups, 32, 128)
+            * torch.exp2(os_.view(torch.uint8).double() - 127)[..., None]
+        ).view(tokens, groups, 4096)
+        return wq, e, oq, os_, w_deq, o_deq
+
+    def test_wo_a_preshuffled_every_tile(self):
+        for groups, rows in (
+            (16, (1, 16, 17, 64, 100, 256, 512, 576, 1700, 2047, 4000)),
+            (2, (1, 16, 32, 33, 64, 65, 300)),
+        ):
+            for tokens in rows:
+                wq, e, oq, os_, w_deq, o_deq = self._wo_a_operands(
+                    groups, tokens, seed=tokens
+                )
+                shuffled = wq.view(groups * 1024, 4096).clone()
+                self.m.shuffle_wo_a_(shuffled)
+                out = self.m.wo_a_bmm_preshuffled(
+                    oq, os_, shuffled.view(groups, 1024, 4096), e
+                )
+                for gi in range(groups):
+                    _assert_close_to_product(
+                        self,
+                        out[:, gi],
+                        o_deq[:, gi],
+                        w_deq[gi],
+                        ("wo_a", groups, tokens, gi),
+                    )
+
+    def test_wo_a_graph_replay_split_k(self):
+        """G 2 at 17-64 rows uses split-K tiles whose counters are per stream."""
+        wq, e, oq, os_, _, _ = self._wo_a_operands(2, 32, seed=3)
+        shuffled = wq.view(2048, 4096).clone()
+        self.m.shuffle_wo_a_(shuffled)
+        weight = shuffled.view(2, 1024, 4096)
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            eager = self.m.wo_a_bmm_preshuffled(oq, os_, weight, e)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                out = self.m.wo_a_bmm_preshuffled(oq, os_, weight, e)
+        for _ in range(3):
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(out, eager, rtol=2**-7, atol=1e-3)
+
+    def test_wo_b_every_tile(self):
+        from aiter.ops.shuffle import shuffle_weight
+
+        for k, rows in (
+            (2048, (1, 16, 32, 64, 100, 200, 512)),
+            (
+                16384,
+                (1, 16, 32, 64, 150, 200, 300, 384, 480, 512, 700, 1024, 2047, 4096),
+            ),
+        ):
+            w, s = _block_fp8_weight(self.m.WO_B_N, k, seed=k)
+            w_shuf = shuffle_weight(w.clone(), layout=(16, 16))
+            w_deq = _dequant_weight(w, s)
+            for m_rows in rows:
+                g = torch.Generator(device="cuda").manual_seed(m_rows)
+                x = torch.randn(m_rows, k, device="cuda", generator=g).bfloat16()
+                out = self.m.wo_b_gemm(x, w_shuf, s)
+                self.assertIsNotNone(out, (k, m_rows))
+                xq, xs = self.m._quant_e8m0_1x128(x)
+                _assert_close_to_product(
+                    self,
+                    out,
+                    _dequant_act(xq, _e8m0_physical_t(xs, m_rows)),
+                    w_deq,
+                    ("wo_b", k, m_rows),
+                )
+
+    def test_wo_b_stock_rows_and_scales_decline(self):
+        w, s = _block_fp8_weight(self.m.WO_B_N, 16384, seed=1)
+        x = torch.zeros(100, 16384, device="cuda", dtype=torch.bfloat16)
+        self.assertIsNone(self.m.wo_b_gemm(x, w, s))
+        self.assertIsNone(self.m.wo_b_gemm(x[:16], w, s * 0.75))
 
 
 if __name__ == "__main__":

@@ -47,6 +47,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm.dsv4_o_proj_gfx950 import wo_a_bmm_preshuffled
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 logger = logging.getLogger(__name__)
@@ -256,6 +257,7 @@ def apply_wo_a_fp8_mxscale_fused_invrope(
     num_groups: int,
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
+    preshuffled: bool = False,
 ) -> torch.Tensor:
     """fp8 ``wo_a`` with a fused inverse-RoPE + group-quant front end.
 
@@ -272,6 +274,7 @@ def apply_wo_a_fp8_mxscale_fused_invrope(
         num_groups: local o-groups ``G``.
         weight: ``[G, R, D]`` fp8 ``wo_a`` weight.
         weight_scale: ``[G, R/B, D/B]`` uint8 e8m0 (from load-time convert).
+        preshuffled: ``weight`` went through ``shuffle_wo_a_`` at load (B 128 only).
 
     Returns bf16 ``[T, G, R]``.
     """
@@ -287,6 +290,8 @@ def apply_wo_a_fp8_mxscale_fused_invrope(
         num_groups=num_groups,
         quant_group_size=wo_a_fp8_block(weight, weight_scale),
     )
+    if preshuffled:
+        return wo_a_bmm_preshuffled(o_fp8, o_scale, weight, weight_scale)
     return _wo_a_bmm(o_fp8, weight, o_scale, weight_scale)
 
 
@@ -295,12 +300,17 @@ def apply_wo_a_fp8_mxscale_prequant(
     o_scale: torch.Tensor,
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
+    preshuffled: bool = False,
 ) -> torch.Tensor:
     """fp8 ``wo_a`` on ``quant_wo_a_act_mxfp8``-layout operands flattened per
     token (fp8 ``[T, G*D]``, e8m0 ``[T, G*D/128]``). Returns bf16 ``[T, G, R]``.
     The paged decode that produces them quantizes per 128 only."""
     T, G = o_fp8.shape[0], weight.shape[0]
     assert wo_a_fp8_block(weight, weight_scale) == WO_A_MXFP8_GROUP_SIZE
+    if preshuffled:
+        return wo_a_bmm_preshuffled(
+            o_fp8.view(T, G, -1), o_scale.view(T, G, -1), weight, weight_scale
+        )
     return _batched_gemm_a8w8_mxscale(
         o_fp8.view(T, G, -1),
         weight,

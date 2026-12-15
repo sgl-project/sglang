@@ -701,6 +701,12 @@ del _fn
 # caller's aiter chain) outside its tuned rows.
 for _op, _backend, _target in (
     ("dsv4_wqkv_a_gemm", KernelBackend.TRITON, "dsv4_wqkv_a_gfx950:wqkv_a_gemm"),
+    (
+        "dsv4_wo_a_bmm_preshuffled",
+        KernelBackend.FLYDSL,
+        "dsv4_o_proj_gfx950:wo_a_bmm_preshuffled",
+    ),
+    ("dsv4_wo_b_gemm", KernelBackend.FLYDSL, "dsv4_o_proj_gfx950:wo_b_gemm"),
 ):
     register_op(
         f"gemm.{_op}",
