@@ -5,6 +5,7 @@ import base64
 import gc
 import io
 import logging
+import sys
 import threading
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -73,7 +74,13 @@ def test_ordinary_pcm_has_a_decoded_sample_budget(monkeypatch, backend):
     stream = io.BytesIO()
     sf.write(stream, np.zeros((64, 2), dtype="float32"), 16000, format="WAV")
     payload = stream.getvalue()
-    monkeypatch.setattr(media_io, "_BACKEND", backend)
+    if backend == "soundfile":
+        monkeypatch.setitem(sys.modules, "torchcodec.decoders", None)
+    else:
+        try:
+            from torchcodec.decoders import AudioDecoder  # noqa: F401
+        except (ImportError, OSError, RuntimeError):
+            pytest.skip("torchcodec is unavailable")
 
     def limit(n):
         monkeypatch.setattr(media_io, "MAX_DECODED_BYTES", n)
