@@ -1,8 +1,12 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.attention.dsa.litetopk_prefill.fp8_indexer import (
+    FP8_INDEXER_CAP,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import dsa_indexer
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import Fp4Indexer
@@ -11,6 +15,7 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     Indexer,
     SampledPrefillTopk,
 )
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa.halops_prefill_topk import _estimate_ragged_work
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -68,6 +73,51 @@ class TestChooseSampledPrefillTopk(CustomTestCase):
                     halops.assert_not_called()
                 else:
                     self.assertEqual(halops.call_args.kwargs, asked)
+
+
+class TestLiteTopkRowChunks(CustomTestCase):
+    def test_candidate_slabs_fit_the_logits_budget(self):
+        """Each lite top-k launch keeps its candidate slabs within the MQA-logits budget,
+        and the launches cover every query row once, with operands from the same rows."""
+        row_bytes = FP8_INDEXER_CAP * (4 + 4)  # fp32 score + int32 index
+        num_kv = 64
+        kv = (torch.zeros(num_kv, 128), torch.zeros(num_kv))
+        for num_rows, budget_rows, launches in (
+            (1000, 300, 4),
+            (1000, 2000, 1),
+            (0, 1, 0),
+        ):
+            indexer = _indexer()
+            indexer.sampled_prefill_topk = LITE_TOPK
+            indexer._get_mqa_logits_budget_bytes = lambda _: budget_rows * row_bytes
+            row_ids = torch.arange(num_rows, dtype=torch.int32)
+            q = row_ids.view(-1, 1, 1).expand(num_rows, 64, 128)
+            weights = row_ids.view(-1, 1).expand(num_rows, 64)
+            metadata = SimpleNamespace(
+                attn_metadata=SimpleNamespace(topk_indices_offset=row_ids + 5),
+                topk_transform_method=TopkTransformMethod.RAGGED,
+            )
+            out = torch.full((num_rows, 2048), -1, dtype=torch.int32)
+            seen = []
+
+            def fake_topk(
+                q, weights, kv_fp8, kv_scale, ks, ke, topk, *, out_offsets, out
+            ):
+                seen.append(ks.shape[0])
+                for t in (q[:, 0, 0], weights[:, 0], ke - num_kv, out_offsets - 5):
+                    self.assertTrue(torch.equal(t, ks))
+                out[:, 0] = ks
+
+            with (
+                self.subTest(num_rows=num_rows, budget_rows=budget_rows),
+                mock.patch.object(dsa_indexer, "fp8_indexer_topk", fake_topk),
+            ):
+                indexer._run_sampled_prefill_topk(
+                    q, weights, kv, row_ids, row_ids + num_kv, metadata, out, row_lo=0
+                )
+                self.assertEqual(len(seen), launches)
+                self.assertTrue(all(rows <= budget_rows for rows in seen))
+                self.assertTrue(torch.equal(out[:, 0], row_ids))
 
 
 def _rank_rows(seq_lens, extend_lens, *, cp_size, cp_rank):

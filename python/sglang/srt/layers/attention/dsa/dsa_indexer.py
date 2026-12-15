@@ -26,6 +26,9 @@ from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
     halops_fp8_indexer_topk,
     is_fp8_indexer_supported,
 )
+from sglang.kernels.ops.attention.dsa.litetopk_prefill.fp8_indexer import (
+    FP8_INDEXER_CAP,
+)
 from sglang.kernels.ops.attention.ssmax import ssmax_scale_head_gates
 from sglang.kernels.ops.attention.topk_page_table import topk_page_table_transform_
 from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
@@ -2618,16 +2621,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         row_hi = row_lo + out.shape[0]
         out_offsets = None if offsets is None else offsets[row_lo:row_hi]
         if self.sampled_prefill_topk is SampledPrefillTopk.LITE_TOPK:
-            fp8_indexer_topk(
-                q,
-                weights,
-                *kv,
-                ks,
-                ke,
-                self.index_topk,
-                out_offsets=out_offsets,
-                out=out,
+            num_rows = out.shape[0]
+            step = self._lite_topk_rows_per_chunk(
+                num_rows=num_rows, device_index=q.device.index
             )
+            for lo in range(0, num_rows, step):
+                hi = lo + step
+                fp8_indexer_topk(
+                    q[lo:hi],
+                    weights[lo:hi],
+                    *kv,
+                    ks[lo:hi],
+                    ke[lo:hi],
+                    self.index_topk,
+                    out_offsets=None if out_offsets is None else out_offsets[lo:hi],
+                    out=out[lo:hi],
+                )
         else:
             self._halops_prefill_topk(
                 q, weights, kv, ks, ke, out_offsets=out_offsets, out=out
@@ -2640,6 +2649,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 metadata.get_token_to_batch_idx()[row_lo:row_hi],
                 metadata.attn_metadata.page_size,
             )
+
+    def _lite_topk_rows_per_chunk(self, *, num_rows: int, device_index: int) -> int:
+        # A row's candidate slab (fp32 scores, int32 indices) is as large as 2 x cap fp32 logits.
+        row_cols = 2 * FP8_INDEXER_CAP
+        need_chunk, budget_bytes = mqa_logits_should_chunk(
+            num_rows=num_rows,
+            num_cols=row_cols,
+            get_budget_bytes=lambda: self._get_mqa_logits_budget_bytes(device_index),
+            rocm=False,
+        )
+        if not need_chunk:
+            return max(num_rows, 1)
+        return max(1, budget_bytes // (row_cols * MQA_LOGITS_BYTES_PER_ELEM))
 
     def _halops_prefill_topk(
         self,
