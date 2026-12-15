@@ -419,15 +419,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _kv_args_registrations(self) -> List[Registration]:
         """KV, aux and state buffers; the transport dedups regions the unified
         pool reports as both KV and mamba state."""
+        send_aux_tcp = envs.SGLANG_MOONCAKE_SEND_AUX_TCP.get()
         keyed_ptrs = self._local_keys.pair(
             self.kv_args.kv_data_ptrs or [],
-            self.kv_args.aux_data_ptrs or [],
+            [] if send_aux_tcp else (self.kv_args.aux_data_ptrs or []),
             self.kv_args.state_data_ptrs or [],
         )
         lens = dict(
             self._local_keys.pair(
                 self.kv_args.kv_data_lens or [],
-                self.kv_args.aux_data_lens or [],
+                [] if send_aux_tcp else (self.kv_args.aux_data_lens or []),
                 self.kv_args.state_data_lens or [],
             )
         )
