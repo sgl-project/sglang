@@ -1565,6 +1565,8 @@ class DeepseekMLARocmForwardMixin:
         if not (
             _use_gfx1250_fused_mla_rope
             and self.dcp_size > 1
+            # The kernel always writes the KV.
+            and self.save_kv_cache
             and envs.SGLANG_AITER_MLA_GFX1250_DCP_FUSED_ROPE.get()
         ):
             return False
