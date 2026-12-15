@@ -10,6 +10,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
 )
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -229,6 +230,80 @@ class TestLogitsLayout(CustomTestCase):
         )
         self.assertTrue(torch.isfinite(gathered).all().item())
         self.assertTrue(torch.equal(gathered, torch.cat([s0, s1], dim=1)))
+
+    def test_position_scores_exchange_only_labels_and_normalizers(self):
+        """Each position uses all valid logits, even on a rank with no labels."""
+        vocab, width = 47, 16
+        labels = [41, 0, 41]
+        logits = torch.randn(6, 3 * width, generator=torch.Generator().manual_seed(42))
+        logits[:, vocab:] = 1e9  # padding must not win the maximum
+        logits[1, :vocab] = 1e8  # adding the normalizer to the max would lose it
+        logits[4, width] = 24  # no label is on the rank with the largest logit
+        positions = [torch.tensor([0, 1]), torch.tensor([1])]
+        expected = logits[[0, 1, 4], :vocab].double().log_softmax(-1)[:, labels]
+
+        packets = []
+
+        def gather(packet, dim):
+            self.assertLessEqual(packet.numel(), 3 * (len(labels) + 2))
+            packets.append(packet)
+            # Only the last invocation has seen every peer's contribution.
+            return torch.cat(packets + [packet] * (3 - len(packets)), dim=dim)
+
+        group = SimpleNamespace(world_size=3, all_gather=gather)
+        with published_topology():
+            processor = LogitsProcessor(SimpleNamespace(vocab_size=vocab))
+            processor.do_tensor_parallel_all_gather = True
+            processor.input_logprob_processor.enable_fast_input_logprobs = True
+            head = mock.Mock(spec=VocabParallelEmbedding)
+            head.tp_group = group
+            head.num_embeddings_per_partition = width
+            head.org_vocab_size = head.num_embeddings = vocab
+            meta = LogitsMetadata(
+                forward_mode=ForwardMode.EXTEND,
+                extend_seq_lens_cpu=[3, 3],
+                extend_token_ids_logprob=True,
+                token_ids_logprobs=[labels, labels],
+            )
+            with (
+                mock.patch(
+                    "sglang.srt.layers.logits_processor.get_parallel",
+                    return_value=SimpleNamespace(tp_group=group),
+                ),
+                mock.patch.object(
+                    processor,
+                    "_get_logits",
+                    side_effect=AssertionError("full vocab gather"),
+                ) as full_logits,
+            ):
+                for rank, shard in enumerate(logits.split(width, dim=1)):
+                    head.shard_indices = VocabParallelEmbedding._get_indices(
+                        3 * width, 3 * width, vocab, vocab, rank, 3
+                    )
+                    head.weight = shard.T.contiguous()
+                    out = processor.compute_logprobs_at_positions(
+                        torch.arange(6), torch.eye(6), head, meta, positions
+                    )
+
+                # A shared label list would score the wrong tokens for request two.
+                meta.token_ids_logprobs = [labels, [0, 41]]
+                full_logits.side_effect = None
+                full_logits.return_value = logits[[0, 1, 4], :vocab]
+                mixed = processor.compute_logprobs_for_multi_item_scoring(
+                    torch.arange(6),
+                    torch.eye(6),
+                    head,
+                    meta,
+                    [p + 1 for p in positions],
+                )
+                torch.testing.assert_close(
+                    mixed.input_token_ids_logprobs_val[1], expected[2:, [1, 2]].float()
+                )
+        self.assertEqual(len(packets), 3)
+        self.assertEqual(out.input_token_ids_logprobs_idx, [[labels, labels], [labels]])
+        self.assertEqual(meta.extend_logprob_pruned_lens_cpu, [2, 1])
+        scores = torch.cat(out.input_token_ids_logprobs_val)
+        torch.testing.assert_close(scores, expected.float(), rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
