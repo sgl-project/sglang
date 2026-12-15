@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from transformers import Qwen3Config
 
+from sglang.srt.environ import envs
 from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -93,6 +94,27 @@ class TestDFlashHeadWeights(CustomTestCase):
     def test_declared_head_cannot_remain_uninitialized(self):
         with self.assertRaisesRegex(ValueError, "missing head weights"):
             self.make_model().load_weights([])
+
+    def test_owned_head_loads_tp_split_fc(self):
+        """An owned head must still apply the TP column slice to fc.weight."""
+        fc = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+        head = torch.arange(512, dtype=torch.float32).reshape(64, 8)
+        self.enterContext(envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(True))
+        self.enterContext(patch("sglang.srt.models.dflash._is_cuda", False))
+
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                with published_topology(tp_size=2, ranks={"world_rank": rank}):
+                    model = self.make_model()
+                    model.load_weights([("fc.weight", fc), ("lm_head.weight", head)])
+                    torch.testing.assert_close(
+                        model.fc.weight, fc[rank * 4 : (rank + 1) * 4]
+                    )
+                    torch.testing.assert_close(
+                        model.own_lm_head.weight, head[rank * 32 : (rank + 1) * 32]
+                    )
+                    with self.assertRaisesRegex(ValueError, "fc.weight shape mismatch"):
+                        model.load_weights([("fc.weight", fc[4:8])])
 
 
 if __name__ == "__main__":
