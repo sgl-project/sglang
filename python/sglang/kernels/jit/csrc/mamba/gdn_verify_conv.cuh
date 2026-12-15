@@ -1,5 +1,6 @@
-// GDN target verify: width-4 causal conv + SiLU over each request's kS (4 or 8) draft tokens,
-// deduplicated conv window and all-accepted state (bit-identical to Triton).
+/// \file gdn_verify_conv.cuh
+/// \brief GDN target verify: width-4 causal conv + SiLU over each request's kS (4 or 8) draft
+///        tokens, deduplicated conv window and all-accepted state (bit-identical to Triton).
 
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -129,6 +130,9 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ 
 
 }  // namespace gdn_verify_conv
 
+/// \brief Host launcher: one thread per bf16 channel pair, one grid row per request.
+/// \tparam kUsePDL Launch with programmatic dependent launch.
+/// \tparam kS Draft tokens per request (4 or 8).
 template <bool kUsePDL, int kS>
 struct GdnVerifyConv {
   static void
