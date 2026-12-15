@@ -11,13 +11,21 @@ import pathlib
 import sys
 import tempfile
 
-from huggingface_hub import hf_hub_download
+from huggingface_hub import snapshot_download
 from tokenizers import AddedToken
 
 REVISION = "f831ab66814297da540d832a5235f8e904f29d06"
-for name in ("encoding_k3.py", "tokenization_kimi.py"):
-    source = hf_hub_download("moonshotai/Kimi-K3", name, revision=REVISION)
-sys.path.insert(0, str(pathlib.Path(source).parent))
+snapshot = snapshot_download(
+    "moonshotai/Kimi-K3",
+    revision=REVISION,
+    allow_patterns=[
+        "config.json",
+        "tokenizer_config.json",
+        "encoding_k3.py",
+        "tokenization_kimi.py",
+    ],
+)
+sys.path.insert(0, snapshot)
 from tokenization_kimi import TikTokenTokenizer  # noqa: E402
 
 # The processor's parity generator builds the same OpenAIServingChat stub.
@@ -49,25 +57,17 @@ with tempfile.NamedTemporaryFile(suffix=".model", mode="w+") as model:
     model.flush()
     tokenizer = TikTokenTokenizer(model.name, **config)
 
-from huggingface_hub import snapshot_download  # noqa: E402
-
-snapshot = snapshot_download(
-    "moonshotai/Kimi-K3",
-    revision=REVISION,
-    local_files_only=True,
-    allow_patterns=["*.json", "*.jinja", "*.py", "*.model", "*.tiktoken"],
-)
 reset_context()
-publish(ServerArgs(model_path=snapshot), role="tokenizer")
+server_args = ServerArgs(model_path=snapshot, chunked_prefill_size=4096)
+publish(server_args, role="tokenizer")
 # A server without a reasoning parser, as the router renders: the assistant
 # prefix is appended with no answer opener.
 server = serving_chat(
     "moonshotai/Kimi-K3",
-    str(fixture),
-    REVISION,
-    {"model_type": "kimi_k3", "architectures": ["KimiK3ForConditionalGeneration"]},
+    snapshot,
+    json.loads(pathlib.Path(snapshot, "config.json").read_text()),
     RecordingTokenizer(tokenizer),
-    None,
+    server_args,
     False,
 )
 server.default_chat_template_kwargs = None

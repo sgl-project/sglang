@@ -71,6 +71,6 @@ debug = 1
 # Temporary until ai-dynamo/frontend-crates#838 ships. Keep the renderer's
 # public protocol and tokenizer types on the same Cargo source.
 [patch.crates-io]
-dynamo-renderer = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "492a62bce22dffc5bf87da0b37156c62ebc055ca" }
-dynamo-protocols = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "492a62bce22dffc5bf87da0b37156c62ebc055ca" }
-dynamo-tokenizers = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "492a62bce22dffc5bf87da0b37156c62ebc055ca" }
+dynamo-renderer = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "38d189743565f0a1392c577595affc740f09a2cf" }
+dynamo-protocols = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "38d189743565f0a1392c577595affc740f09a2cf" }
+dynamo-tokenizers = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "38d189743565f0a1392c577595affc740f09a2cf" }

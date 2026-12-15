@@ -442,6 +442,17 @@ pub fn lower_chat(
     let Value::Object(mut raw) = original.clone() else {
         return Err(Unsupported("unparsed_request"));
     };
+    if model.is_kimi_k3()
+        && let Some(thinking) = raw.get("thinking").filter(|v| !v.is_null())
+        && (!thinking.is_object()
+            || !thinking["type"].is_null()
+                && !matches!(
+                    thinking["type"].as_str(),
+                    Some("enabled" | "disabled" | "adaptive")
+                ))
+    {
+        return Err(Unsupported("invalid_kimi_thinking"));
+    }
     if UNSUPPORTED_FIELDS
         .iter()
         .any(|field| raw.get(*field).is_some_and(|v| v != false))
@@ -1692,6 +1703,26 @@ mod tests {
                 Some("invalid_request"),
                 "{messages}"
             );
+        }
+    }
+
+    #[test]
+    fn kimi_validates_thinking_before_render() {
+        let model = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        for thinking in [json!(true), json!({"type":"other"}), json!({"type":1})] {
+            let body = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"thinking":thinking});
+            let result = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &OpenAiSettings::default(),
+                &model,
+                |_| panic!("invalid thinking reached render"),
+                None,
+            );
+            assert_eq!(result.err().unwrap().0, "invalid_kimi_thinking");
         }
     }
 

@@ -52,7 +52,7 @@ pub(crate) fn render(
     };
     let mut messages = messages
         .into_iter()
-        .map(|message| prepare_message(engine_message(message)))
+        .map(prepare_message)
         .collect::<Result<Vec<_>, _>>()?;
     let request = &request;
     // `_handle_last_assistant_message`, which K3 runs only to continue the turn.
@@ -124,12 +124,8 @@ pub(crate) fn render(
         .or_else(|| requested_effort(request))
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
     // The tokenizer's default is `max`; "none" disables thinking instead. The
-    // adapter maps the tier only when the explicit kwargs (the request's, then
-    // the server defaults') `thinking` is not false — not the resolved toggle.
-    let kwargs_thinking = request["chat_template_kwargs"]
-        .get("thinking")
-        .filter(|thinking| !thinking.is_null())
-        .or_else(|| defaults.get("thinking"));
+    // adapter maps the tier unless the normalized kwargs explicitly disable it.
+    let kwargs_thinking = kwargs.get("thinking");
     let thinking_effort = match kwargs.get("thinking_effort") {
         Some(thinking_effort) => thinking_effort.clone(),
         None if kwargs_thinking == Some(&Value::Bool(false)) => "max".into(),
@@ -234,8 +230,75 @@ pub(crate) fn render(
     Ok((prompt, prefix))
 }
 
-/// Prepare one dumped message, retaining the checkpoint's history argument semantics.
-fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
+// The checkpoint preserves each argument literal as sent. Until Dynamo can do
+// that (ai-dynamo/frontend-crates#608), decline values it would reprint and
+// detect duplicate names before a JSON map silently collapses them.
+struct HistoryArguments;
+
+impl<'de> serde::de::Visitor<'de> for HistoryArguments {
+    type Value = (Map<String, Value>, bool);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a tool argument object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut entries: A,
+    ) -> Result<Self::Value, A::Error> {
+        use serde::de::Error;
+        let mut object = Map::new();
+        let mut has_array = false;
+        while let Some((key, value)) = entries.next_entry::<String, Value>()? {
+            if value.is_f64() || value.is_object() {
+                return Err(A::Error::custom("argument would be reprinted"));
+            }
+            if let Some(items) = value.as_array() {
+                has_array = true;
+                if items.len() > 1
+                    || items
+                        .iter()
+                        .any(|v| v.is_f64() || v.is_object() || v.is_array())
+                {
+                    return Err(A::Error::custom("array would be reprinted"));
+                }
+            }
+            if object.insert(key, value).is_some() {
+                return Err(A::Error::custom("duplicate argument"));
+            }
+        }
+        Ok((object, has_array))
+    }
+}
+
+fn history_arguments(raw: &str) -> Option<Value> {
+    use serde::Deserializer;
+    let mut parser = serde_json::Deserializer::from_str(raw);
+    let (object, has_array) = parser.deserialize_map(HistoryArguments).ok()?;
+    parser.end().ok()?;
+    // Even singleton arrays must preserve whitespace and escapes.
+    if has_array && serde_json::to_string(&object).ok()? != raw {
+        return None;
+    }
+    Some(Value::Object(object))
+}
+
+fn prepare_message(message: Value) -> Result<Value, RenderError> {
+    // engine_message drops user tools, so validate the role before dumping.
+    if message["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty())
+        && !message["role"].as_str().is_some_and(|role| {
+            role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")
+        })
+    {
+        return Err(format!(
+            "only a system or developer message can declare tools, got role {}",
+            message["role"]
+        )
+        .into());
+    }
+    let mut message = engine_message(message);
     if let Some(parts) = message["content"].as_array_mut() {
         // Media expands into image tokens only on the engine.
         if parts.iter().any(|part| {
@@ -253,30 +316,9 @@ fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
         neutralize(reasoning);
     }
     for arguments in tool_arguments(&mut message) {
-        if let Some(raw) = arguments.as_str()
-            && let Ok(Value::Object(object)) = serde_json::from_str::<Value>(raw)
-        {
-            // The checkpoint preserves non-string JSON literals as sent. Dynamo
-            // reprints nested containers with spaces and canonicalizes floats.
-            // Compact arrays without separators can pass through unchanged.
-            if object.values().any(|v| v.is_f64() || v.is_object())
-                || (object.values().any(Value::is_array)
-                    && (object.values().filter_map(Value::as_array).any(|items| {
-                        items.len() > 1
-                            || items
-                                .iter()
-                                .any(|v| v.is_f64() || v.is_object() || v.is_array())
-                    }) || serde_json::to_string(&object).as_deref().ok() != Some(raw)))
-            {
-                return Err(RenderError::Declined(
-                    "Kimi K3 verbatim tool arguments".into(),
-                ));
-            }
-            *arguments = Value::Object(object);
-        }
-        // SGLang's encoder and Dynamo parse other text differently.
-        if arguments.as_str().is_some_and(|text| !text.is_empty()) {
-            return Err(RenderError::Declined("non-object tool arguments".into()));
+        if let Some(raw) = arguments.as_str().filter(|s| !s.is_empty()) {
+            *arguments = history_arguments(raw)
+                .ok_or_else(|| RenderError::Declined("Kimi K3 verbatim tool arguments".into()))?;
         }
         neutralize(arguments);
     }
@@ -290,13 +332,6 @@ fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
     if let Some(Value::Array(tools)) = tools
         && !tools.is_empty()
     {
-        if message["role"] != "system" {
-            return Err(format!(
-                "only a system or developer message can declare tools, got role {}",
-                message["role"]
-            )
-            .into());
-        }
         let contentless = match &message["content"] {
             Value::Null => true,
             Value::String(text) => text.is_empty(),
@@ -458,8 +493,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn effort_overrides_disabled_server_default() {
+        let defaults = HashMap::from([("thinking".into(), json!(false))]);
+        let mut request =
+            json!({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low"});
+        let (prompt, _) = render(request.clone(), &defaults, KimiVersion::K31).unwrap();
+        assert!(prompt.as_str().contains("thinking_effort=low"));
+        request["reasoning_effort"] = json!("medium");
+        assert!(render(request.clone(), &defaults, KimiVersion::K31).is_err());
+        request["thinking"] = json!({"type":"disabled"});
+        assert!(render(request, &defaults, KimiVersion::K31).is_ok());
+    }
+
+    #[test]
+    fn reject_user_tools_before_dump() {
+        let request = json!({"messages":[{"role":"user","content":"hi","tools":[{"type":"function","function":{"name":"f"}}]}]});
+        assert!(render(request, &HashMap::new(), KimiVersion::K31).is_err());
+    }
+
+    #[test]
     fn decline_history_when_rendering_would_change_argument_bytes() {
-        for raw in [r#"{"a":{"b":[1,2]}}"#, r#"{"a":1e15}"#, r#"{"a":[ "x" ]}"#] {
+        for raw in [
+            r#"{"x":1,"x":2}"#,
+            r#"{"x":1,"\u0078":2}"#,
+            r#"{"x":1}{}"#,
+            r#"{"a":{"b":[1,2]}}"#,
+            r#"{"a":1e15}"#,
+            r#"{"a":[ "x" ]}"#,
+        ] {
             let message = json!({"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":raw}}]});
             assert!(matches!(
                 prepare_message(message),
