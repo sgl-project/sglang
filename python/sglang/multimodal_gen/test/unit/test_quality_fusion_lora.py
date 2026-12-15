@@ -29,6 +29,8 @@ from sglang.kernels.ops.diffusion import (
     VIDU_S3_FUSED_OPS,
     VIDU_S3_REFINER_SAGE_ATTENTION,
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT,
+    WAN_XPU_FFN_RESIDUAL_CHAIN,
+    WAN_XPU_QKNORM_ROPE,
     can_use_linear_gelu,
 )
 from sglang.kernels.ops.diffusion.sites.fused_linear_gelu_site import (
@@ -61,6 +63,8 @@ requires_cuda = pytest.mark.skipif(
 # fusion -> why mounting it cannot drop an adapter's output
 _ADAPTER_SAFE_FUSIONS = {
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT: "norm, modulation and residual only; no linear",
+    WAN_XPU_QKNORM_ROPE: "runs on the projections' outputs",
+    WAN_XPU_FFN_RESIDUAL_CHAIN: "residual update and norm, no linear",
     FLUX2_NVFP4_SWIGLU_QUANT: "fuses only a linear_in that NVFP4 loading marked "
     "ready; a LoRA wrapper carries no such mark",
     NVFP4_BIAS_GELU: "rejects an fc_in without the ModelOpt FP4 method, "
