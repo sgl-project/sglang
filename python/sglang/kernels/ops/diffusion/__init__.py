@@ -524,6 +524,14 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "rope.rotary_triton:apply_interleaved_rope_qk",
         frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.XPU}),
     ),
+    # Wan's q/k RMSNorm across heads + interleaved RoPE on XPU; CUDA Wan runs
+    # diffusion.fused_rmsnorm_interleaved_rope instead, so only XPU is declared and tested.
+    (
+        "diffusion.rmsnorm_interleaved_rope_qk",
+        KernelBackend.TRITON,
+        "rope.rmsnorm_interleaved_rope_triton:rmsnorm_interleaved_rope_qk",
+        frozenset({CapabilityRequirement.XPU}),
+    ),
     (
         "diffusion.complex_rope",
         KernelBackend.TRITON,
@@ -983,6 +991,8 @@ _EXPORTS: dict[str, str] = {
     "apply_rotary_embedding": "rope.rotary_triton",
     "apply_interleaved_rope_qk": "rope.rotary_triton",
     "can_use_interleaved_rope_qk": "rope.rotary_triton",
+    "can_use_rmsnorm_interleaved_rope_qk": "rope.rmsnorm_interleaved_rope_triton",
+    "rmsnorm_interleaved_rope_qk": "rope.rmsnorm_interleaved_rope_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
@@ -1077,6 +1087,8 @@ _EXPORTS: dict[str, str] = {
     "FLUX2_NVFP4_SWIGLU_QUANT": "sites.flux2_nvfp4_swiglu_quant_site",
     "FUSED_GATE_RMSNORM": "sites.fused_gate_rmsnorm_site",
     "WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT": "sites.wan_rocm_flydsl_norm_scale_shift_site",
+    "WAN_XPU_FFN_RESIDUAL_CHAIN": "sites.wan_xpu_block_fusions_site",
+    "WAN_XPU_QKNORM_ROPE": "sites.wan_xpu_block_fusions_site",
     "fused_rmsnorm_scale": "sites.fused_gate_rmsnorm_site",
     "fused_rmsnorm_tanh_residual": "sites.fused_gate_rmsnorm_site",
     "FUSED_LINEAR_GELU": "sites.fused_linear_gelu_site",

@@ -118,6 +118,15 @@ def test_interleaved_rope_qk_spec_is_cuda_or_xpu():
     assert not spec.is_available(PlatformInfo(device_type="npu"))
 
 
+def test_rmsnorm_interleaved_rope_qk_spec_is_xpu_only():
+    """Only XPU takes the fused q/k RMSNorm + RoPE (CUDA Wan fuses FlashInfer's norm)."""
+    (spec,) = K.registry.get("diffusion.rmsnorm_interleaved_rope_qk")
+    assert spec.is_available(_XPU)
+    assert not spec.is_available(_SM90)
+    assert not spec.is_available(_CPU)
+    assert not spec.is_available(PlatformInfo(device_type="npu"))
+
+
 def test_capabilities_or_semantics():
     both = {Cap.CUDA, Cap.HIP}
     assert K.capabilities_satisfied(both, _SM90)
