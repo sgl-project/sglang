@@ -10,6 +10,10 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.disaggregation.encoder.receiver import (  # noqa: E402
+    WaitingMMRequestBase,
+    WaitingMMRequestStatus,
+)
 from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
 from sglang.srt.managers.req_types import MultimodalProcessorOutput  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
@@ -22,6 +26,7 @@ class _TokenizerManagerStub:
         TokenizerManager._will_process_mm_in_tokenizer
     )
     _tokenize_one_request = TokenizerManager._tokenize_one_request
+    _validate_token_indices_to_pool = TokenizerManager._validate_token_indices_to_pool
 
     def __init__(self):
         self.model_config = MagicMock()
@@ -63,6 +68,40 @@ class _TokenizerManagerStub:
                 SimpleNamespace(input_ids=input_ids, mm_inputs=mm_inputs)
             )
         )
+
+
+class _WaitingRequestAssembleStub(WaitingMMRequestBase):
+    def __init__(self, expanded_input_ids, token_indices_to_pool):
+        self.rid = "req-1"
+        self.status = WaitingMMRequestStatus.PENDING
+        self.recv_req = SimpleNamespace(
+            input_text="describe <image>",
+            input_ids=[1, 2, 3, 4],
+            token_indices_to_pool=token_indices_to_pool,
+            mm_routing_labels={},
+            mm_inputs=None,
+        )
+        self.mm_processor = SimpleNamespace(
+            prefer_tokenized_input=False,
+            get_validated_mm_data=Mock(
+                return_value=MultimodalProcessorOutput(
+                    mm_items=[], input_ids=list(expanded_input_ids)
+                )
+            ),
+        )
+        self.recv_embedding_data = SimpleNamespace(get_mm_extra_meta=lambda: {})
+        self._pool_slot_id = None
+        self.embedding_pool = None
+        self._mm_finalizer = None
+
+    def send_encode_request(self) -> None:
+        pass
+
+    def _prepare_embedding_buffer(self) -> bool:
+        return True
+
+    def _extract_embedding_from_buffer(self, *args, **kwargs):
+        return None
 
 
 def _run_tokenize(
@@ -146,6 +185,64 @@ class TestTokenizerManagerEpdTokenization(CustomTestCase):
         tm.mm_receiver.recv_mm_data.assert_awaited_once()
         tm.mm_processor.process_mm_data_async.assert_not_awaited()
         self.assertEqual(out.input_ids, [40, 50])
+
+    def test_deferred_epd_defers_token_indices_to_pool_upper_bound(self):
+        tm = _TokenizerManagerStub()
+        req = GenerateReqInput(
+            text="describe <image>",
+            image_data=["http://example.com/img.png"],
+            need_wait_for_mm_inputs=True,
+            sampling_params={"max_new_tokens": 0},
+            token_indices_to_pool=[10],
+        )
+        with patch(
+            "sglang.srt.managers.tokenizer_manager.get_disagg",
+            return_value=SimpleNamespace(
+                language_model_only=False,
+                language_only=True,
+                encoder_transfer_backend="zmq_to_scheduler",
+            ),
+        ):
+            # Unexpanded raw prompt (4 tokens) must not reject index 10 before expansion.
+            tm._validate_token_indices_to_pool(req, [1, 2, 3, 4])
+
+            # Invalid empty / negative indices are still rejected up front.
+            for bad_indices in ([], [-1]):
+                bad_req = GenerateReqInput(
+                    text="describe <image>",
+                    image_data=["http://example.com/img.png"],
+                    need_wait_for_mm_inputs=True,
+                    sampling_params={"max_new_tokens": 0},
+                    token_indices_to_pool=bad_indices,
+                )
+                with self.assertRaisesRegex(ValueError, "token_indices_to_pool"):
+                    tm._validate_token_indices_to_pool(bad_req, [1, 2, 3, 4])
+
+        # Non-deferred requests still validate the upper bound immediately.
+        with patch(
+            "sglang.srt.managers.tokenizer_manager.get_disagg",
+            return_value=SimpleNamespace(
+                language_model_only=False,
+                language_only=False,
+                encoder_transfer_backend="zmq_to_scheduler",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "token_indices_to_pool"):
+                tm._validate_token_indices_to_pool(req, [1, 2, 3, 4])
+
+    def test_finish_assemble_validates_token_indices_to_pool_against_expanded_ids(self):
+        expanded = list(range(11))
+
+        ok_req = _WaitingRequestAssembleStub(expanded, token_indices_to_pool=[10])
+        ok_req._finish_assemble(recv_embedding={})
+        self.assertEqual(ok_req.status, WaitingMMRequestStatus.SUCCESS)
+        self.assertEqual(list(ok_req.recv_req.input_ids), expanded)
+
+        bad_req = _WaitingRequestAssembleStub(expanded, token_indices_to_pool=[11])
+        with self.assertRaisesRegex(ValueError, r"positions in \[0, 11\)"):
+            bad_req._finish_assemble(recv_embedding={})
+        self.assertEqual(bad_req.status, WaitingMMRequestStatus.PENDING)
+        self.assertIsNone(bad_req.recv_req.mm_inputs)
 
 
 if __name__ == "__main__":

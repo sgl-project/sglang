@@ -2458,17 +2458,31 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # would ignore them.
         if obj.sampling_params.get("max_new_tokens") != 0:
             raise ValueError("token_indices_to_pool requires max_new_tokens=0.")
+        if (
+            not isinstance(indices, list)
+            or not indices
+            or any(type(i) is not int or i < 0 for i in indices)
+        ):
+            raise ValueError(
+                "token_indices_to_pool must be a non-empty list of non-negative "
+                f"prompt positions, got {indices!r}."
+            )
+        if (
+            getattr(self, "mm_processor", None) is not None
+            and obj.contains_mm_input()
+            and not self._will_process_mm_in_tokenizer(obj)
+        ):
+            # Multimodal placeholders have not been expanded yet; the scheduler
+            # validates the upper bound against the expanded input_ids in
+            # WaitingMMRequestBase._finish_assemble.
+            return
         if input_ids is not None:
             seq_len = len(input_ids)
         elif obj.input_embeds is not None:
             seq_len = len(obj.input_embeds)
         else:
             return
-        if (
-            not isinstance(indices, list)
-            or not indices
-            or any(type(i) is not int or not 0 <= i < seq_len for i in indices)
-        ):
+        if any(i >= seq_len for i in indices):
             raise ValueError(
                 "token_indices_to_pool must be a non-empty list of prompt "
                 f"positions in [0, {seq_len}), got {indices!r}."
