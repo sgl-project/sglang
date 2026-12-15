@@ -17,6 +17,8 @@ class InternS1_1ImageProcessor(QwenVLImageProcessor):
     models = [
         InternS1ProForConditionalGeneration,
     ]
+    # process_mm_data_async below loads media without the preprocess cache.
+    uses_preprocess_cache = False
 
     def get_mm_data(self, prompt, embeddings, img_grid_thw):
         input_ids, offsets = self.build_input_ids(prompt, img_grid_thw)

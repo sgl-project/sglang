@@ -279,6 +279,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Models opt in by assigning a non-zero default. A user-provided server
     # argument overrides this value; zero disables storage and cache-key work.
     auto_mm_preprocess_cache_size_mb = 0
+    # Set by processors whose requests go through the preprocess cache; others
+    # get no cache, whatever its size argument says.
+    uses_preprocess_cache = False
     # Artifact-based processors may keep their prompt/M-RoPE fast path even
     # when artifact retention is disabled.
     uses_media_artifacts_without_cache = False
@@ -334,6 +337,15 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             if requested_cache_mb is None
             else requested_cache_mb
         )
+        if not self.uses_preprocess_cache:
+            if requested_cache_mb:
+                logger.warning(
+                    "%s does not use the multimodal preprocess cache; "
+                    "--mm-preprocess-cache-size-mb=%d is ignored.",
+                    type(self).__name__,
+                    requested_cache_mb,
+                )
+            total_cache_mb = 0
         tokenizer_worker_num = max(int(get_serving().tokenizer_worker_num), 1)
         worker_cache_bytes = total_cache_mb * 1024 * 1024 // tokenizer_worker_num
         self.mm_preprocess_cache = MultimodalPreprocessCache(
