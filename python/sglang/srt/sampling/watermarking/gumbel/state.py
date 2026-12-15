@@ -10,6 +10,10 @@ from .algorithm import force_watermark_tokens, hash_contexts
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
+# Pads a request's sorted prompt-context row; `num_prompt_contexts` marks where the
+# real entries end, so a real hash equal to the pad is still found.
+_PROMPT_CONTEXT_PAD = torch.iinfo(torch.int32).max
+
 
 class WatermarkState:
     def __init__(
@@ -23,6 +27,7 @@ class WatermarkState:
         key_b: Optional[str] = None,
         mixing_probability: float = 0.5,
         max_probability: float = 1.0,
+        prompt_history: int = 0,
     ) -> None:
         self.default_key_b = parse_watermark_key(key_b) if key_b is not None else None
         if not 0 < mixing_probability < 1:
@@ -80,6 +85,21 @@ class WatermarkState:
         self.partial_token_ids_buffer = torch.empty(0, dtype=torch.int32, device=device)
         self.output_token_ids_buffer = torch.empty(0, dtype=torch.int32, device=device)
         self.chain_masks: dict[int, torch.Tensor] = {}
+        # Per request, the sorted 32-bit hashes of the contexts that precede the
+        # last `prompt_history` prompt tokens; None leaves the watermark as
+        # it was, with no prompt lookup and no memory.
+        self.prompt_context_hashes: Optional[torch.Tensor] = None
+        self.num_prompt_contexts: Optional[torch.Tensor] = None
+        if prompt_history > 0:
+            self.prompt_context_hashes = torch.full(
+                (max_num_reqs, prompt_history),
+                _PROMPT_CONTEXT_PAD,
+                dtype=torch.int32,
+                device=device,
+            )
+            self.num_prompt_contexts = torch.zeros(
+                max_num_reqs, dtype=torch.int32, device=device
+            )
         if vocab_size > 0 and self.token_ids.is_cuda:
             self._ensure_selection_buffers(max_num_reqs, vocab_size)
 
@@ -88,6 +108,8 @@ class WatermarkState:
         req_pool_indices: torch.Tensor,
         prompt_tail_ids: Optional[Sequence[Optional[Sequence[int]]]],
         context_hash_history: Optional[Sequence[Optional[Sequence[int]]]] = None,
+        prompt_context_ids: Optional[Sequence[Optional[Sequence[int]]]] = None,
+        prompt_context_windows: Optional[Sequence[Optional[int]]] = None,
     ) -> None:
         if prompt_tail_ids is None:
             return
@@ -124,6 +146,13 @@ class WatermarkState:
             lengths.to(torch.int64) % self.context_window
         )
         self.num_watermarked_contexts[pool_indices] = 0
+        if self.prompt_context_hashes is not None:
+            self._seed_prompt_contexts(
+                valid_positions,
+                pool_indices,
+                prompt_context_ids,
+                prompt_context_windows,
+            )
         if context_hash_history is None:
             return
         assert len(context_hash_history) == req_pool_indices.shape[0]
@@ -139,6 +168,68 @@ class WatermarkState:
                     torch.tensor(history, dtype=torch.int32, device=device)
                 )
             self.num_watermarked_contexts[pool_index] = len(history)
+
+    def _seed_prompt_contexts(
+        self,
+        valid_positions: Sequence[int],
+        pool_indices: torch.Tensor,
+        prompt_context_ids: Optional[Sequence[Optional[Sequence[int]]]],
+        prompt_context_windows: Optional[Sequence[Optional[int]]],
+    ) -> None:
+        """Store, per seeded request, the contexts that precede the prompt tokens
+        in `prompt_context_ids` (the prompt's last tokens, with the context window
+        of tokens before them). The prompt's final context is left out: it precedes
+        the first generated token, not a prompt token. A request without ids keeps
+        an empty set."""
+        device = self.token_ids.device
+        table = self.prompt_context_hashes
+        width = table.shape[1]
+        pool_list = pool_indices.tolist()
+        table[pool_indices] = _PROMPT_CONTEXT_PAD
+        self.num_prompt_contexts[pool_indices] = 0
+        if prompt_context_ids is None or prompt_context_windows is None:
+            return
+        for batch_position, pool_index in zip(valid_positions, pool_list, strict=True):
+            token_ids = prompt_context_ids[batch_position]
+            window = prompt_context_windows[batch_position]
+            if token_ids is None or window is None or len(token_ids) <= window:
+                continue
+            tokens = torch.tensor(token_ids, dtype=torch.int64, device=device)
+            windows = tokens.unfold(0, window, 1)[:-1][-width:]
+            hashes = hash_contexts(
+                windows,
+                torch.full(
+                    (windows.shape[0],), window, dtype=torch.int32, device=device
+                ),
+            )
+            hashes = hashes.to(torch.int32).sort().values
+            table[pool_index, : hashes.numel()] = hashes
+            self.num_prompt_contexts[pool_index] = hashes.numel()
+
+    def _without_prompt_contexts(
+        self,
+        req_pool_indices: torch.Tensor,
+        context_hashes: torch.Tensor,
+        eligible: torch.Tensor,
+        rows_per_request: int = 1,
+    ) -> torch.Tensor:
+        """`eligible` minus the rows whose context also precedes a prompt token.
+
+        `context_hashes` and `eligible` hold `rows_per_request` consecutive rows for
+        each request in `req_pool_indices`. The result is `eligible` itself when
+        prompt contexts are off."""
+        if self.prompt_context_hashes is None:
+            return eligible
+        pool_indices = req_pool_indices.to(torch.int64)
+        sorted_hashes = self.prompt_context_hashes[pool_indices]
+        counts = self.num_prompt_contexts[pool_indices].view(-1, 1)
+        queries = context_hashes.to(torch.int32).reshape(-1, rows_per_request)
+        found = torch.searchsorted(sorted_hashes, queries)
+        in_prompt = (found < counts) & (
+            sorted_hashes.gather(1, found.clamp(max=sorted_hashes.shape[1] - 1))
+            == queries
+        )
+        return eligible & in_prompt.reshape(-1).logical_not()
 
     def contexts_tail(
         self,
@@ -372,6 +463,9 @@ class WatermarkState:
         selected = self._new_context_mask(
             expanded_req_pool_indices, context_hashes, eligible
         )
+        selected = self._without_prompt_contexts(
+            req_pool_indices, context_hashes, selected, draft_token_num
+        )
         context_hash_matrix = context_hashes.view(-1, draft_token_num)
         prior_rows = torch.tril(
             torch.ones(
@@ -430,7 +524,9 @@ class WatermarkState:
             prepare_speculative_watermark_contexts_triton,
         )
 
-        if not can_use_finite_topk_watermark(
+        # The fused kernels decide eligibility inside, so they cannot skip prompt
+        # contexts; with them on, take the unfused path.
+        if self.prompt_context_hashes is not None or not can_use_finite_topk_watermark(
             sampling_info.facts.max_top_k, logits.shape[1]
         ):
             contexts, context_lengths = self.speculative_contexts(
@@ -596,7 +692,11 @@ class WatermarkState:
             batch_size = req_pool_indices.shape[0]
             context_hashes = self.context_hash_buffer[:batch_size]
             eligible = self.eligible_buffer[:batch_size]
-            if can_use_finite_topk_watermark(max_top_k, logits.shape[1]):
+            # The fused kernel decides eligibility inside, so it cannot skip prompt
+            # contexts; with them on, a finite top-k takes the unfused path below.
+            if self.prompt_context_hashes is None and can_use_finite_topk_watermark(
+                max_top_k, logits.shape[1]
+            ):
                 force_watermark_tokens_with_state_triton(
                     logits,
                     self.token_ids,
@@ -635,6 +735,9 @@ class WatermarkState:
                 eligible,
                 record_context=False,
             )
+            eligible = self._without_prompt_contexts(
+                req_pool_indices, context_hashes, eligible
+            )
         else:
             contexts, context_lengths = self.contexts_tail(
                 req_pool_indices, context_windows
@@ -646,6 +749,9 @@ class WatermarkState:
                 watermark_enabled
                 & (sampling_info.top_ks <= 1).logical_not()
                 & (context_lengths > 0),
+            )
+            eligible = self._without_prompt_contexts(
+                req_pool_indices, context_hashes, eligible
             )
         selected = force_watermark_tokens(
             logits=logits,
