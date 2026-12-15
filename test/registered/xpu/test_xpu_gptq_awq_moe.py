@@ -1,12 +1,15 @@
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.quantization import moe_wna16
 from sglang.srt.layers.quantization.awq import AWQXPUConfig
 from sglang.srt.layers.quantization.gptq import GPTQXPUConfig
 from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Method
@@ -77,6 +80,21 @@ def _checkpoint(fmt, out_features, in_features, device):
 @unittest.skipIf(not is_xpu(), "needs an Intel GPU")
 class TestXPUGPTQAWQMoEForward(CustomTestCase):
     def _forward(self, config_cls, config, fmt, moe_tp_size=2):
+        backends = [MoeRunnerBackend.TRITON]
+        if moe_wna16._xpu_int4_moe_kernel_supported():
+            backends.append(MoeRunnerBackend.AUTO)
+        for backend in backends:
+            with (
+                self.subTest(backend=backend.value),
+                mock.patch.object(
+                    moe_wna16, "get_moe_runner_backend", return_value=backend
+                ),
+            ):
+                self._forward_with_backend(
+                    config_cls, config, fmt, moe_tp_size, backend
+                )
+
+    def _forward_with_backend(self, config_cls, config, fmt, moe_tp_size, backend):
         device = torch.device("xpu")
         torch.manual_seed(0)
         weights = {}
@@ -130,6 +148,9 @@ class TestXPUGPTQAWQMoEForward(CustomTestCase):
                             expert_id=e,
                         )
                 layer.quant_method.process_weights_after_loading(layer)
+                self.assertEqual(
+                    layer._xpu_int4_native, backend == MoeRunnerBackend.AUTO
+                )
                 dispatch_output = StandardDispatchOutput(
                     hidden_states=x.clone(),
                     hidden_states_scale=None,
