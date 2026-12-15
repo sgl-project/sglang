@@ -1601,18 +1601,20 @@ def causal_conv1d_fn_split_qkv(
     return q, k, v
 
 
-_split_block_table_loaded = False
+_prefill_conv_loaded_strides: set = set()
 
 
-def warmup_split_block_table(x, weight, bias, conv_states, cache_indices, has_initial_state, q_dim, k_dim, activation):
-    """Load the block-table split launch at the first eager split conv (prefill graph capture), for both token-count
-    specializations (16-divisible or not); the first ragged batch while serving would otherwise load it with no
-    free device memory. One sequence on the padding slot, so the kernel writes nothing."""
-    global _split_block_table_loaded
-    if _split_block_table_loaded or x.shape[1] < 17 or torch.cuda.is_current_stream_capturing():
+def warmup_prefill_conv_launches(
+    x, weight, bias, conv_states, cache_indices, has_initial_state, q_dim, k_dim, activation
+):
+    """At the first eager split conv per token stride (capture), load each Triton launch serving can form: split with
+    and without a block table at 16 and 17 tokens, and the non-split 1-token launch. The stride (FP8D vs BF16 in_proj)
+    and the count's 16-divisibility are specialized; one padding-slot sequence, so the kernel writes nothing."""
+    stride = x.stride(1)
+    if stride in _prefill_conv_loaded_strides or x.shape[1] < 17 or torch.cuda.is_current_stream_capturing():
         return
-    _split_block_table_loaded = True
-    for t in (16, 17):
+    _prefill_conv_loaded_strides.add(stride)
+    for t, table in ((16, False), (17, False), (16, True), (17, True), (1, None)):
         causal_conv1d_fn(
             x[:, :t], weight, bias,
             conv_states=conv_states,
@@ -1622,11 +1624,11 @@ def warmup_split_block_table(x, weight, bias, conv_states, cache_indices, has_in
             has_initial_state=has_initial_state.new_zeros(1),
             activation=activation,
             block_table=torch.tensor([[0, 0], [0, 1], [0, 2]][: -(-t // CAUSAL_CONV1D_FWD_BLOCK_M)],
-                                     dtype=torch.int32, device=x.device),
-            split_dims=(q_dim, q_dim + k_dim),
-            launch_cfg=GDN_SPLIT_CONV_LAUNCH,
+                                     dtype=torch.int32, device=x.device) if table else None,
+            split_dims=(q_dim, q_dim + k_dim) if table is not None else None,
+            launch_cfg=GDN_SPLIT_CONV_LAUNCH if table is not None else None,
         )
-    logger.info("GDN split conv: block-table launch loaded at init (16 and 17 tokens)")
+    logger.info("GDN prefill conv: Triton launches loaded at init for token stride %d", stride)
 
 
 # HAS_EAGLE_TREE_CUSTOM_ATTN_MASK is added to support eagle tree attention mask
