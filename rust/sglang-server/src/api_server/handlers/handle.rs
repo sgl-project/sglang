@@ -477,6 +477,7 @@ pub(super) fn translate_runtime_error(error: Error) -> CoreError {
         Error::Validation(message) => CoreError::InvalidArgument(message),
         Error::Encode(error) => error.into(),
         Error::QueueFull(_) => CoreError::Overloaded("to_scheduler channel full".into()),
+        error @ Error::MmFamilyShed => CoreError::Shed(error.to_string()),
         Error::Disconnected => CoreError::Cancelled("client disconnected".into()),
         error => CoreError::Internal(error.to_string()),
     }
@@ -785,6 +786,10 @@ mod tests {
         assert!(matches!(
             translate_runtime_error(Error::QueueFull(crate::utils::error::QueueStage::Scheduler)),
             CoreError::Overloaded(message) if message == "to_scheduler channel full"
+        ));
+        assert!(matches!(
+            translate_runtime_error(Error::MmFamilyShed),
+            CoreError::Shed(message) if message.contains("high-water mark")
         ));
         assert!(matches!(
             translate_runtime_error(Error::Disconnected),

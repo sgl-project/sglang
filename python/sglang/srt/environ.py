@@ -2938,6 +2938,17 @@ class Envs:
     # the request until the sink takes it, as in the Python server; "drop"
     # drops the line (counted in sglang:request_log_dropped_lines_total).
     SGLANG_RUST_REQUEST_LOG_FULL_BUFFER = EnvStr("wait")
+    # Opt-in family-consistent admission at the Rust frontend's MM queue: a
+    # high-water mark in (0, 1), as a fraction of the queue's capacity. From
+    # that depth up, the queue takes only requests whose media it admitted in
+    # the last minute (a video's sibling prompts), so its top slots go to media
+    # already in progress. New media turned away there gets a 429, counted as
+    # sglang:frontend_queue_full_total{stage="mm_family"}; a full queue still
+    # answers 503. 0 keeps per-request admission.
+    SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER = EnvFloat(0.0)
+    # Capacity of the Rust frontend's MM queue; 0 keeps the capacity every
+    # stage queue shares (8192 by default).
+    SGLANG_MM_QUEUE_CAPACITY = EnvInt(0)
 
     # ===================================================================
     # Weight Cache Daemon

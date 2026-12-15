@@ -13,6 +13,7 @@ use crate::message::sampling::SamplingParams;
 use crate::message::types::OneOrMany;
 use crate::runtime::Runnable;
 use crate::tokenizer_manager::channel::ToSchedulerTx;
+use crate::tokenizer_manager::family_admission::FamilyAdmission;
 pub use crate::tokenizer_manager::to_scheduler_types::{Limits, MmDispatch};
 pub(crate) use crate::tokenizer_manager::to_scheduler_validation::input_length_error;
 use crate::tokenizer_manager::to_scheduler_validation::{
@@ -41,6 +42,9 @@ pub struct Intake {
     to_scheduler_tx: ToSchedulerTx,
     limits: Limits,
     mm: MmDispatch,
+    /// Family-consistent admission to the MM pool's queue; `None` (the
+    /// default) leaves the queue's own capacity check alone.
+    family: Option<FamilyAdmission>,
     /// Track request states when intake does not hold it.
     request_states: HashMap<Rid, RequestState>,
     /// The cancellation of each request the MM pool holds, for its abort.
@@ -65,10 +69,24 @@ impl Intake {
             to_scheduler_tx,
             limits,
             mm,
+            family: None,
             request_states: HashMap::new(),
             mm_cancellations: HashMap::new(),
             shutdown,
         }
+    }
+
+    /// Keep the top of the MM pool's queue for media already in progress (see
+    /// `FamilyAdmission`): from `high_water` times its capacity up, the queue
+    /// takes only requests whose media it admitted in the last minute. 0
+    /// leaves it off; `ServerArgs::validate` has refused any other value
+    /// outside (0, 1).
+    pub fn with_family_admission(mut self, high_water: f64) -> Self {
+        if high_water != 0.0 {
+            self.family = Some(FamilyAdmission::new(high_water));
+            tracing::info!(high_water, "MM queue family admission on");
+        }
+        self
     }
 }
 
@@ -173,6 +191,23 @@ impl Intake {
                 rid: req.rid.clone(),
             });
         }
+    }
+
+    /// Whether family admission turns `req` away from the MM pool's queue
+    /// (see `FamilyAdmission`). Never when it is off, nor for a rendezvous or
+    /// unbounded queue, which has no high-water mark.
+    fn sheds_from_mm_queue(&mut self, req: &Request) -> bool {
+        let Some(family) = self.family.as_mut() else {
+            return false;
+        };
+        let Some(capacity) = self.mm.tx.capacity().filter(|&capacity| capacity > 0) else {
+            return false;
+        };
+        let mm = match &req.kind {
+            RequestKind::Generate(g) => g.mm.as_deref(),
+            _ => None,
+        };
+        family.sheds(mm, self.mm.tx.len(), capacity, std::time::Instant::now())
     }
 
     /// Drive a request through its intake states until it terminates (failed or
@@ -299,6 +334,12 @@ impl Intake {
                 // is recorded in `request_states` and honored when it returns,
                 // and cancels the request's `MmCancellation` at once.
                 RequestState::Encoding => {
+                    // New media above the high-water mark: its own error, a
+                    // 429 where a full queue answers 503.
+                    if self.sheds_from_mm_queue(&req) {
+                        self.fail(&mut req, Error::MmFamilyShed, registered);
+                        return;
+                    }
                     let rid = req.rid.clone();
                     let mut cancellation = None;
                     if let RequestKind::Generate(g) = &mut req.kind
