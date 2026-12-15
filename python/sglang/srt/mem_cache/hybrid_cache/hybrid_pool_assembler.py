@@ -3049,6 +3049,7 @@ def build_minimax_sparse_hicache_stack(
         MiniMaxM3Nvfp4IndexKPoolHost,
         MiniMaxM3Nvfp4MainKVPoolHost,
     )
+    from sglang.srt.utils import is_hip
 
     # PP>1 stays gated pending end-to-end validation of the sparse host path.
     if params.pp_size > 1:
@@ -3071,6 +3072,12 @@ def build_minimax_sparse_hicache_stack(
     transfer_layer_id_max = main_pool.layer_num
 
     if isinstance(main_info.buffer_info, PageRowBufferInfo):
+        # The page-row pools' direct copies are CUDA-only; page_first_direct implies direct.
+        if is_hip() and memory.hicache_io_backend == "direct":
+            raise ValueError(
+                "MiniMax NVFP4 HiCache on ROCm requires --hicache-io-backend kernel "
+                "and a layer_first or page_first --hicache-mem-layout."
+            )
         kv_host_pool = MiniMaxM3Nvfp4MainKVPoolHost(
             main_info.buffer_info,
             memory.hicache_ratio,
