@@ -441,7 +441,7 @@ def _mhc_mix_output_fake(
     post: torch.Tensor,
     res: torch.Tensor,
 ) -> torch.Tensor:
-    return torch.empty_like(streams)
+    return torch.empty_like(streams, memory_format=torch.contiguous_format)
 
 
 # Registered at import, not on first call: a lazily registered op inside a compiled
