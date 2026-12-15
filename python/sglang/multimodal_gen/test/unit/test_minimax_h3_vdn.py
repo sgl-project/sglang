@@ -800,9 +800,9 @@ def test_branch_matches_eager_reference_algorithm() -> None:
     ref = (torch.cat(outs) * gate.float()).reshape(V, heads * head_dim)
     diff = (got.float() - ref).abs().max().item()
     scale = ref.abs().max().item()
-    assert diff < 3e-2 * max(
-        scale, 1.0
-    ), f"branch vs reference max diff {diff} (scale {scale})"
+    assert diff < 3e-2 * max(scale, 1.0), (
+        f"branch vs reference max diff {diff} (scale {scale})"
+    )
 
 
 if __name__ == "__main__":
