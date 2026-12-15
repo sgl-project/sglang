@@ -33,6 +33,7 @@ from sglang.srt.lora.lora_config import (
     PRESERVED_LORA_TARGET_NAMES,
     LoRAConfig,
     get_normalized_target_modules,
+    is_dsv41_lora_config,
 )
 from sglang.srt.model_loader.loader import DefaultModelLoader
 
@@ -151,7 +152,7 @@ class LoRAAdapter(nn.Module):
 
         # Get normalized target modules for filtering
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
+            self.config.target_modules, self.base_hf_config
         )
         for name, loaded_weight in loader._get_weights_iterator(
             DefaultModelLoader.Source(
@@ -164,7 +165,7 @@ class LoRAAdapter(nn.Module):
 
     def initialize_weights_from_tensors(self, tensors: Dict[str, torch.Tensor]):
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
+            self.config.target_modules, self.base_hf_config
         )
         for name, tensor in tensors.items():
             self._process_weight(name, tensor, normalized_target_modules)
@@ -181,6 +182,10 @@ class LoRAAdapter(nn.Module):
         # recognized and loaded into the correct buffer.
         if "unembed_tokens" in name:
             name = name.replace("unembed_tokens", "lm_head")
+
+        # Miles exports DeepSeek-V4.1 layers.*.attn instead of self_attn.
+        if ".attn." in name and is_dsv41_lora_config(self.base_hf_config):
+            name = name.replace(".attn.", ".self_attn.")
 
         layer_id = get_layer_id(name)
         if layer_id is not None:

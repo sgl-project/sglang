@@ -1077,6 +1077,9 @@ class MqaAttentionBase(nn.Module):
         fuse: bool = (
             envs.SGLANG_OPT_FUSE_WQA_WKV.get() if fuse_wqa_wkv is None else fuse_wqa_wkv
         )
+        # Miles exports separate adapters for the two replicated projections.
+        if self.is_dsv41 and get_lora().enable_lora:
+            fuse = False
         fp8: bool = (
             wo_a_fp8_gemm_enabled(quant_config) if wo_a_fp8 is None else wo_a_fp8
         )
@@ -1379,7 +1382,8 @@ class MqaAttentionBase(nn.Module):
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
-        method = self.wq_b.quant_method
+        # A LoRA wrapper needs the BF16 input and quantizes inside its base layer.
+        method = getattr(self.wq_b, "quant_method", None)
         if (
             _is_cuda
             and self.is_dsv41
@@ -2807,7 +2811,11 @@ class MQALayer(MqaAttentionBase):
                     # Other MXFP8 backends may share mutable GEMM workspace.
                     and (
                         _is_gfx95_supported
-                        or getattr(self.wq_b.quant_method, "mxfp8_dense_backend", None)
+                        or getattr(
+                            getattr(self.wq_b, "quant_method", None),
+                            "mxfp8_dense_backend",
+                            None,
+                        )
                         == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
                     )
                 )
@@ -3111,11 +3119,18 @@ class MQALayer(MqaAttentionBase):
                 self.wo_a.weight_scale_inv.data,
             )
         else:
+            # Grouped wo_a reads the weight directly, bypassing the linear
+            # wrapper. Its adapter needs the inverse-rotated input and BF16 output.
+            wo_a_lora = getattr(self.wo_a, "lora_active", False)
             fuse_mxfp8_quant = (
-                self.use_flashinfer_mxfp8_wo_b and not get_forward().sp_active
+                not wo_a_lora
+                and self.use_flashinfer_mxfp8_wo_b
+                and not get_forward().sp_active
             )
             fuse_rope_wo_a = (
-                self.use_fused_wo_a and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
+                not wo_a_lora
+                and self.use_fused_wo_a
+                and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
             )
 
             fuse_rope_quant = (
@@ -3234,6 +3249,12 @@ class MQALayer(MqaAttentionBase):
                         wo_a = wo_a_weight.view(
                             self.n_local_groups, self.o_lora_rank, -1
                         )
+                        if wo_a_lora:
+                            from sglang.srt.lora.dense import mla_correction
+
+                            correction = mla_correction.prepare_grouped_correction(
+                                self.wo_a, o
+                            )
                         o = _apply_wo_a_bf16_matmul(
                             o,
                             wo_a,
@@ -3246,6 +3267,8 @@ class MQALayer(MqaAttentionBase):
                             emit_fp8=_is_hip
                             and _hip.wo_b_emits_mxfp8(self, o.shape[0]),
                         )
+                        if wo_a_lora:
+                            mla_correction.apply_correction(correction, o)
                 else:
                     o = _apply_gguf_grouped_wo_a(
                         o,

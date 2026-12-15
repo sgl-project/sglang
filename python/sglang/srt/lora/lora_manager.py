@@ -34,7 +34,11 @@ from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.backend.lora_registry import get_backend_from_name
 from sglang.srt.lora.layers import BaseLayerWithLoRA, FusedMoEWithLoRA, get_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
+from sglang.srt.lora.lora_config import (
+    DSV41_ATTN_LORA_NAMES,
+    LoRAConfig,
+    get_normalized_target_modules,
+)
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import (
@@ -772,6 +776,23 @@ class LoRAManager:
             max_lora_rank=max_lora_rank,
             target_modules=target_modules,
         )
+        if self.target_modules & DSV41_ATTN_LORA_NAMES:
+            # Mega consumes packed projections and CP reorders the token rows.
+            if (
+                self.lora_backend.name != "triton_v2"
+                or get_parallel().attn_cp_size > 1
+                or get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+            ):
+                raise ValueError(
+                    "DeepSeek-V4.1 attention LoRA requires --lora-backend triton_v2 "
+                    "without CP or flashmla_mega. Use --dsv4-attn-backend flashmla."
+                )
+            if "self_attn.wo_a" in self.target_modules and getattr(
+                self.base_model, "wo_a_fp8", False
+            ):
+                raise ValueError(
+                    "DeepSeek-V4.1 wo_a LoRA requires a BF16 base projection"
+                )
         self.lora_backend.validate_lora_targets(
             base_model=self.base_model,
             target_modules=self.target_modules,
@@ -866,7 +887,9 @@ class LoRAManager:
             )
             target_modules = self.target_modules
         elif target_modules:
-            self.target_modules = get_normalized_target_modules(target_modules)
+            self.target_modules = get_normalized_target_modules(
+                target_modules, self.base_hf_config
+            )
         else:
             self.target_modules = set()
 
@@ -910,7 +933,7 @@ class LoRAManager:
                 )
 
             adapter_target_modules = get_normalized_target_modules(
-                config.target_modules
+                config.target_modules, self.base_hf_config
             )
 
             if target_modules is not None:
