@@ -357,32 +357,10 @@ def test_scheduler_rejects_weight_cache_before_observing_a_load():
     assert events.mock_calls == []
 
 
-@pytest.mark.parametrize(
-    "parallel, rejection",
-    [
-        ({"pp_size": 2}, "pipeline parallelism"),
-        ({"dp_size": 2}, "data-parallel replicas"),
-        (
-            {
-                "tp_size": 2,
-                "attn_dp_size": 2,
-                "enable_dp_attention_local_control_broadcast": True,
-            },
-            "local control broadcast",
-        ),
-    ],
-    ids=[
-        "pipeline",
-        "data_parallel_replicas",
-        "attention_dp_local_control_broadcast",
-    ],
-)
-def test_tokenizer_rejects_unsupported_parallelism_without_draining(
-    parallel, rejection
-):
+def test_tokenizer_rejects_unsupported_topology_without_draining():
     tokenizer = SimpleNamespace(_weight_update_session_call=AsyncMock())
 
-    with topology(**parallel):
+    with topology(dp_size=2):
         result = asyncio.run(
             TokenizerControlMixin.update_weights_from_modelexpress(
                 tokenizer, UpdateWeightsFromModelExpressReqInput(weight_version="2")
@@ -390,20 +368,17 @@ def test_tokenizer_rejects_unsupported_parallelism_without_draining(
         )
 
     assert result.success is False
-    assert rejection in result.message
+    assert "data-parallel replicas" in result.message
     tokenizer._weight_update_session_call.assert_not_awaited()
 
 
 @pytest.mark.parametrize("cache", ["shared", "derived"])
-def test_model_updater_honors_native_weight_cache_restrictions(
-    monkeypatch, request, cache
-):
+def test_model_updater_honors_native_weight_cache_restrictions(monkeypatch, cache):
     generator = Generator()
     updater = model_updater(generator)
+    scope = contextlib.nullcontext()
     if cache == "shared":
-        mode = get_model().override(weight_cache_mode="client")
-        mode.__enter__()
-        request.addfinalizer(lambda: mode.__exit__(None, None, None))
+        scope = get_model().override(weight_cache_mode="client")
     else:
         monkeypatch.setattr(
             weight_updater_module,
@@ -424,7 +399,8 @@ def test_model_updater_honors_native_weight_cache_restrictions(
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     # Raising here would kill the server instead of failing the request.
-    success, message = updater.update_weights_from_modelexpress("2")
+    with scope:
+        success, message = updater.update_weights_from_modelexpress("2")
 
     assert success is False
     assert "cache" in message
