@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.pool_host.minimax_m3_nvfp4 import (
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
@@ -406,6 +407,22 @@ def cpu_host_allocation(monkeypatch):
             transfer_layer_id_max=kwargs["transfer_layer_id_max"],
         ),
     )
+
+
+def test_minimax_nvfp4_rejects_direct_io_on_hip():
+    """ROCm must reject CUDA-only direct copies before allocating the host pool."""
+    target = make_pool()
+    with (
+        published_topology(device="cpu", hicache_io_backend="direct"),
+        patch("sglang.srt.utils.is_hip", return_value=True),
+        patch.object(
+            MiniMaxM3Nvfp4MainKVPoolHost,
+            "__init__",
+            side_effect=AssertionError("unexpected host pool allocation"),
+        ),
+        pytest.raises(ValueError, match="hicache-io-backend kernel"),
+    ):
+        build_stack(CacheInitParams(False, None, None, target.page_size), target)
 
 
 def test_page_row_host_table_uses_device_aliases(monkeypatch):
