@@ -64,8 +64,6 @@ _ROW_SHARDED_TAIL_MIN_TOKENS = 1024
 # Up to 32k tokens (rows=4096), 1-chunk BM=128 with per-chunk y_rsrc beats 2-chunk
 # (~241 ms vs ~275 ms/92L) because 2-chunk doubles expert weight loads and tile padding.
 _TWO_CHUNK_MOE_MIN_ROWS = 4097
-# from here sglang's A8W4 GEMMs beat AITER's fused_moe (MI350X)
-_A8W4_MOE_MIN_TOKENS = 2048
 
 
 class NextAttnRead(msgspec.Struct, frozen=True):
@@ -1304,8 +1302,9 @@ class KimiK3MoEHip:
 
     @cached_property
     def _a8w4_moe_min_tokens(self) -> Optional[int]:
-        """Token count from which the routed experts run sglang's gfx950 A8W4
-        grouped GEMMs on AITER's preshuffled weights; None keeps AITER."""
+        """First batch size using A4W4 on AITER's preshuffled weights.
+        None keeps the AITER path for every batch size.
+        """
         if not _use_aiter:
             return None
         from sglang.srt.layers.quantization.mxfp4 import (
@@ -1335,7 +1334,9 @@ class KimiK3MoEHip:
                 "Kimi-K3 A8W4 MoE: layers not eligible, AITER fused_moe kept"
             )
             return None
-        return _A8W4_MOE_MIN_TOKENS
+        # The row-sharded front quantizes before the gather. It must use
+        # the same cutoff as the routed GEMMs that consume those rows.
+        return max(2048, envs.SGLANG_ROCM_K3_A4W4_MIN_TOKENS.get())
 
     @cached_property
     def _a8w4_moe_max_tokens(self) -> int:

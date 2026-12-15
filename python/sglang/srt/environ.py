@@ -1192,6 +1192,9 @@ class Envs:
     # Enabled by default for supported configurations; set to 0 to disable.
     SGLANG_M3_USE_AITER_FUSED_QKNORM = EnvBool(True)
     SGLANG_USE_AITER_AG = EnvBool(True)
+    # Kimi-K3 gfx950 prefill: raise the A4W4 cutoff to keep AITER's MXFP8
+    # activations for more small batches. The minimum is 2048 tokens.
+    SGLANG_ROCM_K3_A4W4_MIN_TOKENS = EnvInt(2048)
     # Kimi-K3 gfx950 prefill: the MoE front on row shards, shared experts TP-sharded
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(True)
     # Kimi-K3 gfx950 prefill: leave the stream on each rank's rows after the row-sharded tail
