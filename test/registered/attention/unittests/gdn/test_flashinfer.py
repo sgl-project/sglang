@@ -1,10 +1,13 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, sentinel
 
 import torch
 
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    set_external_prefill_body,
+)
 from sglang.srt.utils import is_flashinfer_available
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.gdn_attention import (
@@ -411,23 +414,31 @@ class TestFlashInferLinearGDNBackendCorrectness(CustomTestCase):
         # Three sequences of four heads fit FlashInfer's context-parallel bound;
         # a zero bound forces sparse checkpoints.
         linear_backend._max_context_parallel_prefill_seqs = 0
-        results = []
-        # Sparse checkpoints run the native kernel; keep the dense run there too.
+        results, rows = [], []
+        # Sparse checkpoints run the native kernel; keep the dense runs there too.
         with patch.object(
             flashinfer.gdn_prefill, "should_use_cp_host", return_value=False
         ):
-            for prefill_fusion in (False, True):
+            # Dense, sparse, then dense again under a kernel plugin's prefill body.
+            for prefill_fusion, prefill_body in (
+                (False, None),
+                (True, None),
+                (True, sentinel.prefill_body),
+            ):
                 cache.conv[0].copy_(initial_conv)
                 cache.temporal.copy_(initial_ssm)
                 linear_backend._flashinfer_prefill_fusion = prefill_fusion
+                set_external_prefill_body(fixture.runner.model, prefill_body)
                 output = run_gdn_fixture_eager(fixture)
                 results.append((output, cache.conv[0].clone(), cache.temporal.clone()))
+                indices = linear_backend.forward_metadata.state_checkpoint_indices
+                rows.append(None if indices is None else indices.tolist())
 
         # Only packed checkpoints 1 and 3, the tracked ones, are stored.
-        rows = linear_backend.forward_metadata.state_checkpoint_indices
-        self.assertEqual(rows.tolist(), [-1, 0, -1, 1])
-        for dense, sparse in zip(*results):
+        self.assertEqual(rows, [None, [-1, 0, -1, 1], None])
+        for dense, sparse, plugin in zip(*results):
             torch.testing.assert_close(sparse, dense, rtol=0, atol=0)
+            torch.testing.assert_close(plugin, dense, rtol=0, atol=0)
 
     def test_sparse_prefill_checkpoints_match_dense_checkpoints(self):
         from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
