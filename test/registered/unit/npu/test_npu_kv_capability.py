@@ -193,36 +193,42 @@ def _build_pool(
 
 
 class TestNpuMlaPoolLayout(CustomTestCase):
-    def assertLayerIdsAlign(self, pool, expected):
+    def assertLayerIdsAlign(self, pool, expected, expected_state):
         ptrs, _, item_lens = pool.get_contiguous_buf_infos()
         layer_ids = pool.get_kv_layer_ids()
         self.assertEqual(layer_ids, expected)
         self.assertEqual(len(layer_ids), len(ptrs))
         self.assertEqual(len(layer_ids), len(item_lens))
-        self.assertEqual(len(layer_ids), len(pool.get_dcp_remote_decode_layout()))
+        state_ptrs, _, state_item_lens = pool.get_state_buf_infos()
+        state_layer_ids = pool.get_state_layer_ids()
+        self.assertEqual(state_layer_ids, expected_state)
+        self.assertEqual(len(state_layer_ids), len(state_ptrs))
+        self.assertEqual(len(state_layer_ids), len(state_item_lens))
+        self.assertTrue(set(ptrs).isdisjoint(state_ptrs))
 
     def test_packed_pool_layer_ids_match_the_pd_entries(self):
-        """The packed record transfers no V buffers; the layer ids used to list
-        K and V per layer and so outnumbered the PD entries (8 ids, 6 buffers)."""
+        """Packed KV has no V entries; indexer keys/scales register as state."""
         pool = _build_pool(FP8)
         self.assertEqual(pool.v_buffer.shape[-1], 0)
-        self.assertLayerIdsAlign(pool, [0, 1] * 3)
+        self.assertLayerIdsAlign(pool, [0, 1], [0, 1] * 2)
 
-    def test_int8_pool_transfers_packed_k_and_bf16_index_k(self):
-        """INT8 main KV is the packed record; the indexer stays BF16 with no
-        scale buffer, so PD moves K (656 B rows) and index K (256 B rows)."""
+    def test_int8_pool_transfers_packed_k_and_int8_index_k(self):
+        """INT8 main KV defaults to INT8 index K and FP16 index scales."""
         pool = _build_pool(INT8, arch35=False)
         self.assertEqual(pool.k_buffer.dtype, INT8)
         self.assertEqual(pool.v_buffer.shape[-1], 0)
-        self.assertEqual(pool.index_k_buffer.dtype, torch.bfloat16)
-        self.assertIsNone(pool.index_k_scale_buffer)
-        self.assertLayerIdsAlign(pool, [0, 1] * 2)
+        self.assertEqual(pool.index_k_buffer.dtype, INT8)
+        self.assertEqual(pool.index_k_scale_buffer.dtype, torch.float16)
+        self.assertLayerIdsAlign(pool, [0, 1], [0, 1] * 2)
         _, _, item_lens = pool.get_contiguous_buf_infos()
         page_size = pool.page_size
         self.assertEqual(
             item_lens,
-            [PACKED_KV_CACHE_DIM * page_size] * 2
-            + [INDEX_HEAD_DIM * 2 * page_size] * 2,
+            [PACKED_KV_CACHE_DIM * page_size] * 2,
+        )
+        self.assertEqual(
+            pool.get_state_buf_infos()[2],
+            [INDEX_HEAD_DIM * page_size] * 2 + [2 * page_size] * 2,
         )
 
     def test_int8_main_kv_composes_with_the_int8_indexer(self):
@@ -233,14 +239,16 @@ class TestNpuMlaPoolLayout(CustomTestCase):
         self.assertEqual(pool.k_buffer.dtype, INT8)
         self.assertEqual(pool.index_k_buffer.dtype, INT8)
         self.assertEqual(pool.index_k_scale_buffer.dtype, torch.float16)
-        self.assertLayerIdsAlign(pool, [0, 1] * 3)
+        self.assertLayerIdsAlign(pool, [0, 1], [0, 1] * 2)
         _, _, item_lens = pool.get_contiguous_buf_infos()
         page_size = pool.page_size
         self.assertEqual(
             item_lens,
-            [PACKED_KV_CACHE_DIM * page_size] * 2
-            + [INDEX_HEAD_DIM * page_size] * 2
-            + [2 * page_size] * 2,
+            [PACKED_KV_CACHE_DIM * page_size] * 2,
+        )
+        self.assertEqual(
+            pool.get_state_buf_infos()[2],
+            [INDEX_HEAD_DIM * page_size] * 2 + [2 * page_size] * 2,
         )
 
     def test_fp8_record_keeps_its_own_quantized_indexer(self):
@@ -255,18 +263,19 @@ class TestNpuMlaPoolLayout(CustomTestCase):
         """Index K entries carry indexer_layer_ids (compact layout), unpacked
         pools keep their V entries, and a combined buffer has one per layer."""
         cases = (
-            (FP8, {"indexer_layer_ids": (5,)}, [4, 5, 5, 5]),
-            (torch.bfloat16, {"indexer_layer_ids": (5,)}, [4, 5, 4, 5, 5]),
+            (FP8, {"indexer_layer_ids": (5,)}, [4, 5], [5, 5]),
+            (torch.bfloat16, {"indexer_layer_ids": (5,)}, [4, 5, 4, 5], [5]),
             (
                 torch.bfloat16,
                 {"index_head_dim": None, "use_combined_kv_buffer": True},
                 [4, 5],
+                [],
             ),
         )
-        for dtype, kwargs, expected in cases:
+        for dtype, kwargs, expected, expected_state in cases:
             with self.subTest(dtype=dtype, kwargs=kwargs):
                 pool = _build_pool(dtype, start_layer=4, **kwargs)
-                self.assertLayerIdsAlign(pool, expected)
+                self.assertLayerIdsAlign(pool, expected, expected_state)
 
     def test_combined_packed_buffer_gives_a_bf16_rope_placeholder(self):
         """A combined buffer holds only the packed record. As in the split
@@ -284,7 +293,7 @@ class TestNpuMlaPoolLayout(CustomTestCase):
                 self.assertEqual(v_cache.dtype, torch.bfloat16)
                 self.assertEqual(v_cache.shape, (*k_cache.shape[:-1], 0))
                 # PD still moves only the combined record, one entry per layer.
-                self.assertLayerIdsAlign(pool, [0, 1])
+                self.assertLayerIdsAlign(pool, [0, 1], [0, 1] * 2)
 
     def test_combined_unpacked_buffer_keeps_its_rope_slice(self):
         """Without the packed record, the combined buffer's rope cache stays
@@ -305,7 +314,7 @@ class TestNpuMlaPoolLayout(CustomTestCase):
             # (kv dtype, arch35, indexer recipe, read dtype, stored dtype)
             (bf16, False, None, bf16, bf16),
             (bf16, False, QUANT_MODE_TOKEN_INT8, INT8, INT8),
-            (INT8, False, None, bf16, bf16),
+            (INT8, False, None, INT8, INT8),
             (INT8, False, QUANT_MODE_TOKEN_INT8, INT8, INT8),
             (FP8, True, None, FP8, FP8),
             (e5m2, False, None, e5m2, torch.uint8),
@@ -327,7 +336,9 @@ class TestNpuMlaPoolLayout(CustomTestCase):
                         0,
                         torch.tensor([1, 2]),
                         torch.zeros(
-                            2, INDEX_HEAD_DIM, dtype=bf16 if recipe is None else INT8
+                            2,
+                            INDEX_HEAD_DIM,
+                            dtype=INT8 if read_dtype == INT8 else bf16,
                         ),
                     )
                 write = torch_npu.npu_scatter_nd_update_.call_args
@@ -380,10 +391,15 @@ class TestHostPoolMirrorsTheDevicePool(CustomTestCase):
         self.addCleanup(host.destroy)
         return host
 
-    def test_int8_main_kv_mirrors_with_and_without_the_int8_indexer(self):
+    # This layout test does not depend on the CI worker's RAM allowance.
+    @patch(
+        "sglang.srt.mem_cache.pool_host.base.available_host_memory_bytes",
+        return_value=16 * 1024**3,
+    )
+    def test_quantized_main_kv_mirrors_the_indexer(self, _memory):
         # (main dtype, arch35, indexer recipe, index K dtype, scale dtype)
         cases = (
-            (INT8, False, None, torch.bfloat16, None),
+            (INT8, False, None, INT8, torch.float16),
             (INT8, False, QUANT_MODE_TOKEN_INT8, INT8, torch.float16),
             (FP8, True, None, FP8, torch.float32),
         )
@@ -535,8 +551,7 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         self.assertEqual(kwargs["kv_cache_dim"], PACKED_KV_CACHE_DIM)
 
     def test_int8_record_rejects_the_dsa_cache_layer_split(self):
-        """The CP layer-split pool allocates its indexer cache in the main KV
-        store dtype, so it cannot hold the INT8 record's BF16 indexer."""
+        """The CP layer-split pool does not support INT8 indexer scales."""
         self._use_npu(arch35=False)
         with (
             patch(
@@ -718,13 +733,12 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
     def test_sizer_matches_the_pool(self):
         """The sizer and the pool are written separately; a pool that outgrows
         its budget overruns device memory."""
-        # FP8 on arch35: FP8 index K plus one FP32 scale; BF16: no scale; an
-        # INT8 main KV keeps the BF16 indexer, not a one-byte one, unless the
-        # INT8 indexer recipe asks for INT8 index K plus one FP16 scale.
+        # FP8 on arch35: FP8 index K plus one FP32 scale; BF16: no scale;
+        # INT8 main KV defaults to INT8 index K plus one FP16 scale.
         for dtype, arch35, indexer_kv_cache_dtype, per_token in (
             (FP8, True, None, 132),
             (torch.bfloat16, False, None, 256),
-            (INT8, False, None, 256),
+            (INT8, False, None, 130),
             (torch.bfloat16, False, "int8", 130),
             (INT8, False, "int8", 130),
         ):
@@ -1035,11 +1049,9 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
             )
 
     def test_indexer_writes_and_reads_bf16_without_quantization(self):
-        """The indexer quantizes whenever the pool has a scale buffer; an INT8
-        main KV alone must leave it BF16 and off the quantized lightning
-        indexer."""
+        """A BF16 main KV without an indexer recipe uses the BF16 indexer."""
         bf16 = torch.bfloat16
-        self._run_indexer(self.pool)
+        self._run_indexer(_build_pool(bf16, arch35=False))
         self.torch_npu.npu_quant_lightning_indexer.assert_not_called()
         self.torch_npu.npu_dynamic_quant.assert_not_called()
         written = self.torch_npu.npu_scatter_nd_update_.call_args.args[2]
@@ -1047,28 +1059,30 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
         key = self.torch_npu.npu_lightning_indexer.call_args.kwargs["key"]
         self.assertEqual(key.dtype, bf16)
 
-    def test_int8_indexer_recipe_quantizes_on_an_int8_main_kv(self):
-        """With the INT8 indexer recipe on top, the indexer writes INT8 keys
-        and FP16 scales and selects through the quantized lightning indexer."""
-        pool = _build_pool(INT8, arch35=False, indexer_quant_mode=QUANT_MODE_TOKEN_INT8)
-        npu_ops = MagicMock(name="torch.ops.npu")
-        with patch.object(torch.ops, "npu", npu_ops, create=True):
-            self._run_indexer(pool)
-        self.torch_npu.npu_lightning_indexer.assert_not_called()
-        self.assertEqual(
-            self.torch_npu.npu_dynamic_quant.call_args.kwargs["dst_type"], INT8
-        )
-        written = [
-            call.args[2]
-            for call in self.torch_npu.npu_scatter_nd_update_.call_args_list
-        ]
-        self.assertEqual(
-            sorted(str(w.dtype) for w in written),
-            sorted([str(INT8), str(torch.float16)]),
-        )
-        read = npu_ops.npu_quant_lightning_indexer.call_args.kwargs
-        self.assertEqual(read["key"].dtype, INT8)
-        self.assertEqual(read["key_dequant_scale"].dtype, torch.float16)
+    def test_int8_indexer_quantizes_on_an_int8_main_kv(self):
+        """Default and explicit INT8 indexers write keys and scales."""
+        for recipe in (None, QUANT_MODE_TOKEN_INT8):
+            with self.subTest(recipe=recipe):
+                self.torch_npu.reset_mock()
+                pool = _build_pool(INT8, arch35=False, indexer_quant_mode=recipe)
+                npu_ops = MagicMock(name="torch.ops.npu")
+                with patch.object(torch.ops, "npu", npu_ops, create=True):
+                    self._run_indexer(pool)
+                self.torch_npu.npu_lightning_indexer.assert_not_called()
+                self.assertEqual(
+                    self.torch_npu.npu_dynamic_quant.call_args.kwargs["dst_type"], INT8
+                )
+                written = [
+                    call.args[2]
+                    for call in self.torch_npu.npu_scatter_nd_update_.call_args_list
+                ]
+                self.assertEqual(
+                    sorted(str(w.dtype) for w in written),
+                    sorted([str(INT8), str(torch.float16)]),
+                )
+                read = npu_ops.npu_quant_lightning_indexer.call_args.kwargs
+                self.assertEqual(read["key"].dtype, INT8)
+                self.assertEqual(read["key_dequant_scale"].dtype, torch.float16)
 
 
 if __name__ == "__main__":

@@ -19,12 +19,13 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.sampler import top_p_normalize_probs_torch
 from sglang.srt.layers.sampling_renorm import (
     min_p_renorm_prob,
+    request_top_p_renorm,
     top_k_renorm_prob,
     top_p_renorm_prob,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_schedule, get_spec
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_cuda, is_npu
@@ -113,7 +114,7 @@ def _dflash_npu_top_k_top_p_renorm_prob(
 def _dflash_top_k_renorm_prob(
     probs: torch.Tensor, top_ks: torch.Tensor
 ) -> torch.Tensor:
-    if top_k_renorm_prob is not None:
+    if top_k_renorm_prob is not None and probs.device.type != "cpu":
         return top_k_renorm_prob(probs, top_ks)
 
     npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ks=top_ks)
@@ -134,7 +135,7 @@ def _dflash_top_k_renorm_prob(
 def _dflash_top_p_renorm_prob(
     probs: torch.Tensor, top_ps: torch.Tensor
 ) -> torch.Tensor:
-    if top_p_renorm_prob is not None:
+    if top_p_renorm_prob is not None and probs.device.type != "cpu":
         return top_p_renorm_prob(probs, top_ps)
     npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ps=top_ps)
     if npu_probs is not None:
@@ -212,24 +213,9 @@ def scale_kv_cell_size_per_token_for_dflash(
 
 
 def resolve_dflash_verify_mask_policy(attn_backend: Any) -> tuple[str, bool]:
-    from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
-    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
-    backend = attn_backend
-    for _ in range(4):
-        if isinstance(backend, HybridAttnBackend):
-            # Resolve wrappers down to the backend that runs TARGET_VERIFY
-            backend = backend._select_backend(ForwardMode.TARGET_VERIFY)
-            continue
-        if isinstance(backend, TboAttnBackend):
-            # primary and children come from the same creator.
-            backend = backend.primary
-            continue
-        full_backend = getattr(backend, "full_attn_backend", None)
-        if full_backend is None:
-            break
-        backend = full_backend
+    backend = attn_backend.resolve(ForwardMode.TARGET_VERIFY)
     backend_name = type(backend).__name__
     return backend_name, (backend_name not in _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS)
 
@@ -360,6 +346,20 @@ def get_dflash_attention_sliding_window_size(config: Any) -> Optional[int]:
     )
     if sliding_window is None and is_nemotron_35_draft_config(config):
         sliding_window = _get_dflash_config(config).get("swa_window_size")
+    elif sliding_window is None:
+        dflash_config = _get_dflash_config(config)
+        architectures = _cfg_get(config, "architectures", None) or []
+        if "DFlashDraftModel" in architectures and dflash_config.get("use_swa") is True:
+            # Qwen3Config can clear the window despite explicit sliding layers.
+            sliding_window = dflash_config.get("swa_window_size")
+            if (
+                isinstance(sliding_window, bool)
+                or not isinstance(sliding_window, Integral)
+                or sliding_window <= 0
+            ):
+                raise ValueError(
+                    "DFLASH dflash_config.swa_window_size must be a positive integer."
+                )
     if sliding_window is None:
         raise ValueError(
             "DFLASH sliding_attention layers require config.sliding_window."
@@ -615,9 +615,11 @@ class DFlashDraftConfig:
     pure_draft_prefix_len: Optional[int]
     gru_hidden_dim: Optional[int]
     emb_dim: Optional[int]
+    has_own_lm_head: bool = False
     attention_sink_bias: bool = False
     attention_value_scale: Optional[float] = None
     is_mla: bool = False
+    corrector: Optional[dict] = None
 
     @property
     def is_domino(self) -> bool:
@@ -664,6 +666,36 @@ class DFlashDraftConfig:
                     f"target_layer_ids[{idx}]={val}, target_num_layers={target_num_layers}."
                 )
         return resolved
+
+
+def _parse_domino_corrector(config: dict) -> dict:
+    corrector = config.get("corrector")
+    dimensions = ("d_model", "layers", "heads", "context_window")
+    if not isinstance(corrector, dict) or set(corrector) != {
+        *dimensions,
+        "context_attention",
+    }:
+        raise ValueError(
+            "DFLASH transformer corrector requires d_model, layers, heads, "
+            "context_window and context_attention."
+        )
+    for key in dimensions:
+        value = corrector[key]
+        if type(value) is not int or value < 1:
+            raise ValueError(f"DFLASH corrector.{key} must be a positive integer.")
+    if corrector["d_model"] % (2 * corrector["heads"]):
+        raise ValueError("DFLASH corrector requires an even rotary dimension per head.")
+    if corrector["context_attention"] is not True:
+        raise ValueError(
+            "DFLASH transformer corrector requires context_attention=true."
+        )
+    if (
+        config.get("layer_fusion") is not None
+        or config.get("layer_fusion_tap_norm") not in (None, "none")
+        or config.get("context_kv") not in (None, "shared")
+    ):
+        raise ValueError("DFLASH transformer corrector requires shared target context.")
+    return corrector
 
 
 def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
@@ -782,6 +814,12 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
                 f"got {mask_token_id}."
             )
 
+    has_own_lm_head = _cfg_get(draft_hf_config, "has_own_lm_head", False)
+    if not isinstance(has_own_lm_head, bool):
+        raise ValueError(
+            f"DFLASH has_own_lm_head must be a bool, got {has_own_lm_head!r}."
+        )
+
     # MiMo DFlash draft extras: per-head attention sink bias and V value scale.
     raw_attention_sink_bias = dflash_cfg.get("attention_sink_bias", False)
     if not isinstance(raw_attention_sink_bias, bool):
@@ -819,6 +857,8 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
     pure_draft_prefix_len = None
     gru_hidden_dim = None
     emb_dim = None
+    corrector = None
+    conditional_head = dflash_cfg.get("conditional_head", "gru")
     if projector_type == "domino":
         shift_label = dflash_cfg.get(
             "shift_label", _cfg_get(draft_hf_config, "shift_label", None)
@@ -864,19 +904,44 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
                 "DFLASH Domino requires dflash_config.shift_label to be a bool, "
                 f"got {shift_label!r}."
             )
-        if pure_draft_prefix_len != 1:
+        if conditional_head == "transformer":
+            corrector = _parse_domino_corrector(dflash_cfg)
+            if shift_label or pure_draft_prefix_len is None:
+                raise ValueError(
+                    "DFLASH transformer corrector requires shift_label=false and "
+                    "a non-negative pure_draft_prefix_len."
+                )
+            if gru_hidden_dim is not None or selector_rank:
+                raise ValueError(
+                    "DFLASH transformer corrector replaces the GRU and selector."
+                )
+            if output_multiplier != 1.0 or final_logit_softcapping is not None:
+                raise ValueError(
+                    "DFLASH transformer corrector requires unscaled LM head logits."
+                )
+        elif conditional_head == "gru":
+            if pure_draft_prefix_len != 1:
+                raise ValueError(
+                    "DFLASH Domino GRU requires pure_draft_prefix_len=1, "
+                    f"got {pure_draft_prefix_len!r}."
+                )
+            if gru_hidden_dim is None:
+                raise ValueError("DFLASH Domino requires dflash_config.gru_hidden_dim.")
+        else:
             raise ValueError(
-                "DFLASH Domino currently requires pure_draft_prefix_len=1, "
-                f"got {pure_draft_prefix_len!r}."
+                f"Unsupported DFLASH Domino conditional_head={conditional_head!r}."
             )
-        if gru_hidden_dim is None:
-            raise ValueError("DFLASH Domino requires dflash_config.gru_hidden_dim.")
         if emb_dim is None:
             raise ValueError("DFLASH Domino requires dflash_config.emb_dim.")
         if block_size is not None and block_size <= 1:
             raise ValueError(
                 f"DFLASH Domino requires block_size > 1, got {block_size}."
             )
+
+    if corrector is None and (
+        "corrector" in dflash_cfg or conditional_head == "transformer"
+    ):
+        raise ValueError("DFLASH corrector requires a Domino transformer head.")
 
     return DFlashDraftConfig(
         num_hidden_layers=num_hidden_layers,
@@ -896,9 +961,11 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
         pure_draft_prefix_len=pure_draft_prefix_len,
         gru_hidden_dim=gru_hidden_dim,
         emb_dim=emb_dim,
+        has_own_lm_head=has_own_lm_head,
         attention_sink_bias=attention_sink_bias,
         attention_value_scale=attention_value_scale,
         is_mla=is_mla,
+        corrector=corrector,
     )
 
 
@@ -941,10 +1008,10 @@ def apply_dflash_simulated_acceptance(
     *,
     candidates: torch.Tensor,
     target_predict: Optional[torch.Tensor],
-    accept_len: torch.Tensor,
-    commit_lens: torch.Tensor,
-    bonus: torch.Tensor,
-    out_tokens: torch.Tensor,
+    num_correct_drafts: torch.Tensor,
+    accept_lens: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+    accept_tokens: torch.Tensor,
     simulate_acc_len: float,
     simulate_acc_method: str,
     simulate_acc_token_mode: str,
@@ -961,10 +1028,10 @@ def apply_dflash_simulated_acceptance(
     real_draft_tokens = simulate_acc_token_mode == "real-draft-token"
 
     # sample_simulated_acc_len clamps to [1, block_size].
-    forced_commit_len = sample_simulated_acc_len(
+    forced_num_accept_tokens = sample_simulated_acc_len(
         simulate_acc_len, simulate_acc_method, block_size, generator=generator
     )
-    forced_accept_len = forced_commit_len - 1
+    forced_num_correct_drafts = forced_num_accept_tokens - 1
 
     target_bonus_tokens = None
     if real_draft_tokens and target_predict is None:
@@ -972,39 +1039,45 @@ def apply_dflash_simulated_acceptance(
         # argmax; only the forced row of each request is read.
         vocab_size = next_token_logits.shape[-1]
         target_bonus_tokens = sampling_argmax(
-            next_token_logits.view(bs, block_size, vocab_size)[:, forced_accept_len]
+            next_token_logits.view(bs, block_size, vocab_size)[
+                :, forced_num_correct_drafts
+            ]
         )
     elif real_draft_tokens:
-        target_bonus_tokens = target_predict[:, forced_accept_len]
+        target_bonus_tokens = target_predict[:, forced_num_correct_drafts]
 
     if _is_cuda and candidates.is_cuda:
         dflash_simulated_accept(
             candidates=candidates,
             target_bonus_tokens=target_bonus_tokens,
-            forced_num_accept_tokens=forced_commit_len,
-            num_correct_drafts_out=accept_len,
-            num_accept_tokens_out=commit_lens,
-            bonus_tokens_out=bonus,
-            out_tokens=out_tokens,
+            forced_num_accept_tokens=forced_num_accept_tokens,
+            num_correct_drafts_out=num_correct_drafts,
+            num_accept_tokens_out=accept_lens,
+            bonus_tokens_out=bonus_tokens,
+            out_tokens=accept_tokens,
             fixed_token=fixed_token_id,
             prefix_lens=prefix_lens,
             new_seq_lens_out=new_seq_lens,
         )
         return new_seq_lens
 
-    accept_len.fill_(forced_accept_len)
-    commit_lens.fill_(forced_commit_len)
+    num_correct_drafts.fill_(forced_num_correct_drafts)
+    accept_lens.fill_(forced_num_accept_tokens)
 
     if not real_draft_tokens:
-        bonus.fill_(fixed_token_id)
-        out_tokens.fill_(fixed_token_id)
+        bonus_tokens.fill_(fixed_token_id)
+        accept_tokens.fill_(fixed_token_id)
         return None
 
-    out_tokens.zero_()
-    if forced_accept_len > 0:
-        out_tokens[:, :forced_accept_len].copy_(candidates[:, 1:forced_commit_len])
-    bonus.copy_(target_bonus_tokens.to(dtype=bonus.dtype))
-    out_tokens[:, forced_accept_len].copy_(bonus.to(dtype=out_tokens.dtype))
+    accept_tokens.zero_()
+    if forced_num_correct_drafts > 0:
+        accept_tokens[:, :forced_num_correct_drafts].copy_(
+            candidates[:, 1:forced_num_accept_tokens]
+        )
+    bonus_tokens.copy_(target_bonus_tokens.to(dtype=bonus_tokens.dtype))
+    accept_tokens[:, forced_num_correct_drafts].copy_(
+        bonus_tokens.to(dtype=accept_tokens.dtype)
+    )
     return None
 
 
@@ -1226,7 +1299,7 @@ def build_speculative_verify_target_probs(
                     sampling_info.top_ps, draft_token_num, dim=0
                 )
                 scaled_logits = next_token_logits / expanded_temperature
-                if is_cuda() and getattr(sampling_info, "sampling_seed", None) is None:
+                if is_cuda() and sampling_info.sampling_seeds is None:
                     adjusted_top_ps = _adjust_top_p_for_top_k(
                         topk_logits, scaled_logits, repeated_top_ps[:, None]
                     ).squeeze(-1)
@@ -1237,7 +1310,12 @@ def build_speculative_verify_target_probs(
                         - torch.logsumexp(scaled_logits, dim=-1)
                     )
                     adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
-                topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
+                topk_probs = request_top_p_renorm(
+                    topk_probs,
+                    adjusted_top_ps,
+                    sampling_info,
+                    _dflash_top_p_renorm_prob,
+                )
 
             target_probs = topk_probs.new_zeros(next_token_logits.shape)
             target_probs.scatter_(1, topk_indices, topk_probs)
@@ -1246,9 +1324,11 @@ def build_speculative_verify_target_probs(
     if not sparse_topk_applied:
         target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
         if need_top_p:
-            target_probs = _dflash_top_p_renorm_prob(
+            target_probs = request_top_p_renorm(
                 target_probs,
                 torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
+                sampling_info,
+                _dflash_top_p_renorm_prob,
             )
         if need_top_k:
             target_probs = _dflash_top_k_renorm_prob(
@@ -1263,26 +1343,20 @@ def build_speculative_verify_target_probs(
     return target_probs.view(bs, draft_token_num, -1).contiguous()
 
 
-def commit_accept(candidates, accept_len, bonus_tokens):
-    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
-    out_tokens[:, :-1].copy_(candidates[:, 1:])
-    out_tokens[:, -1].fill_(0)
-    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
-    return out_tokens, accept_len.to(torch.int32) + 1
+def block_accept_tokens(candidates, num_correct_drafts, bonus_tokens):
+    accept_tokens = torch.empty_like(candidates, dtype=torch.int64)
+    accept_tokens[:, :-1].copy_(candidates[:, 1:])
+    accept_tokens[:, -1].fill_(0)
+    accept_tokens.scatter_(
+        1, num_correct_drafts.to(torch.int64)[:, None], bonus_tokens[:, None]
+    )
+    return accept_tokens, num_correct_drafts.to(torch.int32) + 1
 
 
-def validate_dflash_request(
-    req: Req, enable_overlap: bool, bound_runtime: bool, supports_grammar: bool = True
-) -> Optional[str]:
+def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
     """bound_runtime is the same on every rank, so every rank rejects alike."""
-    if enable_overlap and req.return_hidden_states:
+    if get_schedule().launches_before_result and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."
-    params = req.sampling_params
-    if not supports_grammar and any(
-        x is not None
-        for x in (params.json_schema, params.regex, params.ebnf, params.structural_tag)
-    ):
-        return "This speculative algorithm does not support constrained decoding."
 
     if bound_runtime and uses_penalty(req.sampling_params):
         return (
@@ -1292,3 +1366,7 @@ def validate_dflash_request(
         )
 
     return None
+
+
+def is_dmtp_draft_config(draft_hf_config: Any) -> bool:
+    return bool(_get_dflash_config(draft_hf_config).get("mtp_t1_residual", False))

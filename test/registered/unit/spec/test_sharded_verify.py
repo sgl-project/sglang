@@ -4,10 +4,12 @@ import unittest
 
 import torch
 
+from sglang.srt.distributed.device_communicators.vocab_exchange import (
+    gather_full_logits,
+)
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
-    gather_full_logits,
     key_splits,
     keys_to_tokens,
     shard_keys,
@@ -15,7 +17,7 @@ from sglang.srt.speculative.sharded_verify import (
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
 
 VOCAB = 248320

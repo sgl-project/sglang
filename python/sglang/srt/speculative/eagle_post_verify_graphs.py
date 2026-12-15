@@ -34,8 +34,6 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.sampling.sampling_pipeline import VerifyStep
-from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.speculative.eagle_utils import eagle_sample
 
 if TYPE_CHECKING:
@@ -51,14 +49,6 @@ _NUM_WARMUP = 2
 _MAX_POST_VERIFY_STATES = 64
 # SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD: a round's inputs and its forced length staged in one launch.
 _ONE_LAUNCH_LOAD = envs.SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD.get()
-
-
-class PostVerifyGraphAccept(VerifyAccept, frozen=True, kw_only=True):
-    """A tree accept plus the commit outputs the graphs also computed."""
-
-    new_seq_lens: torch.Tensor
-    bonus_tokens: torch.Tensor
-    prepared_draft_extend_inputs: Optional[tuple]
 
 
 class EaglePostVerifyGraphs:
@@ -90,18 +80,18 @@ class EaglePostVerifyGraphs:
         logits_output: Any,
         can_run_cuda_graph: bool,
         max_top_k: Optional[int] = None,
-    ) -> Optional[PostVerifyGraphAccept]:
-        """The accept and commit outputs from the post-verify graphs, or None
-        when the eager accept runs instead. max_top_k: the compact top-k
-        branch's support (compact_verify_max_top_k), None for the dense
-        branch."""
+    ) -> Optional[tuple]:
+        """(predict, accept_lens, accept_index, new_seq_lens, bonus_tokens,
+        draft-extend inputs) from the post-verify graphs, or None when the eager
+        accept runs instead. max_top_k: the compact top-k branch's support
+        (compact_verify_max_top_k), None for the dense branch."""
         self.join()
         key = self._key(
             batch, verify_input, logits_output, can_run_cuda_graph, max_top_k
         )
         if key is None:
             return None
-        outputs = self._graphs.run(
+        return self._graphs.run(
             key=key,
             inputs=_post_verify_inputs(
                 batch, verify_input, self._verify_state_slots(batch)
@@ -110,17 +100,6 @@ class EaglePostVerifyGraphs:
                 staged, batch, verify_input, logits_output, max_top_k
             ),
             sim_max_len=verify_input.max_tree_depth,
-        )
-        if outputs is None:
-            return None
-        predict, accept_lens, accept_index, new_seq_lens, bonus_tokens, extend = outputs
-        return PostVerifyGraphAccept(
-            tokens=predict,
-            accept_lens=accept_lens,
-            accept_index=accept_index,
-            new_seq_lens=new_seq_lens,
-            bonus_tokens=bonus_tokens,
-            prepared_draft_extend_inputs=extend,
         )
 
     def _verify_state_slots(self, batch: ScheduleBatch) -> Optional[ForwardStateSlots]:
@@ -161,6 +140,8 @@ class EaglePostVerifyGraphs:
         from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
 
         info = batch.sampling_info
+        logits_layout = logits_output.next_token_logits_layout
+        is_vocab_sharded = logits_layout is not None and logits_layout.kind == "vocab"
         if (
             not can_run_cuda_graph
             or batch.forward_mode.is_idle()
@@ -172,10 +153,7 @@ class EaglePostVerifyGraphs:
             or info.facts.seeded
             or info.facts.need_min_p
             # compute_spec_logprobs reads the gathered logits off logits_output
-            or (
-                batch.return_logprob
-                and logits_output.next_token_logits_vocab_shard is not None
-            )
+            or (batch.return_logprob and is_vocab_sharded)
         ):
             return None
         return (
@@ -191,7 +169,7 @@ class EaglePostVerifyGraphs:
             # the graphs read the verify logits in place; a runner may own several
             logits_output.next_token_logits.data_ptr(),
             # shards borrow the full logits storage, so the pointer alone is ambiguous
-            logits_output.next_token_logits_vocab_shard is not None,
+            is_vocab_sharded,
         )
 
     def _make_slot(
@@ -221,7 +199,7 @@ class EaglePostVerifyGraphs:
             unused_sampling_tensor=torch.empty(0, device=batch.device),
             return_logprob=bool(batch.return_logprob),
             logits=logits_output.next_token_logits,
-            vocab_shard=logits_output.next_token_logits_vocab_shard,
+            logits_layout=logits_output.next_token_logits_layout,
             staged=staged,
             device=batch.device,
             forward_mode=batch.forward_mode,
@@ -278,7 +256,7 @@ class EaglePostVerifyGraphs:
             state_slots = ForwardStateSlots(
                 staged["state_slots"],
                 staged.get("track_state_slots"),
-                staged.get("ring_rows"),
+                staged.get("request_units"),
             )
         commit_mamba_states_after_verify(
             self._target_worker,
@@ -295,15 +273,13 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
     """eagle_sample over the slot's staged inputs with the hooks' local keys."""
     staged = slot.staged
     unused = slot.unused_sampling_tensor
-    # Only the staged tensors change between replays. Keys exclude min-p,
-    # watermark and seeded rounds, and greedy keys read no sampling tensor, so the
-    # remaining fields are empty or None: a reader fails rather than seeing the
-    # capture round's values.
+    # Only the staged tensors change between replays; the rest stay empty or None
+    # so a stray read fails rather than seeing the capture round's values.
     assert slot.facts.all_greedy or "temperatures" in staged
     sampling_info = SimpleNamespace(
-        step_penalties=None,
+        penalties=None,
         logit_bias=None,
-        sampling_seed=None,
+        sampling_seeds=None,
         watermark=None,
         facts=slot.facts,
         temperatures=staged.get("temperatures", unused),
@@ -331,20 +307,16 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         req_pool_indices=staged["req_pool_indices"],
         return_logprob=slot.return_logprob,
     )
-    # Post-verify graph eligibility excludes every stage, seeded, and min-p round,
-    # so the slot's facts hold all that eagle_sample reads.
-    verify = VerifyStep(
-        batch=batch, facts=slot.facts, watermark=None, watermark_full_mask=True
-    )
     return eagle_sample(
         verify_view,
-        verify,
+        batch,
         LogitsProcessorOutput(
             next_token_logits=slot.logits,
-            next_token_logits_vocab_shard=slot.vocab_shard,
+            next_token_logits_layout=slot.logits_layout,
         ),
         slot.logits,
         sampling_info,
+        watermark=False,
         uno_target_max_top_k=slot.max_top_k,
         simulated_acc_len=staged.get("sim_accept_len"),
         sparse_bonus_argmax=slot.max_top_k is not None,
@@ -576,6 +548,6 @@ def _post_verify_inputs(
         inputs["state_slots"] = state_slots.working
         if state_slots.track is not None:
             inputs["track_state_slots"] = state_slots.track
-        if state_slots.ring is not None:
-            inputs["ring_rows"] = state_slots.ring
+        if state_slots.request_units is not None:
+            inputs["request_units"] = state_slots.request_units
     return inputs
