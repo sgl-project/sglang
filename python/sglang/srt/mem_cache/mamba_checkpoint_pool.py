@@ -255,6 +255,9 @@ class MambaCheckpointPool:
         """Dequantize temporal + copy conv from checkpoint slots into the active pool
         (the cache-hit copy-on-write)."""
         cache = active_mamba_pool.mamba_cache
+        # A recycled destination may still have deferred ReplaySSM updates
+        # from its previous owner. They cannot be folded into the restored state.
+        active_mamba_pool.clear_kda_lazy_fold(active_slots)
         self.temporal.copy_to_pool(cache.temporal, ckpt_slots, active_slots)
         for i, c in enumerate(self.conv):
             cache.conv[i][:, active_slots] = c[:, ckpt_slots].to(cache.conv[i].dtype)
