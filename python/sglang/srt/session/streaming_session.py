@@ -14,7 +14,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance, tracking_up_to
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_npu
 
@@ -50,9 +50,30 @@ class SessionSlot:
     # the prompt into the tree and move the lock onto the deepest published node.
     publishes_prompt: bool = False
     tree_namespace: tuple = ()
-    # Number of consumed positions certified by a completed one-token turn.
-    # A rewind invalidates this until a fresh slot computes the prompt again.
+    # Last consumed position confirmed at turn completion, before feeding back
+    # the sampled result. Allocation alone advances both KV lengths too early.
     single_token_commit_len: Optional[int] = None
+
+    def record_single_token_turn(self, req: Req, finished_len: int) -> None:
+        """Only a fresh prefill or a continuation of valid history may advance."""
+        consumed = len(req.origin_input_ids)
+        # After a safe page rewind, attention alone can rebuild its tail.
+        # A recurrent continuation must start exactly at the last confirmed state.
+        if (
+            req.finished()
+            and req.retraction_count == 0
+            and req.sampling_params.max_new_tokens == 1
+            and finished_len == len(req.output_ids) == 1
+            and consumed == self.kv.kv_allocated_len == self.kv.kv_committed_len
+            and (
+                not self.kv.holds_mamba
+                or req.prefix_len == 0
+                or req.prefix_len == self.single_token_commit_len
+            )
+        ):
+            self.single_token_commit_len = consumed
+        else:
+            self.single_token_commit_len = None
 
 
 def is_virtual_node(node: Any) -> bool:
@@ -87,6 +108,36 @@ class StreamingSession:
         self.cache = cache
         self.partial_page_append = False
         self.slots: Dict[str, SessionSlot] = {}
+
+    def validate_partial_page_append(self) -> None:
+        """Require one uninterrupted prefill at a time before the first turn."""
+        if self.slots:
+            raise RuntimeError("Enable partial-page append before opening sessions")
+        if not is_npu():
+            raise ValueError("Partial-page append is an Ascend session option")
+
+        parallel = get_parallel()
+        if not (
+            parallel.tp_size == parallel.pp_size == parallel.dp_size == 1
+            and parallel.attn_dcp_size == 1
+            and get_disagg().disaggregation_mode == "null"
+        ):
+            raise ValueError(
+                "Partial-page append requires one device without disaggregation"
+            )
+
+        # Promotion to decode applies to the entire batch, never just one row.
+        schedule = get_schedule()
+        if not (
+            schedule.disable_overlap_schedule
+            and schedule.prefill_max_requests == 1
+            and not schedule.enable_mixed_chunk
+            and (schedule.chunked_prefill_size or 0) <= 0
+            and get_spec().speculative_algorithm is None
+        ):
+            raise ValueError(
+                "Partial-page append requires serial prefill without speculation"
+            )
 
     def any_holding_kv(self) -> bool:
         return any(s.kv.holds_kv for s in self.slots.values())
@@ -130,52 +181,14 @@ class StreamingSession:
         req = params.req
 
         prefix_len = min(slot.kv.kv_committed_len, len(params.key))
-        paged_npu = is_npu() and self.cache.page_size > 1
-        private_state = self.partial_page_append and self._has_private_state(req, slot)
-
-        # An aligned extend can consume multiple inputs. Only a partial page
-        # needs the runner's guarantee that the forward is a single decode.
-        if paged_npu and prefix_len % self.cache.page_size:
-            append_one = (
-                private_state
-                and prefix_len == slot.kv.kv_committed_len
-                and prefix_len + 1 == len(req.full_untruncated_fill_ids)
-                and req.sampling_params.max_new_tokens == 1
-            )
-            if not append_one:
-                prefix_len -= prefix_len % self.cache.page_size
-
-        # When the NPU paged path rewinds, the slot must still cover the
-        # replayed queries' left windows and have recurrent state at the cut.
-        npu_rewind = paged_npu and prefix_len < slot.kv.kv_committed_len
-        missing_window_history = (
-            npu_rewind
-            and slot.kv.max_evicted_seqlen > 0
-            and any(
-                slot.kv.get_evicted_seqlen(sub_pool) > max(0, prefix_len - window)
-                for sub_pool, window in self.cache.window_sub_pools()
-            )
-        )
-
-        # A slot holds the recurrent state at its committed length. Rematch
-        # before lending the record if replay cannot start from this prefix.
-        if (
-            (
-                self.partial_page_append
-                and self.cache.is_mamba_enabled
-                and not private_state
-            )
-            or missing_window_history
-            or (npu_rewind and slot.kv.holds_mamba)
-            or (
-                paged_npu
-                and (prefix_len < slot.kv.cache_protected_len or prefix_len == 0)
-            )
-        ):
-            if req.kv is slot.kv:
-                req.detach_kv()
-            self.release_session(req.session.session_id)
-            return None
+        if is_npu() and self.cache.page_size > 1:
+            prefix_len = self._npu_reusable_prefix(req, slot, prefix_len)
+            if prefix_len is None:
+                # A previous admission attempt may already have borrowed this row.
+                if req.kv is slot.kv:
+                    req.detach_kv()
+                self.release_session(req.session.session_id)
+                return None
 
         resumes_from_checkpoint = self._resumes_from_checkpoint(slot.kv)
         if resumes_from_checkpoint and slot.kv.mamba_last_track_seqlen != prefix_len:
@@ -223,6 +236,41 @@ class StreamingSession:
             cache_protected_len=slot.kv.cache_protected_len,
         )
 
+    def _npu_reusable_prefix(
+        self, req: Req, slot: SessionSlot, prefix_len: int
+    ) -> Optional[int]:
+        """Choose a safe cut before lending the row. None requests a fresh match."""
+        kv = slot.kv
+        if self.partial_page_append:
+            valid = self._has_private_state(req, slot)
+            if self.cache.is_mamba_enabled and not valid:
+                return None
+            if (
+                valid
+                and prefix_len == kv.kv_committed_len
+                and prefix_len + 1 == len(req.full_untruncated_fill_ids)
+                and req.sampling_params.max_new_tokens == 1
+            ):
+                return prefix_len
+
+        # Ordinary paged extends must start at a whole page. An aligned
+        # continuation can consume any number of positions without a rewind.
+        prefix_len -= prefix_len % self.cache.page_size
+        if prefix_len == 0 or prefix_len < kv.cache_protected_len:
+            return None
+        if prefix_len == kv.kv_committed_len:
+            return prefix_len
+
+        # Replaying even one input needs the state at the cut and the entire
+        # left window of the first replayed query in every window pool.
+        if kv.holds_mamba:
+            return None
+        if kv.max_evicted_seqlen:
+            for sub_pool, window in self.cache.window_sub_pools():
+                if kv.get_evicted_seqlen(sub_pool) > max(0, prefix_len - window):
+                    return None
+        return prefix_len
+
     def _has_private_state(self, req: Req, slot: SessionSlot) -> bool:
         """Check the previous turn independently of the next turn's input size."""
         kv = slot.kv
@@ -267,21 +315,7 @@ class StreamingSession:
             req.finished_len if req.finished_len is not None else len(req.output_ids)
         )
         if self.partial_page_append:
-            consumed_len = len(req.origin_input_ids)
-            kv = slot.kv
-            # A one-token turn samples its output from the last prompt row.
-            # The sampled token is consumed by the next turn, so it has no KV yet.
-            if (
-                (slot.publishes_prompt or slot.single_token_commit_len is not None)
-                and req.finished()
-                and req.sampling_params.max_new_tokens == 1
-                and finished_len == len(req.output_ids) == 1
-                and req.retraction_count == 0
-                and consumed_len == kv.kv_allocated_len == kv.kv_committed_len
-            ):
-                slot.single_token_commit_len = consumed_len
-            else:
-                slot.single_token_commit_len = None
+            slot.record_single_token_turn(req, finished_len)
 
         target = len(req.origin_input_ids) + finished_len
         self._trim_overshoot(req, finished_len)

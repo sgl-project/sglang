@@ -56,6 +56,16 @@ def test_private_full_append_and_release(start):
             with pytest.raises(ValueError, match="serial prefill"):
                 cache.enable_session_partial_page_append()
         assert not cache.session.partial_page_append
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(pool, "page_size", 64)
+            with pytest.raises(ValueError, match="matching page size"):
+                cache.enable_session_partial_page_append()
+        assert not cache.session.partial_page_append
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(cache, "disable", False)
+            with pytest.raises(ValueError, match="private Ascend"):
+                cache.enable_session_partial_page_append()
+        assert not cache.session.partial_page_append
         cache.enable_session_partial_page_append()
         initial_free = allocator.available_size()
 

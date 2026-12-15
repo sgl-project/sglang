@@ -166,5 +166,45 @@ def test_streaming_mamba_matches_full_prefill(tmp_path):
         engine.shutdown()
 
 
+def test_triton_convolution_updates_only_the_selected_ascend_slot():
+    from sglang.srt.layers.attention.mamba import mamba
+
+    torch.npu.set_device(0)
+    rng = torch.Generator().manual_seed(419)
+    inputs = torch.randn(130, 768, generator=rng, dtype=torch.bfloat16)
+    weights = torch.randn(768, 4, generator=rng, dtype=torch.bfloat16)
+    pool = torch.randn(3, 3, 768, generator=rng, dtype=torch.bfloat16)
+    storage = pool.npu()
+    state = mamba.mamba2_conv_state_view(storage)
+    slot = torch.tensor([1], dtype=torch.int32, device="npu")
+
+    # A fresh prompt ignores the old slot contents, then decode reads its tail.
+    prompt = mamba.causal_conv1d_fn_triton(
+        inputs[:-1].npu().T,
+        weights.npu(),
+        None,
+        conv_states=state,
+        query_start_loc=torch.tensor([0, 129], dtype=torch.int32, device="npu"),
+        seq_lens_cpu=[129],
+        cache_indices=slot,
+        has_initial_state=torch.tensor([False], device="npu"),
+        activation="silu",
+    )
+    pool[1] = inputs[126:129]
+    torch.testing.assert_close(storage.cpu(), pool, atol=0, rtol=0)
+    last = mamba.causal_conv1d_update_triton(
+        inputs[-1:].npu(), state, weights.npu(), None, "silu", conv_state_indices=slot
+    )
+    pool[1] = inputs[-3:]
+    torch.testing.assert_close(storage.cpu(), pool, atol=0, rtol=0)
+
+    padded = torch.nn.functional.pad(inputs.float(), (0, 0, 3, 0))
+    expected = torch.nn.functional.silu(
+        (padded.unfold(0, 4, 1) * weights.float()).sum(-1)
+    )
+    actual = torch.cat([prompt.T.cpu(), last.cpu()])
+    torch.testing.assert_close(actual, expected.bfloat16(), atol=0.02, rtol=0.002)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

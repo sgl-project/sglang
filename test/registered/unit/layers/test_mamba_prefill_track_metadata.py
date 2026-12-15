@@ -47,7 +47,10 @@ class TestMamba2ConvLayout(unittest.TestCase):
 
                 with (
                     patch.object(MambaAttnBackendBase, "__init__", init_base),
-                    patch(f"{module}.is_npu", return_value=npu_layout, create=True),
+                    patch(
+                        "sglang.srt.layers.attention.mamba.mamba.is_npu",
+                        return_value=npu_layout,
+                    ),
                     patch(f"{module}.get_exec", return_value=settings),
                 ):
                     backend = Mamba2AttnBackend(None)

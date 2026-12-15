@@ -105,6 +105,7 @@ class _FakeReq:
             kv_allocated_len=allocated,
             cache_protected_len=0,
         )
+        self.prefix_len = 0
         self.origin_input_ids = list(range(committed))
         self.output_ids = []
         self.extra_key = None
@@ -303,6 +304,29 @@ def test_session_rewind_keeps_component_cursors_page_aligned(operation, componen
     )
 
 
+@pytest.mark.parametrize("page_size", [1, 128])
+def test_non_npu_session_keeps_exact_prefix_without_opt_in(monkeypatch, page_size):
+    from sglang.srt.session import streaming_session
+
+    monkeypatch.setattr(streaming_session, "is_npu", lambda: False)
+    cache = _FakeInnerCache(
+        _FakeReqToTokenPool(torch.arange(256).reshape(1, 256)),
+        _FakeAllocator(page_size=page_size),
+        page_size=page_size,
+    )
+    with pytest.raises(ValueError, match="Ascend"):
+        cache.session.validate_partial_page_append()
+    assert not cache.session.partial_page_append
+
+    slot = _finished_turn(cache, _FakeReq("session-a", 0, 129, 129))
+    req = _FakeReq("session-a", None, 130, 0)
+    result = cache.session.try_match_prefix(
+        SimpleNamespace(req=req, key=req.origin_input_ids[:-1])
+    )
+    assert result.device_prefix_len == 129
+    assert req.kv is slot.kv
+
+
 def test_retracted_turn_cannot_certify_a_private_tail(monkeypatch):
     from sglang.srt.session import streaming_session
 
@@ -432,6 +456,56 @@ def test_npu_private_mamba_continuation(
     else:
         assert result is None and not cache.session.slots
         allocator.state_slots.free.assert_called_once()
+
+
+def test_attention_tail_recovers_after_safe_replay(monkeypatch):
+    from sglang.srt.session import streaming_session
+
+    monkeypatch.setattr(streaming_session, "is_npu", lambda: True)
+    pool = _FakeReqToTokenPool(torch.arange(256).reshape(1, 256))
+    cache = _FakeInnerCache(pool, _FakeAllocator(page_size=128), page_size=128)
+    cache.is_mamba_enabled = False
+    cache.session.partial_page_append = True
+
+    def turn(length, row=None):
+        req = _FakeReq("session-a", row, length, length)
+        req.sampling_params = SimpleNamespace(max_new_tokens=1)
+        req.full_untruncated_fill_ids = req.origin_input_ids
+        req.retraction_count = 0
+        return req
+
+    def finish(req):
+        cache.session.take(req)
+        req.kv.set_row_len(len(req.origin_input_ids))
+        req.output_ids = [7]
+        req.finished_reason = FINISH_LENGTH(1)
+        assert cache.session.try_cache_finished_req(req)
+
+    finish(turn(129, 0))
+    # Two new positions require a page-aligned replay. The next turn can
+    # resume exactly from the rebuilt tail without another rewind.
+    for length, expected in [(131, 128), (132, 131)]:
+        req = turn(length)
+        result = cache.session.try_match_prefix(
+            SimpleNamespace(req=req, key=req.origin_input_ids[:-1])
+        )
+        assert result.device_prefix_len == expected
+        req.prefix_len = result.device_prefix_len
+        finish(req)
+
+
+@pytest.mark.parametrize("start, expected", [(129, 130), (128, None)])
+def test_recurrent_turn_must_start_at_confirmed_prefix(start, expected):
+    req = _FakeReq("session-a", 0, 130, 130)
+    req.kv.mamba_pool_idx = torch.tensor(1)
+    req.output_ids = [7]
+    req.prefix_len = start
+    req.sampling_params = SimpleNamespace(max_new_tokens=1)
+    req.retraction_count = 0
+    req.finished_reason = FINISH_LENGTH(1)
+    slot = SessionSlot(kv=req.kv, single_token_commit_len=129)
+    slot.record_single_token_turn(req, 1)
+    assert slot.single_token_commit_len == expected
 
 
 if __name__ == "__main__":

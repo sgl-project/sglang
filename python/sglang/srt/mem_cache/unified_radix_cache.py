@@ -139,12 +139,10 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
-    get_schedule,
-    get_spec,
 )
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
 from sglang.srt.utils.common import ceil_align
-from sglang.srt.utils.device import get_device_module, is_npu
+from sglang.srt.utils.device import get_device_module
 from sglang.srt.utils.poll_timer import PollTimer
 
 if TYPE_CHECKING:
@@ -5585,50 +5583,44 @@ class UnifiedRadixCache(BasePrefixCache):
         self.session.release_session(session_id)
 
     def enable_session_partial_page_append(self) -> None:
-        """Opt this private cache into single-step continuation before serving."""
-        if not is_npu() or not self.disable or self.page_size != 128:
-            raise ValueError("Expected a private Ascend cache with 128-token pages")
-        if self.session.slots:
-            raise RuntimeError("Enable partial-page append before opening sessions")
+        """Opt in before serving. The runner must decode every partial-page hit."""
+        self.session.validate_partial_page_append()
+        self._validate_npu_session_layout()
+        self.session.partial_page_append = True
 
-        # A single-step runner can only switch the whole batch to decode.
-        schedule = get_schedule()
-        parallel = get_parallel()
-        if not (
-            parallel.tp_size == parallel.pp_size == parallel.dp_size == 1
-            and parallel.attn_dcp_size == 1
-            and get_disagg().disaggregation_mode == "null"
-            and get_spec().speculative_algorithm is None
-            and schedule.disable_overlap_schedule
-            and schedule.prefill_max_requests == 1
-            and not schedule.enable_mixed_chunk
-            and (schedule.chunked_prefill_size or 0) <= 0
-        ):
-            raise ValueError(
-                "Partial-page append requires single-device, serial prefill"
-            )
+    def _validate_npu_session_layout(self) -> None:
+        # Only load Ascend classes on explicit opt-in, after the device check.
+        from sglang.srt.hardware_backend.npu import allocator_npu, memory_pool_npu
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+        if not self.disable or self.page_size != 128:
+            raise ValueError("Expected a private Ascend cache with 128-token pages")
         if (
             self.enable_mamba_extra_buffer
             or self.req_to_token_pool._aux_cache is not None
         ):
             raise ValueError("Partial-page append requires private, unbuffered state")
-        if self.tree_components not in (
-            (ComponentType.FULL,),
-            (ComponentType.FULL, ComponentType.MAMBA),
+
+        allocator = self.token_to_kv_pool_allocator
+        if (
+            type(allocator) is not allocator_npu.NPUPagedTokenToKVPoolAllocator
+            or allocator.page_size != self.page_size
         ):
+            raise ValueError("Expected Ascend allocator with matching page size")
+
+        # Exactly one physical pool must own the tail, also for hybrid models.
+        pool = allocator.get_kvcache()
+        if self.tree_components == (ComponentType.FULL, ComponentType.MAMBA):
+            if type(pool) is not HybridLinearKVPool:
+                raise ValueError("Expected a hybrid cache with one full KV pool")
+            pool = pool.full_kv_pool
+        elif self.tree_components != (ComponentType.FULL,):
             raise ValueError("Unsupported session cache components")
-
-        from sglang.srt.hardware_backend.npu.allocator_npu import (
-            supports_session_kv_layout,
-        )
-
-        if not supports_session_kv_layout(
-            self.token_to_kv_pool_allocator,
-            page_size=self.page_size,
-            is_mamba=self.is_mamba_enabled,
+        if (
+            type(pool) is not memory_pool_npu.NPUMHATokenToKVPool
+            or pool.page_size != self.page_size
         ):
-            raise ValueError("Unsupported Ascend session allocator or KV pool layout")
-        self.session.partial_page_append = True
+            raise ValueError("Expected an Ascend MHA pool with matching page size")
 
     def session_records(self) -> dict[str, ReqKvInfo]:
         return {sid: slot.kv for sid, slot in self.session.slots.items()}
