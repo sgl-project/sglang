@@ -61,10 +61,6 @@ QWEN3_6_27B_3K5_1K5_OTHER_ARGS = [
     60000,
     "--disable-radix-cache",
     "--trust-remote-code",
-    # max_tokens=262144 equals the model context length, so prompt + max_tokens
-    # always exceeds it and the server rejects the request with 400. Clamp
-    # max_new_tokens to the remaining context instead of failing.
-    "--allow-auto-truncate",
     # Peak concurrency stays near the stable 1P GPQA case (20): the torch_npu
     # pinned host allocator never releases cached blocks, so 64 concurrent
     # 3.5k-token prompts exhaust pinned host memory (NPU error 207001).
@@ -116,7 +112,7 @@ class TestNPUQwen3_6_27B_1P_In3k5_Out1k5_gpqa(TestNpuAccuracyTestCaseBase):
     few_shot_num = 0
     eval_batch_size = 16
     generation_config = {
-        "max_tokens": 262144,
+        "max_tokens": 131072,
         "temperature": 1,
         "top_p": 0.95,
         "extra_body": {
