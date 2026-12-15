@@ -11,6 +11,7 @@ import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling import softmax as sampling_softmax
+from sglang.kernels.ops.speculative import multi_cta_verify_sampling
 from sglang.kernels.ops.speculative.spec_tree import (
     TreeMaskMode,
     build_tree_kernel_efficient_func,
@@ -825,7 +826,12 @@ def eagle_sample(
         return predict, accept_lens, accept_index
 
     bs = len(batch.seq_lens)
-    vocab_shard = logits_output.next_token_logits_vocab_shard
+    logits_layout = logits_output.next_token_logits_layout
+    vocab_shard = (
+        logits_layout.vocab
+        if logits_layout is not None and logits_layout.kind == "vocab"
+        else None
+    )
     if vocab_shard is not None and not _sharded_sampling_applies(
         verify_input=verify_input,
         facts=sampling_info.facts,
@@ -1091,6 +1097,13 @@ def _tree_accept(
                 ),
             )
         target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
+        if not use_rejection_sampling and multi_cta_verify_sampling.applies(
+            target_probs
+        ):
+            # Bitwise to the stock tree sampler.
+            sampling_fn = (
+                multi_cta_verify_sampling.tree_speculative_sampling_target_only
+            )
         draft_probs = (
             verify_input.draft_probs
             if use_rejection_sampling

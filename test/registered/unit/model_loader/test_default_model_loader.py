@@ -67,6 +67,42 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             self.loader.start_checkpoint_prefetch(resolved, num_threads=1)
         prefetch.assert_called_once_with([self.files[1]], num_threads=1)
 
+    def test_indexed_draft_selection_for_ordinary_load_and_startup_prefetch(self):
+        with open(os.path.join(self.folder, "model.safetensors.index.json"), "w") as f:
+            json.dump(
+                {
+                    "weight_map": {
+                        "main.weight": os.path.basename(self.files[0]),
+                        "draft.weight": os.path.basename(self.files[1]),
+                    }
+                },
+                f,
+            )
+        model = SimpleNamespace(required_weight_prefix="draft.")
+        loader = DefaultModelLoader(
+            LoadConfig(
+                load_format="auto",
+                model_loader_extra_config={"enable_multithread_load": False},
+            )
+        )
+        resolved = loader.resolve_model_weights(self.config, model)
+        with patch.object(loader_mod, "_prefetch_all_checkpoints") as prefetch:
+            loader.start_checkpoint_prefetch(resolved, num_threads=1)
+        prefetch.assert_called_once_with([self.files[1]], num_threads=1)
+        with patch.object(
+            loader_mod,
+            "get_model",
+            return_value=SimpleNamespace(
+                weight_loader_disable_mmap=False,
+                weight_loader_prefetch_checkpoints=False,
+                weight_loader_prefetch_num_threads=1,
+                weight_loader_drop_cache_after_load=False,
+            ),
+        ):
+            loaded = dict(loader._get_all_weights(self.config, model))
+        self.assertEqual(set(loaded), {"draft.weight"})
+        torch.testing.assert_close(loaded["draft.weight"], torch.tensor([2.0]))
+
     def test_model_index_options_preserve_draft_shard_selection(self):
         for filename, weight, shard in (
             ("model.safetensors.index.json", "main.weight", self.files[0]),
@@ -546,6 +582,37 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                         value.float(), expected[name].float(), rtol=0, atol=0
                     )
                 self.assertEqual(loaded.experts.intermediate_size_per_partition, 232)
+
+    def test_reload_uses_original_projection_sizes(self):
+        from safetensors.torch import save_file
+
+        from sglang.srt.runtime_context import get_parallel
+
+        model = self._model(is_gated=True, intermediate=232)
+        state = {k: v.clone() for k, v in model.state_dict().items()}
+        loaded = self._load(model, state)
+        key = "experts.w13_weight"
+        expected = loaded.state_dict()[key].float()
+        loaded.state_dict()[key].zero_()
+        loader = loader_mod.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0),
+        ):
+            path = os.path.join(directory, "model-rank-0-part-0.safetensors")
+            config = SimpleNamespace(
+                model_path=directory, revision=None, is_lm_only=True
+            )
+            state["vision_tower.proj"] = torch.ones(4)
+            save_file(state, path)
+            loader.reload_weights(loaded, config)
+            torch.testing.assert_close(
+                loaded.state_dict()[key].float(), expected, rtol=0, atol=0
+            )
+            state[key] = state[key][:, :-2].contiguous()
+            save_file(state, path)
+            with self.assertRaisesRegex(ValueError, "Unexpected processed shard shape"):
+                loader.reload_weights(loaded, config)
 
     def test_padded_and_aligned_shards_round_trip(self):
         for is_gated in (False, True):
