@@ -1133,7 +1133,6 @@ class DFlashDraftModel(nn.Module):
     supports_fc_tp_split = True
     _embed_cast_dtype: Optional[torch.dtype] = None
     _checkpoint_loaded = False
-    use_hc = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
