@@ -174,5 +174,69 @@ def test_spill_skips_what_it_cannot_copy_whole():
     assert not tier.index
 
 
+@cuda
+def test_host_readback_returns_a_compact_cpu_copy():
+    tier = _HostTier(1 << 20)
+    entry = _emb((17, 13), torch.bfloat16, 41)
+    assert tier.spill(b"key", entry)
+
+    restored = tier.get(b"key")
+    assert restored is not None
+    assert restored.device.type == "cpu"
+    assert restored.shape == entry.embedding.shape
+    assert restored.dtype == entry.embedding.dtype
+    assert (
+        restored.untyped_storage().nbytes()
+        == restored.numel() * restored.element_size()
+    )
+    assert torch.equal(_bytes(restored), _bytes(entry.embedding))
+
+
+@cuda
+def test_host_readback_is_not_aliased_by_ring_reuse():
+    tier = _HostTier(4096)
+    first = _emb((750,), torch.float16, 1)  # 1500 B
+    second = _emb((750,), torch.float16, 2)
+    assert tier.spill(b"first", first)
+    restored = tier.get(b"first")
+    expected = restored.clone()
+
+    assert tier.spill(b"second", second)
+    assert tier.spill(b"third", second)
+    assert tier.spill(b"fourth", second)  # wraps over the first copy
+    assert torch.equal(restored, expected)
+
+
+@cuda
+def test_oversized_device_entry_spills_directly_to_host():
+    entry = _emb((129, 4608), torch.bfloat16, 3)
+    cache = MultiModalStaticCache(1024, entry.embedding.numel() * 2)
+    assert cache.set(b"large", entry)
+    assert not cache.mm_cache
+    assert cache.current_size == 0
+    assert cache.has(b"large")
+
+    restored = cache.get_single(b"large")
+    assert restored is not None
+    assert restored.embedding.device.type == "cpu"
+    assert torch.equal(_bytes(restored.embedding), _bytes(entry.embedding))
+
+
+@cuda
+def test_host_entries_participate_in_has_free_and_clear():
+    cache = MultiModalStaticCache(1024, 4 << 20)
+    entry = _emb((129, 4608), torch.bfloat16, 4)
+    assert cache.set(b"large", entry)
+    assert cache.has(b"large")
+    assert cache.free(b"large", None)
+    assert not cache.has(b"large")
+    assert cache.get_single(b"large") is None
+
+    assert cache.set(b"large", entry)
+    cache.clear()
+    assert not cache.has(b"large")
+    assert not cache.host_tier.index
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

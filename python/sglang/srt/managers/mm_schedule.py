@@ -702,6 +702,13 @@ def _get_chunked_prefill_embedding(
     all_chunks.sort(key=lambda x: x[0])
     embedding_list = [chunk for _, chunk in all_chunks]
 
+    # Host-tier hits stay on CPU while misses and device-tier hits are already
+    # on the execution device. Normalize before concatenating mixed batches.
+    embedding_list = [
+        chunk if chunk.device == device else chunk.to(device, non_blocking=True)
+        for chunk in embedding_list
+    ]
+
     if len(embedding_list) == 0:
         return None, input_ids
     if len(embedding_list) == 1:

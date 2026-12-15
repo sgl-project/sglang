@@ -361,6 +361,43 @@ def test_cached_audio_items_concatenate_once_in_request_order(
     assert cat.call_count + concat.call_count == (num_items * num_requests > 1)
 
 
+def test_chunked_prefill_normalizes_mixed_embedding_devices(monkeypatch):
+    """A host-tier CPU hit can share a batch with a device-tier hit or miss."""
+    items = _make_items()[:2]
+    offsets = ITEM_OFFSETS[:2]
+    cpu_embedding = torch.arange(4 * HIDDEN, dtype=torch.float32).reshape(4, HIDDEN)
+    # meta stands in for the accelerator device in this CPU-only test.
+    device_embedding = torch.empty(6, HIDDEN, device="meta")
+    mixed = {
+        (items[0].cache_key, 4): cpu_embedding,
+        (items[1].cache_key, 6): device_embedding,
+    }
+
+    def fake_batch(_encoder, per_image_requests, _device):
+        for request in per_image_requests:
+            request.overlapping = [
+                (idx, item, _num_tokens(item)) for idx, item in enumerate(request.items)
+            ]
+        return mixed
+
+    monkeypatch.setattr(mm_schedule, "_batch_encode_per_image_misses", fake_batch)
+    input_ids = torch.empty(TOTAL_LEN, dtype=torch.long, device="meta")
+
+    chunk, returned_input_ids = mm_schedule._get_chunked_prefill_embedding(
+        Mock(side_effect=AssertionError("cached items should not be reencoded")),
+        items,
+        [0, len(items)],
+        [0],
+        [TOTAL_LEN],
+        [offsets],
+        input_ids,
+    )
+
+    assert chunk.device.type == "meta"
+    assert chunk.shape == (10, HIDDEN)
+    assert returned_input_ids is input_ids
+
+
 @pytest.mark.parametrize(
     "prefix, length, rows", [(3, 12, [1, 2, 3, 4, 5, 6]), (0, 0, []), (16, 4, [])]
 )
