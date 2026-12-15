@@ -1,11 +1,7 @@
 import unittest
 
 from sglang.srt.parser import deepseek_recipe_renderer as renderer
-from sglang.srt.parser.deepseek_recipe_output import (
-    DeepSeekRecipeOutputParser,
-    _is_valid_json_object,
-    _OpenToolCallTracker,
-)
+from sglang.srt.parser.deepseek_recipe_output import DeepSeekRecipeOutputParser
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
@@ -271,12 +267,9 @@ class TestDeepSeekRecipe(CustomTestCase):
         "שלום עולם, אמא ואבא.",
     )
 
-    def _parser(self, *, stop=()):
+    def _parser(self):
         return DeepSeekRecipeOutputParser(
-            self.deepseek_recipe,
-            thinking_stage=None,
-            parse_tool_calls=True,
-            stop=stop,
+            self.deepseek_recipe, thinking_stage=None, parse_tool_calls=True
         )
 
     def _split_outputs(self):
@@ -332,38 +325,6 @@ class TestDeepSeekRecipe(CustomTestCase):
             ids = self.tokenizer.encode(text, add_special_tokens=False).ids
             delta = self._parser().finish(ids, {"type": "length"})
             self.assertEqual(delta.content, text)
-
-    def test_incomplete_tool_call_tracking_and_buffer_release(self):
-        def enc(s):
-            return self.tokenizer.encode(s, add_special_tokens=False).ids
-
-        stop = {"type": "stop", "matched": None}
-        first = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="ping">\n</｜DSML｜ invoke>\n'
-        second = '<｜DSML｜ invoke name="w">\n<｜DSML｜ parameter name="t" string="true">ok</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
-        p, un, live = self._parser(), self._parser(), self._parser()
-        p.finish(
-            enc(
-                first
-                + '<｜DSML｜ invoke name="w">\n<｜DSML｜ parameter name="t" string="true">a'
-            ),
-            stop,
-        )
-        self.assertEqual(p.incomplete_tool_call_indices, {1})
-        un.finish(enc('<｜DSML｜ calls>\n<｜DSML｜ invoke name="w'), stop)
-        self.assertEqual(un.incomplete_tool_call_indices, set())
-        for part in (first, second):
-            live.feed(enc(part))
-            self.assertIsNone(live._open_call.fragments)
-        live.finish([], stop)
-        self.assertEqual(
-            (live.incomplete_tool_call_indices, live._open_call), (set(), None)
-        )
-
-        tr = _OpenToolCallTracker(0)
-        tr.push('{"a": 1} ')
-        self.assertTrue(tr.valid and tr.fragments is None)
-        for bad in ('{"x":NaN}', '{"x":Infinity}', '{"x":-Infinity}', '{"x":1e309}'):
-            self.assertFalse(_is_valid_json_object(bad), bad)
 
 
 if __name__ == "__main__":

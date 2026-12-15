@@ -66,12 +66,9 @@ pub(super) fn chat_delta(
     }
 }
 
-/// Parse tool calls out of a completed (unary) generation's content.
-///
-/// Returns `(content, None)` when no parser is configured or no call parses —
-/// the content passes through untouched. With a parser, a successful parse
-/// returns the leftover non-tool text and the calls; `parallel_tool_calls`
-/// false truncates the batch to the first call, mirroring Python.
+/// Parse tool calls out of a completed (unary) generation's content, returning
+/// `(content, calls, incomplete_indices)` (raw `content` passes through only when
+/// no parser runs or neither complete nor incomplete calls are found).
 pub(crate) async fn parse_chat_tool_calls(
     content: String,
     parser: Option<&str>,
@@ -86,13 +83,7 @@ pub(crate) async fn parse_chat_tool_calls(
         return (content, None, Vec::new());
     };
     match parse_tool_calls(parser, &content, tools).await {
-        Ok((calls, normal, incomplete)) => {
-            let mut calls: Vec<_> = calls
-                .into_iter()
-                .enumerate()
-                .filter(|(idx, _)| !incomplete.contains(idx))
-                .map(|(_, call)| call)
-                .collect();
+        Ok((mut calls, normal, incomplete)) => {
             if calls.is_empty() {
                 return (
                     if incomplete.is_empty() {

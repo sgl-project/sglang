@@ -26,6 +26,34 @@ def loads_strict_json(raw: str) -> Any:
     )
 
 
+def is_truncated_json_object(
+    raw: Optional[str], exc: Optional[BaseException] = None
+) -> bool:
+    if not isinstance(raw, str):
+        return False
+    if exc is None:
+        try:
+            loads_strict_json(raw)
+            return False
+        except Exception as err:
+            exc = err
+    if not isinstance(exc, json.JSONDecodeError) or not raw.lstrip().startswith("{"):
+        return False
+    if exc.pos >= len(raw) or exc.msg.startswith("Unterminated string"):
+        return True
+    tail = raw[exc.pos :]
+    hex_chars = "0123456789abcdefABCDEF"
+    if "\\uXXXX" in exc.msg and tail[:1] == "u" and len(tail) <= 5:
+        return all(c in hex_chars for c in tail[1:])
+    if tail == "-" or any(s.startswith(tail) for s in ("true", "false", "null")):
+        return True
+    return (
+        exc.pos > 0
+        and raw[exc.pos - 1].isdigit()
+        and tail in {".", "e", "E", "e+", "e-", "E+", "E-"}
+    )
+
+
 class ToolCallParseError(ValueError):
     """Model output that opens a tool call and cannot be parsed into one.
 

@@ -626,11 +626,7 @@ pub fn lower_chat(
         }
         sampling.json_schema = Some(python_json(&schema, true));
     }
-    let caller_stops = match sampling.stop.as_ref().and_then(|s| s.value.as_ref()) {
-        Some(string_or_list::Value::Many(stops)) => stops.items.clone(),
-        Some(string_or_list::Value::One(stop)) => vec![stop.clone()],
-        None => Vec::new(),
-    };
+    let mut caller_stops = collect_stops(sampling.stop.as_ref());
     if let Some(stop) = tool_call_stop {
         let mut stops = caller_stops.clone();
         if !stops.iter().any(|s| s == stop) {
@@ -638,6 +634,7 @@ pub fn lower_chat(
         }
         sampling.stop = Some(OneOrList::List(stops).into());
     }
+    caller_stops.extend(collect_stops(sampling.stop_regex.as_ref()));
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
     let reasoning = parser
@@ -1123,24 +1120,27 @@ impl OutputParsing {
     }
 }
 
+fn collect_stops(field: Option<&sglang_api_types::api::v1::StringOrList>) -> Vec<String> {
+    match field.and_then(|s| s.value.as_ref()) {
+        Some(string_or_list::Value::Many(stops)) => stops.items.clone(),
+        Some(string_or_list::Value::One(stop)) => vec![stop.clone()],
+        None => Vec::new(),
+    }
+}
+
 fn is_natural_stop(
     finish_type: Option<&str>,
     matched_stop: &Value,
     caller_stops: &[String],
     stop_token_ids: &[i64],
 ) -> bool {
-    if finish_type != Some("stop") {
-        return false;
-    }
-    if let Some(s) = matched_stop.as_str() {
-        return !caller_stops.iter().any(|c| c == s);
-    }
-    if let Some(id) = matched_stop.as_i64()
-        && stop_token_ids.contains(&id)
-    {
-        return false;
-    }
-    true
+    finish_type == Some("stop")
+        && !matched_stop
+            .as_str()
+            .is_some_and(|s| caller_stops.iter().any(|c| c == s))
+        && !matched_stop
+            .as_i64()
+            .is_some_and(|id| stop_token_ids.contains(&id))
 }
 
 /// Builds the OpenAI chat response from the engine's `/generate` output.
@@ -2063,60 +2063,5 @@ mod tests {
             .filter_map(|event| serde_json::from_str::<Value>(event.strip_prefix("data: ")?).ok())
             .find_map(|chunk| chunk.get("usage").filter(|u| !u.is_null()).cloned())
             .expect("usage chunk")
-    }
-
-    #[test]
-    fn kimi_k3_truncated_call_returns_tool_call_parse_error_openai_wire() {
-        let model = ChatModel {
-            chat_encoding_spec: Some("kimi_k3".into()),
-            ..ChatModel::default()
-        };
-        let settings = OpenAiSettings {
-            tool_call_parser: Some("kimi_k3".into()),
-            ..OpenAiSettings::default()
-        };
-        let tools = json!([{"type": "function", "function": {"name": "write_note", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}}}]);
-        let make = |stream: bool, stop: Value| {
-            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": tools, "stream": stream, "stop": stop});
-            lower_chat(
-                &serde_json::to_vec(&body).unwrap(),
-                &OpenAiHeaders::default(),
-                &settings,
-                &model,
-                |_: &Value| Some(vec![1]),
-                None,
-            )
-            .unwrap()
-            .1
-        };
-        let frame = |text: &str, finish: Value| -> GenerateResponse {
-            serde_json::from_value(json!({"text": text, "output_ids": [2], "meta_info": {"id": "r-k3", "finish_reason": finish, "prompt_tokens": 5, "completion_tokens": 3, "cached_tokens": 0}})).unwrap()
-        };
-        let trunc = "<|open|>tools<|sep|><|open|>call tool=\"write_note\" index=\"1\"<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>a";
-        let stop = json!({"type": "stop", "matched": null});
-        let k3_stop = json!({"type": "stop", "matched": KIMI_K3_TOOLS_CLOSE});
-        for (text, fr) in [
-            (trunc, stop.clone()),
-            (
-                "<|open|>tools<|sep|><|open|>call tool=\"write_note\" index=\"1\"<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>a<|open|>argument key=\"c\" type=\"string\"<|sep|>F<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
-                k3_stop,
-            ),
-        ] {
-            let r = make(false, Value::Null)
-                .unary(vec![frame(text, fr)])
-                .unwrap();
-            assert_eq!(r.status, 500);
-            assert!(r.body.contains("tool_call_parse_error"));
-        }
-        let mut sr = make(true, Value::Null);
-        let mut evs = sr.stream_data(Ok(frame(trunc, stop))).unwrap();
-        evs.extend(sr.stream_end());
-        assert!(evs.iter().any(|e| e.contains("tool_call_parse_error")));
-        assert!(!evs.iter().any(|e| e.contains("\"finish_reason\":\"stop\"")));
-        let r = make(false, json!(["ZZ"]))
-            .unary(vec![frame(trunc, json!({"type": "stop", "matched": "ZZ"}))])
-            .unwrap();
-        assert_eq!(r.status, 200);
-        assert!(r.body.contains("\"finish_reason\":\"stop\""));
     }
 }

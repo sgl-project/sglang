@@ -1683,86 +1683,69 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
 
 
-def test_natural_stop_incomplete_tool_call_fails_responses_while_length_stays_incomplete():
+def test_natural_stop_incomplete_tool_call_fails_responses():
     from openai.types.responses import ResponseFunctionToolCall
 
     from sglang.srt.entrypoints.context import HarmonyContext
     from sglang.srt.function_call.kimik3_format import TOOLS_OPEN
 
     tools = [{"type": "function", "name": "f", "parameters": {"type": "object"}}]
-    cut = (
-        TOOLS_OPEN
-        + '<|open|>call tool="f" index="1"<|sep|><|open|>argument key="x" type="string"<|sep|>a'
+    srv = make_serving()
+    srv.tool_call_parser = "qwen"
+    raw = (
+        '<tool_call>\n{"name":"f","arguments":[1]}\n</tool_call>\n'
+        '<tool_call>\n{"name":"f","arguments":{"x":2}}\n</tool_call>'
     )
+    req = ResponsesRequest(model="x", input="w", tools=tools, store=False)
+    fn = srv._make_response_output_items_with_incomplete
+    items, _ = fn(req, raw, Mock(), require_reasoning=False)
+    assert [it.status for it in items] == ["incomplete", "completed"]
 
-    async def _empty():
-        if False:
-            yield
-
-    def unary(srv, req, ctx, items=None):
-        meta = RequestResponseMetadata(request_id=req.request_id)
-        coro = srv.responses_full_generator(
-            req,
-            {},
-            _empty(),
-            ctx,
-            "x",
-            Mock(),
-            meta,
-            require_reasoning=False,
-            output_items=items,
-        )
-        return asyncio.run(coro).model_dump()
-
+    cut = f'{TOOLS_OPEN}<|open|>call tool="f" index="1"<|sep|>'
+    cut += '<|open|>argument key="x" type="string"<|sep|>a'
     for fr, want in (
         ({"type": "stop", "matched": None}, "failed"),
         ({"type": "stop", "matched": "ZZ"}, "completed"),
         ({"type": "length", "length": 16}, "incomplete"),
     ):
-        srv = make_serving()
-        srv.tool_call_parser = "kimi_k3"
+        ksrv = make_serving()
+        ksrv.tool_call_parser = "kimi_k3"
         ch = engine_chunk(cut, finish=True)
         ch["meta_info"]["finish_reason"] = fr
-        req = ResponsesRequest(
+        r = ResponsesRequest(
             model="x", input="w", tools=tools, stop=["ZZ"], stream=True, store=False
         )
-        fin = event_payloads(StreamFixture(srv, req).run([ch]))[-1]["response"]
+        fin = event_payloads(StreamFixture(ksrv, r).run([ch]))[-1]["response"]
         code = "tool_call_parse_error" if want == "failed" else None
         assert (fin["status"], (fin["error"] or {}).get("code")) == (want, code)
 
-    # Unary K3 & Harmony both fail on natural stop and stay incomplete on length.
     class _HCtx(HarmonyContext):
         messages = property(lambda self: [])
+        num_init_messages = num_prompt_tokens = num_output_tokens = 0
+        num_cached_tokens = num_reasoning_tokens = 0
+        parser = None
 
         def __init__(self, fr):
-            self.num_init_messages = self.num_prompt_tokens = self.num_output_tokens = 0
-            self.num_cached_tokens = self.num_reasoning_tokens = 0
-            self.parser, self.finish_reason = None, fr
+            self.finish_reason = fr
 
-    bad = ResponseFunctionToolCall(
-        id="fc",
-        type="function_call",
-        call_id="c",
-        name="f",
-        arguments='{"a":',
-        status="incomplete",
-    )
+    async def _empty():
+        if False:
+            yield
+
+    d = {"id": "fc", "type": "function_call", "call_id": "c", "name": "f"}
+    bad = ResponseFunctionToolCall(**d, arguments='{"a":', status="incomplete")
     for fr, want in (
         ({"type": "stop", "matched": None}, "failed"),
         ({"type": "length", "length": 4}, "incomplete"),
     ):
-        srv = make_serving()
-        srv.use_harmony = True
-        res = unary(
-            srv,
-            ResponsesRequest(model="x", input="w", store=False),
-            _HCtx(fr),
-            [bad.model_copy()],
-        )
-        assert res["status"] == want
-        assert (res["error"] or {}).get("code") == (
-            "tool_call_parse_error" if want == "failed" else None
-        )
+        hsrv, hr = make_serving(), ResponsesRequest(model="x", input="w", store=False)
+        hsrv.use_harmony = True
+        m = RequestResponseMetadata(request_id=hr.request_id)
+        a = (hr, {}, _empty(), _HCtx(fr), "x", Mock(), m)
+        kw = {"require_reasoning": False, "output_items": [bad.model_copy()]}
+        res = asyncio.run(hsrv.responses_full_generator(*a, **kw)).model_dump()
+        code = "tool_call_parse_error" if want == "failed" else None
+        assert (res["status"], (res["error"] or {}).get("code")) == (want, code)
 
 
 if __name__ == "__main__":

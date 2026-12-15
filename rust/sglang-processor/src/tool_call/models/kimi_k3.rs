@@ -25,6 +25,8 @@ const ARGUMENT_CLOSE: &str = "<|close|>argument<|sep|>";
 /// `_ATTR_RE`.
 static ATTR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(\w+)="([^"]*)""#).expect("valid attribute regex"));
+static ARG_OPEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<\|open\|>argument\s+\w+=""#).expect("valid arg open regex"));
 
 #[derive(Default)]
 pub(super) struct KimiK3Detector {
@@ -140,10 +142,7 @@ impl ToolDetector for KimiK3Detector {
     }
 }
 
-/// Mirror Python `KimiK3Detector._scan_section`: return complete calls and any
-/// incomplete indices in one pass (including calls whose body contains an
-/// unclosed `<|open|>argument`, a trailing `<|open|>call`, or an unclosed tools
-/// section with no complete calls).
+/// Mirror Python `KimiK3Detector._scan_section`: complete calls and incomplete indices.
 fn scan_section(text: &str, open_idx: usize) -> (Vec<(String, String)>, Vec<usize>) {
     let rest = &text[open_idx + TOOLS_OPEN.len()..];
     let (section, has_close) = match rest.find(TOOLS_CLOSE) {
@@ -176,24 +175,21 @@ fn scan_section(text: &str, open_idx: usize) -> (Vec<(String, String)>, Vec<usiz
 fn has_unclosed_argument(body: &str) -> bool {
     let mut pos = 0;
     while let Some(rel) = body[pos..].find(ARGUMENT_OPEN) {
-        let open_pos = pos + rel;
-        let start = open_pos + ARGUMENT_OPEN.len();
+        let start = pos + rel + ARGUMENT_OPEN.len();
         let rest = &body[start..];
-        let attrs_start = rest.len() - rest.trim_start_matches(py_space).len();
-        if attrs_start == 0 {
-            return true;
-        }
-        let Some(sep) = rest[attrs_start..].find(SEP).map(|i| attrs_start + i) else {
+        let attrs = rest.len() - rest.trim_start_matches(py_space).len();
+        let Some(sep) = (attrs > 0)
+            .then(|| rest[attrs..].find(SEP))
+            .flatten()
+            .map(|i| attrs + i)
+        else {
             return true;
         };
-        if rest[attrs_start..sep].contains(ARGUMENT_OPEN) {
-            return true;
-        }
         let val = &rest[sep + SEP.len()..];
         let Some(end) = val.find(ARGUMENT_CLOSE) else {
             return true;
         };
-        if val[..end].contains(ARGUMENT_OPEN) {
+        if ARG_OPEN_RE.is_match(&rest[attrs..sep]) || ARG_OPEN_RE.is_match(&val[..end]) {
             return true;
         }
         pos = start + sep + SEP.len() + end + ARGUMENT_CLOSE.len();

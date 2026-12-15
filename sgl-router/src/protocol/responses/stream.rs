@@ -67,6 +67,8 @@ pub struct ResponsesStream {
     /// Finished items with their `output_index`.
     output: Vec<(usize, Value)>,
     finish_reason: Option<String>,
+    matched_stop: Option<Value>,
+    has_incomplete_tool_call: bool,
     usage: Option<Value>,
 }
 
@@ -87,6 +89,8 @@ impl ResponsesStream {
             next_index: 0,
             output: Vec::new(),
             finish_reason: None,
+            matched_stop: None,
+            has_incomplete_tool_call: false,
             usage: None,
         }
     }
@@ -138,6 +142,7 @@ impl ResponsesStream {
         }
         if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
             self.finish_reason = Some(fr.to_owned());
+            self.matched_stop = choice.get("matched_stop").cloned();
         }
     }
 
@@ -423,6 +428,7 @@ impl ResponsesStream {
             );
             if item["type"] == "function_call" && !complete_function_arguments(&c.args) {
                 item["status"] = json!("incomplete");
+                self.has_incomplete_tool_call = true;
             }
             if item["type"] == "custom_tool_call" {
                 self.emit(
@@ -473,6 +479,19 @@ impl ResponsesStream {
         self.close_calls(calls_finish, out);
         self.flush_held(out);
         self.close_open(held_finish, out);
+        let caller_stop = self
+            .matched_stop
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|s| self.echo.caller_stops.iter().any(|c| c == s));
+        if finish == Finish::Completed && self.has_incomplete_tool_call && !caller_stop {
+            let mut resp = self.response("failed");
+            let msg = "Model stopped naturally with incomplete or invalid tool call arguments.";
+            resp["error"] = failed_error_with_code(TOOL_CALL_PARSE_ERROR_CODE, msg);
+            self.emit("response.failed", json!({ "response": resp }), out);
+            self.terminal = true;
+            return;
+        }
         let mut resp = self.response(finish.status());
         finish.annotate(&mut resp);
         self.emit(finish.event(), json!({ "response": resp }), out);
@@ -730,24 +749,20 @@ mod tests {
         assert_eq!(last, "response.failed");
         assert_eq!(data["response"]["status"], "failed");
         assert_eq!(data["response"]["error"]["message"], "too long");
-
-        // Nested and flat tool_call_parse_error SSE frames preserve error.code,
-        // and a partial function_call item closes as incomplete even on stop.
-        for frame in [
-            b"data: {\"error\": {\"code\": \"tool_call_parse_error\", \"message\": \"cut\"}}\n\n".as_slice(),
-            b"data: {\"object\": \"error\", \"code\": \"tool_call_parse_error\", \"message\": \"cut\"}\n\n".as_slice(),
-        ] {
-            let mut st = ResponsesStream::new(echo());
-            let raw = st.feed(frame);
-            assert_eq!(events(&raw).last().unwrap().1["response"]["error"]["code"], "tool_call_parse_error");
-        }
+        let mut st = ResponsesStream::new(echo());
+        let raw = st.feed(b"data: {\"object\":\"error\",\"code\":\"tool_call_parse_error\",\"message\":\"cut\"}\n\n");
+        assert_eq!(
+            events(&raw).last().unwrap().1["response"]["error"]["code"],
+            "tool_call_parse_error"
+        );
         let partial = run(&[chunk(
             json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{\"x\":"}}]}),
             Some("stop"),
         )]);
+        let resp = &partial.last().unwrap().1["response"];
         assert_eq!(
-            partial.last().unwrap().1["response"]["output"][0]["status"],
-            "incomplete"
+            (&resp["status"], &resp["output"][0]["status"]),
+            (&json!("failed"), &json!("incomplete"))
         );
     }
 

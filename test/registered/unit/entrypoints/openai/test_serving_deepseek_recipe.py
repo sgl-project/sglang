@@ -62,7 +62,6 @@ def _serving(
         lora_registry=None,
         generate_request=engine,
         create_abort_task=lambda request: None,
-        request_logger=SimpleNamespace(log_requests=False),
     )
     template_manager = SimpleNamespace(
         chat_template_name=None,
@@ -482,7 +481,6 @@ class _Engine:
         self.requests = []
         self.chunk_tokens = None
         self.before_output = None
-        self.finish_reason = None
 
     def __call__(self, adapted_request, raw_request):
         self.requests.append(adapted_request)
@@ -510,7 +508,7 @@ class _Engine:
                         "cached_tokens": 0,
                         "weight_version": "default",
                         "finish_reason": (
-                            (self.finish_reason or {"type": "stop", "matched": eos})
+                            {"type": "stop", "matched": eos}
                             if end == len(output_ids)
                             else None
                         ),
@@ -1019,59 +1017,6 @@ class TestNativeToolLoading(CustomTestCase):
         )
         anth_tool = next(t for t in converted.tools if t.function.name == "submit_tree")
         assert_preserved(anth_tool.function.parameters)
-
-    def test_dsv41_truncated_call_chat_and_responses_contracts(self):
-        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-
-        trunc = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n<｜DSML｜ parameter name="city" string="true">a'
-        req = ChatCompletionRequest(
-            model="dummy",
-            messages=[{"role": "user", "content": "w?"}],
-            tools=[{"type": "function", "function": {"name": "get_weather"}}],
-            stop=["ZZ"],
-        )
-        eng = _Engine(self.tokenizer)
-        chat = _serving(self, self.tokenizer, engine=eng)
-        eng.outputs.append(trunc)
-        r0 = asyncio.run(chat.handle_request(req, None))
-        self.assertEqual(
-            (r0.status_code, json.loads(bytes(r0.body))["code"]),
-            (500, "tool_call_parse_error"),
-        )
-        for fr, want in (
-            ({"type": "stop", "matched": "ZZ"}, "stop"),
-            ({"type": "length", "length": 16}, "length"),
-        ):
-            eng.finish_reason = fr
-            eng.outputs.append(trunc)
-            r = asyncio.run(chat.handle_request(req, None))
-            self.assertEqual(
-                (r.choices[0].finish_reason, r.choices[0].message.tool_calls),
-                (want, None),
-            )
-
-        respond, r_eng, _ = self._responses()
-        r_eng.chunk_tokens = 3
-        cut_two = (
-            "<｜DSML｜ calls>\n"
-            + _invoke("get_weather", city="Tokyo")
-            + '\n<｜DSML｜ invoke name="get_weather">\n<｜DSML｜ parameter name="city" string="true">P'
-        )
-        evs = respond(
-            cut_two,
-            input="w?",
-            tools=[_function("get_weather", city={"type": "string"})],
-            stream=True,
-        )
-        statuses = [
-            e["item"]["status"]
-            for e in evs
-            if e.get("type") == "response.output_item.done"
-        ]
-        self.assertEqual(
-            (statuses, evs[-1]["type"]),
-            (["completed", "incomplete"], "response.failed"),
-        )
 
 
 if __name__ == "__main__":

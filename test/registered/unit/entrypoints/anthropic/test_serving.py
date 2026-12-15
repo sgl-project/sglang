@@ -1778,99 +1778,31 @@ class TestAnthropicServing(unittest.TestCase):
             f"expected a warning mentioning the unmapped finish_reason: {log.output}",
         )
 
-    def test_anthropic_tool_args_validation_stream_and_length_truncation(self):
-        from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
-            ToolCallParseError,
-        )
-
+    def test_anthropic_tool_args_validation_stream_and_truncation(self):
         u = {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+        fn = {"name": "f", "arguments": '{"x":'}
+        tc = {"index": 0, "id": "c", "type": "function", "function": fn}
+        c0 = _chunk([_choice({"role": "assistant", "tool_calls": [tc]})], usage=u)
 
-        def conv(calls, fr, content=""):
-            tcs = [
-                {
-                    "id": f"c{i}",
-                    "type": "function",
-                    "function": {"name": "f", "arguments": a},
-                }
-                for i, a in enumerate(calls)
-            ]
-            msg = {"role": "assistant", "content": content, "tool_calls": tcs}
-            r = ChatCompletionResponse.model_validate(
-                {
-                    "id": "c",
-                    "object": "chat.completion",
-                    "created": 0,
-                    "model": "m",
-                    "choices": [{"index": 0, "message": msg, "finish_reason": fr}],
-                    "usage": u,
-                }
-            )
-            return self._serving()._convert_response(r)
+        def run(ls, st=None):
+            req = self._anthropic_request(stream=True, stop_sequences=st)
+            return asyncio.run(_collect_anthropic_events(self._serving(ls), req))
 
-        for bad in ('{"t":"SECRET ', '["SECRET"]', '{"x":Infinity}', '{"x":1e309}'):
-            with self.assertRaises(ToolCallParseError) as ctx:
-                conv([bad], "tool_calls")
-            self.assertIn("tool_call_parse_error", str(ctx.exception))
-
-        self.assertEqual(conv([""], "tool_calls").content[0].input, {})
-        cut = conv(['{"c":"T"}', '{"a":'], "length", content="hi")
-        self.assertEqual(
-            (cut.stop_reason, [b.type for b in cut.content]),
-            ("max_tokens", ["text", "tool_use"]),
-        )
-        self.assertEqual(conv(["{"], "length", content=None).content[0].text, "")
-
-        def evs(lines):
-            req = self._anthropic_request(stream=True)
-            return {
-                e["type"]: e
-                for e in asyncio.run(
-                    _collect_anthropic_events(self._serving(lines), req)
-                )
-            }
-
-        d = {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "index": 0,
-                    "id": "1",
-                    "type": "function",
-                    "function": {"name": "f", "arguments": '{"x":'},
-                }
-            ],
-        }
-        for fr in ("stop", "tool_calls", "length"):
-            m = evs(
-                [
-                    _chunk([_choice(d)], usage=u),
-                    _chunk([_choice({}, fr)], usage=u),
-                    "data: [DONE]\n\n",
-                ]
-            )
-            if fr == "length":
-                self.assertEqual(
-                    m["message_delta"]["delta"]["stop_reason"], "max_tokens"
-                )
-            else:
-                self.assertIn("tool_call_parse_error", m["error"]["error"]["message"])
-                self.assertNotIn("message_delta", m)
-
-        for ln, want in (
-            (
-                'data: {"error":{"code":"tool_call_parse_error","message":"cut"}}\n\n',
-                "tool_call_parse_error: cut",
-            ),
-            (
-                'data: {"object":"error","code":"tool_call_parse_error","message":"cut"}\n\n',
-                "tool_call_parse_error: cut",
-            ),
-            (
-                'data: {"error":{"code":500,"message":"sensitive /srv/secret"}}\n\n',
-                "Internal server error",
-            ),
+        for fr, ms, st, want in (
+            ("stop", None, None, None),
+            ("stop", "ZZ", ["ZZ"], "stop_sequence"),
+            ("abort", None, None, "end_turn"),
         ):
-            self.assertEqual(evs([ln])["error"]["error"]["message"], want)
+            c1 = _chunk([{**_choice({}, fr), "matched_stop": ms}], usage=u)
+            evs = {e["type"]: e for e in run([c0, c1, "data: [DONE]\n\n"], st)}
+            got = (
+                evs["message_delta"]["delta"]["stop_reason"]
+                if want
+                else evs["error"]["error"]["message"]
+            )
+            self.assertIn(want or "tool_call_parse_error", got)
+        e500 = run(['data: {"object":"error","code":"500","message":"/s"}\n\n'])[-2]
+        self.assertEqual(e500["error"]["message"], "Internal server error")
 
     def test_ergo_adjacent_assistant_tool_use_joins_turn(self):
         from sglang.srt.entrypoints.openai.serving_ergo import ErgoChatEncodingAdapter

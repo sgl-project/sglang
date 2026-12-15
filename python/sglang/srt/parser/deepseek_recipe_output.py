@@ -65,126 +65,67 @@ _STRUCT_SCAN_RE = re.compile(r'["{}]')
 
 
 class _OpenToolCallTracker:
-    """Lightweight streaming tracker for a single open tool call's JSON object.
-
-    Tracks brace depth and string/escape state in C-speed regex hops while
-    holding argument fragments only until the outer ``{...}`` closes. On close
-    it validates once with ``json.loads`` and drops the buffered fragments, so
-    completed calls retain no fragments and unclosed calls never need a final
-    ``json.loads`` pass.
-    """
-
-    __slots__ = (
-        "index",
-        "fragments",
-        "depth",
-        "in_string",
-        "escape",
-        "saw_open",
-        "closed",
-        "valid",
-        "invalid",
-    )
+    """Streaming brace/string tracker for one open tool call's JSON object."""
 
     def __init__(self, index: int) -> None:
-        self.index = index
-        self.fragments: list[str] | None = []
-        self.depth = 0
-        self.in_string = False
-        self.escape = False
-        self.saw_open = False
-        self.closed = False
-        self.valid = False
-        self.invalid = False
+        self.index, self.fragments, self.depth = index, [], 0
+        self.in_string = self.escape = self.saw_open = self.closed = self.valid = (
+            self.invalid
+        ) = False
+
+    def _fail(self) -> None:
+        self.valid, self.invalid, self.fragments = False, True, None
 
     def push(self, fragment: str) -> None:
-        if not fragment:
-            return
-        if self.invalid:
+        if not fragment or self.invalid:
             return
         if self.closed:
             if fragment.strip():
-                self.valid = False
-                self.invalid = True
+                self._fail()
             return
-
-        if self.fragments is not None:
-            self.fragments.append(fragment)
-
-        pos = 0
-        n = len(fragment)
-        if self.escape:
-            self.escape = False
-            pos = 1
-
+        self.fragments.append(fragment)
+        pos, n = (1, len(fragment)) if self.escape else (0, len(fragment))
+        self.escape = False
         while pos < n:
             if self.in_string:
-                match = _STRING_SCAN_RE.search(fragment, pos)
-                if match is None:
+                m = _STRING_SCAN_RE.search(fragment, pos)
+                if m is None:
                     return
-                idx = match.start()
+                idx = m.start()
                 if fragment[idx] == "\\":
-                    if idx + 1 < n:
-                        pos = idx + 2
-                    else:
+                    if idx + 1 >= n:
                         self.escape = True
                         return
+                    pos = idx + 2
                 else:
-                    self.in_string = False
-                    pos = idx + 1
+                    self.in_string, pos = False, idx + 1
             elif self.closed:
                 if fragment[pos:].strip():
-                    self.valid = False
-                    self.invalid = True
-                    self.fragments = None
-                break
+                    self._fail()
+                return
             else:
-                match = _STRUCT_SCAN_RE.search(fragment, pos)
-                if match is None:
+                m = _STRUCT_SCAN_RE.search(fragment, pos)
+                if m is None:
                     if not self.saw_open and fragment[pos:].strip():
-                        self.invalid = True
-                        self.fragments = None
+                        self._fail()
                     return
-                idx = match.start()
-                ch = fragment[idx]
+                idx, ch = m.start(), fragment[m.start()]
                 if not self.saw_open:
                     if fragment[pos:idx].strip() or ch != "{":
-                        self.invalid = True
-                        self.fragments = None
-                        return
-                    self.saw_open = True
-                    self.depth = 1
-                    pos = idx + 1
+                        return self._fail()
+                    self.saw_open, self.depth = True, 1
                 elif ch == '"':
                     self.in_string = True
-                    pos = idx + 1
                 elif ch == "{":
                     self.depth += 1
-                    pos = idx + 1
-                else:  # ch == "}"
+                else:
                     self.depth -= 1
-                    pos = idx + 1
-                    if self.depth < 0:
-                        self.invalid = True
-                        self.fragments = None
-                        return
-                    if self.depth == 0:
-                        self.closed = True
-
-        if self.closed and not self.invalid:
-            fragments = self.fragments
-            self.fragments = None
-            raw = (
-                ""
-                if not fragments
-                else fragments[0]
-                if len(fragments) == 1
-                else "".join(fragments)
-            )
-            if _is_valid_json_object(raw):
-                self.valid = True
-            else:
-                self.invalid = True
+                    self.closed = self.depth == 0
+                pos = idx + 1
+        if self.closed:
+            raw, self.fragments = "".join(self.fragments), None
+            self.valid = _is_valid_json_object(raw)
+            self.invalid = not self.valid
 
 
 def whole_tool_calls(delta: RecipeOutputDelta) -> list[RecipeToolCall]:

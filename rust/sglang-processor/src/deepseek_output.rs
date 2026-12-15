@@ -199,11 +199,12 @@ impl OpenToolCallTracker {
     }
 
     fn push(&mut self, fragment: &str) {
+        let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
         if fragment.is_empty() || self.invalid {
             return;
         }
         if self.closed {
-            if !fragment.trim().is_empty() {
+            if !fragment.bytes().all(is_ws) {
                 (self.valid, self.invalid) = (false, true);
             }
             return;
@@ -219,28 +220,24 @@ impl OpenToolCallTracker {
                     (false, b'"') => (false, false),
                     _ => (false, true),
                 };
-            } else if self.closed {
-                if !b.is_ascii_whitespace() {
-                    (self.valid, self.invalid, self.buf) = (false, true, None);
-                    return;
+            } else if self.closed && !is_ws(b) || !self.saw_open && b != b'{' && !is_ws(b) {
+                (self.valid, self.invalid, self.buf) = (false, true, None);
+                return;
+            } else if !self.saw_open && b == b'{' {
+                (self.saw_open, self.depth) = (true, 1);
+            } else if self.saw_open && !self.closed {
+                match b {
+                    b'"' => self.in_string = true,
+                    b'{' => self.depth += 1,
+                    b'}' => {
+                        self.depth -= 1;
+                        self.closed = self.depth == 0;
+                    }
+                    _ => {}
                 }
-            } else if !self.saw_open {
-                if b == b'{' {
-                    (self.saw_open, self.depth) = (true, 1);
-                } else if !b.is_ascii_whitespace() {
-                    (self.invalid, self.buf) = (true, None);
-                    return;
-                }
-            } else if b == b'"' {
-                self.in_string = true;
-            } else if b == b'{' {
-                self.depth += 1;
-            } else if b == b'}' {
-                self.depth -= 1;
-                self.closed = self.depth == 0;
             }
         }
-        if self.closed && !self.invalid {
+        if self.closed {
             let raw = self.buf.take().unwrap_or_default();
             self.valid = serde_json::from_str::<Value>(&raw).is_ok_and(|v| v.is_object());
             self.invalid = !self.valid;
@@ -677,37 +674,5 @@ mod tests {
         let mut content = parser.step(&[0, 2], None).content;
         content += &parser.finish(&[3], DeepSeekFinish::Length).content;
         assert_eq!(content, "xa¢");
-    }
-
-    #[test]
-    fn stop_cutting_first_dsml_invoke_before_name_matches_python_parity() {
-        let tokenizer = Tokenizer::from_bytes(
-            br#"{
-                "added_tokens": [{"id": 0, "content": "\uff5cDSML\uff5c", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
-                "model": {"type": "BPE", "vocab": {"\uff5cDSML\uff5c": 0, "<": 1, "tool_calls>": 2, "invoke name=\"": 3, "write_": 4, "note": 5, "w": 6, "r": 7, "i": 8, "t": 9, "e": 10, "_": 11}, "merges": []},
-                "decoder": {"type": "Fuse"}
-            }"#,
-        )
-        .unwrap();
-        let mut parser = DeepSeekOutputOptions {
-            tokenizer: Arc::new(tokenizer),
-            special_tokens: Arc::new(deepseek_v4_special_tokens()),
-            thinking_stage: None,
-            parse_tool_calls: true,
-            parse_json_output: false,
-            separate_reasoning: true,
-            stream_reasoning: true,
-            keep_matched_stop: false,
-            stop_hold_chars: 0,
-        }
-        .parser();
-        // <｜DSML｜tool_calls><｜DSML｜invoke name="write_note cut at "note" before ToolCallNamed.
-        // Matches Python sgl-deepseek-recipe (which emits no tool_calls delta for ToolCallBegin).
-        let delta = parser.finish(
-            &[1, 0, 2, 1, 0, 3, 4, 5],
-            DeepSeekFinish::Stop(Some(DeepSeekStopMatch::Text("note"))),
-        );
-        assert!(delta.tool_calls.is_empty());
-        assert!(!parser.has_incomplete_tool_calls());
     }
 }

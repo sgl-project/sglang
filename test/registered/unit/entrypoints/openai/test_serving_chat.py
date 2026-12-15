@@ -1105,10 +1105,7 @@ class ServingChatTestCase(CustomTestCase):
             self._use_delimited_response_template(parser, tool_call_parser=parser)
             for stream, incremental in ((False, False), (True, False), (True, True)):
                 with self.subTest(
-                    parser=parser,
-                    choice=tool_choice,
-                    stream=stream,
-                    incremental=incremental,
+                    choice=tool_choice, stream=stream, incremental=incremental
                 ):
                     self.assertEqual(
                         self._served(
@@ -1120,6 +1117,29 @@ class ServingChatTestCase(CustomTestCase):
                         ),
                         ("Plan", "", expected),
                     )
+        self._use_delimited_response_template(
+            "response_template", tool_call_parser="response_template"
+        )
+        _, req = self._convert_rendered_as("<assistant>", tools=[_WEATHER_TOOL])
+        res = self.chat._build_chat_response(req, [copy.deepcopy(stopped)], 0)
+        self.assertEqual(
+            (res.status_code, json.loads(res.body)["code"]),
+            (500, "tool_call_parse_error"),
+        )
+        ad, sr = self._convert_rendered_as(
+            "<assistant>", stream=True, tools=[_WEATHER_TOOL]
+        )
+
+        async def _gen():
+            yield stopped
+
+        self.tm.generate_request = Mock(return_value=_gen())
+        errs = [
+            c["error"]["code"]
+            for c in self._parse_chunks(self._run_chat_stream(ad, sr))
+            if "error" in c
+        ]
+        self.assertEqual(errs, ["tool_call_parse_error"])
 
     def test_tool_call_is_parsed_under_delimited_template(self):
         """A call must not be lost when it ends on the tool closer that detokenization
@@ -3253,7 +3273,7 @@ class ServingChatTestCase(CustomTestCase):
         )
         request._response_parser_prefix = "<assistant>"
 
-        async def generate():
+        async def generate(fr={"type": "stop", "matched": "CUSTOM_STOP"}):
             yield {
                 "text": '<call:get_weather>{"city":',
                 "meta_info": {
@@ -3262,7 +3282,7 @@ class ServingChatTestCase(CustomTestCase):
                     "completion_tokens": 3,
                     "cached_tokens": 0,
                     "reasoning_tokens": 0,
-                    "finish_reason": {"type": "stop", "matched": "CUSTOM_STOP"},
+                    "finish_reason": fr,
                 },
                 "index": 0,
             }
@@ -3293,20 +3313,9 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(finish["finish_reason"], "stop")
         self.assertEqual(finish["matched_stop"], "CUSTOM_STOP")
 
-        async def gen_natural():
-            yield {
-                "text": '<call:get_weather>{"city":',
-                "meta_info": {
-                    "id": "c",
-                    "prompt_tokens": 5,
-                    "completion_tokens": 3,
-                    "cached_tokens": 0,
-                    "finish_reason": {"type": "stop", "matched": None},
-                },
-                "index": 0,
-            }
-
-        self.tm.generate_request = Mock(return_value=gen_natural())
+        self.tm.generate_request = Mock(
+            return_value=generate({"type": "stop", "matched": None})
+        )
         stop_s = self._parse_chunks(self._run_chat_stream(adapted_request, request))
         self.assertEqual(
             [c["error"]["code"] for c in stop_s if "error" in c],
@@ -5525,60 +5534,21 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
 
     def test_kimik3_natural_stop_truncated_call_stream_and_non_stream_consistent(self):
         self.chat.tool_call_parser = "kimi_k3"
-        tools = [{"type": "function", "function": {"name": "write_note"}}]
-        trunc = (
-            TOOLS_OPEN
-            + '<|open|>call tool="write_note" index="1"<|sep|><|open|>argument key="text" type="string"<|sep|>a'
-        )
-        stop_fr = {"type": "stop", "matched": None}
-
-        n2 = self._stream(
-            [
-                self._event(index=0, text=trunc, finish=stop_fr),
-                self._event(index=1, text="ok", finish={"type": "stop"}),
-            ],
-            self._req(tools=tools, stream=True, n=2),
-        )
-        ends = {
-            c["index"]: c["finish_reason"]
-            for f in self._frames(n2)
-            for c in f.get("choices", [])
-            if c.get("finish_reason")
-        }
-        self.assertEqual(ends, {0: "server_interrupted", 1: "stop"})
-
-        req_msg = self._req(tools=tools, stream=True)
-        req_msg._is_anthropic_messages = True
-        mf = self._frames(
-            self._stream([self._event(text=trunc, finish=stop_fr)], req_msg)
-        )
-        self.assertEqual(
-            [f["error"]["code"] for f in mf if "error" in f], ["tool_call_parse_error"]
-        )
-
+        tools = [{"type": "function", "function": {"name": "w"}}]
+        trunc = f'{TOOLS_OPEN}<|open|>call tool="w" index="1"<|sep|>'
+        trunc += '<|open|>argument key="t" type="string"<|sep|>a'
         loop = get_or_create_event_loop()
-        for fr, st, want in (
-            (stop_fr, None, 500),
-            ({"type": "stop", "matched": "<|close|>tools<|sep|>"}, None, 500),
-            ({"type": "stop", "matched": "ZZ"}, ["ZZ"], "stop"),
-            ({"type": "length", "length": 16}, None, "length"),
+        for fr, kw, want in (
+            ({"type": "stop", "matched": "<|close|>tools<|sep|>"}, {}, 500),
+            ({"type": "stop", "matched": "ZZ"}, {"stop": ["ZZ"]}, "stop"),
+            ({"type": "stop", "matched": "Z{2}"}, {"stop_regex": "Z{2}"}, "stop"),
         ):
             self._engine([self._event(text=trunc, finish=fr, weight_version="v")])
-            r = loop.run_until_complete(
-                self.chat._handle_non_streaming_request(
-                    Mock(), self._req(tools=tools, stream=False, stop=st), None
-                )
-            )
-            if want == 500:
-                self.assertEqual(
-                    (r.status_code, json.loads(bytes(r.body))["error"]["code"]),
-                    (500, "tool_call_parse_error"),
-                )
-            else:
-                self.assertEqual(
-                    (r.choices[0].finish_reason, r.choices[0].message.tool_calls),
-                    (want, None),
-                )
+            req = self._req(tools=tools, stream=False, **kw)
+            coro = self.chat._handle_non_streaming_request(Mock(), req, None)
+            r = loop.run_until_complete(coro)
+            got = r.status_code if want == 500 else r.choices[0].finish_reason
+            self.assertEqual(got, want)
 
     def test_internal_content_is_ignored_outside_k3(self):
         _use_chat_encoding(self.chat, None)

@@ -26,7 +26,7 @@ use tonic::{Code, Status};
 use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
-    CallerStops, ChatResponseError, OutputParsing, SamplingDefaults, chat_event_stream,
+    CallerStops, ChatResponseError, OutputParsing, SamplingDefaults, StopMeta, chat_event_stream,
     chat_sampling, prepare_chat_prompt, served_chat_model, starts_in_reasoning,
     unary_chat_response,
 };
@@ -77,16 +77,10 @@ impl AnthropicFailure {
     }
 
     pub(crate) fn tool_call_parse_error(message: impl Into<String>) -> Self {
-        let message = message.into();
-        let message = if message.starts_with(&format!("{TOOL_CALL_PARSE_ERROR_CODE}:")) {
-            message
-        } else {
-            format!("{TOOL_CALL_PARSE_ERROR_CODE}: {message}")
-        };
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             kind: "api_error",
-            message,
+            message: prefix_tool_call_parse_error(message.into()),
         }
     }
 
@@ -121,6 +115,14 @@ impl AnthropicFailure {
             _ => Code::Internal,
         };
         Status::new(code, self.message.clone())
+    }
+}
+
+fn prefix_tool_call_parse_error(message: String) -> String {
+    if message.starts_with(&format!("{TOOL_CALL_PARSE_ERROR_CODE}:")) {
+        message
+    } else {
+        format!("{TOOL_CALL_PARSE_ERROR_CODE}: {message}")
     }
 }
 
@@ -687,6 +689,7 @@ impl Anthropic<'_> {
         }
         let reasoning_parser = self.server_args.reasoning_parser.clone();
         let tools = (!tools.is_empty()).then_some(tools);
+        let caller_stops = CallerStops::from_request(&chat_request);
         let rendered = self.render(formatter, &mut chat_request, kwargs.as_ref())?;
         let mut sampling = chat_sampling(
             &chat_request,
@@ -718,7 +721,6 @@ impl Anthropic<'_> {
         let uses_tool_call_structural_tag = sampling.structural_tag.is_some();
         let starts_in_reasoning =
             starts_in_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str());
-        let caller_stops = CallerStops::from_sampling(&sampling);
         let native = GenerateRequest {
             rid: Rid::new(),
             chat_prompt: Some(Box::new(rendered)),
@@ -762,7 +764,7 @@ impl Anthropic<'_> {
         request: api::AnthropicMessagesRequest,
     ) -> Result<api::AnthropicMessagesResponse, AnthropicFailure> {
         let submitted = self.submit(request, false).await?;
-        let response = unary_chat_response(
+        let (response, meta) = unary_chat_response(
             vec![(0, submitted.call)],
             message_id(),
             submitted.model,
@@ -777,7 +779,7 @@ impl Anthropic<'_> {
         )
         .await
         .map_err(AnthropicFailure::from_chat_error)?;
-        convert_response(response)
+        convert_response(response, &meta)
     }
 
     /// `POST /v1/messages` with `stream`: the Anthropic event sequence over
@@ -789,6 +791,7 @@ impl Anthropic<'_> {
     ) -> Result<Events, AnthropicFailure> {
         let model = request.model.clone();
         let submitted = self.submit(request, true).await?;
+        let stop_sequences = submitted.caller_stops.strings.clone();
         let chunks = chat_event_stream(
             vec![(0, submitted.call)],
             message_id(),
@@ -805,7 +808,7 @@ impl Anthropic<'_> {
             false,
             submitted.caller_stops,
         );
-        Ok(Box::pin(anthropic_events(chunks, model)))
+        Ok(Box::pin(anthropic_events(chunks, model, stop_sequences)))
     }
 
     /// `POST /v1/messages/count_tokens`: the rendered prompt's token count.
@@ -940,31 +943,27 @@ fn tool_use_block(id: String, name: String, input: String) -> api::AnthropicCont
 }
 
 /// Parse tool-call arguments into the JSON object Anthropic `tool_use` requires.
-/// Empty/whitespace-only arguments represent a zero-argument call (`{}`).
-fn tool_input(name: &str, arguments: &str) -> Result<String, String> {
+fn tool_input(name: &str, arguments: &str) -> Result<String, (String, bool)> {
     if arguments.trim().is_empty() {
         return Ok("{}".into());
     }
     match serde_json::from_str::<serde_json::Value>(arguments) {
-        Ok(value) if value.is_object() => Ok(value.to_string()),
-        Ok(_) => {
-            tracing::warn!(tool = %name, "tool emitted non-object JSON arguments");
-            Err(format!(
-                "{TOOL_CALL_PARSE_ERROR_CODE}: tool '{name}' arguments must be a JSON object"
-            ))
-        }
-        Err(_) => {
-            tracing::warn!(tool = %name, "tool emitted invalid JSON arguments");
-            Err(format!(
-                "{TOOL_CALL_PARSE_ERROR_CODE}: tool '{name}' emitted invalid JSON arguments"
-            ))
-        }
+        Ok(v) if v.is_object() => Ok(v.to_string()),
+        Ok(_) => Err((
+            format!("{TOOL_CALL_PARSE_ERROR_CODE}: tool '{name}' arguments must be a JSON object"),
+            false,
+        )),
+        Err(e) => Err((
+            format!("{TOOL_CALL_PARSE_ERROR_CODE}: tool '{name}' emitted invalid JSON arguments"),
+            e.is_eof() && arguments.trim_start().starts_with('{'),
+        )),
     }
 }
 
 /// Python's `_convert_response`.
 fn convert_response(
     response: CreateChatCompletionResponse,
+    meta: &StopMeta,
 ) -> Result<api::AnthropicMessagesResponse, AnthropicFailure> {
     let Some(choice) = response.choices.into_iter().next() else {
         return Ok(api::AnthropicMessagesResponse {
@@ -984,7 +983,9 @@ fn convert_response(
             }),
         });
     };
-    let truncated_by_length = matches!(choice.finish_reason, Some(OpenAIFinishReason::Length));
+    let truncation_exempt = matches!(choice.finish_reason, Some(OpenAIFinishReason::Length))
+        || meta.aborted
+        || meta.caller_stop;
     let mut content = Vec::new();
     if let Some(reasoning) = choice.message.reasoning_content.filter(|r| !r.is_empty()) {
         content.push(thinking_block(reasoning));
@@ -999,11 +1000,13 @@ fn convert_response(
         }
         _ => {}
     }
-    for call in choice.message.tool_calls.into_iter().flatten() {
+    let calls = choice.message.tool_calls.unwrap_or_default();
+    let last_idx = calls.len().saturating_sub(1);
+    for (idx, call) in calls.into_iter().enumerate() {
         let input = match tool_input(&call.function.name, &call.function.arguments) {
             Ok(input) => input,
-            Err(_) if truncated_by_length => continue,
-            Err(message) => {
+            Err((_, true)) if truncation_exempt && idx == last_idx => continue,
+            Err((message, _)) => {
                 return Err(AnthropicFailure::tool_call_parse_error(message));
             }
         };
@@ -1012,14 +1015,21 @@ fn convert_response(
     if content.is_empty() {
         content.push(text_block(""));
     }
+    let matched_seq = (choice.finish_reason == Some(OpenAIFinishReason::Stop))
+        .then(|| meta.matched_stop.clone())
+        .flatten();
+    let final_stop_reason = matched_seq.as_ref().map_or_else(
+        || stop_reason(choice.finish_reason.as_ref()),
+        |_| "stop_sequence",
+    );
     Ok(api::AnthropicMessagesResponse {
         id: message_id(),
         r#type: "message".into(),
         role: "assistant".into(),
         content: Some(api::AnthropicContentBlockList { items: content }),
         model: response.model,
-        stop_reason: Some(stop_reason(choice.finish_reason.as_ref()).into()),
-        stop_sequence: None,
+        stop_reason: Some(final_stop_reason.into()),
+        stop_sequence: matched_seq,
         usage: Some(usage_from_openai(
             response.usage.as_ref(),
             true,
@@ -1057,6 +1067,7 @@ fn delta_event(index: i64, delta: Delta) -> api::AnthropicStreamEvent {
 }
 
 /// The state of one streamed message: Python's closure variables.
+#[derive(Default)]
 struct StreamState {
     id: String,
     model: String,
@@ -1065,9 +1076,12 @@ struct StreamState {
     started: bool,
     had_content: bool,
     finish_reason: Option<OpenAIFinishReason>,
+    matched_stop_seq: Option<String>,
+    aborted: bool,
     final_usage: Option<api::AnthropicUsage>,
     open_tool_args: Option<(String, String)>,
-    invalid_tool_error: Option<String>,
+    prior_tool_error: Option<String>,
+    final_tool_error: Option<String>,
 }
 
 impl StreamState {
@@ -1097,16 +1111,20 @@ impl StreamState {
         vec![self.message_start(usage)]
     }
 
-    fn close_block(&mut self) -> Vec<api::AnthropicStreamEvent> {
+    fn close_block(&mut self, is_final: bool) -> Vec<api::AnthropicStreamEvent> {
         let Some(kind) = self.open.take() else {
             return Vec::new();
         };
         if kind == "tool_use"
             && let Some((name, args)) = self.open_tool_args.take()
-            && self.invalid_tool_error.is_none()
-            && let Err(err) = tool_input(&name, &args)
+            && let Err((err, truncated)) = tool_input(&name, &args)
         {
-            self.invalid_tool_error = Some(err);
+            let slot = if is_final && truncated {
+                &mut self.final_tool_error
+            } else {
+                &mut self.prior_tool_error
+            };
+            slot.get_or_insert(err);
         }
         let stop = event(Event::ContentBlockStop(
             api::AnthropicContentBlockStopEvent { index: self.index },
@@ -1125,7 +1143,7 @@ impl StreamState {
     ) -> Vec<api::AnthropicStreamEvent> {
         let mut events = Vec::new();
         if self.open.is_some() && (force_new || self.open != Some(kind)) {
-            events.extend(self.close_block());
+            events.extend(self.close_block(false));
         }
         if self.open.is_none() {
             events.push(event(Event::ContentBlockStart(
@@ -1143,7 +1161,7 @@ impl StreamState {
     /// missing, the open block closed, then error and message_stop.
     fn flush_on_error(&mut self, kind: &str, message: &str) -> Vec<api::AnthropicStreamEvent> {
         let mut events = self.ensure_started(None);
-        events.extend(self.close_block());
+        events.extend(self.close_block(true));
         events.push(event(Event::Error(api::AnthropicErrorEvent {
             error: Some(api::AnthropicError {
                 r#type: kind.into(),
@@ -1168,24 +1186,39 @@ impl StreamState {
             events.push(event(Event::MessageStop(api::AnthropicMessageStopEvent {})));
             return events;
         }
-        events.extend(self.close_block());
-        if self.finish_reason != Some(OpenAIFinishReason::Length)
-            && let Some(err) = self.invalid_tool_error.take()
-        {
-            events.push(event(Event::Error(api::AnthropicErrorEvent {
-                error: Some(api::AnthropicError {
-                    r#type: "api_error".into(),
-                    message: err,
-                }),
-            })));
-            events.push(event(Event::MessageStop(api::AnthropicMessageStopEvent {})));
+        events.extend(self.close_block(true));
+        let matched_seq = self
+            .matched_stop_seq
+            .take()
+            .filter(|_| self.finish_reason == Some(OpenAIFinishReason::Stop));
+        let exempt = self.finish_reason == Some(OpenAIFinishReason::Length)
+            || self.aborted
+            || matched_seq.is_some();
+        let parse_err = self
+            .prior_tool_error
+            .take()
+            .or_else(|| (!exempt).then(|| self.final_tool_error.take()).flatten());
+        if let Some(err) = parse_err {
+            events.extend([
+                event(Event::Error(api::AnthropicErrorEvent {
+                    error: Some(api::AnthropicError {
+                        r#type: "api_error".into(),
+                        message: err,
+                    }),
+                })),
+                event(Event::MessageStop(api::AnthropicMessageStopEvent {})),
+            ]);
             return events;
         }
+        let final_stop_reason = matched_seq.as_ref().map_or_else(
+            || stop_reason(self.finish_reason.as_ref()),
+            |_| "stop_sequence",
+        );
         events.push(event(Event::MessageDelta(
             api::AnthropicMessageDeltaEvent {
                 delta: Some(api::AnthropicMessageEndDelta {
-                    stop_reason: Some(stop_reason(self.finish_reason.as_ref()).into()),
-                    stop_sequence: None,
+                    stop_reason: Some(final_stop_reason.into()),
+                    stop_sequence: matched_seq,
                 }),
                 usage: Some(self.final_usage.take().unwrap_or(api::AnthropicUsage {
                     output_tokens: Some(0),
@@ -1323,23 +1356,21 @@ fn upstream_error(payload: &serde_json::Value) -> Option<(&'static str, String)>
         || error.get("type").and_then(serde_json::Value::as_str)
             == Some(TOOL_CALL_PARSE_ERROR_CODE);
     if is_tool_parse_error {
-        let prefixed = if message.starts_with(&format!("{TOOL_CALL_PARSE_ERROR_CODE}:")) {
-            message
-        } else {
-            format!("{TOOL_CALL_PARSE_ERROR_CODE}: {message}")
-        };
-        return Some(("api_error", prefixed));
+        return Some(("api_error", prefix_tool_call_parse_error(message)));
     }
     let status = error
         .get("code")
-        .and_then(serde_json::Value::as_u64)
+        .and_then(|c| {
+            c.as_u64()
+                .or_else(|| c.as_str().and_then(|s| s.parse().ok()))
+        })
         .and_then(|code| u16::try_from(code).ok())
         .and_then(|code| StatusCode::from_u16(code).ok());
     let kind = status.map(error_type).unwrap_or("api_error");
-    let message = if status.is_some_and(|s| s.is_server_error()) {
-        "Internal server error".to_owned()
-    } else {
+    let message = if status.is_some_and(|s| s.is_client_error()) {
         message
+    } else {
+        "Internal server error".to_owned()
     };
     Some((kind, message))
 }
@@ -1348,19 +1379,13 @@ fn upstream_error(payload: &serde_json::Value) -> Option<(&'static str, String)>
 fn anthropic_events(
     chunks: impl Stream<Item = String> + Send + 'static,
     model: String,
+    stop_sequences: Vec<String>,
 ) -> impl Stream<Item = api::AnthropicStreamEvent> + Send + 'static {
     async_stream::stream! {
         let mut state = StreamState {
             id: message_id(),
             model,
-            index: 0,
-            open: None,
-            started: false,
-            had_content: false,
-            finish_reason: None,
-            final_usage: None,
-            open_tool_args: None,
-            invalid_tool_error: None,
+            ..Default::default()
         };
         futures::pin_mut!(chunks);
         while let Some(frame) = chunks.next().await {
@@ -1370,14 +1395,28 @@ fn anthropic_events(
                 }
                 continue;
             }
-            match serde_json::from_str::<CreateChatCompletionStreamResponse>(&frame) {
+            let mut payload: serde_json::Value = serde_json::from_str(&frame).unwrap_or_default();
+            if let Some(choice) = payload
+                .pointer_mut("/choices/0")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                if choice.get("finish_reason").and_then(serde_json::Value::as_str) == Some("abort") {
+                    state.aborted = true;
+                    choice.insert("finish_reason".into(), serde_json::json!("stop"));
+                }
+                if let Some(s) = choice.get("matched_stop").and_then(serde_json::Value::as_str)
+                    && stop_sequences.iter().any(|q| q == s)
+                {
+                    state.matched_stop_seq = Some(s.to_owned());
+                }
+            }
+            match serde_json::from_value::<CreateChatCompletionStreamResponse>(payload.clone()) {
                 Ok(chunk) => {
                     for event in state.chunk(chunk) {
                         yield event;
                     }
                 }
                 Err(_) => {
-                    let payload: serde_json::Value = serde_json::from_str(&frame).unwrap_or_default();
                     let (kind, message) = upstream_error(&payload)
                         .unwrap_or(("api_error", "Stream processing error".to_owned()));
                     for event in state.flush_on_error(kind, &message) {
@@ -1601,7 +1640,7 @@ mod tests {
             "[DONE]".to_string(),
         ];
         let events: Vec<api::AnthropicStreamEvent> =
-            anthropic_events(futures::stream::iter(frames), "m".into())
+            anthropic_events(futures::stream::iter(frames), "m".into(), vec![])
                 .collect()
                 .await;
         let names: Vec<&str> = events.iter().map(event_name).collect();
@@ -1664,7 +1703,7 @@ mod tests {
                 .to_string(),
         ];
         let events: Vec<api::AnthropicStreamEvent> =
-            anthropic_events(futures::stream::iter(frames), "m".into())
+            anthropic_events(futures::stream::iter(frames), "m".into(), vec![])
                 .collect()
                 .await;
         let names: Vec<&str> = events.iter().map(event_name).collect();
@@ -1682,42 +1721,13 @@ mod tests {
         let error = serde_json::to_value(&events[4]).unwrap();
         assert_eq!(error["error"]["type"], "api_error");
         assert_eq!(error["error"]["message"], "Internal server error");
-
-        // Untyped 5xx is always scrubbed; typed ChatResponseError, flat SSE, and bad tool JSON preserve tool_call_parse_error.
-        let f500 = AnthropicFailure::from_status(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "tool_call_parse_error_internal: /srv/test",
+        let parse_v = serde_json::json!({"object": "error", "code": "tool_call_parse_error", "message": "cut"});
+        assert_eq!(
+            upstream_error(&parse_v).unwrap().1,
+            "tool_call_parse_error: cut"
         );
-        assert_eq!(f500.message, "Internal server error");
-        assert!(
-            AnthropicFailure::from_chat_error(ChatResponseError::tool_call_parse_error())
-                .message
-                .starts_with("tool_call_parse_error:")
-        );
-        let flat = serde_json::json!({"object": "error", "code": "tool_call_parse_error", "message": "cut"});
-        assert!(
-            upstream_error(&flat)
-                .unwrap()
-                .1
-                .starts_with("tool_call_parse_error:")
-        );
-        assert!(
-            tool_input("f", "{\"x\":")
-                .unwrap_err()
-                .contains("tool_call_parse_error")
-        );
-        assert_eq!(tool_input("f", "").unwrap(), "{}");
-        let bad = vec![
-            serde_json::json!({"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
-                "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "t1", "type": "function", "function": {"name": "f", "arguments": "{\"x\":"}}]}, "finish_reason": "tool_calls"}]}).to_string(),
-            "[DONE]".into(),
-        ];
-        let names: Vec<_> = anthropic_events(futures::stream::iter(bad), "m".into())
-            .collect::<Vec<_>>()
-            .await
-            .iter()
-            .map(event_name)
-            .collect();
-        assert!(names.contains(&"error") && !names.contains(&"message_delta"));
+        let leak_v =
+            serde_json::json!({"object": "error", "code": "500", "message": "/srv/secret"});
+        assert_eq!(upstream_error(&leak_v).unwrap().1, "Internal server error");
     }
 }

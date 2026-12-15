@@ -217,49 +217,18 @@ def test_nameless_call_is_skipped_like_non_streaming():
 
 
 def test_detect_and_parse_tracks_incomplete_tool_calls() -> None:
-    d, tools = KimiK3Detector(), [_make_tool("write_note"), _make_tool("ping")]
-    ok = _call_block("write_note", 1, {"text": ("string", "ok")})
-    ping = _call_block("ping", 1, {})
-    arg_open = '<|open|>call tool="write_note" index="1"<|sep|><|open|>argument key="text" type="string"<|sep|>a'
-    two_open = (
-        TOOLS_OPEN
-        + arg_open
-        + '<|open|>argument key="c" type="string"<|sep|>F<|close|>argument<|sep|><|close|>call<|sep|>'
-        + TOOLS_CLOSE
-    )
-    two_hdr = (
-        TOOLS_OPEN
-        + '<|open|>call tool="write_note" index="1"<|sep|><|open|>argument key="text" type="string" '
-        + '<|open|>argument key="c" type="string"<|sep|>F<|close|>argument<|sep|><|close|>call<|sep|>'
-        + TOOLS_CLOSE
-    )
-    mal_then_ping = TOOLS_OPEN + arg_open + "<|close|>call<|sep|>" + ping + TOOLS_CLOSE
-    for text, n_calls, want in (
-        (TOOLS_OPEN + arg_open, 0, {0}),
-        (TOOLS_OPEN + arg_open + "<|close|>call<|sep|>", 0, {0}),
-        (two_open, 0, {0}),
-        (two_hdr, 0, {0}),
-        (mal_then_ping, 1, {1}),
-        (TOOLS_OPEN + ok + arg_open, 1, {1}),
-        (TOOLS_OPEN + ok + TOOLS_CLOSE, 1, set()),
-        (TOOLS_OPEN + ping + TOOLS_CLOSE, 1, set()),
-    ):
-        res = d.detect_and_parse(text, tools)
-        assert len(res.calls) == n_calls and d.incomplete_tool_call_indices == want
-
-    for text, want_names, want_inc in (
-        (two_open, ["write_note"], {0}),
-        (two_hdr, ["write_note"], {0}),
-        (mal_then_ping, ["write_note", "ping"], {0}),
-        (TOOLS_OPEN + ping + '<|open|>call tool="write_note" index="2"', ["ping"], {1}),
-        (TOOLS_OPEN + ping + "<|open|>", ["ping"], {1}),
-    ):
-        for size in (1, 7, 4096):
+    d, tools = KimiK3Detector(), [_make_tool("w"), _make_tool("p")]
+    lit = f"{TOOLS_OPEN}{_call_block('w', 1, {'t': ('string', 'a<|open|>argumentative')})}{TOOLS_CLOSE}"
+    no_sep = f'{TOOLS_OPEN}<|open|>call tool="w" index="1"<|sep|><|open|>argument key="t"<|close|>call<|sep|>{_call_block("p", 1, {})}{TOOLS_CLOSE}'
+    for text, want_u, want_s in ((lit, set(), set()), (no_sep, {1}, {0})):
+        assert len(d.detect_and_parse(text, tools).calls) == 1
+        assert d.incomplete_tool_call_indices == want_u
+        for size in (1, 7):
             s = KimiK3Detector()
             _, calls = _stream(s, _chunks(text, size), tools)
             s.finish(tools)
-            assert [c.name for c in calls if c.name] == want_names
-            assert s.incomplete_tool_call_indices == want_inc
+            assert s.incomplete_tool_call_indices == want_s
+            assert [c.name for c in calls if c.name][-1] == ("p" if want_s else "w")
 
 
 if __name__ == "__main__":

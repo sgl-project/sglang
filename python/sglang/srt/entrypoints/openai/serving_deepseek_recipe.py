@@ -26,8 +26,14 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolCall,
 )
 from sglang.srt.environ import envs
-from sglang.srt.function_call.core_types import ToolCallItem
-from sglang.srt.function_call.function_call_parser import is_natural_stop
+from sglang.srt.function_call.core_types import (
+    ToolCallItem,
+    is_truncated_json_object,
+)
+from sglang.srt.function_call.function_call_parser import (
+    caller_stop_strings,
+    is_natural_stop,
+)
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.deepseek_recipe_output import (
     DeepSeekRecipeOutputParser,
@@ -276,15 +282,25 @@ class DeepSeekRecipeChatEncodingAdapter:
             output_ids, finish_reason, keep_matched_stop=request.no_stop_trim
         )
         incomplete = parser.incomplete_tool_call_indices
-        if incomplete and is_natural_stop(
-            finish_reason,
-            stop_token_ids=request.stop_token_ids,
-            stop_strings=request.stop or (),
+        calls = whole_tool_calls(delta)
+        last_idx = calls[-1].index if calls else None
+        last_args = calls[-1].arguments if calls else ""
+        has_malformed = any(
+            idx != last_idx
+            or (last_args.strip() and not is_truncated_json_object(last_args))
+            for idx in incomplete
+        )
+        if incomplete and (
+            has_malformed
+            or is_natural_stop(
+                finish_reason,
+                stop_token_ids=request.stop_token_ids,
+                stop_strings=caller_stop_strings(request),
+            )
         ):
             raise ToolCallParseError(
                 "Model stopped naturally with incomplete or invalid tool call arguments."
             )
-        calls = whole_tool_calls(delta)
         if incomplete:
             calls = [call for call in calls if call.index not in incomplete]
         if not calls:

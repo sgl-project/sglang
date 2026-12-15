@@ -73,18 +73,22 @@ from sglang.srt.parser.response_template import ResponseTemplateToolDetector
 logger = logging.getLogger(__name__)
 
 
+def caller_stop_strings(request) -> tuple[str, ...]:
+    stops: list[str] = []
+    for attr in ("stop", "stop_regex"):
+        val = getattr(request, attr, None)
+        if isinstance(val, str):
+            stops.append(val)
+        elif val:
+            stops.extend(s for s in val if isinstance(s, str))
+    return tuple(stops)
+
+
 def is_natural_stop(
     finish_reason: Optional[dict | str],
     stop_token_ids: Optional[Sequence[int]] = None,
     stop_strings: Optional[str | Sequence[str]] = None,
 ) -> bool:
-    """Whether ``finish_reason`` is a natural model stop (not length, abort,
-    a caller ``stop`` string, or a caller ``stop_token_ids`` match).
-
-    Pass ``stop_strings=request.stop or ()`` whenever a request is available so
-    internally appended model delimiters (such as Kimi K3's ``<|close|>tools<|sep|>``)
-    do not masquerade as caller stop strings.
-    """
     if isinstance(finish_reason, str):
         return finish_reason == "stop"
     if not isinstance(finish_reason, dict) or finish_reason.get("type") != "stop":
@@ -95,9 +99,9 @@ def is_natural_stop(
             return False
         stops = (stop_strings,) if isinstance(stop_strings, str) else stop_strings
         return matched not in stops
-    if stop_token_ids and isinstance(matched, int) and matched in stop_token_ids:
-        return False
-    return True
+    return not (
+        stop_token_ids and isinstance(matched, int) and matched in stop_token_ids
+    )
 
 
 class FunctionCallParser:

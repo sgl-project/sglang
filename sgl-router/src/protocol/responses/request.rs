@@ -20,6 +20,7 @@ pub struct EchoContext {
     /// `include` has `reasoning.encrypted_content`: the trace is also packed
     /// into `encrypted_content`, so a `store: false` client can replay it.
     pub encrypted_reasoning: bool,
+    pub caller_stops: Vec<String>,
 }
 
 /// A namespaced or `custom` tool, keyed in [`ToolMap`] by its chat function name.
@@ -187,6 +188,17 @@ pub fn to_chat(req: Value, inline_system: bool) -> Result<Converted, String> {
         }
     }
 
+    let mut caller_stops = Vec::new();
+    for key in ["stop", "stop_regex"] {
+        match req.get(key) {
+            Some(Value::String(s)) => caller_stops.push(s.clone()),
+            Some(Value::Array(items)) => {
+                caller_stops.extend(items.iter().filter_map(|v| v.as_str().map(str::to_owned)))
+            }
+            _ => {}
+        }
+    }
+
     Ok(Converted {
         chat: Value::Object(chat),
         echo: EchoContext {
@@ -195,6 +207,7 @@ pub fn to_chat(req: Value, inline_system: bool) -> Result<Converted, String> {
             tools: tool_map,
             reasoning_summary,
             encrypted_reasoning,
+            caller_stops,
         },
         stream,
     })

@@ -50,6 +50,18 @@ pub(crate) fn stop_reason(
     }
 }
 
+pub(crate) fn is_truncation_stop(
+    finish_reason: Option<&str>,
+    matched_stop: Option<&Value>,
+    echo: &EchoContext,
+) -> bool {
+    matches!(finish_reason, Some("length" | "abort"))
+        || (finish_reason == Some("stop")
+            && matched_stop
+                .and_then(Value::as_str)
+                .is_some_and(|s| echo.stop_sequences.iter().any(|q| q == s)))
+}
+
 pub fn error_type(status: u16) -> &'static str {
     match status {
         400 | 422 => "invalid_request_error",
@@ -110,20 +122,20 @@ pub fn wrap_error_body(body: &[u8], status: u16) -> Vec<u8> {
     .expect("serialize error")
 }
 
-pub(crate) fn tool_input(arguments: &str) -> Result<Value, String> {
+pub(crate) fn tool_input(arguments: &str) -> Result<Value, (String, bool)> {
     if arguments.trim().is_empty() {
         return Ok(json!({}));
     }
     match serde_json::from_str::<Value>(arguments) {
         Ok(v @ Value::Object(_)) => Ok(v),
-        Ok(_) => {
-            tracing::warn!("messages: tool call arguments are not a JSON object");
-            Err("tool_call_parse_error: tool call arguments must be a JSON object".into())
-        }
-        Err(_) => {
-            tracing::warn!("messages: tool call arguments are invalid JSON");
-            Err("tool_call_parse_error: tool call arguments are invalid JSON".into())
-        }
+        Ok(_) => Err((
+            "tool_call_parse_error: tool call arguments must be a JSON object".into(),
+            false,
+        )),
+        Err(err) => Err((
+            "tool_call_parse_error: tool call arguments are invalid JSON".into(),
+            err.is_eof() && arguments.trim_start().starts_with('{'),
+        )),
     }
 }
 
@@ -203,15 +215,11 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(v["error"]["message"], "Internal server error");
-        let v: Value = serde_json::from_slice(&wrap_error_body(
-            br#"{"object":"error","message":"incomplete call","type":"tool_call_parse_error","code":"tool_call_parse_error"}"#,
+        let parsed: Value = serde_json::from_slice(&wrap_error_body(
+            br#"{"object":"error","message":"cut","type":"tool_call_parse_error","code":"tool_call_parse_error"}"#,
             500,
         ))
         .unwrap();
-        assert_eq!(v["error"]["type"], "api_error");
-        assert_eq!(
-            v["error"]["message"],
-            "tool_call_parse_error: incomplete call"
-        );
+        assert_eq!(parsed["error"]["message"], "tool_call_parse_error: cut");
     }
 }

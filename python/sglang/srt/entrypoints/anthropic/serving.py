@@ -63,7 +63,10 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
-from sglang.srt.function_call.core_types import loads_strict_json
+from sglang.srt.function_call.core_types import (
+    is_truncated_json_object,
+    loads_strict_json,
+)
 from sglang.srt.observability.req_time_stats import monotonic_time
 
 if TYPE_CHECKING:
@@ -99,35 +102,20 @@ ERROR_TYPE_MAP = {
 def _parse_anthropic_tool_input(
     tool_name: str, raw_args: Optional[str]
 ) -> dict[str, Any]:
-    """Parse tool-call arguments into the JSON object Anthropic tool_use requires.
-
-    Empty/whitespace-only arguments represent a zero-argument call (``{}``).
-    Non-empty malformed, non-finite, or non-object JSON raises ``ToolCallParseError``.
-    """
     if raw_args is None or (isinstance(raw_args, str) and not raw_args.strip()):
         return {}
-    arg_len = len(raw_args) if isinstance(raw_args, str) else 0
     try:
         parsed = loads_strict_json(raw_args)
     except (ValueError, TypeError) as exc:
-        reason = (
-            exc.msg if isinstance(exc, json.JSONDecodeError) else type(exc).__name__
-        )
-        logger.warning(
-            "Tool %r emitted invalid JSON arguments (length=%d): %s",
-            tool_name,
-            arg_len,
-            reason,
-        )
+        logger.warning("Tool %r emitted invalid JSON arguments: %s", tool_name, exc)
         raise ToolCallParseError(
             f"{TOOL_CALL_PARSE_ERROR_CODE}: tool {tool_name!r} emitted invalid JSON arguments"
         ) from exc
     if not isinstance(parsed, dict):
         logger.warning(
-            "Tool %r emitted non-object JSON arguments (%s, length=%d)",
+            "Tool %r emitted non-object JSON arguments (%s)",
             tool_name,
             type(parsed).__name__,
-            arg_len,
         )
         raise ToolCallParseError(
             f"{TOOL_CALL_PARSE_ERROR_CODE}: tool {tool_name!r} arguments must be a JSON object"
@@ -155,6 +143,32 @@ def _anthropic_input_tokens(usage) -> int:
             prompt,
         )
     return max(prompt - cached, 0)
+
+
+def _resolve_anthropic_stop(
+    finish_reason: Optional[str],
+    matched_stop: Optional[Union[str, int]],
+    stop_sequences: Optional[list[str]],
+    *,
+    log_label: str,
+) -> tuple[str, Optional[str], bool]:
+    if (
+        finish_reason == "stop"
+        and isinstance(matched_stop, str)
+        and stop_sequences
+        and matched_stop in stop_sequences
+    ):
+        return "stop_sequence", matched_stop, True
+    effective = finish_reason or "stop"
+    if effective not in STOP_REASON_MAP:
+        logger.warning(
+            "Unmapped %s finish_reason %r; defaulting to end_turn", log_label, effective
+        )
+    return (
+        STOP_REASON_MAP.get(effective, "end_turn"),
+        None,
+        effective in ("length", "abort"),
+    )
 
 
 def _anthropic_usage_from_openai(
@@ -1167,7 +1181,9 @@ class AnthropicServing:
 
         # Convert to Anthropic response
         try:
-            anthropic_response = self._convert_response(response)
+            anthropic_response = self._convert_response(
+                response, stop_sequences=anthropic_request.stop_sequences
+            )
         except ToolCallParseError as e:
             logger.warning("Anthropic non-stream tool call parse error: %s", e)
             return self._error_response(
@@ -1249,11 +1265,14 @@ class AnthropicServing:
         content_block_type: Optional[str] = None
         captured_thinking_signature: str = ""
         finish_reason: Optional[str] = None
+        matched_stop: Optional[Union[str, int]] = None
+        stop_sequences = anthropic_request.stop_sequences or ()
         final_usage: Optional[AnthropicUsage] = None
         message_started = False
         had_content_delta = False
         open_tool_use: Optional[tuple[str, list[str]]] = None
-        tool_use_parse_error: Optional[ToolCallParseError] = None
+        prior_tool_use_parse_error: Optional[ToolCallParseError] = None
+        final_tool_use_parse_error: Optional[ToolCallParseError] = None
         message_id = f"msg_{uuid.uuid4().hex}"
         model = anthropic_request.model
 
@@ -1278,10 +1297,13 @@ class AnthropicServing:
                 event.type,
             )
 
-        def _close_content_block_events() -> list[AnthropicStreamEvent]:
+        def _close_content_block_events(
+            is_final: bool = False,
+        ) -> list[AnthropicStreamEvent]:
             nonlocal content_block_index, content_block_open
             nonlocal content_block_type, captured_thinking_signature
-            nonlocal open_tool_use, tool_use_parse_error
+            nonlocal open_tool_use
+            nonlocal prior_tool_use_parse_error, final_tool_use_parse_error
 
             events: list[AnthropicStreamEvent] = []
             if not content_block_open:
@@ -1290,11 +1312,15 @@ class AnthropicServing:
             if content_block_type == "tool_use" and open_tool_use is not None:
                 tool_name, parts = open_tool_use
                 open_tool_use = None
-                if tool_use_parse_error is None:
-                    try:
-                        _parse_anthropic_tool_input(tool_name, "".join(parts))
-                    except ToolCallParseError as e:
-                        tool_use_parse_error = e
+                raw_args = "".join(parts)
+                try:
+                    _parse_anthropic_tool_input(tool_name, raw_args)
+                except ToolCallParseError as e:
+                    if is_final and is_truncated_json_object(raw_args, e.__cause__):
+                        if final_tool_use_parse_error is None:
+                            final_tool_use_parse_error = e
+                    elif prior_tool_use_parse_error is None:
+                        prior_tool_use_parse_error = e
 
             # Only emit signature_delta when a real signature is available.
             # Anthropic's spec treats absence as "unsigned thinking"; an
@@ -1396,27 +1422,28 @@ class AnthropicServing:
                 return None
             err = payload.get("error")
             if not isinstance(err, dict):
-                if payload.get("object") == "error":
-                    err = payload
-                else:
+                err = payload if payload.get("object") == "error" else None
+                if err is None:
                     return None
-            upstream_message = err.get("message") or "Upstream error"
             code = err.get("code")
-            error_type = (
-                ERROR_TYPE_MAP.get(code, "api_error")
-                if isinstance(code, int)
-                else "api_error"
-            )
-            message = str(upstream_message)
-            is_tool_parse_error = (
-                code == TOOL_CALL_PARSE_ERROR_CODE
-                or err.get("type") == TOOL_CALL_PARSE_ERROR_CODE
-            )
-            if is_tool_parse_error:
-                if not message.startswith(f"{TOOL_CALL_PARSE_ERROR_CODE}:"):
-                    message = f"{TOOL_CALL_PARSE_ERROR_CODE}: {message}"
+            if isinstance(code, int) and not isinstance(code, bool):
+                status_code = code
+            elif isinstance(code, str) and code.isdigit():
+                status_code = int(code)
+            else:
+                status_code = None
+            error_type = ERROR_TYPE_MAP.get(status_code, "api_error")
+            message = str(err.get("message") or "Upstream error")
+            if TOOL_CALL_PARSE_ERROR_CODE in (code, err.get("type")):
+                prefix = f"{TOOL_CALL_PARSE_ERROR_CODE}:"
+                if not message.startswith(prefix):
+                    message = f"{prefix} {message}"
                 return "api_error", message
-            if isinstance(code, int) and code >= 500:
+            is_untyped_5xx = status_code is None and err.get("type") in (
+                "server_error",
+                "InternalServerError",
+            )
+            if (status_code is not None and status_code >= 500) or is_untyped_5xx:
                 return error_type, "Internal server error"
             return error_type, message
 
@@ -1485,34 +1512,36 @@ class AnthropicServing:
                     continue
 
                 # Close any open content block
-                for event in _close_content_block_events():
+                for event in _close_content_block_events(is_final=True):
                     yield _emit(event)
 
-                # Reject incomplete or non-object tool_use JSON unless
-                # generation stopped due to max_tokens ("length").
-                if finish_reason != "length" and tool_use_parse_error is not None:
+                stop_reason, matched_stop_seq, truncation_exempt = (
+                    _resolve_anthropic_stop(
+                        finish_reason,
+                        matched_stop,
+                        stop_sequences,
+                        log_label="streaming",
+                    )
+                )
+                parse_err = prior_tool_use_parse_error or (
+                    None if truncation_exempt else final_tool_use_parse_error
+                )
+                if parse_err is not None:
                     logger.warning(
                         "Stream ended with invalid tool_use JSON (finish_reason=%r): %s",
                         finish_reason,
-                        tool_use_parse_error,
+                        parse_err,
                     )
-                    for frame in _flush_on_error(
-                        "api_error", str(tool_use_parse_error)
-                    ):
+                    for frame in _flush_on_error("api_error", str(parse_err)):
                         yield frame
                     return
 
-                # Emit message_delta with stop_reason and usage
-                effective_finish = finish_reason or "stop"
-                if effective_finish not in STOP_REASON_MAP:
-                    logger.warning(
-                        "Unmapped streaming finish_reason %r; defaulting to end_turn",
-                        effective_finish,
-                    )
-                stop_reason = STOP_REASON_MAP.get(effective_finish, "end_turn")
                 yield _emit(
                     MessageDeltaEvent(
-                        delta=AnthropicMessageEndDelta(stop_reason=stop_reason),
+                        delta=AnthropicMessageEndDelta(
+                            stop_reason=stop_reason,
+                            stop_sequence=matched_stop_seq,
+                        ),
                         usage=final_usage or AnthropicUsage(output_tokens=0),
                     )
                 )
@@ -1577,6 +1606,7 @@ class AnthropicServing:
             # one-token reply. Fall through to the delta handlers below.
             if choice.finish_reason is not None:
                 finish_reason = choice.finish_reason
+                matched_stop = choice.matched_stop
 
             delta = choice.delta
 
@@ -1697,7 +1727,9 @@ class AnthropicServing:
                 had_content_delta = True
 
     def _convert_response(
-        self, response: ChatCompletionResponse
+        self,
+        response: ChatCompletionResponse,
+        stop_sequences: Optional[list[str]] = None,
     ) -> AnthropicMessagesResponse:
         """Convert an OpenAI ChatCompletionResponse to an Anthropic Messages response."""
         if not response.choices:
@@ -1711,16 +1743,12 @@ class AnthropicServing:
         choice = response.choices[0]
         content: list[AnthropicContentBlock] = []
 
-        # Map stop reason before validating tool calls so length truncation can
-        # drop an unfinished tool block and map to max_tokens rather than HTTP 500.
-        finish_reason = choice.finish_reason or "stop"
-        if finish_reason not in STOP_REASON_MAP:
-            logger.warning(
-                "Unmapped OpenAI finish_reason %r; defaulting to end_turn",
-                finish_reason,
-            )
-        stop_reason = STOP_REASON_MAP.get(finish_reason, "end_turn")
-        truncated_by_length = finish_reason == "length"
+        stop_reason, matched_stop_seq, truncation_exempt = _resolve_anthropic_stop(
+            choice.finish_reason,
+            choice.matched_stop,
+            stop_sequences,
+            log_label="OpenAI",
+        )
 
         # Add reasoning content as a thinking block. signature is omitted
         # entirely when the backend doesn't provide one — empty strings
@@ -1734,13 +1762,20 @@ class AnthropicServing:
 
         # Add tool calls
         if choice.message.tool_calls:
-            for tool_call in choice.message.tool_calls:
+            last_idx = len(choice.message.tool_calls) - 1
+            for idx, tool_call in enumerate(choice.message.tool_calls):
                 try:
                     tool_input = _parse_anthropic_tool_input(
                         tool_call.function.name, tool_call.function.arguments
                     )
-                except ToolCallParseError:
-                    if truncated_by_length:
+                except ToolCallParseError as e:
+                    if (
+                        truncation_exempt
+                        and idx == last_idx
+                        and is_truncated_json_object(
+                            tool_call.function.arguments, e.__cause__
+                        )
+                    ):
                         continue
                     raise
                 content.append(
@@ -1762,6 +1797,7 @@ class AnthropicServing:
             content=content,
             model=response.model,
             stop_reason=stop_reason,
+            stop_sequence=matched_stop_seq,
             usage=_anthropic_usage_from_openai(
                 response.usage,
                 include_input=True,
@@ -1774,9 +1810,8 @@ class AnthropicServing:
 
         The original error message is preserved for 4xx (after light
         sanitization) so callers see the real validation failure. For 5xx
-        we always return a generic ``"Internal server error"`` to avoid
-        leaking ``str(e)`` payloads that the OpenAI handler builds from
-        raw exceptions (paths, tracebacks, prompt fragments, etc.).
+        we return a generic ``"Internal server error"`` except for typed
+        ``tool_call_parse_error`` responses, avoiding raw exception leaks.
         """
         status_code = getattr(response, "status_code", 500)
         body = getattr(response, "body", b"") or b""

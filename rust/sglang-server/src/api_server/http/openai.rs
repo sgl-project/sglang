@@ -135,19 +135,11 @@ pub(crate) const TOOL_CALL_PARSE_ERROR_CODE: &str = "tool_call_parse_error";
 pub(crate) const TOOL_CALL_PARSE_ERROR_MESSAGE: &str =
     "Model stopped naturally with incomplete or invalid tool call arguments.";
 
-/// Typed error payload for natural-stop incomplete tool calls (nested
-/// `{"error": {...}}`, matching `error_payload` here; note `wire.rs` uses a
-/// flat unary body and nested SSE frame).
 pub(crate) fn tool_call_parse_error_payload(message: impl Into<String>) -> serde_json::Value {
-    serde_json::json!({
-        "error": {
-            "object": "error",
-            "message": message.into(),
-            "type": TOOL_CALL_PARSE_ERROR_CODE,
-            "param": null,
-            "code": TOOL_CALL_PARSE_ERROR_CODE,
-        }
-    })
+    serde_json::json!({"error": {
+        "object": "error", "message": message.into(),
+        "type": TOOL_CALL_PARSE_ERROR_CODE, "param": null, "code": TOOL_CALL_PARSE_ERROR_CODE,
+    }})
 }
 
 /// Form an OpenAI error response: unary → `code` plus the JSON `body`,
@@ -156,7 +148,6 @@ pub(crate) fn openai_error(code: StatusCode, message: impl Into<String>, stream:
     error_response(code, error_payload(code, message), stream)
 }
 
-/// Form a typed `tool_call_parse_error` HTTP/SSE response.
 pub(crate) fn tool_call_parse_error_response(message: impl Into<String>, stream: bool) -> Response {
     error_response(
         StatusCode::INTERNAL_SERVER_ERROR,

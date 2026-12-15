@@ -233,13 +233,9 @@ where
         let mut called = HashSet::new();
         futures::pin_mut!(stream);
         while let Some(mut item) = stream.next().await {
-            let caller_stop = item
-                .comment
-                .as_deref()
-                .is_some_and(|c| c.iter().any(|s| s == "caller_stop"));
-            if caller_stop {
-                item.comment = None;
-            }
+            let tag = item.comment.as_deref().and_then(|c| c.first()).map(String::as_str);
+            let caller_stop = tag == Some("caller_stop");
+            let non_stop_abort = tag == Some("abort");
             let mut parse_error = false;
             for choice in item.data.iter_mut().flat_map(|chunk| chunk.choices.iter_mut()) {
                 let detector = detectors
@@ -272,11 +268,12 @@ where
                 }
                 let has_incomplete = !detector.incomplete_tool_call_indices().is_empty();
                 if choice.finish_reason == Some(FinishReason::Stop) && has_incomplete {
-                    if !caller_stop {
+                    if !caller_stop && !non_stop_abort {
                         choice.finish_reason = None;
                         parse_error = true;
                     }
                 } else if choice.finish_reason == Some(FinishReason::Stop)
+                    && !non_stop_abort
                     && called.contains(&choice.index)
                 {
                     choice.finish_reason = Some(FinishReason::ToolCalls);
@@ -294,24 +291,12 @@ where
                 yield item;
             }
             if parse_error {
-                yield Annotated {
-                    data: None,
-                    id: None,
-                    event: None,
-                    comment: None,
-                    error: Some(
-                        serde_json::json!({
-                            "error": {
-                                "object": "error",
-                                "message": "Model stopped naturally with incomplete or invalid tool call arguments.",
-                                "type": "tool_call_parse_error",
-                                "param": null,
-                                "code": "tool_call_parse_error",
-                            }
-                        })
-                        .to_string(),
-                    ),
-                };
+                let err = serde_json::json!({"error": {
+                    "object": "error", "type": "tool_call_parse_error",
+                    "param": null, "code": "tool_call_parse_error",
+                    "message": "Model stopped naturally with incomplete or invalid tool call arguments.",
+                }});
+                yield Annotated { data: None, id: None, event: None, comment: None, error: Some(err.to_string()) };
             }
         }
     })

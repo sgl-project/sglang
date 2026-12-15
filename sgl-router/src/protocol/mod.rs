@@ -116,9 +116,9 @@ mod tests {
         );
         assert_eq!(
             e(
-                json!({"message": "truncated args", "type": "tool_call_parse_error", "code": "tool_call_parse_error"})
+                json!({"message": "cut", "type": "tool_call_parse_error", "code": "tool_call_parse_error"})
             ),
-            Some((500, "tool_call_parse_error: truncated args".into()))
+            Some((500, "tool_call_parse_error: cut".into()))
         );
         assert_eq!(upstream_error(&json!({"choices": []})), None);
     }

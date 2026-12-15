@@ -41,6 +41,8 @@ _ARG_RE = re.compile(
     re.DOTALL,
 )
 _ATTR_RE = re.compile(r'(?P<k>\w+)="(?P<v>[^"]*)"')
+_ARG_OPEN_RE = re.compile(r'<\|open\|>argument\s+\w+="')
+_ARG_OPEN_TAIL_RE = re.compile(r"<\|open\|>argument(?:\s+(?:\w+=?)?)?$")
 
 
 def _unescape_attr(value: str) -> str:
@@ -57,8 +59,8 @@ def _has_unclosed_argument(body: str) -> bool:
     for arg in _ARG_RE.finditer(body):
         if (
             "<|open|>argument" in body[last_end : arg.start()]
-            or "<|open|>argument" in arg["attrs"]
-            or "<|open|>argument" in arg["val"]
+            or _ARG_OPEN_RE.search(arg["attrs"])
+            or _ARG_OPEN_RE.search(arg["val"])
         ):
             return True
         last_end = arg.end()
@@ -97,6 +99,7 @@ class KimiK3Detector(BaseFormatDetector):
         self._argument_value = ""
         self._argument_count = 0
         self.incomplete_tool_call_indices: set[int] = set()
+        self.has_malformed_closed_call = False
 
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text
@@ -187,6 +190,7 @@ class KimiK3Detector(BaseFormatDetector):
                         parameters=decoded["arguments"],
                     )
                 )
+        self.has_malformed_closed_call = dropped > 0
         incomplete = set(range(len(calls), len(calls) + dropped))
         trailing = section[last_end:]
         if (
@@ -199,6 +203,7 @@ class KimiK3Detector(BaseFormatDetector):
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         self.incomplete_tool_call_indices.clear()
+        self.has_malformed_closed_call = False
         open_idx = text.find(self.bot_token)
         if open_idx == -1:
             return StreamingParseResult(normal_text=strip_response_wrappers(text))
@@ -271,20 +276,23 @@ class KimiK3Detector(BaseFormatDetector):
                 end = remaining.find(argument_close)
                 call_end = remaining.find(call_close)
                 if call_end >= 0 and (end < 0 or call_end < end):
+                    self.has_malformed_closed_call = True
                     self._argument_type, self._argument_value = None, ""
                     self._in_call = self._call_malformed = False
                     self._tool_pos += call_end + len(call_close)
                     continue
-                count = (
-                    end
-                    if end >= 0
-                    else len(remaining)
-                    - partial_suffix_len(
+                if end >= 0:
+                    count = end
+                else:
+                    hold = partial_suffix_len(
                         remaining, [argument_close, "<|open|>argument", call_close]
                     )
-                )
+                    tail = _ARG_OPEN_TAIL_RE.search(remaining)
+                    if tail is not None:
+                        hold = max(hold, len(remaining) - tail.start())
+                    count = len(remaining) - hold
                 value = remaining[:count]
-                if "<|open|>argument" in value:
+                if _ARG_OPEN_RE.search(value):
                     self._call_malformed = True
                 self._tool_pos += count
                 if self._argument_type == "string":
@@ -320,9 +328,20 @@ class KimiK3Detector(BaseFormatDetector):
                         json.loads(self.streamed_args_for_tool[self.current_tool_id])
                     )
                     self.incomplete_tool_call_indices.discard(self.current_tool_id)
+                else:
+                    self.has_malformed_closed_call = True
                 self._in_call = self._call_malformed = False
                 self._tool_pos += len(call_close)
                 continue
+
+            if self._in_call:
+                call_end = remaining.find(call_close)
+                sep_idx = remaining.find("<|sep|>")
+                if call_end >= 0 and (sep_idx < 0 or call_end < sep_idx):
+                    self.has_malformed_closed_call = True
+                    self._in_call = self._call_malformed = False
+                    self._tool_pos += call_end + len(call_close)
+                    continue
 
             tag = "argument" if self._in_call else "call"
             header = re.match(
@@ -332,10 +351,6 @@ class KimiK3Detector(BaseFormatDetector):
             )
             if header is None:
                 break  # Incomplete header, tools close, or malformed XTML.
-            if self._in_call and call_close in header["attrs"]:
-                self._in_call = self._call_malformed = False
-                self._tool_pos += remaining.find(call_close) + len(call_close)
-                continue
             attrs = _parse_attrs(header["attrs"])
             if not self._in_call:
                 name = attrs.get("tool", "")
@@ -355,7 +370,7 @@ class KimiK3Detector(BaseFormatDetector):
                 self._call_malformed = False
                 emit("{", header[0], name=name)
             else:
-                if "<|open|>argument" in header["attrs"]:
+                if _ARG_OPEN_RE.search(header["attrs"]):
                     self._call_malformed = True
                 prefix = ", " if self._argument_count else ""
                 prefix += json.dumps(attrs.get("key", ""), ensure_ascii=False) + ": "

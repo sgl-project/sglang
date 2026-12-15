@@ -37,30 +37,22 @@ pub(super) fn stream_error_event(message: &str, err_type: &str, code: u16) -> St
 
 pub(super) const TOOL_CALL_PARSE_ERROR_CODE: &str = "tool_call_parse_error";
 
+fn tool_call_parse_error_body(message: &str) -> Value {
+    json!({
+        "object": "error", "message": message, "type": TOOL_CALL_PARSE_ERROR_CODE,
+        "param": null, "code": TOOL_CALL_PARSE_ERROR_CODE,
+    })
+}
+
 pub(super) fn tool_call_parse_error_reply(message: &str) -> Reply {
-    let body = json!({
-        "object": "error",
-        "message": message,
-        "type": TOOL_CALL_PARSE_ERROR_CODE,
-        "param": null,
-        "code": TOOL_CALL_PARSE_ERROR_CODE,
-    });
     Reply {
         status: 500,
-        body: body.to_string(),
+        body: tool_call_parse_error_body(message).to_string(),
     }
 }
 
 pub(super) fn tool_call_parse_stream_error_event(message: &str) -> String {
-    let error = json!({
-        "error": {
-            "object": "error",
-            "message": message,
-            "type": TOOL_CALL_PARSE_ERROR_CODE,
-            "param": null,
-            "code": TOOL_CALL_PARSE_ERROR_CODE,
-        }
-    });
+    let error = json!({"error": tool_call_parse_error_body(message)});
     format!("data: {}\n\n", python_json(&error, true))
 }
 

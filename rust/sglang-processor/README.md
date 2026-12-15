@@ -291,7 +291,7 @@ ReasoningStreamSplitter::new(reasoning_parser, options).split(text, token_ids)
 tool_constraint(tool_parser, &dynamo_tool_choice(&tool_choice), &tools, parallel_tool_calls)
     -> Result<Option<ToolConstraint>, ProcessorError>
 tool_call_stream(tool_parser, tool_choice, tools, uses_tool_call_structural_tag, Stream<chunk>) -> Stream<chunk>
-parse_tool_calls(tool_parser, text, tools).await -> Result<(calls, normal), String>
+parse_tool_calls(tool_parser, text, tools).await -> Result<(calls, normal, incomplete), String>
 dynamo_tool_parser_name(sglang_name) -> &str
 ```
 

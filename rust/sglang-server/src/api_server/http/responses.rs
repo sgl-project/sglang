@@ -24,7 +24,6 @@ use axum::{
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use sglang_api_types::api::v1 as api;
-use sglang_processor::dynamo_protocols::types::CreateChatCompletionResponse;
 use tower::ServiceExt;
 
 use super::app::AppState;
@@ -71,8 +70,8 @@ fn tool_call_parse_error_message(body: &[u8]) -> Option<String> {
 }
 
 /// The chat route's refusal, `{"error": {"message", "code", ...}}`, as a
-/// Responses failure: Python answers every failure of the chat phase as
-/// a 400 with the message.
+/// Responses failure: 404 and 5xx keep their HTTP status (`server_error` for 5xx);
+/// other client failures map to 400 `invalid_request_error`.
 fn chat_failure(status: StatusCode, body: &[u8]) -> ResponsesFailure {
     let message = serde_json::from_slice::<Value>(body)
         .ok()
@@ -172,11 +171,9 @@ async fn create(inner: Router, state: Arc<AppState>, request: Request) -> Respon
             Ok(body) => body,
             Err(error) => return failure(&ResponsesFailure::invalid(error.to_string())),
         };
-        return match serde_json::from_slice::<CreateChatCompletionResponse>(&body) {
-            Ok(chat) => Json(plan.shape_unary(chat)).into_response(),
-            Err(error) => failure(&ResponsesFailure::invalid(format!(
-                "unreadable chat completion: {error}"
-            ))),
+        return match plan.shape_unary_body(&body) {
+            Ok(resp) => Json(resp).into_response(),
+            Err(err) => failure(&err),
         };
     }
     let events = plan.events(sse_frames(response.into_body()));

@@ -115,6 +115,7 @@ from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import (
     FunctionCallParser,
+    caller_stop_strings,
     is_natural_stop,
 )
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
@@ -1194,20 +1195,12 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
         request_metadata.final_usage_info = usage
 
-        has_natural_stop_incomplete_tool_call = bool(
-            incomplete_calls
-            and is_natural_stop(
-                finish_reason,
-                stop_token_ids=getattr(request, "stop_token_ids", None),
-                stop_strings=request.stop or (),
-            )
+        has_inc = bool(incomplete_calls) or any(
+            isinstance(it, ResponseFunctionToolCall) and it.status == "incomplete"
+            for it in output
         )
-        if has_natural_stop_incomplete_tool_call:
-            logger.error(
-                "Responses natural stop with incomplete tool call(s) %s, rid=%s",
-                sorted(incomplete_calls),
-                request.request_id,
-            )
+        nat_inc = self._natural_stop_incomplete(request, finish_reason, has_inc)
+        if nat_inc:
             status = "failed"
 
         response = self._build_response(
@@ -1221,12 +1214,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             usage=usage,
         )
 
-        if has_natural_stop_incomplete_tool_call:
-            response.error = self._tool_call_parse_error()
-        else:
-            response.error = (
-                self._error_from_finish_reason(finish_reason) or response.error
-            )
+        response.error = (
+            self._tool_call_parse_error()
+            if nat_inc
+            else self._error_from_finish_reason(finish_reason) or response.error
+        )
         if self.enable_response_store and request.store:
             async with self.response_store_lock:
                 stored_response = self.response_store.get(response.id)
@@ -1324,6 +1316,22 @@ class OpenAIServingResponses(OpenAIServingChat):
         if reason in ("abort", "error"):
             return "failed"
         return "completed"
+
+    @staticmethod
+    def _natural_stop_incomplete(
+        request: ResponsesRequest, finish_reason: Any, has_incomplete: bool
+    ) -> bool:
+        if not has_incomplete or not is_natural_stop(
+            finish_reason,
+            stop_token_ids=getattr(request, "stop_token_ids", None),
+            stop_strings=caller_stop_strings(request),
+        ):
+            return False
+        logger.error(
+            "Responses natural stop with incomplete tool call, rid=%s",
+            request.request_id,
+        )
+        return True
 
     @staticmethod
     def _tool_call_parse_error() -> dict[str, str]:
@@ -1527,7 +1535,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     parser.raise_for_unparsed_call(
                         finish_reason,
                         stop_token_ids=getattr(request, "stop_token_ids", None),
-                        stop_strings=request.stop or (),
+                        stop_strings=caller_stop_strings(request),
                     )
                     incomplete_calls = (
                         set()
@@ -1612,7 +1620,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 or not _complete_function_arguments(item.arguments)
             ):
                 item.status = "incomplete"
-                incomplete_calls.add(call.tool_index)
             self._record_called_name(request, item.call_id, call.name)
             output_items.append(item)
         return output_items
@@ -3327,14 +3334,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                     )
                 )
             else:
-                if token_stream is not None:
-                    is_incomplete = (
-                        tool_index in token_stream.incomplete_tool_call_indices
-                    )
-                else:
-                    is_incomplete = tool_index in _incomplete_tool_call_indices(
-                        tool_parser
-                    )
+                inc_set = (
+                    token_stream.incomplete_tool_call_indices
+                    if token_stream is not None
+                    else _incomplete_tool_call_indices(tool_parser)
+                )
+                is_incomplete = tool_index in inc_set
                 if not _complete_function_arguments(arguments):
                     is_incomplete = True
                     invalid_function_calls.add(tool_index)
@@ -3574,7 +3579,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         finished=flush,
                         finish_reason=finish_reason,
                         stop_token_ids=getattr(request, "stop_token_ids", None),
-                        stop_strings=request.stop or (),
+                        stop_strings=caller_stop_strings(request),
                     )
                 else:
                     segments = [(delta, [])]
@@ -3841,7 +3846,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
         request_metadata.final_usage_info = usage
 
-        incomplete_indices = (
+        inc_indices = (
             set(token_stream.incomplete_tool_call_indices)
             if token_stream is not None
             else (
@@ -3850,23 +3855,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 else _incomplete_tool_call_indices(tool_parser)
             )
         ) | invalid_function_calls
-        has_natural_stop_incomplete_tool_call = bool(
-            incomplete_indices
-            and is_natural_stop(
-                finish_reason,
-                stop_token_ids=getattr(request, "stop_token_ids", None),
-                stop_strings=request.stop or (),
-            )
+        nat_inc = self._natural_stop_incomplete(
+            request, finish_reason, bool(inc_indices)
         )
-        if has_natural_stop_incomplete_tool_call:
-            logger.error(
-                "Responses stream natural stop with incomplete tool call(s) %s, rid=%s",
-                sorted(incomplete_indices),
-                request.request_id,
-            )
-            final_status = "failed"
-        else:
-            final_status = self._status_from_finish_reason(finish_reason)
+        final_status = (
+            "failed" if nat_inc else self._status_from_finish_reason(finish_reason)
+        )
 
         final_response = self._build_response(
             request,
@@ -3878,12 +3872,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             status=final_status,
             usage=usage,
         )
-        if has_natural_stop_incomplete_tool_call:
-            final_response.error = self._tool_call_parse_error()
-        else:
-            final_response.error = (
-                self._error_from_finish_reason(finish_reason) or final_response.error
-            )
+        final_response.error = (
+            self._tool_call_parse_error()
+            if nat_inc
+            else self._error_from_finish_reason(finish_reason) or final_response.error
+        )
         if stream_owner is not None:
             async with self.response_store_lock:
                 stored = self.response_store.get(final_response.id)

@@ -104,6 +104,7 @@ from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import (
     FunctionCallParser,
+    caller_stop_strings,
     is_natural_stop,
 )
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
@@ -194,23 +195,20 @@ class _ClosingStreamingResponse(StreamingResponse):
 
 
 def _incomplete_tool_call_indices(parser) -> set[int]:
-    detector = getattr(parser, "detector", parser)
-    indices = getattr(detector, "incomplete_tool_call_indices", None)
+    indices = getattr(
+        getattr(parser, "detector", parser), "incomplete_tool_call_indices", None
+    )
     return set(indices) if isinstance(indices, (set, frozenset)) else set()
 
 
 def _detector_parse_error(parser):
-    detector = getattr(parser, "detector", parser)
-    err = getattr(detector, "parse_error", None)
+    err = getattr(getattr(parser, "detector", parser), "parse_error", None)
     return err if isinstance(err, ToolCallParseError) else None
 
 
 def _tool_call_parse_error_code(error: ToolCallParseError) -> Optional[str]:
-    return (
-        error.error_type
-        if error.error_type == chat_encoding_adapters.TOOL_CALL_PARSE_ERROR_CODE
-        else None
-    )
+    code = chat_encoding_adapters.TOOL_CALL_PARSE_ERROR_CODE
+    return error.error_type if error.error_type == code else None
 
 
 def normalize_tool_content(role: str, content):
@@ -3115,24 +3113,23 @@ class OpenAIServingChat(OpenAIServingBase):
                 finish_reason_type = finish_reason_data["type"]
                 parser = parser_dict.get(idx)
                 incomplete_indices = _incomplete_tool_call_indices(parser)
-                has_detector_parse_error = _detector_parse_error(parser) is not None
-
-                # Natural stop with an incomplete call routes through wire policy
-                # (K3 ends the choice with server_interrupted; OpenAI emits an error frame).
+                det = getattr(parser, "detector", parser)
                 if (
-                    is_natural_stop(
-                        finish_reason_data,
-                        stop_token_ids=request.stop_token_ids,
-                        stop_strings=request.stop or (),
+                    incomplete_indices
+                    and _detector_parse_error(parser) is None
+                    and (
+                        getattr(det, "has_malformed_closed_call", False)
+                        or is_natural_stop(
+                            finish_reason_data,
+                            stop_token_ids=request.stop_token_ids,
+                            stop_strings=caller_stop_strings(request),
+                        )
                     )
-                    and incomplete_indices
-                    and not has_detector_parse_error
                 ):
                     rid = content["meta_info"]["id"]
                     logger.error(
-                        "Natural stop with incomplete tool call(s) %s on choice %d, rid=%s",
+                        "Natural stop with incomplete tool call(s) %s, rid=%s",
                         sorted(incomplete_indices),
-                        idx,
                         rid,
                     )
                     if wire.errors_end_choices:
@@ -3153,13 +3150,12 @@ class OpenAIServingChat(OpenAIServingBase):
                         )
                         continue
                     error_aborted = True
-                    error = self.create_streaming_error_response(
-                        "Model stopped naturally with incomplete or invalid tool call arguments.",
-                        err_type=chat_encoding_adapters.TOOL_CALL_PARSE_ERROR_CODE,
-                        status_code=500,
-                        code=chat_encoding_adapters.TOOL_CALL_PARSE_ERROR_CODE,
+                    code = chat_encoding_adapters.TOOL_CALL_PARSE_ERROR_CODE
+                    msg = "Model stopped naturally with incomplete or invalid tool call arguments."
+                    err = self.create_streaming_error_response(
+                        msg, code, 500, code=code
                     )
-                    yield f"data: {error}\n\n"
+                    yield f"data: {err}\n\n"
                     continue
 
                 # Change finish_reason to "tool_calls" if we had tool calls and stopped naturally
@@ -3788,7 +3784,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             request._response_parser_grammar_start,
                         ),
                         stop_token_ids=request.stop_token_ids,
-                        stop_strings=request.stop or (),
+                        stop_strings=caller_stop_strings(request),
                     )
                 except ToolCallParseError as e:
                     logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
@@ -4062,10 +4058,13 @@ class OpenAIServingChat(OpenAIServingBase):
                 incomplete_indices = _incomplete_tool_call_indices(parser)
                 if (
                     incomplete_indices
-                    and is_natural_stop(
-                        finish_reason,
-                        stop_token_ids=stop_token_ids,
-                        stop_strings=stop_strings,
+                    and (
+                        getattr(parser.detector, "has_malformed_closed_call", False)
+                        or is_natural_stop(
+                            finish_reason,
+                            stop_token_ids=stop_token_ids,
+                            stop_strings=stop_strings,
+                        )
                     )
                     and _detector_parse_error(parser) is None
                 ):
@@ -4600,7 +4599,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 finished=flush,
                 finish_reason=finish_reason,
                 stop_token_ids=stop_token_ids,
-                stop_strings=request.stop or (),
+                stop_strings=caller_stop_strings(request),
             )
 
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
