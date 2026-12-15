@@ -51,6 +51,23 @@ inline void copy_mul_stub(scalar_t* __restrict__ out, const input_t* __restrict_
   }
 }
 
+template <typename scalar_t, typename input_t>
+inline void
+copy_mul_nt_stub(scalar_t* __restrict__ out, const input_t* __restrict__ input, float weight, int64_t size) {
+  if constexpr (std::is_same_v<scalar_t, at::BFloat16> && std::is_same_v<input_t, float>) {
+    if (size == 32) {
+      __m512 wv = _mm512_set1_ps(weight);
+      __m512 x0 = _mm512_mul_ps(_mm512_loadu_ps(input), wv);
+      __m512 x1 = _mm512_mul_ps(_mm512_loadu_ps(input + 16), wv);
+      __m512i res = (__m512i)_mm512_cvtne2ps_pbh(x1, x0);
+      _mm512_stream_si512(reinterpret_cast<__m512i*>(out), res);
+      return;
+    }
+  }
+  // Fallback in case BLOCK_N is not 32
+  copy_mul_stub(out, input, weight, size);
+}
+
 // acc from [topk, K] to [K]
 template <typename scalar_t>
 inline void sum_stub(scalar_t* __restrict__ out, const scalar_t* __restrict__ input, int64_t topk, int64_t K) {
