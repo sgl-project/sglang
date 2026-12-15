@@ -17,7 +17,12 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+# (group id, group size, rank, device, capacity, config) -> deep_gemm SymmBuffer.
 _MEGAMOE_SYMM_BUFFERS: dict = {}
+# Every bound config: (experts, top_k, hidden, intermediate, mma_type).
+_MEGAMOE_CONFIGS: set = set()
+# (group id, group size, rank, device, capacity, experts, top_k) -> shared base.
+_MEGAMOE_SHARED_BASES: dict = {}
 
 # DeepGEMM reads this on every MegaMoE launch; an empty value keeps its heuristic.
 _TILES_ENV = "DG_MEGA_MOE_TILES"
@@ -131,6 +136,7 @@ def bind_megamoe_shared_weights(layer, mma_type) -> None:
     }
     layer.megamoe_weight_bytes = sum(allocations.values())
     layer._megamoe_weights_built = True
+    _MEGAMOE_CONFIGS.add(_layer_config(layer, mma_type))
     logger.debug(
         "Muse %s MegaMoE shares TRT weights; extra metadata %.3f GiB",
         mma_type,
@@ -271,10 +277,105 @@ def _token_capacity():
     return envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
 
 
-def _get_symm_buffer(layer, group, capacity, device):
+def _layer_config(layer, mma_type):
+    experts, hidden, intermediate = _dimensions(layer)
+    return (experts, layer.top_k, hidden, intermediate, mma_type)
+
+
+def _symm_buffer_bytes(group_size, capacity, config):
+    # Mirrors deep_gemm.mega.SymmBuffer.__init__ without gathered output; DeepGEMM
+    # has no public sizing function, so re-check this when its pin moves.
+    from deep_gemm import _C
+
+    experts, top_k, hidden, intermediate, mma_type = config
+    alignment = _C.get_token_alignment_for_mega_moe()
+    capacity = -(-capacity // alignment) * alignment
+    num_bytes = _C.get_symm_buffer_size_for_mega_moe(
+        group_size,
+        experts,
+        capacity,
+        top_k,
+        hidden,
+        intermediate,
+        mma_type,
+        "swiglu",
+        0,
+    )
+    return -(-num_bytes // 128) * 128
+
+
+def _new_symm_buffer(group, capacity, config, base=None):
     import deep_gemm
 
-    experts, hidden, intermediate = _dimensions(layer)
+    experts, top_k, hidden, intermediate, mma_type = config
+    if base is None:
+        # Collective: every rank allocates and rendezvouses the same shape.
+        return deep_gemm.get_symm_buffer_for_mega_moe(
+            group,
+            experts,
+            capacity,
+            top_k,
+            hidden,
+            intermediate,
+            mma_type=mma_type,
+            activation="swiglu",
+        )
+    # Local: re-slices the base allocation with this config's layout.
+    return deep_gemm.mega.SymmBuffer(
+        group,
+        experts,
+        capacity,
+        top_k,
+        hidden,
+        intermediate,
+        mma_type=mma_type,
+        activation="swiglu",
+        base=base,
+    )
+
+
+def _allocate_symm_buffer(group, capacity, device, config):
+    # Configs with the same (experts, top_k) slice the largest one: one MegaMoE
+    # kernel runs at a time per rank, its signal workspace sits at offset 0 sized
+    # by (ranks, experts, capacity, top_k), and each call cleans it before exit.
+    group_key = (id(group), group.size(), group.rank(), device, capacity)
+    share_key = group_key + config[:2]
+    base = _MEGAMOE_SHARED_BASES.get(share_key)
+    if base is None:
+        peers = sorted(c for c in _MEGAMOE_CONFIGS | {config} if c[:2] == config[:2])
+        sizes = {c: 0 for c in peers}
+        if len(peers) > 1:
+            sizes = {c: _symm_buffer_bytes(group.size(), capacity, c) for c in peers}
+        # Every rank binds all its layers at load, before any MegaMoE call, so
+        # the peers match across ranks; sorting makes max() pick the same base.
+        largest = max(peers, key=sizes.__getitem__)
+        base = _new_symm_buffer(group, capacity, largest)
+        _MEGAMOE_SHARED_BASES[share_key] = base
+        _MEGAMOE_SYMM_BUFFERS[group_key + (largest,)] = base
+        if len(peers) > 1 and group.rank() == 0:
+            logger.info(
+                "Muse MegaMoE: %d configs share one %.3f GiB symmetric buffer "
+                "(%.3f GiB as separate buffers)",
+                len(peers),
+                sizes[largest] / (1 << 30),
+                sum(sizes.values()) / (1 << 30),
+            )
+        if config == largest:
+            return base
+    if _symm_buffer_bytes(group.size(), capacity, config) <= base.buffer.nbytes:
+        return _new_symm_buffer(group, capacity, config, base=base)
+    # Bound after the shared buffer was sized: graphs may hold the base, so it
+    # cannot grow.
+    logger.warning(
+        "Muse MegaMoE config %s exceeds the shared symmetric buffer; "
+        "allocating it separately.",
+        config,
+    )
+    return _new_symm_buffer(group, capacity, config)
+
+
+def _get_symm_buffer(layer, group, capacity, device):
+    experts, _, _ = _dimensions(layer)
     if (
         layer.num_local_experts * group.size() != experts
         or layer.local_expert_offset != group.rank() * layer.num_local_experts
@@ -282,18 +383,8 @@ def _get_symm_buffer(layer, group, capacity, device):
         raise ValueError(
             "Muse MegaMoE requires contiguous expert ownership in its EP group."
         )
-    key = (
-        id(group),
-        group.size(),
-        group.rank(),
-        device,
-        layer._megamoe_mma_type,
-        experts,
-        capacity,
-        layer.top_k,
-        hidden,
-        intermediate,
-    )
+    config = _layer_config(layer, layer._megamoe_mma_type)
+    key = (id(group), group.size(), group.rank(), device, capacity, config)
     buf = _MEGAMOE_SYMM_BUFFERS.get(key)
     if buf is None:
         if _is_capturing():
@@ -302,16 +393,7 @@ def _get_symm_buffer(layer, group, capacity, device):
             )
         # Capacity is a common configured bound, never this rank's current row
         # count. All ranks must rendezvous with the same allocation shape.
-        buf = deep_gemm.get_symm_buffer_for_mega_moe(
-            group,
-            experts,
-            capacity,
-            layer.top_k,
-            hidden,
-            intermediate,
-            mma_type=layer._megamoe_mma_type,
-            activation="swiglu",
-        )
+        buf = _allocate_symm_buffer(group, capacity, device, config)
         _MEGAMOE_SYMM_BUFFERS[key] = buf
     return buf
 
