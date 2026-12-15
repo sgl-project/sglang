@@ -397,9 +397,19 @@ class DataParallelController:
         ]
 
     def _refresh_active_workers(self) -> None:
+        previous_workers = self._active_workers
         self._active_workers = [
             i for i, active in enumerate(self.dp_active) if active and self.status[i]
         ]
+        router = getattr(self, "cache_aware_router", None)
+        if router is not None and previous_workers != self._active_workers:
+            # A recovered or replaced slot need not have the previous worker's KV.
+            # Draining alone does not change membership and preserves the index.
+            changed_slots = set(previous_workers).symmetric_difference(
+                self._active_workers
+            )
+            for slot in changed_slots:
+                router.invalidate_rank(slot)
         self._active_count_cache = len(self._active_workers)
 
     def refresh_load_budget(self):

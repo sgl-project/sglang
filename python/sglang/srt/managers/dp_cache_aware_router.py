@@ -53,6 +53,10 @@ class CacheAwareDPRouter:
             hashes.append(chained)
         return hashes
 
+    def invalidate_rank(self, rank: int) -> None:
+        """Forget the prefixes recorded for a rank whose worker may have changed."""
+        self.indexes[rank].clear()
+
     def matched_blocks(self, hashes: Sequence[int], rank: int) -> int:
         index = self.indexes[rank]
         matched = 0

@@ -144,7 +144,11 @@ class TestCacheAwareDispatch(CustomTestCase):
     def controller() -> DataParallelController:
         controller = DataParallelController.__new__(DataParallelController)
         controller.workers = ["w0", "w1", "w2"]
+        controller.max_dp_size = 3
+        controller.dp_active = [True] * 3
+        controller.status = list(controller.dp_active)
         controller._active_workers = [0, 1, 2]
+        controller._active_count_cache = 3
         controller._draining_slots = set()
         controller.dp_budget = DPBudget(3)
         controller.max_total_num_tokens = 1000
@@ -200,6 +204,53 @@ class TestCacheAwareDispatch(CustomTestCase):
             )
         self.assertEqual(sent, ["w1", "w1", "w0"])
         self.assertFalse(controller.cache_aware_router.indexes[0])
+
+    def test_rank_reactivation_forgets_stale_prefixes(self):
+        for retired in (False, True):
+            with self.subTest(retired=retired):
+                controller = self.controller()
+                router = controller.cache_aware_router = make_router()
+                ids = prompt(1, 2)
+                stale = router.block_hashes(ids)
+                survivor = router.block_hashes(prompt(3, 4))
+                router.record(stale, 1)
+                router.record(survivor, 0)
+
+                if retired:
+                    controller.remove_elastic_workers(1, 1)
+                    controller.add_elastic_workers(1, 1)
+                else:
+                    controller.update_active_ranks(
+                        dpc_module.ActiveRanksOutput(status=[True, False, True])
+                    )
+                    controller.update_active_ranks(
+                        dpc_module.ActiveRanksOutput(status=[True, True, True])
+                    )
+
+                routable = controller._routable_workers()
+                self.assertIn(1, routable)
+                self.assertEqual(router.matched_blocks(stale, 1), 0)
+                self.assertEqual(router.matched_blocks(survivor, 0), 2)
+                self.assertEqual(router.route(ids, [0, 1, 2], routable), 0)
+
+    def test_cancelled_drain_preserves_prefixes(self):
+        controller = self.controller()
+        router = controller.cache_aware_router = make_router()
+        ids = prompt(1, 2)
+        hashes = router.block_hashes(ids)
+        router.record(hashes, 1)
+
+        controller._draining_slots.add(1)
+        controller.update_active_ranks(
+            dpc_module.ActiveRanksOutput(status=[True, True, True])
+        )
+        self.assertNotIn(1, controller._routable_workers())
+        controller._draining_slots.clear()
+
+        self.assertEqual(router.matched_blocks(hashes, 1), 2)
+        self.assertEqual(
+            router.route(ids, [0, 1, 2], controller._routable_workers()), 1
+        )
 
     def test_no_routable_worker_is_refused(self):
         controller = self.controller()
