@@ -30,6 +30,7 @@ from sglang.srt.layers.cp.interleave import (
 )
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather_into_tensor,
+    dp_fused_row_moves,
     dp_scatter,
     get_moe_cp_size,
     is_allocation_symmetric,
@@ -247,10 +248,17 @@ def _dp_gather_sum_read(
     _no_quantized_read(quant_format, "_dp_gather_sum_read")
     if gathers_residual:
         residual = attn_tp_gather(residual)
+    addend = None
     if get_parallel().attn_tp_rank == 0:
-        hidden_states += residual
+        if dp_fused_row_moves(hidden_states):
+            # The gather adds the residual as it places the rows.
+            addend = residual
+        else:
+            hidden_states += residual
     cp_shard_counts = _cp_shard_token_rows(forward_batch) if places_cp_shards else None
-    hidden_states = dp_gather_sum(hidden_states, forward_batch, cp_shard_counts)
+    hidden_states = dp_gather_sum(
+        hidden_states, forward_batch, cp_shard_counts, addend=addend
+    )
     dp_scatter(residual, hidden_states, forward_batch, cp_shard_counts)
     hidden_states, _ = read.read(hidden_states, norm)
     return hidden_states, residual

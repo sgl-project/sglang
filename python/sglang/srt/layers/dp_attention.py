@@ -680,7 +680,10 @@ def get_dp_local_slice_cpu(
     return local_start_pos, local_num_tokens
 
 
-from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton
+from sglang.kernels.ops.memory.memcpy_triton import (
+    memcpy_triton,
+    move_rows_zero_pad,
+)
 from sglang.srt.distributed.utils import all_gather_single
 
 
@@ -718,6 +721,17 @@ def memcpy(dst, src, dim, offset, sz, offset_src):
     memcpy_func(dst, src, dim, offset, sz, offset_src)
 
 
+def dp_fused_row_moves(tokens: torch.Tensor) -> bool:
+    """Whether a DP gather by all-reduce or a DP scatter of ``tokens`` zero-fills
+    its destination and moves the rank's rows in one kernel
+    (SGLANG_DP_FUSED_ROW_MOVES)."""
+    return (
+        not _is_cpu
+        and tokens.dtype.is_floating_point
+        and envs.SGLANG_DP_FUSED_ROW_MOVES.get()
+    )
+
+
 def _cp_shard_rows(
     forward_batch: ForwardBatch, cp_shard_counts: Sequence[int]
 ) -> Tuple[int, int]:
@@ -734,10 +748,14 @@ def _dp_gather_via_all_reduce(
     forward_batch: ForwardBatch,
     is_partial: bool,
     cp_shard_counts: Optional[Sequence[int]] = None,
-):
+    addend: Optional[torch.Tensor] = None,
+    take_reduced: bool = False,
+) -> torch.Tensor:
+    """``addend``: rows to add to ``local_tokens`` before they are gathered.
+    ``take_reduced``: the caller reads the gathered rows from the tensor
+    returned, which need not be ``global_tokens``."""
     local_start_pos, local_num_tokens = get_dp_local_info(forward_batch)
 
-    global_tokens.fill_(0)
     assert local_tokens.is_contiguous()
     assert global_tokens.is_contiguous()
 
@@ -746,8 +764,40 @@ def _dp_gather_via_all_reduce(
     writes = (is_partial or get_parallel().attn_tp_rank == 0) and (
         cp_shard_counts is not None or get_parallel().attn_cp_rank == 0
     )
+    fused = (
+        writes
+        and cp_shard_counts is None
+        and local_tokens.shape[0] > 0
+        and dp_fused_row_moves(local_tokens)
+        and (
+            addend is None
+            or (
+                addend.shape == local_tokens.shape
+                and addend.dtype == local_tokens.dtype
+                and addend.is_contiguous()
+            )
+        )
+    )
+    if addend is not None and not fused:
+        local_tokens += addend
 
-    if local_tokens.shape[0] > 0 and writes:
+    if fused:
+        assert local_tokens.untyped_storage() is not global_tokens.untyped_storage(), (
+            "aliasing between global_tokens and local_tokens not allowed"
+        )
+        # Zero fill, the rank's rows and the add in one launch.
+        move_rows_zero_pad(
+            global_tokens,
+            local_tokens,
+            local_start_pos,
+            local_num_tokens,
+            False,
+            addend,
+        )
+    else:
+        global_tokens.fill_(0)
+
+    if not fused and local_tokens.shape[0] > 0 and writes:
         assert local_tokens.untyped_storage() is not global_tokens.untyped_storage(), (
             "aliasing between global_tokens and local_tokens not allowed"
         )
@@ -775,7 +825,16 @@ def _dp_gather_via_all_reduce(
             global_tokens, group_name=get_parallel().tp_group.unique_name
         )
     else:
-        global_tokens[:] = tensor_model_parallel_all_reduce(global_tokens)
+        reduced = tensor_model_parallel_all_reduce(global_tokens)
+        if (
+            take_reduced
+            and reduced is not global_tokens
+            and dp_fused_row_moves(global_tokens)
+        ):
+            # An out-of-place all-reduce: hand its output on as it is.
+            return reduced
+        global_tokens[:] = reduced
+    return global_tokens
 
 
 def _dp_gather_via_all_gather(
@@ -1126,7 +1185,9 @@ def _dp_gather(
     forward_batch: ForwardBatch,
     is_partial: bool,
     cp_shard_counts: Optional[Sequence[int]] = None,
-):
+    addend: Optional[torch.Tensor] = None,
+    take_reduced: bool = False,
+) -> torch.Tensor:
     """Gather each DP group's rows into its slot of the global buffer.
 
     Under attention CP, without ``cp_shard_counts`` the CP ranks of a DP group
@@ -1134,15 +1195,23 @@ def _dp_gather(
     each CP rank holds a different shard of the group's tokens and places its
     own (see dp_gather_partial). A caller whose CP ranks hold different rows
     passes the counts, or restores the full rows on every CP rank first.
+
+    ``addend`` and ``take_reduced``: see _dp_gather_via_all_reduce. Returns the
+    tensor that holds the gathered rows.
     """
     _note_dp_gather_in_prefill_graph()
     if get_parallel().attn_cp_size > 1:
         # Under CP the rows are placed before a sum: an all-gather takes a block
         # from every rank of the TP group, CP ranks included.
-        _dp_gather_via_all_reduce(
-            global_tokens, local_tokens, forward_batch, is_partial, cp_shard_counts
+        return _dp_gather_via_all_reduce(
+            global_tokens,
+            local_tokens,
+            forward_batch,
+            is_partial,
+            cp_shard_counts,
+            addend=addend,
+            take_reduced=take_reduced,
         )
-        return
     if dp_gather_is_variable(forward_batch):
         # The gatherv per-rank sizes MUST sum to the pre-allocated global buffer
         # (the MoE runs on the whole buffer, so any unfilled tail = garbage).
@@ -1158,21 +1227,30 @@ def _dp_gather(
         if _gatherv_sizes is None or sum(_gatherv_sizes) != global_tokens.shape[0]:
             _gatherv_sizes = _dp_gatherv_sizes(forward_batch)
         if _gatherv_sizes is not None and sum(_gatherv_sizes) == global_tokens.shape[0]:
+            if addend is not None:
+                local_tokens += addend
             _dp_gather_via_all_gatherv(
                 global_tokens, local_tokens, forward_batch, is_partial, _gatherv_sizes
             )
-            return
+            return global_tokens
     if (
         forward_batch.dp_padding_mode is not None
         and forward_batch.dp_padding_mode.is_max_len()
     ):
+        if addend is not None:
+            local_tokens += addend
         _dp_gather_via_all_gather(
             global_tokens, local_tokens, forward_batch, is_partial
         )
-    else:
-        _dp_gather_via_all_reduce(
-            global_tokens, local_tokens, forward_batch, is_partial
-        )
+        return global_tokens
+    return _dp_gather_via_all_reduce(
+        global_tokens,
+        local_tokens,
+        forward_batch,
+        is_partial,
+        addend=addend,
+        take_reduced=take_reduced,
+    )
 
 
 @triton.jit
@@ -1235,17 +1313,25 @@ def dp_gather_partial(
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[Sequence[int]] = None,
-):
+    addend: Optional[torch.Tensor] = None,
+    take_reduced: bool = False,
+) -> torch.Tensor:
     """``cp_shard_counts``: when the CP ranks of a DP group hold different shards
     of its tokens, the rows of each shard that hold tokens; None when every CP
     rank holds all of them. A shard padded past its tokens has the padding
-    skipped here and zeroed by ``dp_scatter``."""
-    _dp_gather(
+    skipped here and zeroed by ``dp_scatter``.
+
+    ``addend``: rows to add to ``local_tokens`` before they are gathered.
+    Returns the gathered rows: ``global_tokens``, or with ``take_reduced``
+    possibly the output of the all-reduce that gathered them."""
+    return _dp_gather(
         global_tokens,
         local_tokens,
         forward_batch,
         is_partial=True,
         cp_shard_counts=cp_shard_counts,
+        addend=addend,
+        take_reduced=take_reduced,
     )
 
 
@@ -1277,6 +1363,19 @@ def dp_scatter(
     # local_num_tokens is not necessarily the same as local_tokens.shape[0],
     # since local_tokens may be padded for cuda graph
     local_start_pos, local_num_tokens = get_dp_local_info(forward_batch)
+
+    if cp_shard_counts is None and dp_fused_row_moves(local_tokens):
+        assert local_tokens.is_contiguous()
+        assert global_tokens.is_contiguous()
+        if local_tokens.shape[0] > 0:
+            assert (
+                local_tokens.untyped_storage() is not global_tokens.untyped_storage()
+            ), "aliasing between local_tokens and global_tokens not allowed"
+            # Zero fill and the rank's rows in one launch.
+            move_rows_zero_pad(
+                local_tokens, global_tokens, local_start_pos, local_num_tokens, True
+            )
+        return
 
     local_tokens.fill_(0)
     assert local_tokens.is_contiguous()
