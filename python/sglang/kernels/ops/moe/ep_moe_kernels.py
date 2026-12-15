@@ -2954,6 +2954,20 @@ def zero_experts_compute_triton(
 ):
     if zero_expert_type != "identity":
         raise ValueError(f"Unsupported zero_expert_type: {zero_expert_type!r}")
+    if hidden_states.ndim != 2 or expert_indices.ndim != 2 or expert_scales.ndim != 2:
+        raise ValueError("hidden_states, expert_indices and expert_scales must be 2D")
+    if not (hidden_states.device == expert_indices.device == expert_scales.device):
+        raise ValueError(
+            "hidden_states, expert_indices and expert_scales must be on the same device"
+        )
+    if expert_indices.shape != expert_scales.shape:
+        raise ValueError("expert_indices and expert_scales must have the same shape")
+
+    num_tokens, hidden_dim = hidden_states.shape
+    if expert_indices.size(0) != num_tokens:
+        raise ValueError(
+            "hidden_states and routing inputs must have the same token count"
+        )
 
     zero_expert_mask = expert_indices >= num_experts
     zero_expert_scales = expert_scales.clone(memory_format=torch.contiguous_format)
@@ -2968,7 +2982,6 @@ def zero_experts_compute_triton(
     if output.numel() == 0:
         return output
 
-    num_tokens, hidden_dim = hidden_states.shape
     block_size = 256
     blocks_per_token = triton.cdiv(hidden_dim, block_size)
     grid = (num_tokens * blocks_per_token,)
