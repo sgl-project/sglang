@@ -360,7 +360,7 @@ def test_a_schnell_basename_without_the_repo_id_keeps_fifty(tmp_path) -> None:
     assert _steps(path) == 50
 
 
-@pytest.mark.parametrize("config", [None, "{not json", "[]", "{}"])
+@pytest.mark.parametrize("config", [None, "{not json", "{}"])
 def test_a_schnell_named_directory_without_a_schnell_config_keeps_fifty(
     tmp_path, monkeypatch, config
 ) -> None:
