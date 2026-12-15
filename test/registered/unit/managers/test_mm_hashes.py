@@ -11,9 +11,17 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_utils import hash_feature_digest
-from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalDataItem
+from sglang.srt.managers.req_types import (
+    MM_PAD_SHIFT_VALUE,
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+)
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
+from sglang.srt.multimodal.processors import hash_executor
+from sglang.srt.multimodal.processors.hash_executor import (
+    MultimodalHashExecutor,
+    finish_host_identities,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -125,20 +133,55 @@ class TestMultimodalHashExecutor(unittest.IsolatedAsyncioTestCase, CustomTestCas
         self.assertEqual(padded.padding_values(), expected_padding)
         self.assertEqual(device_item.identity, b"d" * 32)
 
-    async def test_host_pass_leaves_receiver_hashed_items_alone(self):
-        """The default tokenizer pass skips items that main's receivers hash differently."""
+    def _start(self, *items):
+        mm_inputs = MultimodalProcessorOutput(mm_items=list(items))
+        self.executor.start_host_identities(mm_inputs)
+        return mm_inputs
+
+    async def test_background_pass_identifies_host_items_only(self):
+        """It hashes what dispatch held at the start; receivers keep their own cases."""
+        expected = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
+        expected.set_pad_value()
         host = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
         device = MultimodalDataItem(
             modality=Modality.IMAGE, feature=torch.empty(4, device="meta")
         )
-        buffered = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
-        await self.executor.set_host_pad_values([host, device])
-        # The receiver's GPU hash buffer hashes a float32 copy instead.
-        with envs.SGLANG_MM_BUFFER_SIZE_MB.override(16):
-            await self.executor.set_host_pad_values([buffered])
-        self.assertIsNotNone(host.identity)
+        mm_inputs = self._start(host, device)
+        # Dispatch swaps the feature for its SHM pointer while the worker runs.
+        host.feature = None
+        mm_inputs.__dict__[hash_executor._PENDING_IDENTITIES].future.result()
+        finish_host_identities(mm_inputs)
+        self.assertEqual(
+            (host.identity, host.pad_values, host.hash),
+            (expected.identity, expected.pad_values, expected.hash),
+        )
         self.assertEqual((device.identity, device.pad_value), (None, None))
+
+        # The receiver's GPU hash buffer hashes a float32 copy instead.
+        buffered = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
+        with envs.SGLANG_MM_BUFFER_SIZE_MB.override(16):
+            finish_host_identities(self._start(buffered))
         self.assertIsNone(buffered.identity)
+
+    async def test_dispatch_never_waits_for_a_hash(self):
+        """A hash still running, or never admitted, is left to the receivers."""
+        release = threading.Event()
+        identify = hash_executor._identify
+
+        def blocked(snapshots, slots):
+            release.wait()
+            return identify(snapshots, slots)
+
+        late = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
+        unadmitted = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
+        with patch.object(hash_executor, "_identify", blocked):
+            late_inputs = self._start(late)
+            # max_workers=1, so the late request still holds the only slot.
+            unadmitted_inputs = self._start(unadmitted)
+            finish_host_identities(late_inputs)
+            release.set()
+        self.assertNotIn(hash_executor._PENDING_IDENTITIES, unadmitted_inputs.__dict__)
+        self.assertEqual((late.identity, unadmitted.identity), (None, None))
 
     async def test_cancelled_native_reader_keeps_capacity_until_finished(self):
         """Repeated cancellation cannot admit another reader or free its input."""

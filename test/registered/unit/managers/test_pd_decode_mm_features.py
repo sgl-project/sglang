@@ -4,7 +4,6 @@ import json
 import tempfile
 import unittest
 from array import array
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
@@ -324,7 +323,15 @@ class TestPDDecodeMMFeatures(CustomTestCase):
         The reference run sends no identity, as old payloads do; the receiver hashes.
         """
         resolve = identity_module.resolve_multimodal_item_identity
-        hasher, skip = hash_executor.MultimodalHashExecutor, AsyncMock()
+        hasher = hash_executor.MultimodalHashExecutor
+        start = hasher.start_host_identities
+
+        def start_and_finish(executor, mm_inputs):
+            # Dispatch only takes finished hashes; make every one finish first.
+            start(executor, mm_inputs)
+            pending = mm_inputs.__dict__.get(hash_executor._PENDING_IDENTITIES)
+            if pending is not None:
+                pending.future.result()
 
         def receive(items, placement):
             out = _OUT(input_ids=list(range(12)), mm_items=copy.deepcopy(items))
@@ -342,13 +349,16 @@ class TestPDDecodeMMFeatures(CustomTestCase):
 
         for name, items in _production_layouts().items():
             for use_pickle in (True, False):
-                receiver_hashes = patch.object(hasher, "set_host_pad_values", skip)
+                receiver_hashes = patch.object(hasher, "start_host_identities", Mock())
+                tokenizer_hashes = patch.object(
+                    hasher, "start_host_identities", start_and_finish
+                )
                 with (
                     self.subTest(model=name, pickle_ipc=use_pickle),
                     patch.object(io_struct, "_USE_PICKLE_IPC", use_pickle),
                 ):
                     ref, ref_hashes = receive(items, receiver_hashes)
-                    got, hashes = receive(items, nullcontext())
+                    got, hashes = receive(items, tokenizer_hashes)
                     unhashed = sum(it.identity is None for it in items)
                     self.assertEqual((ref_hashes, hashes), (unhashed, 0))
                     for it, exp in zip(got, ref, strict=True):

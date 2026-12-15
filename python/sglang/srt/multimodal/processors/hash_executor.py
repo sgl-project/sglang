@@ -1,14 +1,16 @@
 """Bounded CPU feature hashing for the tokenizer's event loop."""
 
 import asyncio
+import threading
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 
+import msgspec
 import numpy as np
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 
 
 def _is_cpu_feature(value: object) -> bool:
@@ -32,6 +34,57 @@ def _set_pad_values(items: list[MultimodalDataItem]) -> None:
         item.set_pad_value()
 
 
+# Runtime-only attribute of a MultimodalProcessorOutput; neither pickle nor msgspec sends it.
+_PENDING_IDENTITIES = "_pending_host_identities"
+
+
+class _PendingIdentities(msgspec.Struct, frozen=True):
+    items: list[MultimodalDataItem]
+    future: Future
+
+
+def _shallow(value):
+    return list(value) if isinstance(value, list) else value
+
+
+def _snapshot(item: MultimodalDataItem) -> MultimodalDataItem:
+    """A shallow copy that dispatch cannot rewrite while a worker hashes it."""
+    return msgspec.structs.replace(
+        item,
+        feature=_shallow(item.feature),
+        precomputed_embeddings=_shallow(item.precomputed_embeddings),
+        model_specific_data=dict(item.model_specific_data),
+    )
+
+
+def _identify(
+    snapshots: list[MultimodalDataItem], slots: threading.BoundedSemaphore
+) -> list[tuple[bytes, int]]:
+    try:
+        _set_pad_values(snapshots)
+        return [(item.identity, item.hash) for item in snapshots]
+    finally:
+        slots.release()
+
+
+def finish_host_identities(mm_inputs: MultimodalProcessorOutput) -> None:
+    """Attach the identities that finished; the receivers hash every other item."""
+    pending = mm_inputs.__dict__.pop(_PENDING_IDENTITIES, None)
+    if (
+        pending is None
+        or not pending.future.done()
+        or pending.future.cancelled()
+        or pending.future.exception() is not None
+    ):
+        return
+    for item, (identity, item_hash) in zip(
+        pending.items, pending.future.result(), strict=True
+    ):
+        if item.identity is None:
+            item.set_identity(identity)
+            item.hash = item_hash
+
+
 class MultimodalHashExecutor:
     """Keep at most ``max_workers`` native hash jobs in flight per processor.
 
@@ -45,33 +98,62 @@ class MultimodalHashExecutor:
             max_workers=max_workers, thread_name_prefix="sglang-mm-hash"
         )
         self._slots = asyncio.Semaphore(max_workers)
+        # Released by the worker, so a request that stops waiting cannot leak one.
+        self._background_slots = threading.BoundedSemaphore(max_workers)
 
-    async def set_host_pad_values(self, items: list[MultimodalDataItem]) -> None:
-        """Identify host-resident items once, before they fan out to every rank.
+    def start_host_identities(self, mm_inputs: MultimodalProcessorOutput) -> None:
+        """Start identifying host-resident items once, before they fan out to every rank.
 
-        Device-resident items keep their receiver-side hash, as does everything
-        under SGLANG_MM_BUFFER_SIZE_MB, where the receiver hashes a float32 copy.
+        Never waits: without a free worker the receivers hash, as they would without
+        this pass. Device-resident items keep their receiver-side hash, as does
+        everything under SGLANG_MM_BUFFER_SIZE_MB, where the receiver hashes a
+        float32 copy.
         """
-        if envs.SGLANG_MM_BUFFER_SIZE_MB.get() <= 0:
-            await self.set_pad_values(items, host_only=True)
+        if (
+            envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0
+            or envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
+        ):
+            return
+        items = [
+            item
+            for item in mm_inputs.mm_items
+            if isinstance(item, MultimodalDataItem)
+            and item.identity is None
+            and _is_cpu_feature(
+                (item.feature, item.precomputed_embeddings, item.model_specific_data)
+            )
+        ]
+        if not items or not self._background_slots.acquire(blocking=False):
+            return
+        try:
+            future = self._executor.submit(
+                _identify, [_snapshot(item) for item in items], self._background_slots
+            )
+        except BaseException:
+            self._background_slots.release()
+            raise
+        mm_inputs.__dict__[_PENDING_IDENTITIES] = _PendingIdentities(
+            items=items, future=future
+        )
 
-    async def set_pad_values(
-        self, items: list[MultimodalDataItem], *, host_only: bool = False
-    ) -> None:
-        hash_in_executor = not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
+    async def set_pad_values(self, items: list[MultimodalDataItem]) -> None:
         cpu_items = []
         for item in items:
             if not isinstance(item, MultimodalDataItem):
                 continue
-            if item.identity is not None:
-                item.set_pad_value()
-                continue
-            on_host = _is_cpu_feature(
-                (item.feature, item.precomputed_embeddings, item.model_specific_data)
-            )
-            if on_host and hash_in_executor:
+            if (
+                item.identity is None
+                and not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
+                and _is_cpu_feature(
+                    (
+                        item.feature,
+                        item.precomputed_embeddings,
+                        item.model_specific_data,
+                    )
+                )
+            ):
                 cpu_items.append(item)
-            elif on_host or not host_only:
+            else:
                 item.set_pad_value()
 
         if not cpu_items:

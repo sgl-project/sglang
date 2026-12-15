@@ -187,6 +187,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
+from sglang.srt.multimodal.processors.hash_executor import finish_host_identities
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -1813,6 +1814,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     mm_inputs = await self._prepare_mm_features_for_dispatch(
                         obj, mm_inputs
                     )
+                    # Joined after the SHM copy, without yielding the event loop.
+                    self.mm_processor.hash_executor.start_host_identities(mm_inputs)
         else:
             mm_inputs = None
 
@@ -1843,13 +1846,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if self._can_strip_decode_mm_features(obj)
             else []
         )
-        hash_executor = self.mm_processor.hash_executor
         if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
-            await hash_executor.set_pad_values(mm_inputs.mm_items)
-        else:
-            await hash_executor.set_host_pad_values(mm_inputs.mm_items)
-            if strippable_items:
-                await hash_executor.set_pad_values(strippable_items)
+            await self.mm_processor.hash_executor.set_pad_values(mm_inputs.mm_items)
+        elif strippable_items:
+            await self.mm_processor.hash_executor.set_pad_values(strippable_items)
 
         if not strippable_items:
             return mm_inputs
@@ -2922,6 +2922,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             tokenized_obj = wrap_shm_features(
                 tokenized_obj, pending_handles=pending_handles
             )
+            if isinstance(tokenized_obj.mm_inputs, MultimodalProcessorOutput):
+                finish_host_identities(tokenized_obj.mm_inputs)
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
             if state is not None:
