@@ -28,6 +28,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -540,6 +541,32 @@ class TestHiCacheHostMambaStats(CustomTestCase):
         self.assertEqual(reporter.stats.hicache_host_mamba_used_states, 0)
         self.assertEqual(reporter.stats.hicache_host_mamba_total_states, 138)
         collector.log_stats.assert_called_once_with(reporter.stats)
+
+
+class TestNumUnfinishedReqs(CustomTestCase):
+    """ScheduleBatch.num_unfinished_reqs excludes finished rows.
+
+    Finished rows linger in decode batches re-run for dp-attention MLP
+    sync; counting them inflates num_running_reqs / gen_throughput by up to
+    num_ranks / real_concurrency at low concurrency.
+    """
+
+    @staticmethod
+    def _batch(finished_flags):
+        batch = ScheduleBatch.__new__(ScheduleBatch)
+        batch.reqs = [
+            SimpleNamespace(finished=lambda f=f: f) for f in finished_flags
+        ]
+        return batch
+
+    def test_all_live(self):
+        self.assertEqual(self._batch([False, False, False]).num_unfinished_reqs(), 3)
+
+    def test_finished_rows_excluded(self):
+        self.assertEqual(self._batch([False, True, True]).num_unfinished_reqs(), 1)
+
+    def test_all_finished(self):
+        self.assertEqual(self._batch([True, True]).num_unfinished_reqs(), 0)
 
 
 if __name__ == "__main__":

@@ -946,7 +946,9 @@ class SchedulerMetricsReporter:
         self.last_gen_throughput = self.num_generated_tokens / gap_latency
 
         self.num_generated_tokens = 0
-        num_running_reqs = len(batch.reqs)
+        # Finished rows linger in decode batches re-run for dp-attention MLP
+        # sync; count only rows that still represent live work.
+        num_running_reqs = batch.num_unfinished_reqs()
 
         pool_stats = self.scheduler.pool_stats_observer.get_pool_stats()
         token_usage_msg = ", ".join(pool_stats.get_decode_usage_msg_parts()) + ", "
