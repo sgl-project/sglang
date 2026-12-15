@@ -3,8 +3,9 @@
 Each checkpoint of a chunked prefill keeps one sliding window of live SWA KV
 behind its end, and only the newest one is a match point for the next turn.
 With SGLANG_OPT_UNIFIED_CACHE_RELEASE_SUPERSEDED_SWA_WINDOW, a request's next
-insert frees the window its previous checkpoint left, on a real CPU
-UnifiedRadixCache with full and SWA components.
+insert frees the window its lock moved past (its previous checkpoint's, or the
+matched prefix's on a plain chain), on a real CPU UnifiedRadixCache with full
+and SWA components.
 """
 
 import unittest
@@ -218,7 +219,7 @@ class TestReleaseSupersededSWAWindow(CustomTestCase):
 
         self.assertEqual(matched, len(prompt))
 
-    def test_branch_point_and_matched_prefix_keep_their_windows(self):
+    def test_branch_point_keeps_its_window(self):
         shared = list(range(1, 97))
         first = shared + list(range(1000, 1064))
         second = shared + list(range(2000, 2064))
@@ -228,8 +229,9 @@ class TestReleaseSupersededSWAWindow(CustomTestCase):
             with RELEASE.override(False):
                 _serve(cache, first)
             matched = _serve(cache, second)
-            # The second request matched the shared prefix and branched there;
-            # neither its own release nor a later one frees that window.
+            # The second request matched the shared prefix and branched there.
+            # The prefix it matched is now a fork, so neither its own release
+            # nor a later one frees that window.
             third = _matched(cache, shared + list(range(3000, 3032)))
             branch = cache.match_prefix(
                 MatchPrefixParams(key=RadixKey(array("q", shared)))
@@ -241,7 +243,7 @@ class TestReleaseSupersededSWAWindow(CustomTestCase):
         self.assertEqual(matched, len(shared))
         self.assertEqual(third, len(shared))
 
-    def test_next_turn_frees_its_chunk_windows_but_keeps_the_matched_one(self):
+    def test_next_turn_frees_its_chunk_windows_and_the_matched_one(self):
         turn1 = list(range(1, 97))
         turn2 = turn1 + list(range(6000, 6160))
 
@@ -253,15 +255,33 @@ class TestReleaseSupersededSWAWindow(CustomTestCase):
             cache.sanity_check()
 
         self.assertEqual(matched, len(turn1))
-        # Turn 2's chunk windows go; turn 1's prompt-end window stays.
-        self.assertTrue(
-            all(
-                end <= len(turn1) or start >= len(turn2) - CHUNK for start, end in spans
-            ),
-            spans,
-        )
-        self.assertEqual(_matched(cache, turn1 + [7000] * 32), len(turn1))
+        # Turn 2's chunk windows go, and so does turn 1's prompt-end window, the
+        # prefix turn 2 matched: only turn 2's prompt-end window is left.
+        self.assertTrue(spans, spans)
+        self.assertTrue(all(start >= len(turn2) - CHUNK for start, _ in spans), spans)
+        self.assertLess(_matched(cache, turn1 + [7000] * 32), len(turn1))
         self.assertEqual(_matched(cache, turn2 + [7000] * 32), len(turn2))
+
+    def test_matched_window_another_request_reads_stays(self):
+        turn1 = list(range(1, 97))
+        turn2 = turn1 + list(range(6000, 6160))
+
+        with RELEASE.override(True):
+            cache = _build_cache()
+            _serve(cache, turn1)
+            # Another running request holds the prefix turn 2 is about to match.
+            reader = cache.lock(
+                cache.match_prefix(
+                    MatchPrefixParams(key=RadixKey(array("q", turn1)))
+                ).last_device_node
+            )
+            matched = _serve(cache, turn2)
+            kept = _matched(cache, turn1 + [7000] * 32)
+            cache.unlock(reader)
+            cache.sanity_check()
+
+        self.assertEqual(matched, len(turn1))
+        self.assertEqual(kept, len(turn1))
 
     def test_the_rust_core_falls_back_to_python_when_enabled(self):
         bundle = _build_pools()
