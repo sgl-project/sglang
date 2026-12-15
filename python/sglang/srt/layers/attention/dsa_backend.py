@@ -5784,8 +5784,8 @@ class DeepseekSparseAttnMultiStepBackend:
     needs_cpu_seq_lens: bool = False
     # The runner's RunnerIds, as its per-step backends carry it.
     runner_ids = None
-    # SGLANG_OPT_DSA_DRAFT_SHARED_STEP_METADATA: the step backends alias one graph metadata
-    # object per batch size; stays False for subclasses that bypass __init__.
+    # The step backends alias one graph metadata object per batch size
+    # (_decide_shared_step_metadata); stays False for subclasses that bypass __init__.
     _shares_step_metadata: bool = False
 
     def __init__(
@@ -5816,8 +5816,7 @@ class DeepseekSparseAttnMultiStepBackend:
         # KPool fusion and custom kernel metadata keep their per-step paths.
         first = self.attn_backends[0]
         return (
-            envs.SGLANG_OPT_DSA_DRAFT_SHARED_STEP_METADATA.get()
-            and len(self.attn_backends) >= 2
+            len(self.attn_backends) >= 2
             and not first.draft_decode_len
             and not first.experimental_kpool_metadata_fusion
             and not any(

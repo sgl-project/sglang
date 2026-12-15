@@ -78,21 +78,18 @@ class _Step:
         pass
 
 
-def _multi_step_backend(monkeypatch, enabled):
+def _multi_step_backend(monkeypatch):
     """Three draft steps, built through the multi-step backend's constructor."""
-    from sglang.srt.environ import envs
-
     monkeypatch.setattr(dsa_backend, "DeepseekSparseAttnBackend", _Step)
-    with envs.SGLANG_OPT_DSA_DRAFT_SHARED_STEP_METADATA.override(enabled):
-        return MULTI(SimpleNamespace(runner_ids=None), topk=1, speculative_num_steps=4)
+    return MULTI(SimpleNamespace(runner_ids=None), topk=1, speculative_num_steps=4)
 
 
 def test_shared_step_metadata_is_built_and_filled_once(monkeypatch):
-    """With SGLANG_OPT_DSA_DRAFT_SHARED_STEP_METADATA, capture builds one metadata object that
-    every draft step reads, and replay fills only that object (no per-step copy)."""
+    """Outside a chain draft, capture builds one metadata object that every draft step
+    reads, and replay fills only that object (no per-step copy)."""
     from sglang.srt.model_executor import forward_batch_info
 
-    backend = _multi_step_backend(monkeypatch, enabled=True)
+    backend = _multi_step_backend(monkeypatch)
     assert backend._shares_step_metadata
     monkeypatch.setattr(
         forward_batch_info, "build_inner_fb_view", lambda fb, **kwargs: fb
@@ -114,25 +111,24 @@ def test_shared_step_metadata_is_built_and_filled_once(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "enabled, chain, kpool, eager, shares",
+    "chain, kpool, eager, shares",
     [
-        (True, 0, False, False, True),
-        (False, 0, False, False, False),
-        (True, 1, False, False, False),
-        (True, 0, True, False, False),
-        (True, 0, False, True, False),
+        (0, False, False, True),
+        (1, False, False, False),
+        (0, True, False, False),
+        (0, False, True, False),
     ],
 )
 def test_shared_step_metadata_needs_identical_steps(
-    monkeypatch, enabled, chain, kpool, eager, shares
+    monkeypatch, chain, kpool, eager, shares
 ):
     """Chain draft steps attend to different lengths, KPool fusion copies its own fields
     per step and a step with eager metadata (a custom init_kernel_metadata hook) may keep
-    per-step state: each keeps per-step metadata, as does turning the flag off."""
+    per-step state: each keeps per-step metadata."""
     monkeypatch.setattr(_Step, "draft_decode_len", chain)
     monkeypatch.setattr(_Step, "experimental_kpool_metadata_fusion", kpool)
     monkeypatch.setattr(_Step, "requires_eager_metadata", eager)
-    backend = _multi_step_backend(monkeypatch, enabled)
+    backend = _multi_step_backend(monkeypatch)
     assert backend._shares_step_metadata is shares
 
 
