@@ -12,12 +12,14 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 import uuid
 from array import array
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Dict, Optional
+from dataclasses import replace
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
@@ -34,6 +36,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Finished turns a streaming session can still be forked from; arbitrary.
+MAX_FORKABLE_TURNS = 1024
+
 
 class Session:
     def __init__(
@@ -42,8 +47,10 @@ class Session:
         session_id: Optional[str] = None,
         streaming: bool = False,
         timeout: Optional[float] = None,
+        share_history_supported: bool = False,
     ):
         self.session_id = session_id if session_id is not None else uuid.uuid4().hex
+        self.share_history_supported = share_history_supported
         self.capacity_of_str_len = capacity_of_str_len
         self.streaming = streaming
         self.timeout = timeout
@@ -52,6 +59,10 @@ class Session:
         self.turns: Dict[str, Req] = {}
         self.close_on_finish: bool = False
         self._inflight: bool = False
+        # rid of a finished turn -> where its output starts and ends in the
+        # session's tokens. Valid because a streaming turn never rewrites
+        # committed tokens (it refuses replace, drop_previous_output, offset > 0).
+        self._turn_outputs: Dict[str, Tuple[int, int]] = {}
         # Token-array lengths of last_req as of its finish_req. The share path
         # appends speculatively beyond these; only finish_req confirms them, so
         # _share_token_arrays trims back first (heals aborted turns).
@@ -75,6 +86,16 @@ class Session:
             return
         req.input_ids = req.input_ids[1:]
         if req.mm_inputs:
+            padded = req.mm_inputs.padded_input_ids
+            if padded is not None:
+                # A pre-padded turn is another representation of the same tokens.
+                # Drop stale or inconsistent buffers and let the model pad locally.
+                req.mm_inputs.padded_input_ids = (
+                    padded[1:]
+                    if len(padded) == len(req.input_ids) + 1
+                    and padded[0] == tokenizer.bos_token_id
+                    else None
+                )
             for item in req.mm_inputs.mm_items:
                 if item.offsets:
                     if any(s == 0 for s, _ in item.offsets):
@@ -202,6 +223,26 @@ class Session:
                 "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
                 "are not supported with sessions."
             )
+        elif self.streaming and (session_params.offset or 0) < 0:
+            return self._create_fork_req(
+                req,
+                tokenizer=tokenizer,
+                vocab_size=vocab_size,
+                eos_token_ids=eos_token_ids,
+                disagg_mode=disagg_mode,
+                req_factory=req_factory,
+                dllm_config=dllm_config,
+            )
+        elif session_params.share_history and not self.streaming:
+            abort = True
+            abort_message = "Only a streaming session shares its history."
+        elif session_params.share_history and not self.share_history_supported:
+            abort = True
+            abort_message = (
+                "This model cannot share a streaming session's history "
+                "(SessionParams.share_history): its recurrent state cannot be saved "
+                "on the page boundaries a streaming turn crosses."
+            )
         elif self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
             if self._inflight:
@@ -214,7 +255,10 @@ class Session:
                 )
             elif session_params.offset and session_params.offset != 0:
                 abort = True
-                abort_message = "Streaming sessions do not support offset."
+                abort_message = (
+                    "Streaming sessions do not support a positive offset; a "
+                    "negative one forks the session."
+                )
             elif self.turns:
                 assert len(self.turns) == 1
                 # Peek (don't pop) the single turn. turns is updated
@@ -264,14 +308,79 @@ class Session:
                 "A session request must contain input tokens after restoring history."
             )
 
-        new_req = req_factory(
+        new_req = self._new_req(
+            req=req,
+            input_ids=input_ids,
+            input_ids_unpadded=input_ids_unpadded,
+            session=self,
+            vocab_size=vocab_size,
+            eos_token_ids=eos_token_ids,
+            disagg_mode=disagg_mode,
+            req_factory=req_factory,
+            dllm_config=dllm_config,
+        )
+        if not abort and dllm_config is not None and not self.streaming:
+            if dllm_error := dllm_config.validate_request(new_req):
+                abort = True
+                abort_message = dllm_error
+
+        if last_req is not None:
+            inherited = last_req.multimodal_inputs
+            if session_params.offset and inherited is not None:
+                kept = len(input_ids) - len(req.input_ids)
+                if kept == 0:
+                    inherited = None
+                elif not abort and self._cuts_media(inherited, kept):
+                    abort = True
+                    abort_message = "A session branch cannot start inside media."
+                else:
+                    inherited = self._media_before(inherited, kept)
+            new_req.multimodal_inputs = inherited
+            new_req.media_prefix_enabled = last_req.media_prefix_enabled
+            new_req.bind_multimodal_cache_namespace()
+            # An offset can truncate inherited media.
+            if not abort and not session_params.offset:
+                new_req.inherit_mm_token_counts(last_req)
+        new_req.tokenizer = tokenizer
+        if carry_fill is not None:
+            new_req.full_untruncated_fill_ids = carry_fill
+
+        if abort:
+            new_req.set_finish_with_abort(abort_message)
+            if self.streaming:
+                new_req.session = None
+        elif self.streaming:
+            self.last_active_time = time.monotonic()
+            # turns is NOT updated here; finish_req() handles it.
+            self._inflight = True
+            new_req.shares_history = bool(session_params.share_history)
+        else:
+            self.last_active_time = time.monotonic()
+            self.turns[req.rid] = new_req
+
+        return new_req
+
+    @staticmethod
+    def _new_req(
+        *,
+        req: TokenizedGenerateReqInput,
+        input_ids,
+        input_ids_unpadded,
+        session: Optional[Session],
+        vocab_size: int,
+        eos_token_ids,
+        disagg_mode: Optional[DisaggregationMode],
+        req_factory: Callable[..., Req],
+        dllm_config=None,
+    ) -> Req:
+        return req_factory(
             rid=req.rid,
             origin_input_text=None,
             origin_input_ids=input_ids,
             origin_input_ids_unpadded=input_ids_unpadded,
             sampling_params=req.sampling_params,
             lora_id=req.lora_id,
-            session=self,
+            session=session,
             custom_logit_processor=req.custom_logit_processor,
             stream=req.stream,
             return_logprob=req.return_logprob,
@@ -300,35 +409,160 @@ class Session:
             time_stats=req.time_stats,
             filler_seed=req.filler_seed,
         )
-        if not abort and dllm_config is not None and not self.streaming:
-            if dllm_error := dllm_config.validate_request(new_req):
-                abort = True
-                abort_message = dllm_error
 
-        if last_req is not None:
-            new_req.multimodal_inputs = last_req.multimodal_inputs
-            new_req.media_prefix_enabled = last_req.media_prefix_enabled
-            new_req.bind_multimodal_cache_namespace()
-            # An offset can truncate inherited media.
-            if not abort and not session_params.offset:
-                new_req.inherit_mm_token_counts(last_req)
+    def _fork_point(self, session_params) -> int:
+        """Where in the session's tokens a fork continues from: ``-offset`` tokens
+        before the end of finished turn ``rid``'s output."""
+        if session_params.drop_previous_output or session_params.share_history:
+            # A fork's KV enters the prefix cache like any sessionless request's.
+            raise ValueError("A fork takes only a session's id, rid and offset.")
+        if not self.turns:
+            raise ValueError("Session has no finished turn to fork from.")
+        [last_req] = self.turns.values()
+        rid = session_params.rid
+        turn = self._turn_outputs.get(last_req.rid if rid is None else rid)
+        if turn is None:
+            raise ValueError(f"Session has no finished turn {rid} to fork from.")
+        out_start, out_end = turn
+        end = out_end + session_params.offset
+        if end < out_start:
+            raise ValueError(
+                f"A fork's offset drops tokens of its turn's output: offset "
+                f"{session_params.offset} is not in [-{out_end - out_start}, -1]."
+            )
+        return end
+
+    def _tokens_before(self, last_req: Req, end: int) -> array:
+        """The session's tokens before ``end``: the committed history, then the
+        latest turn's output."""
+        if end <= self.committed_origin_len:
+            return last_req.origin_input_ids[:end]
+        return (
+            last_req.origin_input_ids[: self.committed_origin_len]
+            + last_req.output_ids[: end - self.committed_origin_len]
+        )
+
+    @staticmethod
+    def _fork_media(inputs, *, end: int, fork_len: int):
+        """The media before token ``end``, for a fork whose ids are ``fork_len``
+        long. The fork owns the container, items and per-token metadata and
+        shares only feature tensors, so its release leaves the session's media."""
+        if inputs is None:
+            return None
+        if Session._cuts_media(inputs, end):
+            raise ValueError(f"A fork cannot start inside media (token {end}).")
+        kept = Session._media_before(inputs, end)
+        if kept is None:
+            return None
+        items = []
+        for item in kept.mm_items:
+            if item.has_cuda_ipc_proxy():
+                raise ValueError(
+                    "A fork cannot share media still held by a transport proxy."
+                )
+            item = copy.copy(item)
+            item.model_specific_data = dict(item.model_specific_data)
+            items.append(item)
+        view = replace(
+            kept,
+            mm_items=items,
+            mrope_position_delta_repeated_cache=None,
+            mrope_position_delta_device_cache=None,
+        )
+        # A sessionless request gets no session tail fill: cover the fork's own
+        # ids as text.
+        if view.mrope_positions is not None:
+            view.mrope_positions = view.fit_mrope_positions(
+                view.mrope_positions[:, :end], fork_len
+            )
+            view.mrope_position_delta = (
+                view.mrope_positions.max() + 1 - fork_len
+            ).reshape(1, 1)
+        return view
+
+    def _create_fork_req(
+        self,
+        req: TokenizedGenerateReqInput,
+        *,
+        tokenizer,
+        vocab_size: int,
+        eos_token_ids,
+        disagg_mode: Optional[DisaggregationMode],
+        req_factory: Callable[..., Req],
+        dllm_config,
+    ) -> Req:
+        """A sessionless request that continues from a finished turn
+        (`_fork_point`) with a copy of the session's tokens and its own view of
+        the media, so the session goes on while it runs."""
+        input_ids = input_ids_unpadded = req.input_ids
+        mm_inputs = None
+        abort_message = None
+        try:
+            end = self._fork_point(req.session_params)
+            [last_req] = self.turns.values()
+            self._strip_bos_token(req, tokenizer)
+            input_ids = self._tokens_before(last_req, end) + req.input_ids
+            # Padding gave a media turn new ids, so its unpadded ids do not line
+            # up with ``end``; the fork's unpadded ids are its own input only.
+            input_ids_unpadded = (
+                input_ids
+                if last_req.origin_input_ids_unpadded is last_req.origin_input_ids
+                else req.input_ids
+            )
+            mm_inputs = self._fork_media(
+                last_req.multimodal_inputs, end=end, fork_len=len(input_ids)
+            )
+        except ValueError as error:
+            abort_message = str(error)
+
+        new_req = self._new_req(
+            req=req,
+            input_ids=input_ids,
+            input_ids_unpadded=input_ids_unpadded,
+            session=None,
+            vocab_size=vocab_size,
+            eos_token_ids=eos_token_ids,
+            disagg_mode=disagg_mode,
+            req_factory=req_factory,
+            dllm_config=dllm_config,
+        )
         new_req.tokenizer = tokenizer
-        if carry_fill is not None:
-            new_req.full_untruncated_fill_ids = carry_fill
-
-        if abort:
+        if abort_message is not None:
             new_req.set_finish_with_abort(abort_message)
-            if self.streaming:
-                new_req.session = None
-        elif self.streaming:
-            self.last_active_time = time.monotonic()
-            # turns is NOT updated here; finish_req() handles it.
-            self._inflight = True
         else:
             self.last_active_time = time.monotonic()
-            self.turns[req.rid] = new_req
-
+            new_req.inherits_session_context = True
+            new_req.multimodal_inputs = mm_inputs
+            new_req.bind_multimodal_cache_namespace()
         return new_req
+
+    @staticmethod
+    def _cuts_media(inputs, kept: int) -> bool:
+        """Whether a cut before token ``kept`` falls inside a media item."""
+        return kept < (inputs.num_image_tokens or 0) or any(
+            item.offsets and item.offsets[0][0] < kept <= item.offsets[-1][1]
+            for item in inputs.mm_items
+        )
+
+    @staticmethod
+    def _media_before(inputs, kept: int):
+        """The media before token ``kept``; the caller rejects a cut inside an item."""
+        items = [
+            item
+            for item in inputs.mm_items
+            if not item.offsets or item.offsets[0][0] < kept
+        ]
+        if len(items) == len(inputs.mm_items):
+            return inputs
+        if not items:
+            return None
+        branch = replace(inputs, mm_items=items)
+        if inputs.image_offsets:
+            # LLaVA keeps one slot per image; a kept item keeps all its slots.
+            count = sum(start < kept for start in inputs.image_offsets)
+            branch.image_offsets = inputs.image_offsets[:count]
+            branch.image_pad_len = inputs.image_pad_len[:count]
+        return branch
 
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
@@ -342,6 +576,13 @@ class Session:
         self.committed_origin_len = len(req.origin_input_ids)
         self.committed_unpadded_len = len(req.origin_input_ids_unpadded)
         self.committed_fill_len = len(req.full_untruncated_fill_ids)
+        # The share path takes the same output tail into the next turn.
+        self._turn_outputs[req.rid] = (
+            self.committed_origin_len,
+            self.committed_origin_len + len(self._visible_output_ids(req)),
+        )
+        if len(self._turn_outputs) > MAX_FORKABLE_TURNS:
+            del self._turn_outputs[next(iter(self._turn_outputs))]
 
     def abort_req(self):
         """Clear inflight flag on abort (turns stays unchanged)."""
@@ -349,8 +590,11 @@ class Session:
 
 
 class SessionController:
-    def __init__(self, tree_cache: BasePrefixCache):
+    def __init__(
+        self, tree_cache: BasePrefixCache, share_history_supported: bool = False
+    ):
         self.sessions: Dict[str, Session] = {}
+        self.share_history_supported = share_history_supported
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
 
@@ -374,6 +618,7 @@ class SessionController:
                 session_id,
                 streaming=bool(recv_req.streaming),
                 timeout=recv_req.timeout,
+                share_history_supported=self.share_history_supported,
             )
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
@@ -466,14 +711,19 @@ class SessionController:
         )
 
     @staticmethod
-    def adjust_mm_offsets(recv_req: TokenizedGenerateReqInput, req: Req, image_inputs):
-        # For session requests, adjust mm_inputs offsets by the prefix length.
-        # Session.create_req prepends previous context to origin_input_ids,
-        # so offsets from the new prompt need to be shifted.
-        if len(recv_req.input_ids) >= len(req.origin_input_ids):
-            return
-        prefix_len = len(req.origin_input_ids) - len(recv_req.input_ids)
+    def adjust_mm_offsets(prefix_len: int, image_inputs, padded_prompt: array):
+        # Padding runs in turn-local coordinates; shift to absolute positions after it.
+        if image_inputs.image_offsets:
+            image_inputs.image_offsets = [
+                x + prefix_len for x in image_inputs.image_offsets
+            ]
         for mm_item in image_inputs.mm_items:
+            if (
+                mm_item.is_video()
+                and "pre_chunked_input_ids" in mm_item.model_specific_data
+            ):
+                # EVS indexes this snapshot with the absolute frame offsets below.
+                mm_item.set("pre_chunked_input_ids", padded_prompt[:])
             if mm_item.offsets:
                 mm_item.offsets = [
                     (start + prefix_len, end + prefix_len)
