@@ -21,6 +21,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
 )
+from sglang.srt.managers.utils import get_request_length_limits, validate_input_length
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
@@ -962,6 +963,19 @@ class TestPrefillAdder(CustomTestCase):
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
         self.assertEqual(req.extend_end, 128)
 
+    def test_image_larger_than_empty_pool_is_rejected_at_intake(self):
+        # The expanded image alone needs 192 tokens. The scheduler checks
+        # the padded prompt against total capacity before PrefillAdder runs.
+        req = self._make_image_req("oversized", 400, [(160, 351)])
+        _, limit = get_request_length_limits(
+            context_len=4096, kv_capacity=160, dllm_block_size=0, num_reserved_tokens=0
+        )
+        error = validate_input_length(
+            req, limit, allow_auto_truncate=True, is_multimodal=True
+        )
+        self.assertIn("Multimodal prompt is too long", error)
+        self.assertEqual(len(req.origin_input_ids), 400)
+
     def test_image_continuation_waits_for_capacity(self):
         req = self._make_image_req("short", 400, [(160, 351)])
         req.prefix_len = 128
@@ -970,6 +984,12 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIs(adder.add_chunked_req(req), req)
         self.assertFalse(adder.can_run_list)
         self.assertIsNone(req.extend_end)
+
+        # A fresh pass with available KV can advance the same request.
+        retry = self._image_chunk_adder(128)
+        self.assertIs(retry.add_chunked_req(req), req)
+        self.assertEqual(retry.can_run_list, [req])
+        self.assertEqual(req.extend_end, 352)
 
     def test_ignore_eos_also_keeps_an_image_atomic(self):
         self.mock_tree_cache.disable = True
