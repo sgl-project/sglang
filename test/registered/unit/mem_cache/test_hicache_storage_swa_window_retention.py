@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
 from sglang.srt.mem_cache.hicache_storage import (
     BatchRemoveResult,
     HiCacheStorage,
+    HiCacheStorageConfig,
     HiCacheStorageFailureInjector,
     PoolName,
     PoolTransfer,
@@ -212,20 +213,49 @@ class _MooncakeBinding:
             for k in keys
         ]
 
+    def setup(self, *args, **kwargs):
+        return 0
+
 
 def _component_keys(page_keys, transfer):
     return [f"{p}_{PoolName(transfer.name).value}" for p in page_keys], 1
 
 
 def _mooncake(binding, *, mla=False, kv_buffer=True, prefix=None):
-    store = MooncakeStore.__new__(MooncakeStore)
-    store.store = binding
-    store.config_prefix = prefix
-    store.unified_suffixes = None
-    store.is_mla_backend = mla
-    store.mla_suffix = "0"
-    store.should_split_heads = False
-    store.mha_suffix = "3"
+    # TP rank 3; an MLA store is PP rank 0 of 2, so its objects carry "_0".
+    extra_config = {
+        "master_server_address": "127.0.0.1:50051",
+        "check_server": False,
+        "global_segment_size": 1024 * 1024,
+        "local_buffer_size": 0,
+    }
+    if prefix is not None:
+        extra_config["extra_backend_tag"] = prefix
+    config = HiCacheStorageConfig(
+        tp_rank=3,
+        tp_size=4,
+        pp_rank=0,
+        pp_size=2 if mla else 1,
+        attn_cp_rank=0,
+        attn_cp_size=1,
+        is_mla_model=mla,
+        enable_storage_metrics=False,
+        is_page_first_layout=False,
+        model_name=None,
+        extra_config=extra_config,
+    )
+    with (
+        patch.object(
+            MooncakeStore, "_import_mooncake_store", return_value=lambda: binding
+        ),
+        patch.object(
+            MooncakeStore,
+            "_import_mooncake_group_semantics",
+            return_value=(None, False),
+        ),
+    ):
+        store = MooncakeStore(config)
+    # What register_mem_pool_host and register_mem_host_pool_v2 record.
     store.mem_pool_host = SimpleNamespace(kv_buffer=object() if kv_buffer else None)
     store.registered_pools = {SWA: object()}
     store._get_hybrid_page_component_keys = _component_keys
@@ -799,21 +829,44 @@ class TestSwaStorageWindowRetention(CustomTestCase):
 
 
 def _pipeline(tree, retention=None):
-    pipeline = BufferModePipeline.__new__(BufferModePipeline)
-    pipeline._cache = SimpleNamespace(
+    # A device pool with no sliding-window sub-pool, sized only for the anchor-lock cap.
+    kvcache = SimpleNamespace(
+        size=64 * PAGE, layer_router=SimpleNamespace(sub_pool=lambda kind: None)
+    )
+    cache = SimpleNamespace(
         storage_existence_cache=StorageExistenceCache(),
         page_size=PAGE,
         tree_core=tree,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: kvcache),
     )
-    pipeline._swa_component = SimpleNamespace(pool_name=SWA, sliding_window_size=PAGE)
-    pipeline._further_window_components = ()
-    pipeline.ongoing_backup = {}
-    pipeline.write_staged_tokens_ = 0
+    pipeline = BufferModePipeline(
+        cache,
+        SimpleNamespace(pool_name=SWA, sliding_window_size=PAGE),
+        write_backlog_cap=1 << 30,
+    )
     pipeline._free_staging_now = MagicMock()
     pipeline._finish_inflight = MagicMock()
     if retention is not None:
         pipeline.swa_window_retention = retention
     return pipeline
+
+
+def _controller():
+    # A one-layer CPU device pool; the transfer engine's streams need a device.
+    device_pool = SimpleNamespace(
+        layer_router=SimpleNamespace(wrapped_view=lambda: None),
+        device="cpu",
+        layer_num=1,
+        register_layer_transfer_counter=lambda counter: None,
+    )
+    with patch("sglang.srt.managers.cache_controller.L2TransferEngine"):
+        return HiCacheController(
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: device_pool),
+            mem_pool_host=None,
+            page_size=PAGE,
+            tp_group=None,
+            load_cache_event=threading.Event(),
+        )
 
 
 def _entry(tree, node_id, pool=SWA):
@@ -891,10 +944,10 @@ class TestBufferPipelineHooks(CustomTestCase):
         self.assertEqual([c[1] for c in backend.calls], [_pages("n1")])
 
     def test_the_backup_thread_runs_the_write_fence_first(self):
-        controller = HiCacheController.__new__(HiCacheController)
+        controller = _controller()
         order = []
         controller._page_backup = lambda operation: order.append("write")
-        controller.storage_write_fence = None
+        self.assertIsNone(controller.storage_write_fence)
         controller._page_backup_or_log(SimpleNamespace(completed_tokens=0))
         controller.storage_write_fence = lambda operation: order.append("fence")
         controller._page_backup_or_log(SimpleNamespace(completed_tokens=0))
