@@ -263,6 +263,8 @@ class ServerArgs(DisaggServerArgsMixin):
     # served model name exposed via /v1/models and generation responses
     served_model_name: str | None = None
 
+    action_session_gpu_budget_mib: int | None = None
+
     # Model backend (sglang native or diffusers)
     backend: Backend = Backend.AUTO
 
@@ -703,6 +705,11 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _validate_parameters(self):
         """check consistency and raise errors for invalid configs"""
+        if self.action_session_gpu_budget_mib is not None and (
+            type(self.action_session_gpu_budget_mib) is not int
+            or self.action_session_gpu_budget_mib < 1
+        ):
+            raise ValueError("action_session_gpu_budget_mib must be positive")
         validate_env_values()
         self._validate_scheduler_rpc_timeout()
         timeout = self.http_graceful_shutdown_timeout
@@ -2367,6 +2374,12 @@ class ServerArgs(DisaggServerArgsMixin):
 
     @staticmethod
     def add_cli_args(parser: FlexibleArgumentParser) -> FlexibleArgumentParser:
+        parser.add_argument(
+            "--action-session-gpu-budget-mib",
+            type=int,
+            default=None,
+            help="Per-worker budget in MiB for retained action session tensors.",
+        )
         # Model and path configuration
         parser.add_argument(
             "--model-path",
