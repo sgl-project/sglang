@@ -429,6 +429,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
         *,
         cache_value: V | object = _USE_RESULT,
         size_bytes: Optional[int] = None,
+        retain: bool = True,
     ) -> None:
         """Publish a computed miss to waiters and optionally retain a copy.
 
@@ -437,12 +438,13 @@ class MultimodalPreprocessCache(Generic[K, V]):
         """
         if not miss.should_compute:
             raise ValueError("Only the caller computing a cache miss can complete it")
-        self.put(
-            miss.key,
-            value if cache_value is _USE_RESULT else cache_value,
-            size_bytes,
-            _generation=miss.generation,
-        )
+        if retain:
+            self.put(
+                miss.key,
+                value if cache_value is _USE_RESULT else cache_value,
+                size_bytes,
+                _generation=miss.generation,
+            )
         miss.future.set_result(value)
         with self._lock:
             if self._inflight.get(miss.key) == (
