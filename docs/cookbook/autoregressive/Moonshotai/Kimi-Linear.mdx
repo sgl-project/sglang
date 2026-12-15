@@ -3,7 +3,10 @@ title: Kimi-Linear
 metatags:
     description: "Deploy Kimi-Linear with SGLang - community contribution guide for Moonshot AI's Kimi-Linear model deployment."
 modalities: [text]
+capabilities: [moe, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 import { KimiLinearDeployment } from '/src/snippets/autoregressive/kimi-linear-deployment.jsx';
 
