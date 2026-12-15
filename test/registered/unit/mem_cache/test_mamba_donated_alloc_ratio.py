@@ -927,8 +927,14 @@ class _FakeCopyEvent:
 
 def _host_only_component(*, enable_storage=False, linker=None, kv_storage=True):
     """A MambaComponent whose HiCache D2H copy and state storage are recorded, not run."""
-    comp = MambaComponent.__new__(MambaComponent)
-    comp._parked, comp._step = [], 0
+    with patch(
+        "sglang.test.kits.unified_radix_cache.fixtures.get_device",
+        return_value="cpu",
+    ):
+        cache, _, _ = build_fixture(
+            TestMambaDonationCheckpointIntegration.cfg, mamba_cache_chunk_size=4
+        )
+    comp = cache.components[ComponentType.MAMBA]
     done = _FakeCopyEvent()
     engine = SimpleNamespace(
         device_to_host_stream=SimpleNamespace(wait_event=Mock()),
