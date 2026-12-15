@@ -26,21 +26,24 @@ whose cost scales with the full score width. This path:
    ``req_to_token``;
 4. maps flat index -> KV slot (-1 padded) with one tiny Triton kernel.
 
-Everything is device-side and graph-capture safe (fixed shapes, no host sync, no
-per-call allocation beyond the score matrix the generic path also allocates). The
-selected set is exact up to the order of ties at the cutoff. ``applicable`` returns
+Everything is device-side and graph-capture safe (fixed shapes, no host sync). Scoring
+and Top-K run over chunks of whole requests, each chunk's FP32 scores bounded by the
+generic path's score-chunk byte budget (one reusable score buffer per call), plus a
+persistent Top-K overflow buffer of ``TOPK_CHUNK_ROWS`` rows. The selected set is exact up to the order of ties at the cutoff. ``applicable`` returns
 False when its conditions are not met and the caller falls back to the generic path.
 """
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
 
-# Eager calls take the fast path only when every request has at least this many keys
-# (graph-captured calls rely on the device-side clamps in ``prep``).
-MIN_CTX = 2048
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
 # Rows per cluster Top-K launch; bounds the overflow buffer (96 rows = 1.5 GB at a 1M
 # score width). The kernel is bound by cluster-sync latency, so one launch of up to 96
 # rows with 4 clusters beats several smaller launches.
@@ -61,7 +64,12 @@ def _map_slots_kernel(flat_ptr, table_ptr, out_ptr, n, BLOCK: tl.constexpr):
 
 class SdsaDecodeSelect:
     def __init__(
-        self, req_to_token: torch.Tensor, score_width: int, top_k: int, device
+        self,
+        req_to_token: torch.Tensor,
+        score_width: int,
+        top_k: int,
+        device,
+        score_chunk_bytes: int,
     ):
         self.req_to_token = req_to_token
         self.table_flat = req_to_token.view(-1)
@@ -69,6 +77,7 @@ class SdsaDecodeSelect:
         self.score_width = score_width
         self.top_k = top_k
         self.device = device
+        self.score_chunk_bytes = score_chunk_bytes
         self.num_cached = None
         # int32 flat offsets slot * row_width must not overflow.
         self.ok = req_to_token.numel() < 2**31 and top_k <= 2048
@@ -85,27 +94,36 @@ class SdsaDecodeSelect:
             )
         return self._overflow
 
+    def requests_per_chunk(self, r: int) -> int:
+        """Whole requests (r rows each) scored and selected per chunk."""
+        return max(1, self.score_chunk_bytes // (4 * self.score_width * r))
+
     def applicable(
-        self, index_q, index_keys, num_rows: int, batch: int, forward_batch=None
+        self,
+        index_q: torch.Tensor,
+        index_keys: torch.Tensor,
+        num_rows: int,
+        batch: int,
     ) -> bool:
+        """Pure function of static facts (rows per request, dtypes, index dim, pool
+        config): eager warmup, graph capture and every replay take the same path. Runtime
+        values (sequence lengths) are deliberately not consulted: the fused path is valid
+        for any length because ``prep`` clamps device-side and the Top-K pads with -1."""
         if not self.ok or batch <= 0 or num_rows % batch:
             return False
         if not index_q.is_contiguous() or index_q.shape[0] != num_rows:
             return False
-        if torch.cuda.is_current_stream_capturing():
-            return True  # no host data in capture; prep() clamps device-side
-        self._warm_up(index_q, index_keys, num_rows // batch)
-        lens = getattr(forward_batch, "seq_lens_cpu", None)
-        # Eager: unknown lengths or any short request -> generic path (host data only).
-        if lens is None or lens.numel() == 0 or int(lens.min()) < MIN_CTX:
-            return False
         r = num_rows // batch
-        return (
+        if not (
             1 <= r <= MAX_ROWS_PER_REQUEST
             and index_q.dtype == torch.bfloat16
             and index_keys.dtype == torch.bfloat16
             and index_q.shape[-1] == 128
-        )
+        ):
+            return False
+        if not torch.cuda.is_current_stream_capturing():
+            self._warm_up(index_q, index_keys, r)
+        return True
 
     def _warm_up(self, index_q, index_keys, r: int) -> None:
         """Compile the grouped scorer variant (and the Top-K / map kernels) once per group
@@ -144,30 +162,25 @@ class SdsaDecodeSelect:
         offsets = (slots * self.row_width).to(torch.int32).repeat_interleave(r)
         return page_table, group_lens, group_req, offsets, context_lens
 
-    def get_prep(self, forward_batch, rows, r: int):
-        """``prep`` once per forward, shared by the layers. The cache must not leak between
-        the eager warmup and the graph capture of the same ForwardBatch (the captured graph
-        would then read stale tables that are never recomputed on replay), nor across
-        in-place updates of the batch tensors."""
+    def get_prep(self, forward_batch: ForwardBatch, rows, r: int, cache):
+        """``prep`` once per forward, shared by the layers: returns the ``(key, prep)``
+        cache entry to store (``cache`` is the previous entry or None). The key holds the
+        capture flag so the eager warmup never leaks tables into the graph capture of the
+        same ForwardBatch (the captured graph would read stale tables that are never
+        recomputed on replay), and tensor versions so in-place updates invalidate it."""
         rpi = forward_batch.req_pool_indices
         key = (
             rows.context_lens.shape[0],
             torch.cuda.is_current_stream_capturing(),
             tuple(
                 (t.data_ptr(), t._version)
-                for t in (
-                    rpi,
-                    getattr(forward_batch, "seq_lens", None),
-                    getattr(forward_batch, "positions", None),
-                )
+                for t in (rpi, forward_batch.seq_lens, forward_batch.positions)
                 if t is not None
             ),
         )
-        cache = getattr(forward_batch, "_sdsa_dec_prep", None)
         if cache is None or cache[0] != key:
             cache = (key, self.prep(rpi, rows.context_lens, r))
-            forward_batch._sdsa_dec_prep = cache
-        return cache[1]
+        return cache
 
     def select(self, index_q, index_keys, prep, r: int) -> torch.Tensor:
         """Exact Top-K KV slots of every row: int32 ``[rows, top_k]``, -1 padded."""
@@ -179,34 +192,43 @@ class SdsaDecodeSelect:
         page_table, group_lens, group_req, offsets, context_lens = prep
         rows = index_q.shape[0]
         k = self.top_k
+        batch = rows // r
+        step = self.requests_per_chunk(r)
         scores = torch.empty(
-            rows, self.score_width, dtype=torch.float32, device=index_q.device
-        )
-        indexer_scores(
-            index_q,
-            index_keys,
-            page_table,
-            group_lens,
-            requests=group_req,
-            scores=scores,
+            min(batch, step) * r,
+            self.score_width,
+            dtype=torch.float32,
+            device=index_q.device,
         )
         flat = torch.empty(rows, k, dtype=torch.int32, device=index_q.device)
         ov = self._overflow_buf()
         mod = get_topk_module()
-        for s in range(0, rows, TOPK_CHUNK_ROWS):
-            e = min(rows, s + TOPK_CHUNK_ROWS)
-            mod.fast_topk_clusters_exact_ragged_transform(
-                scores[s:e],
-                flat[s:e],
-                context_lens[s:e],
-                offsets[s:e],
-                None,
-                ov[: e - s],
-                k,
-                self.num_cached,
-                NUM_CLUSTERS,
-                False,
+        for b0 in range(0, batch, step):
+            b1 = min(batch, b0 + step)
+            s0, s1 = b0 * r, b1 * r
+            sc = scores[: s1 - s0]
+            indexer_scores(
+                index_q[s0:s1],
+                index_keys,
+                page_table[b0:b1],
+                group_lens[b0:b1],
+                requests=group_req[: b1 - b0],
+                scores=sc,
             )
+            for s in range(s0, s1, TOPK_CHUNK_ROWS):
+                e = min(s1, s + TOPK_CHUNK_ROWS)
+                mod.fast_topk_clusters_exact_ragged_transform(
+                    sc[s - s0 : e - s0],
+                    flat[s:e],
+                    context_lens[s:e],
+                    offsets[s:e],
+                    None,
+                    ov[: e - s],
+                    k,
+                    self.num_cached,
+                    NUM_CLUSTERS,
+                    False,
+                )
         out = torch.empty_like(flat)
         n = flat.numel()
         _map_slots_kernel[(triton.cdiv(n, 1024),)](
