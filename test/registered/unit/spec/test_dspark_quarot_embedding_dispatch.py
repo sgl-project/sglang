@@ -6,10 +6,11 @@ it does not execute draft attention, graph replay, or acceptance.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
+from transformers import Qwen3Config
 
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -32,6 +33,21 @@ class _CaptureLayer(nn.Module):
     def forward(self, positions, hidden_states, forward_batch, residual, output_conv):
         self.hidden_states = hidden_states.detach().clone()
         raise _ForwardBoundaryReached
+
+
+def _dspark_model():
+    config = Qwen3Config(
+        hidden_size=4,
+        num_hidden_layers=1,
+        vocab_size=8,
+        markov_rank=2,
+        markov_head_type="vanilla",
+        dflash_config={"target_layer_ids": [0]},
+    )
+    with patch.object(DSparkDraftModel, "decoder_layer_cls") as layer_cls:
+        layer_cls.return_value = nn.Module()
+        layer_cls.return_value.self_attn = nn.Identity()
+        return DSparkDraftModel(config)
 
 
 class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
@@ -88,13 +104,11 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
             ):
                 # Use the production embedding and forward methods, stopping at
                 # the first layer instead of executing attention or graph replay.
-                model = DSparkDraftModel.__new__(DSparkDraftModel)
-                nn.Module.__init__(model)
+                model = _dspark_model()
                 model.embed_tokens = nn.Embedding(8, 4)
                 with torch.no_grad():
                     model.embed_tokens.weight.copy_(torch.arange(32).reshape(8, 4))
                 model._glm_dspark_quarot_config = object()
-                model.draft_config = SimpleNamespace(is_mla=False)
                 capture = _CaptureLayer()
                 model.layers = nn.ModuleList([capture])
                 forwarded = []
@@ -166,6 +180,21 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                 torch.testing.assert_close(
                     capture.hidden_states, expected, rtol=0, atol=0
                 )
+
+    def test_configure_embed_dtype_selects_cast_on_mismatch(self):
+        m = _dspark_model()
+        cap = _CaptureLayer()
+        cap.input_layernorm = nn.LayerNorm(4, dtype=torch.bfloat16)
+        m.layers = nn.ModuleList([cap])
+        lm = nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        emb = lambda dt: nn.Embedding(4, 4, dtype=dt)
+        m.attach_shared_modules(embed_tokens=emb(torch.bfloat16), lm_head=lm)
+        self.assertIsNone(m._embed_cast_dtype)
+        m.attach_shared_modules(embed_tokens=emb(torch.float32), lm_head=lm)
+        self.assertEqual(m._embed_cast_dtype, torch.bfloat16)
+        with self.assertRaises(_ForwardBoundaryReached):
+            DFlashDraftModel.forward(m, torch.tensor([0]), None, None)
+        self.assertEqual(cap.hidden_states.dtype, torch.bfloat16)
 
 
 if __name__ == "__main__":

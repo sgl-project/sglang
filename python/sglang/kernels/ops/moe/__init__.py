@@ -32,6 +32,33 @@ del _ep_op
 
 register_kernel(
     KernelSpec(
+        op="moe.moe_finalize_gate_add",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.moe_finalize_gate_add:moe_finalize_gate_add",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.pack_shared_routed",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ergo:pack_shared_routed",
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.expert_rmsnorm_weighted_sum_indexed",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ep_moe_kernels:expert_rmsnorm_weighted_sum_indexed",
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="moe.shared_expert_gate",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.shared_expert_gate:shared_expert_gate",
@@ -73,6 +100,14 @@ register_kernel(
         op="moe.moe_align_block_size",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.moe_align:moe_align_block_size",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.moe_align_single_cta",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.moe_align:moe_align_single_cta",
         capabilities=CUDA_ONLY,
     )
 )
@@ -230,9 +265,7 @@ for _mod, _fn in _PHASE25_TRITON_KERNELS:
     )
 del _mod, _fn
 
-# Single-CTA align for tiny batches: covers the corner the AOT/JIT
-# moe_align_block_size small-batch path leaves out (num_experts > 64), and is
-# selected by the moe_runner call site on numel <= SMALL_NUMEL_LIMIT.
+# Pairwise align for tiny routing tensors with many expert buckets.
 register_kernel(
     KernelSpec(
         op="moe.moe_align_small_numel",
@@ -328,6 +361,14 @@ register_kernel(
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.dsv4:mega_moe_pre_dispatch",
         capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.megamoe_route_stage_nvfp4",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.megamoe_route_stage:route_and_stage_nvfp4",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
     )
 )
 register_kernel(
