@@ -251,12 +251,58 @@ def test_worker_does_not_log_request_content(caplog, action, level):
     req.image_path = "private-image"
     with caplog.at_level(level, logger=sb.logger.name):
         req.log(
-            SimpleNamespace(pipeline_config=SimpleNamespace(embedded_cfg_scale=None))
+            SimpleNamespace(
+                pipeline_config=SimpleNamespace(embedded_cfg_scale=None),
+                log_requests=False,
+            )
         )
     text = caplog.text + repr(req) + str(req)
     assert "private-" not in text and "7251382" not in text
     if not action or level == logging.DEBUG:
         assert "steps" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "level,fmt,target,expect_seed,expect_prompt",
+    [
+        (0, "text", None, False, False),
+        (1, "text", None, True, False),
+        (2, "text", None, True, True),
+        (3, "text", ["stdout"], True, True),
+        (2, "text", ["private-dir"], False, False),
+        (2, "json", None, False, False),
+    ],
+)
+def test_worker_sampling_summary(
+    caplog, level, fmt, target, expect_seed, expect_prompt
+):
+    from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+    from sglang.multimodal_gen.runtime.pipelines_core import schedule_batch as sb
+
+    req = sb.Req(
+        sampling_params=SamplingParams(
+            prompt="start-" + "x" * 1100 + "middle-marker" + "y" * 1100 + "-end",
+            negative_prompt="negative-marker",
+            seed=7251382,
+        )
+    )
+    with caplog.at_level(logging.INFO, logger=sb.logger.name):
+        req.log(
+            SimpleNamespace(
+                pipeline_config=SimpleNamespace(embedded_cfg_scale=None),
+                log_requests=True,
+                log_requests_level=level,
+                log_requests_format=fmt,
+                log_requests_target=target,
+            )
+        )
+    (summary,) = [
+        r.getMessage() for r in caplog.records if "Sampling params:" in r.getMessage()
+    ]
+    assert ("seed: 7251382" in summary) == expect_seed
+    for marker in ("start-", "-end", "negative-marker"):
+        assert (marker in summary) == expect_prompt
+    assert ("middle-marker" in summary) == (expect_prompt and level == 3)
 
 
 def test_object_upload_metadata_and_logs(caplog):
