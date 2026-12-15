@@ -490,6 +490,101 @@ def test_the_default_launch_resolves_the_schnell_recipe(tmp_path, monkeypatch) -
         assert snapshot_cls.__name__ == "FluxSchnellSamplingParams"
 
 
+def _launch_flux(argv: list[str]):
+    """The serve CLI's own resolution: ServerArgs from argv, then the request defaults."""
+    import argparse
+
+    from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+    from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
+        add_resolved_pipeline_config_cli_args,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+        resolve_sampling_params_cls,
+    )
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    add_resolved_pipeline_config_cli_args(parser, argv=argv)
+    parsed, unknown = parser.parse_known_args(argv)
+    # The suite runs on a CPU torch build on a machine whose NVML still sees a GPU,
+    # so the launch is pinned to the CPU platform, as on a CPU-only host.
+    with ExitStack() as cpu_platform:
+        for name in ("is_cpu", "is_cuda", "is_mps", "is_rocm"):
+            cpu_platform.enter_context(
+                patch(
+                    f"sglang.multimodal_gen.runtime.platforms.current_platform.{name}",
+                    return_value=name == "is_cpu",
+                )
+            )
+        args = ServerArgs.from_cli_args(
+            parsed, unknown, default_args={"warmup_mode": "server"}, argv=argv
+        )
+        sampling_cls = resolve_sampling_params_cls(args)
+        request = SamplingParams.from_user_sampling_params_args(args.model_path, args)
+    return sampling_cls, request
+
+
+@pytest.mark.usefixtures("flux_resolution")
+@pytest.mark.parametrize(
+    "base_repo, base_embeds, override_embeds, expected",
+    [
+        (SCHNELL_REPOS[0], False, None, ("FluxSchnellSamplingParams", 4, 0.0)),
+        ("black-forest-labs/FLUX.1-dev", True, None, ("FluxSamplingParams", 50, 3.5)),
+        (SCHNELL_REPOS[0], False, True, ("FluxSamplingParams", 50, 3.5)),
+        (
+            "black-forest-labs/FLUX.1-dev",
+            True,
+            False,
+            ("FluxSchnellSamplingParams", 4, 0.0),
+        ),
+    ],
+)
+def test_a_transformer_override_decides_the_recipe(
+    tmp_path, base_repo, base_embeds, override_embeds, expected
+) -> None:
+    """A local --component-paths.transformer directory replaces the transformer the loader
+    reads, so its own guidance_embeds, not the base checkpoint's name, sets the default
+    recipe."""
+    base = _flux_checkpoint(tmp_path / "base", base_repo, guidance_embeds=base_embeds)
+    argv = ["--model-path", base]
+    if override_embeds is not None:
+        override = tmp_path / "override" / "transformer"
+        override.mkdir(parents=True)
+        (override / "config.json").write_text(
+            json.dumps({"guidance_embeds": override_embeds})
+        )
+        argv.append(f"--component-paths.transformer={override}")
+    sampling_cls, request = _launch_flux(argv)
+    assert (
+        sampling_cls.__name__,
+        type(request).__name__,
+        request.num_inference_steps,
+        request.guidance_scale,
+    ) == (expected[0], expected[0], expected[1], expected[2])
+
+
+@pytest.mark.usefixtures("flux_resolution")
+@pytest.mark.parametrize(
+    "override",
+    ["black-forest-labs/FLUX.1-dev/transformer", "black-forest-labs/FLUX.1-dev"],
+)
+def test_a_hub_id_transformer_override_keeps_the_bases_recipe(
+    tmp_path, override
+) -> None:
+    """An override given as a Hub id has no local config to read, so the base checkpoint's
+    own rule decides, as before the override existed."""
+    base = _flux_checkpoint(tmp_path / "base", SCHNELL_REPOS[0], guidance_embeds=False)
+    sampling_cls, request = _launch_flux(
+        ["--model-path", base, f"--component-paths.transformer={override}"]
+    )
+    assert (
+        sampling_cls.__name__,
+        request.num_inference_steps,
+        request.guidance_scale,
+    ) == ("FluxSchnellSamplingParams", 4, 0.0)
+
+
 def _local_repo_dir(tmp_path, spelling: str, index: dict | None) -> str:
     """A directory on disk whose name is the repo id; ``index`` None makes it an LLM checkpoint."""
     path = tmp_path / spelling
