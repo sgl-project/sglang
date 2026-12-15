@@ -413,6 +413,11 @@ class InklingConvStateShape:
     # Conv tuples read (K-1, dim) — the overlapping dedup view would alias
     # along the dim axis, so the dedup conv-intermediate layout must stay off.
     disable_conv_window_dedup: bool = True
+    # Inkling's 6-stream conv tensors already use [layers, pool+1, K-1, dim]
+    # and handle speculative tracking externally, so NPU MambaPool must skip
+    # _init_npu_conv_state (unlike KDA / KimiLinearStateShape, which relies on
+    # _init_npu_conv_state to extend the conv window by draft_tokens - 1).
+    skip_npu_conv_state_init: bool = True
 
 
 @dataclass(kw_only=True, frozen=True)

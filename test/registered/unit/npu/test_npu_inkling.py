@@ -516,3 +516,24 @@ def test_inkling_npu_config_overrides():
     assert ov["decode_attention_backend"] == "triton"
     assert ov["mamba_radix_cache_strategy"] == "extra_buffer"
     assert ov["uses_mamba_radix_cache"] is True
+
+    # Ensure only Inkling skips _init_npu_conv_state; KDA shapes (which also set
+    # disable_conv_window_dedup=True) must stay on _init_npu_conv_state so NPU
+    # speculative draft-token conv window extension is preserved.
+    from sglang.srt.configs.inkling import InklingConvStateShape
+    from sglang.srt.configs.mamba_utils import KimiLinearStateShape
+
+    inkling_shape = InklingConvStateShape(
+        conv=[(3, 768)] * 6,
+        temporal=(0, 0, 0),
+    )
+    kda_shape = KimiLinearStateShape.create(
+        tp_world_size=1,
+        num_heads=4,
+        head_dim=64,
+        conv_kernel_size=4,
+    )
+    assert inkling_shape.disable_conv_window_dedup is True
+    assert getattr(inkling_shape, "skip_npu_conv_state_init", False) is True
+    assert kda_shape.disable_conv_window_dedup is True
+    assert getattr(kda_shape, "skip_npu_conv_state_init", False) is False
