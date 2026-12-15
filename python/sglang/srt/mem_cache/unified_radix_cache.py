@@ -483,6 +483,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self._pending_restore_backups: list[tuple[object, RetractionBackup]] = []
         # Finish events of retraction backup copies that may still run.
         self._backup_copy_events: list = []
+        # Stream-fenced write-back acks whose D->H copies may still run.
+        self._fenced_write_acks: deque[HiCacheAck] = deque()
         # Owns the storage backend lifecycle; built by init_hicache.
         self._storage_attachment: Optional[StorageAttachment] = None
         self.linker: Optional[UnifiedCacheLinkerWrapper] = None
@@ -619,10 +621,11 @@ class UnifiedRadixCache(BasePrefixCache):
         """Full reset: destroy entire tree and all state."""
         # In-flight restores still read their host slots; finish them first.
         self._discard_restore_backups()
-        # Backup copies still write theirs.
+        # Backup and fenced write-back copies still write theirs.
         for event in self._backup_copy_events:
             event.synchronize()
         self._backup_copy_events = []
+        self.wait_fenced_writes()
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -838,11 +841,13 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None:
             self.linker.close()
         if self.host_pool_group is not None:
-            # Restore and backup copies still in flight use the host buffers.
+            # Restore, backup, and fenced write-back copies still in flight use
+            # the host buffers.
             for finish_event, _ in self._pending_restore_backups:
                 finish_event.synchronize()
             for event in self._backup_copy_events:
                 event.synchronize()
+            self.wait_fenced_writes()
             self.host_pool_group.destroy()
 
     @rank_consensus(
