@@ -150,6 +150,8 @@ class DynamicChunkSizer:
             self.req_to_token_pool.row_width,
             self.token_to_kv_pool_allocator.available_size(),
         )
+        # Profile only token IDs the checkpoint accepts (excluding padded IDs).
+        token_upper_bound = min(10000, model_config.token_id_vocab_size)
         step = max(1, max_profile_tokens // 128)
         for i in range(128):
             chunk_size = max_profile_tokens - i * step
@@ -157,7 +159,9 @@ class DynamicChunkSizer:
                 break
             input_ids = array(
                 "q",
-                np.random.randint(0, 10000, size=chunk_size, dtype=np.int64).tobytes(),
+                np.random.randint(
+                    0, token_upper_bound, size=chunk_size, dtype=np.int64
+                ).tobytes(),
             )
             input_ids_list.append(input_ids)
 
