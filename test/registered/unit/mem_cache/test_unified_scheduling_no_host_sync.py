@@ -130,6 +130,8 @@ class _Step:
     def state_slots(self):
         slots = self.allocator.alloc_state_slots(2)
         assert slots is not None
+        # A request's 0-d slot id, as PD preallocation translates it to clear it.
+        self.allocator.state.slots.translate(slots[0])
         self.allocator.mamba_allocator.free(slots)
 
     def clear_state(self):
