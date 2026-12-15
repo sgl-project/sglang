@@ -4243,7 +4243,7 @@ class MooncakeKVSender(CommonKVSender):
         StateType.CORRECTOR_RING,
     }
 
-    def resolve_parked_send(self, chunk: TransferKVChunk, prefix: int) -> None:
+    def prepare_suffix(self, chunk: TransferKVChunk, prefix: int) -> None:
         """Slice before CP/shard filtering. Destination offsets start at zero."""
         args = self.kv_mgr.kv_args
         if not 0 <= prefix <= chunk.num_kv_tokens or prefix % args.page_size:

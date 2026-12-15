@@ -2016,9 +2016,8 @@ class SchedulerDisaggregationPrefillMixin:
         """Prepare the last send now. Only early allocation can have a prefix."""
         if get_disagg().disaggregation_decode_allocation_policy == "early":
             # Keep write-through rows request-owned until release or retry.
-            sender = req.disagg_kv_sender
-            sender.aux_index = req.metadata_buffer_index
-            sender._next_send_resolve_suffix = sender.resolve_parked_send
+            req.disagg_kv_sender.aux_index = req.metadata_buffer_index
+            req.disagg_kv_sender.defer_prefix = True
         else:
             self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
         self.send_kv(req)
