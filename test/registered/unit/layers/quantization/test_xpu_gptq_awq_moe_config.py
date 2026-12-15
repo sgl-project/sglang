@@ -32,9 +32,8 @@ def _moe_method(config_cls, config, prefix=PREFIX, num_experts=None, tensors=Non
     quant_config = config_cls.from_config(config)
     if tensors is not None:
         quant_config.set_checkpoint_tensor_names(tensors)
-    layer = FusedMoE.__new__(FusedMoE)
-    if num_experts is not None:
-        layer.num_experts = num_experts
+    layer = mock.MagicMock(spec=FusedMoE)
+    layer.num_experts = num_experts
     return quant_config.get_quant_method(layer, prefix)
 
 
