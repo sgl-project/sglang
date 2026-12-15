@@ -169,6 +169,28 @@ class TestXpuPrefillCpAttention(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "splits attention heads by the full"):
             check(SimpleNamespace(layer_id=3, tp_k_head_num=4), pool_kv_heads=8)
 
+    def test_model_splitting_heads_by_full_tp_is_refused_at_startup(self):
+        """The backend checks every decoder layer at construction, so the server
+        fails at startup instead of on its first CP prefill."""
+
+        class FakeAttention(torch.nn.Module):
+            def __init__(self, layer_id, kv_heads, cross=False):
+                super().__init__()
+                self.layer_id = layer_id
+                self.tp_k_head_num = kv_heads
+                self.is_cross_attention = cross
+                self.attn_type = xpu_backend.AttentionType.DECODER
+
+        def runner(*layers):
+            return SimpleNamespace(model=torch.nn.ModuleList(layers))
+
+        check = xpu_backend._check_cp_kv_heads_for_model
+        with patch.object(xpu_backend, "RadixAttention", FakeAttention):
+            check(runner(FakeAttention(0, 8), FakeAttention(1, 4, cross=True)), 8)
+            check(SimpleNamespace(model=None), 8)
+            with self.assertRaisesRegex(ValueError, "layer 1 produces 4"):
+                check(runner(FakeAttention(0, 8), FakeAttention(1, 4)), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

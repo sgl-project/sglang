@@ -301,6 +301,21 @@ def _check_cp_kv_heads(layer: RadixAttention, pool_kv_heads: int) -> None:
         )
 
 
+def _check_cp_kv_heads_for_model(model_runner: ModelRunner, pool_kv_heads: int) -> None:
+    """Run _check_cp_kv_heads over every decoder layer, so a model that cannot
+    run prefill CP fails at startup instead of on its first CP prefill."""
+    model = getattr(model_runner, "model", None)
+    if not isinstance(model, torch.nn.Module):
+        return
+    for m in model.modules():
+        if (
+            isinstance(m, RadixAttention)
+            and not m.is_cross_attention
+            and m.attn_type == AttentionType.DECODER
+        ):
+            _check_cp_kv_heads(m, pool_kv_heads)
+
+
 class XPUAttentionBackend(AttentionBackend):
     """XPU FlashAttention backend, currently based on FlashAttentionBackend, will be refactored later.
 
@@ -358,6 +373,8 @@ class XPUAttentionBackend(AttentionBackend):
         self.kv_cache_dtype_str = model_runner.kv_cache_dtype_str
         self.page_size = model_runner.page_size
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
+        if self._cp_pool_kv_heads is not None and not self.use_mla:
+            _check_cp_kv_heads_for_model(model_runner, self._cp_pool_kv_heads)
         self._decode_layer_shapes = _decode_layer_shapes(model_runner)
         self.skip_prefill = skip_prefill
         self.is_hybrid_swa = model_runner.is_hybrid_swa
