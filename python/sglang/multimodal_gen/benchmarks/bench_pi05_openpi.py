@@ -651,6 +651,9 @@ def create_sglang_python_pipeline(
     *,
     pipeline_config_path: str | None,
 ):
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        maybe_init_distributed_environment_and_model_parallel,
+    )
     from sglang.multimodal_gen.runtime.pipelines.pi05 import Pi05Pipeline
     from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import (
         SyncExecutor,
@@ -659,6 +662,8 @@ def create_sglang_python_pipeline(
         ServerArgs,
         set_global_server_args,
     )
+    from sglang.srt.runtime_context import get_context, publish
+    from sglang.srt.server_args import ServerArgs as SrtServerArgs
 
     kwargs: dict[str, Any] = {
         "model_path": model_path,
@@ -669,6 +674,22 @@ def create_sglang_python_pipeline(
         kwargs["pipeline_config_path"] = pipeline_config_path
     server_args = ServerArgs.from_kwargs(**kwargs)
     set_global_server_args(server_args)
+    maybe_init_distributed_environment_and_model_parallel(
+        tp_size=server_args.tp_size,
+        sp_size=server_args.sp_degree,
+        cfg_degree=server_args.cfg_parallel_degree or 1,
+        ulysses_degree=server_args.ulysses_degree,
+        ring_degree=server_args.ring_degree,
+        dp_size=server_args.dp_size,
+        distributed_init_method=None,
+        dist_timeout=server_args.dist_timeout,
+        pp_size=server_args.pp_size,
+    )
+    if not get_context().is_config_namespace_published("parallel"):
+        publish(
+            SrtServerArgs(model_path="dummy", tp_size=server_args.tp_size),
+            role="diffusion_gpu_worker",
+        )
     pipeline = Pi05Pipeline(
         model_path,
         server_args,
