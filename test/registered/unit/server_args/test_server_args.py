@@ -2881,6 +2881,12 @@ class TestMooncakeA2aArgs(CustomTestCase):
         self.assertEqual(resolution_result(server_args, "ep_size"), 4)
         for kwargs in (
             {"attn_dp_size": 2},
+            {
+                "attn_dp_size": 4,
+                "cuda_graph_config": CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL)
+                ),
+            },
             {"enable_two_batch_overlap": True},
             {"enable_single_batch_overlap": True},
             {"nnodes": 2},

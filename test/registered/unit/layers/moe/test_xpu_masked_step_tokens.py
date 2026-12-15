@@ -33,7 +33,7 @@ class TestXpuMaskedStepTokens(CustomTestCase):
         # The local count is 0, but the peers' tokens still reach this rank.
         self.assertEqual(_step(0, [0, 7, 0, 3]), 10)
 
-    def test_uneven_dp_ranks_never_undercount(self):
+    def test_uneven_dp_ranks_count_every_rank(self):
         global_num_tokens = [1, 9, 4, 2]
         for local in global_num_tokens:
             with self.subTest(local=local):

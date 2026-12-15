@@ -180,6 +180,10 @@ class DeepEPMoE(FusedMoE):
             self.xpu_masked_activation = _xpu_masked_activation(
                 self.moe_runner_config.activation, self.moe_runner_config.is_gated
             )
+            self.xpu_dp_attention = is_dp_attention_enabled()
+            self.xpu_attn_dp_size = (
+                deployment_attn_dp_size() if self.xpu_dp_attention else 1
+            )
         elif (
             self.deepep_mode.enable_low_latency()
             and not _is_npu
@@ -309,15 +313,14 @@ class DeepEPMoE(FusedMoE):
     ) -> torch.Tensor:
         hidden_states, _, topk_ids, _, masked_m, _ = dispatch_output
         if self.xpu_grouped_activation_type is not None:
-            dp_attention = is_dp_attention_enabled()
             num_step_tokens = _xpu_masked_step_tokens(
                 num_local_tokens=topk_ids.shape[0],
                 ep_size=self.moe_ep_size,
                 capacity=hidden_states.shape[1],
                 dp_global_num_tokens=(
-                    get_dp_global_num_tokens() if dp_attention else None
+                    get_dp_global_num_tokens() if self.xpu_dp_attention else None
                 ),
-                attn_dp_size=deployment_attn_dp_size() if dp_attention else 1,
+                attn_dp_size=self.xpu_attn_dp_size,
             )
             if num_step_tokens == 0:
                 return hidden_states
@@ -409,10 +412,11 @@ def _xpu_masked_step_tokens(
     dp_global_num_tokens: Optional[List[int]],
     attn_dp_size: int,
 ) -> int:
-    """Upper bound on the tokens all EP ranks dispatched this step.
+    """Tokens all EP ranks dispatched this step, sizing the grouped-GEMM view.
 
-    A grouped-GEMM view shorter than the rows a rank received computes them
-    wrong, and an empty one faults, so this must never undercount."""
+    The kernel's grid is persistent, so the view length only picks the tile and a
+    short view still covers every received row; only an empty view faults (null
+    data_ptr()). When the step total is unknown, capacity picks the worst-case tile."""
     if dp_global_num_tokens is None:
         # Batches are padded to the attention TP size,
         # so every EP rank dispatches as many tokens as this one.
