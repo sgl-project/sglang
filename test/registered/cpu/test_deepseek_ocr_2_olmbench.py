@@ -66,6 +66,8 @@ class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
             cls.base_url,
             timeout=CPU_LAUNCH_TIMEOUT,
             other_args=list(CPU_BASE_ARGS),
+            # bench_sglang renders PDFs synchronously, leaving pooled connections idle past the 5s default.
+            env={"SGLANG_TIMEOUT_KEEP_ALIVE": "600"},
             return_stdout_stderr=(cls.server_log, cls.server_log),
         )
 
