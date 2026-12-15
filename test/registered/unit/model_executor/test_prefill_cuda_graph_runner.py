@@ -145,6 +145,12 @@ def _load_batch_runner(backend):
     return runner
 
 
+def _breakable_load_batch_runner():
+    return _load_batch_runner(
+        BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend)
+    )
+
+
 def _three_token_extend(runner, **fields):
     """Three tokens of one request behind a 5-token prefix, bound to the
     runner's ids."""
@@ -384,9 +390,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
     def test_breakable_static_batch_carries_the_input_logprob_request(self):
         """A Breakable replay runs the logits processor on the static batch,
         which must ask it for what the raw batch asks."""
-        runner = _load_batch_runner(
-            BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend)
-        )
+        runner = _breakable_load_batch_runner()
         selectors = [object()]
         forward_batch = _three_token_extend(
             runner,
@@ -774,23 +778,17 @@ class TestFa4PrefillMhaCompanionOnCuda(CustomTestCase):
     the companion's no-prefix state."""
 
     def _runner(self, fa4_prefill_lacks_qv):
-        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner = _load_batch_runner(SimpleNamespace())
         runner._capture_req_slots = 4
         runner.enable_lora = False
         runner.capture_hidden_mode = CaptureHiddenMode.NULL
         runner.max_num_tokens = 32
-        runner.capture_num_tokens = [4]
-        runner.max_context_size = None
-        runner.max_seq_len = None
-        runner.backend = SimpleNamespace()
         runner.prefill_backend_name = Backend.BREAKABLE
-        runner._is_full_backend = False
         runner._fa4_prefill = True
         runner._qwen_bcg_hc_sidechannel = False
         runner._qwen_bcg_mtp_draft = False
         runner.has_mha_companion_layers = True
         runner._fa4_prefill_lacks_qv = fa4_prefill_lacks_qv
-        runner._capture_chunked_prefix = False
         runner.dllm_attention = None
         # Not DSA: the prefix decision is the FA4 one under test.
         attn_backend = SimpleNamespace()
@@ -835,9 +833,7 @@ class TestFa4PrefillMhaCompanionOnCuda(CustomTestCase):
         the absorbed-MLA (qv) branch that SM90 fa4 lacks."""
         for lacks_qv in (True, False):
             with self.subTest(fa4_prefill_lacks_qv=lacks_qv):
-                runner = _load_batch_runner(
-                    BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend)
-                )
+                runner = _breakable_load_batch_runner()
                 runner.has_mha_companion_layers = True
                 runner._fa4_prefill_lacks_qv = lacks_qv
                 forward_batch = _three_token_extend(runner)
