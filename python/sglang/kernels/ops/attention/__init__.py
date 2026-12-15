@@ -894,8 +894,8 @@ for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
     )
 del _name
 
-# Inkling2's gated decode on gfx950: the Triton backend dispatches it from 16 requests
-# on global layers and 64 on window layers (an end-to-end sweep).
+# Inkling2's gated decode on gfx950: the Triton backend dispatches it at every decode
+# batch on global and window layers (a serving A/B).
 register_kernel(
     KernelSpec(
         op="attention.inkling2_split_decode_attention",

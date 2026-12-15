@@ -28,10 +28,10 @@ def _min_bs(**overrides):
 
 
 def test_split_decode_thresholds():
-    """Global layers from 16 requests, window layers from 64 (the gfx950 sweep), and
-    never where the kernel was not tuned or cannot read the cache."""
-    assert _min_bs() == (16, 64)
-    assert _min_bs(kv_cache_dtype=torch.float16) == (16, 64)
+    """Every batch on global and window layers (the gfx950 serving A/B), and never
+    where the kernel was not tuned or cannot read the cache."""
+    assert _min_bs() == (1, 1)
+    assert _min_bs(kv_cache_dtype=torch.float16) == (1, 1)
     assert _min_bs(is_inkling2=False) is None
     assert _min_bs(is_gfx95=False) is None
     assert _min_bs(deterministic=True) is None

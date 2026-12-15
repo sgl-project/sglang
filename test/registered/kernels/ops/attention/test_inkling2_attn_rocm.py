@@ -665,8 +665,8 @@ def test_split_decode_matches_reference(kv_lens, num_splits):
 @pytest.mark.parametrize("heads, kv_heads", [(16, 4), (64, 8)])
 @pytest.mark.parametrize("batch", [16, 17])
 def test_split_decode_gqa_groups(heads, kv_heads, batch):
-    """Several KV heads (query groups of 4 and 8), at and past the 16-request
-    threshold, with key counts mixing short window-style lists and long ones."""
+    """Several KV heads (query groups of 4 and 8) at 16 and 17 requests, with key
+    counts mixing short window-style lists and long ones."""
     kv_lens = [(5, 64, 300, 1500)[i % 4] for i in range(batch)]
     args = _split_decode_problem(kv_lens, seed=batch, heads=heads, kv_heads=kv_heads)
     ref = _split_decode_reference(*args)

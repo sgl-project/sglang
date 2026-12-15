@@ -25,9 +25,10 @@ from sglang.srt.utils import is_gfx95_supported
 _DECODE_SPLIT_MIN_TOKENS = 32
 _DECODE_SPLIT_MAX = 128
 # Requests from which Inkling2's gated decode takes the split-KV kernel, as (global
-# layers, window layers): the crossovers of an MI350X sweep of the serving decode path.
-# Per-call timing favours the kernel at every batch; lowering them needs a serving A/B.
-_SPLIT_DECODE_MIN_BS = (16, 64)
+# layers, window layers): every batch. Per-call timing on MI350X favours the kernel
+# at every batch (window layers at 1 request: a tie), and a serving A/B on MI355X
+# from 4 to 64 requests gained or stayed within noise.
+_SPLIT_DECODE_MIN_BS = (1, 1)
 
 
 def split_decode_min_bs(
@@ -369,8 +370,8 @@ def takes_split_decode(
 ):
     """Whether forward_decode takes forward_split_decode: Inkling2 decode (one query
     per request, relative bias, gate + sink epilogue) from split_decode_min_bs up.
-    decode_attention_fwd stays for smaller batches (_SPLIT_DECODE_MIN_BS), for logits
-    soft-capping, attention sinks without the gate, LSE outputs and scaled KV."""
+    decode_attention_fwd stays for batches below it, for logits soft-capping,
+    attention sinks without the gate, LSE outputs and scaled KV."""
     if backend.split_decode_min_bs is None:
         return False
     is_window = layer.sliding_window_size is not None and layer.sliding_window_size > -1
