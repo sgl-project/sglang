@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 _FP8_DTYPE = torch.float8_e4m3fn
 _FP8_MAX = 448.0
 _NVFP4_MAX = float(torch.finfo(torch.float8_e4m3fn).max) * 6.0
+# Rows per chunk when quantizing the draft lm_head: the extra memory stays near the
+# quantized size instead of several full-precision copies of the head.
+_FP8_QUANT_CHUNK_ROWS = 8192
 
 _ONLINE_WEIGHT_UPDATE_ERROR = (
     "Online weight updates are not supported with "
@@ -75,6 +78,31 @@ def fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     scale = amax / _FP8_MAX
     x_fp8 = (x.to(torch.float32) / scale).clamp_(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE)
     return x_fp8, scale
+
+
+def _fp8_quant_rows_padded(w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``fp8_quant_per_row`` of ``w`` zero-padded to a multiple of 16 rows, written
+    chunk by chunk into preallocated outputs."""
+    n, k = w.shape
+    pad = -n % 16
+    w_fp8 = torch.empty(n + pad, k, dtype=_FP8_DTYPE, device=w.device)
+    w_scale = torch.empty(n + pad, 1, dtype=torch.float32, device=w.device)
+    for start in range(0, n, _FP8_QUANT_CHUNK_ROWS):
+        end = min(start + _FP8_QUANT_CHUNK_ROWS, n)
+        w_fp8[start:end], w_scale[start:end] = fp8_quant_per_row(w[start:end])
+    if pad:
+        w_fp8[n:], w_scale[n:] = fp8_quant_per_row(w.new_zeros(pad, k))
+    return w_fp8, w_scale
+
+
+def _abs_amax_chunked(w: torch.Tensor) -> torch.Tensor:
+    """``w.abs().amax()`` without a full-size ``abs`` copy."""
+    amax = w[:_FP8_QUANT_CHUNK_ROWS].abs().amax()
+    for start in range(_FP8_QUANT_CHUNK_ROWS, int(w.shape[0]), _FP8_QUANT_CHUNK_ROWS):
+        amax = torch.maximum(
+            amax, w[start : start + _FP8_QUANT_CHUNK_ROWS].abs().amax()
+        )
+    return amax
 
 
 def fp8_per_row_scaled_mm(
@@ -156,9 +184,7 @@ def prepare_dflash_draft_lm_head(
         # torch._scaled_mm needs both dims of mat2 (w_fp8.t()) divisible by 16: pad
         # the rows with zeros, as Marlin pads N, and project_dflash_draft_lm_head
         # slices the logits back to num_org.
-        w_fp8, w_scale = fp8_quant_per_row(
-            torch.nn.functional.pad(w, (0, 0, 0, -n % 16))
-        )
+        w_fp8, w_scale = _fp8_quant_rows_padded(w)
         cache = DFlashDraftLmHeadCache(
             mode="fp8",
             num_org=n,
@@ -176,7 +202,7 @@ def prepare_dflash_draft_lm_head(
         prepare_nvfp4_layer_for_marlin,
     )
 
-    w_amax = w.abs().amax().float().clamp(min=1e-6)
+    w_amax = _abs_amax_chunked(w).float().clamp(min=1e-6)
     w_global_scale = (w_amax / _NVFP4_MAX).reshape(1)
     w_global_scale_inv = (_NVFP4_MAX / w_amax).reshape(1)
     w_q, w_sf = nvfp4_quantize(w, w_global_scale_inv, sfLayout=SfLayout.layout_linear)

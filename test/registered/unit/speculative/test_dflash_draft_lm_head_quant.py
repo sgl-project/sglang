@@ -271,6 +271,34 @@ def test_prepare_fp8_pads_unaligned_num_org_and_project_slices_it_back():
     assert torch.equal(out, full[:, :num_org])
 
 
+def test_chunked_quantization_matches_one_shot():
+    # Chunking bounds the scratch memory; the results must stay byte-identical.
+    torch.manual_seed(0)
+    w = torch.randn(4100, 64, dtype=torch.bfloat16)
+    ref_fp8, ref_scale = quant.fp8_quant_per_row(
+        torch.nn.functional.pad(w, (0, 0, 0, -4100 % 16))
+    )
+    with mock.patch.object(quant, "_FP8_QUANT_CHUNK_ROWS", 7):
+        w_fp8, w_scale = quant._fp8_quant_rows_padded(w)
+        amax = quant._abs_amax_chunked(w)
+    assert w_fp8.shape == (4112, 64) and w_scale.shape == (4112, 1)
+    assert torch.equal(w_fp8.view(torch.uint8), ref_fp8.view(torch.uint8))
+    assert torch.equal(w_scale, ref_scale)
+    assert amax.dtype == w.dtype and torch.equal(amax, w.abs().amax())
+    # A negative global amax in the first looped chunk, then in the last partial one.
+    for row in (7, 4099):
+        spiked = w.clone()
+        spiked[row, 5] = -40.0
+        with mock.patch.object(quant, "_FP8_QUANT_CHUNK_ROWS", 7):
+            assert torch.equal(quant._abs_amax_chunked(spiked), spiked.abs().amax())
+
+    aligned = w[:4096]
+    one_shot = quant.fp8_quant_per_row(aligned)
+    chunked = quant._fp8_quant_rows_padded(aligned)
+    assert torch.equal(chunked[0].view(torch.uint8), one_shot[0].view(torch.uint8))
+    assert torch.equal(chunked[1], one_shot[1])
+
+
 def test_prepare_fp8_skips_non_bf16_heads_on_rocm():
     from sglang.srt.model_executor.model_runner_components.weight_updater import (
         _unsupported_derived_weight_cache_error,
