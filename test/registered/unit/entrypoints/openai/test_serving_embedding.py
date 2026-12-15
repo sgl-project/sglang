@@ -224,6 +224,30 @@ class ServingEmbeddingTestCase(unittest.TestCase):
         adapted, _ = self.serving_embedding._convert_to_internal_request(request)
         self.assertIsNone(adapted.embed_overrides)
 
+    def test_single_embedding_empty_override_row_means_no_overrides(self):
+        """A single input's empty row [[]] carries zero overrides, not one empty vector.
+
+        None is the only no-override form the tokenizer manager accepts.
+        """
+        for prompt in (
+            [5, 6],
+            "no placeholder",
+            [MultimodalEmbeddingInput(text="no placeholder", image="image")],
+        ):
+            with self.subTest(prompt=prompt):
+                request = EmbeddingRequest(
+                    model="test-model",
+                    input=prompt,
+                    embed_override_token_id=1,
+                    embed_overrides=[[]],
+                )
+                adapted, _ = self.serving_embedding._convert_to_internal_request(
+                    request
+                )
+                adapted.normalize_batch_and_arguments()
+                self.assertTrue(adapted.is_single)
+                self.assertIsNone(adapted.embed_overrides)
+
     def test_single_embedding_input_rejects_multiple_override_rows(self):
         """A single input takes one override row, even when the first row is empty."""
         for overrides in ([[[1.0, 0.0]], [[0.0, 1.0]]], [[], [[1.0, 0.0]]]):

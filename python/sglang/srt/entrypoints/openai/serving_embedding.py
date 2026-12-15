@@ -5,6 +5,7 @@ import struct
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import jinja2
+import torch
 from fastapi import Request
 from fastapi.responses import ORJSONResponse
 
@@ -184,9 +185,15 @@ class OpenAIServingEmbedding(OpenAIServingBase):
 
         # Convert float lists to tensors; position resolution is deferred
         # to the tokenizer manager (after tokenization for text inputs).
-        embed_overrides = convert_embeds_to_tensors(request.embed_overrides)
-        if single_input and embed_overrides:
-            embed_overrides = embed_overrides[0]
+        if single_input and request.embed_overrides:
+            # Select the input's row first: the converter reads [[]] as one empty
+            # vector. The tokenizer manager accepts only None for no overrides.
+            row = request.embed_overrides[0]
+            embed_overrides = (
+                [torch.tensor(vec, dtype=torch.float32) for vec in row] if row else None
+            )
+        else:
+            embed_overrides = convert_embeds_to_tensors(request.embed_overrides)
 
         adapted_request = EmbeddingReqInput(
             **prompt_kwargs,
