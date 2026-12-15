@@ -1442,8 +1442,7 @@ void fused_qk_norm_rope_cpu(
 namespace {
 
 template <typename scalar_t>
-inline void
-reduce_sum(scalar_t* __restrict__ out, const char* const* sources, int64_t offset, int64_t size, int world_size) {
+void reduce_sum(scalar_t* __restrict__ out, const char* const* sources, int64_t offset, int64_t size, int world_size) {
   using bVec = at::vec::Vectorized<scalar_t>;
   constexpr int64_t kVecSize = bVec::size();
   const auto* src = reinterpret_cast<const scalar_t*>(sources[0]) + offset;
@@ -1451,18 +1450,16 @@ reduce_sum(scalar_t* __restrict__ out, const char* const* sources, int64_t offse
   int64_t i = 0;
   for (; i <= size - kVecSize; i += kVecSize) {
     auto [sum0, sum1] = load_float_vec2(src + i);
-    // Match the rank accumulation order of the existing SHM SIMD reduction.
     for (int rank = 1; rank < world_size; ++rank) {
-      const int r = world_size <= 16 ? world_size - rank : rank;
-      auto [x0, x1] = load_float_vec2(reinterpret_cast<const scalar_t*>(sources[r]) + offset + i);
+      auto [x0, x1] = load_float_vec2(reinterpret_cast<const scalar_t*>(sources[rank]) + offset + i);
       sum0 += x0;
       sum1 += x1;
     }
     convert_from_float_ext<scalar_t>(sum0, sum1).store(out + i);
   }
   for (; i < size; ++i) {
-    float sum = 0.f;
-    for (int rank = 0; rank < world_size; ++rank) {
+    float sum = static_cast<float>(src[i]);
+    for (int rank = 1; rank < world_size; ++rank) {
       sum += static_cast<float>(reinterpret_cast<const scalar_t*>(sources[rank])[offset + i]);
     }
     out[i] = static_cast<scalar_t>(sum);

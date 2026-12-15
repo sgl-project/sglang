@@ -374,7 +374,7 @@ class TestGemma4CpuBoundary(CustomTestCase):
             calls.append("all_reduce")
             return value * 2
 
-        def fused_kernel(*, input, residual, **kwargs):
+        def fused_kernel(input, residual, *args, **kwargs):
             calls.append("fused")
             output, updated = pre_norm.forward_native(
                 post_norm.forward_native(input * 2), residual
@@ -386,16 +386,12 @@ class TestGemma4CpuBoundary(CustomTestCase):
         parallel.attn_tp_group.world_size = 2
         parallel.attn_tp_group.local_size = 2
         parallel.attn_tp_group.all_reduce = all_reduce
+        parallel.attn_tp_group.all_reduce_norm_residual_norm = fused_kernel
 
         with (
             fixture.planning(parallel),
             patch.object(gemma4_causal, "get_parallel", return_value=parallel),
             patch.object(gemma4_causal, "is_shm_available", return_value=fused),
-            patch.object(
-                gemma4_causal,
-                "shm_allreduce_gemma_norm",
-                side_effect=fused_kernel,
-            ),
             patch_communicator("attn_tp_all_reduce", all_reduce),
         ):
             attn, ffn, _ = build_stages(
