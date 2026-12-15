@@ -1334,7 +1334,7 @@ jobs:
           echo "=== 5. Detect RDMA Devices for test environment ==="
           if [ -d "/sys/class/infiniband" ]; then
             # RDMA_DEVS=$(ls /sys/class/infiniband | paste -sd "," -)
-            RDMA_DEVS=rdma0
+            RDMA_DEVS=$( [ -e /sys/class/infiniband/rdma0 ] && echo rdma0 || ls /sys/class/infiniband | grep -m1 '^mlx5_' )
             echo "Detected RDMA Devices: $RDMA_DEVS"
             echo "SGLANG_TEST_RDMA_DEVICE=$RDMA_DEVS" >> $GITHUB_ENV
           else
