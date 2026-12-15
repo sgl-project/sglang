@@ -1755,6 +1755,31 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             arch, ServerArgs(model_path="dummy", **invalid), config
                         )
 
+    def test_exaone4_without_sliding_layers_keeps_the_requested_backend(self):
+        """An EXAONE 4.0 checkpoint whose layers are all full attention is not
+        held to the backends that sliding-window layers need."""
+        full_only = {
+            "sliding_window": None,
+            "sliding_window_pattern": None,
+            "layer_types": ["full_attention", "full_attention"],
+        }
+        mixed = dict(full_only, layer_types=["sliding_attention", "full_attention"])
+        with override_platform(is_cuda=True, is_sm100=False, device_sm=90):
+            for config, backend, declares in (
+                (full_only, "flashinfer", False),
+                (full_only, None, False),
+                (mixed, None, True),
+            ):
+                with self.subTest(config=config, backend=backend):
+                    sa = self._construct(
+                        "Exaone4ForCausalLM",
+                        "exaone4",
+                        config_extra=config,
+                        attention_backend=backend,
+                    )
+                    sources = [source for source, _ in sa._resolved_overrides]
+                    self.assertEqual("_exaone_overrides" in sources, declares)
+
 
 class TestDeclarationValidation(CustomTestCase):
     def test_declarations_never_mutate_server_args(self):

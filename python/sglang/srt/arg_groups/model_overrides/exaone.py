@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 @_register_for("Exaone4ForCausalLM", "ExaoneMoEForCausalLM", "ExaoneMoeForCausalLM")
 def _exaone_overrides(server_args: Any, hf_config: Any) -> dict:
     overrides: Dict[str, Any] = {}
-    if hf_config.sliding_window_pattern is not None:
+    if "sliding_attention" in hf_config.layer_types:
         if hf_config.architectures[0] != "Exaone4ForCausalLM":
             logger.warning(
                 f"Disabling hybrid SWA memory for {hf_config.architectures[0]} as it is not yet supported."
