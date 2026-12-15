@@ -36,6 +36,10 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
     run_release_ops,
     stream_then_release,
 )
+from sglang.srt.managers.utils import (
+    complete_mm_embedding_validations,
+    decode_mm_embedding_errors,
+)
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -80,10 +84,7 @@ if TYPE_CHECKING:
         RequestRetirer,
     )
     from sglang.srt.managers.tp_worker import BaseTpWorker
-    from sglang.srt.managers.utils import (
-        EmbeddingBatchResult,
-        GenerationBatchResult,
-    )
+    from sglang.srt.managers.utils import EmbeddingBatchResult, GenerationBatchResult
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
@@ -438,6 +439,12 @@ class SchedulerBatchResultProcessor:
         if self.is_generation:
             if result.copy_done is not None:
                 result.copy_done.synchronize()
+            mm_embedding_error_tensor = result.mm_embedding_errors
+            if mm_embedding_error_tensor is not None:
+                complete_mm_embedding_validations(batch.reqs, mm_embedding_error_tensor)
+            decoded_mm_embedding_errors = decode_mm_embedding_errors(
+                mm_embedding_error_tensor
+            )
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )
@@ -479,8 +486,16 @@ class SchedulerBatchResultProcessor:
 
             # Check finish conditions
             logprob_pt = 0
+            mm_embedding_errors = {
+                req_idx: (expected, actual)
+                for req_idx, expected, actual in decoded_mm_embedding_errors
+            }
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
+                mm_embedding_error = mm_embedding_errors.get(i)
+                deferred_mm_abort = (
+                    mm_embedding_error is not None or req.mm_embedding_abort_pending
+                )
                 is_middle_chunk = req is batch.chunked_req
                 should_commit_output = still_in_batch_rows[i] and not is_middle_chunk
                 # A reason here finishes the request without committing this
@@ -490,6 +505,7 @@ class SchedulerBatchResultProcessor:
                 )
                 if (
                     should_commit_output
+                    and not deferred_mm_abort
                     and discard_finish_reason is None
                     and req.return_sampling_mask
                 ):
@@ -510,10 +526,27 @@ class SchedulerBatchResultProcessor:
                         hidden_state_offset=hidden_state_offset,
                         capture_hidden_mode=prefill_hidden_capture_mode,
                         extend_input_len=extend_input_len_per_req[i],
-                        store=(should_commit_output and discard_finish_reason is None),
+                        store=(
+                            should_commit_output
+                            and not deferred_mm_abort
+                            and discard_finish_reason is None
+                        ),
                     )
 
-                if not still_in_batch_rows[i]:
+                if mm_embedding_error is not None and still_in_batch_rows[i]:
+                    self.abort_request(req, *mm_embedding_error)
+                if req.mm_embedding_abort_pending:
+                    if is_middle_chunk:
+                        req.time_stats.set_last_chunked_prefill_finish_time()
+                    if (
+                        req.inflight_steps <= 1
+                        and req.mm_embedding_validation_count == 0
+                    ):
+                        self._finish_deferred_mm_embedding_abort(req)
+                    else:
+                        still_in_batch_rows[i] = False
+
+                if deferred_mm_abort or not still_in_batch_rows[i]:
                     # Commit nothing; only move the input logprob pointer past
                     # this row.
                     if batch.return_logprob:
@@ -648,6 +681,12 @@ class SchedulerBatchResultProcessor:
         else:  # embedding or reward model
             if result.copy_done is not None:
                 result.copy_done.synchronize()
+            mm_embedding_error_tensor = result.mm_embedding_errors
+            if mm_embedding_error_tensor is not None:
+                complete_mm_embedding_validations(batch.reqs, mm_embedding_error_tensor)
+            decoded_mm_embedding_errors = decode_mm_embedding_errors(
+                mm_embedding_error_tensor
+            )
 
             embeddings = self._convert_embeddings(
                 result=result, batch=batch, still_in_batch_rows=still_in_batch_rows
@@ -661,7 +700,25 @@ class SchedulerBatchResultProcessor:
                     phs = phs.cpu().detach()
 
             # Check finish conditions
+            mm_embedding_errors = {
+                req_idx: (expected, actual)
+                for req_idx, expected, actual in decoded_mm_embedding_errors
+            }
             for i, req in enumerate(batch.reqs):
+                mm_embedding_error = mm_embedding_errors.get(i)
+                if mm_embedding_error is not None and still_in_batch_rows[i]:
+                    self.abort_request(req, *mm_embedding_error)
+                if req.mm_embedding_abort_pending:
+                    if req is batch.chunked_req:
+                        req.time_stats.set_last_chunked_prefill_finish_time()
+                    if (
+                        req.inflight_steps <= 1
+                        and req.mm_embedding_validation_count == 0
+                    ):
+                        self._finish_deferred_mm_embedding_abort(req)
+                    else:
+                        still_in_batch_rows[i] = False
+                    continue
                 if not still_in_batch_rows[i]:
                     continue
 
@@ -725,6 +782,20 @@ class SchedulerBatchResultProcessor:
                 can_run_cuda_graph=can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+
+    def _finish_deferred_mm_embedding_abort(self, req: Req) -> None:
+        if not req.mm_embedding_abort_pending:
+            return
+        self.beam_coordinator.abort_group_preserving_finish_reason(req)
+        if not req.finished():
+            req.update_finish_state()
+        if isinstance(self.draft_worker, BaseSpecWorker):
+            self.draft_worker.note_request_finished(
+                rid=req.rid,
+                natural_stop=False,
+            )
+        self._release_uncommitted_abort(req)
+        req.mm_embedding_abort_pending = False
 
     def _convert_embeddings(
         self,
@@ -854,7 +925,7 @@ class SchedulerBatchResultProcessor:
         if not envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.get():
             return
 
-        if not getattr(result, "skipped_output_comm", False):
+        if not result.skipped_output_comm:
             if batch.forward_mode.is_extend() and not batch.forward_mode.is_prebuilt():
                 has_consumed_output = any(
                     req is not batch.chunked_req
@@ -1781,7 +1852,8 @@ class SchedulerBatchResultProcessor:
     ) -> None:
         """Release a request whose step committed no output."""
         if req.multimodal_inputs is not None and req.session is None:
-            req.multimodal_inputs.release_features()
+            req.get_mm_token_counts()
+            req.release_mm_inputs_on_abort()
         release = partial(self._release_finished_req, req, cache=False)
         if release_ops is None:
             release()
