@@ -816,6 +816,9 @@ def _k44_prefill(lens, targets, src_host, cp_split, kw) -> Optional[tuple]:
     # The kernels are built for the one-GPU head layout (16 q/k heads, 48 v heads of 128).
     if kw["q"].shape[1:] != (k44.HQ, k44.D) or kw["v"].shape[1:] != (k44.HV, k44.D):
         return None
+    # The K44 kernels keep an fp16 SSM state; a bf16 state (--mamba-ssm-dtype bfloat16) takes the production call.
+    if kw["initial_state"].dtype != torch.float16:
+        return None
     lens = tuple(int(n) for n in lens)
     if cp_split is not None and cp_split.modeled_split_us:
         prod_us = cp_split.modeled_split_us
