@@ -2072,7 +2072,7 @@ def test_late_instruction_after_tool_result_keeps_the_dsv32_prefix():
         expected_prefix = prefix.removesuffix(f"\n\n{marker}")
         assert prompt.startswith(expected_prefix)
         assert prompt.endswith(
-            f"</function_results>\n\nPrefer short answers\n\n{marker}"
+            f"</function_results>\n\nDeveloper instructions:\nPrefer short answers\n\n{marker}"
         )
     assert "thinking about results" in render(after, "thinking")
 
