@@ -101,7 +101,7 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         nccl_port: int,
         target_worker: TpModelWorker,
     ):
-        EagleDraftWorkerBase.__init__(self)
+        EagleDraftWorkerBase.__init__(self, prewarm_tree=True)
 
         self.server_args = server_args
         self.topk = get_spec().speculative_eagle_topk

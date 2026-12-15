@@ -8,11 +8,14 @@ slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.speculative.tree import _jit_tree_module
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative import base_spec_worker
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
@@ -25,6 +28,27 @@ register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+class TestEagleTreeWarmup(CustomTestCase):
+    def test_queues_runtime_tree_factory_only_for_cuda_opt_in(self):
+        worker = EagleDraftWorker.__new__(EagleDraftWorker)
+        with (
+            patch.object(base_spec_worker, "is_cuda", return_value=True) as is_cuda,
+            patch.object(
+                base_spec_worker,
+                "get_device",
+                return_value=SimpleNamespace(device="cuda"),
+            ),
+            patch.object(base_spec_worker.warmup, "submit") as submit,
+        ):
+            base_spec_worker.EagleDraftWorkerBase.__init__(worker)
+            submit.assert_not_called()
+            base_spec_worker.EagleDraftWorkerBase.__init__(worker, prewarm_tree=True)
+            submit.assert_called_once_with(_jit_tree_module)
+            is_cuda.return_value = False
+            base_spec_worker.EagleDraftWorkerBase.__init__(worker, prewarm_tree=True)
+            submit.assert_called_once_with(_jit_tree_module)
 
 
 def _fake_server_args(**fields):

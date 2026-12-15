@@ -1,4 +1,13 @@
-"""Run explicit JIT builders in the background during CUDA startup."""
+"""Run explicit JIT builders in the background during CUDA startup.
+
+`cache_once` memoizes results, but does not synchronize cache misses. For
+each cold factory key, submit one stable callable on the device that will
+use it, and do not call the factory for that key elsewhere until `join()`.
+Factories for different keys may run concurrently. Any shared helper they
+call must tolerate concurrent calls, including duplicate cache misses, and
+must not depend on unsynchronized mutable state. The JIT disk cache's file
+lock does not enforce this in-process contract.
+"""
 
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from threading import Lock

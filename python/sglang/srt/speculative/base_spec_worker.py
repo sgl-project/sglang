@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.jit import warmup
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.model_config import uses_compressed_kv_attention
 from sglang.srt.mem_cache.kv.decl import STATE_PART
@@ -16,12 +17,14 @@ from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_time_usage,
 )
 from sglang.srt.runtime_context import (
+    get_device,
     get_disagg,
     get_exec,
     get_memory,
     get_parallel,
     get_schedule,
 )
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tp_worker import TpModelWorker
@@ -138,9 +141,13 @@ class EagleDraftWorkerBase(ABC):
     _topk1_parents_prealloc: Optional[torch.Tensor] = None
     _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
 
-    def __init__(self) -> None:
+    def __init__(self, *, prewarm_tree: bool = False) -> None:
         self._specialized_graph_memory_usage: dict[str, float] = {}
         self._specialized_graph_time_usage: dict[str, float] = {}
+        if prewarm_tree and is_cuda() and get_device().device == "cuda":
+            from sglang.kernels.ops.speculative.tree import _jit_tree_module
+
+            warmup.submit(_jit_tree_module)
 
     @abstractmethod
     def draft():
