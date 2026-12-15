@@ -17,6 +17,7 @@ pub(super) fn decode_batch(
         ts,
         events,
         attn_dp_rank,
+        ..
     } = rmp_serde::from_slice(payload)?;
     Ok(pb::KvEventBatch {
         sequence_number,
@@ -26,13 +27,17 @@ pub(super) fn decode_batch(
     })
 }
 
-/// `EventBatch`, the positional array `[ts, events, attn_dp_rank]`.
+/// `EventBatch`, the positional array `[ts, events, attn_dp_rank]`, plus
+/// `publisher_id` when the publisher has a snapshot endpoint.
 #[derive(Deserialize)]
 struct EventBatch {
     ts: f64,
     events: Vec<Event>,
     #[serde(default)]
     attn_dp_rank: Option<u32>,
+    // Not relayed.
+    #[serde(default)]
+    _publisher_id: Option<IgnoredAny>,
 }
 
 /// `KVCacheEvent`, a map tagged with its Python class name.
@@ -266,6 +271,24 @@ mod tests {
         let event = serde_json::json!({"block_hashes": [1], "type": "BlockRemoved"});
         let payload = rmp_serde::to_vec(&(1.5, [event], 0)).unwrap();
         assert!(decode_batch(0, &payload).is_err());
+    }
+
+    /// A publisher with a snapshot endpoint appends 16 random bytes, its id,
+    /// to each batch; the batch must still decode.
+    #[test]
+    fn a_batch_with_a_publisher_id_is_decoded() {
+        let event = serde_json::json!({"type": "BlockRemoved", "block_hashes": [1]});
+        let publisher_id = rmpv::Value::Binary(vec![1; 16]);
+        let payload = rmp_serde::to_vec(&(1.5, [event], 2, publisher_id)).unwrap();
+        let batch = decode_batch(7, &payload).unwrap();
+        assert_eq!(
+            (
+                batch.sequence_number,
+                batch.attn_dp_rank,
+                batch.events.len()
+            ),
+            (7, Some(2), 1)
+        );
     }
 
     /// An omitted `request_cache_salt` falls back to `cache_salt`; an explicit
