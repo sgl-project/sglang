@@ -2105,6 +2105,9 @@ def setup_state_kv_args(
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
     if draft_kv_ring is not None:
         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
+        if draft_kv_ring.paged:
+            # A paged ring holds an MHA draft's KV; its rows are this rank's heads.
+            kv_args.draft_kv_ring_head_num = draft_kv_ring.pool.head_num
         append_state_component(
             kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
         )
