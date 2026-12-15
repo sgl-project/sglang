@@ -23,12 +23,16 @@ from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
 from sglang.multimodal_gen.runtime.entrypoints.action.ws_utils import (
     run_action_msgpack_ws,
 )
+from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+    ReleaseRealtimeSessionReq,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     flatten_extra_params,
     sanitize_upload_filename,
     save_image_to_path,
     temp_dir_if_disabled,
 )
+from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.srt.utils.json_response import orjson_response
 
@@ -236,6 +240,16 @@ async def create_action_generation(request: Request):
             content=pack_msgpack(response), media_type="application/msgpack"
         )
     return orjson_response(response)
+
+
+@router.delete("/sessions/{session_id:path}", status_code=204)
+async def release_action_session(session_id: str):
+    reply = await async_scheduler_client.forward(
+        ReleaseRealtimeSessionReq(session_id=f"action/{session_id}")
+    )
+    if reply.error:
+        raise HTTPException(status_code=500, detail=reply.error)
+    return Response(status_code=204)
 
 
 @router.get("/metadata")
