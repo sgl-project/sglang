@@ -18,14 +18,35 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
 )
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
-    RadixLinearAttention,
     prewarm_gdn_prefill_kernels,
 )
+from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.server_args import ServerArgs
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
+class _StubGDNAttnBackend(GDNAttnBackend):
+    def __init__(self, extend_kernel):
+        self.kernel_dispatcher = SimpleNamespace(extend_kernel=extend_kernel)
+        self.state_pool = SimpleNamespace(
+            mamba_cache=SimpleNamespace(temporal=torch.empty(0, dtype=torch.float32))
+        )
+
+    def supports_prefill_graph_extend(self) -> bool:
+        return False
+
+    def prewarm_flashinfer_extend(self, model: torch.nn.Module) -> None:
+        return None
+
+
 class TestGdnBlackwellCuteAotCache(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+
     def test_prewarm_gdn_prefill_kernels_dispatches_cutedsl(self):
         class CuteDSLGDNKernel:
             supports_prefill = True
@@ -34,19 +55,28 @@ class TestGdnBlackwellCuteAotCache(CustomTestCase):
                 self.prewarm_extend = MagicMock(return_value=4)
 
         kernel = CuteDSLGDNKernel()
-        gdn = GDNAttnBackend.__new__(GDNAttnBackend)
-        gdn.kernel_dispatcher = SimpleNamespace(extend_kernel=kernel)
-        gdn.state_pool = SimpleNamespace(
-            mamba_cache=SimpleNamespace(temporal=torch.empty(0, dtype=torch.float32))
+        gdn = _StubGDNAttnBackend(kernel)
+        hybrid = HybridLinearAttnBackend(
+            full_attn_backend=SimpleNamespace(
+                token_to_kv_pool=None,
+                req_to_token_pool=None,
+                runner_ids=None,
+                needs_cpu_seq_lens=False,
+                use_captured_forward_metadata_for_breakable_cuda_graph=False,
+            ),
+            linear_attn_backend=gdn,
+            full_attn_layers=[],
         )
-        hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
-        hybrid.linear_attn_backend = gdn
 
-        layer = RadixLinearAttention.__new__(RadixLinearAttention)
-        layer.num_q_heads = 16
-        layer.num_v_heads = 32
-        layer.head_k_dim = 128
-        layer.head_v_dim = 128
+        layer = RadixLinearAttention(
+            layer_id=0,
+            num_q_heads=16,
+            num_k_heads=16,
+            num_v_heads=32,
+            head_q_dim=128,
+            head_k_dim=128,
+            head_v_dim=128,
+        )
         model = SimpleNamespace(modules=lambda: [layer, layer])
 
         prewarm_gdn_prefill_kernels(attn_backend=hybrid, model=model)
