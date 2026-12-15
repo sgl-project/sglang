@@ -2,9 +2,10 @@ from dataclasses import fields
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
-import torch_npu
 from sgl_kernel_npu.operators.matmul import batch_matmul_transpose
+from sgl_kernel_npu.operators.mem_cache import kv_rmsnorm_rope_cache
 from sgl_kernel_npu.operators.norm import fused_split_qk_norm
+from sgl_kernel_npu.operators.rope import interleave_rope
 
 import sglang.srt.layers.dcp.comm as dcp_comm
 import sglang.srt.layers.dcp.layout as dcp_layout
@@ -131,7 +132,7 @@ def forward_mha_prepare_npu(
         cos, sin = m.rotary_emb.get_cos_sin_cache(
             positions, hidden_states.dtype, offsets=None
         )
-        q_pe = torch_npu.npu_interleave_rope(
+        q_pe = interleave_rope(
             q_pe.reshape(B, -1, S, m.qk_rope_head_dim),
             cos,
             sin,
@@ -139,7 +140,7 @@ def forward_mha_prepare_npu(
         q_pe = q_pe.reshape(B, -1, m.qk_rope_head_dim)
 
         ckv_cache, k_rope_cache = get_token_to_kv_pool().get_kv_buffer(m.layer_id)
-        _, _, k_pe, kv_a = torch_npu.npu_kv_rmsnorm_rope_cache(
+        _, _, k_pe, kv_a = kv_rmsnorm_rope_cache(
             latent_cache.view(-1, 1, 1, m.kv_lora_rank + m.qk_rope_head_dim),  # bnsd
             m.kv_a_layernorm.weight,
             cos,
@@ -402,8 +403,8 @@ def _apply_interleaved_rope_with_half_output(rotary_emb, positions, q_pe, k_pe):
     sin = rotary_emb.position_sin.to(device=q_pe.device, dtype=q_pe.dtype).view(
         -1, 1, 1, q_pe.shape[-1]
     )
-    q_pe = torch_npu.npu_interleave_rope(q_pe.unsqueeze(2), cos, sin).squeeze(2)
-    k_pe = torch_npu.npu_interleave_rope(k_pe.unsqueeze(2), cos, sin).squeeze(2)
+    q_pe = interleave_rope(q_pe.unsqueeze(2), cos, sin).squeeze(2)
+    k_pe = interleave_rope(k_pe.unsqueeze(2), cos, sin).squeeze(2)
     return q_pe, k_pe
 
 
@@ -554,7 +555,6 @@ def forward_dsa_prepare_npu(
                 topk_indices,
                 parallel.attn_dcp_size,
                 parallel.attn_dcp_rank,
-                interleave_size=backend.page_size,
             )
     else:
         topk_indices = prev_topk_indices
@@ -585,6 +585,10 @@ def prepare_dcp_extend_metadata_npu(
     NPU decode and short-tail extends gather the query and read rank-local
     metadata off the attention backend instead.
     """
+    # Draft KV is replicated and never uses this target KV gather plan.
+    if get_mla_dcp_backend(forward_context.get_attn_backend()).is_draft_worker:
+        return None
+
     # The gathered-KV operator path is bf16/fp16 only; any other KV dtype keeps
     # the query gather rather than raising there.
     if not m.use_dsa or kv_cache_dtype not in (torch.bfloat16, torch.float16):
@@ -605,9 +609,8 @@ def prepare_dcp_extend_metadata_npu(
         seq_lens_sum=seq_lens_sum,
         extend_prefix_lens_cpu=extend_prefix_lens_cpu,
         **planner_kwargs,
-        # NPU pools shard in page_size runs, and the gather reuses its own
-        # buffers rather than a context-sized dcp_kv_buffer per forward.
-        interleave_size=forward_context.get_attn_backend().page_size,
+        # Target KV is token-interleaved. The gather reuses its own buffers
+        # rather than a context-sized dcp_kv_buffer per forward.
         allocate_kv_buffer=False,
     )
     if metadata is None:
@@ -899,7 +902,15 @@ def npu_mla_preprocess(
                 [m.q_lora_rank, m.kv_lora_rank + m.qk_rope_head_dim], dim=-1
             )
             q_lora = m.q_a_layernorm(q)
-            torch.npu.current_stream().wait_stream(m.alt_stream)
+            forward_stream = torch.npu.current_stream()
+            forward_stream.wait_stream(m.alt_stream)
+            backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+            if getattr(backend, "use_fused_sparse_kv", False) and (
+                not forward_batch.forward_mode.is_extend_without_speculative()
+            ):
+                # Keep the original query storage alive through forward-stream reads.
+                q_nope_out.record_stream(forward_stream)
+                q_pe.record_stream(forward_stream)
         else:
             (
                 q_pe,

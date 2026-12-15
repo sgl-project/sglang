@@ -24,6 +24,14 @@ def plan_index_k_prefill_gather(
     return pages, block_table.to(device=device, dtype=torch.int32)
 
 
+def gather_index_k_prefill(key, pages, group):
+    # (page, token, 1, dim) -> (page, token, rank, dim). Flatten token
+    # and rank in that order to restore the request's original token order.
+    return group.all_gather(key.index_select(0, pages), dim=2).reshape(
+        -1, *key.shape[1:]
+    )
+
+
 def score_sharded_index_k(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -55,12 +63,10 @@ def score_sharded_index_k(
         return_value=1,
     )
     indices, scores = indices.squeeze(1), scores.squeeze(1)
-    page_size = key.shape[1]
     valid = (indices >= 0) & (indices < seq_lens[:, None])
-    global_indices = (
-        (indices // page_size * group.world_size + group.rank_in_group) * page_size
-        + indices % page_size
-    ).masked_fill_(~valid, -1)
+    global_indices = (indices * group.world_size + group.rank_in_group).masked_fill_(
+        ~valid, -1
+    )
     # One HCCL gather preserves the FP32 score bits and int32 positions.
     scores = scores.masked_fill(~valid, -torch.inf)
     candidates = group.all_gather(

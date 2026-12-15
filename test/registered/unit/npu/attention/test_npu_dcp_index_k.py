@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.hardware_backend.npu import memory_pool_npu
+from sglang.srt.hardware_backend.npu import disaggregation, memory_pool_npu
 from sglang.srt.hardware_backend.npu.attention import dsa_index_k
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.mem_cache import kv_cache_configurator
@@ -41,7 +41,11 @@ class TestNpuDcpIndexK(unittest.TestCase):
         )
         for dcp_size, is_draft in ((1, False), (2, False), (2, True)):
             kvc.is_draft_worker = is_draft
-            kwargs = {"shard_index_k": True} if dcp_size == 2 and not is_draft else {}
+            kwargs = (
+                {"shard_index_k": dcp_size > 1, "pd_index_k_with_kv": True}
+                if not is_draft
+                else {}
+            )
             with (
                 self.subTest(dcp_size=dcp_size, draft=is_draft),
                 get_parallel().override(
@@ -70,21 +74,44 @@ class TestNpuDcpIndexK(unittest.TestCase):
                 enable_memory_saver=False,
                 skip_topk_layers=[False, True],
                 shard_index_k=True,
+                pd_index_k_with_kv=True,
             )
         self.assertEqual(pool.index_k_buffer.shape, (1, 3, 128, 1, 128))
-        _, _, item_lens = pool.get_contiguous_buf_infos()
+        ptrs, _, item_lens = pool.get_contiguous_buf_infos()
+        self.assertEqual(ptrs[-1], pool.index_k_buffer[0].data_ptr())
+        self.assertEqual(pool.get_kv_layer_ids(), [0, 1, 0, 1, 0])
         self.assertEqual(item_lens[-1], pool.index_k_buffer[0, 0].nbytes)
+        register_state = Mock()
+        disaggregation.register_npu_indexer_state(register_state, pool, None, 2)
+        register_state.assert_not_called()
 
         buffer = pool.index_k_buffer.fill_(-1)
-        buffer[0, 1, :2].fill_(2)
+        # Global slots 511, 513 and 515 are rank 1's rows 255, 256 and 257.
+        buffer[0].flatten(0, 1)[255:258].fill_(2)
         expected = buffer.clone()
-        # Rank 1 owns only the two rows after the page boundary.
-        indices = torch.arange(382, 386)
+        indices = torch.arange(510, 516)
         saved = pool._get_index_cache_cpu_copy(indices)
-        torch.testing.assert_close(saved[0][0][0], expected[0, 1, :2])
+        torch.testing.assert_close(saved[0][0][0], expected[0].flatten(0, 1)[255:258])
         buffer.fill_(-1)
         pool._load_index_cache_cpu_copy(saved, indices)
         torch.testing.assert_close(buffer, expected)
+
+    def test_prefill_interleaves_rank_rows_before_building_paged_keys(self):
+        pages, block_table = dsa_index_k.plan_index_k_prefill_gather(
+            torch.tensor([[2, 0], [3, 0]]), torch.tensor([11, 3]), 4, 2
+        )
+        self.assertEqual(pages.tolist(), [2, 0, 3])
+        self.assertEqual(block_table.tolist(), [[0, 1, 2, 0], [4, 0, 0, 0]])
+        local_keys = torch.tensor(
+            [[8, 10, 12, 14], [-1, -1, -1, -1], [0, 2, 4, 6], [16, 18, 20, 22]]
+        ).reshape(4, 4, 1, 1)
+        peer_keys = torch.arange(1, 24, 2).reshape(3, 4, 1, 1)
+        group = SimpleNamespace(
+            all_gather=lambda rows, dim: torch.cat((rows, peer_keys), dim=dim)
+        )
+        gathered = dsa_index_k.gather_index_k_prefill(local_keys, pages, group)
+        self.assertEqual(gathered.shape, (6, 4, 1, 1))
+        self.assertEqual(gathered.flatten().tolist(), list(range(24)))
 
     def test_verify_preserves_fp32_scores_and_each_query_frontier(self):
         seq_lens = torch.tensor([1, 2], dtype=torch.int32)
@@ -92,7 +119,7 @@ class TestNpuDcpIndexK(unittest.TestCase):
         # All valid scores would round to 1.0 in FP16 or BF16.
         local_scores = torch.tensor([[[1.0002, 2.0]], [[1.0004, 1.0003]]])
         peer_scores = torch.tensor([[1.0001, 0.0]] * 2)
-        peer_indices = torch.tensor([[0, 1]] * 2, dtype=torch.int32)
+        peer_indices = torch.tensor([[0, 2]] * 2, dtype=torch.int32)
         peer_candidates = torch.stack(
             (peer_scores.view(torch.int32), peer_indices), dim=1
         )
@@ -117,7 +144,7 @@ class TestNpuDcpIndexK(unittest.TestCase):
                 torch.zeros((2, 1), dtype=torch.int32),
                 group,
             )
-        self.assertEqual(result.tolist(), [[4, 0], [5, 4]])
+        self.assertEqual(result.tolist(), [[1, 0], [3, 1]])
         kwargs = scored_indexer.call_args.kwargs
         self.assertIs(kwargs["seqused_k"], seq_lens)
         self.assertEqual(kwargs["cu_seqlens_q"].tolist(), [0, 1, 2])
