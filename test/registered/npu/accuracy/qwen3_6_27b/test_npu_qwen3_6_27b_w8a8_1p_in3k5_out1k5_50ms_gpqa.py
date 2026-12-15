@@ -112,8 +112,9 @@ class TestNPUQwen3_6_27B_1P_In3k5_Out1k5_gpqa(TestNpuAccuracyTestCaseBase):
     few_shot_num = 0
     eval_batch_size = 16
     generation_config = {
-        "max_tokens": 81920,
-        "temperature": 0,
+        "max_tokens": 131072,
+        "temperature": 1,
+        "top_p": 0.95,
         "extra_body": {
             "chat_template_kwargs": {"enable_thinking": True},
         },
