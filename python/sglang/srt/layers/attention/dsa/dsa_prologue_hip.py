@@ -328,14 +328,23 @@ def fp8_ds_mla_store_plan(
 
     nope_dim = cache_k_nope.shape[-1]
     rope_dim = 0 if cache_k_rope is None else cache_k_rope.shape[-1]
+    tiles = nope_dim // 128
     if (
         cache_k_nope.dtype != torch.bfloat16
         or cache_k_nope.stride(-1) != 1
         or nope_dim % 128
+        # one [TILES, 128] tl.arange tile per token: a power of 2 (Kimi-K3.1: 4)
+        or tiles == 0
+        or tiles & (tiles - 1)
         or rope_dim not in (0, 64)
         or (
             rope_dim
-            and (cache_k_rope.dtype != torch.bfloat16 or cache_k_rope.stride(-1) != 1)
+            and (
+                cache_k_rope.dtype != torch.bfloat16
+                or cache_k_rope.stride(-1) != 1
+                # the stock quantizer raises on unequal token counts; let it
+                or cache_k_rope.shape[0] != cache_k_nope.shape[0]
+            )
         )
         or (cache_k_nope.ndim == 3 and cache_k_nope.shape[1] != 1)
         or paged_layout(dst_buffer) is not None

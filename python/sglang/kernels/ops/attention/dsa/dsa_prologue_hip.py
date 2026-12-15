@@ -453,27 +453,32 @@ def fp8_ds_mla_store(
     kv_buffer: the layer's fp8_ds_mla rows [rows, (1,) row_bytes] in any dtype, each
     ``DIM_NOPE + 4 * DIM_NOPE / 128 + 2 * DIM_ROPE`` bytes at a 4-byte-aligned row
     stride; k_nope [T, (1,) 512] and k_rope [T, (1,) 64] bf16 with free row strides."""
-    nope = k_nope.reshape(k_nope.shape[0], -1) if k_nope.ndim == 3 else k_nope
-    t = nope.shape[0]
+    t = k_nope.shape[0]
+    assert loc.ndim == 1 and loc.is_contiguous() and loc.numel() == t, (
+        f"{t} rows but write slots {tuple(loc.shape)} (stride {loc.stride()})"
+    )
+    # the width, not numel: an empty [0, 64] RoPE still has 64-wide rows
+    has_rope = k_rope is not None and k_rope.shape[-1] > 0
+    if has_rope and k_rope.shape[0] != t:
+        raise ValueError(f"{t} NoPE rows but {k_rope.shape[0]} RoPE rows")
+    if t == 0:
+        return
+    nope = k_nope.reshape(t, -1) if k_nope.ndim == 3 else k_nope
     dim_nope = nope.shape[1]
-    if k_rope is None or k_rope.numel() == 0:
-        rope, dim_rope = nope, 0
-    else:
-        rope = k_rope.reshape(k_rope.shape[0], -1) if k_rope.ndim == 3 else k_rope
+    if has_rope:
+        rope = k_rope.reshape(t, -1) if k_rope.ndim == 3 else k_rope
         dim_rope = rope.shape[1]
+    else:
+        rope, dim_rope = nope, 0
     assert nope.dtype == torch.bfloat16 and nope.stride(-1) == 1
     assert dim_rope == 0 or (rope.dtype == torch.bfloat16 and rope.stride(-1) == 1)
     assert dim_nope % 128 == 0 and dim_rope in (0, 64)
     tiles = dim_nope // 128
+    assert tiles & (tiles - 1) == 0, f"{tiles} NoPE tiles: tl.arange needs a power of 2"
     row_bytes = dim_nope + 4 * tiles + 2 * dim_rope
     row_stride = kv_buffer.stride(0) * kv_buffer.element_size()
     assert kv_buffer.shape[-1] * kv_buffer.element_size() == row_bytes
     assert row_stride % 4 == 0 and kv_buffer.stride(-1) == 1
-    assert loc.ndim == 1 and loc.is_contiguous() and loc.numel() == t, (
-        f"{t} rows but write slots {tuple(loc.shape)} (stride {loc.stride()})"
-    )
-    if t == 0:
-        return
     # a flat byte view of the buffer's storage from its first row
     flat = torch.as_strided(
         kv_buffer.view(torch.uint8),
