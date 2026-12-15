@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import subprocess
 import tempfile
+from typing import Sequence
 
 import torch
 
+from sglang.kernels.jit.utils.compile.cache import cache_root
 from sglang.kernels.jit.utils.compile.toolchain import rocm_home
 from sglang.srt.distributed.device_communicators.cuda_wrapper import (
     find_loaded_library,
@@ -104,6 +107,44 @@ def build_hip_module(src: str, prefix: str, arch: str) -> ctypes.c_void_p:
     subprocess.run(cmd, check=True, capture_output=True, text=True)
     mod = ctypes.c_void_p()
     check_hip(hip_lib().hipModuleLoad(ctypes.byref(mod), co.encode()), "hipModuleLoad")
+    return mod
+
+
+def build_cached_hip_module(
+    src: str, arch: str, flags: Sequence[str] = ()
+) -> ctypes.c_void_p:
+    """Compile ``src`` for ``arch`` with hipcc and extra ``flags`` into the JIT cache and load it.
+
+    The code object is keyed by the source bytes, arch, flags, hipcc path and HIP
+    version, so only the first load compiles; ``src`` must not include local
+    headers. Raises like :func:`build_hip_module`.
+    """
+    with open(src, "rb") as f:
+        key = hashlib.sha256(f.read())
+    for part in (arch, *flags, hipcc_path(), torch.version.hip or ""):
+        key.update(b"\0" + part.encode())
+    out_dir = cache_root() / "hipcc" / arch
+    co = (
+        out_dir
+        / f"{os.path.splitext(os.path.basename(src))[0]}-{key.hexdigest()[:20]}.co"
+    )
+    if not co.exists():
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=out_dir, suffix=".tmp")
+        os.close(fd)
+        try:
+            cmd = [hipcc_path(), "--genco", f"--offload-arch={arch}", "-O3", *flags]
+            subprocess.run(
+                cmd + ["-o", tmp, src], check=True, capture_output=True, text=True
+            )
+            os.replace(tmp, co)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    mod = ctypes.c_void_p()
+    check_hip(
+        hip_lib().hipModuleLoad(ctypes.byref(mod), str(co).encode()), "hipModuleLoad"
+    )
     return mod
 
 
