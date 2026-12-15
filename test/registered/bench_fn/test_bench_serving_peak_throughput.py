@@ -15,6 +15,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from sglang.benchmark.steady_state import calculate_steady_state_metrics
 from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.benchmark.traffic_metrics import calculate_metrics
 from sglang.benchmark.traffic_requests import (
@@ -501,6 +502,13 @@ class TestBenchServingPeakOutputThroughput(CustomTestCase):
             None, [out_stream], 1.0, _WordTokenizer(), "sglang-oai-chat"
         )
         self.assertAlmostEqual(m.max_output_tokens_per_s, 3.0)
+        ss_tool = calculate_steady_state_metrics(
+            [out_stream], _WordTokenizer(), concurrency_ratio=1.0
+        )
+        self.assertAlmostEqual(
+            ss_tool.total_output_retokenized, float(m.total_output_retokenized)
+        )
+        self.assertAlmostEqual(ss_tool.total_output_retokenized, 3.0)
 
         # Tool-only choice 0 + text-bearing choice 1 must not promote choice 1
         # into generated_text (preserving multi-turn replay isolation), while
@@ -558,6 +566,16 @@ class TestBenchServingPeakOutputThroughput(CustomTestCase):
         self.assertEqual(out_comp.output_len, 64)
         m, _ = calculate_metrics(None, [out_comp], 1.0, _WordTokenizer(), "sglang-oai")
         self.assertAlmostEqual(m.max_output_tokens_per_s, 64.0)
+        self.assertEqual(m.total_output_retokenized, 64)
+        ss_comp = calculate_steady_state_metrics(
+            [out_comp, RequestFuncOutput(success=False, generated_text="ignored")],
+            _WordTokenizer(),
+            concurrency_ratio=1.0,
+        )
+        self.assertAlmostEqual(ss_comp.total_output_retokenized, 64.0)
+        self.assertAlmostEqual(
+            ss_comp.total_output_retokenized, float(m.total_output_retokenized)
+        )
 
         # Final choices=[] aggregate frame (15 != 5+7) must override per-choice sum.
         out_agg = _run_sse_request(

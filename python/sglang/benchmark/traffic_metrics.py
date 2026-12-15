@@ -4,17 +4,21 @@
 
 """Metrics of a serving traffic benchmark run, computed from its request outputs."""
 
+from __future__ import annotations
+
 import importlib.util
 import shutil
 import warnings
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
-from transformers import PreTrainedTokenizerBase
 
-from sglang.benchmark.datasets import DatasetRow
-from sglang.benchmark.traffic_requests import RequestFuncOutput
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+
+    from sglang.benchmark.datasets import DatasetRow
+    from sglang.benchmark.traffic_requests import RequestFuncOutput
 
 TERM_PLOTLIB_AVAILABLE = (importlib.util.find_spec("termplotlib") is not None) and (
     shutil.which("gnuplot") is not None
@@ -78,6 +82,20 @@ class BenchmarkMetrics:
     max_concurrent_requests: int = 0
 
 
+def retokenize_output_len(
+    output: RequestFuncOutput,
+    tokenizer: PreTrainedTokenizerBase,
+) -> int:
+    """Retokenize generated_text and any extra_generated_texts independently."""
+    if not output.success:
+        return 0
+    return len(tokenizer.encode(output.generated_text, add_special_tokens=False)) + sum(
+        len(tokenizer.encode(extra, add_special_tokens=False))
+        for extra in (getattr(output, "extra_generated_texts", None) or ())
+        if extra
+    )
+
+
 def calculate_metrics(
     input_requests: Optional[List[DatasetRow]],
     outputs: List[RequestFuncOutput],
@@ -109,13 +127,7 @@ def calculate_metrics(
         if outputs[i].success:
             output_len = outputs[i].output_len
             output_lens.append(output_len)
-            retokenized_output_len = len(
-                tokenizer.encode(outputs[i].generated_text, add_special_tokens=False)
-            ) + sum(
-                len(tokenizer.encode(extra, add_special_tokens=False))
-                for extra in getattr(outputs[i], "extra_generated_texts", ())
-                if extra
-            )
+            retokenized_output_len = retokenize_output_len(outputs[i], tokenizer)
             retokenized_output_lens.append(retokenized_output_len)
             if input_requests is not None:
                 total_input += input_requests[i].prompt_len
