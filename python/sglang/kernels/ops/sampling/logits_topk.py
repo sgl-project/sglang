@@ -1,4 +1,4 @@
-"""Sorted top-k of wide logits rows in one read of the logits (SGLANG_Q38_LOGIT_TOPK).
+"""Sorted top-k of wide logits rows in about one read of the logits (SGLANG_Q38_LOGIT_TOPK).
 
 Order: a NaN ranks above every number (the first NaN first), then larger values, and equal values
 (-0.0 == +0.0 included) go to the lower index: ATen's ``ArgMaxOps`` order, so column 0 is
@@ -6,12 +6,12 @@ Order: a NaN ranks above every number (the first NaN first), then larger values,
 Values are exact copies of the input (FP32, BF16 or FP16), ids int64.
 
 Two launches, no host sync, CUDA-graph capturable:
-  1. chunk filter, grid (rows, chunks of G * GS): a chunk is a [GS, G] tile whose column g holds
-     elements g, g + G, ... (strided, so a partial last chunk still fills every group). tau = the
-     k-th largest of the G group maxima; k groups hold an element >= tau, so every element of the
-     chunk's top-k is >= tau. The elements >= tau (about k + a few on real logits) go to CAPC slots;
-     a chunk with more (ties at tau, masked rows) writes its exact top-k by k reductions instead.
-  2. merge, grid (rows,): k reductions over the row's candidate slots in the order above.
+  1. group keys, grid (rows, groups / BG): the max of each 128-element group as an int32 key whose
+     signed order is the order above (one streaming read of the row).
+  2. select, grid (rows,): tau = the k-th largest group key; exactly k groups are picked (every group
+     above tau, then the lowest-index groups at tau). They hold the row's top-k: k elements >= tau
+     sit in them, and an element in an unpicked group is <= tau and loses the tie to an element of
+     each picked tau group (lower index). k reductions over their k * 128 elements give the result.
 """
 
 from __future__ import annotations
@@ -22,83 +22,68 @@ import triton.language as tl
 
 from sglang.kernels.ops.speculative.row_argmax import _argmax_pair
 
-_G = 64  # groups per chunk: the filter's tau is the k-th largest group max, so k <= G
-_GS = 128  # elements per group
-_CAPC = 64  # candidate slots per chunk
-MAX_K = _G
+MAX_K = 64
+_GW = 128  # elements per group (contiguous)
 
 
 @triton.jit
-def _topk_chunk_kernel(
-    X,
-    SX,
-    N,
-    CV,
-    CI,
-    CN,
-    S,
-    K: tl.constexpr,
-    G: tl.constexpr,
-    GS: tl.constexpr,
-    CAPC: tl.constexpr,
-):
+def _order_key(x, valid):
+    """int32 key whose signed order is the canonical order of the values (NaN highest, -0.0 == +0.0)."""
+    x = tl.where(x == 0, 0.0, x)
+    b = x.to(tl.int32, bitcast=True)
+    key = b ^ ((b >> 31) & 0x7FFFFFFF)
+    key = tl.where(x != x, 0x7FFFFFFF, key)
+    return tl.where(valid, key, -2147483648)
+
+
+@triton.jit
+def _group_key_max_kernel(X, SX, N, GK, NG, GW: tl.constexpr, BG: tl.constexpr):
     row = tl.program_id(0)
-    s = tl.program_id(1)
-    jj = tl.arange(0, GS)[:, None]
-    gg = tl.arange(0, G)[None, :]
-    ix = s * (G * GS) + jj * G + gg
+    g = tl.program_id(1) * BG + tl.arange(0, BG)
+    ix = g[:, None] * GW + tl.arange(0, GW)[None, :]
     valid = ix < N
     x = tl.load(X + row.to(tl.int64) * SX + ix, valid, float("-inf")).to(tl.float32)
-    # filter key: a NaN ranks above every number
-    xf = tl.where(x != x, float("inf"), x)
-    xf = tl.where(valid, xf, float("-inf"))
-    gsorted = tl.sort(tl.max(xf, axis=0), descending=True)
-    tau = tl.max(tl.where(tl.arange(0, G) == K - 1, gsorted, float("-inf")), axis=0)
-    keep = (xf >= tau) & valid
-    k32 = keep.to(tl.int32)
-    rowcnt = tl.sum(k32, axis=1)
-    cnt = tl.sum(rowcnt, axis=0)
-    slot = (row * S + s) * CAPC
-    if cnt <= CAPC:
-        pos = (tl.cumsum(rowcnt, axis=0) - rowcnt)[:, None] + (tl.cumsum(k32, axis=1) - k32)
-        tl.store(CV + slot + pos, x, keep)
-        tl.store(CI + slot + pos, ix, keep)
-        tl.store(CN + row * S + s, cnt)
-    else:
-        v = tl.where(valid, x, float("-inf"))
-        i = tl.where(valid, ix, 0x7FFFFFFF)
-        for t in range(K):
-            bv, bi = tl.reduce((v, i), 1, _argmax_pair)
-            bv, bi = tl.reduce((bv, bi), 0, _argmax_pair)
-            tl.store(CV + slot + t, bv)
-            tl.store(CI + slot + t, bi)
-            dead = i == bi
-            v = tl.where(dead, float("-inf"), v)
-            i = tl.where(dead, 0x7FFFFFFF, i)
-        tl.store(CN + row * S + s, cnt * 0 + K)
+    m = tl.max(_order_key(x, valid), axis=1)
+    tl.store(GK + row * NG + g, m, g < NG)
 
 
 @triton.jit
-def _topk_merge_kernel(
-    CV,
-    CI,
-    CN,
-    OV,
-    OI,
-    S,
-    K: tl.constexpr,
-    CAPC: tl.constexpr,
-    SP: tl.constexpr,
+def _topk_from_groups_kernel(
+    X, SX, N, GK, NG, GID, OV, OI,
+    K: tl.constexpr, GW: tl.constexpr, NGP: tl.constexpr, CG: tl.constexpr,
 ):
     row = tl.program_id(0)
-    o = tl.arange(0, SP * CAPC)
-    chunk = o // CAPC
-    n = tl.load(CN + row * S + chunk, chunk < S, 0)
-    live = (o % CAPC) < n
-    v = tl.load(CV + row * S * CAPC + o, live, float("-inf"))
-    i = tl.load(CI + row * S * CAPC + o, live, 0x7FFFFFFF)
+    g = tl.arange(0, NGP)
+    key = tl.load(GK + row * NG + g, g < NG, -2147483648)
+    # tau = the K-th largest group key (ties counted)
+    kk = key
+    cum = row * 0
+    tau = row * 0  # always set below: at least K real groups
     for t in range(K):
-        bv, bi = tl.reduce((v, i), 0, _argmax_pair)
+        m = tl.max(kk, axis=0)
+        c = tl.sum((kk == m).to(tl.int32), axis=0)
+        tau = tl.where((cum < K) & (cum + c >= K), m, tau)
+        cum = cum + c
+        kk = tl.where(kk == m, -2147483648, kk)
+    # exactly K groups: every group above tau, then the lowest-index groups at tau
+    gt = key > tau
+    eq = (key == tau).to(tl.int32)
+    n_gt = tl.sum(gt.to(tl.int32), axis=0)
+    sel = gt | ((eq == 1) & ((tl.cumsum(eq, axis=0) - eq) < K - n_gt))
+    s32 = sel.to(tl.int32)
+    pos = tl.cumsum(s32, axis=0) - s32
+    tl.store(GID + row * CG + pos, g, sel)
+    tl.debug_barrier()
+    j = tl.arange(0, CG)
+    gid = tl.load(GID + row * CG + j, j < K, 0)
+    ix = gid[:, None] * GW + tl.arange(0, GW)[None, :]
+    valid = (j < K)[:, None] & (ix < N)
+    v = tl.load(X + row.to(tl.int64) * SX + ix, valid, float("-inf")).to(tl.float32)
+    v = tl.where(valid, v, float("-inf"))
+    i = tl.where(valid, ix, 0x7FFFFFFF)
+    for t in range(K):
+        bv, bi = tl.reduce((v, i), 1, _argmax_pair)
+        bv, bi = tl.reduce((bv, bi), 0, _argmax_pair)
         tl.store(OV + row * K + t, bv.to(OV.dtype.element_ty))
         tl.store(OI + row * K + t, bi.to(tl.int64))
         dead = i == bi
@@ -112,8 +97,7 @@ def logits_topk_applies(x: torch.Tensor, k: int) -> bool:
         and x.dim() == 2
         and x.dtype in (torch.float32, torch.bfloat16, torch.float16)
         and 1 <= k <= MAX_K
-        and x.shape[1] >= k
-        and x.shape[1] < 2**31 - _G * _GS
+        and k * _GW <= x.shape[1] < 2**31 - _GW
     )
 
 
@@ -121,13 +105,14 @@ def logits_topk(
     x: torch.Tensor,
     k: int,
     *,
-    num_warps: int = 8,
-    merge_warps: int = 8,
-    gs: int = _GS,
-    capc: int = _CAPC,
+    bg: int = 32,
+    warps_a: int = 4,
+    warps_b: int = 0,
+    stage: str = "ab",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """(values [rows, k] in x's dtype, ids [rows, k] int64): each row's k largest in the order of
-    the module docstring. x: [rows, vocab] on CUDA (a strided view is copied)."""
+    the module docstring. x: [rows, vocab] on CUDA (a strided view is copied).
+    stage="a" / "b" runs one pass only (benchmark use)."""
     assert logits_topk_applies(x, k), (tuple(x.shape), x.dtype, k)
     if x.stride(1) != 1:
         x = x.contiguous()
@@ -136,16 +121,15 @@ def logits_topk(
     out_i = torch.empty((rows, k), dtype=torch.int64, device=x.device)
     if rows == 0:
         return out_v, out_i
-    chunks = triton.cdiv(n, _G * gs)
-    cand_v = torch.empty((rows * chunks * capc,), dtype=torch.float32, device=x.device)
-    cand_i = torch.empty((rows * chunks * capc,), dtype=torch.int32, device=x.device)
-    cand_n = torch.empty((rows * chunks,), dtype=torch.int32, device=x.device)
-    _topk_chunk_kernel[(rows, chunks)](
-        x, x.stride(0), n, cand_v, cand_i, cand_n, chunks,
-        K=k, G=_G, GS=gs, CAPC=capc, num_warps=num_warps,
-    )
-    _topk_merge_kernel[(rows,)](
-        cand_v, cand_i, cand_n, out_v, out_i, chunks,
-        K=k, CAPC=capc, SP=triton.next_power_of_2(chunks), num_warps=merge_warps,
-    )
+    ng = triton.cdiv(n, _GW)
+    cg = triton.next_power_of_2(k)
+    gk = torch.empty((rows * ng,), dtype=torch.int32, device=x.device)
+    gid = torch.empty((rows * cg,), dtype=torch.int32, device=x.device)
+    if "a" in stage:
+        _group_key_max_kernel[(rows, triton.cdiv(ng, bg))](x, x.stride(0), n, gk, ng, GW=_GW, BG=bg, num_warps=warps_a)
+    if "b" in stage:
+        _topk_from_groups_kernel[(rows,)](
+            x, x.stride(0), n, gk, ng, gid, out_v, out_i,
+            K=k, GW=_GW, NGP=triton.next_power_of_2(ng), CG=cg, num_warps=warps_b or (8 if rows <= 212 else 4),
+        )
     return out_v, out_i
