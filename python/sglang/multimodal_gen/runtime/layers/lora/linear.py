@@ -484,10 +484,10 @@ class BaseLayerWithLoRA(nn.Module):
                           If False, append to existing list (for multi-LoRA support).
             output_offset: Optional constant output term paired with this adapter
         """
-        lora_A_param = torch.nn.Parameter(
-            A
-        )  # share storage with weights in the pipeline
-        lora_B_param = torch.nn.Parameter(B)
+        # Shares storage with the pipeline's adapters. Never trained here, and an adapter
+        # loaded under inference mode cannot get requires_grad=True outside it without a copy.
+        lora_A_param = torch.nn.Parameter(A, requires_grad=False)
+        lora_B_param = torch.nn.Parameter(B, requires_grad=False)
         output_offset_param = (
             torch.nn.Parameter(output_offset, requires_grad=False)
             if output_offset is not None
@@ -541,6 +541,37 @@ class BaseLayerWithLoRA(nn.Module):
         self.has_lora_output_offset = False
         self.lora_path = None
         self.strength = 1.0
+        # keyed by data_ptr, which a later adapter's tensors can reuse
+        self._fused_lora_cache = None
+
+    # Unmerged adapter state; a merged layer also owns its base weights.
+    _LORA_STATE_FIELDS = (
+        "lora_weights_list",
+        "lora_A",
+        "lora_B",
+        "lora_output_offset",
+        "has_lora_output_offset",
+        "lora_path",
+        "strength",
+        "lora_rank",
+        "lora_alpha",
+        "disable_lora",
+        # graphs captured over the fused path replay these exact tensors
+        "_fused_lora_cache",
+    )
+
+    def lora_state(self) -> tuple:
+        """The adapter state ``set_lora_state`` puts back exactly."""
+        return tuple(
+            list(self.lora_weights_list) if name == "lora_weights_list" else value
+            for name, value in (
+                (name, getattr(self, name)) for name in self._LORA_STATE_FIELDS
+            )
+        )
+
+    def set_lora_state(self, state: tuple) -> None:
+        for name, value in zip(self._LORA_STATE_FIELDS, state):
+            setattr(self, name, list(value) if name == "lora_weights_list" else value)
 
     def _active_lora_list(self) -> list[LoRAWeightEntry]:
         if self.lora_weights_list:
