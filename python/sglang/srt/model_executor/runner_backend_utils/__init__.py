@@ -24,5 +24,8 @@ PREFILL_CUDA_GRAPH_CAPTURE_FAILED_MSG = (
     "Fail when using backend: {backend} for prefill runner.\n"
     "Possible suggestions:\n"
     "{suggestions}"
+    "Note: the KV pool is sized before prefill graph capture, so capture can OOM "
+    "even though the first request would have fit. --max-total-tokens shrinks the "
+    "pool directly and leaves capture headroom.\n"
     "Open an issue on GitHub https://github.com/sgl-project/sglang/issues/new/choose \n"
 )
