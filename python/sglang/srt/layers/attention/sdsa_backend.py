@@ -30,6 +30,7 @@ program); extend runs the dense TRT-LLM path unless some row sees more keys.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
@@ -48,6 +49,9 @@ if TYPE_CHECKING:
 
 # Bound on the FP32 score matrix of one sparse-prefill chunk; arbitrary.
 _SCORE_CHUNK_BYTES = 1 << 30
+
+
+logger = logging.getLogger(__name__)
 
 
 class SdsaRows(msgspec.Struct, frozen=True):
@@ -83,6 +87,8 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
 
     decode_select_enabled = False
     decode_select = None
+    # (key, tables) of the current forward, see SdsaDecodeSelect.get_prep.
+    decode_select_prep: Optional[tuple] = None
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
@@ -119,11 +125,36 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.decode_select_enabled = (
             envs.SGLANG_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT.get()
         )
+        if self.decode_select_enabled and not self.is_draft_runner:
+            from sglang.srt.layers.attention.sdsa_decode_select import (
+                MAX_ROWS_PER_REQUEST,
+            )
+
+            if (self.speculative_num_draft_tokens or 1) > MAX_ROWS_PER_REQUEST:
+                logger.warning(
+                    "SDSA decode select handles at most %d rows per request but "
+                    "speculative_num_draft_tokens=%d: verify steps use the generic "
+                    "(CUDA-graph capturable) Top-K path; decode steps still use the "
+                    "fused select.",
+                    MAX_ROWS_PER_REQUEST,
+                    self.speculative_num_draft_tokens,
+                )
 
     # ------------------------------------------------------------------
     # Metadata
     # ------------------------------------------------------------------
+    def init_forward_metadata_out_graph(
+        self, forward_batch: ForwardBatch, in_capture: bool = False
+    ):
+        self.decode_select_prep = None
+        super().init_forward_metadata_out_graph(forward_batch, in_capture)
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        self.decode_select_prep = None
+        super().init_forward_metadata_in_graph(forward_batch)
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        self.decode_select_prep = None
         super().init_forward_metadata(forward_batch)
         mode = forward_batch.forward_mode
         self.extend_rows = None
@@ -262,14 +293,21 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             from sglang.srt.layers.attention.sdsa_decode_select import SdsaDecodeSelect
 
             sel = self.decode_select = SdsaDecodeSelect(
-                self.req_to_token, self.score_width, self.index_topk, q.device
+                self.req_to_token,
+                self.score_width,
+                self.index_topk,
+                q.device,
+                _SCORE_CHUNK_BYTES,
             )
         num_rows = q.shape[0]
         batch = forward_batch.req_pool_indices.shape[0]
-        if not sel.applicable(index_q, index_keys, num_rows, batch, forward_batch):
+        if not sel.applicable(index_q, index_keys, num_rows, batch):
             return None
         r = num_rows // batch
-        slots = sel.select(index_q, index_keys, sel.get_prep(forward_batch, rows, r), r)
+        self.decode_select_prep = sel.get_prep(
+            forward_batch, rows, r, self.decode_select_prep
+        )
+        slots = sel.select(index_q, index_keys, self.decode_select_prep[1], r)
         topk = self.index_topk
         bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, 1.0)
         o = trtllm_batch_decode_with_kv_cache(
