@@ -574,7 +574,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.assertIsNotNone(hf.tokenizer.backend_tokenizer.padding)
         self.assertEqual(prompt_ids, hf.tokenizer.encode(prompt))
 
-    def test_epd_image_identity_tracks_its_own_mrope_grid(self):
+    def _epd_processor(self):
         hf = _make_hf_processor(Qwen3VLProcessor, 16)._processor
         reset_context()
         self.addCleanup(reset_context)
@@ -584,6 +584,51 @@ class TestQwenTokenizedMedia(CustomTestCase):
         publish(server_args, role="test")
         processor = QwenVLImageProcessor(_qwen3_vl_config(), server_args, hf, None)
         self.addCleanup(processor.shutdown)
+        return processor
+
+    def test_epd_video_placeholders(self):
+        processor = self._epd_processor()
+        # Use HF's expansion of one video. Surrounding tokens belong to the prompt.
+        reference = processor._processor(
+            text=TOKEN_TEXT[VIDEO],
+            videos=[torch.zeros(4, 3, 64, 64, dtype=torch.uint8)],
+            video_metadata=[
+                {"fps": 2.0, "total_num_frames": 4, "frames_indices": [0, 1, 2, 3]}
+            ],
+            do_sample_frames=False,
+            do_resize=False,
+            add_special_tokens=False,
+            return_tensors="pt",
+        )
+        video = reference["input_ids"][0].tolist()
+        for prompt, expected in (
+            ([VIDEO], video),
+            ([EOS, VIDEO, VIDEO], [EOS, *video, *video]),
+            ([START, VIDEO, END, EOS], [START, *video, END, EOS]),
+            ([EOS, VIDEO], [EOS, *video]),
+        ):
+            with self.subTest(prompt=prompt):
+                count = prompt.count(VIDEO)
+                # Two temporal patches per video, each with four merged tokens.
+                rows = torch.arange(24 * count, dtype=torch.float32).reshape(-1, 3)
+                output = processor.get_validated_mm_data(
+                    prompt,
+                    {Modality.VIDEO: rows},
+                    video_grid_thw=reference["video_grid_thw"].repeat(count, 1),
+                    video_timestamps=[[0.25, 1.25]] * count,
+                )
+                self.assertEqual(output.input_ids, expected)
+                positions = [i for i, token in enumerate(expected) if token == VIDEO]
+                self.assertEqual(len(output.mm_items), 2 * count)
+                for i, item in enumerate(output.mm_items):
+                    start = positions[4 * i]
+                    self.assertEqual(item.offsets, [(start, start + 3)])
+                    torch.testing.assert_close(
+                        item.precomputed_embeddings, rows[4 * i : 4 * i + 4]
+                    )
+
+    def test_epd_image_identity_tracks_its_own_mrope_grid(self):
+        processor = self._epd_processor()
 
         prompt = [START, IMAGE, END, 2]
         rows = torch.arange(24, dtype=torch.float32).reshape(8, 3)
