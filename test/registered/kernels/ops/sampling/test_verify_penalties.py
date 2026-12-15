@@ -2,6 +2,7 @@ import random
 import sys
 from types import SimpleNamespace
 
+import msgspec
 import pytest
 import torch
 
@@ -10,6 +11,7 @@ from sglang.srt.sampling.penalties import PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_pipeline import _adjust_before_watermark
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.sampling_test_utils import build_penalty_rows
 
@@ -162,20 +164,25 @@ def _setup(device, dtype, width, tree, seed, reqs=None):
     links = [_tree_links(p) for p in parents]
     gen = torch.Generator().manual_seed(seed)
     logits = (torch.randn(bs * width, VOCAB_SIZE, generator=gen) * 4).to(dtype)
-    kwargs = {}
+    draft_tokens = torch.tensor(tokens, device=device)
     if tree:
-        kwargs = dict(
+        rows = VerifyRows(
+            draft_tokens=draft_tokens,
+            positions=None,
             next_child=torch.tensor([l[0] for l in links], device=device),
             next_sibling=torch.tensor([l[1] for l in links], device=device),
+            custom_mask=None,
+            full_mask=False,
         )
+    else:
+        rows = VerifyRows.block(draft_tokens)
     return SimpleNamespace(
         reqs=reqs,
         step=step,
         parents=parents,
         tokens=tokens,
-        draft_tokens=torch.tensor(tokens, device=device),
+        rows=rows,
         logits=logits,
-        kwargs=kwargs,
     )
 
 
@@ -186,7 +193,7 @@ def test_kernel_matches_per_row_reference(dtype, tree, width) -> None:
     case = _setup("cuda", dtype, width, tree, seed=width)
     expected = _expected(case.logits, case.reqs, case.tokens, case.parents, "cuda")
     logits = case.logits.cuda()
-    case.step.apply_verify(logits, case.draft_tokens, **case.kwargs)
+    case.step.apply_verify(logits, case.rows)
     _assert_bitwise(logits, expected)
 
 
@@ -200,7 +207,10 @@ def test_kernel_reads_int32_tokens_and_strided_rows(padding) -> None:
     )
     logits = padded[:, :VOCAB_SIZE]
     logits.copy_(case.logits)
-    case.step.apply_verify(logits, case.draft_tokens.int(), **case.kwargs)
+    case.step.apply_verify(
+        logits,
+        msgspec.structs.replace(case.rows, draft_tokens=case.rows.draft_tokens.int()),
+    )
     _assert_bitwise(logits, expected)
     assert not padded[:, VOCAB_SIZE:].any()
 
@@ -222,9 +232,9 @@ def test_kernel_matches_torch_path_on_a_large_batch(dtype, monkeypatch) -> None:
     expected = case.logits.cuda()
     with monkeypatch.context() as patch:
         patch.setattr(penalties, "_has_verify_kernel", False)
-        case.step.apply_verify(expected, case.draft_tokens, **case.kwargs)
+        case.step.apply_verify(expected, case.rows)
     logits = case.logits.cuda()
-    case.step.apply_verify(logits, case.draft_tokens, **case.kwargs)
+    case.step.apply_verify(logits, case.rows)
     _assert_bitwise(logits, expected)
 
 
@@ -266,7 +276,7 @@ def test_torch_fallback_matches_per_row_reference(dtype, tree) -> None:
     case = _setup("cpu", dtype, 8, tree, seed=4)
     expected = _expected(case.logits, case.reqs, case.tokens, case.parents, "cpu")
     logits = case.logits.clone()
-    case.step.apply_verify(logits, case.draft_tokens, **case.kwargs)
+    case.step.apply_verify(logits, case.rows)
     _assert_bitwise(logits, expected)
 
 
