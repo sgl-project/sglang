@@ -544,12 +544,18 @@ def test_a_transformer_override_decides_the_recipe(
     tmp_path, base_repo, base_embeds, override_embeds, expected
 ) -> None:
     """A local --component-paths.transformer directory replaces the transformer the loader
-    reads, so its own guidance_embeds, not the base checkpoint's name, sets the default
-    recipe."""
+    reads, so its own path and guidance_embeds, not the base checkpoint's name, set the
+    default recipe."""
     base = _flux_checkpoint(tmp_path / "base", base_repo, guidance_embeds=base_embeds)
     argv = ["--model-path", base]
     if override_embeds is not None:
-        override = tmp_path / "override" / "transformer"
+        # A real component directory sits under the repo it came from.
+        override_repo = (
+            SCHNELL_REPOS[0]
+            if override_embeds is False
+            else "black-forest-labs/FLUX.1-dev"
+        )
+        override = tmp_path / "override" / override_repo / "transformer"
         override.mkdir(parents=True)
         (override / "config.json").write_text(
             json.dumps({"guidance_embeds": override_embeds})
@@ -602,6 +608,91 @@ def test_a_hub_id_transformer_override_decides_by_its_own_repo(
     """An override that is a Hub id decides by the repo id it names, without a download; a
     local override still reads its own config, and no override keeps the base's rule."""
     base = _flux_checkpoint(tmp_path / "base", base_repo, guidance_embeds=base_embeds)
+    sampling_cls, request = _launch_flux(
+        ["--model-path", base, f"--component-paths.transformer={override}"]
+    )
+    assert (
+        sampling_cls.__name__,
+        request.num_inference_steps,
+        request.guidance_scale,
+    ) == expected
+
+
+@pytest.mark.usefixtures("flux_resolution")
+@pytest.mark.parametrize(
+    "base_repo, base_embeds, override_repo, expected",
+    [
+        # A readable local replacement is judged like a base checkpoint: the directory that
+        # holds it has to name a schnell repo as well as set guidance_embeds false.
+        (
+            "black-forest-labs/FLUX.1-dev",
+            True,
+            SCHNELL_REPOS[0],
+            ("FluxSchnellSamplingParams", 4, 0.0),
+        ),
+        (
+            "black-forest-labs/FLUX.1-dev",
+            True,
+            "ostris/OpenFLUX.1",
+            ("FluxSamplingParams", 50, 3.5),
+        ),
+        (
+            SCHNELL_REPOS[0],
+            False,
+            "ostris/OpenFLUX.1",
+            ("FluxSamplingParams", 50, 3.5),
+        ),
+    ],
+)
+def test_a_local_transformer_override_needs_a_schnell_name_too(
+    tmp_path, base_repo, base_embeds, override_repo, expected
+) -> None:
+    """OpenFLUX.1 is de-distilled and also sets guidance_embeds false, so contents alone
+    cannot make a replacement schnell's; its path has to name a schnell repo."""
+    base = _flux_checkpoint(tmp_path / "base", base_repo, guidance_embeds=base_embeds)
+    override = _flux_checkpoint(
+        tmp_path / "override", override_repo, guidance_embeds=False
+    )
+    sampling_cls, request = _launch_flux(
+        [
+            "--model-path",
+            base,
+            f"--component-paths.transformer={Path(override) / 'transformer'}",
+        ]
+    )
+    assert (
+        sampling_cls.__name__,
+        request.num_inference_steps,
+        request.guidance_scale,
+    ) == expected
+
+
+@pytest.mark.usefixtures("flux_resolution")
+@pytest.mark.parametrize(
+    "component, own_embeds, sibling_embeds, expected",
+    [
+        # The guidance half reads the override's own config.json, not a sibling transformer's.
+        ("transformer_dev", True, False, ("FluxSamplingParams", 50, 3.5)),
+        ("transformer_bf16", False, None, ("FluxSchnellSamplingParams", 4, 0.0)),
+    ],
+)
+def test_a_local_override_reads_its_own_config_json(
+    tmp_path, component, own_embeds, sibling_embeds, expected
+) -> None:
+    """A replacement directory not named ``transformer`` decides by its own config, and its
+    path is matched on the directory that holds it."""
+    base = _flux_checkpoint(
+        tmp_path / "base", "black-forest-labs/FLUX.1-dev", guidance_embeds=True
+    )
+    override = tmp_path / "override" / SCHNELL_REPOS[0] / component
+    override.mkdir(parents=True)
+    (override / "config.json").write_text(json.dumps({"guidance_embeds": own_embeds}))
+    if sibling_embeds is not None:
+        sibling = override.parent / "transformer"
+        sibling.mkdir()
+        (sibling / "config.json").write_text(
+            json.dumps({"guidance_embeds": sibling_embeds})
+        )
     sampling_cls, request = _launch_flux(
         ["--model-path", base, f"--component-paths.transformer={override}"]
     )
