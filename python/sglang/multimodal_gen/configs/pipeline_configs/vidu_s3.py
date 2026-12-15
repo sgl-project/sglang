@@ -146,6 +146,14 @@ class ViduS3PipelineConfig(PipelineConfig):
     def extra_dit_components(self, server_args):
         return ("transformer_2",)
 
+    def resident_component_gb(self, server_args):
+        if not fold_text_encoder(server_args):
+            # the loader keeps an unfolded T5Gemma on the CPU
+            return {"text_encoder": 0.0}
+        # bf16 T5Gemma-9B encoder: folding splits its 15.5 GiB of projections,
+        # and every GPU keeps the 1.71 GiB embedding whole
+        return {"text_encoder": 1.71 + 15.5 / server_args.num_gpus}
+
     def supports_disaggregation(self):
         return False
 
