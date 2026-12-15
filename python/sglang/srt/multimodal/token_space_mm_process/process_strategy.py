@@ -8,12 +8,24 @@ from sglang.srt.multimodal.modality import Modality
 
 
 def concat_media_features(item_features):
-    """Concatenate tensors along dim 0 and chain lists, field by field, in item order."""
+    """Concatenate tensors along dim 0 and chain lists, field by field, in item order.
+
+    One request's items can end up on mixed devices: a video that recovered on
+    CPU after a GPU OOM (retry_on_cpu_after_gpu_oom) leaves its field there
+    while its siblings stay on the processing device, and torch.cat would fail
+    on them. Concatenate mixed-device fields on CPU.
+    """
     if len(item_features) == 1:
         return dict(item_features[0])
+
+    def concat_field(values):
+        if len({value.device for value in values}) > 1:
+            values = [value.cpu() for value in values]
+        return torch.cat(values)
+
     return {
         name: (
-            torch.cat([features[name] for features in item_features])
+            concat_field([features[name] for features in item_features])
             if isinstance(item_features[0][name], torch.Tensor)
             else [value for features in item_features for value in features[name]]
         )

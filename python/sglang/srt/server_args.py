@@ -364,6 +364,8 @@ class ServerArgs:
         "HYV4FlashForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
+        "MiniMaxM3SparseForConditionalGeneration",
+        "Step5ForConditionalGeneration",
     )
 
     # The attention-backend allow-list is enforced via
@@ -449,6 +451,15 @@ class ServerArgs:
             type=int,
             default=None,
             help="Deprecated. Use --hybrid-cache-checkpoints-level 2 instead.",
+        )
+        parser.add_argument(
+            "--kda-dwdp-size",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--dense-dwdp-size",
+            dest="dense_dwdp_size",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="Deprecated. Use --dense-dwdp-size instead.",
         )
 
     @classmethod
