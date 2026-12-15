@@ -1,6 +1,6 @@
 """Model-independent parity tests for Rust multimodal source loading.
 
-Covers ``fetch_bytes`` in ``rust/sglang-mm/src/common/fetch.rs`` (via the
+Covers ``fetch_bytes`` in ``rust/sglang-media-fetch/src/lib.rs`` (via the
 ``_core.common.fetch_bytes`` binding), against the Python reference
 ``sglang.srt.multimodal.media_io.get_image_bytes``.
 """

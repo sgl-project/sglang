@@ -1,4 +1,4 @@
-//! Stage 1 of the server MM pipeline: resolve one media source to raw bytes.
+//! Resolve one media source to raw bytes, for `sglang-server` and `sglang-mm`.
 //!
 //! Mirrors the Python `get_image_bytes` source handling (and its precedence):
 //! raw bytes, `http(s)://` (bounded direct download), local files, `data:` URL, else bare
@@ -31,32 +31,6 @@ impl Default for MediaPolicy {
     }
 }
 
-#[cfg(feature = "python")]
-pub(crate) fn python_media_policy(py: pyo3::Python<'_>) -> pyo3::PyResult<MediaPolicy> {
-    use pyo3::prelude::*;
-    let config = py
-        .import("sglang.srt.multimodal.media_io")?
-        .call_method0("media_url_security_config")?;
-    let (domains, megabytes, seconds, allow_local, allow_private): (
-        Vec<String>,
-        u64,
-        Option<f64>,
-        bool,
-        bool,
-    ) = config.extract()?;
-    let timeout = seconds
-        .map(Duration::try_from_secs_f64)
-        .transpose()
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err("Invalid media timeout"))?;
-    Ok(MediaPolicy {
-        domains,
-        allow_private,
-        allow_local,
-        max_file_bytes: megabytes.saturating_mul(1 << 20),
-        timeout,
-    })
-}
-
 #[derive(serde::Deserialize)]
 struct AddressPolicy {
     exceptions: Vec<ipnet::IpNet>,
@@ -67,7 +41,7 @@ struct AddressPolicy {
 fn public_address(ip: IpAddr) -> bool {
     static NETWORKS: std::sync::LazyLock<AddressPolicy> = std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!(
-            "../../../../python/sglang/srt/multimodal/media_networks.json"
+            "../../../python/sglang/srt/multimodal/media_networks.json"
         ))
         .expect("valid bundled media address policy")
     });
@@ -78,6 +52,42 @@ fn public_address(ip: IpAddr) -> bool {
 
 /// Default byte limit for one remote or local media file.
 pub const MAX_FETCH_BYTES: u64 = 64 << 20;
+
+/// Per-request media byte bound when `SGLANG_MM_RS_MAX_REQUEST_MB` is unset.
+/// Every source consumes this aggregate budget; [`MediaPolicy::max_file_bytes`]
+/// additionally caps each file or stream. There is deliberately no item-count
+/// bound: like the Python frontend, a request may carry any number of items
+/// within the byte budget (per-modality counts are the server's
+/// `--limit-mm-data-per-request`).
+pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 1280 << 20;
+
+/// The per-request media byte bound: [`DEFAULT_MAX_REQUEST_BYTES`] unless
+/// `SGLANG_MM_RS_MAX_REQUEST_MB` sets it in MiB, read once per process; `0`
+/// removes it, as the Python frontend bounds each payload but not a request's
+/// total. A value that is not a whole number of MiB is an error, never the
+/// default: `sglang-server` stops at startup on it (`ServerArgs::validate`).
+pub fn max_request_bytes() -> Result<u64, String> {
+    static BYTES: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| max_request_bytes_from(std::env::var(MAX_REQUEST_MB_ENV).ok().as_deref()))
+        .clone()
+}
+
+const MAX_REQUEST_MB_ENV: &str = "SGLANG_MM_RS_MAX_REQUEST_MB";
+
+fn max_request_bytes_from(value: Option<&str>) -> Result<u64, String> {
+    // Empty reads as unset, as for every `EnvInt` on the Python side.
+    let Some(mb) = value.map(str::trim).filter(|mb| !mb.is_empty()) else {
+        return Ok(DEFAULT_MAX_REQUEST_BYTES);
+    };
+    match mb.parse::<u64>() {
+        Ok(0) => Ok(u64::MAX),
+        Ok(mb) => Ok(mb.saturating_mul(1 << 20)),
+        Err(_) => Err(format!(
+            "{MAX_REQUEST_MB_ENV}={mb:?} is not a whole number of MiB (0 removes the total)"
+        )),
+    }
+}
 
 /// A byte allowance shared by every source of one request, charged *as they
 /// stream*, so concurrent fetches stop at their combined size rather than each
@@ -458,6 +468,16 @@ mod tests {
         assert_eq!(fetch_bytes_budgeted(&payload, &budget).unwrap().len(), 4096);
         let err = fetch_bytes_budgeted(&payload, &budget).err().unwrap();
         assert!(err.contains("request media byte budget"), "{err}");
+    }
+
+    /// Values Python's `int()` accepts but that are not a MiB count are
+    /// errors, not a silent fallback to the default.
+    #[test]
+    fn request_bound_env_rejects_values_that_are_not_mib() {
+        for value in ["-1", "1_280", "1.5", "lots"] {
+            let error = max_request_bytes_from(Some(value)).unwrap_err();
+            assert!(error.contains("SGLANG_MM_RS_MAX_REQUEST_MB"), "{error}");
+        }
     }
 
     /// Small local files consume exactly their size.

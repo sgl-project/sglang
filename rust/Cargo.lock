@@ -4258,6 +4258,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sglang-media-fetch"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ipnet",
+ "libc",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "sglang-mm"
 version = "0.1.0"
 dependencies = [
@@ -4265,15 +4278,10 @@ dependencies = [
  "blake3",
  "half",
  "image",
- "ipnet",
- "libc",
  "numpy",
  "pyo3",
  "rayon",
- "serde",
- "serde_json",
- "ureq",
- "url",
+ "sglang-media-fetch",
 ]
 
 [[package]]
@@ -4335,7 +4343,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sglang-api-types",
- "sglang-mm",
+ "sglang-media-fetch",
  "sglang-processor",
  "sha2",
  "socket2",
