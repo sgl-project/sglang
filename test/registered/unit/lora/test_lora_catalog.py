@@ -41,7 +41,7 @@ class _Ranks:
             load_weights=self._load_weights,
             unload_weights=self._unload_weights,
             ids_in_use=lambda: set(self.in_use),
-            abort_requests=lambda lora_id, message: self.aborted.append(lora_id),
+            abort_requests=self._abort_requests,
             send_output=lambda output, req: self.replies.append(
                 (req.lora_name, output.success)
             ),
@@ -57,15 +57,32 @@ class _Ranks:
         self.weights.pop(req.lora_id, None)
         return LoRAUpdateOutput(success=True)
 
-    def load(self, name, lora_id=None):
-        """A load request, then the step of that iteration."""
+    def _abort_requests(self, lora_id, message):
+        self.aborted.append(lora_id)
+        self.in_use.discard(lora_id)
+
+    def load(self, name, lora_id=None, pinned=False):
+        """A load request, then the steps that follow while no request
+        arrives."""
         result = self.catalog.load(
             LoadLoRAAdapterReqInput(
-                lora_name=name, lora_path=f"/{name}", lora_id=lora_id or f"{name}-1"
+                lora_name=name,
+                lora_path=f"/{name}",
+                lora_id=lora_id or f"{name}-1",
+                pinned=pinned,
             )
         )
-        self.catalog.step()
+        self.settle()
         return result
+
+    def settle(self):
+        """Run steps until there is nothing left to do."""
+        for _ in range(10):
+            step = self.catalog.plan_step()
+            if step is None:
+                return
+            self.catalog.apply_step(step)
+        raise AssertionError("the catalog keeps planning steps")
 
     def request(self, name):
         """A request naming `name` arrives and stays queued."""
@@ -79,27 +96,76 @@ class _Ranks:
 
 
 class TestLoRACatalogCache(CustomTestCase):
-    def test_evicted_adapters_requested_together_are_all_served(self):
-        """With room for one, two evicted adapters wait in turn: the second is
-        read back once the first is no longer held, and neither is aborted."""
+    def test_eviction_of_a_held_adapter_lets_its_holders_finish(self):
+        """The victim's name moves to a new id at once, so new requests stop
+        joining the old copy; the old copy is freed once its last holder
+        leaves, and that makes room for the adapter waiting."""
+        ranks = _Ranks(max_host_loras=1)
+        ranks.load("a")
+        ranks.load("b")
+        holder = ranks.request("b")
+        waiting = ranks.request("a")
+        ranks.catalog.step()
+        self.assertNotEqual(ranks.id_of("b"), holder)
+        self.assertTrue(ranks.catalog.is_on_cpu(holder))
+        new_id, _ = ranks.catalog.resolve("b")
+        self.assertEqual(new_id, ranks.id_of("b"))
+        self.assertFalse(ranks.catalog.is_on_cpu(new_id))
+
+        ranks.catalog.step()
+        self.assertIn(holder, ranks.weights, "its holder still runs")
+        self.assertFalse(ranks.catalog.is_on_cpu(waiting), "no room yet")
+
+        ranks.in_use.discard(holder)
+        ranks.catalog.step()
+        self.assertNotIn(holder, ranks.weights)
+        self.assertTrue(ranks.catalog.is_on_cpu(waiting))
+        self.assertEqual(ranks.aborted, [])
+
+    def test_read_backs_follow_the_order_their_first_requests_arrived(self):
         ranks = _Ranks(max_host_loras=1)
         for name in ("a", "b", "c"):
             ranks.load(name)
-        self.assertEqual(set(ranks.weights.values()), {"c"})
+        first = ranks.request("b")
+        second = ranks.request("a")
+        # A later request for b makes it the most recent, not the first.
+        ranks.request("b")
+        ranks.settle()
+        self.assertTrue(ranks.catalog.is_on_cpu(first))
+        self.assertFalse(ranks.catalog.is_on_cpu(second))
 
-        a_id, b_id = ranks.request("a"), ranks.request("b")
-        ranks.catalog.step()
-        self.assertTrue(ranks.catalog.is_on_cpu(a_id))
-        self.assertFalse(ranks.catalog.is_on_cpu(b_id))
+    def test_the_victim_is_the_least_recently_requested_adapter(self):
+        ranks = _Ranks(max_host_loras=2)
+        ranks.load("a")
+        ranks.load("b")
+        ranks.in_use.discard(ranks.request("a"))
+        ranks.load("c")
+        self.assertEqual(ranks.id_of("a"), "a-1")
+        self.assertNotEqual(ranks.id_of("b"), "b-1")
 
-        ranks.catalog.step()
-        self.assertFalse(ranks.catalog.is_on_cpu(b_id), "a is still held")
+    def test_pinned_adapters_filling_the_cap_refuse_what_cannot_fit(self):
+        """Nothing can ever make room: a request for an evicted adapter and a
+        new load fail at once instead of waiting forever."""
+        ranks = _Ranks(max_host_loras=2)
+        ranks.load("c")
+        ranks.load("p1", pinned=True)
+        ranks.load("p2", pinned=True)
+        self.assertFalse(ranks.catalog.is_on_cpu(ranks.id_of("c")))
+        lora_id, error = ranks.catalog.resolve("c")
+        self.assertIsNone(lora_id)
+        self.assertIn("fill --max-host-loras", error)
+        result = ranks.load("d")
+        self.assertFalse(result.success)
+        self.assertIn("fill --max-host-loras", result.error_message)
 
-        ranks.in_use.discard(a_id)
-        ranks.catalog.step()
-        self.assertTrue(ranks.catalog.is_on_cpu(b_id))
-        self.assertEqual(set(ranks.weights.values()), {"b"})
-        self.assertEqual(ranks.aborted, [])
+    def test_pinned_load_that_fills_the_cap_fails_the_requests_waiting(self):
+        ranks = _Ranks(max_host_loras=2)
+        ranks.load("p1", pinned=True)
+        ranks.load("a")
+        ranks.load("b")
+        waiting = ranks.request("a")
+        ranks.load("p2", pinned=True)
+        self.assertEqual(ranks.aborted, [waiting])
 
     def test_eviction_assigns_the_same_new_id_on_every_rank(self):
         """Ranks fed the same loads and requests assign the evicted adapter the
@@ -113,29 +179,29 @@ class TestLoRACatalogCache(CustomTestCase):
         self.assertEqual(new_ids[0], new_ids[1])
         self.assertNotEqual(new_ids[0], "a-1")
 
-    def test_step_planned_before_a_request_named_its_victim_does_not_evict_it(self):
+    def test_request_between_planning_and_applying_an_eviction_keeps_its_copy(self):
         """Under PP a step applies after the requests of its iteration; one of
-        them may name the adapter the step chose to evict."""
+        them may name the adapter the step evicts."""
         ranks = _Ranks(max_host_loras=1)
         ranks.load("a")
         ranks.load("b")
-        waiting = ranks.request("a")
+        ranks.request("a")
         step = ranks.catalog.plan_step()
         self.assertEqual(step.evict, [("b", "b-1")])
-        ranks.request("b")
+        holder = ranks.request("b")
         ranks.catalog.apply_step(step)
-        self.assertEqual(ranks.id_of("b"), "b-1")
-        self.assertIn("b-1", ranks.weights)
-        self.assertFalse(ranks.catalog.is_on_cpu(waiting), "no room yet")
+        self.assertNotEqual(ranks.id_of("b"), holder)
+        self.assertIn(holder, ranks.weights)
+        ranks.settle()
+        self.assertIn(holder, ranks.weights)
 
     def test_failed_read_back_drops_the_weights_and_fails_its_requests(self):
         ranks = _Ranks(max_host_loras=1)
         ranks.load("a")
         ranks.load("b")
-        ranks.in_use.clear()
         waiting = ranks.request("a")
         ranks.fail_loads = True
-        ranks.catalog.step()
+        ranks.settle()
         self.assertEqual(ranks.aborted, [waiting])
         self.assertNotIn(waiting, ranks.weights)
         self.assertFalse(ranks.catalog.is_on_cpu(waiting))

@@ -120,10 +120,11 @@ def _unload(name):
     return Operation(OperationType.UNLOAD, name)
 
 
-def _forward(adapters, same_output_as=None):
+def _forward(adapters, same_output_as=None, expected_error=None):
     return Operation(
         OperationType.FORWARD,
         create_batch_data(adapters),
+        expected_error=expected_error,
         same_output_as=same_output_as,
     )
 
@@ -163,11 +164,12 @@ DYNAMIC_UPDATE_CASE = TestCase(
         _unload(OCR_ADAPTER),
         LIST_MODELS,
         # An unloaded adapter is not loaded again implicitly.
+        _forward(TOPIC_ADAPTER, expected_error="not loaded"),
+        _forward(None),  # 4: base only after unloads (freed slots replayed)
         _load(TOPIC_ADAPTER),
         _load(OCR_ADAPTER),
-        _forward(TOPIC_ADAPTER),  # 4
-        _forward(OCR_ADAPTER),  # 5
-        _forward(None),  # 6: base only after unloads (freed slots replayed)
+        _forward(TOPIC_ADAPTER),  # 5
+        _forward(OCR_ADAPTER),  # 6
         _load(TOPIC_ADAPTER, expected_error="already loaded"),
         # Name reuse: the same name must serve whatever adapter is behind it.
         _unload(QV_ADAPTER),
@@ -303,7 +305,11 @@ class LoRAUpdateServerTestSession:
         self._assert_loaded(response)
 
     def forward(
-        self, prompts: List[str], lora_paths: List[Optional[str]], max_new_tokens: int
+        self,
+        prompts: List[str],
+        lora_paths: List[Optional[str]],
+        max_new_tokens: int,
+        expected_error: Optional[str] = None,
     ):
         response = requests.post(
             DEFAULT_URL_FOR_TEST + "/generate",
@@ -317,6 +323,10 @@ class LoRAUpdateServerTestSession:
                 },
             },
         )
+        if expected_error:
+            self.testcase.assertEqual(response.status_code, 400, response.text)
+            self.testcase.assertIn(expected_error, response.text)
+            return None
         self.testcase.assertTrue(
             response.ok, f"Failed to generate text: {response.text}"
         )
@@ -385,7 +395,10 @@ class TestLoRADynamicUpdate(CustomTestCase):
                         prompts=list(prompts),
                         lora_paths=list(adapters),
                         max_new_tokens=test_case.max_new_tokens,
+                        expected_error=op.expected_error,
                     )
+                    if op.expected_error is not None:
+                        continue
                     if op.same_output_as is None:
                         forward_outputs.append(output)
                     else:
@@ -412,7 +425,9 @@ class TestLoRADynamicUpdate(CustomTestCase):
         recorded = [
             op
             for op in test_case.op_sequence
-            if op.type == OperationType.FORWARD and op.same_output_as is None
+            if op.type == OperationType.FORWARD
+            and op.same_output_as is None
+            and op.expected_error is None
         ]
         # Eviction pressure by construction: more distinct adapters (plus the
         # base slot) are served than the pool has slots.

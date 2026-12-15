@@ -19,7 +19,7 @@ The following server arguments are relevant for multi-LoRA serving:
 
 * `max_device_loras`: GPU LoRA pool size in adapter slots, including the slot for base-model requests (`None`). A batch holds at most this many distinct adapters, and pinned adapters keep their slots. With pipeline parallelism, the pool is shared across all in-flight microbatches. More slots reserve more GPU memory. Defaults to 8.
 
-* `max_host_loras`: Maximum number of LoRA adapters held in host (CPU) memory at a time; beyond it, the least recently used unpinned adapter is unloaded when another is loaded. Must be greater than or equal to `max_device_loras`. Unset means no limit.
+* `max_host_loras`: Maximum number of LoRA adapters held in host (CPU) memory at a time; beyond it, the least recently requested unpinned adapter is evicted. An evicted adapter stays loaded under its name: its running requests finish on the old weights, and the next request that names it waits while its weights are read back from its path. When pinned adapters alone fill the limit, a request for an evicted adapter, and any further load, fails. Must be greater than or equal to `max_device_loras`. Unset means no limit.
 
 * `device_lora_eviction_policy`: Eviction policy of the GPU LoRA pool when it is full. `lru`: Least Recently Used (default, better cache efficiency). `fifo`: First-In-First-Out. The host tier (`max_host_loras`) is always LRU.
 
@@ -150,6 +150,8 @@ terminate_process(server_process)
 
 
 Instead of specifying all adapters during server startup via `--lora-paths`. You can also load & unload LoRA adapters dynamically via the `/load_lora_adapter` and `/unload_lora_adapter` API.
+
+An unload takes effect at once for new requests: a request that names the adapter afterwards fails with "not loaded" until it is loaded again. The unload call returns once the requests already using the adapter have finished.
 
 Both are admin endpoints: launch the server with `SGLANG_ADMIN_API_KEY=<key>` set (or pass `--admin-api-key <key>`) and send `Authorization: Bearer <key>` with each call. Without an admin key configured, the server answers HTTP 403 (`--api-key` does not unlock them).
 
@@ -457,7 +459,7 @@ Keep these constraints in mind:
 - All adapters must be GPU-pinned (`pinned: true`), including dynamically loaded adapters. You can pin at most `--max-device-loras - 1` adapters; the remaining slot is reserved for the base model.
 - Decode CUDA graphs are supported. LoRA prefill runs eagerly when DPA is enabled.
 - `--max-device-loras` limits the union of adapters active across all DP ranks in a synchronized forward, not the adapters on one rank alone.
-- Dynamic load and unload requests are sent to every DP rank. An operation succeeds only if every rank reports success. After a partially successful load, retry unloading the same adapter name before loading it again.
+- Dynamic load and unload requests are sent to every DP rank. An operation succeeds only if every rank reports success; a load that fails on any rank is undone on every rank.
 - The built-in LoRA memory pool does not support `--enable-lora-overlap-loading` with DPA. The server rejects that combination rather than allowing DP ranks to assign different GPU slots.
 
 ## LoRA Overlap Loading

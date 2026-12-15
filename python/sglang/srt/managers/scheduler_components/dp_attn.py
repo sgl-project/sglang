@@ -845,8 +845,11 @@ def prepare_mlp_sync_batch_raw(
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
     if full_gc_vote is not None and metadata_ready:
         full_gc_vote.any = mlp_sync_info.any_full_gc_vote
-    if lora_catalog_vote is not None and metadata_ready:
-        lora_catalog_vote.any = mlp_sync_info.any_lora_catalog_vote
+    if lora_catalog_vote is not None:
+        # Ungathered, this rank cannot tell that no other rank holds it.
+        lora_catalog_vote.any = (
+            not metadata_ready or mlp_sync_info.any_lora_catalog_vote
+        )
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(

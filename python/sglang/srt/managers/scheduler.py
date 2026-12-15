@@ -3872,9 +3872,12 @@ class Scheduler(
     ) -> Optional[str]:
         """Set the request's adapter id from its adapter name, before its Req
         and extra_key are built; returns the error that rejects it."""
-        # An id sent with the request is never trusted.
+        if self.lora_catalog is None:
+            # Without LoRA, a client's id only namespaces the prefix cache.
+            return None
+        # With LoRA, an id sent with the request is never trusted.
         recv_req.lora_id = None
-        if recv_req.lora_name is None or self.lora_catalog is None:
+        if recv_req.lora_name is None:
             return None
         recv_req.lora_id, error = self.lora_catalog.resolve(recv_req.lora_name)
         return error
@@ -3930,7 +3933,9 @@ class Scheduler(
             self._flush_linker_ingress_batch()
         if (lora_error := self._resolve_lora(recv_req)) is not None:
             self._reject_bad_request(
-                self._create_refused_generation_req(recv_req), lora_error
+                self._create_refused_generation_req(recv_req),
+                lora_error,
+                warn_once=True,
             )
             return
         # Route: normal request / session request / session-not-found
@@ -4688,10 +4693,17 @@ class Scheduler(
             transfer_backend=self.transfer_backend,
         )
 
-    def _reject_bad_request(self, req: Req, error_msg: str) -> None:
-        """Return a validation error as a 400 without running the model."""
+    def _reject_bad_request(
+        self, req: Req, error_msg: str, *, warn_once: bool = False
+    ) -> None:
+        """Return a validation error as a 400 without running the model.
+        `warn_once` logs a warning on the replying rank instead of an error on
+        every rank."""
         self._flush_linker_ingress_batch()
-        logger.error(f"{error_msg}, {req.rid=}")
+        if not warn_once:
+            logger.error(f"{error_msg}, {req.rid=}")
+        elif is_scheduler_io_rank():
+            logger.warning(f"{error_msg}, {req.rid=}")
         prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
         self.request_retirer.retire_unadmitted(req)
 
@@ -4873,7 +4885,7 @@ class Scheduler(
         )
         req.tokenizer = self.tokenizer
         if lora_error is not None:
-            self._reject_bad_request(req, lora_error)
+            self._reject_bad_request(req, lora_error, warn_once=True)
             return
         self._maybe_namespace_elastic_radix_cache(req)
         self._record_kv_event_lora_name(req, recv_req.lora_name)
