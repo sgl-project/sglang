@@ -5,7 +5,7 @@ export const config = {
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
-  runModes: (s) => (s.hw === "xeon" ? ["python"] : ["python", "docker"]),
+  runModes: (s) => (["xeon", "arc_b"].includes(s.hw) ? ["python"] : ["python", "docker"]),
   groupHardware: false,
   matchDims: [],
   overlayDims: [
