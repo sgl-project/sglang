@@ -974,6 +974,7 @@ class TestDSV4HiSparseEagerBackup(unittest.TestCase):
         coordinator.compress_ratio = 4
         coordinator.device_buffer_size = DEVICE_BUFFER_SIZE
         coordinator._skip_first_backup = [False] * batch_size
+        coordinator.ssd_tier = None
         coordinator.req_to_device_buffer = device_locs[:, None]
         coordinator.req_to_host_pool = None
         coordinator.req_to_host_pool_allocated_len = None

@@ -1444,6 +1444,7 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
         device_capacity_tokens: int,
         start_layer: int,
         end_layer: int,
+        host_token_capacity: int | None = None,
     ):
         super().__init__(
             buffer_info=buffer_info,
@@ -1454,6 +1455,7 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
             device_capacity_tokens=device_capacity_tokens,
             start_layer=start_layer,
             end_layer=end_layer,
+            host_token_capacity=host_token_capacity,
         )
 
     def get_contiguous_buf_infos(self):

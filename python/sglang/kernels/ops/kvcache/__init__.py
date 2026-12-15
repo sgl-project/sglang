@@ -65,6 +65,7 @@ _TRITON_KERNELS = [
     ("mla_buffer", "set_mla_kv_buffer_triton"),
     ("mla_buffer", "get_mla_kv_buffer_triton"),
     ("mxfp8_dequant_paged", "mxfp8_dequant_paged"),
+    ("hisparse_ssd", "resolve_ssd_misses"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_kernel(
