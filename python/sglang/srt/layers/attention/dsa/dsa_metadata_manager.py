@@ -11,7 +11,6 @@ from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_draft_extend_metadata,
     fused_dsa_target_verify_metadata,
 )
-from sglang.srt.environ import envs
 from sglang.srt.utils import is_cuda, is_hip
 
 if TYPE_CHECKING:
@@ -43,14 +42,9 @@ class DSAMetadataManagementMixin:
             self.dsa_index_kpool, self.physical_page_size, self.dsa_index_topk
         )
         self.experimental_kpool_metadata_fusion = supported and (is_cuda() or _is_hip)
-        bounded_grid = envs.SGLANG_OPT_DSA_METADATA_BOUNDED_GRID.get()
-        self._fused_decode_metadata = partial(
-            fused_dsa_decode_metadata, bounded_grid=bounded_grid
-        )
+        self._fused_decode_metadata = fused_dsa_decode_metadata
         self._fused_verify_metadata = fused_dsa_target_verify_metadata
-        self._fused_draft_extend_metadata = partial(
-            fused_dsa_draft_extend_metadata, bounded_grid=bounded_grid
-        )
+        self._fused_draft_extend_metadata = fused_dsa_draft_extend_metadata
         if self.experimental_kpool_metadata_fusion:
             from sglang.kernels.ops.attention.dsa.kpool_metadata.decode import (
                 fused_dsa_decode_metadata_kpool as decode,
