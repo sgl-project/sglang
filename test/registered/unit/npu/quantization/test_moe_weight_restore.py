@@ -3,18 +3,27 @@
 Tests the real ``NPUUnquantMoEMethod.restore_weights_before_loading`` and
 ``UnquantizedFusedMoEMethod`` dispatch by patching ``_is_npu`` and
 ``npu_format_cast`` so the tests run on CPU without NPU hardware.
-
-Run:  pytest test/registered/unit/npu/quantization/test_moe_weight_restore.py -v
 """
 
-import pytest
+import unittest
+
 import torch
 import torch.nn as nn
 from unittest.mock import patch, MagicMock
 
+from sglang.test.ci.ci_register import register_npu_ci
 
-# We must patch _is_npu before importing the modules that read it at
-# module scope.  Import lazily inside each test with the patch active.
+register_npu_ci(est_time=1, suite="extra-a-test-npu")
+
+# Initialize the quantization package before the NPU backend to avoid its
+# base_config / linear_method_npu circular import on a cold interpreter.
+import sglang.srt.layers.quantization  # noqa: F401
+from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+    NPUUnquantMoEMethod,
+    NPUW4A8MXFP4MoEMethod,
+)
+from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+from sglang.test.test_utils import CustomTestCase
 
 
 def _make_layer(w13_shape=(2, 4, 8), w2_shape=(2, 8, 4)):
@@ -31,9 +40,6 @@ def _make_layer(w13_shape=(2, 4, 8), w2_shape=(2, 8, 4)):
 
 def _attach_unquant_kernels(layer):
     """Attach NPUUnquantMoEMethod kernels to the layer."""
-    from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
-        NPUUnquantMoEMethod,
-    )
     layer.w13_kernel = NPUUnquantMoEMethod()
     layer.w2_kernel = NPUUnquantMoEMethod()
     return layer
@@ -41,15 +47,12 @@ def _attach_unquant_kernels(layer):
 
 def _attach_quantized_kernels(layer):
     """Attach a quantized _NPUMoEMethodBase kernel to the layer."""
-    from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
-        NPUW4A8MXFP4MoEMethod,
-    )
     layer.w13_kernel = NPUW4A8MXFP4MoEMethod()
     layer.w2_kernel = NPUW4A8MXFP4MoEMethod()
     return layer
 
 
-class TestRestoreWeightsBeforeLoadingUnquant:
+class TestRestoreWeightsBeforeLoadingUnquant(CustomTestCase):
     """Tests for NPUUnquantMoEMethod.restore_weights_before_loading."""
 
     @patch("sglang.srt.hardware_backend.npu.quantization.moe_methods.npu_format_cast")
@@ -89,34 +92,20 @@ class TestRestoreWeightsBeforeLoadingUnquant:
 
     @patch("sglang.srt.hardware_backend.npu.quantization.moe_methods.npu_format_cast")
     @patch("sglang.srt.hardware_backend.npu.utils._is_npu", True)
-    def test_preserves_data_ptr(self, mock_format_cast):
-        """When npu_format_cast returns same data_ptr, no copy is needed."""
+    def test_assigns_new_tensor(self, mock_format_cast):
+        """When npu_format_cast returns a new tensor, weight.data is reassigned."""
         layer = _make_layer()
         _attach_unquant_kernels(layer)
 
-        original_ptr = layer.w13_weight.data.data_ptr()
-        mock_format_cast.side_effect = lambda t, fmt=None, **kw: t  # same tensor
-
-        layer.w13_kernel.restore_weights_before_loading(layer, "w13")
-        assert layer.w13_weight.data.data_ptr() == original_ptr
-
-    @patch("sglang.srt.hardware_backend.npu.quantization.moe_methods.npu_format_cast")
-    @patch("sglang.srt.hardware_backend.npu.utils._is_npu", True)
-    def test_copy_when_data_ptr_changes(self, mock_format_cast):
-        """When npu_format_cast returns a new tensor, data is copied back."""
-        layer = _make_layer()
-        _attach_unquant_kernels(layer)
-
-        original_ptr = layer.w13_weight.data.data_ptr()
         new_tensor = layer.w13_weight.data.clone()
         mock_format_cast.side_effect = lambda t, fmt=None, **kw: new_tensor
 
         layer.w13_kernel.restore_weights_before_loading(layer, "w13")
-        # data_ptr is preserved because copy_ was used
-        assert layer.w13_weight.data.data_ptr() == original_ptr
+        # weight.data is now the tensor returned by npu_format_cast
+        assert layer.w13_weight.data.data_ptr() == new_tensor.data_ptr()
 
 
-class TestRestoreWeightsBeforeLoadingQuantized:
+class TestRestoreWeightsBeforeLoadingQuantized(CustomTestCase):
     """Tests that quantized _NPUMoEMethodBase kernels no-op safely."""
 
     @patch("sglang.srt.hardware_backend.npu.utils._is_npu", True)
@@ -147,34 +136,37 @@ class TestRestoreWeightsBeforeLoadingQuantized:
         assert torch.equal(layer.w2_weight.data, w2_before)
 
 
-class TestRestoreDispatchLoop:
-    """Tests for the unquant.py dispatch loop."""
+class TestRestoreDispatchLoop(CustomTestCase):
+    """Tests for the UnquantizedFusedMoEMethod dispatch."""
 
     @patch("sglang.srt.hardware_backend.npu.quantization.moe_methods.npu_format_cast")
     @patch("sglang.srt.layers.quantization.unquant._is_npu", True)
     def test_dispatch_calls_both_kernels(self, mock_format_cast):
-        """The dispatch loop should call restore on both w13_kernel and w2_kernel."""
+        """The real UnquantizedFusedMoEMethod dispatch should call both kernels."""
         mock_format_cast.side_effect = lambda t, fmt=None, **kw: t
         layer = _make_layer()
         _attach_unquant_kernels(layer)
 
-        # Simulate the dispatch from UnquantizedFusedMoEMethod
-        for prefix in ("w13", "w2"):
-            kernel = getattr(layer, f"{prefix}_kernel", None)
-            if kernel is not None:
-                kernel.restore_weights_before_loading(layer, prefix)
+        method = UnquantizedFusedMoEMethod()
+        method.restore_weights_before_loading(layer)
 
         assert mock_format_cast.call_count == 2
 
-    @patch("sglang.srt.hardware_backend.npu.utils._is_npu", True)
-    def test_missing_kernel_skipped(self):
+    @patch("sglang.srt.hardware_backend.npu.quantization.moe_methods.npu_format_cast")
+    @patch("sglang.srt.layers.quantization.unquant._is_npu", True)
+    def test_missing_kernel_skipped(self, mock_format_cast):
         """If w2_kernel is None, the dispatch should skip it gracefully."""
+        mock_format_cast.side_effect = lambda t, fmt=None, **kw: t
         layer = _make_layer()
         _attach_unquant_kernels(layer)
         layer.w2_kernel = None
 
-        for prefix in ("w13", "w2"):
-            kernel = getattr(layer, f"{prefix}_kernel", None)
-            if kernel is not None:
-                kernel.restore_weights_before_loading(layer, prefix)
-        # Should not raise
+        method = UnquantizedFusedMoEMethod()
+        method.restore_weights_before_loading(layer)
+
+        # Only w13_kernel was called
+        assert mock_format_cast.call_count == 1
+
+
+if __name__ == "__main__":
+    unittest.main()
