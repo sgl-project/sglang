@@ -1486,7 +1486,9 @@ class OpenAIServingChat(OpenAIServingBase):
         if not request.messages:
             return "Messages cannot be empty."
 
-        template_error = self._chat_template_error(request)
+        template_error = request_chat_template_error(
+            request.chat_template_kwargs, self.default_chat_template_kwargs
+        )
         if template_error is not None:
             return template_error
         if (
@@ -2461,23 +2463,14 @@ class OpenAIServingChat(OpenAIServingBase):
             result.reasoning_end_token_ids = list(token_ids)
         return result
 
-    def _chat_template_error(self, request: ChatCompletionRequest) -> Optional[str]:
-        """request_chat_template_error, except for the operator's chat_template
-        that _apply_request_defaults merged into this request. Native prompt
-        preparation merges before validation and rendering run again."""
-        kwargs = request.chat_template_kwargs or {}
-        if request._chat_template_from_defaults and kwargs.get("chat_template") == (
-            self.default_chat_template_kwargs or {}
-        ).get("chat_template"):
-            return None
-        return request_chat_template_error(kwargs)
-
     def _apply_request_defaults(self, request: ChatCompletionRequest) -> None:
-        """Settle the thinking and effort that rendering reads; repeating it
-        changes nothing."""
-        # Every render of a chat-shaped request starts here, including routes
-        # that build a ChatCompletionRequest without running _validate_request.
-        template_error = self._chat_template_error(request)
+        """Reject a request-supplied chat_template, then settle the thinking and
+        effort that rendering reads; repeating it changes nothing. Every render of
+        a chat-shaped request starts here, including routes that build a
+        ChatCompletionRequest without running _validate_request."""
+        template_error = request_chat_template_error(
+            request.chat_template_kwargs, self.default_chat_template_kwargs
+        )
         if template_error is not None:
             raise ValueError(template_error)
         requested_efforts = (
@@ -2493,11 +2486,6 @@ class OpenAIServingChat(OpenAIServingBase):
             _normalize_qwen4_request(request, self.default_chat_template_kwargs)
         if self.default_chat_template_kwargs:
             ctk = dict(request.chat_template_kwargs or {})
-            if (
-                "chat_template" in self.default_chat_template_kwargs
-                and "chat_template" not in ctk
-            ):
-                request._chat_template_from_defaults = True
             for k, v in self.default_chat_template_kwargs.items():
                 ctk.setdefault(k, v)
             request.chat_template_kwargs = ctk

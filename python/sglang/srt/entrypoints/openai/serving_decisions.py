@@ -269,7 +269,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
 
     def _chat_template_kwargs(self, request_kwargs: Dict[str, Any]) -> Dict[str, Any]:
         # Every /v1/decisions and /v1/systemone render takes its kwargs from here.
-        template_error = request_chat_template_error(request_kwargs)
+        template_error = request_chat_template_error(
+            request_kwargs, self.default_chat_template_kwargs
+        )
         if template_error is not None:
             raise ValueError(template_error)
         if self.question_encoder is not None:

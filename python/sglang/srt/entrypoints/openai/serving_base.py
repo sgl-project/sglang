@@ -25,15 +25,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def request_chat_template_error(chat_template_kwargs: Optional[dict]) -> Optional[str]:
+def request_chat_template_error(
+    chat_template_kwargs: Optional[dict],
+    default_chat_template_kwargs: Optional[dict],
+) -> Optional[str]:
     """Why a request's ``chat_template_kwargs`` may not be rendered, or None.
 
     ``apply_chat_template`` compiles a ``chat_template`` kwarg in place of the
-    server's template, so a request may carry the key, whatever its value, only
-    when the server runs with --trust-request-chat-template. Every route that
-    merges request kwargs into render kwargs calls this first.
+    server's template, so a request may carry the key only when the server runs
+    with --trust-request-chat-template, or with the value
+    --default-chat-template-kwargs sets: the server merges that value into
+    requests itself, and it renders nothing new. Every route that merges
+    request kwargs into render kwargs calls this first.
     """
     if not chat_template_kwargs or "chat_template" not in chat_template_kwargs:
+        return None
+    defaults = default_chat_template_kwargs or {}
+    if (
+        "chat_template" in defaults
+        and chat_template_kwargs["chat_template"] == defaults["chat_template"]
+    ):
         return None
     if get_serving().trust_request_chat_template:
         return None

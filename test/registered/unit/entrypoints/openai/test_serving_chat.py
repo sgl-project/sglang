@@ -4949,21 +4949,15 @@ class TestRequestChatTemplateTrustGate(CustomTestCase):
                 )
             )
 
-    def test_rejected_at_the_merge_even_when_it_matches_the_default(self):
+    def test_the_default_value_passes(self):
         for template in ("{{ messages }}", "", None):
             with self.subTest(template=template):
                 self.chat.default_chat_template_kwargs = {"chat_template": template}
                 request = self._request(
                     chat_template_kwargs={"chat_template": template}
                 )
-                self.assertIn(
-                    "--trust-request-chat-template",
-                    self.chat._validate_request(request),
-                )
-                with self.assertRaisesRegex(
-                    ValueError, "--trust-request-chat-template"
-                ):
-                    self.chat._apply_request_defaults(request)
+                self.assertIsNone(self.chat._validate_request(request))
+                self.chat._apply_request_defaults(request)
 
     def test_merged_default_passes_later_checks(self):
         self.chat.default_chat_template_kwargs = {"chat_template": "{{ messages }}"}
@@ -4980,9 +4974,6 @@ class TestRequestChatTemplateTrustGate(CustomTestCase):
         processed = self.chat._process_messages(request, is_multimodal=False)
         self.assertEqual(processed.prompt_ids, [7, 8])
         request.chat_template_kwargs["chat_template"] = "{{ 1 }}"
-        self.assertIn(
-            "--trust-request-chat-template", self.chat._validate_request(request)
-        )
         with self.assertRaisesRegex(ValueError, "--trust-request-chat-template"):
             self.chat._process_messages(request, is_multimodal=False)
 

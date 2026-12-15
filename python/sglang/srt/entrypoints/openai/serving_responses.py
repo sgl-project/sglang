@@ -467,7 +467,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         # Validate model
         if not self.tokenizer_manager:
             return self.create_error_response("Model not loaded")
-        template_error = request_chat_template_error(request.chat_template_kwargs)
+        template_error = request_chat_template_error(
+            request.chat_template_kwargs, self.default_chat_template_kwargs
+        )
         if template_error is not None:
             return self.create_error_response(
                 template_error, param="chat_template_kwargs"
