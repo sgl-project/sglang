@@ -224,16 +224,6 @@ class Magi2DenoisingStage(DenoisingStage):
         self.guidance_key = guidance_key
         self.refiner_only = refiner_only
 
-    def default_workload_iterations(
-        self, batch: Req, num_inference_steps: int
-    ) -> int | None:
-        if not self.refiner_only:
-            return num_inference_steps
-        if not batch.extra["magi2_enable_refiner"]:
-            return None
-        # the refiner runs its own step count whatever the preview's steps
-        return batch.sampling_params.refiner_num_inference_steps
-
     def _owns_compile_warmup_lifecycle(self) -> bool:
         # The base tests whether forward is inherited, so not overriding this would
         # silently disable offload-during-compile rather than raise.

@@ -1305,15 +1305,6 @@ class Cosmos3DenoisingStage(PipelineStage):
 
     parallelism_type = StageParallelismType.REPLICATED
 
-    def default_workload_iterations(
-        self, batch: Req, num_inference_steps: int
-    ) -> int | None:
-        # distilled checkpoints run a fixed sigma schedule whatever steps are requested
-        distilled_sigmas = self.server_args.pipeline_config.distilled_sigmas
-        return (
-            num_inference_steps if distilled_sigmas is None else len(distilled_sigmas)
-        )
-
     def __init__(
         self,
         transformer,

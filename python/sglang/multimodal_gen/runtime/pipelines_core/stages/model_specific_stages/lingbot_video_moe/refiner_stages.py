@@ -136,10 +136,6 @@ class LingBotVideoRefinementStage(LingBotVideoDenoisingStage):
         batch.scheduler = scheduler
         batch.timesteps = scheduler.timesteps
         batch.num_inference_steps = len(scheduler.timesteps)
-        if batch.is_warmup:
-            # the refiner schedule comes from config, not from the request's steps
-            num_steps = len(scheduler.timesteps)
-            batch.record_stage_iterations(num_steps, num_steps)
         batch.guidance_scale = config.refiner_guidance_scale
         # Set once at request init from the base scale, which the refiner replaces.
         batch.do_classifier_free_guidance = config.refiner_guidance_scale > 1.0

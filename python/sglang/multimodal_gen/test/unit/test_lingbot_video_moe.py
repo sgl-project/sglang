@@ -1015,7 +1015,6 @@ def _refiner_prepared(monkeypatch, *, base_scale, refiner_scale):
     config = LingBotVideoMoEPipelineConfig()
     config.refiner_guidance_scale = refiner_scale
     batch = SimpleNamespace(
-        is_warmup=False,
         scheduler=_StubScheduler(),
         timesteps=None,
         num_inference_steps=None,

@@ -391,29 +391,6 @@ class Req:
         target = self.extra.get("warmup_target_num_inference_steps")
         return int(self.num_inference_steps if target is None else target)
 
-    def record_stage_iterations(
-        self,
-        measured_iterations: int,
-        target_iterations: int | None = None,
-    ) -> None:
-        """Record a warmup stage loop whose length is only known inside it.
-
-        Stages whose loop length is a formula of the step count declare it in
-        ``PipelineStage.default_workload_iterations`` instead. ``None`` scales
-        the measured count from the warmup's steps to the default request's.
-        """
-        metrics = self.metrics
-        if not self.is_warmup or metrics is None or metrics.suppress_stage_breakdown:
-            return
-        measured = max(1, int(measured_iterations))
-        if target_iterations is None:
-            measured_request_steps = max(1, int(self.num_inference_steps))
-            target_request_steps = max(1, self.warmup_target_num_inference_steps())
-            target_iterations = (
-                measured * target_request_steps + measured_request_steps - 1
-            ) // measured_request_steps
-        metrics.record_stage_iterations(measured, target_iterations)
-
     def validate(self):
         """Initialize dependent fields after dataclass initialization."""
         if getattr(self.sampling_params, "data_type", None) == DataType.ACTION:

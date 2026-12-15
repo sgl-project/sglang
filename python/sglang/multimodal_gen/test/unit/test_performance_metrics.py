@@ -16,33 +16,12 @@ from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
-from sglang.multimodal_gen.runtime.pipelines_core.stages.causal_denoising import (
-    CausalDMDDenoisingStage,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
-from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising_dmd import (
-    DmdDenoisingStage,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3 import (
-    Cosmos3DenoisingStage,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising_av import (
     LTX2RefinementStage,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.denoising import (
-    Magi2DenoisingStage,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
     MiniMaxH3DenoisingStage,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.mova import (
-    MOVADenoisingStage,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.qwen_image21 import (
-    QwenImage21DenoisingStage,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.denoising import (
-    ProgressiveDenoisingStageRouter,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
     TextEncodingStage,
@@ -806,120 +785,29 @@ def test_log_request_summary_records_requested_tag(monkeypatch, tmp_path):
     assert "custom_tag" in (tmp_path / "performance.log").read_text()
 
 
-def test_request_metrics_attribute_steps_and_iterations_to_the_active_stage():
+def test_request_metrics_attribute_steps_to_the_active_stage():
     metrics = RequestMetrics("request")
     metrics.record_step(0.125)
-    metrics.record_stage_iterations(1, 1)
     metrics.active_stage_name = "ShapeStage"
     metrics.record_step(0.25)
-    metrics.record_stage_iterations(4, 50)
-    metrics.record_stage_iterations(2, 10)
     metrics.active_stage_name = "PaintStage"
     metrics.record_step(0.5)
 
     assert metrics.steps == [125.0, 250.0, 500.0]
     assert metrics.steps_by_stage == {"ShapeStage": [250.0], "PaintStage": [500.0]}
-    assert metrics.stage_iterations == {"ShapeStage": (6, 60)}
 
 
-def _with_pipeline_config(**fields) -> dict:
-    return {"server_args": SimpleNamespace(pipeline_config=SimpleNamespace(**fields))}
-
-
-def _magi2_batch(enable_refiner: bool) -> SimpleNamespace:
-    return SimpleNamespace(
-        extra={"magi2_enable_refiner": enable_refiner},
-        sampling_params=SimpleNamespace(refiner_num_inference_steps=5),
-    )
-
-
-def _router_attrs() -> dict:
-    standard_stage = DmdDenoisingStage.__new__(DmdDenoisingStage)
-    standard_stage.server_args = _with_pipeline_config(
-        dmd_denoising_steps=[1000, 757, 522]
-    )["server_args"]
-    return {"standard_stage": standard_stage}
-
-
-@pytest.mark.parametrize(
-    "stage_class,attrs,batch,at_4_steps,at_50_steps",
-    [
-        (DenoisingStage, {}, None, 4, 50),
-        (MiniMaxH3DenoisingStage, {}, None, 4, 50),
-        (MOVADenoisingStage, {}, None, 4, 50),
-        (
-            Cosmos3DenoisingStage,
-            _with_pipeline_config(distilled_sigmas=None),
-            None,
-            4,
-            50,
-        ),
-        (
-            Cosmos3DenoisingStage,
-            _with_pipeline_config(distilled_sigmas=[1.0, 0.94, 0.83, 0.63]),
-            None,
-            4,
-            4,
-        ),
-        (
-            DmdDenoisingStage,
-            _with_pipeline_config(dmd_denoising_steps=[1000, 757, 522]),
-            None,
-            3,
-            3,
-        ),
-        (
-            LTX2RefinementStage,
-            {"distilled_sigmas": torch.tensor([0.9, 0.73, 0.42, 0.0])},
-            None,
-            3,
-            3,
-        ),
-        (
-            QwenImage21DenoisingStage,
-            _with_pipeline_config(sample_sigmas=None),
-            None,
-            4,
-            50,
-        ),
-        (
-            QwenImage21DenoisingStage,
-            _with_pipeline_config(sample_sigmas=[1.0, 0.75, 0.5, 0.25, 0.1]),
-            None,
-            5,
-            5,
-        ),
-        (Magi2DenoisingStage, {"refiner_only": False}, _magi2_batch(True), 4, 50),
-        (Magi2DenoisingStage, {"refiner_only": True}, _magi2_batch(True), 5, 5),
-        (Magi2DenoisingStage, {"refiner_only": True}, _magi2_batch(False), None, None),
-        (ProgressiveDenoisingStageRouter, _router_attrs(), None, 3, 3),
-        (CausalDMDDenoisingStage, {}, None, None, None),
-        (TextEncodingStage, {}, None, None, None),
-    ],
-)
-def test_stage_declares_its_iterations_at_any_step_count(
-    stage_class, attrs, batch, at_4_steps, at_50_steps
-):
-    stage = stage_class.__new__(stage_class)
-    for name, value in attrs.items():
-        setattr(stage, name, value)
-    assert stage.default_workload_iterations(batch, 4) == at_4_steps
-    assert stage.default_workload_iterations(batch, 50) == at_50_steps
-
-
-@pytest.mark.parametrize("explicit_iterations", [False, True])
 @pytest.mark.parametrize(
     "is_warmup,suppressed",
     [(False, False), (True, True), (True, False)],
     ids=["serving", "default-warmup", "residency-warmup"],
 )
-def test_stage_call_records_warmup_steps_and_iterations(
-    is_warmup, suppressed, explicit_iterations, monkeypatch
+def test_stage_call_attributes_warmup_steps_to_the_profiled_stage(
+    is_warmup, suppressed, monkeypatch
 ):
     req = Req(
         sampling_params=SamplingParams(num_inference_steps=2, perf_dump_path="metrics"),
         is_warmup=is_warmup,
-        extra={"warmup_target_num_inference_steps": 8},
     )
     metrics = req.metrics
     metrics.suppress_stage_breakdown = suppressed
@@ -935,26 +823,22 @@ def test_stage_call_records_warmup_steps_and_iterations(
     monkeypatch.setattr(
         stage, "verify_output", PipelineStage.verify_output.__get__(stage)
     )
+    active_during_forward = []
 
     def forward(batch, args):
+        active_during_forward.append(batch.metrics.active_stage_name)
         for _ in range(2):
             batch.metrics.record_step(0.001)
-        if explicit_iterations:
-            # a loop only known inside: 3 units at 2 steps scale to 12 at 8 steps
-            batch.record_stage_iterations(3)
         return batch
 
     monkeypatch.setattr(stage, "forward", forward)
     assert stage(req, stage.server_args) is req
 
+    assert active_during_forward == ["custom_denoise" if is_warmup else None]
     assert metrics.active_stage_name is None
     assert metrics.steps == ([] if suppressed else [1.0, 1.0])
     if suppressed or not is_warmup:
         assert metrics.steps_by_stage == {}
-        assert metrics.stage_iterations == {}
         return
     assert "custom_denoise" in metrics.stages
     assert metrics.steps_by_stage == {"custom_denoise": [1.0, 1.0]}
-    assert metrics.stage_iterations == {
-        "custom_denoise": (3, 12) if explicit_iterations else (2, 8)
-    }
