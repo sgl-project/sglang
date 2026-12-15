@@ -1061,8 +1061,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             else:
                 num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
-            # Strided views feed prefill GDN and, on the measured layout, target verify
-            # when the backend accepts strided QKV (DP-relabeled decode runs decode).
+            # The strided views feed prefill GDN and strided-QKV verify; DP-relabeled
+            # decode rows run decode kernels, so pick the layout from the logical mode.
             use_strided_prefill_z = (_is_cuda or _is_hip) and (
                 forward_batch.logical_forward_mode.is_extend_without_speculative()
                 or strided_verify_qkv

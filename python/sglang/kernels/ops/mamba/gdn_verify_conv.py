@@ -22,12 +22,12 @@ _INDEX_DTYPES = (torch.int32, torch.int64)
 
 
 @cache_once
-def _jit_gdn_verify_conv_module(draft_tokens: int = 4) -> Module:
-    if draft_tokens not in _SUPPORTED_DRAFT_TOKENS:
+def _jit_gdn_verify_conv_module(draft_token_num: int) -> Module:
+    if draft_token_num not in _SUPPORTED_DRAFT_TOKENS:
         raise ValueError(
-            f"Unsupported draft_tokens={draft_tokens}; expected one of {_SUPPORTED_DRAFT_TOKENS}"
+            f"Unsupported draft_token_num={draft_token_num}; expected one of {_SUPPORTED_DRAFT_TOKENS}"
         )
-    args = make_cpp_args(is_arch_support_pdl(), draft_tokens)
+    args = make_cpp_args(is_arch_support_pdl(), draft_token_num)
     return load_jit(
         "gdn_verify_conv",
         *args,
@@ -58,6 +58,7 @@ def gdn_verify_conv_window(
 
 
 def gdn_verify_conv_supported(
+    *,
     x: torch.Tensor,
     conv_states: torch.Tensor,
     weight: torch.Tensor,
@@ -103,8 +104,9 @@ def gdn_verify_conv(
     window: torch.Tensor,  # [window rows, dim, draft_tokens + 2] bf16
     conv_state_indices: torch.Tensor,  # [rows]
     window_indices: torch.Tensor,  # [rows]
+    *,
+    draft_token_num: int,
     pad_slot_id: int = -1,
-    draft_token_num: int = 4,
 ) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     _jit_gdn_verify_conv_module(draft_token_num).conv(

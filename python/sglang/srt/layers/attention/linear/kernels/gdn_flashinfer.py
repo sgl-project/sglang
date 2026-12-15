@@ -542,6 +542,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        query_start_loc_i64: Optional[torch.Tensor] = None,
         state_checkpoint_cu_starts: Optional[torch.Tensor] = None,
         num_state_checkpoints: int = 0,
         state_checkpoint_every_n_tokens: int = 0,
@@ -591,7 +592,6 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         initial_state_fi = initial_state_fi.to(
             self._prefill_state_dtype(initial_state_fi.dtype)
         )
-        query_start_loc_i64 = kwargs.get("query_start_loc_i64")
         cu_seqlens = (
             query_start_loc_i64
             if query_start_loc_i64 is not None

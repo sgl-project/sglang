@@ -1988,16 +1988,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         window = gdn_verify_conv_window(intermediate_conv_window)
         if not gdn_verify_conv_supported(
-            mixed_qkv,
-            conv_states,
-            layer.conv_weights,
-            layer.bias,
-            layer.activation,
-            window,
-            draft_token_num,
-            retrieve_next_token,
-            conv_state_indices,
-            window_indices,
+            x=mixed_qkv,
+            conv_states=conv_states,
+            weight=layer.conv_weights,
+            bias=layer.bias,
+            activation=layer.activation,
+            window=window,
+            draft_token_num=draft_token_num,
+            retrieve_next_token=retrieve_next_token,
+            conv_state_indices=conv_state_indices,
+            window_indices=window_indices,
         ):
             return None
         return gdn_verify_conv(

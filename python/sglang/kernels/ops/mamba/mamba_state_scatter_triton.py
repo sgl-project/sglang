@@ -544,10 +544,7 @@ def fused_conv_window_scatter_with_mask(
     step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
     src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
 
-    if wide_blocks:
-        BLOCK_SIZE, num_warps = 8192, 8
-    else:
-        BLOCK_SIZE, num_warps = 1024, 4
+    BLOCK_SIZE, num_warps = (8192, 8) if wide_blocks else (1024, 4)
     grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, BLOCK_SIZE))
 
     _fused_conv_window_scatter_with_mask_kernel[grid](

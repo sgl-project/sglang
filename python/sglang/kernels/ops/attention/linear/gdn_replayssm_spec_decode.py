@@ -1756,6 +1756,7 @@ def commit_gdn_replayssm_circular(
     active_rows = _use_active_row_commit(
         checkpoint_state, d_cache, k_cache, H, HV, V, K
     )
+    # The tiled commit takes the shapes it supports, given enough programs per SM.
     tiled = active_rows or _use_tiled_commit(
         checkpoint_state, d_cache, k_cache, H, HV, V, K, B, has_track
     )
@@ -1934,14 +1935,14 @@ def commit_gdn_replayssm_after_verify(
         mamba_steps_to_track=mamba_steps_to_track,
         null_block_id=null_block_id,
     )
-    # Roll back the active conv state and snapshot its interval-crossing window.
-    # The wide conv-window scatter: measured with the layout's bf16 SSM state.
+    # Wide scatter programs: measured on the layout with a bf16 SSM state.
     # temporal: [..., HV, V, K]; replayssm_k: [..., H, ring, K].
     HV, V, K = spec_state.temporal.shape[-3:]
     wide_blocks = (
         is_measured_gdn_layout(H=spec_state.replayssm_k.shape[-3], HV=HV, K=K, V=V)
         and spec_state.temporal.dtype == torch.bfloat16
     )
+    # Roll back the active conv state and snapshot its interval-crossing window.
     for conv_states, intermediate_conv_window in zip(
         spec_state.conv, spec_state.intermediate_conv_window
     ):

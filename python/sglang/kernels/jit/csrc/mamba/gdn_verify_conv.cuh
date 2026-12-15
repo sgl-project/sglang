@@ -99,6 +99,7 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ 
   for (int e = 0; e < 2; ++e) {
 #pragma unroll
     for (int t = 0; t < kS; ++t) {
+      // Start from +0 like Triton's zeroed accumulator, so an all -0 sum gives +0.
       float acc = 0.f + tap(col[e][t], wc[e][0]);
       acc += tap(col[e][t + 1], wc[e][1]);
       acc += tap(col[e][t + 2], wc[e][2]);
@@ -110,6 +111,7 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ 
   for (int t = 0; t < kS; ++t)
     p.out[(n * kS + t) * p.s_out + c] = pack(o[0][t], o[1][t]);
   constexpr int kWinPairs = (kS + 2) / 2;
+  // Window rows of channels 2c then 2c+1: state[1..2], then the kS inputs.
   uint32_t* const wdst = p.win + wrow * p.s_win + (kS + 2) * c;
   wdst[0] = (s[0] >> 16) | (s[1] << 16);
 #pragma unroll
@@ -119,6 +121,7 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ 
 #pragma unroll
   for (int i = 0; i < kS / 2; ++i)
     wdst[kWinPairs + 1 + i] = (x[2 * i] >> 16) | (x[2 * i + 1] & 0xffff0000u);
+  // New state: the last 3 inputs of channel 2c, then of 2c+1.
   st[0] = (x[kS - 3] & 0xffffu) | (x[kS - 2] << 16);
   st[1] = (x[kS - 1] & 0xffffu) | (x[kS - 3] & 0xffff0000u);
   st[2] = (x[kS - 2] >> 16) | (x[kS - 1] & 0xffff0000u);
