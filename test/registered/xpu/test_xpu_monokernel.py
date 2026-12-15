@@ -25,7 +25,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_xpu_ci(est_time=900, suite="nightly-xpu-kernel-main-2-gpu", nightly=True)
+register_xpu_ci(est_time=900, suite="nightly-kernel-main-test-2-gpu-xpu", nightly=True)
 
 MODEL = os.environ.get("SGLANG_TEST_XPU_MONO_MODEL", "Qwen/Qwen3.6-35B-A3B-FP8")
 LAYERS = ["linear_attention"] * 3 + ["full_attention"]

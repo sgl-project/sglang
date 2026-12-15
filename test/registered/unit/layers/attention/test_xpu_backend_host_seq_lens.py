@@ -67,7 +67,12 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
         page-table refresh rewrites cdiv(bound, page_size) pages, so a bound in pages
         would leave the pages of a long context stale."""
         bs, width = 2, 64
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+
+        class _Backend(XPUAttentionBackend):
+            def __init__(self):  # no model runner, see the attributes below
+                pass
+
+        backend = _Backend()
         backend.page_size = 64
         backend.is_encoder_decoder = False
         backend.use_sliding_window_kv_pool = False
