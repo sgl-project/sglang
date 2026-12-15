@@ -415,6 +415,9 @@ def flashinfer_fa2_serves_head_dims(model_config) -> bool:
 _INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES = (64, 80, 96, 128, 192, 256, 512)
 _INTEL_XPU_MAX_Q_GROUP_SIZE = 16
 _INTEL_XPU_SINK_HEAD_SIZE = 64
+# alibi_slopes is "Supported for paged KV attention with head dimension 128",
+# per flash_attn_with_kvcache in v0.7.0.
+_INTEL_XPU_ALIBI_HEAD_SIZE = 128
 # Every paged and no-page prefill/decode library of v0.6.0 and v0.7.0 carries
 # "logit soft-cap is only compiled for head_dim 128 and 256", so the soft-cap
 # variants are a subset of the head sizes above, on every page size.
@@ -678,6 +681,12 @@ def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
         return False
     # page_size 1 routes through mha_fwd_nopage, which takes no sink pointer.
     if model_config.has_attention_sinks and cfg.page_size == 1:
+        return False
+    # ModelConfig sets use_alibi for Baichuan only, hence the getattr.
+    # page_size 1 raises "alibi_slopes requires page_size > 1" in sgl_kernel.
+    if getattr(model_config, "use_alibi", False) and (
+        head_dims != {_INTEL_XPU_ALIBI_HEAD_SIZE} or cfg.page_size == 1
+    ):
         return False
     # The same no-page path carries no block mask either: "bidirectional_block_ids
     # (bidirectional-block mask) requires page_size > 1". The paged sizes keep it.

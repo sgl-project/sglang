@@ -52,6 +52,7 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         swa_q_heads=None,
         swa_kv_heads=None,
         sinks=False,
+        alibi=None,
         dtype=torch.bfloat16,
         hf_quant_config=None,
         compression_config=None,
@@ -78,7 +79,7 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
                 hf_config_fields[key] = value
         hf_config = PretrainedConfig(**hf_config_fields)
         total_q_heads = max(per_layer_q_heads) if per_layer_q_heads else q_heads
-        return SimpleNamespace(
+        model_config = SimpleNamespace(
             hf_config=hf_config,
             # Non-multimodal checkpoints share one config object, as ModelConfig
             # does; the SWA Q-head count is read off this one.
@@ -107,6 +108,9 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
                 1, (kv_heads if swa_kv_heads is None else swa_kv_heads) // tp
             ),
         )
+        if alibi is not None:
+            model_config.use_alibi = alibi
+        return model_config
 
     @staticmethod
     def _graph_config(decode=Backend.DISABLED, prefill=Backend.DISABLED):
@@ -528,6 +532,44 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
                 )
         # Without sinks, page_size 1 with graphs off stays eligible.
         self.assertEqual(self._default(page_size=1), "intel_xpu")
+
+    def test_alibi_outside_head_dim_128_keeps_triton(self):
+        for head_dim in base_module._INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES:
+            expected = "intel_xpu" if head_dim == 128 else "triton"
+            with self.subTest(f"head_dim {head_dim}"):
+                self.assertEqual(
+                    self._default(
+                        model_config=self._model_config(head_dim, alibi=True)
+                    ),
+                    expected,
+                )
+
+    def test_alibi_with_page_size_1_keeps_triton(self):
+        self.assertEqual(
+            self._default(page_size=1, model_config=self._model_config(alibi=True)),
+            "triton",
+        )
+        for page_size in (None, 64, 128):
+            with self.subTest(f"page_size {page_size}"):
+                self.assertEqual(
+                    self._default(
+                        page_size=page_size,
+                        model_config=self._model_config(alibi=True),
+                    ),
+                    "intel_xpu",
+                )
+
+    def test_models_without_alibi_keep_their_eligibility(self):
+        for alibi in (None, False):
+            for head_dim, page_size in ((64, 1), (256, None)):
+                with self.subTest(alibi=alibi, head_dim=head_dim, page_size=page_size):
+                    self.assertEqual(
+                        self._default(
+                            page_size=page_size,
+                            model_config=self._model_config(head_dim, alibi=alibi),
+                        ),
+                        "intel_xpu",
+                    )
 
     def test_page_major_kv_layout_keeps_triton(self):
         # handle_page_major_kv_layout allows only triton/fa3/fa4/flashinfer/

@@ -187,6 +187,7 @@ them:
   rows, or a GQA group above 16 in any full-attention or sliding-window layer.
 - Attention sinks at a head dimension other than 64, or together with
   `--page-size 1`.
+- ALiBi at a head dimension other than 128, or together with `--page-size 1`.
 - A nonzero attention logit soft cap at a head dimension other than 128 or 256.
 - Multimodal Gemma 3 together with `--page-size 1`, which loses the
   bidirectional image-block mask. Gemma 4 takes `triton` on XPU regardless.
