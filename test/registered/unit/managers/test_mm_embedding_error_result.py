@@ -68,6 +68,7 @@ def runtime_config():
 class _PrefillScheduler(SimpleNamespace):
     chunked_req = Scheduler.chunked_req
     release_prefill_sender = SchedulerDisaggregationPrefillMixin.release_prefill_sender
+    _wait_sends_drained = SchedulerDisaggregationPrefillMixin._wait_sends_drained
 
 
 def _make_beam_failure():
@@ -537,6 +538,7 @@ def test_pp_disagg_prefill_drains_pending_abort_before_chunk_processing():
 
     scheduler = SimpleNamespace(
         init_pp_loop_state=Mock(),
+        launch_event=None,
         pp_loop_size=1,
         running_mbs=[SimpleNamespace()],
         last_mbs=[None],
