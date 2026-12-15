@@ -177,6 +177,7 @@ architectures, gradient-enabled calls, and compilation retain the native path.
 | `ltx25_decoder_rope` | JIT CUDA | bit-exact | paired LTX-2.5 decoder 3D RoPE from cached compact axis tables |
 | `fused_nomas_qk_norm_mrope` | Triton | bit-exact against the compiled parameter graph, verified per signature | Nomas PixelUMM VAE BF16 Q/K normalization and 64/32/32-axis RoPE on SM100+, retaining ATen mean squares and the compiled fallback |
 | `hunyuan_qkv_rope_pack` | Triton | bit-exact | QKV pack and RoPE in one pass |
+| `interleaved_rope_qk` | Triton | bit-exact against `apply_rotary_embedding` | Wan's two per-tensor interleaved RoPE launches for Q and K on XPU |
 
 The Klein strided path preserves the BF16 rounding between RMSNorm and RoPE,
 including signed zeros. It reads packed Q/K views without changing the adjacent

@@ -519,6 +519,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.interleaved_rope_qk",
+        KernelBackend.TRITON,
+        "rope.rotary_triton:apply_interleaved_rope_qk",
+        frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.XPU}),
+    ),
+    (
         "diffusion.complex_rope",
         KernelBackend.TRITON,
         "rope.complex_rope_triton:fused_complex_rope",
@@ -975,6 +981,8 @@ _EXPORTS: dict[str, str] = {
     "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
+    "apply_interleaved_rope_qk": "rope.rotary_triton",
+    "can_use_interleaved_rope_qk": "rope.rotary_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",

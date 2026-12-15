@@ -93,6 +93,7 @@ from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
+_is_xpu = current_platform.is_xpu()
 
 if _is_cuda:
     from sglang.kernels.ops.diffusion import (
@@ -100,6 +101,12 @@ if _is_cuda:
         fused_rmsnorm_interleaved_rope_,
         fused_rmsnorm_interleaved_rope_into_blocks,
         rmsnorm_interleaved_rope_block_cols,
+    )
+
+if _is_xpu:
+    from sglang.kernels.ops.diffusion import (
+        apply_interleaved_rope_qk,
+        can_use_interleaved_rope_qk,
     )
 
 if USE_AITER:
@@ -1081,6 +1088,8 @@ class WanTransformerBlock(nn.Module):
         cos, sin = freqs_cis
         if roped:
             pass
+        elif _is_xpu and can_use_interleaved_rope_qk(query, key, cos, sin):
+            query, key = apply_interleaved_rope_qk(query, key, cos, sin)
         elif USE_AITER:
             query_shape = query.shape
             key_shape = key.shape
