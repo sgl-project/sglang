@@ -51,6 +51,8 @@ from sglang.srt.layers.hyperconnection import (
     GatedResidual,
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
+    hc_first2_mode as _hc_first2_mode,
+    hc_tep_pdl as _hc_tep_pdl,
 )
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
@@ -1879,6 +1881,8 @@ if os.environ.get("SGLANG_Q38_HC_OUT_PROJ_FOLD", "0") == "1":  # L49: GDN out_pr
 _L42_QSA_FOLD = _HC_FOLD is not None and os.environ.get("SGLANG_Q38_HC_QSA_FOLD", "0") == "1"
 _l42_qsa_seen = set()
 _L42_RSD = _RS_INJECT and os.environ.get("SGLANG_Q38_DP_RS_FINALIZE", "0") == "1"  # arm D: MoE finalize folded into the fused RS
+# TEP decode MoE (fused finalize + shared gate + TP4 push all-reduce) row cap; the kernel takes up to 512.
+_TEP_DECODE_MOE_MAX_ROWS = int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))
 _L47_PACK = _L42_RSD and os.environ.get("SGLANG_Q38_DP_PACKED_GATHER", "0") == "1"  # L47: TRT packed gather (+ OWNK) on D2
 if _L47_PACK:
     from sglang.srt.layers.q38_dp import packed_moe as _packed_moe
@@ -1909,6 +1913,8 @@ class _HCNorms:
     output_partials: Optional[torch.Tensor] = None
     # The next read's module: with the one-launch HC boundary its mix runs inside this layer's FFN write-back.
     next_mix: Optional[GatedResidual] = None
+    # L3 first2: this forward may run TRT's two-launch HC site at the write-backs (hc_first2_mode).
+    first2: bool = False
 
 
 def _has_ple(layer_id, config) -> bool:
@@ -2077,7 +2083,8 @@ class Qwen4ExpLayerExtensionMixin:
 
     @contextmanager
     def hc_norms(
-        self, normalized_input, next_norm, partials=None, next_inject_weight=None, next_mix=None, rows=None
+        self, normalized_input, next_norm, partials=None, next_inject_weight=None, next_mix=None, rows=None,
+        first2=False,
     ):
         norms = _HCNorms(
             attn_input=normalized_input,
@@ -2085,6 +2092,7 @@ class Qwen4ExpLayerExtensionMixin:
             attn_partials=partials if normalized_input is not None else None,
             next_inject_weight=next_inject_weight if next_norm is not None else None,
             next_mix=next_mix if next_norm is not None else None,
+            first2=first2,
         )
         # A prepared norm can only follow its residual without row movement.
         # SGLANG_Q38_HC_INJECT_NORM: under attention-DP with attn_tp 1 the a2a hands each rank back its own rows,
@@ -2136,7 +2144,10 @@ class Qwen4ExpLayerExtensionMixin:
             normalized_input=self._hc_norms.attn_input if prepared else None,
             partials=self._hc_norms.attn_partials if prepared else None,
             # L48: the mixer's in_proj is a mid_rows GEMM at 17..256 rows; let it stream its weight early.
-            release=_MID_ROWS_GEMM and 17 <= residual.shape[0] <= _L48_INPROJ_MAX_ROWS,
+            release=(_MID_ROWS_GEMM and 17 <= residual.shape[0] <= _L48_INPROJ_MAX_ROWS)
+            or _hc_tep_pdl(residual.shape[0]),  # TEP: the in-proj / QKV GEMMs wait before reading the mix
+            # L3 draftfix b: the same condition as _attn_combine's first2 (this read's write-back asks for First2)
+            first2_lead=self._hc_norms is not None and self._hc_norms.first2 and self._hc_norms.next_norm is not None,
         )
         # L49: the FFN write-back must take the L1B route (next_norm carried), as the fold's read state is (hc', None, gate).
         qsa_fold = _L42_QSA_FOLD and "o_proj" in self._modules and not getattr(self, "_q38_mtp_is_nextn", False)
@@ -2174,6 +2185,9 @@ class Qwen4ExpLayerExtensionMixin:
             mlp_hc.hc_norm,
             mlp_hc.block_inject_weight.weight,
             next_mix=mlp_hc,
+            # L3 first2 hands mlp_hc a zero-size normalized stand-in: only when the FFN write-back carries a next norm
+            # (L1B route); before a PLE layer it recomputes the gate from the normalized streams.
+            **({"first2": True} if self._hc_norms.first2 and self._hc_norms.next_norm is not None else {}),
         )
         return hidden_states
 
@@ -2242,7 +2256,9 @@ class Qwen4ExpLayerExtensionMixin:
             normalized_input=self._hc_norms.ffn_input if prepared else None,
             partials=self._hc_norms.ffn_partials if prepared else None,
             # L65: the next launch is the Lamport gather (PDL, waits first) up to its 512 rows.
-            **({"release": True} if _HC_PDL_CHAIN and 1 <= residual.shape[0] <= 512 else {}),
+            # TEP: the decode MoE front and shared-expert gate wait before reading the mix.
+            **({"release": True} if (_HC_PDL_CHAIN and 1 <= residual.shape[0] <= 512)
+               or _hc_tep_pdl(residual.shape[0]) else {}),
         )
 
     def _ffn_combine(self, hidden_states, residuals):
@@ -2310,6 +2326,8 @@ class Qwen4ExpLayerExtensionMixin:
             hidden_states, residuals, self._hc_norms.next_norm,
             self._hc_norms.next_inject_weight,
             next_mix=self._hc_norms.next_mix,
+            # The read First2 feeds here (next layer's attention) writes back with its FFN norm: L1B or First2.
+            **({"first2": True} if self._hc_norms.first2 else {}),
         )
         return hidden_states
 
@@ -2362,7 +2380,7 @@ class Qwen4ExpLayerExtensionMixin:
             self._decode_moe_comm is not None
             and (
                 hidden_states.shape[0] == 1
-                or (is_sm103_tep() and 1 <= hidden_states.shape[0] <= 16)
+                or (is_sm103_tep() and 1 <= hidden_states.shape[0] <= _TEP_DECODE_MOE_MAX_ROWS)
             )
             and hidden_states.dtype == torch.bfloat16
             and not get_attn_tp_context().input_scattered
@@ -3300,6 +3318,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         aux_hidden_states = AuxHiddenStateList()
         normalized_input = None
         gate_partials = None
+        first2 = _hc_first2_mode(forward_batch.forward_mode)  # L3 first2: decode / target-verify / draft-extend
         for i in range(self.start_layer, self.end_layer):
             layer = self.layers[i]
             if i + 1 < self.end_layer:
@@ -3334,6 +3353,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     next_inject_weight=next_inject_weight,
                     next_mix=next_mix,
                     rows=hidden_states.shape[0],
+                    first2=first2,
                 ) as norms,
             ):
                 hidden_states = layer(

@@ -22,6 +22,17 @@ def _view(t, align=2):
     return from_dlpack(t.detach(), assumed_align=align)
 
 
+def _split_k(rows, channels, width):
+    """In-kernel split-K factor; TP4 only (65 M tiles on 148+ SMs; TP1 already has 258)."""
+    split = int(os.environ.get("SGLANG_Q38_GDN_FRONT_SPLITK", "1") or 1)
+    if split <= 1 or channels != 2560 or rows < int(
+            os.environ.get("SGLANG_Q38_GDN_FRONT_SPLITK_MIN_ROWS", "16")):
+        return 1
+    if split not in (2, 4) or (width // 128) % split:
+        raise ValueError(f"SGLANG_Q38_GDN_FRONT_SPLITK={split}: K tiles {width // 128} need split 2 or 4")
+    return split
+
+
 def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         window, intermediate_indices, pad_slot=-1):
     """Return packed BF16[M,Npacked] and convolved BF16[M,Nqkv].
@@ -34,11 +45,14 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
     """
     rows, width = x.shape
     channels = conv_weight.shape[0]
+    # G4 (SGLANG_Q38_MK_GDN_ROWS32): TP4 M20-M32, 5..8 requests in one 32-token tile.
+    g4 = (rows in (20, 24, 28, 32) and channels == 2560
+          and os.environ.get("SGLANG_Q38_MK_GDN_ROWS32", "0") == "1")
     if ((rows not in (4, 8, 12) and not (
             rows == 16 and channels == 2560
-            and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1"))
+            and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1") and not g4)
             or width != 2560 or channels not in (2560, 10240)):
-        raise ValueError('MK_GDN front requires M4/M8/M12; TP4 M16 needs MK_GDN_WIDE')
+        raise ValueError('MK_GDN front requires M4/M8/M12; TP4 M16 needs MK_GDN_WIDE, M20-M32 MK_GDN_ROWS32')
     hv = channels // 128 * 3 // 5
     packed_width = channels + hv * 128 + 2 * hv
     if packed_weight.shape != (packed_width, 2560):
@@ -60,7 +74,16 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
                state_indices, window, intermediate_indices, conv_out)
     stages = (int(os.environ.get("Q38_GDNPROJ_FRONT_STAGES", "6"))
               if rows == 4 and channels == 2560 else 6)
-    key = (stages, x.device.index, conv_bias is not None, int(pad_slot),
+    split_k = _split_k(rows, channels, width)
+    if split_k > 1:
+        # Split 4 at 4 stages keeps two CTAs per SM (260 CTAs in one wave).
+        stages = int(os.environ.get("SGLANG_Q38_GDN_FRONT_SPLITK_STAGES",
+                                    "6" if split_k == 2 else "4"))
+    cta_n = 8 if rows == 4 else 32 if g4 else 16
+    if g4:
+        # A 64x32 stage is 24 KB: 8 stages leave room for sE (4 KB) and a split-4 mailbox (24 KB) in 227 KB.
+        stages = min(stages, 8)
+    key = (stages, split_k, x.device.index, conv_bias is not None, int(pad_slot),
            tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in tensors))
     args = tuple(_view(t, 16 if i in (0, 1, 2, 3) else 2)
                  for i, t in enumerate(tensors))
@@ -70,14 +93,23 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         import logging
         logging.getLogger(__name__).info("STACK8_FRONT_COMPILE stages=%d rows=%d channels=%d arch=%s", stages, rows, channels, torch.cuda.get_device_capability(x.device))
         op = MkGdnFront(
-            cta_m=64, cta_n=8 if rows == 4 else 16, cta_k=128, num_ab_stage=stages,
+            cta_m=64, cta_n=cta_n, cta_k=128, num_ab_stage=stages,
             use_2cta=False, use_pdl=True, has_bias=False,
-            out_dtype=cutlass.BFloat16)
+            out_dtype=cutlass.BFloat16, split_k=split_k)
         op.qkv_channels = channels
         op.verify_rows = rows
         op.conv_has_bias = conv_bias is not None
         op.pad_slot = int(pad_slot)
         compiled = cute_ext.compile(op, *args, stream)
         _CACHE[key] = compiled
+        if split_k > 1:
+            m_tiles = -(-packed_width // 64)
+            print(f"Q38_GDN_FRONT_SPLITK_ENGAGED rows={rows} split_k={split_k} ctas={m_tiles * split_k} "
+                  f"(m_tiles={m_tiles} x split={split_k}, cluster 1x{split_k}x1) stages={stages} "
+                  f"k_tiles_per_cta={width // 128 // split_k} kernel={op!r} "
+                  f"capturing={int(torch.cuda.is_current_stream_capturing())}", flush=True)
+        if g4:
+            print(f"G4_MKGDN_ENGAGED site=front rows={rows} cta_n={cta_n} stages={stages} split_k={split_k} "
+                  f"ctas={-(-packed_width // 64) * split_k} kernel={op!r}", flush=True)
     compiled(*args, stream)
     return packed, conv_out

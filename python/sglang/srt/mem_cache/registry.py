@@ -246,6 +246,55 @@ def create_unified_radix_cache(
     return cache
 
 
+def _l42_alloc_gate():
+    """L42_HICACHE_ALLOC_GATE=<node-local lock file>: build the tree cache (and its HiCache host pools) under a
+    node-wide flock, after host MemAvailable >= L42_HICACHE_ALLOC_NEED_GB, and hold the lock until MemAvailable
+    settles; serializes the host-pool allocation of co-located prefill workers (4 x h150 OOM'd allocating at once)."""
+    import contextlib
+    import os
+
+    path = os.environ.get("L42_HICACHE_ALLOC_GATE")
+    if not path or not get_memory().enable_hierarchical_cache:
+        return contextlib.nullcontext()
+
+    @contextlib.contextmanager
+    def gate():
+        import fcntl
+        import time
+
+        import psutil
+
+        need = float(os.environ.get("L42_HICACHE_ALLOC_NEED_GB", "200")) * 1024**3
+        t0 = time.time()
+        with open(path, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            t1 = time.time()
+            while psutil.virtual_memory().available < need and time.time() - t1 < 600:
+                time.sleep(2)
+            avail = psutil.virtual_memory().available
+            logger.info(
+                "L42_HICACHE_ALLOC_GATE: lock after %.1f s, headroom wait %.1f s, MemAvailable %.1f GiB (need %.0f)",
+                t1 - t0, time.time() - t1, avail / 1024**3, need / 1024**3,
+            )
+            try:
+                yield
+            finally:
+                prev, t2 = -1, time.time()
+                while time.time() - t2 < 60:
+                    cur = psutil.virtual_memory().available
+                    if prev >= 0 and abs(cur - prev) < 1024**3:
+                        break
+                    prev = cur
+                    time.sleep(4)
+                logger.info(
+                    "L42_HICACHE_ALLOC_GATE: release after %.1f s held, MemAvailable %.1f GiB",
+                    time.time() - t1, psutil.virtual_memory().available / 1024**3,
+                )
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+    return gate()
+
+
 def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
     """Route to the matching factory to construct Radix Cache."""
     name = get_memory().radix_cache_backend
@@ -257,10 +306,12 @@ def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
                 f"Registered backends: {registered_radix_cache_backends()}. "
                 "External backends must call register_radix_cache_backend(...) at import time."
             )
-        cache = factory(ctx)
+        with _l42_alloc_gate():
+            cache = factory(ctx)
         source = f"registered({name!r})"
     else:
-        cache = default_radix_cache_factory(ctx)
+        with _l42_alloc_gate():
+            cache = default_radix_cache_factory(ctx)
         source = "default"
 
     if (

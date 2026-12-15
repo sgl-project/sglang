@@ -36,6 +36,11 @@ _MOE_TACTIC_PIN_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "layers", "moe", "tactic_pins", "qwen38next_nvfp4_gb300_moe.json.py",
 )
+# Dense BF16 GEMM kernel per (M, N, K) for the TEP4 decode shapes (layers/q38_gemmtac.py), measured on GB300.
+_GEMMTAC_TEP4_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "layers", "moe", "tactic_pins", "qwen38next_bf16_gb300_tep4_gemmtac.json.py",
+)
 
 _GB300_ENV_DEFAULTS = (
     # Every layout.
@@ -314,6 +319,7 @@ _GB300_ENV_DEFAULTS = (
         "SGLANG_Q38C_SCORE_SHORT32": "1",
         "SGLANG_Q38C_TOPK_SHORT_SCAN": "1",
         "SGLANG_Q38C_TOPK_ZERO_START": "1",
+        "SGLANG_Q38_GEMMTAC_FILE": _GEMMTAC_TEP4_FILE,
         "SGLANG_Q38_HC_SMALLM16": "1",
         "SGLANG_QSA_GROUPED_SCORE": "1",
         "SGLANG_QSA_POOL_DECODE": "1",

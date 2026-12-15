@@ -3,6 +3,7 @@ EP experts of any dtype, MTP included)."""
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,9 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
 from sglang.srt.layers.dp_attention import is_enable_moe_cp_allgather, is_sm103_tep
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_spec
+
+logger = logging.getLogger(__name__)
+_WIDE_LOGGED: set = set()  # rows above 16 seen in a graph capture
 
 if TYPE_CHECKING:
     from sglang.srt.models.qwen2_moe import Qwen2MoeSparseMoeBlock
@@ -89,6 +93,10 @@ def qwen4_decode_moe(
         gate = shared_expert_gate(hidden, mlp.shared_expert_gate.weight)
         shared = mlp._forward_shared_experts(hidden, apply_gate=False)
         deferred = mlp._forward_router_experts(hidden, defer_finalize=True)
+    rows = hidden.shape[0]
+    if rows > 16 and rows not in _WIDE_LOGGED and torch.cuda.is_current_stream_capturing():
+        _WIDE_LOGGED.add(rows)
+        logger.info("Q38_TEP_WIDE_ENGAGED site=decode_moe rows=%d", rows)
     return moe_finalize_shared_gate_all_reduce(
         deferred.gemm2_out,
         deferred.expanded_idx_to_permuted_idx,

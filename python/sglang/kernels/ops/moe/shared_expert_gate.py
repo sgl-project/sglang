@@ -11,7 +11,8 @@ def shared_expert_gate(
     hidden: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
 ) -> torch.Tensor:
     assert hidden.is_cuda and weight.device == hidden.device
-    assert 1 <= hidden.shape[0] <= 16 and hidden.shape[1] == 2560 and hidden.is_contiguous()
+    # One program per row; the wide TEP decode gates (SGLANG_Q38_TEP_WIDE_ROWS) run up to 48 rows.
+    assert 1 <= hidden.shape[0] <= 64 and hidden.shape[1] == 2560 and hidden.is_contiguous()
     assert hidden.dtype == weight.dtype == torch.bfloat16
     assert weight.numel() == 2560 and weight.is_contiguous()
     gate = out

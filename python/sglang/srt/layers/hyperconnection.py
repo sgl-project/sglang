@@ -72,6 +72,30 @@ _HC_RSTD_BUILT: list = []
 _HC_RSTD_LOGGED: list = []
 
 _HC_ATTN_TP = os.environ.get("SGLANG_Q38_HC_ATTN_TP_GATE", "0") == "1"
+# L3 first2 (TRTGAP): at SM103 TEP and 1..16 rows, an L1B write-back whose next read is a gated mix runs TRT-LLM's
+# two-launch decode site (q38_dp/hc_rows_first2.py: First2 = inject + next grouped RMS + first GEMM, Mix2 = up GEMM +
+# gate + stream mean) and stashes the mix for that read. Mix2 releases its dependents early with SGLANG_Q38_HC_TEP_PDL.
+# SGLANG_Q38_HC_FIRST2_CHECK=1 compares the first eager call per row count with the L1B path (raises above BF16 tol).
+# The model asks for the site (combine_and_normalize(first2=True)) only in hc_first2_mode forwards and only where the
+# read's own write-back carries a next norm: that read is handed a zero-size normalized stand-in, which only the L1B
+# and First2 write-backs never read (before a PLE layer the write-back recomputes the gate from the normalized streams).
+_HC_FIRST2 = os.environ.get("SGLANG_Q38_HC_FIRST2", "0") == "1"
+_HC_FIRST2_RELEASE = os.environ.get("SGLANG_Q38_HC_TEP_PDL", "0") == "1"
+_HC_FIRST2_CHECK = os.environ.get("SGLANG_Q38_HC_FIRST2_CHECK", "0") == "1"
+# L3 v17 (SGLANG_Q38_HC_FIRST2_MAX_ROWS, default 16 = the kernel tile, unchanged): the most rows a write-back takes
+# First2 at (sites above it keep the L1B path).
+_HC_FIRST2_MAX_ROWS = int(os.environ.get("SGLANG_Q38_HC_FIRST2_MAX_ROWS", "16"))
+_HC_FIRST2_LOGGED: set = set()
+_HC_FIRST2_CHECKED: set = set()
+
+
+def hc_first2_mode(forward_mode) -> bool:
+    """L3 first2 runs in decode, target-verify and draft-extend forwards; prefill / extend keep the L1B path."""
+    return (
+        _HC_FIRST2
+        and _Q38C_EXTEND_PATH
+        and (forward_mode.is_decode() or forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2())
+    )
 
 
 _RS_INJECT = os.environ.get("SGLANG_Q38_DP_RS_INJECT", "0") == "1"
@@ -80,6 +104,38 @@ _HC_INJECT_NORM_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_INJECT_NORM_MIN_ROW
 # L42: TRT-LLM's TC first GEMM for the L1B mix (rows <= 256), and the MoE shared-expert combine folded into inject_norm.
 _L42_TC = os.environ.get("SGLANG_Q38_HC_TC_FIRST", "0") == "1"
 _SHARED_EXPERT_FOLD = os.environ.get("SGLANG_Q38_SHARED_EXPERT_FOLD", "0") == "1"
+# L3 hcfix: at SM103 TEP decode (1..16 rows) the L1B inject_norm is a PDL launch that waits first, releases the TC
+# first GEMM at its start and reads its norm weight before the wait; the model passes release to the L1E mixes.
+_HC_TEP_PDL = os.environ.get("SGLANG_Q38_HC_TEP_PDL", "0") == "1"
+_HC_TEP_PDL_MAX_ROWS = 16
+_HC_TEP_PDL_LOGGED: set = set()
+
+
+def hc_tep_pdl(rows: int) -> bool:
+    return _HC_TEP_PDL and 1 <= rows <= _HC_TEP_PDL_MAX_ROWS and is_sm103_tep()
+
+
+def _hc_tep_pdl_log(site: str, rows: int) -> None:
+    if (site, rows) not in _HC_TEP_PDL_LOGGED:  # once per site and row count, at graph capture
+        _HC_TEP_PDL_LOGGED.add((site, rows))
+        print(f"L3HCFIX_TEP_PDL_ENGAGED site={site} rows={rows}", flush=True)
+
+
+# L3 draftfix b (SGLANG_Q38_HC_FIRST2_MIN_ROWS, default the L1E floor = off): below the L1E floor, a read that starts a
+# First2 chain (no prepared gate, its write-back asked for First2) makes its bf16 inject logits with the wide gate
+# mix, never the TC first GEMM, so the write-back after it and every one down the chain can run First2.
+_HC_FIRST2_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_FIRST2_MIN_ROWS", str(_HC_INJECT_NORM_MIN_ROWS)))
+_HC_FIRST2_LEAD_LOGGED: set = set()
+
+
+def hc_first2_lead(rows: int) -> bool:
+    return (
+        _HC_FIRST2
+        and _HC_INJECT_NORM
+        and max(_HC_FIRST2_MIN_ROWS, 1) <= rows < _HC_INJECT_NORM_MIN_ROWS
+        # L3 v18: also under v17's First2 cap, so First2 runs at MIN_ROWS..MAX_ROWS (no lead whose write-back is L1B)
+        and rows <= min(_HC_FIRST2_MAX_ROWS, _HC_TEP_PDL_MAX_ROWS)
+    )
 
 
 def _hc_rstd_ready() -> bool:
@@ -769,9 +825,12 @@ class GatedResidual(HyperConnectionBase):
                 block_output, hyper_input, gate, next_norm.weight, next_norm.variance_epsilon, shared)
             if fused is not None:
                 return fused[0], fused[1], None
+        tep_pdl = hc_tep_pdl(block_output.shape[0])
+        if tep_pdl:
+            _hc_tep_pdl_log("inject", block_output.shape[0])
         combined, normalized = hc_inject_norm(
             hyper_input, block_output, gate, next_norm.weight, next_norm.variance_epsilon, self.hc_count,
-            shared=shared,
+            shared=shared, **({"pdl_trigger": True, "pdl_wait": True} if tep_pdl else {}),
         )
         return combined, normalized, None
 
@@ -1070,17 +1129,70 @@ class GatedResidual(HyperConnectionBase):
         next_mix._premixed = (normalized, mixed)
         return combined, normalized, next_partials
 
+    def _first2_admits(self, block_output, residuals, next_norm, next_inject_weight, next_mix) -> bool:
+        """L3 first2: an SM103 TEP decode write-back (1..16 rows, L1B bf16 inject logits) whose next read is next_mix's
+        gated mix with its own norm, in the layouts the compiled First2 / Mix2 variants take."""
+        if not (
+            next_mix is not None
+            and next_norm is not None
+            and next_norm is next_mix.hc_norm
+            and next_norm.group_size == self.hidden_size
+            and "block_inject_weight" in next_mix._modules
+            and next_inject_weight is next_mix.block_inject_weight.weight
+            and getattr(next_mix, "_jit_mix_ok", False)
+            and not _RS_INJECT
+            and is_sm103_tep()
+            and next_norm.weight.dtype == torch.bfloat16
+            and next_norm.weight.is_contiguous()
+            and not torch.compiler.is_compiling()
+        ):
+            return False
+        from sglang.kernels.ops.gemm.hc_mix_splitk import hc_wide_weights
+        from sglang.srt.layers.q38_dp import hc_rows_first2 as f2
+
+        hyper_input, _, gate = residuals
+        w_cat, _ = hc_wide_weights(next_mix.input_mix_weight_down.weight.data, next_mix.block_inject_weight.weight)
+        return f2.admits(hyper_input, block_output, gate, w_cat, next_mix.input_mix_weight_up.weight, self.hc_count)
+
+    def _combine_mix_first2(self, block_output, residuals, next_norm, next_mix):
+        """The write-back and next_mix's read as First2 + Mix2; next_mix.mix() returns the stashed mixed input, and
+        next_mix's write-back reads the returned bf16 inject logits (the L1B contract). The normalized streams are not
+        formed: a zero-size stand-in carries the hand-off (combine_and_normalize's first2 says nothing reads it)."""
+        from sglang.kernels.ops.gemm.hc_mix_splitk import hc_wide_weights
+        from sglang.srt.layers.q38_dp import hc_rows_first2 as f2
+
+        hyper_input, _, gate = residuals
+        rows = block_output.shape[0]
+        w_cat, _ = hc_wide_weights(next_mix.input_mix_weight_down.weight.data, next_mix.block_inject_weight.weight)
+        w_up = next_mix.input_mix_weight_up.weight
+        eps = next_norm.variance_epsilon
+        hc_out, low, inj, rstd = f2.first2_rows(
+            hyper_input, block_output, gate, next_norm.weight, w_cat, self.hc_count, eps)
+        mixed = f2.mix2_rows(low, rstd, w_up, hc_out, next_norm.weight, self.hc_count, release=_HC_FIRST2_RELEASE)
+        if rows not in _HC_FIRST2_LOGGED:  # once per row count, at warmup / graph capture
+            _HC_FIRST2_LOGGED.add(rows)
+            print(f"L3FIRST2_ENGAGED rows={rows} release={int(_HC_FIRST2_RELEASE)}", flush=True)
+        if _HC_FIRST2_CHECK and rows not in _HC_FIRST2_CHECKED and not torch.cuda.is_current_stream_capturing():
+            _HC_FIRST2_CHECKED.add(rows)
+            f2.check_against_l1b(hyper_input, block_output, gate, next_norm.weight, eps, w_cat, w_up, self.hc_count,
+                                 (hc_out, low, inj, mixed))
+        normalized = hyper_input.new_empty((0,))
+        next_mix._premixed = (normalized, mixed)
+        return hc_out, normalized, inj
+
     def mix(
         self,
         hyper_input: torch.Tensor,
         normalized_input: Optional[torch.Tensor] = None,
         partials: Optional[torch.Tensor] = None,
         release: bool = False,
+        first2_lead: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
         """Mix the streams down for a block; return it and the write-back state.
 
         ``partials`` are this read's gate partials, prepared with
         ``normalized_input`` by the preceding ``combine_and_normalize``.
+        ``first2_lead``: this read's write-back asks for First2 (hc_first2_lead).
         """
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         if hyper_input.shape[0] == 0:
@@ -1130,11 +1242,13 @@ class GatedResidual(HyperConnectionBase):
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
+        lead = first2_lead and hc_first2_lead(hyper_input_normed.shape[0])
         if (
             _HC_INJECT_NORM
             and partials is None
             and self._jit_mix_ok
-            and _HC_INJECT_NORM_MIN_ROWS <= hyper_input_normed.shape[0] <= self._splitk_mix_wide_max_rows
+            and (_HC_INJECT_NORM_MIN_ROWS <= hyper_input_normed.shape[0] or lead)
+            and hyper_input_normed.shape[0] <= self._splitk_mix_wide_max_rows
             and hyper_input_normed.dtype == torch.bfloat16
             and hyper_input_normed.is_contiguous()
             and "block_inject_weight" in self._modules
@@ -1157,21 +1271,29 @@ class GatedResidual(HyperConnectionBase):
             w_cat, mask = hc_wide_weights(
                 self.input_mix_weight_down.weight.data, self.block_inject_weight.weight
             )
-            if _L42_TC and hyper_input_normed.shape[0] <= 256:
+            if _L42_TC and hyper_input_normed.shape[0] <= 256 and not lead:
                 from sglang.kernels.ops.gemm.hc_mix_splitk import hc_mix_tc_gate
 
                 if not getattr(self, "_l42_logged", False):
                     self._l42_logged = True
                     print(f"L42_TC_ENGAGED mix rows={hyper_input_normed.shape[0]}", flush=True)
+                if release and _HC_TEP_PDL:
+                    _hc_tep_pdl_log("mix", hyper_input_normed.shape[0])
                 mixed_input, gate = hc_mix_tc_gate(
                     hyper_input_normed, w_cat, self._mix_up_weight_padded,
                     self.hc_count, self.hidden_size, w_up=self.input_mix_weight_up.weight, release=release,
                 )
             else:
+                # First2 reads the logits row-major (the lead read's gate goes to a First2 write-back)
                 mixed_input, gate = hc_mix_wide_gate(
                     hyper_input_normed, w_cat, mask, self._mix_up_weight_padded,
-                    self.hc_count, self.hidden_size, release=release,
+                    self.hc_count, self.hidden_size, release=release, contiguous_gate=lead,
                 )
+            if lead:
+                rows = hyper_input_normed.shape[0]
+                if rows not in _HC_FIRST2_LEAD_LOGGED:  # once per row count, at warmup / graph capture
+                    _HC_FIRST2_LEAD_LOGGED.add(rows)
+                    print(f"L3FIRST2_LEAD_ENGAGED rows={rows} release={int(release)}", flush=True)
             return mixed_input.to(self.params_dtype), (hyper_input, hyper_input_normed, gate)
         # First/PLE/MTP-entry reads have no prepared gate from a predecessor.
         if (
@@ -1331,6 +1453,7 @@ class GatedResidual(HyperConnectionBase):
             next_norm: Optional[GroupedGemmaRMSNorm],
             next_inject_weight: Optional[torch.Tensor] = None,
             next_mix: Optional["GatedResidual"] = None,
+            first2: bool = False,
         ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
             """Return the residual, its next HC normalization and the next gate
             partials explicitly: ``(combined, normalized, partials)``.
@@ -1339,6 +1462,8 @@ class GatedResidual(HyperConnectionBase):
             Callers must only pass the norm when no PLE or other update intervenes,
             and ``next_inject_weight`` only with the norm of the read it gates.
             The next normalization and partials are None where not prepared.
+            ``first2`` (L3 first2): next_mix's write-back carries a next norm, so the
+            site may hand next_mix a zero-size normalized stand-in.
             """
             hyper_input, hyper_input_normed, partials = residuals
             if _HC_INJECT_NORM and partials is not None and partials.dtype == torch.bfloat16 and partials.dim() == 2:
@@ -1346,6 +1471,13 @@ class GatedResidual(HyperConnectionBase):
                     self._l1e_logged2 = True
                     print(f"L1E_ENGAGED combine rows={block_output.shape[0]}", flush=True)
                 shared, self._folded_shared = getattr(self, "_folded_shared", None), None
+                if (
+                    first2
+                    and shared is None
+                    and 1 <= block_output.shape[0] <= _HC_FIRST2_MAX_ROWS
+                    and self._first2_admits(block_output, residuals, next_norm, next_inject_weight, next_mix)
+                ):
+                    return self._combine_mix_first2(block_output, residuals, next_norm, next_mix)
                 return self._l1b_combine(block_output, residuals, next_norm, shared)
             if (
                 next_mix is not None

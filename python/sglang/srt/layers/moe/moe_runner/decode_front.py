@@ -11,7 +11,11 @@ from __future__ import annotations
 
 import torch
 
-ROWS = (4, 8, 12, 16)
+import os
+
+# SGLANG_Q38_TEP_WIDE_ROWS above 16 adds the verify shapes up to the kernel's 32-token mask.
+ROWS = tuple(r for r in range(4, 33, 4) if r <= max(16, int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))))
+_WIDE_LOGGED: set = set()
 E, TOP_K, H, K_WARPS = 512, 10, 2560, 20
 _STATE: dict = {}
 # (router logits placeholder, router weight, hidden states) from defer_router to run
@@ -146,6 +150,11 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
             cta_idx_xy_to_batch_idx=cte, cta_idx_xy_to_mn_limit=ctl, num_non_exiting_ctas=nct)
         _STATE[tkey] = (tab, tids, tw, stage, md, e2p)
     tab, tids, tw, stage, md, e2p = _STATE[tkey]
+    if rows > 16 and rows not in _WIDE_LOGGED and torch.cuda.is_current_stream_capturing():
+        import logging
+
+        _WIDE_LOGGED.add(rows)
+        logging.getLogger(__name__).info("Q38_TEP_WIDE_ENGAGED site=decode_front rows=%d tile=%d", rows, tile)
     inputs = MoeRunnerInputs(output=moe_kwargs["output"], routing_logits=logits, topk_ids=tids, expert_weights=tw,
                              hidden_states=moe_kwargs["hidden_states"], hidden_states_scale=moe_kwargs["hidden_states_scale"],
                              gemm1_lora_delta=None, per_token_scale=None)

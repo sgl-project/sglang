@@ -763,6 +763,8 @@ class SchedulerMetricsReporter:
 
         if prefill_stats.log_replay_tokens:
             msg += f"#replay-token: {prefill_stats.log_replay_tokens}, "
+        if prefill_stats.log_storage_hit_tokens:
+            msg += f"#storage-hit-token: {prefill_stats.log_storage_hit_tokens}, "
         if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
             msg += f"#bootstrap-req: {len(self.scheduler.disagg_prefill_bootstrap_queue.queue)}, "
             msg += (

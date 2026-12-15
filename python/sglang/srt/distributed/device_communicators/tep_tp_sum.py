@@ -6,9 +6,14 @@ right after its PDL wait. Captured calls only (eager keeps the stock path); the 
 captured call count mod 3. The workspace is built at the first eligible eager call, which every
 rank makes.
 """
+import logging
+import os
+
 import torch
 
-_MAX_ROWS = 16
+# SGLANG_Q38_TEP_WIDE_ROWS above 16 widens to the kernel's TP_SUM_MAX_ROWS (32, the slot size build_tp_sum allocates).
+_MAX_ROWS = min(max(16, int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))), 32)
+_WIDE_LOGGED: set = set()
 _STATE = {"op": None, "calls": 0}
 
 
@@ -33,6 +38,9 @@ def all_reduce(group, x):
     if not capturing:
         return None
     x = x.contiguous()
+    if x.shape[0] > 16 and x.shape[0] not in _WIDE_LOGGED:
+        _WIDE_LOGGED.add(x.shape[0])
+        logging.getLogger(__name__).info("Q38_TEP_WIDE_ENGAGED site=tp_sum rows=%d", x.shape[0])
     slot = _STATE["calls"] % tep_allreduce.SLOTS
     _STATE["calls"] += 1
     return _STATE["op"](x, slot)

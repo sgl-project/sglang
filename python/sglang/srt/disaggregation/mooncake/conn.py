@@ -741,14 +741,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         per_layer_bytes = num_tokens * num_heads_to_send * head_dim * dtype_size
         local_bytes = per_layer_bytes * num_layers * 2
 
-        if self.pp_size > 1:
+        dst_slot_ids = dst_slot_layer_ids or dst_layer_ids
+        # A prefill without a draft KV pool stages fewer slots than an MTP decode;
+        # one flat [all K, all V] copy would then land every V one layer off.
+        slot_count_differs = bool(dst_slot_ids) and len(dst_slot_ids) != num_layers * 2
+        if self.pp_size > 1 or slot_count_differs:
+            if slot_count_differs:
+                from sglang.srt.utils.common import print_info_once
+
+                print_info_once(
+                    f"[Staging] pairing {num_layers * 2} prefill slots with "
+                    f"{len(dst_slot_ids)} decode slots by layer id"
+                )
             # Pair staging slots in [all K, all V] order; draft buffers make
             # kv_data_ptrs diverge from this layout.
             src_slot_ids = (
                 self.kv_buffer_tensors.get("slot_layer_ids")
                 or self.kv_args.kv_layer_ids
             )
-            dst_slot_ids = dst_slot_layer_ids or dst_layer_ids
             pairs = build_transfer_entry_pairs(
                 src_slot_ids,
                 dst_slot_ids,

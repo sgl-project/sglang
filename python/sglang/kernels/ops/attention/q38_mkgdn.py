@@ -113,8 +113,11 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
                 and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1") and not (
                 rows == 32 and (hk,hv) == (4,12)
                 and normalized is not None and norm_weight is not None
-                and os.environ.get("SGLANG_Q38C_MK_GDN_M32_NORM", "0") == "1"))):
-        raise ValueError("MK_GDN supports M4/M8/M12; TP4 M16 needs MK_GDN_WIDE")
+                and os.environ.get("SGLANG_Q38C_MK_GDN_M32_NORM", "0") == "1") and not (
+                rows in (20, 24, 28, 32) and (hk,hv) == (4,12)
+                and normalized is not None and norm_weight is not None
+                and os.environ.get("SGLANG_Q38_MK_GDN_ROWS32", "0") == "1"))):
+        raise ValueError("MK_GDN supports M4/M8/M12; TP4 M16 needs MK_GDN_WIDE, M20-M32 MK_GDN_ROWS32")
     if qkv.dtype != torch.bfloat16 or checkpoint.dtype != torch.bfloat16:
         raise ValueError("MK_GDN requires BF16 activations/checkpoint")
     if qkv.stride(1) != 1 or qkv.stride(0) % 8 or qkv.data_ptr() % 16:

@@ -48,6 +48,7 @@ def _shard_key_kernel(
     KEY_FLOOR: tl.constexpr,
     HAS_TEMP: tl.constexpr,
     BLOCK: tl.constexpr,
+    NAN_MODE: tl.constexpr = 0,
 ):
     # program (row, part): columns [part * span, (part + 1) * span) of the row's shard
     row = tl.program_id(0).to(tl.int64)
@@ -71,11 +72,18 @@ def _shard_key_kernel(
             if temp > 0.0:
                 u = tl.rand(seed, gid)
                 x = x * inv_t - tl.log(-tl.log(u))
-        # NaN never wins, as after sanitize_nan_logits; -0.0 ties +0.0 as in torch.argmax
-        x = tl.where(x == x, x, float("-inf")) + 0.0
+        if NAN_MODE == 2:
+            nan = x != x
+        if NAN_MODE == 1:  # draft_topk1_postprocess: NaN reads as -1e30
+            x = tl.where(x == x, x, -1e30) + 0.0
+        else:
+            # NaN never wins, as after sanitize_nan_logits; -0.0 ties +0.0 as in torch.argmax
+            x = tl.where(x == x, x, float("-inf")) + 0.0
         bits = x.to(tl.int32, bitcast=True)
         # monotone in x as a signed int32; the low word prefers the smaller token id
         ordered = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(tl.int64)
+        if NAN_MODE == 2:  # torch.argmax: NaN beats every number, the first NaN wins
+            ordered = tl.where(nan, 2147483647, ordered)
         key = (ordered << 32) | (4294967295 - gid.to(tl.int64))
         key = tl.where(mask, key, KEY_FLOOR)
         best = tl.maximum(best, key)
@@ -98,12 +106,13 @@ def shard_keys(
     temperatures: Optional[torch.Tensor] = None,
     seeds: Optional[torch.Tensor] = None,
     splits: int = 1,
+    nan_mode: int = 0,
 ) -> torch.Tensor:
     """One int64 key per row of this rank's shard: (order-preserving FP32 bits of the
     row's best value) << 32 | (0xFFFFFFFF - token id). temperatures: [rows] float32;
     rows at T <= 0 take the plain logit, rows at T > 0 logit / T + Gumbel noise drawn
     from seeds [rows] int64 and the global token id. splits > 1: [rows, splits], the
-    best key of each of `splits` column ranges (the row's key is their max)."""
+    best key of each of `splits` column ranges (the row's key is their max). nan_mode: see sharded_top1_tokens."""
     assert logits.stride(-1) == 1
     rows = logits.shape[0]
     keys = torch.empty(
@@ -127,6 +136,7 @@ def shard_keys(
         KEY_FLOOR=_KEY_FLOOR,
         HAS_TEMP=has_temp,
         BLOCK=_KEY_BLOCK,
+        NAN_MODE=nan_mode,
         num_warps=8,
     )
     return keys
@@ -445,6 +455,26 @@ def sharded_target_tokens(
             return tokens
     if _MC_GATHER and 0 < keys.shape[0] <= _MC_MAX_ROWS:
         tokens = _mc_gather_keys(keys, tp_group)
+        if tokens is not None:
+            return tokens
+    gathered = torch.empty(
+        tp_group.world_size * keys.numel(), dtype=torch.int64, device=keys.device
+    )
+    tp_group.all_gather_into_tensor(gathered, keys.view(-1))
+    return keys_to_tokens(gathered, tp_group.world_size, splits)
+
+
+def sharded_top1_tokens(
+    logits: torch.Tensor, shard: VocabShard, tp_group, nan_mode: int
+) -> torch.Tensor:
+    """L3 draftfix c (SGLANG_Q38_DRAFT_SHARD_TOP1): [rows] int64 greedy top-1 of an MTP draft over the whole
+    vocabulary from every rank's lm-head shard, equal to the argmax of the gathered FP32 logits: ties take the
+    smaller token id, -0.0 ties +0.0; nan_mode 1 reads NaN as -1e30 (draft_topk1_postprocess), 2 lets the first
+    NaN win (torch.argmax). Up to 64 rows exchange through the LL keys, more through an NCCL key gather."""
+    splits = key_splits(logits.shape[-1])  # the shard width: the same part count on every rank
+    keys = shard_keys(logits, shard, splits=splits, nan_mode=nan_mode)
+    if 0 < keys.shape[0] <= _LL_MAX_ROWS and tp_group.world_size <= 16:
+        tokens = _ll_keys(keys, tp_group)
         if tokens is not None:
             return tokens
     gathered = torch.empty(
