@@ -7,10 +7,7 @@ import torch
 import torch_npu  # noqa: F401
 from sgl_kernel_npu.operators.attention import build_ngram_attention_mask
 
-from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
-    AscendAttnBackend,
-    ForwardMetadata,
-)
+from sglang.srt.hardware_backend.npu.attention.ascend_backend import ForwardMetadata
 from sglang.srt.hardware_backend.npu.attention.mla_cache import gather_mla_cache_pages
 from sglang.srt.hardware_backend.npu.attention.mla_preprocess import is_fia_nz
 from sglang.srt.hardware_backend.npu.memory_pool_npu import (
@@ -20,6 +17,7 @@ from sglang.srt.hardware_backend.npu.memory_pool_npu import (
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.test.ascend.ngram_utils import make_ngram_backend
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=15, suite="nightly-test-1-npu-a3", nightly=True)
@@ -100,27 +98,14 @@ class TestNgramAttention(unittest.TestCase):
                             q = torch.randn(bs, d, heads, latent, dtype=dtype)
                             qr = torch.randn(bs, d, heads, rope, dtype=dtype)
                             layer.tp_q_head_num = heads
-                            backend = object.__new__(AscendAttnBackend)
-                            backend.use_mla = True
-                            backend.use_flash_mla = False
-                            backend.use_paged_mtp = False
-                            backend.use_quant_flash_attn = False
-                            backend.dense_mla_dcp_target = False
-                            backend.graph_mode = False
-                            backend.speculative_num_draft_tokens = d
-                            backend.use_fias_v2_bsnd = False
-                            backend.tp_q_head_num = heads
-                            backend.model_dtype = dtype
-                            backend.nope_padding_dtype = dtype
-                            backend.mtp_mask = torch.ones(
-                                2048, 2048, dtype=torch.bool, device="npu"
-                            ).triu(1)
-                            backend.kv_lora_rank, backend.qk_rope_head_dim = (
-                                latent,
-                                rope,
+                            backend = make_ngram_backend(
+                                bs,
+                                d,
+                                page,
+                                kv_pool=pool,
+                                mla_heads=heads,
+                                is_ngram=is_ngram,
                             )
-                            backend.q_head_num_padding = 16
-                            backend.page_size, backend.token_to_kv_pool = page, pool
                             backend.forward_metadata = SimpleNamespace(
                                 block_tables=table.npu(),
                                 ngram_attn_mask=build_ngram_attention_mask(
@@ -236,21 +221,7 @@ class TestNgramAttention(unittest.TestCase):
 
     def test_graph_metadata_updates_mask_and_lengths_in_place(self):
         bs, d, page = 2, 4, 128
-        backend = object.__new__(AscendAttnBackend)
-        backend.device = "npu"
-        backend.page_size = page
-        backend.speculative_num_draft_tokens = d
-        backend.use_sliding_window_kv_pool = False
-        backend.is_hybrid_swa = False
-        backend.is_draft_worker = False
-        backend.dense_mla_dcp_target = False
-        backend.dsa_dcp_target = False
-        backend.use_flash_mla = False
-        backend.use_paged_mtp = False
-        backend.use_quant_flash_attn = False
-        backend.req_to_token = torch.arange(bs * 2 * page, device="npu").reshape(
-            bs, 2 * page
-        )
+        backend = make_ngram_backend(bs, d, page)
         metadata = ForwardMetadata(
             block_tables=torch.zeros((bs, 2), dtype=torch.int32, device="npu"),
             seq_lens=torch.empty(bs, dtype=torch.int64, device="npu"),
@@ -417,24 +388,12 @@ class TestNgramAttention(unittest.TestCase):
             attn_type=AttentionType.DECODER,
             logit_cap=0,
         )
-        backend = object.__new__(AscendAttnBackend)
-        backend.use_mla = False
-        backend.use_flash_mla = False
-        backend.use_paged_mtp = False
-        backend.use_quant_flash_attn = False
-        backend.use_fias_v2_bsnd = False
-        backend.dense_mla_dcp_target = False
-        backend.is_hybrid_swa = False
-        backend.speculative_num_draft_tokens = d
-        backend.page_size = page
-        backend.token_to_kv_pool = SimpleNamespace(
+        pool = SimpleNamespace(
             get_key_buffer=lambda _: k_npu,
             get_value_buffer=lambda _: v_npu,
         )
-        backend.mtp_mask = torch.ones(2048, 2048, dtype=torch.bool, device="npu").triu(
-            1
-        )
         for is_ngram in (False, True):
+            backend = make_ngram_backend(bs, d, page, kv_pool=pool, is_ngram=is_ngram)
             tree = torch.ones(d, d, dtype=torch.bool).tril()
             if is_ngram:
                 tree = torch.tensor(

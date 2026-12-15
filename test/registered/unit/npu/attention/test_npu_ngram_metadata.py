@@ -17,14 +17,12 @@ register_npu_ci(est_time=5, suite="extra-a-test-npu")
 maybe_stub_npu()
 
 from sglang.srt.arg_groups.model_override_base import resolved_view
-from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
-    AscendAttnBackend,
-    ForwardMetadata,
-)
+from sglang.srt.hardware_backend.npu.attention.ascend_backend import ForwardMetadata
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.test.ascend.ngram_utils import make_ngram_backend
 
 
 class TestNpuNgramMetadata(unittest.TestCase):
@@ -93,16 +91,16 @@ class TestNpuNgramMetadata(unittest.TestCase):
 
     def test_graph_replay_reuses_mask_and_blocks_padding(self):
         bs, width, page = 2, 4, 128
-        backend = AscendAttnBackend.__new__(AscendAttnBackend)
-        backend.device = "cpu"
-        backend.page_size = page
-        backend.speculative_num_draft_tokens = width
-        backend.use_sliding_window_kv_pool = False
-        backend.is_hybrid_swa = False
-        backend.dense_mla_dcp_target = backend.dsa_dcp_target = False
-        backend.use_flash_mla = backend.use_paged_mtp = False
-        backend.use_quant_flash_attn = False
-        backend.req_to_token = torch.arange(bs * 2 * page).view(bs, -1)
+        tensor = torch.tensor
+
+        # The constructor puts the speculative step offset on NPU explicitly.
+        def tensor_on_cpu(*args, **kwargs):
+            if kwargs.get("device") == "npu":
+                kwargs["device"] = "cpu"
+            return tensor(*args, **kwargs)
+
+        with patch.object(torch, "tensor", tensor_on_cpu):
+            backend = make_ngram_backend(bs, width, page, device="cpu")
         metadata = ForwardMetadata(
             block_tables=torch.zeros(bs, 2, dtype=torch.int32),
             seq_lens=torch.empty(bs, dtype=torch.int64),
