@@ -583,6 +583,10 @@ def handle_missing_default_values(server_args: Any):
         declare_resolution(
             server_args, "_handle_missing_default_values", mm_process_config={}
         )
+    if cfg.moe_a2a_backend is None:
+        declare_resolution(
+            server_args, "_handle_missing_default_values", moe_a2a_backend="none"
+        )
 
     # Handle ModelScope model downloads
     if envs.SGLANG_USE_MODELSCOPE.get():

@@ -65,7 +65,24 @@ def device_id_to_physical_device_id(device_id: int) -> int:
             )
             raise RuntimeError(msg)
         physical_device_id = device_ids[device_id]
-        return int(physical_device_id)
+        if not physical_device_id.startswith("GPU-"):
+            return int(physical_device_id)
+        pynvml.nvmlInit()
+        try:
+            matches = [
+                i
+                for i in range(pynvml.nvmlDeviceGetCount())
+                if pynvml.nvmlDeviceGetUUID(
+                    pynvml.nvmlDeviceGetHandleByIndex(i)
+                ).startswith(physical_device_id)
+            ]
+        finally:
+            pynvml.nvmlShutdown()
+        if len(matches) != 1:
+            raise ValueError(
+                f"Cannot uniquely resolve CUDA_VISIBLE_DEVICES entry {physical_device_id!r}"
+            )
+        return matches[0]
     else:
         return device_id
 
@@ -80,6 +97,21 @@ def with_nvml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
             pynvml.nvmlShutdown()
 
     return wrapper
+
+
+@with_nvml_context
+def query_nvlink_connected(
+    physical_device_id0: int, physical_device_id1: int
+) -> bool | None:
+    """Return whether two physical GPUs have 1-hop NVLink, or None if unknown."""
+    p2p_status = pynvml.nvmlDeviceGetP2PStatus(
+        pynvml.nvmlDeviceGetHandleByIndex(physical_device_id0),
+        pynvml.nvmlDeviceGetHandleByIndex(physical_device_id1),
+        pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
+    )
+    if p2p_status == pynvml.NVML_P2P_STATUS_UNKNOWN:
+        return None
+    return p2p_status == pynvml.NVML_P2P_STATUS_OK
 
 
 class _CudaAttentionBackendResolver:
