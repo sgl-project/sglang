@@ -42,15 +42,16 @@ def fused_topk_npu(
     # _finalize_topk_npu according to the backend's shared-slot layout.
     num_shared = topk_config.num_shared_topk_slots
     k_routed = topk_config.top_k - num_shared
+    routed_scaling_factor = (
+        float(topk_config.routed_scaling_factor)
+        if topk_config.apply_routed_scaling_factor_on_output
+        and topk_config.routed_scaling_factor is not None
+        else 1.0
+    )
 
     # sqrtsoftplus (DSV4 noaux_tc): top-k over (scores + bias); weights from
     # un-biased scores. norm_type=2 fuses softplus/sqrt/topk/gather/norm/cast.
     if topk_config.scoring_func == "sqrtsoftplus":
-        routed_scaling_factor = (
-            topk_config.routed_scaling_factor
-            if topk_config.apply_routed_scaling_factor_on_output
-            else 1.0
-        )
         topk_weights, topk_ids, _ = moe_gating_top_k(
             x=router_logits.to(torch.float32),
             k=k_routed,
@@ -60,7 +61,7 @@ def fused_topk_npu(
                 else None
             ),
             norm_type=2,
-            routed_scaling_factor=float(routed_scaling_factor),
+            routed_scaling_factor=routed_scaling_factor,
         )
         topk_weights = topk_weights.to(torch.float32)
 
@@ -82,6 +83,8 @@ def fused_topk_npu(
 
             topk_weights = l1_norm(topk_weights)
         topk_weights = topk_weights.to(torch.float32)
+        if routed_scaling_factor != 1.0:
+            topk_weights = topk_weights * routed_scaling_factor
 
     # Support grouped top-k or correction bias or sigmoid or routed_scaling_factor
     elif (
@@ -105,11 +108,7 @@ def fused_topk_npu(
             renorm=0 if topk_config.scoring_func == "sigmoid" else renormalize,
             # 1 for sigmoid, 0 for softmax
             norm_type=(0 if topk_config.scoring_func == "softmax" else 1),
-            routed_scaling_factor=(
-                topk_config.routed_scaling_factor
-                if topk_config.apply_routed_scaling_factor_on_output
-                else 1
-            ),
+            routed_scaling_factor=routed_scaling_factor,
             eps=float(1e-20),
         )
         topk_weights = topk_weights.to(torch.float32)
