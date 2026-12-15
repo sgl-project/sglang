@@ -65,8 +65,8 @@ from sglang.srt.disaggregation.common.utils import (
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
     contiguous_runs,
+    contiguous_units,
     dcp_pack_windows,
-    group_concurrent_contiguous,
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -76,7 +76,6 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     BufferKind,
     MooncakeBufferKey,
     copy_ranges,
-    group_units,
 )
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
@@ -151,6 +150,16 @@ FAILED_SESSION_RECOVERIES = Counter(
     "Number of mooncake_session_ids un-blacklisted via probe.",
 )
 
+_UINT64_MASK = (1 << 64) - 1
+
+
+def _mix_room_id(room: int) -> int:
+    """Return the SplitMix64 hash of an integer room ID."""
+    mixed = (room + 0x9E3779B97F4A7C15) & _UINT64_MASK
+    mixed = ((mixed ^ (mixed >> 30)) * 0xBF58476D1CE4E5B9) & _UINT64_MASK
+    mixed = ((mixed ^ (mixed >> 27)) * 0x94D049BB133111EB) & _UINT64_MASK
+    return (mixed ^ (mixed >> 31)) & _UINT64_MASK
+
 
 @dataclasses.dataclass
 class FailedSessionProbe:
@@ -177,7 +186,7 @@ class _DcpEntryCopy(msgspec.Struct, frozen=True):
     dst: MooncakeBufferKey
     dst_offset: int
     token_bytes: int
-    # group_units() rows of (first src token, first dst token, token count).
+    # contiguous_units() rows of (first src token, first dst token, token count).
     units: np.ndarray
 
     def to_copy(self) -> Copy:
@@ -1670,7 +1679,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     packed_ptrs, src_units = packed
                     sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
                     pack_offset_bytes += src_rows.size * width * len(index_k.src_ptrs)
-            units = group_units(*group_concurrent_contiguous(src_units, dst_units))
+            units = contiguous_units(src_units, dst_units)
             copies += [
                 _DcpEntryCopy(
                     src=src,
@@ -1936,11 +1945,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if packed is not None:
                 packed_ptrs, src_token_indices = packed
                 sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
-        units = group_units(
-            *group_concurrent_contiguous(
-                src_token_indices, plan.target_dst_token_indices
-            )
-        )
+        units = contiguous_units(src_token_indices, plan.target_dst_token_indices)
         return [
             _DcpEntryCopy(
                 src=src,
@@ -1977,10 +1982,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             raise ValueError(
                 "PD DCP with different draft TP sizes requires destination KV lengths"
             )
-        units = group_units(
-            *group_concurrent_contiguous(
-                plan.draft_src_token_indices, plan.draft_dst_token_indices
-            )
+        units = contiguous_units(
+            plan.draft_src_token_indices, plan.draft_dst_token_indices
         )
         copies, slices = [], []
         for entry in draft_entries:
@@ -2072,9 +2075,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if packed is None:
             return None
         packed_ptrs, packed_indices = packed
-        units = group_units(
-            *group_concurrent_contiguous(packed_indices, plan.draft_dst_token_indices)
-        )
+        units = contiguous_units(packed_indices, plan.draft_dst_token_indices)
         return [
             _DcpEntryCopy(
                 src=src,
@@ -2520,12 +2521,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
 
     def _on_aux_data(self, aux: AuxData) -> None:
-        AuxDataCodec.deserialize_data_to_buffer(
-            self.kv_args, aux.buffer_index, aux.aux_index, aux.data
-        )
-        logger.debug(
-            f"Received AUX_DATA for bootstrap_room {aux.room} "
-            f"with length:{len(aux.data)}"
+        self._store_aux_row(
+            room=aux.room,
+            buffer_index=aux.buffer_index,
+            aux_index=aux.aux_index,
+            data=aux.data,
         )
 
     def _get_dsa_cache_transfer_skip_flags(
@@ -4046,12 +4046,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.note_send_enqueued(bootstrap_room)
 
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
-        # NOTE(shangming): sharding according to the dst_infos to make sure
-        # requests with the same dst_sessions will be added into the same
-        # queue, which enables early abort with failed sessions.
-        dst_infos = self.transfer_infos[kv_chunk.room].keys()
-        session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
-        shard_idx = session_port_sum % len(self.transfer_queues)
+        # DP attention routes a room to rank bootstrap_room % dp_size,
+        # so rooms on one rank share a residue; mix all bits first.
+        shard_idx = _mix_room_id(kv_chunk.room) % len(self.transfer_queues)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):
