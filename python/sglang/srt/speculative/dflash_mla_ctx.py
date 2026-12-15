@@ -11,7 +11,6 @@ from sglang.kernels.ops.speculative.dflash_mla_ctx import (
     stacked_latent_rmsnorm,
     write_ctx_kv_fp8,
 )
-from sglang.srt.environ import envs
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MLATokenToKVPool
 from sglang.srt.runtime_context import get_exec, get_parallel
 
@@ -156,8 +155,7 @@ class MlaContextKV:
             # raw buffer addresses are cached per pool
             self._fused_write_pool = pool
             fusable = (
-                envs.SGLANG_OPT_DFLASH_CTX_KV_FUSED_WRITE.get()
-                and isinstance(pool, MLATokenToKVPool)
+                isinstance(pool, MLATokenToKVPool)
                 and type(pool).set_mla_kv_buffer is MLATokenToKVPool.set_mla_kv_buffer
                 and type(pool)._write_mla_kv_buffer
                 is MLATokenToKVPool._write_mla_kv_buffer

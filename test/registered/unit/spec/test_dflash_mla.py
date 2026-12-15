@@ -393,7 +393,7 @@ class TestDFlashMLA(CustomTestCase):
             )
 
         with (
-            envs.SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE.override(True),
+            envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.override(True),
             patch.object(kcc, "_is_hip", True),
             patch.object(kcc.KVCacheConfigurator, "pool_page_size", 1),
             patch.object(memory_pool, "is_hip", lambda: True),

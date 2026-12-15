@@ -3002,7 +3002,7 @@ class KVCacheConfigurator:
             _is_hip
             and self.is_draft_worker
             and self.spec_algorithm.is_dflash()
-            and envs.SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE.get()
+            and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
         ):
             # Only draft keys may saturate on FP8 writes.
             mla_pool_kwargs["rocm_fp8_cast_on_write"] = True

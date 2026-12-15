@@ -303,11 +303,15 @@ def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
     )
 
 
+def _amd_k31_runtime_enabled() -> bool:
+    return envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get() and _default_hip()
+
+
 def _default_on_with_k31_master() -> bool:
     """Follow the Kimi K3.1 runtime master of either GB300 or MI35x."""
     return (
         envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
-        or envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        or _amd_k31_runtime_enabled()
     )
 
 
@@ -315,7 +319,7 @@ def _default_on_with_mega_or_amd_k31_master() -> bool:
     """Follow the NVIDIA megakernel runtime master or the Kimi K3.1 MI35x master."""
     return (
         envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-        or envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        or _amd_k31_runtime_enabled()
     )
 
 
@@ -2102,22 +2106,6 @@ class Envs:
     )
     # Batch DFLASH decode's small device copies into one SM kernel.
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(_default_on_with_k31_master)
-    # ROCm: cast the DFLASH draft KV's bf16 rows to fp8 inside the write kernel.
-    # Out-of-range values saturate where the torch cast ahead of the scatter writes NaN.
-    SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE = EnvBool(
-        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
-    )
-    # Write every DFLASH MLA draft layer's context KV in one launch; needs the
-    # cast-on-write above.
-    SGLANG_OPT_DFLASH_CTX_KV_FUSED_WRITE = EnvBool(
-        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
-    )
-    # ROCm: the fused DFLASH grouped-conv kernels also take a group count that is not
-    # a power of two; the normed output can then differ from aiter's in rare elements by a
-    # few BF16 ulps.
-    SGLANG_OPT_DFLASH_FUSED_CONV_ANY_GROUPS = EnvBool(
-        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
-    )
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
