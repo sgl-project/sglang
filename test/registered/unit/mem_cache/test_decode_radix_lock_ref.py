@@ -125,6 +125,7 @@ class MockReq:
     rid = "mock-req"
     skip_radix_cache_insert = False
     finished_reason = None
+    finished_len = None
 
     def finished(self):
         return self.finished_reason is not None
@@ -361,6 +362,80 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             len(full_ids), freed, "committed slot with no token id was not freed"
         )
         self.assertEqual(freed[len(full_ids)], row_vals[-1])
+
+    def test_stop_token_forwarded_by_the_next_row_stays_out_of_the_tree(self):
+        """Overlap runs one more decode row after a stop, which forwards the
+        stop token. The tree keeps the KV a non-overlap run computes, so a later
+        request prefills the stop token either way."""
+        cache, req_to_token = _make_cache_with_pools()
+        full_ids = [1, 2, 3, 4, 5, 6]
+        row_vals = [10, 20, 30, 40, 50, 60]
+        req_to_token[0, : len(row_vals)] = torch.tensor(row_vals, dtype=torch.int64)
+        req = _make_req(fill_ids=full_ids, req_pool_idx=0)
+        req.origin_input_ids = array("q", full_ids[:4])
+        req.output_ids = array("q", full_ids[4:])
+        req.finished_len = 2
+        req.finished_reason = "stop"
+
+        release_kv_cache(req, cache, checkpoint=True)
+
+        result = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", full_ids)))
+        )
+        self.assertEqual(result.device_prefix_len, 5)
+        segments = cache.token_to_kv_pool_allocator.free_segments.call_args.args[0]
+        freed = [int(v) for indices, _ in segments for v in indices.tolist()]
+        self.assertEqual(freed, [60])
+
+    def test_mamba_tree_keeps_the_forwarded_token(self):
+        """A mamba tree's recurrent state already took the forwarded token, so
+        release keeps it (drop_inflight_sampled_tail is skipped)."""
+        cache, req_to_token = _make_cache_with_pools()
+        full_ids = [1, 2, 3, 4, 5, 6]
+        row_vals = [10, 20, 30, 40, 50, 60]
+        req_to_token[0, : len(row_vals)] = torch.tensor(row_vals, dtype=torch.int64)
+        req = _make_req(fill_ids=full_ids, req_pool_idx=0)
+        req.origin_input_ids = array("q", full_ids[:4])
+        req.output_ids = array("q", full_ids[4:])
+        req.finished_len = 2
+        req.finished_reason = "stop"
+
+        with patch.object(cache, "supports_mamba", return_value=True):
+            release_kv_cache(req, cache, checkpoint=True)
+
+        result = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", full_ids)))
+        )
+        self.assertEqual(result.device_prefix_len, 6)
+
+    def test_unfenced_loads_keep_the_forwarded_token(self):
+        """A cache whose loads can write a freed slot before the in-flight
+        forward finishes with it (FlexKV) must not get the stop token's slot
+        back early: release keeps it, as before overlap trimming."""
+        cache, req_to_token = _make_cache_with_pools()
+        full_ids = [1, 2, 3, 4, 5, 6]
+        row_vals = [10, 20, 30, 40, 50, 60]
+        req_to_token[0, : len(row_vals)] = torch.tensor(row_vals, dtype=torch.int64)
+        req = _make_req(fill_ids=full_ids, req_pool_idx=0)
+        req.origin_input_ids = array("q", full_ids[:4])
+        req.output_ids = array("q", full_ids[4:])
+        req.finished_len = 2
+        req.finished_reason = "stop"
+
+        with patch.object(cache, "fences_loads_behind_forward", False):
+            release_kv_cache(req, cache, checkpoint=True)
+
+        result = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", full_ids)))
+        )
+        self.assertEqual(result.device_prefix_len, 6)
+        segments = cache.token_to_kv_pool_allocator.free_segments.call_args
+        freed = (
+            []
+            if segments is None
+            else [int(v) for indices, _ in segments.args[0] for v in indices.tolist()]
+        )
+        self.assertNotIn(60, freed)
 
     def test_full_transfer_failure(self):
         """Scenario 4: no prefix match, transfer fails.
