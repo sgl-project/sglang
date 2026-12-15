@@ -35,13 +35,13 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.aux_hidden_states import (
-    AuxHiddenStateAccumulator,
-    AuxHiddenStatePacker,
-)
 from sglang.srt.layers.attention.fused_set_kv_buffer import (
     create_fused_set_kv_buffer_arg,
     enable_fused_set_kv_buffer,
+)
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStateAccumulator,
+    AuxHiddenStatePacker,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
@@ -816,6 +816,7 @@ class MiMoV2Attention(nn.Module):
             and mimo_fused_front_enabled()
             and enable_fused_set_kv_buffer(forward_batch)
             and not is_cp_active(forward_batch)
+            and not torch.compiler.is_compiling()
         ):
             fused_cache = try_mimo_fused_rope_cache(
                 q,
@@ -823,11 +824,7 @@ class MiMoV2Attention(nn.Module):
                 v,
                 positions,
                 self.rotary_emb,
-                (
-                    1.0
-                    if self.v_scale is None or self.v_scale_folded
-                    else self.v_scale
-                ),
+                (1.0 if self.v_scale is None or self.v_scale_folded else self.v_scale),
                 create_fused_set_kv_buffer_arg(
                     value=v,
                     layer=self.attn,
