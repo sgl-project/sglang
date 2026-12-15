@@ -73,8 +73,8 @@ class Ring:
         self.pinned = False
         try:
             if owner:
-                # Fail with ENOSPC here rather than SIGBUS on first touch.
-                os.posix_fallocate(self.fd, 0, size)
+                # Establish the extent without allocating tmpfs pages yet.
+                os.ftruncate(self.fd, size)
             info = os.fstat(self.fd)
             if (
                 not stat.S_ISREG(info.st_mode)
@@ -88,9 +88,13 @@ class Ring:
             self.ptr = (
                 ctypes.addressof(ctypes.c_char.from_buffer(self.mapping)) + _HEADER
             )
-            if device is not None:
-                if owner:
+            if owner:
+                if device is not None:
                     _bind_local(self.ptr, SLOTS * SLOT_BYTES, device)
+                # tmpfs allocates pages during fallocate. Set policy first,
+                # then surface ENOSPC before touching or registering pages.
+                os.posix_fallocate(self.fd, 0, size)
+            if device is not None:
                 torch.cuda.check_error(
                     torch.cuda.cudart().cudaHostRegister(
                         self.ptr, SLOTS * SLOT_BYTES, 1
