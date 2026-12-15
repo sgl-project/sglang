@@ -415,7 +415,9 @@ class TestDecodeReadinessHandBack(CustomTestCase):
                     _decode_req(rebootstrap=True),
                     _decode_req(fake=True),
                 ]
-                late = DecodeLatePlacement.__new__(DecodeLatePlacement)
+                late = DecodeLatePlacement(
+                    address="tcp://127.0.0.1:1", dp_rank=0, is_sender=False
+                )
                 self._waiters(reqs, late if enabled else None)
                 self.assertEqual(
                     [(r.ready_to_place, r.waiting_for_input) for r in reqs],
