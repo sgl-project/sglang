@@ -925,7 +925,10 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
-        await self.resume_memory_occupation_communicator(obj)
+        results = await self.resume_memory_occupation_communicator(obj)
+        success, message = FanOutCommunicator.merge_results(results)
+        if not success:
+            raise RuntimeError(message)
 
     async def collective_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
         self.auto_create_handle_loop()

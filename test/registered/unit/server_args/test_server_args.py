@@ -165,20 +165,20 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (94, "disable_attn_tp_gather"),
             (95, "enable_p2p_check"),
             (96, "device"),
-            (524, "grpc_response_timeout_secs"),
-            (525, "enable_paged_experts"),
-            (526, "paged_experts_num_resident"),
-            (527, "enable_nvidia_megakernel"),
-            (528, "enable_megamoe_for_layernorm_sp"),
+            (526, "grpc_response_timeout_secs"),
+            (527, "enable_paged_experts"),
+            (528, "paged_experts_num_resident"),
+            (529, "enable_nvidia_megakernel"),
+            (530, "enable_megamoe_for_layernorm_sp"),
         ):
             with self.subTest(index=index):
                 self.assertEqual(fields[index].name, name)
         defaults = ServerArgs(model_path="dummy")
-        positional = [getattr(defaults, field.name) for field in fields[:525]]
+        positional = [getattr(defaults, field.name) for field in fields[:527]]
         positional[94] = True
         positional[95] = False
         positional[96] = "cpu"
-        positional[524] = 123.0
+        positional[526] = 123.0
 
         args = ServerArgs(*positional)
 

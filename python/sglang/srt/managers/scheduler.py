@@ -2947,6 +2947,7 @@ class Scheduler(
             scheduler=self,
             metrics_collector=self.metrics_collector,
         )
+        self.weight_updater.warn_kv_cache_backup_host_memory()
 
     def init_checkpoint_manager(self) -> None:
         self.checkpoint_manager = SchedulerCheckpointManager(

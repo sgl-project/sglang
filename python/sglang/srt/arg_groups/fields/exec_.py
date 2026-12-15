@@ -84,6 +84,14 @@ class ExecFeatures(msgspec.Struct):
         bool,
         "Save draft model weights to CPU memory during release_weights_occupation and resume_weights_occupation",
     ] = False
+    enable_kv_cache_cpu_backup: A[
+        bool,
+        "Save KV cache to CPU memory during release_memory_occupation and restore it on resume_memory_occupation, so that the prefix cache survives the sleep/wakeup cycle. Requires enable_memory_saver",
+    ] = False
+    kv_cache_backup_release_host_buffer: A[
+        bool,
+        "Free the pinned host buffer of the KV cache backup on resume_memory_occupation instead of keeping it for the next pause. Saves host memory between pauses and makes the next pause pay for pinning again, at about 1 GB/s",
+    ] = False
     enable_custom_logit_processor: A[
         bool,
         "Enable users to pass custom logit processors to the server (disabled by default for security)",
