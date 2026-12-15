@@ -92,6 +92,8 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
     generation: int = 0
     # True only when the recorder armed before engine imports and saw startup + warmup finish.
     coverage_complete: bool = False
+    # True if general sys.monitoring callbacks were disarmed after warmup or paused.
+    monitoring_gap: bool = False
     # "<file>::<qualname>" -> {stage it ran in: the first chain of callers seen}
     functions: dict[str, dict[Stage, tuple[str, ...]]] = {}
     # "<file>::<qualname>" registered on dispatch tables (e.g. FastAPI routes) before first call.

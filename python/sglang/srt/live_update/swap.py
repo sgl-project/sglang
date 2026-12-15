@@ -10,7 +10,7 @@ their next call. A frame that is already running keeps its old code.
 from __future__ import annotations
 
 import types
-from typing import Optional
+from typing import Any, Optional, Sequence
 
 import msgspec
 
@@ -24,6 +24,7 @@ class FunctionUndo(msgspec.Struct, frozen=True, kw_only=True):
     code: types.CodeType
     defaults: Optional[tuple[object, ...]] = None
     kwdefaults: Optional[dict[str, object]] = None
+    cache_wrappers: tuple[Any, ...] = ()
 
 
 class SwapReport(msgspec.Struct, frozen=True, kw_only=True):
@@ -47,8 +48,12 @@ def apply(module: types.ModuleType, old_src: str, new_src: str) -> SwapReport:
     raise NotImplementedError
 
 
-def verify(module: types.ModuleType, expected_src: str) -> None:
-    """Raise if ``module``'s live callables do not match ``expected_src``."""
+def verify(
+    module: types.ModuleType,
+    expected_src: str,
+    targets: Optional[Sequence[str]] = None,
+) -> None:
+    """Raise if live callables in ``module`` (or ``targets`` when given) do not match ``expected_src``."""
     raise NotImplementedError
 
 

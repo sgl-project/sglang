@@ -98,6 +98,8 @@ class LiveUpdateStatus(msgspec.Struct, frozen=True, kw_only=True):
     forward_digest: str = ""
     # Live updates since the ranks started; 0 means they run as after a cold start.
     updates: int = 0
+    rollback_depth: int = 0
+    retained_versions: int = 0
     loaded_kernels: dict[str, str] = {}
     last_error: str = ""
 
@@ -181,6 +183,19 @@ class LiveUpdateManager:
         self._supervisor = supervisor
         self._kernels = kernels
 
+    def execute(
+        self,
+        phase: Phase,
+        base_digest: str = "",
+        target_digest: str = "",
+        tx_id: str = "",
+        files: Optional[Mapping[str, Optional[str]]] = None,
+        deadline_s: float = 120.0,
+        force_reload_weights: bool = False,
+    ) -> LiveUpdateReply:
+        """Unified dispatcher invoked by the HTTP / TokenizerManager control route."""
+        raise NotImplementedError
+
     def check(
         self, files: Mapping[str, Optional[str]], deadline_s: float = 30.0
     ) -> LiveUpdateReply:
@@ -228,6 +243,7 @@ class LiveUpdateManager:
         target_digest: str = "",
         files: Optional[Mapping[str, Optional[str]]] = None,
         deadline_s: float = 120.0,
+        force_reload_weights: bool = False,
     ) -> LiveUpdateReply:
         """Warm-restart the worker group onto ``files``, ``target_digest``, or last-good recovery."""
         raise NotImplementedError

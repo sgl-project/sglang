@@ -51,6 +51,7 @@ class TestLiveUpdateInterface(CustomTestCase):
             pid=123,
             role=ProcessRole.RANK,
             coverage_complete=True,
+            monitoring_gap=True,
             functions={
                 "srt/models/qwen3.py::Qwen3.forward": {
                     Stage.GRAPHS: ("ModelRunner.capture_bs",),
@@ -88,7 +89,12 @@ class TestLiveUpdateInterface(CustomTestCase):
             success=True,
             tx_id=prep.tx_id,
             plan=p,
-            status=LiveUpdateStatus(tree_digest="d1", loaded_kernels={"k": "sha"}),
+            status=LiveUpdateStatus(
+                tree_digest="d1",
+                rollback_depth=1,
+                retained_versions=2,
+                loaded_kernels={"k": "sha"},
+            ),
             seconds={"commit": 0.5},
         )
         for obj, cls in (
