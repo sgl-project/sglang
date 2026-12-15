@@ -420,23 +420,18 @@ class Magi2TurboVAE(ParallelTiledVAE):
         frame_counts = [self.step_size * ratio] * len(windows)
         frame_counts[0] = (self.first_chunk_size - 1) * ratio + 1
         capacity = max(sum(frame_counts[owner::world]) for owner in range(world))
-        batch, _, _, height, width = z.shape
-        spatial_ratio = self.spatial_compression_ratio
-        packed = z.new_empty(
-            (
-                capacity,
-                batch,
-                self.config.arch_config.out_channels,
-                height * spatial_ratio,
-                width * spatial_ratio,
-            )
-        )
+        packed = None
         offset = 0
         for index in range(rank, len(windows), world):
             output = self._decode_window(z, windows[index], is_first=index == 0)
+            if packed is None:
+                packed = output.new_empty(
+                    (capacity, output.shape[0], output.shape[1], *output.shape[3:])
+                )
             end = offset + frame_counts[index]
             packed[offset:end].copy_(output.movedim(2, 0))
             offset = end
+        assert packed is not None
         packed[offset:].zero_()
 
         gathered = group.all_gather(packed, separate_tensors=True)
