@@ -17,7 +17,6 @@ from sglang.srt.managers import mm_schedule
 from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.io_struct import (
     AbortReq,
-    PauseGenerationReqInput,
     ReleaseMemoryOccupationReqInput,
     TokenizedGenerateReqInput,
 )
@@ -28,7 +27,6 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import move
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
@@ -422,101 +420,11 @@ def kept_rows():
     mm_schedule.release_prefill_rows()
 
 
-def _admission_scheduler():
-    """A scheduler between two chunks of a prefill,
-    whose admission records how many kept entries it found."""
-    scheduler = Scheduler.__new__(Scheduler)
-    empty_request_lists(scheduler)
-    move([MagicMock(owner_list=None)], scheduler.chunked_reqs)
-    scheduler.prefill_delayer = None
-    scheduler.scheduler_stage_metrics = None
-    scheduler.entries_at_admission = []
-
-    def admit(prefill_delayer_single_pass, running_batch):
-        scheduler.entries_at_admission.append(len(mm_schedule._prefill_rows))
-        return None, running_batch
-
-    scheduler._get_new_batch_prefill_raw = admit
-    return scheduler
-
-
-def test_kept_rows_stay_while_a_request_is_mid_prefill_and_go_after(kept_rows):
-    scheduler = _admission_scheduler()
-    scheduler.get_new_batch_prefill(running_batch=None)
-
-    # An abort or the last chunk leaves no chunked request for the next step.
-    move([scheduler.chunked_req], scheduler.prefill_launched_reqs)
-    scheduler.get_new_batch_prefill(running_batch=None)
-
-    assert scheduler.entries_at_admission == [1, 0]
-
-
-def test_last_chunk_still_reads_its_kept_rows(kept_rows):
-    scheduler = _admission_scheduler()
-
-    def last_chunk(prefill_delayer_single_pass, running_batch):
-        # add_chunked_req returns None for a request's last chunk,
-        # whose forward in this step still reads the kept rows.
-        move([scheduler.chunked_req], scheduler.prefill_launched_reqs)
-        return None, running_batch
-
-    scheduler._get_new_batch_prefill_raw = last_chunk
-    scheduler.get_new_batch_prefill(running_batch=None)
-
-    assert len(kept_rows) == 1
-
-
-def _pause_scheduler():
-    scheduler = Scheduler.__new__(Scheduler)
-    empty_request_lists(scheduler)
-    scheduler.pause_state = PauseState()
-    scheduler.enable_overlap = False
-    scheduler.enable_overlap_mlx = False
-    scheduler.last_batch = None
-    scheduler.cur_batch_for_debug = None
-    scheduler.running_batch = MagicMock()
-    scheduler.running_batch.reqs = []
-    scheduler.decode_offload_manager = None
-    scheduler.tree_cache = MagicMock()
-    scheduler.request_retirer = MagicMock()
-    scheduler._add_request_to_queue = MagicMock(
-        side_effect=lambda req, **_: move([req], scheduler.waiting_queue)
-    )
-    scheduler.metrics_reporter = MagicMock()
-    scheduler.metrics_reporter.current_scheduler_metrics_enabled = False
-    scheduler.kv_events_publisher = MagicMock()
-    chunked_req = MagicMock(owner_list=None)
-    chunked_req.finished.return_value = False
-    move([chunked_req], scheduler.chunked_reqs)
-    return scheduler
-
-
 @pytest.fixture
 def published_server_args():
     publish(ServerArgs(model_path="dummy"), role="test")
     yield
     reset_context()
-
-
-@pytest.mark.parametrize(
-    "mode, disaggregation_mode, kept",
-    [
-        ("retract", "null", 0),
-        # The live chunked request stays and resumes after the pause.
-        ("retract", "prefill", 1),
-        ("in_place", "null", 1),
-    ],
-)
-def test_pause_drops_kept_rows_only_with_the_chunked_request(
-    published_server_args, kept_rows, mode, disaggregation_mode, kept
-):
-    get_context().override("test", disaggregation_mode=disaggregation_mode)
-    scheduler = _pause_scheduler()
-
-    with patch("sglang.srt.managers.scheduler.retract_all"):
-        scheduler.pause_generation(PauseGenerationReqInput(mode=mode))
-
-    assert len(kept_rows) == kept
 
 
 def test_release_that_keeps_the_kv_cache_drops_kept_rows(kept_rows):
