@@ -62,6 +62,7 @@ def install_simulator_hooks() -> None:
             mem_pool_host.C_MHATokenToKVPoolHostHook,
             mem_pool_host.C_HostKVCacheHook,
             mem_pool_host.C_GenericHostKVCacheSubclassHook,
+            mem_pool_host.C_L2TransferEngineHook,
         ]
     )
     from sglang_simulator.compat import is_cpu_engine_enabled
