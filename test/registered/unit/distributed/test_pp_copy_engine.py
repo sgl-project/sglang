@@ -1,9 +1,11 @@
 import ctypes
 import pickle
+import sys
 import unittest
 from collections import defaultdict, deque
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -185,8 +187,14 @@ class TestCopyEngineProtocol(CustomTestCase):
             cuStreamWriteValue32=lambda *a: calls.append(("write", a)) or (0,),
             cuStreamWaitValue32=lambda *a: calls.append(("wait", a)) or (0,),
         )
-        driver = object.__new__(ce._Driver)
-        driver._cuda = fake
+        bindings = SimpleNamespace(driver=fake)
+        modules = {
+            "cuda": SimpleNamespace(bindings=bindings),
+            "cuda.bindings": bindings,
+            "cuda.bindings.driver": fake,
+        }
+        with mock.patch.dict(sys.modules, modules):
+            driver = ce._Driver()
         stream = SimpleNamespace(cuda_stream=7)
         driver.write(stream, 0x1000, 3)
         driver.wait(stream, 0x1004, 2)
@@ -240,7 +248,7 @@ class _Transport:
 def _scheduler(transport, inbound=()):
     sent = []
     inbound = deque(inbound)
-    scheduler = object.__new__(SchedulerPPMixin)
+    scheduler = SchedulerPPMixin()
     scheduler.__dict__.update(
         pp_copy_engine=transport,
         pp_comm_stream=None,
