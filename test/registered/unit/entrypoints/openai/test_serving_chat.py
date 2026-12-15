@@ -1414,6 +1414,7 @@ class ServingChatTestCase(CustomTestCase):
     def test_response_template_parsers_read_token_ids(self):
         """With a fast tokenizer, control tokens the model spelled out with
         ordinary tokens must stay text in the reasoning, the call and the answer,
+        and the stop token trimmed from the text must stay out of the answer,
         however the output streams."""
         tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
         tokenizer.add_special_tokens(
@@ -1430,65 +1431,77 @@ class ServingChatTestCase(CustomTestCase):
             "response_template"
         ](tokenizer=tokenizer)
         # Strings are spelled out with ordinary tokens, 1-tuples are one token.
-        parts = [
-            ("<think>",), "a </think> b", ("</think>",),
-            '<call:get_weather>{"city": "x </call> y"}', ("</call>",),
-            ("<answer>",), "Say </answer> done", ("</answer>",),
-        ]  # fmt: skip
-        ids = [
-            token_id
-            for part in parts
-            for token_id in (
-                [tokenizer.convert_tokens_to_ids(part[0])]
-                if isinstance(part, tuple)
-                else tokenizer.encode(part, split_special_tokens=True)
+        thinking = [("<think>",), "a </think> b", ("</think>",)]
+        call = ['<call:get_weather>{"city": "x </call> y"}', ("</call>",)]
+        answer = [("<answer>",), "Say </answer> done", ("</answer>",)]
+        weather = [("get_weather", {"city": "x </call> y"})]
+        delimited = tokenizer.response_template
+        cases = {
+            "call": (delimited, True, thinking + call + answer, ("a </think> b", "Say </answer> done", weather)),
+            "no call": (delimited, True, thinking + answer, ("a </think> b", "Say </answer> done", [])),
+            # The answer runs to the end of the output, where the stop token is.
+            "tools only": (_RESPONSE_TEMPLATE, False, call + [" Say </call> done"], ("", " Say </call> done", weather)),
+        }  # fmt: skip
+        for case, (template, separate_reasoning, parts, expected) in cases.items():
+            tokenizer.response_template = template
+            ids = [
+                token_id
+                for part in parts
+                for token_id in (
+                    [tokenizer.convert_tokens_to_ids(part[0])]
+                    if isinstance(part, tuple)
+                    else tokenizer.encode(part, split_special_tokens=True)
+                )
+            ]
+            stream = DecodeStream(skip_special_tokens=False)
+            texts = [stream.step(tokenizer.backend_tokenizer, i) or "" for i in ids]
+            # The output ids keep the stop token the detokenizer trims from the text.
+            ids, texts = ids + [tokenizer.eos_token_id], texts + [""]
+            output = {
+                **self._stopped_on_token("".join(texts), tokenizer.eos_token_id),
+                "output_ids": ids,
+            }
+            adapted, request = self._convert_rendered_as(
+                "<assistant>",
+                tools=[_WEATHER_TOOL],
+                separate_reasoning=separate_reasoning,
             )
-        ]
-        stream = DecodeStream(skip_special_tokens=False)
-        texts = [stream.step(tokenizer.backend_tokenizer, i) or "" for i in ids]
-        output = {
-            **self._stopped_on_token("".join(texts), tokenizer.eos_token_id),
-            "output_ids": ids,
-        }
-        expected = (
-            "a </think> b",
-            "Say </answer> done",
-            [("get_weather", {"city": "x </call> y"})],
-        )
+            # Tool calls rewrite the finish reason.
+            response = self.chat._build_chat_response(
+                request, [copy.deepcopy(output)], 0
+            )
+            message = response.choices[0].message
+            calls = [
+                (call.function.name, json.loads(call.function.arguments))
+                for call in message.tool_calls or []
+            ]
+            with self.subTest(case=case, stream=False):
+                self.assertEqual(
+                    (message.reasoning_content or "", message.content, calls), expected
+                )
 
-        adapted, request = self._convert_rendered_as(
-            "<assistant>", tools=[_WEATHER_TOOL]
-        )
-        message = (
-            self.chat._build_chat_response(request, [output], 0).choices[0].message
-        )
-        calls = [
-            (call.function.name, json.loads(call.function.arguments))
-            for call in message.tool_calls or []
-        ]
-        self.assertEqual((message.reasoning_content, message.content, calls), expected)
-
-        for incremental in (True, False):
-            with self.subTest(incremental=incremental):
+            for incremental in (True, False):
                 adapted, request = self._convert_rendered_as(
-                    "<assistant>", stream=True, tools=[_WEATHER_TOOL]
+                    "<assistant>",
+                    stream=True,
+                    tools=[_WEATHER_TOOL],
+                    separate_reasoning=separate_reasoning,
                 )
 
                 async def generate():
                     unfinished = {**output["meta_info"], "finish_reason": None}
-                    for end in range(1, len(ids) + 1):
+                    start = 0
+                    # The last chunk brings text with the stop token.
+                    for end in [*range(1, len(ids) - 1), len(ids)]:
                         yield {
                             **output,
-                            "text": texts[end - 1]
-                            if incremental
-                            else "".join(texts[:end]),
-                            "output_ids": ids[end - 1 : end]
-                            if incremental
-                            else ids[:end],
+                            "text": "".join(texts[start:end]),
+                            "output_ids": ids[start:end],
                             "meta_info": output["meta_info"]
                             if end == len(ids)
                             else unfinished,
                         }
+                        start = end if incremental else 0
 
                 self.tm.generate_request = Mock(return_value=generate())
                 with get_context().override_server_args(
@@ -1506,25 +1519,26 @@ class ServingChatTestCase(CustomTestCase):
                     for delta in deltas
                     for call in delta.get("tool_calls") or []
                 ]
-                self.assertEqual(
+                streamed_calls = [
                     (
-                        "".join(
-                            delta.get("reasoning_content") or "" for delta in deltas
+                        "".join(call.get("name") or "" for call in streamed),
+                        json.loads(
+                            "".join(call.get("arguments") or "" for call in streamed)
                         ),
-                        "".join(delta.get("content") or "" for delta in deltas),
-                        [
-                            (
-                                "".join(call.get("name") or "" for call in streamed),
-                                json.loads(
-                                    "".join(
-                                        call.get("arguments") or "" for call in streamed
-                                    )
-                                ),
-                            )
-                        ],
-                    ),
-                    expected,
-                )
+                    )
+                    for _ in streamed[:1]
+                ]
+                with self.subTest(case=case, incremental=incremental):
+                    self.assertEqual(
+                        (
+                            "".join(
+                                delta.get("reasoning_content") or "" for delta in deltas
+                            ),
+                            "".join(delta.get("content") or "" for delta in deltas),
+                            streamed_calls,
+                        ),
+                        expected,
+                    )
 
     def test_kept_tool_closer_after_json_answer_is_trimmed(self):
         """A kept tool closer must not leak into a JSON answer, whichever increment

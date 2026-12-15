@@ -156,6 +156,7 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
 from sglang.srt.observability.req_time_stats import monotonic_time
+from sglang.srt.parser.chat_parsing.token_ids import strip_markers
 from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.parser.hunyuan_reasoning import (
     normalize_hunyuan_reasoning_effort,
@@ -2044,7 +2045,10 @@ class OpenAIServingChat(OpenAIServingBase):
             delta_ids = self._delta_token_ids(
                 content, index, token_id_offsets, completion_tokens, finish_reason_type
             )
-        reasoned = bool(self.reasoning_parser and request.separate_reasoning)
+            if finish_reason_type is not None:
+                delta_ids = self._without_trimmed_stop(
+                    delta_ids, content["meta_info"]["finish_reason"], request
+                )
 
         # Attach logprobs to the first chunk emitted this step (reasoning,
         # tool-call, or content) so they aren't dropped when a parser is active
@@ -2054,7 +2058,7 @@ class OpenAIServingChat(OpenAIServingBase):
         finishing = finish_reason_type is not None and finish_reason_type != "abort"
         in_inline_reasoning = False
         # Handle reasoning content
-        if reasoned:
+        if self.reasoning_parser and request.separate_reasoning:
             reasoning_text, delta = self._process_reasoning_stream(
                 index,
                 delta,
@@ -3176,23 +3180,25 @@ class OpenAIServingChat(OpenAIServingBase):
         )
 
     def _parses_token_ids(self, request: ChatCompletionRequest) -> bool:
-        """Whether response-template parsers read the output's token ids, so
-        that control tokens spelled out with ordinary tokens stay text.
+        """Whether the request's parsers read the output's token ids, so that
+        control tokens spelled out with ordinary tokens stay text.
 
-        Every parser of the request must be a response-template one, since the
+        Every parser that runs must be a response-template one, since the
         reasoning parser hands the tool parser text with markers; required and
-        named tool choices may parse calls as plain JSON instead. Stop strings,
-        stop tokens and template grammars, whose stop handling edits the text,
-        change the text but not its token ids, so those requests parse text."""
-        reasoning = self._reasoning_detector
+        named tool choices may parse calls as plain JSON instead. Requests with
+        stop strings, stop tokens or template grammars parse text, since their
+        stop handling edits the text but not its token ids."""
+        reasoning = bool(self.reasoning_parser and request.separate_reasoning)
         tool_detector = FunctionCallParser.ToolCallParserEnum.get(self.tool_call_parser)
         tool_parsing = self._tool_call_parsing_active(request)
         return (
             isinstance(self.tokenizer_manager.tokenizer, PreTrainedTokenizerFast)
-            and self._requires_response_template_detokenization(request)
+            and (reasoning or tool_parsing)
             and (
-                not (self.reasoning_parser and request.separate_reasoning)
-                or isinstance(reasoning, ResponseTemplateReasoningDetector)
+                not reasoning
+                or isinstance(
+                    self._reasoning_detector, ResponseTemplateReasoningDetector
+                )
             )
             and (
                 not tool_parsing
@@ -3228,6 +3234,28 @@ class OpenAIServingChat(OpenAIServingBase):
             delta_ids = list(output_ids[consumed:])
         token_id_offsets[index] = consumed + len(delta_ids)
         return delta_ids
+
+    def _without_trimmed_stop(
+        self,
+        ids: list[int],
+        finish_reason: dict[str, Any] | None,
+        request: ChatCompletionRequest,
+    ) -> list[int]:
+        """`ids` without the matched stop token, which detokenization trims
+        from the text unless it closes a tool call."""
+        matched = finish_reason.get("matched") if finish_reason else None
+        if (
+            ids
+            and isinstance(matched, int)
+            and ids[-1] == matched
+            and not request.no_stop_trim
+            and matched
+            not in tool_close_tokens(
+                self.tool_call_parser, self.tokenizer_manager.tokenizer
+            )
+        ):
+            return ids[:-1]
+        return ids
 
     def _requires_response_template_detokenization(
         self, request: ChatCompletionRequest
@@ -4787,12 +4815,14 @@ class OpenAIServingChat(OpenAIServingBase):
             text = self._settle_response_template_stop(
                 text, finish_reason, request, text
             )
+            parses_token_ids = self._parses_token_ids(request)
             choice_output_ids = (
-                list(ret_item["output_ids"])
-                if self._parses_token_ids(request)
+                self._without_trimmed_stop(
+                    list(ret_item["output_ids"]), finish_reason, request
+                )
+                if parses_token_ids
                 else None
             )
-            reasoned = bool(self.reasoning_parser and request.separate_reasoning)
 
             # Handle reasoning content
             reasoning_text = None
@@ -4807,7 +4837,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         finish_reason=finish_reason,
                     )
                 )
-            elif reasoned:
+            elif self.reasoning_parser and request.separate_reasoning:
                 force_reasoning = (
                     self.template_manager.force_reasoning
                     or self._get_reasoning_from_request(request)
@@ -4878,6 +4908,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     return self.create_error_response(
                         str(e), err_type=e.error_type, status_code=500
                     )
+            if parses_token_ids:
+                # The reasoning parser keeps markers for a tool parser that
+                # may return its text unparsed.
+                text = strip_markers(text)
 
             if inline_reasoning_prefix:
                 text = inline_reasoning_prefix + (text or "")
