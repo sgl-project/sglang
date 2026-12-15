@@ -109,6 +109,8 @@ class KVArgs:
     swa_kv_cache_layout: Optional[str]
     # NIXL KV packing: an SWA hybrid of NHD MHA pools (see setup_state_kv_args).
     kv_packable: bool = False
+    # PD sends a full copy of this Index-K state to each Decode DCP rank.
+    dsa_index_k_replicated_on_decode: bool = False
     dsa_index_k_token_bytes: Optional[Tuple[int, int]] = None
     ib_device: str
     gpu_id: int
@@ -182,6 +184,11 @@ class BaseKVManager(ABC):
         whose digest covers a different byte range, e.g. a TP width mismatch where
         each decode rank receives only a slice of what the sender digested."""
         return True
+
+    def has_parallel_info(self, bootstrap_addr: str) -> bool:
+        """Whether a lookup that try_ensure_parallel_info left running has landed,
+        so the next call answers at once. A backend whose call waits has none."""
+        return False
 
     @abstractmethod
     def __init__(

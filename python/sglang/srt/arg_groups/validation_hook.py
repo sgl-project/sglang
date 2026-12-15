@@ -84,10 +84,24 @@ def check_watermark_server_args(server_args: Any) -> None:
     if cfg.disaggregation_mode != "null":
         raise ValueError("--enable-watermark is not supported with PD disaggregation")
     if cfg.speculative_algorithm not in {None, "NGRAM", "EAGLE", "EAGLE3", "DSPARK"}:
-        raise ValueError(
-            "--enable-watermark supports speculative algorithms NGRAM, EAGLE, "
-            f"EAGLE3, and DSPARK, got {cfg.speculative_algorithm!r}"
-        )
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        algorithm = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+        if not algorithm.supports_watermark_block_verify():
+            raise ValueError(
+                f"--enable-watermark does not support speculative algorithm {algorithm.name}"
+            )
+        if envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:
+            raise ValueError(
+                f"{algorithm.name} watermarking requires real draft acceptance"
+            )
+        if (
+            cfg.speculative_accept_threshold_single != 1.0
+            or cfg.speculative_accept_threshold_acc != 1.0
+        ):
+            raise ValueError(
+                f"{algorithm.name} watermarking requires acceptance thresholds of 1"
+            )
     if cfg.pp_size > 1 and cfg.speculative_algorithm is not None:
         raise ValueError(
             "--enable-watermark is not supported with pipeline-parallel "
@@ -134,6 +148,10 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "hf_chat_template_name",
     "enable_custom_logit_processor",
     "enable_return_routed_experts",
+    # The Rust server drops the request fields these act on
+    # (`return_indexer_topk`, `multi_item_delimiter_indices`).
+    "enable_return_indexer_topk",
+    "enable_mis",
     "enable_lora",
     "lora_paths",
     "tokenizer_mode",
@@ -387,6 +405,15 @@ def check_server_args(server_args: Any):
         "pp_max_micro_batch_size must be a positive integer or None (for auto-compute). "
         f"Got: {cfg.pp_max_micro_batch_size}"
     )
+    if cfg.max_running_requests_cap is not None:
+        assert cfg.max_running_requests_cap >= 1, (
+            "max_running_requests_cap must be a positive integer or None. "
+            f"Got: {cfg.max_running_requests_cap}"
+        )
+        assert cfg.pp_size == 1, (
+            "max_running_requests_cap does not support pipeline parallelism; "
+            "use --pp-max-micro-batch-size instead."
+        )
 
     if cfg.device == "npu":
         from sglang.srt.hardware_backend.npu.compile_backend import (
@@ -524,8 +551,10 @@ def check_server_args(server_args: Any):
             "fcfs",
             "lof",
             "lpm",
+            "shortest-prefill-first",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof' or 'lpm'. '{cfg.schedule_policy}' is not supported."
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm' or 'shortest-prefill-first'. "
+            f"'{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
