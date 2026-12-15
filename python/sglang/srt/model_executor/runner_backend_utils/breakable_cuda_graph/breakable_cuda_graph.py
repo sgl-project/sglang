@@ -384,6 +384,7 @@ class BreakableCUDAGraph:
     ) -> None:
         self._segments: list[Any] = []
         self._break_fns: list[Callable[[], Any]] = []
+        self._last_pool = None
         self._deduped_cuda_graph = deduped_cuda_graph
         self._hicache_graph_events = hicache_graph_events
         self._hicache_wait_nodes = []
@@ -416,11 +417,9 @@ class BreakableCUDAGraph:
             )
 
     def reset(self) -> None:
-        """Release every segment's graph now rather than through the cyclic GC,
-        which never frees them once the heap is frozen."""
+        """Release segments even when cyclic GC is frozen."""
         for seg in self._segments:
-            # The dedup registry resets a deduped segment's graph when the
-            # backend closes it, leaving original_graph None.
+            # A closed dedup registry already reset and dropped original_graph.
             graph = seg if self._deduped_cuda_graph is None else seg.original_graph
             if graph is not None:
                 graph.reset()
@@ -469,23 +468,28 @@ class BreakableCUDAGraphCapture:
         self._arc_capture_ctx = None
 
     def __enter__(self):
-        device_module = get_device_module()
-        if is_cuda_alike():
-            # As torch.cuda.graph does: a pool whose graphs were all reset takes
-            # captures again only once empty_cache erases it, on device and host.
-            device_module.empty_cache()
+        # Reusing the same explicit pool after reset requires both allocators
+        # to drop the drained pool. Ordinary captures create a graph per shape.
+        if (
+            self._pool != (0, 0)
+            and self._pool == self.cuda_graph._last_pool
+            and not self.cuda_graph._segments
+            and is_cuda_alike()
+        ):
+            get_device_module().empty_cache()
             torch._C._host_emptyCache()
         _install_wait_stream_hook()
         if self._stream is not None:
-            self._stream_ctx = device_module.stream(self._stream)
+            self._stream_ctx = get_device_module().stream(self._stream)
             self._stream_ctx.__enter__()
         self._capture_recorder_ctx = use_breakable_capture_recorder(self)
         self._capture_recorder_ctx.__enter__()
         self._stream_token = _current_stream_var.set(
-            self._stream or device_module.current_stream()
+            self._stream or get_device_module().current_stream()
         )
         self._forked_token = _forked_streams_var.set(set())
         self._begin_new_segment()
+        self.cuda_graph._last_pool = self._pool
         return self
 
     def __exit__(self, *args: object):

@@ -11,38 +11,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""CPU tests for graph pool ownership and breakable graph cleanup.
+"""CPU tests for shared graph pool ownership and breakable graph cleanup."""
 
-Recapturing after cleanup needs a GPU; see TestBreakableCudaGraphRecapture in
-test/registered/cuda_graph/breakable/test_breakable_cuda_graph.py.
-"""
-
+import gc
 import unittest
 from types import SimpleNamespace
-from unittest import mock
+from unittest.mock import Mock, patch
 
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
-from sglang.srt.model_executor.runner_backend import (
-    breakable_cuda_graph_backend as backend_module,
-)
-from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
-    BreakableCudaGraphBackend,
-)
+from sglang.srt.model_executor.runner_backend import breakable_cuda_graph_backend as bcg
 from sglang.srt.model_executor.runner_backend.cuda_graph_dedup_mixin import (
     DedupedCudaGraph,
 )
 from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
     FullCudaGraphBackend,
 )
-from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
-    BreakableCUDAGraph,
-)
 from sglang.srt.model_executor.runner_utils import pool
-from sglang.srt.model_executor.runner_utils.pool import (
-    get_global_graph_memory_pool,
-    set_global_graph_memory_pool,
-)
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_resources
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope
 
@@ -52,80 +37,124 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 class TestBreakableCudaGraphRelease(CustomTestCase):
     def setUp(self):
         super().setUp()
-        self.runner = SimpleNamespace(model_runner=None, device_module=mock.Mock())
-        enter_scope(self, get_parallel().override(tp_group=mock.Mock()))
+        self.device = Mock()
+        self.device.graph_pool_handle.side_effect = [(0, i) for i in range(1, 5)]
+        self.runner = SimpleNamespace(model_runner=None, device_module=self.device)
+        self.shape = ShapeKey(size=4)
+        enter_scope(self, get_parallel().override(tp_group=Mock()))
+        enter_scope(
+            self,
+            get_resources().override(
+                graph_memory_pool=None,
+                graph_memory_pool_holders=None,
+                graph_pool_borrow=None,
+            ),
+        )
+        self.cuda_like = enter_scope(
+            self, patch.object(pool, "is_cuda_alike", return_value=True)
+        )
+        enter_scope(self, patch.object(bcg, "is_cuda_alike", self.cuda_like))
 
-    def tearDown(self):
-        set_global_graph_memory_pool(None)
+    def capture(self, backend, graph=None):
+        # Stand in for the GPU work while exercising the real session and cleanup.
+        with backend.capture_session(object()):
+            backend._graphs[self.shape] = graph if graph is not None else Mock()
+        return backend._pool
 
-    def test_failed_first_warmup_releases_the_pool(self):
-        for cls in (FullCudaGraphBackend, BreakableCudaGraphBackend):
-            with (
-                self.subTest(backend=cls),
-                mock.patch.object(pool, "is_cuda_alike", return_value=True),
-            ):
-                self.runner.device_module.graph_pool_handle.side_effect = [
-                    (0, 1),
-                    (0, 2),
-                ]
+    def test_prefill_shares_decode_pool_until_last_cleanup(self):
+        decode = FullCudaGraphBackend(self.runner)
+        prefill = bcg.BreakableCudaGraphBackend(self.runner)
+        shared = self.capture(decode)
+        self.assertEqual(self.capture(prefill), shared)
+        prefill.cleanup()
+        self.assertEqual(self.capture(prefill), shared)
+        prefill.cleanup()
+        decode.cleanup()
+
+        fresh = self.capture(decode)
+        self.assertNotEqual(fresh, shared)
+        pool.release_global_graph_memory_pool(shared, holder=decode)
+        self.assertEqual(pool.get_global_graph_memory_pool(), fresh)
+
+    def test_failed_first_warmup_releases_only_the_failed_backend(self):
+        decode = FullCudaGraphBackend(self.runner)
+        for cls in (FullCudaGraphBackend, bcg.BreakableCudaGraphBackend):
+            with self.subTest(backend=cls):
+                shared = self.capture(decode)
                 backend = cls(self.runner)
-                forward = mock.Mock(side_effect=ValueError("warmup failed"))
+                forward = Mock(side_effect=ValueError("warmup failed"))
                 with (
                     self.assertRaisesRegex(ValueError, "warmup failed"),
                     backend.capture_session(object()),
                 ):
-                    backend.capture_one(ShapeKey(size=4), forward)
-
-                self.assertIsNone(get_global_graph_memory_pool())
-                with backend.capture_session(object()):
-                    self.assertEqual(backend._pool, (0, 2))
-
-    def test_reset_releases_plain_and_deduped_segments(self):
-        """A deduped segment keeps its graph as original_graph, which the dedup
-        registry may already have reset and dropped."""
-        plain_graph, deduped_graph = mock.Mock(), mock.Mock()
-        plain = BreakableCUDAGraph()
-        plain._segments = [plain_graph]
-        deduped = BreakableCUDAGraph(deduped_cuda_graph=object())
-        deduped._segments = [
-            DedupedCudaGraph(raw_graph=1, original_graph=deduped_graph, registry=None),
-            DedupedCudaGraph(raw_graph=2, original_graph=None, registry=None),
-        ]
-
-        plain.reset()
-        deduped.reset()
-
-        plain_graph.reset.assert_called_once_with()
-        deduped_graph.reset.assert_called_once_with()
-        self.assertEqual(plain._segments, [])
-        self.assertEqual(deduped._segments, [])
-
-    def test_cleanup_resets_its_graphs_and_releases_the_pool_on_cuda_like_devices(
-        self,
-    ):
-        """On a frozen heap the graphs would outlive cleanup() and keep the
-        pool in use; on other devices cleanup() leaves both as it did."""
-        for cuda_like in (True, False):
-            with (
-                self.subTest(cuda_like=cuda_like),
-                mock.patch.object(
-                    backend_module, "is_cuda_alike", return_value=cuda_like
-                ),
-                mock.patch.object(pool, "is_cuda_alike", return_value=cuda_like),
-            ):
-                set_global_graph_memory_pool(None)
-                segment = mock.Mock()
-                graph = BreakableCUDAGraph()
-                graph._segments = [segment]
-                backend = BreakableCudaGraphBackend(self.runner)
-                with backend.capture_session(object()):
-                    backend._graphs[ShapeKey(size=4)] = graph
-                self.assertIsNotNone(get_global_graph_memory_pool())
-
+                    backend.capture_one(self.shape, forward)
+                self.assertEqual(pool.get_global_graph_memory_pool(), shared)
+                decode.cleanup()
+                self.assertIsNone(pool.get_global_graph_memory_pool())
+                self.assertNotEqual(self.capture(backend), shared)
                 backend.cleanup()
 
+    def test_untracked_user_keeps_pool_across_backend_releases(self):
+        backend = FullCudaGraphBackend(self.runner)
+        shared = self.capture(backend)
+        self.assertEqual(
+            pool.get_or_create_global_graph_memory_pool(self.device), shared
+        )
+        for _ in range(2):
+            backend.cleanup()
+            self.assertEqual(self.capture(backend), shared)
+
+    def test_collection_retires_the_pool_before_the_next_borrow(self):
+        old = self.capture(FullCudaGraphBackend(self.runner))
+        gc.collect()
+        self.assertIsNone(pool.get_global_graph_memory_pool())
+        self.assertNotEqual(self.capture(FullCudaGraphBackend(self.runner)), old)
+
+    def test_last_release_retires_only_dynamic_borrows(self):
+        decode = FullCudaGraphBackend(self.runner)
+        prefill = bcg.BreakableCudaGraphBackend(self.runner)
+        for runs in (None, [(4096, 8192)]):
+            state = pool.GraphPoolBorrowState(static_runs=runs)
+            with (
+                self.subTest(static_runs=runs),
+                get_resources().override(graph_pool_borrow=state),
+                patch.object(pool.torch.cuda, "synchronize"),
+                patch.object(pool.torch, "empty"),
+            ):
+                self.capture(decode)
+                self.capture(prefill)
+                arena = state.mem_pool = Mock()
+                prefill.cleanup()
+                self.assertIs(state.mem_pool, arena)
+                decode.cleanup()
+                self.assertIs(state.mem_pool, None if runs is None else arena)
+
+    def test_reset_handles_already_closed_deduped_segments(self):
+        original = Mock()
+        graph = bcg.BreakableCUDAGraph(deduped_cuda_graph=object())
+        graph._segments = [
+            DedupedCudaGraph(raw_graph=1, original_graph=original, registry=None),
+            DedupedCudaGraph(raw_graph=2, original_graph=None, registry=None),
+        ]
+        graph.reset()
+        original.reset.assert_called_once_with()
+        self.assertFalse(graph._segments)
+
+    def test_cleanup_resets_segments_and_releases_pool_only_on_cuda_like(self):
+        for cuda_like in (True, False):
+            with self.subTest(cuda_like=cuda_like):
+                self.cuda_like.return_value = cuda_like
+                segment = Mock()
+                graph = bcg.BreakableCUDAGraph()
+                graph._segments = [segment]
+                backend = bcg.BreakableCudaGraphBackend(self.runner)
+                shared = self.capture(backend, graph)
+                backend.cleanup()
                 self.assertEqual(segment.reset.call_count, int(cuda_like))
-                self.assertEqual(get_global_graph_memory_pool() is None, cuda_like)
+                self.assertEqual(graph._segments, [] if cuda_like else [segment])
+                self.assertEqual(
+                    pool.get_global_graph_memory_pool(), None if cuda_like else shared
+                )
 
 
 if __name__ == "__main__":

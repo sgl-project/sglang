@@ -124,46 +124,28 @@ def set_global_graph_memory_pool(val: Any) -> None:
     resources.graph_memory_pool_holders = None
 
 
-class _PermanentHolder:
-    """Holds the shared pool for the callers that never release it."""
-
-
-_PERMANENT_HOLDER = _PermanentHolder()
-
-
-def _graph_memory_pool_holders() -> weakref.WeakSet:
-    resources = get_resources()
-    if resources.graph_memory_pool_holders is None:
-        # Weak: a backend collected without cleanup() took its graphs with it.
-        resources.graph_memory_pool_holders = weakref.WeakSet()
-    return resources.graph_memory_pool_holders
-
-
 def get_or_create_global_graph_memory_pool(
     device_module: Any, *, holder: Optional[object] = None
 ) -> Any:
-    """Return the shared graph memory pool, creating it on first use so
-    later backends reuse the same handle. On CUDA-like devices ``holder``
-    counts as having graphs in the pool until it calls
-    ``release_global_graph_memory_pool``; without one, and on other devices,
-    the pool is never released."""
-    pool = get_global_graph_memory_pool()
-    if pool is None:
-        pool = device_module.graph_pool_handle()
-        set_global_graph_memory_pool(pool)
+    """Share a pool until all CUDA-like backends release it or are collected."""
+    resources = get_resources()
+    if get_global_graph_memory_pool() is None:
+        resources.graph_memory_pool = device_module.graph_pool_handle()
+        resources.graph_memory_pool_holders = weakref.WeakSet()
+    # One untracked user can keep graphs alive for the rest of the process.
     if holder is None or not is_cuda_alike():
-        holder = _PERMANENT_HOLDER
-    _graph_memory_pool_holders().add(holder)
-    return pool
+        resources.graph_memory_pool_holders = None
+    elif resources.graph_memory_pool_holders is not None:
+        resources.graph_memory_pool_holders.add(holder)
+    return resources.graph_memory_pool
 
 
 def release_global_graph_memory_pool(pool: Any, *, holder: object) -> None:
-    """Stop counting ``holder`` in ``pool``. Once the shared pool has no holder
-    left, the next capture mints a fresh one: torch asserts on capturing into a
-    pool whose graphs were all reset while a block allocated from it is alive."""
-    if pool is None or pool != get_global_graph_memory_pool():
+    """A drained pool cannot be recaptured while its allocations still live."""
+    resources = get_resources()
+    holders = resources.graph_memory_pool_holders
+    if holders is None or pool != resources.graph_memory_pool:
         return
-    holders = _graph_memory_pool_holders()
     holders.discard(holder)
     if not holders:
         set_global_graph_memory_pool(None)
