@@ -238,14 +238,18 @@ class RMSNormInterleavedRope:
         tXrO.store(y.to(mY.element_type))
 
         # 3. rotate each (even, odd) pair of the rounded output in fp32
+        rn = cute.math.RoundingMode.NEAREST_EVEN
         for blk in cutlass.range_constexpr(self.num_vec_blocks):
             for v in cutlass.range_constexpr(0, self.vec_size, 2):
                 a = tXrO[(v, blk), 0, 0].to(Float32)
                 b = tXrO[(v + 1, blk), 0, 0].to(Float32)
                 c = tCS[v // 2]
                 s = tCS[pairs + v // 2]
-                tXrO[(v, blk), 0, 0] = (a * c + (-b) * s).to(mY.element_type)
-                tXrO[(v + 1, blk), 0, 0] = (b * c + a * s).to(mY.element_type)
+                # as FlashInfer's rope: round the sin product, fma it into the cos term
+                sb = cute.math.mul(-b, s, rounding=rn)
+                sa = cute.math.mul(a, s, rounding=rn)
+                tXrO[(v, blk), 0, 0] = cute.math.fma(a, c, sb).to(mY.element_type)
+                tXrO[(v + 1, blk), 0, 0] = cute.math.fma(b, c, sa).to(mY.element_type)
 
         if cutlass.const_expr(self.blocked):
             # column run ``blk`` of row ``row`` goes to row ``row`` of block mDst[blk]
