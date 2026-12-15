@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.gguf import (
     GGUFLinearMethod,
 )
 from sglang.multimodal_gen.runtime.loader.gguf_weights import GGUFTensorMeta
+from sglang.srt.layers.quantization import gguf as srt_gguf
 from sglang.srt.layers.quantization.gguf import (
     apply_gguf_embedding,
     dequantize_gguf_weight,
@@ -96,45 +97,48 @@ class TestGGMLDequantizeTorch(unittest.TestCase):
         x = torch.randn(3, cols, generator=gen, dtype=torch.bfloat16)
         bias = torch.randn(rows, generator=gen, dtype=torch.bfloat16)
 
-        for weight_type in (
-            WeightType.Q8_0,
-            WeightType.Q4_K,
-            WeightType.Q6_K,
-            WeightType.Q4_0,
-        ):
-            with self.subTest(weight_type=weight_type.name):
-                packed = _make_packed_blocks(weight_type, rows, cols, seed=99)
-                ref_w = torch.from_numpy(
-                    gguf.dequantize(packed.numpy(), weight_type).copy()
-                ).to(torch.bfloat16)
-                ref_out = F.linear(x, ref_w, bias)
+        with patch.object(srt_gguf, "ggml_dequantize", ggml_dequantize_torch):
+            for weight_type in (
+                WeightType.Q8_0,
+                WeightType.Q4_K,
+                WeightType.Q6_K,
+                WeightType.Q4_0,
+            ):
+                with self.subTest(weight_type=weight_type.name):
+                    packed = _make_packed_blocks(weight_type, rows, cols, seed=99)
+                    ref_w = torch.from_numpy(
+                        gguf.dequantize(packed.numpy(), weight_type).copy()
+                    ).to(torch.bfloat16)
+                    ref_out = F.linear(x, ref_w, bias)
 
-                dequant_w = dequantize_gguf_weight(
-                    packed, int(weight_type), torch.bfloat16
-                )
-                torch.testing.assert_close(dequant_w, ref_w, rtol=0, atol=0)
+                    dequant_w = dequantize_gguf_weight(
+                        packed, int(weight_type), torch.bfloat16
+                    )
+                    torch.testing.assert_close(dequant_w, ref_w, rtol=0, atol=0)
 
-                meta = GGUFTensorMeta(
-                    ggml_type=int(weight_type),
-                    logical_shape=(rows, cols),
-                    stored_shape=tuple(packed.shape),
-                    stored_dtype=torch.uint8,
-                    param_name="w.qweight",
-                )
-                config = GGUFConfig("/dev/null", {"w.weight": meta})
-                layer = ReplicatedLinear(
-                    cols,
-                    rows,
-                    bias=True,
-                    params_dtype=torch.bfloat16,
-                    quant_config=config,
-                    prefix="w",
-                )
-                self.assertIsInstance(layer.quant_method, GGUFLinearMethod)
-                layer.qweight.data.copy_(packed)
-                layer.bias.data.copy_(bias)
-                actual_out, _ = layer(x)
-                torch.testing.assert_close(actual_out, ref_out, rtol=1e-2, atol=1e-2)
+                    meta = GGUFTensorMeta(
+                        ggml_type=int(weight_type),
+                        logical_shape=(rows, cols),
+                        stored_shape=tuple(packed.shape),
+                        stored_dtype=torch.uint8,
+                        param_name="w.qweight",
+                    )
+                    config = GGUFConfig("/dev/null", {"w.weight": meta})
+                    layer = ReplicatedLinear(
+                        cols,
+                        rows,
+                        bias=True,
+                        params_dtype=torch.bfloat16,
+                        quant_config=config,
+                        prefix="w",
+                    )
+                    self.assertIsInstance(layer.quant_method, GGUFLinearMethod)
+                    layer.qweight.data.copy_(packed)
+                    layer.bias.data.copy_(bias)
+                    actual_out, _ = layer(x)
+                    torch.testing.assert_close(
+                        actual_out, ref_out, rtol=1e-2, atol=1e-2
+                    )
 
     def test_q8_0_and_q4_0_quantize_round_trip(self):
         rows, cols = 4, 256
@@ -142,23 +146,26 @@ class TestGGMLDequantizeTorch(unittest.TestCase):
         weight_fp32 = torch.randn(rows, cols, generator=gen, dtype=torch.float32)
         x = torch.randn(2, cols, generator=gen, dtype=torch.float32)
 
-        for weight_type in (WeightType.Q8_0, WeightType.Q4_0):
-            with self.subTest(weight_type=weight_type.name):
-                packed_np = gguf.quants.quantize(weight_fp32.numpy(), weight_type)
-                packed = torch.from_numpy(packed_np.copy())
-                ref_w = torch.from_numpy(
-                    gguf.dequantize(packed_np, weight_type).copy()
-                ).to(torch.float32)
+        with patch.object(srt_gguf, "ggml_dequantize", ggml_dequantize_torch):
+            for weight_type in (WeightType.Q8_0, WeightType.Q4_0):
+                with self.subTest(weight_type=weight_type.name):
+                    packed_np = gguf.quants.quantize(weight_fp32.numpy(), weight_type)
+                    packed = torch.from_numpy(packed_np.copy())
+                    ref_w = torch.from_numpy(
+                        gguf.dequantize(packed_np, weight_type).copy()
+                    ).to(torch.float32)
 
-                actual_w = dequantize_gguf_weight(
-                    packed, int(weight_type), torch.float32
-                )
-                torch.testing.assert_close(actual_w, ref_w, rtol=1e-5, atol=1e-5)
-                torch.testing.assert_close(
-                    F.linear(x, actual_w), F.linear(x, ref_w), rtol=1e-5, atol=1e-5
-                )
+                    actual_w = dequantize_gguf_weight(
+                        packed, int(weight_type), torch.float32
+                    )
+                    torch.testing.assert_close(actual_w, ref_w, rtol=1e-5, atol=1e-5)
+                    torch.testing.assert_close(
+                        F.linear(x, actual_w), F.linear(x, ref_w), rtol=1e-5, atol=1e-5
+                    )
 
     def test_apply_gguf_embedding_uses_torch_dequantizer(self):
+        if not (srt_gguf._is_cuda or srt_gguf._is_musa):
+            self.assertIs(srt_gguf.ggml_dequantize, ggml_dequantize_torch)
         vocab_size, hidden_size = 5, 256
         packed = _make_packed_blocks(WeightType.Q4_K, vocab_size, hidden_size, seed=11)
         ref_table = torch.from_numpy(
@@ -166,30 +173,31 @@ class TestGGMLDequantizeTorch(unittest.TestCase):
         ).to(torch.bfloat16)
         tokens = torch.tensor([[3, 1], [0, 4]], dtype=torch.long)
 
-        actual = apply_gguf_embedding(
-            tokens,
-            packed,
-            int(WeightType.Q4_K),
-            hidden_size,
-            dtype=torch.bfloat16,
-        )
-        expected = F.embedding(tokens, ref_table)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        with patch.object(srt_gguf, "ggml_dequantize", ggml_dequantize_torch):
+            actual = apply_gguf_embedding(
+                tokens,
+                packed,
+                int(WeightType.Q4_K),
+                hidden_size,
+                dtype=torch.bfloat16,
+            )
+            expected = F.embedding(tokens, ref_table)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
-        meta = GGUFTensorMeta(
-            ggml_type=int(WeightType.Q4_K),
-            logical_shape=(vocab_size, hidden_size),
-            stored_shape=tuple(packed.shape),
-            stored_dtype=torch.uint8,
-            param_name="tok.qweight",
-        )
-        method = GGUFEmbeddingMethod(meta, "tok")
-        method.params_dtype = torch.bfloat16
-        layer = torch.nn.Module()
-        layer.register_parameter(
-            "qweight", torch.nn.Parameter(packed, requires_grad=False)
-        )
-        torch.testing.assert_close(method.embedding(layer, tokens), expected)
+            meta = GGUFTensorMeta(
+                ggml_type=int(WeightType.Q4_K),
+                logical_shape=(vocab_size, hidden_size),
+                stored_shape=tuple(packed.shape),
+                stored_dtype=torch.uint8,
+                param_name="tok.qweight",
+            )
+            method = GGUFEmbeddingMethod(meta, "tok")
+            method.params_dtype = torch.bfloat16
+            layer = torch.nn.Module()
+            layer.register_parameter(
+                "qweight", torch.nn.Parameter(packed, requires_grad=False)
+            )
+            torch.testing.assert_close(method.embedding(layer, tokens), expected)
 
     def test_unsupported_types_and_bad_inputs_raise_explicitly(self):
         packed = torch.zeros((4, 32), dtype=torch.uint8)

@@ -1118,6 +1118,132 @@ class TestQwenImage21GGUF(unittest.TestCase):
         self.assertEqual(loaded["modulation.1.weight"].dtype, torch.bfloat16)
         self.assertIn("transformer_blocks.0.attn.to_q.qweight", loaded)
 
+    def test_comfyui_loader_dequantizes_plain_linear_prefixes_on_mps(self):
+        """ComfyUI GGUF loading must pass gguf_dequantize_prefixes like native loading."""
+        from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.spec import (
+            _load_comfyui_gguf_transformer,
+            get_comfyui_checkpoint_spec,
+        )
+
+        iq_block, iq_type_size = gguf.GGML_QUANT_SIZES[WeightType.IQ4_NL]
+        iq_payload = bytes(4 * 256 // iq_block * iq_type_size)
+        q4k_payload = bytes(4 * 512 // _Q4_K_BLOCK * _Q4_K_TYPE_SIZE)
+        server_args = Mock(
+            tp_size=1,
+            use_fsdp_inference=False,
+            lora_path=None,
+            minimax_h3_adaln_online=False,
+            minimax_h3_adaln_cache_path=None,
+            quantization=None,
+            nunchaku_config=None,
+            hsdp_replicate_dim=1,
+            hsdp_shard_dim=1,
+            pin_cpu_memory=False,
+        )
+        server_args.should_start_component_on_cpu.return_value = True
+        server_args.should_use_fsdp_for_component.return_value = False
+        spec = get_comfyui_checkpoint_spec("QwenImage21Pipeline")
+        self.assertIsNotNone(spec)
+
+        mps_platform = Mock()
+        mps_platform.is_cuda.return_value = False
+        mps_platform.is_mps.return_value = True
+        mps_platform.device_type = "mps"
+        mps_platform.device_name = "mps"
+
+        captured: dict[str, object] = {}
+
+        def _fake_load(**kwargs):
+            captured["quant_config"] = kwargs["init_params"]["quant_config"]
+            captured["weights"] = dict(kwargs["weights_iterator"])
+            return Mock()
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch(
+                "sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.spec.current_platform",
+                mps_platform,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.loader.transformer_load_utils.current_platform",
+                mps_platform,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.spec.get_local_torch_device",
+                return_value=torch.device("cpu"),
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.spec.maybe_load_fsdp_model",
+                side_effect=_fake_load,
+            ),
+        ):
+            ok_path = str(Path(tmp) / "qwen21_comfy_ok.gguf")
+            _write_gguf(
+                Path(ok_path),
+                [
+                    (
+                        "time_text_embed.timestep_embedder.linear_1.weight",
+                        [256, 4],
+                        int(WeightType.IQ4_NL),
+                        iq_payload,
+                    ),
+                    (
+                        "transformer_blocks.0.attn.to_q.weight",
+                        [512, 4],
+                        _Q4_K,
+                        q4k_payload,
+                    ),
+                ],
+            )
+            _load_comfyui_gguf_transformer(
+                model_cls=QwenImage21Transformer2DModel,
+                dit_config=QwenImage21DitConfig(),
+                gguf_file=ok_path,
+                server_args=server_args,
+                mapping={},
+                spec=spec,
+            )
+
+            quant_config = captured["quant_config"]
+            plain_meta = quant_config.tensor_meta[
+                "time_text_embed.timestep_embedder.linear_1.weight"
+            ]
+            self.assertTrue(plain_meta.dequantize_on_load)
+            self.assertFalse(plain_meta.is_packed)
+            self.assertTrue(
+                quant_config.tensor_meta[
+                    "transformer_blocks.0.attn.to_q.weight"
+                ].is_packed
+            )
+            self.assertEqual(
+                captured["weights"][
+                    "time_text_embed.timestep_embedder.linear_1.weight"
+                ].dtype,
+                torch.bfloat16,
+            )
+
+            bad_path = str(Path(tmp) / "qwen21_comfy_bad.gguf")
+            _write_gguf(
+                Path(bad_path),
+                [
+                    (
+                        "transformer_blocks.0.attn.to_q.weight",
+                        [256, 4],
+                        int(WeightType.IQ4_NL),
+                        iq_payload,
+                    ),
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "IQ4_NL.*mps"):
+                _load_comfyui_gguf_transformer(
+                    model_cls=QwenImage21Transformer2DModel,
+                    dit_config=QwenImage21DitConfig(),
+                    gguf_file=bad_path,
+                    server_args=server_args,
+                    mapping={},
+                    spec=spec,
+                )
+
     def test_every_plain_linear_is_covered_by_dequantize_prefixes(self):
         """A new nn.Linear outside the blocks must also join gguf_dequantize_prefixes."""
         config = QwenImage21DitConfig(arch_config=QwenImage21ArchConfig(num_layers=0))

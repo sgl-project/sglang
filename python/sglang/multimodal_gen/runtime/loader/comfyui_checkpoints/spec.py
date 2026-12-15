@@ -174,6 +174,7 @@ def _load_comfyui_gguf_transformer(
         mapping,
         convert=spec.gguf_convert_weights,
         convert_context=dit_config,
+        dequantize_prefixes=vars(model_cls).get("gguf_dequantize_prefixes", ()),
     )
     tensor_meta = layout.tensor_meta
     curve = tensor_meta.get("adaln_t_table")
