@@ -149,15 +149,32 @@ class ExpertBank:
                 prefix = shape.layer_key(layer)
                 if shape.route_on_ffn:
                     gate = tensor(f"{prefix}.ffn.gate.weight")
-                    bias = tensor(f"{prefix}.ffn.gate.bias")
-                    if (
-                        gate.dtype != torch.bfloat16
-                        or gate.shape != (shape.experts, shape.hidden)
-                        or bias.shape != (shape.experts,)
-                        or bias.dtype not in (torch.float32, torch.bfloat16)
+                    is_hash = layer < shape.hash_layers
+                    bias = tensor(
+                        f"{prefix}.ffn.gate.{'tid2eid' if is_hash else 'bias'}"
+                    )
+                    if gate.dtype != torch.bfloat16 or gate.shape != (
+                        shape.experts,
+                        shape.hidden,
                     ):
-                        raise ValueError(f"Invalid V4.1 text router at {prefix}")
-                    self.gates.append((gate.npu(), bias.float().npu()))
+                        raise ValueError(f"Invalid BF16 gate at {prefix}")
+                    if is_hash:
+                        if (
+                            bias.ndim != 2
+                            or bias.shape[1] != shape.topk
+                            or bias.dtype != torch.int32
+                            or bias.min() < 0
+                            or bias.max() >= shape.experts
+                        ):
+                            raise ValueError(f"Invalid hash router at {prefix}")
+                    else:
+                        if bias.shape != (shape.experts,) or bias.dtype not in (
+                            torch.float32,
+                            torch.bfloat16,
+                        ):
+                            raise ValueError(f"Invalid router bias at {prefix}")
+                        bias = bias.float()
+                    self.gates.append((gate.npu(), bias.npu()))
                 w13, s13, w2, s2 = [], [], [], []
                 b13, b2 = [], []
                 for expert in range(n * shard, n * (shard + 1)):
@@ -186,14 +203,23 @@ class ExpertBank:
     def __len__(self):
         return len(self.up.weights)
 
-    def route(self, x, layer):
+    def route(self, x, layer, input_ids=None):
         from sgl_kernel_npu.operators.moe import moe_gating_top_k
 
         # Same text gate as fused_topk_npu. Only the expert projections
         # take INT8 inputs. A applies the routed scaling factor after E2A.
         gate, bias = self.gates[layer]
+        logits = torch.nn.functional.linear(x, gate)
+        if layer < self.shape.hash_layers:
+            if input_ids is None or input_ids.numel() != len(x):
+                raise ValueError("Missing hash token IDs")
+            # Match HashTopK's BF16 normalization, then widen for unpermute.
+            ids = bias.index_select(0, input_ids.reshape(-1).int())
+            scores = torch.nn.functional.softplus(logits).sqrt()
+            values = scores.gather(1, ids.long())
+            return ids, (values / (values.sum(-1, keepdim=True) + 1e-20)).float()
         weights, ids, _ = moe_gating_top_k(
-            x=torch.nn.functional.linear(x, gate).float(),
+            x=logits.float(),
             k=self.shape.topk,
             bias=bias,
             norm_type=2,

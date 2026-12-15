@@ -22,7 +22,7 @@ def main():
     parser.add_argument("--experts-per-shard", type=int, default=32)
     parser.add_argument("--fused-activation", action="store_true")
     parser.add_argument(
-        "--check-ffn-router", action="store_true", help="V4.1 W4A8 CAMP2P"
+        "--check-ffn-router", action="store_true", help="V4 or V4.1 CAMP2P"
     )
     args = parser.parse_args()
     root = args.model_path
@@ -34,6 +34,9 @@ def main():
         "127.0.0.1:29480",
         executor="layered",
         transport="camp2p" if args.check_ffn_router else "async",
+        v4_route_on_ffn=args.check_ffn_router
+        and json.loads((root / "config.json").read_text())["model_type"]
+        == "deepseek_v4",
         expert_quant=args.expert_quant,
         fused_activation=args.fused_activation,
     )
@@ -41,11 +44,12 @@ def main():
     assert n >= 4
     shape = checkpoint_shape(root, cfg)
     if args.check_ffn_router and not shape.route_on_ffn:
-        parser.error("--check-ffn-router needs a V4.1 text checkpoint")
+        parser.error("--check-ffn-router needs a V4 or V4.1 text checkpoint")
     if shape.experts % n:
         parser.error("--experts-per-shard must divide the expert count")
     cfg = replace(cfg, ffn=shape.experts // n)
-    shape = replace(shape, layers=2)
+    last = max(1, shape.hash_layers)
+    shape = replace(shape, layers=last + 1)
     load_ops()
     bank = ExpertBank(root, cfg, shape, 0)
     index = json.loads(
@@ -71,8 +75,35 @@ def main():
         accum = F.linear(x.float(), weight.float())
         return (accum * wscale * scale[:, None]).bfloat16().float()
 
-    for layer in (0, 1):
-        if args.check_ffn_router:
+    if shape.hash_layers:
+        # A replay must re-read live token IDs even when activations and
+        # bucket size stay fixed. Compare with the attention-side BF16 math.
+        table = tensor("layers.0.ffn.gate.tid2eid")
+        gate = tensor("layers.0.ffn.gate.weight").npu()
+        x = torch.randn(64, shape.hidden, dtype=torch.bfloat16).npu()
+        tokens = torch.arange(len(x), dtype=torch.int32).npu()
+        stream = torch.npu.Stream()
+        torch.npu.synchronize()
+        with torch.npu.stream(stream):
+            scores = F.softplus(F.linear(x, gate)).sqrt()
+            bank.route(x, 0, tokens)
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=stream):
+                ids, weights = bank.route(x, 0, tokens)
+            for offset in (0, table.size(0) - len(x), 1):
+                live = torch.arange(len(x)) + offset
+                tokens.copy_(live.int())
+                graph.replay()
+                expected = table[live]
+                torch.testing.assert_close(ids.cpu(), expected)
+                chosen = scores.gather(1, expected.long().npu())
+                reference = chosen / (chosen.sum(-1, keepdim=True) + 1e-20)
+                torch.testing.assert_close(
+                    weights.cpu(), reference.float().cpu(), rtol=0, atol=0
+                )
+        print("PASS hash router replay", tuple(ids.shape))
+    for layer in (0, last):
+        if args.check_ffn_router and layer >= shape.hash_layers:
             x = torch.randn(64, shape.hidden, dtype=torch.bfloat16).npu()
             ids, weights = bank.route(x, layer)
             ids = ids.long().cpu()

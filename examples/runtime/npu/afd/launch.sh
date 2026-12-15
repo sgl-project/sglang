@@ -2,6 +2,12 @@
 # A3 reference launch with single-host defaults. Use one shell per role.
 set -eu
 source "$(dirname "$0")/env.sh"
+if [[ ${AFD_FULL_GRAPH:-0} == 1 ]]; then
+    export AFD_TRANSPORT=camp2p AFD_DECODE_GRAPH=1 AFD_FFN_GRAPH=1
+    export AFD_CHUNK_SIZE=${AFD_CHUNK_SIZE:-1024} AFD_CAM_TOKENS=${AFD_CAM_TOKENS:-512}
+elif [[ ${AFD_TRANSPORT:-async} == camp2p ]]; then
+    export AFD_FFN_GRAPH=${AFD_FFN_GRAPH:-0}
+fi
 : "${MODEL_PATH:?Set MODEL_PATH to a supported DeepSeek checkpoint}"
 : "${ASCEND_RT_VISIBLE_DEVICES:?Select the unoccupied devices for this role}"
 role=${1:?Use f-mixed, mixed, f-pd, prefill or decode}
@@ -76,6 +82,7 @@ print(json.dumps(dict(
     fused_activation=os.getenv("AFD_FUSED_ACTIVATION", "0") == "1",
     submit_batch_size=int(os.getenv("AFD_SUBMIT_BATCH_SIZE", "1")),
     transport=os.getenv("AFD_TRANSPORT", "async"),
+    v4_route_on_ffn=os.getenv("AFD_V4_ROUTE_ON_FFN", "0") == "1",
     elastic_dir=os.getenv("AFD_ELASTIC_DIR", ""),
 )))
 PY
@@ -120,6 +127,13 @@ if [[ ${AFD_DECODE_GRAPH:-0} == 1 && $role != prefill ]]; then
 else
     args+=(--disable-decode-cuda-graph)
 fi
+if [[ ${AFD_FULL_GRAPH:-0} == 1 && $role != decode ]]; then
+    # The NPU V4 graph metadata holds one request per prefill replay.
+    args+=(--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 128 256 512 1024
+           --prefill-max-requests 1)
+else
+    args+=(--disable-prefill-cuda-graph)
+fi
 if [[ ${AFD_DBO:-0} == 1 ]]; then
     args+=(--enable-two-batch-overlap)
 fi
@@ -128,7 +142,7 @@ exec python -m sglang.launch_server --model-path "$MODEL_PATH" \
     --max-total-tokens 32768 --trust-remote-code "${model_args[@]}" \
     --watchdog-timeout 1800 --page-size 128 \
     --disable-shared-experts-fusion --moe-a2a-backend none \
-    --disable-prefill-cuda-graph --disable-overlap-schedule \
+    --disable-overlap-schedule \
     --context-length 4096 --max-running-requests 4 --chunked-prefill-size "$chunk" \
     --mem-fraction-static 0.74 --host "${AFD_SERVER_HOST:-127.0.0.1}" --port "$port" \
     --afd-config "$cfg" "${args[@]}" "$@"

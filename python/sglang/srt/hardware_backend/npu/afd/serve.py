@@ -22,6 +22,7 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
     cam = open_cam(cfg, shape, cfg.attention + shard)
     stream = torch.npu.Stream()
     graph = None
+    sync_graph = cfg.transport == "camp2p" and cfg.graph
     if status is not None:
         status.phase = "serving"
     print(
@@ -35,11 +36,13 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
                 break
             if cfg.elastic_dir and cam.store.queue_pop(f"control/{shard}") == b"drain":
                 break
-            if cfg.graph and step == 1:
+            if cfg.graph and not sync_graph and step == 1:
                 graph = torch.npu.NPUGraph()
                 with torch.npu.graph(graph, stream=stream):
                     info = cam.transaction(bank)
-            if graph is None:
+            if sync_graph:
+                info, count = cam.serve_packet(bank, stream)
+            elif graph is None:
                 info = cam.transaction(bank)
                 count = 1
             else:

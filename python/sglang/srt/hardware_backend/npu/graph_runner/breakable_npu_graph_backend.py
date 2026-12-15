@@ -30,7 +30,7 @@ from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_ascend_ops_config
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
-from sglang.srt.runtime_context import get_flags
+from sglang.srt.runtime_context import get_disagg, get_flags
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
@@ -53,6 +53,14 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
             enable_memory_saver=enable_memory_saver,
             debug_eager=debug_eager,
         )
+        self._afd_packets = {}
+        self._camp2p = False
+        if get_disagg().afd_config is not None:
+            from sglang.srt.hardware_backend.npu.afd.config import AFDConfig
+
+            self._camp2p = (
+                AFDConfig.parse(get_disagg().afd_config).transport == "camp2p"
+            )
         # torch.compile cannot contain the eager break points this backend
         # depends on (NPU decode still compiles through NPUGraphRunner).
         assert not get_flags().capture.enable_torch_compile, (
@@ -71,3 +79,36 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
                 "alltoallv reads live expert counts from the host, which capture "
                 "cannot do"
             )
+
+    def capture_one(
+        self, shape_key, forward_fn, capture_inputs=None, post_warmup_hook=None
+    ):
+        if not self._camp2p:
+            return super().capture_one(
+                shape_key, forward_fn, capture_inputs, post_warmup_hook
+            )
+        from sglang.srt.hardware_backend.npu.afd.packets import record_packets
+
+        # On NPU the V4 prefill runner owns the graph-stable compressor,
+        # indexer and attention metadata. Require an uninterrupted body.
+        with record_packets() as packets:
+            super().capture_one(shape_key, forward_fn, capture_inputs, post_warmup_hook)
+        graph = self._graphs[shape_key]
+        if len(graph._segments) != 1 or graph._break_fns or not packets.data:
+            raise RuntimeError(
+                "CAMP2P requires a single captured NPU prefill segment with no eager breaks"
+            )
+        self._afd_packets[shape_key] = packets
+        print(
+            f"CAMP2P prefill captured rows={shape_key.size} segments=1 breaks=0",
+            flush=True,
+        )
+
+    def replay(self, shape_key, static_forward_batch, **kwargs):
+        if self._camp2p:
+            self._afd_packets[shape_key].submit()
+        return super().replay(shape_key, static_forward_batch, **kwargs)
+
+    def cleanup(self):
+        self._afd_packets.clear()
+        super().cleanup()

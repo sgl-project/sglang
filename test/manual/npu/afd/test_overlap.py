@@ -33,7 +33,7 @@ class TestDispatchOrder(unittest.TestCase):
 
         remote = SimpleNamespace(
             link=SimpleNamespace(dispatch=dispatch, combine=lambda x: x),
-            shape=SimpleNamespace(route_on_ffn=True),
+            shape=SimpleNamespace(route_on_ffn=True, hash_layers=0),
             cfg=SimpleNamespace(max_tokens=2),
             layer=2,
         )
@@ -51,6 +51,33 @@ class TestDispatchOrder(unittest.TestCase):
                 self.assertEqual(events, (["ready"] if wait else []) + [(2, 2), (2, 1)])
                 torch.testing.assert_close(out, x)
                 self.assertIs(shared, x)
+
+    def test_hash_ids_follow_activation_chunks(self):
+        chunks = []
+
+        def dispatch(layer, x, ids, weights, *, input_ids):
+            self.assertIsNone(ids)
+            self.assertIsNone(weights)
+            chunks.append(input_ids.tolist())
+            return x
+
+        remote = SimpleNamespace(
+            link=SimpleNamespace(dispatch=dispatch, combine=lambda x: x),
+            shape=SimpleNamespace(route_on_ffn=True, hash_layers=3),
+            cfg=SimpleNamespace(max_tokens=2),
+            layer=1,
+            sync_before_dispatch=False,
+        )
+        moe = SimpleNamespace(_forward_shared_experts=lambda x: x)
+        x = torch.ones(5, 4)
+        ids = torch.tensor([17, 3, 21, 6, 7])
+        with self.assertRaisesRegex(ValueError, "one input ID"):
+            RemoteExperts.start(remote, moe, x, None, ids[:-1])
+        work = RemoteExperts.start(remote, moe, x, None, ids)
+        out, shared = RemoteExperts.finish(remote, work)
+        self.assertEqual(chunks, [[17, 3], [21, 6], [7]])
+        torch.testing.assert_close(out, x)
+        self.assertIs(shared, x)
 
 
 class TestSlotPartition(unittest.TestCase):

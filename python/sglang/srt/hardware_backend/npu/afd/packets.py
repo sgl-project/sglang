@@ -71,13 +71,16 @@ class Packets:
     def submit(self, data):
         self.store.queue_push("packet/0", bytes(data))
 
+    def receive_batch(self):
+        data = self.store.queue_pop(f"packet/{self.shard}")
+        # Sources may race. Only shard zero chooses a total order so all
+        # F ranks perform the same collectives, even with an idle source.
+        if self.shard == 0:
+            for i in range(1, self.shards):
+                self.store.queue_push(f"packet/{i}", data)
+        return tuple(_HEADER.iter_unpack(data))
+
     def receive(self):
         if not self.pending:
-            data = self.store.queue_pop(f"packet/{self.shard}")
-            # Sources may race. Only shard zero chooses a total order so all
-            # F ranks perform the same collectives, even with an idle source.
-            if self.shard == 0:
-                for i in range(1, self.shards):
-                    self.store.queue_push(f"packet/{i}", data)
-            self.pending.extend(_HEADER.iter_unpack(data))
+            self.pending.extend(self.receive_batch())
         return self.pending.popleft()

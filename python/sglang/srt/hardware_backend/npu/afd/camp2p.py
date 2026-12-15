@@ -1,4 +1,4 @@
-"""CAMP2P with an attention-local V4 router or an FFN-side V2/V4.1 router.
+"""CAMP2P with an attention-local V4 router or an FFN-side V2/V4/V4.1 router.
 
 The two-rank A2E/E2A channel uses the native F-first numbering. Its F
 endpoint owns expert shard zero. On the separate FFN group the endpoint
@@ -27,6 +27,9 @@ class SyncCAM(CAM):
         self.shard = self.rank - sources
         self.packets = Packets(self.store, self.rank, sources, self.cfg.ffn)
         self.route_on_ffn = self.shape.route_on_ffn
+        self.graphs = {}
+        self.replays = 0
+        self.pool = None
         for source in range(sources):
             if self.rank not in (source, sources):
                 continue
@@ -73,12 +76,23 @@ class SyncCAM(CAM):
             if self.route_on_ffn:
                 ids = weights = None
             torch.testing.assert_close(
-                self.combine(self.dispatch(0, x, ids, weights)), x
+                self.combine(
+                    self.dispatch(
+                        0,
+                        x,
+                        ids,
+                        weights,
+                        input_ids=torch.zeros(1, device=x.device, dtype=torch.int32)
+                        if self.shape.hash_layers
+                        else None,
+                    )
+                ),
+                x,
             )
         torch.npu.synchronize()
         self.fence("ready")
 
-    def dispatch(self, layer, x, ids, weights):
+    def dispatch(self, layer, x, ids, weights, *, input_ids=None):
         if (
             x.ndim != 2
             or x.shape[1] != self.shape.hidden
@@ -86,7 +100,24 @@ class SyncCAM(CAM):
             or x.dtype != torch.bfloat16
         ):
             raise ValueError("CAMP2P needs 1..max_tokens BF16 rows")
-        if self.route_on_ffn:
+        hash_layer = layer < self.shape.hash_layers
+        if hash_layer:
+            if (
+                input_ids is None
+                or input_ids.numel() != len(x)
+                or ids is not None
+                or weights is not None
+            ):
+                raise ValueError("CAMP2P hash gate needs one token ID per activation")
+            # A2E's IDs lane is [rows, topk]. Hash layers transport token
+            # identity instead of routes. No contribution from the scales.
+            ids = (
+                input_ids.reshape(-1, 1).int().expand(-1, self.shape.topk).contiguous()
+            )
+            weights = torch.zeros_like(ids, dtype=torch.float32)
+        elif input_ids is not None:
+            raise ValueError("Token IDs are only valid for hash gates")
+        elif self.route_on_ffn:
             if ids is not None or weights is not None:
                 raise ValueError("The FFN computes routing for this model")
         elif ids.shape != weights.shape or ids.shape != (len(x), self.shape.topk):
@@ -94,7 +125,12 @@ class SyncCAM(CAM):
         self.packets.send(len(x), layer, torch.npu.is_current_stream_capturing())
         x = x.contiguous()
         result = self.ops.a2e(
-            x, ids, weights, len(x), *self.pairs[self.rank], int(not self.route_on_ffn)
+            x,
+            ids,
+            weights,
+            len(x),
+            *self.pairs[self.rank],
+            int(hash_layer or not self.route_on_ffn),
         )
         return x, result[3]
 
@@ -103,7 +139,9 @@ class SyncCAM(CAM):
         return self.ops.e2a(x, sizes, len(x), *self.pairs[self.rank])
 
     def transaction(self, executor):
-        source, n, layer = self.packets.receive()
+        return self._execute(executor, *self.packets.receive())
+
+    def _execute(self, executor, source, n, layer, info=None):
         shape = self.shape
         if (
             source >= self.cfg.attention
@@ -111,6 +149,7 @@ class SyncCAM(CAM):
             or layer >= shape.layers + self.cfg.draft_layers
         ):
             raise ValueError("Invalid CAMP2P header")
+        hash_layer = layer < shape.hash_layers
         if self.shard == 0:
             x, ids, weights, sizes, _ = self.ops.a2e(
                 self.anchor.new_empty((0,)),
@@ -118,16 +157,24 @@ class SyncCAM(CAM):
                 self.anchor.new_empty((0,), dtype=torch.float32),
                 n,
                 *self.pairs[source],
-                int(not self.route_on_ffn),
+                int(hash_layer or not self.route_on_ffn),
             )
         else:
             x = self.anchor.new_empty((n, shape.hidden))
             ids = self.anchor.new_empty((n, shape.topk), dtype=torch.int32)
             weights = self.anchor.new_empty((n, shape.topk), dtype=torch.float32)
         if self.ep is not None:
-            for tensor in (x,) if self.route_on_ffn else (x, ids, weights):
+            tensors = (
+                (x, ids)
+                if hash_layer
+                else (x,)
+                if self.route_on_ffn
+                else (x, ids, weights)
+            )
+            for tensor in tensors:
                 self.ep.broadcast(tensor, 0).wait()
-        info = torch.tensor([n, source, layer], device=x.device, dtype=torch.int64)
+        if info is None:
+            info = torch.tensor([n, source, layer], device=x.device, dtype=torch.int64)
         if executor is None:
             # The first packet establishes all windows before real requests.
             if not self.route_on_ffn:
@@ -139,7 +186,9 @@ class SyncCAM(CAM):
                 )
             out = x
         else:
-            if self.route_on_ffn:
+            if hash_layer:
+                ids, weights = executor.route(x, layer, ids[:, 0].contiguous())
+            elif self.route_on_ffn:
                 ids, weights = executor.route(x, layer)
             bf16 = self.cfg.expert_quant == "bf16"
             width = shape.experts // self.cfg.ffn
@@ -167,8 +216,51 @@ class SyncCAM(CAM):
             self.ops.e2a(out, sizes, n, *self.pairs[source])
         return info
 
+    def serve_packet(self, executor, stream):
+        # Control traffic belongs to the host. Only capture a complete sequence
+        # recorded by A. Eager A sends one header at a time, with live sizes.
+        batch = self.packets.receive_batch()
+        if len(batch) == 1:
+            return self._execute(executor, *batch[0]), 1
+        entry = self.graphs.get(batch)
+        first = entry is None
+        if first:
+            if len(self.graphs) >= 32:
+                for header in batch:
+                    info = self._execute(executor, *header)
+                return info, len(batch)
+            # Static source, row count and layer select both the HCCL channel
+            # and the weights. Inputs themselves are received again on replay.
+            meta = torch.tensor(
+                [(rows, src, layer) for src, rows, layer in batch],
+                device=self.anchor.device,
+                dtype=torch.int64,
+            )
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=stream, pool=self.pool):
+                for i, header in enumerate(batch):
+                    self._execute(executor, *header, info=meta[i])
+            self.pool = graph.pool()
+            self.graphs[batch] = entry = (graph, meta)
+            if self.shard == 0:
+                print(
+                    f"CAMP2P FFN graph captured source={batch[0][0]} rows={batch[0][1]} "
+                    f"operations={len(batch)} graphs={len(self.graphs)}",
+                    flush=True,
+                )
+        graph, meta = entry
+        graph.replay()
+        self.replays += 1
+        if self.shard == 0 and (first or self.replays % 128 == 0):
+            print(
+                f"CAMP2P FFN graph replay={self.replays} source={batch[0][0]} rows={batch[0][1]}",
+                flush=True,
+            )
+        return meta[-1], len(batch)
+
     def close(self):
         torch.npu.synchronize()
+        self.graphs.clear()
         self.fence("done")
         for group in (self.ep, *self.groups):
             if group is not None:

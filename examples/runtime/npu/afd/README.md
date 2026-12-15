@@ -1,7 +1,8 @@
 # DeepSeek attention/FFN disaggregation on Ascend A3
 
 The SGLang worker runs attention and shared experts. A standalone FFN
-pool owns routed experts. V4 computes hash or learned routing on attention.
+pool owns routed experts. V4 computes hash and learned routing on attention
+by default. Synchronous V4 can move both gates to the FFN workers.
 The BF16 V2 path computes greedy routing on the FFN workers. Text-only
 V4.1 uses attention-side routing for Async CAM and FFN-side routing for CAMP2P.
 
@@ -96,12 +97,14 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_HCCL_BUFFSIZE` | 256 | HCCL buffer size in MiB. |
 | `AFD_CHUNK_SIZE` | 128 × DP | Global SGLang prefill chunk size. Keep the per-DP size divisible by 128. |
 | `AFD_EXPERT_QUANT` | w8a8 | Use `w4a8` for packed symmetric ModelSlim W4A8 or `bf16` for V2. |
-| `AFD_TRANSPORT` | async | Use `camp2p` with `AFD_FFN_GRAPH=0` for synchronous transmission from independent sources. |
+| `AFD_TRANSPORT` | async | Use `camp2p` for synchronous transmission from independent sources. |
+| `AFD_V4_ROUTE_ON_FFN` | 0 | Move V4 hash and learned routing to each CAMP2P FFN shard. Requires non-speculative V4. |
 | `AFD_EXECUTOR` | layered | Use `grouped` for eager W8A8 or `mega` for the experimental packed W4A8 Pull path. |
-| `AFD_FFN_GRAPH` | 1 | Set to 0 to run the layered FFN eagerly. |
-| `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require static layered execution. |
+| `AFD_FFN_GRAPH` | 1 async, 0 CAMP2P | Replay FFN graphs. CAMP2P uses the ordered sequences sent by attention graphs. |
+| `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require static layered Async CAM. |
 | `AFD_FUSED_ACTIVATION` | 0 | Opt in to the A3 Triton clipped SwiGLU and per-token requantization for W8A8. |
-| `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. Prefill stays eager. |
+| `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. |
+| `AFD_FULL_GRAPH` | 0 | V4 TP1 CAMP2P preset for single-segment prefill, decode and FFN graph replay. |
 | `AFD_V41` | 0 | Use the text-only V4.1 Flash W4A8 configuration below. |
 | `AFD_DBO` | 0 | TP1 two-batch overlap without speculation. V4 Async CAM and BF16 V2 also support decode graphs. |
 
@@ -128,7 +131,7 @@ The fast path takes contiguous BF16 gate/up rows of width 4096 and up to
 The kernel multiplies by the FP32 reciprocal of 127 to match torch-npu's
 scalar division. Check both the quantized values and the scales on new stacks.
 
-FFN graph submission batches are independent of model forwards. After the
+Async CAM graph submission batches are independent of model forwards. After the
 first eager transaction, a single stream queues the configured number of
 replays against the same buffers. The worker waits for the last combine
 before reporting progress. Logs sample the final metadata of a batch.
@@ -142,9 +145,9 @@ INT4 plan. Leave W8A8 on the layered or grouped path to keep clipping.
 
 ### Synchronous CAMP2P
 
-For the mixed example, set `AFD_TRANSPORT=camp2p AFD_FFN_GRAPH=0` in
-both shells. Use one or more independent TP1 attention workers
-with a fixed, eager FFN pool. For V4, A2E carries BF16
+For the mixed example, set `AFD_TRANSPORT=camp2p` in both shells.
+Use one or more independent TP1 attention workers with a fixed FFN pool.
+For V4 with the default router, A2E carries BF16
 hidden states, expert IDs and FP32 weights to FFN shard 0. In this
 two-rank channel the FFN endpoint has native rank 0 and attention rank 1.
 Shard 0 broadcasts those tensors on a separate FFN group. Each shard
@@ -158,6 +161,43 @@ can stay idle. The service processes one transaction at a time. With
 capture and sends them as one ordered sequence before each replay. A graph
 occupies the FFN until all its transactions complete. Do not use collectives
 across attention sources inside these graphs. MXFP8 is unsupported.
+
+For V4 on A3, set the following in **all three shells** before running
+the shared FFN example above. Use the same options in both shells for mixed mode.
+
+```bash
+export AFD_FULL_GRAPH=1 AFD_V4_ROUTE_ON_FFN=1
+export AFD_FUSED_ACTIVATION=1 AFD_HCCL_BUFFSIZE=512  # Flash W8A8
+```
+
+The first `num_hash_layers` layers send token IDs in the A2E integer lane.
+Each F shard looks up `tid2eid` and normalizes the selected BF16 scores.
+Later layers transmit only hidden states. The F shards use the same
+sqrtsoftplus gate as NPU attention, adding bias only to select experts.
+Attention still loads the gate parameters, skips their computation, and
+applies the routed scale once. Set `AFD_V4_ROUTE_ON_FFN=0` to keep routing on A.
+
+The preset enables CAMP2P, decode and FFN graphs, defaults to 1024 prefill
+tokens per chunk and 512 rows per CAM transaction, and passes
+`--prefill-max-requests 1`. This limits each prefill batch, not decode
+concurrency. The NPU DSV4 prefill runner uses the `breakable` backend to
+refresh compressor and indexer metadata. Each bucket (128/256/512/1024)
+must capture as one segment with zero eager breaks. Multiple requests per
+prefill batch or sizes above the largest bucket use eager execution.
+Use TP1, static EP, no DBO or speculation and `AFD_SUBMIT_BATCH_SIZE=1`.
+For eager prefill with graph decode and graph FFN, use
+`AFD_TRANSPORT=camp2p AFD_DECODE_GRAPH=1 AFD_FFN_GRAPH=1` without the preset.
+
+F captures the first complete sequence for each ordered list of source,
+row count and layer, then replays it with fresh A2E inputs. A 43-layer,
+1024-token bucket split at 512 has 86 transactions. The host orders the
+sequences outside the graph. Single eager headers and new sequences after
+32 cached graphs run eagerly. Check for `CAMP2P prefill captured`,
+`npu graph: True` and `CAMP2P FFN graph replay` for both sources.
+
+For long prompts try `AFD_CAM_TOKENS=1024` on all roles. On Flash W8A8
+this reduced a full chunk to 43 transactions. Compare generated answers
+as well as throughput when changing the transaction size or gate placement.
 
 For DeepSeek-Coder-V2-Lite-Instruct BF16, set these variables in both
 shells. The launcher selects grouped CAMP2P and disables FFN graphs.
@@ -407,7 +447,14 @@ ASCEND_RT_VISIBLE_DEVICES=6,7,8 torchrun --nproc-per-node 3 --master-port 29650 
 To compare CAMP2P against Push, use the same command with `--camp2p`
 and set `--expert-quant` to `w8a8` or `w4a8`. The W8A8 test uses 32
 experts and includes a transaction where one shard has no local routes.
-With `--graph` only the Push side of this comparison uses an FFN graph.
+With `--graph --camp2p`, the synchronous test compares two replays with
+eager outputs before and after changing activations and routes. To check
+the Flash gates directly, run the following on one device.
+
+```bash
+python test/manual/npu/afd/test_experts.py --model-path "$MODEL_PATH" \
+  --check-ffn-router --fused-activation
+```
 
 ## Serving benchmark
 

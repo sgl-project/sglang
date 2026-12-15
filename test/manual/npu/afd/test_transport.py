@@ -9,6 +9,7 @@ import torch
 from sglang.srt.hardware_backend.npu.afd.cam import open_cam
 from sglang.srt.hardware_backend.npu.afd.config import AFDConfig
 from sglang.srt.hardware_backend.npu.afd.experts import ExpertBank, checkpoint_shape
+from sglang.srt.hardware_backend.npu.afd.packets import record_packets
 from sglang.srt.hardware_backend.npu.afd.serve import serve_cam
 
 
@@ -54,16 +55,43 @@ def main():
     outputs = []
     second = replace(cfg, address=f"127.0.0.1:{args.port + 1}")
     second = (
-        replace(second, transport="camp2p", graph=False)
+        replace(second, transport="camp2p")
         if args.camp2p
         else replace(second, executor="mega")
     )
     for mode in (cfg, second):
+        sync_graph = mode.transport == "camp2p" and mode.graph
         if rank:
-            serve_cam(mode, shape, rank - 1, bank, 6)
+            serve_cam(mode, shape, rank - 1, bank, 24 if sync_graph else 6)
             continue
         link = open_cam(mode, shape, rank)
         results = [link.combine(link.dispatch(*data)).float().cpu() for data in inputs]
+        if sync_graph:
+            # Eager headers warm up both sides. Capture all six transactions,
+            # then reuse the same graph with new activations and live routes.
+            stream = torch.npu.Stream()
+            graph = torch.npu.NPUGraph()
+            torch.npu.synchronize()
+            with torch.npu.stream(stream):
+                with record_packets() as packets, torch.npu.graph(graph, stream=stream):
+                    out = [link.combine(link.dispatch(*data)) for data in inputs]
+                packets.submit()
+                graph.replay()
+                torch.testing.assert_close(
+                    torch.cat(out).float().cpu(), torch.cat(results)
+                )
+                for _, x, ids, _ in inputs:
+                    x.neg_()
+                    ids.copy_(ids.flip(1))
+                packets.submit()
+                graph.replay()
+                replayed = torch.cat(out).float().cpu()
+                eager = [
+                    link.combine(link.dispatch(*data)).float().cpu() for data in inputs
+                ]
+                torch.testing.assert_close(replayed, torch.cat(eager))
+                assert not torch.equal(replayed, torch.cat(results))
+                print("PASS CAMP2P graph replay with changed activations and routes")
         link.close()
         outputs.append(torch.cat(results))
     if rank == 0:

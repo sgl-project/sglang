@@ -22,6 +22,8 @@ class AFDConfig:
     fused_activation: bool = False
     submit_batch_size: int = 1
     transport: str = "async"
+    # V4 only. V2 and V4.1 have their own fixed router placement.
+    v4_route_on_ffn: bool = False
 
     @classmethod
     def parse(cls, raw):
@@ -39,9 +41,15 @@ class AFDConfig:
         if self.transport not in ("async", "camp2p"):
             raise ValueError("transport must be async or camp2p")
         if self.transport == "camp2p" and (
-            self.graph or self.elastic_dir or self.executor == "mega"
+            self.elastic_dir or self.executor == "mega" or self.submit_batch_size != 1
         ):
-            raise ValueError("CAMP2P requires a static eager FFN")
+            raise ValueError(
+                "CAMP2P requires a static pool and one submission per packet"
+            )
+        if type(self.v4_route_on_ffn) is not bool:
+            raise TypeError("v4_route_on_ffn must be a boolean")
+        if self.v4_route_on_ffn and (self.transport != "camp2p" or self.draft_layers):
+            raise ValueError("V4 FFN routing requires CAMP2P without draft layers")
         if self.expert_quant not in ("w8a8", "w4a8", "bf16"):
             raise ValueError("expert_quant must be w8a8, w4a8 or bf16")
         if self.expert_quant == "bf16" and (
@@ -63,8 +71,8 @@ class AFDConfig:
             raise TypeError("fused_activation must be a boolean")
         if self.fused_activation and self.expert_quant != "w8a8":
             raise ValueError("Fused clipped activation requires W8A8")
-        if self.graph and self.executor == "grouped":
-            raise ValueError("FFN graph requires layered or mega execution")
+        if self.graph and self.executor == "grouped" and self.expert_quant != "bf16":
+            raise ValueError("Quantized FFN graph requires layered or mega execution")
         if (
             type(self.submit_batch_size) is not int
             or not 1 <= self.submit_batch_size <= 64
@@ -132,12 +140,27 @@ class Shape:
     dense: int = 0
     renormalize: bool = False
     route_on_ffn: bool = False
+    hash_layers: int = 0
 
     @classmethod
     def from_model(cls, model, cfg):
         if model.hidden_act != "silu":
             raise ValueError("Expected SiLU experts")
         dense = 0
+        hash_layers = 0
+        if cfg.v4_route_on_ffn:
+            hash_layers = getattr(model, "num_hash_layers", 0)
+            if (
+                model.model_type != "deepseek_v4"
+                or model.scoring_func != "sqrtsoftplus"
+                or model.topk_method != "noaux_tc"
+                or not model.norm_topk_prob
+                or getattr(model, "router_fp32", False)
+                or not 0 <= hash_layers <= model.num_hidden_layers
+            ):
+                raise ValueError(
+                    "V4 FFN routing requires a normalized BF16 sqrtsoftplus gate"
+                )
         if cfg.expert_quant == "bf16":
             if (
                 model.model_type != "deepseek_v2"
@@ -155,6 +178,7 @@ class Shape:
             if (
                 cfg.expert_quant != "w4a8"
                 or cfg.executor != "layered"
+                or (cfg.transport == "camp2p" and cfg.graph)
                 or cfg.elastic_dir
                 or cfg.draft_layers
                 or getattr(model, "num_hash_layers", 0)
@@ -165,7 +189,7 @@ class Shape:
             ):
                 raise ValueError(
                     "V4.1 requires static W4A8 layered experts and normalized "
-                    "sqrtsoftplus routing with BF16 gate weights"
+                    "sqrtsoftplus routing with BF16 gate weights, eager with CAMP2P"
                 )
         elif model.model_type != "deepseek_v4":
             raise ValueError("ModelSlim AFD requires DeepSeek-V4 or V4.1")
@@ -192,8 +216,12 @@ class Shape:
             float(getattr(model, "swiglu_limit", 0) or 0),
             dense,
             cfg.expert_quant == "bf16" and model.norm_topk_prob,
-            cfg.transport == "camp2p"
-            and model.model_type in ("deepseek_v2", "deepseek_v41"),
+            cfg.v4_route_on_ffn
+            or (
+                cfg.transport == "camp2p"
+                and model.model_type in ("deepseek_v2", "deepseek_v41")
+            ),
+            hash_layers,
         )
 
     def layer_key(self, index):
@@ -209,6 +237,8 @@ def validate_attention(args, model):
         raise ValueError("AFD needs NPU with unquantized BF16 V2 or ModelSlim V4/V4.1")
     if bf16 and args.speculative_algorithm is not None:
         raise ValueError("V2 CAMP2P requires non-speculative attention")
+    if cfg.v4_route_on_ffn and args.speculative_algorithm is not None:
+        raise ValueError("V4 FFN routing requires non-speculative attention")
     shape = Shape.from_model(model, cfg)
     if model.model_type == "deepseek_v41" and (
         not args.language_model_only
@@ -241,13 +271,28 @@ def validate_attention(args, model):
         args.disable_decode_cuda_graph and args.disable_prefill_cuda_graph
     ):
         raise ValueError("Online resize and Mega require eager attention")
-    if cfg.transport == "camp2p" and (
-        (args.tp_size != 1 and model.model_type != "deepseek_v41")
-        or not args.disable_prefill_cuda_graph
+    if (
+        cfg.transport == "camp2p"
+        and args.tp_size != 1
+        and model.model_type != "deepseek_v41"
     ):
         # A graph is served atomically. A collective across two such graphs
         # would wait for another A source that cannot enter the FFN yet.
-        raise ValueError("CAMP2P requires eager prefill and TP1 outside eager V4.1")
+        raise ValueError("CAMP2P requires TP1 outside eager V4.1")
+    if (
+        cfg.transport == "camp2p"
+        and not args.disable_prefill_cuda_graph
+        and (
+            model.model_type != "deepseek_v4"
+            or not cfg.graph
+            or args.speculative_algorithm is not None
+            or cfg.draft_layers
+            or getattr(args, "attention_backend", None) != "dsv4"
+        )
+    ):
+        raise ValueError(
+            "CAMP2P prefill graph needs non-speculative V4 with dsv4 attention and FFN graph"
+        )
     if getattr(args, "enable_two_batch_overlap", False) and (
         args.tp_size != 1
         or args.speculative_algorithm is not None

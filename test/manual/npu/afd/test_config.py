@@ -108,12 +108,40 @@ class TestAFD(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pool.source_rank(0, 1, replica, total)
         for options in (
-            {"graph": True},
+            {"graph": True, "submit_batch_size": 2},
             {"executor": "mega", "expert_quant": "w4a8"},
             {"elastic_dir": "/tmp/ctrl", "model_id": "test"},
         ):
             with self.assertRaisesRegex(ValueError, "CAMP2P"):
                 replace(sync, **options)
+        graph = replace(sync, graph=True)
+        with self.assertRaisesRegex(ValueError, "layered"):
+            replace(graph, executor="grouped")
+
+    def test_v4_ffn_router(self):
+        cfg = replace(self.cfg, transport="camp2p", v4_route_on_ffn=True)
+        model = vars(self.model) | dict(
+            scoring_func="sqrtsoftplus",
+            topk_method="noaux_tc",
+            norm_topk_prob=True,
+            num_hash_layers=3,
+            n_group=8,
+            topk_group=8,
+        )
+        shape = Shape.from_model(SimpleNamespace(**model), cfg)
+        self.assertEqual(shape.hash_layers, 3)
+        self.assertTrue(shape.route_on_ffn)
+        self.assertNotEqual(cfg.signature(shape), self.cfg.signature(self.shape))
+        for bad in ({"transport": "async"}, {"draft_layers": 3}):
+            with self.assertRaisesRegex(ValueError, "V4 FFN"):
+                replace(cfg, **bad)
+        for bad in (
+            {"router_fp32": True},
+            {"num_hash_layers": 44},
+            {"norm_topk_prob": False},
+        ):
+            with self.assertRaisesRegex(ValueError, "V4 FFN"):
+                Shape.from_model(SimpleNamespace(**(model | bad)), cfg)
 
     def test_camp2p_queue(self):
         # The store is shared but a separate channel runs in each process.
@@ -137,6 +165,11 @@ class TestAFD(unittest.TestCase):
         expected = [(0, 3, 2), *pair, (0, 1, 3), *pair]
         for worker in (f, g):
             self.assertEqual([worker.receive() for _ in expected], expected)
+        replay.submit()
+        a.send(3, 2, False)
+        for worker in (f, g):
+            self.assertEqual(worker.receive_batch(), tuple(pair))
+            self.assertEqual(worker.receive_batch(), ((0, 3, 2),))
         self.assertFalse(any(queues.values()))
 
     def test_v41_static_experts(self):
@@ -298,6 +331,24 @@ class TestAFD(unittest.TestCase):
             "dp_size": 2,
         }
         validate_attention(SimpleNamespace(**graph), self.model)
+        full = graph | dict(
+            disable_prefill_cuda_graph=False,
+            attention_backend="dsv4",
+            afd_config=json.dumps(
+                asdict(
+                    replace(
+                        self.cfg, transport="camp2p", executor="layered", graph=True
+                    )
+                )
+            ),
+        )
+        validate_attention(SimpleNamespace(**full), self.model)
+        for bad in (
+            {"attention_backend": "ascend"},
+            {"speculative_algorithm": "DSPARK"},
+        ):
+            with self.assertRaisesRegex(ValueError, "prefill graph"):
+                validate_attention(SimpleNamespace(**(full | bad)), self.model)
         with self.assertRaisesRegex(ValueError, "overlap"):
             validate_attention(
                 SimpleNamespace(**(graph | {"enable_two_batch_overlap": True})),

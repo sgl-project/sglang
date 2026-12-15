@@ -70,7 +70,12 @@ class RemoteExperts(torch.nn.Module):
             # whose peers still need the serial FFN to finish layer L.
             # All slices below belong to this same ready activation.
             torch.npu.current_stream().synchronize()
-        if not self.shape.route_on_ffn:
+        hash_layer = self.layer < self.shape.hash_layers
+        if hash_layer:
+            if input_ids is None or input_ids.numel() != len(x):
+                raise ValueError("V4 hash routing requires one input ID per row")
+            input_ids = input_ids.reshape(-1)
+        elif not self.shape.route_on_ffn:
             logits = moe.gate(x, forward_batch=batch)
             kwargs = {"input_ids": input_ids} if moe.is_hash else {}
             topk = moe.topk(x, logits, **kwargs)
@@ -82,7 +87,15 @@ class RemoteExperts(torch.nn.Module):
             if pending is not None:
                 parts.append(link.combine(pending))
             rows = slice(start, start + self.cfg.max_tokens)
-            if self.shape.route_on_ffn:
+            if hash_layer:
+                pending = link.dispatch(
+                    self.layer,
+                    x[rows],
+                    None,
+                    None,
+                    input_ids=input_ids[rows],
+                )
+            elif self.shape.route_on_ffn:
                 pending = link.dispatch(self.layer, x[rows], None, None)
             else:
                 pending = link.dispatch(self.layer, x[rows], ids[rows], weights[rows])
