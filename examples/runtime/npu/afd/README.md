@@ -88,7 +88,7 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 
 | Variable | Default | Use |
 | --- | --- | --- |
-| `AFD_FFN` | 8 | Number of FFN ranks. Layered Async CAM permits a partially filled final shard. Other paths require even partitions. |
+| `AFD_FFN` | 8 | Number of FFN ranks. Layered Async CAM allows a partial final shard. Layered W8A8 CAMP2P balances uneven shards. Other paths require even partitions. |
 | `AFD_REPLICAS` | 1 | Independent mixed-mode data-parallel replicas, each using `AFD_TP` devices. Keep `AFD_DP=1`. |
 | `AFD_TP` | 1 | Mixed attention TP. In P/D use `AFD_PREFILL_TP` and `AFD_DECODE_TP` instead. |
 | `AFD_DP` | 1 | Number of attention DP ranks within that group. For P/D use `AFD_PREFILL_DP` and `AFD_DECODE_DP`. |
@@ -171,6 +171,12 @@ can stay idle. The service processes one transaction at a time. With
 capture and sends them as one ordered sequence before each replay. A graph
 occupies the FFN until all its transactions complete. Do not use collectives
 across attention sources inside these graphs. MXFP8 is unsupported.
+
+For layered W8A8 CAMP2P, `AFD_FFN=6` splits 256 routed experts into
+42, 43, 43, 42, 43 and 43 local projections per layer. The loader and
+router use the same contiguous global ID ranges. The final reduction
+uses a common hidden size. Uneven synchronous splits are experimental
+and have only been exercised in host simulations.
 
 For experimental eager V4 with FFN routing, the following mixed-mode
 settings reserve eight sources for two independent TP4 replicas. Set these

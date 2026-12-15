@@ -25,6 +25,8 @@ class SyncCAM(CAM):
         self.groups = []
         sources = self.cfg.attention
         self.shard = self.rank - sources
+        if self.shard >= 0:
+            self.owned = self.cfg.expert_range(self.shape.experts, self.shard)
         self.packets = Packets(self.store, self.rank, sources, self.cfg.ffn)
         self.route_on_ffn = self.shape.route_on_ffn
         self.graphs = {}
@@ -198,15 +200,14 @@ class SyncCAM(CAM):
             elif self.route_on_ffn:
                 ids, weights = executor.route(x, layer)
             bf16 = self.cfg.expert_quant == "bf16"
-            width = shape.experts // self.cfg.ffn
-            lo = self.shard * width
-            local = (ids >= lo) & (ids < lo + width)
+            lo, hi = self.owned.start, self.owned.stop
+            local = (ids >= lo) & (ids < hi)
             routed = npu_moe_init_routing(
                 x,
                 ids,
                 shape.experts,
                 quant_mode=-1 if bf16 else INT8_QUANT_MODE,
-                active_expert_range=[lo, lo + width],
+                active_expert_range=[lo, hi],
             )
             if bf16:
                 values = executor(routed.hidden_states, routed.expert_tokens, layer)

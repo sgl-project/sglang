@@ -112,9 +112,12 @@ class ExpertBank:
         ):
             raise ValueError("Expected per-channel packed W4A8 with aligned dimensions")
         scheme = cfg.expert_quant.upper() + "_DYNAMIC"
-        n = cfg.experts_per_rank(shape.experts)
-        if not 0 <= shard < cfg.ffn:
-            raise ValueError("FFN shard out of range")
+        owned = cfg.expert_range(shape.experts, shard)
+        n = (
+            len(owned)
+            if cfg.transport == "camp2p"
+            else cfg.experts_per_rank(shape.experts)
+        )
         torch.npu.config.allow_internal_format = True
         with ExitStack() as stack:
             files = {}
@@ -154,7 +157,6 @@ class ExpertBank:
                     return w, sc, bias.sum(dim=1)
                 return w, sc, None
 
-            owned = range(n * shard, min(n * (shard + 1), shape.experts))
             layers = shape.layers + cfg.draft_layers
             for layer in range(layers):
                 prefix = shape.layer_key(layer)

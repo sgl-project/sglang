@@ -62,10 +62,23 @@ class TestAFD(unittest.TestCase):
         self.assertEqual(shape.experts, 256)
         self.assertEqual(cfg.experts_per_rank(shape.experts), 43)
         self.assertEqual(replace(cfg, ffn=8).experts_per_rank(shape.experts), 32)
-        with self.assertRaises(ValueError):
-            Shape.from_model(self.model, replace(cfg, transport="camp2p"))
+        self.assertEqual(cfg.expert_range(256, 5), range(215, 256))
         with self.assertRaises(ValueError):
             Shape.from_model(self.model, replace(cfg, ffn=200))
+
+    def test_camp2p_balanced_experts(self):
+        cfg = replace(self.cfg, transport="camp2p", ffn=6, executor="layered")
+        shape = Shape.from_model(self.model, cfg)
+        parts = [cfg.expert_range(shape.experts, i) for i in range(cfg.ffn)]
+        self.assertEqual([len(p) for p in parts], [42, 43, 43, 42, 43, 43])
+        self.assertEqual([e for p in parts for e in p], list(range(256)))
+        for invalid in (
+            replace(cfg, expert_quant="w4a8"),
+            replace(cfg, executor="grouped"),
+            replace(cfg, ffn=257),
+        ):
+            with self.assertRaises(ValueError):
+                Shape.from_model(self.model, invalid)
 
     def test_invalid_modes(self):
         for updated in (

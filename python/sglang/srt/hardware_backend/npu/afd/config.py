@@ -118,13 +118,26 @@ class AFDConfig:
         # Async CAM maps global ID e to (e // width, e % width). Padding
         # the last bank leaves the gate and every real expert ID unchanged.
         width = (experts + self.ffn - 1) // self.ffn
-        if width * (self.ffn - 1) >= experts:
+        if self.ffn > experts or (
+            self.transport == "async" and width * (self.ffn - 1) >= experts
+        ):
             raise ValueError("Each FFN rank needs at least one routed expert")
         if experts % self.ffn and not (
-            self.transport == "async" and self.executor == "layered"
+            self.executor == "layered"
+            and (self.transport == "async" or self.expert_quant == "w8a8")
         ):
             raise ValueError("This executor requires an even expert partition")
         return width
+
+    def expert_range(self, experts, shard):
+        if not 0 <= shard < self.ffn:
+            raise ValueError("FFN shard out of range")
+        width = self.experts_per_rank(experts)
+        if self.transport == "camp2p":
+            # Only hidden states cross the final reduction. Expert counts
+            # can differ by one without padding the local projections.
+            return range(experts * shard // self.ffn, experts * (shard + 1) // self.ffn)
+        return range(width * shard, min(width * (shard + 1), experts))
 
     def signature(self, shape):
         fields = [asdict(replace(self, offset=0)), asdict(shape)]
