@@ -230,10 +230,11 @@ curl -sS http://127.0.0.1:30000/generate \
 
 ### Check queue time and graph coverage
 
-- **If queue time exceeds your budget**, shorten the interval or try
-  `--prefill-decode-interval-min-bs 2`. This lets prefill resume when only
-  one request is decoding, even with 256 beams. On a single GPU, deferral
-  ends when nothing is decoding.
+- **If E2E P99 exceeds your target**, check queue times for the slowest
+  requests. If deferring prefill accounts for much of the delay, try a
+  shorter interval. You can also try `--prefill-decode-interval-min-bs 2`
+  to let prefill resume when only one request is decoding, even with 256
+  beams. Compare E2E P99 at the same arrival rate.
 - **If long prompts delay short ones**, try `--prefill-max-requests 1`
   and compare P99 by prompt length.
 - **If you change the request cap**, keep the pool and graph sizes fixed
