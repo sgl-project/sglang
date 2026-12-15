@@ -197,6 +197,10 @@ from sglang.srt.multimodal.transport.feature_transport import (
     move_cuda_ipc_features_to_host,
 )
 from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
+from sglang.srt.multimodal.transport.shm_writer import (
+    ShmBudgetLease,
+    ShmFeatureWriter,
+)
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_TOKENIZER,
@@ -377,6 +381,8 @@ class ReqState:
 
     # Prevent duplicate releases after completion or ownership transfer.
     lora_released: bool = False
+    # The /dev/shm bytes of this request's features, held until it ends.
+    shm_feature_lease: Optional[ShmBudgetLease] = None
 
     # For streaming output
     last_output_offset: int = 0
@@ -389,6 +395,11 @@ class ReqState:
     def append_text(self, chunk: str):
         if chunk:
             self.text_chunks.append(chunk)
+
+    def release_shm_feature_lease(self) -> None:
+        if self.shm_feature_lease is not None:
+            self.shm_feature_lease.release()
+            self.shm_feature_lease = None
 
     def get_text(self) -> str:
         if self.text_chunks:
@@ -746,6 +757,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # several tokenizer workers it reads every worker's. Left None with the
     # counts above.
     unsent_to_ranks: Optional[UnsentToRanks] = None
+    # None writes features on the event loop, without a /dev/shm budget.
+    shm_feature_writer: Optional[ShmFeatureWriter] = None
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
@@ -826,6 +839,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Initialize tokenizer and multimodalprocessor
         self.init_tokenizer_and_processor()
+        self.init_shm_feature_writer()
 
         # Init inter-process communication
         self.init_ipc_channels(port_args)
@@ -970,6 +984,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "--mm-feature-transport=cuda_vmm is not supported by model class "
                 f"{model_class.__name__}"
             )
+
+    def init_shm_feature_writer(self):
+        """Write multimodal features to /dev/shm off the event loop, under a byte budget."""
+        self.shm_feature_writer = (
+            ShmFeatureWriter.from_config(
+                requested_mb=get_mm().mm_feature_shm_budget_mb,
+                tokenizer_worker_num=get_serving().tokenizer_worker_num,
+            )
+            if self.mm_processor is not None
+            else None
+        )
 
     def init_pd_decode_mm_feature_support(self) -> None:
         self._pd_decode_metadata_only_mm_inputs = (
@@ -2891,6 +2916,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         prepared_mm_items = []
         prepared_embeds = []
         pending_handles = []
+        shm_lease = None
         dispatched = False
         state = self.rid_to_state.get(tokenized_obj.rid)
         dispatch_ready = self.encoder_dispatch_ready.get(tokenized_obj.rid)
@@ -2906,6 +2932,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     (tokenized_obj.mm_inputs,)
                 )
             )
+            if self.shm_feature_writer is None:
+                wrap_shm_features(tokenized_obj, pending_handles=pending_handles)
+            else:
+                shm_lease = await self.shm_feature_writer.write(
+                    tokenized_obj,
+                    pending_handles=pending_handles,
+                    alone=len(self.rid_to_state) <= 1,
+                )
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
                 return
             prepared_embeds = self.positional_embeds_transport.prepare_for_dispatch(
@@ -2916,14 +2950,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 hook.on_request_dispatched(
                     rid_to_state=self.rid_to_state, tokenized_obj=tokenized_obj
                 )
-            tokenized_obj = wrap_shm_features(
-                tokenized_obj, pending_handles=pending_handles
-            )
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
             if state is not None:
                 # Counted as sent from here (``_dispatch_to_scheduler``).
                 self._release_unsent(state)
+                # Released with the request's terminal output, after every
+                # scheduler rank drops its mapping of the segments.
+                state.shm_feature_lease = shm_lease
             send_future = self._dispatch_to_scheduler(tokenized_obj)
             try:
                 tokenized_obj.time_stats = time_stats
@@ -2940,6 +2974,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if not dispatched:
                 for pointer in pending_handles:
                     pointer.close_and_unlink()
+                if shm_lease is not None:
+                    shm_lease.release()
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
                 self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
                 self._cancel_cuda_ipc_features((tokenized_obj,))
@@ -4237,6 +4273,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 del self.rid_to_state[rid]
 
                 self._release_lora_once(state)
+                state.release_shm_feature_lease()
 
             if out_dict is not None:
                 state.out_list.append(out_dict)
@@ -5093,6 +5130,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         del self.rid_to_state[recv_obj.rid]
 
         self._release_lora_once(state)
+        state.release_shm_feature_lease()
 
         state.out_list.append(out)
         state.event.set()

@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import gc
 import os
 import pickle
 import resource
@@ -32,10 +33,15 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.transport import memory_pool
+from sglang.srt.multimodal.transport import memory_pool, shm_writer
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CudaIpcTensorTransportProxy,
     MmItemMemoryPool,
+)
+from sglang.srt.multimodal.transport.shm_writer import (
+    ShmByteBudget,
+    ShmFeatureWriter,
+    resolve_shm_budget_bytes,
 )
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -941,6 +947,273 @@ def test_bookkeeping_failure_preserves_queued_request(
             sender.close(linger=0)
             receiver.close(linger=0)
             context.destroy(linger=0)
+
+    asyncio.run(run())
+
+
+_MiB = 1 << 20
+
+
+@pytest.mark.parametrize(
+    "requested_mb,shm_bytes,workers,expected",
+    [
+        (-1, 64 << 30, 1, None),
+        (0, 64 * _MiB, 1, None),  # Docker's default /dev/shm
+        (0, None, 1, None),  # no /dev/shm
+        (0, 64 << 30, 4, 8 << 30),
+        (100, 64 * _MiB, 2, 50 * _MiB),
+    ],
+)
+def test_shm_budget_resolution(requested_mb, shm_bytes, workers, expected):
+    statvfs = Mock(
+        side_effect=FileNotFoundError if shm_bytes is None else None,
+        return_value=SimpleNamespace(f_blocks=(shm_bytes or 0) // 4096, f_frsize=4096),
+    )
+    with patch.object(shm_writer.os, "statvfs", statvfs):
+        budget = resolve_shm_budget_bytes(
+            requested_mb=requested_mb, tokenizer_worker_num=workers
+        )
+        writer = ShmFeatureWriter.from_config(
+            requested_mb=requested_mb, tokenizer_worker_num=workers
+        )
+    assert budget == expected
+    # Without a budget nothing bounds an off-loop writer, so features stay on
+    # the event loop.
+    assert (writer is None) == (expected is None)
+
+
+def test_shm_budget_admits_in_arrival_order():
+    async def run():
+        budget = ShmByteBudget(10)
+        first = await budget.acquire(6)
+        second = asyncio.create_task(budget.acquire(6))
+        # Fits now, but must not pass the request queued before it.
+        third = asyncio.create_task(budget.acquire(1))
+        await asyncio.sleep(0)
+        assert not second.done() and not third.done()
+        first.release()
+        first.release()
+        leases = [await second, await third]
+        assert budget.held_bytes == 7
+        for lease in leases:
+            lease.release()
+        assert budget.held_bytes == 0
+
+    asyncio.run(run())
+
+
+def test_shm_budget_runs_an_oversize_request_alone():
+    async def run():
+        budget = ShmByteBudget(10)
+        small = await budget.acquire(4)
+        oversize = asyncio.create_task(budget.acquire(25))
+        after = asyncio.create_task(budget.acquire(1))
+        await asyncio.sleep(0)
+        assert not oversize.done()
+        small.release()
+        big = await oversize
+        await asyncio.sleep(0)
+        assert budget.held_bytes == 25 and not after.done()
+        big.release()
+        (await after).release()
+        assert budget.held_bytes == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_shm_budget_cancelled_waiter_returns_its_bytes(admitted):
+    async def run():
+        budget = ShmByteBudget(10)
+        held = await budget.acquire(8)
+        waiter = asyncio.create_task(budget.acquire(8))
+        behind = asyncio.create_task(budget.acquire(2))
+        await asyncio.sleep(0)
+        if admitted:
+            held.release()  # Admits the waiter before it resumes.
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        lease = await asyncio.wait_for(behind, 1)
+        held.release()
+        lease.release()
+        assert budget.held_bytes == 0
+
+    asyncio.run(run())
+
+
+def test_shm_budget_dropped_lease_returns_its_bytes():
+    async def run():
+        budget = ShmByteBudget(10)
+        lease = await budget.acquire(4)
+        del lease
+        gc.collect()
+        await asyncio.sleep(0)
+        assert budget.held_bytes == 0
+
+    asyncio.run(run())
+
+
+def _mixed_request():
+    big = mm_utils._SHM_MODEL_DATA_MIN_BYTES // 4
+    batch = torch.arange(3 * 64, dtype=torch.float32).reshape(3, 64)
+    request = _request(torch.arange(64, dtype=torch.float32).reshape(8, 8))
+    request.mm_inputs.mm_items[0].hash = 1234
+    request.mm_inputs.shm_model_specific_data = True
+    request.mm_inputs.mm_items += [
+        # A slice of a larger batch, and a non-contiguous view.
+        MultimodalDataItem(
+            modality=Modality.IMAGE, feature=[batch[1], torch.ones(8, 4).t()]
+        ),
+        MultimodalDataItem(
+            modality=Modality.IMAGE, precomputed_embeddings=torch.full((4, 4), 2.0)
+        ),
+        MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=torch.zeros(4),
+            model_specific_data={
+                "tensor": torch.arange(big, dtype=torch.float32),
+                "small": torch.ones(2),
+            },
+        ),
+    ]
+    return request
+
+
+def _feature_values(request):
+    values = []
+    for item in request.mm_inputs.mm_items:
+        for value in (item.feature, item.precomputed_embeddings):
+            values += value if isinstance(value, list) else [value]
+        values += (item.model_specific_data or {}).values()
+    return values
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_threaded_shm_write_matches_the_loop_write(full):
+    """The writer's tensor walk must follow wrap_shm_features, and a segment
+    that cannot be allocated falls back inline with no torch work off the loop."""
+    expected = [
+        None if value is None else value.clone()
+        for value in _feature_values(_mixed_request())
+    ]
+    original = mm_utils.ShmPointerMMData
+    compact = mm_utils._compact_inline_tensors
+    compact_threads = []
+
+    def allocate(tensor, *args, **kwargs):
+        if full and tensor.untyped_storage().nbytes() > tensor.nbytes:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return original(tensor, *args, **kwargs)
+
+    def compact_on(value, memo=None):
+        compact_threads.append(threading.current_thread())
+        return compact(value, memo)
+
+    async def write(request, handles):
+        writer = ShmFeatureWriter(budget_bytes=64 * _MiB)
+        with (
+            patch.object(mm_utils, "ShmPointerMMData", side_effect=allocate),
+            patch.object(mm_utils, "_compact_inline_tensors", side_effect=compact_on),
+        ):
+            lease = await writer.write(request, pending_handles=handles, alone=False)
+        return writer, lease
+
+    loop_handles, handles = [], []
+    on_loop, threaded = _mixed_request(), _mixed_request()
+    with patch.object(
+        mm_utils.envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA, "get", return_value=True
+    ):
+        mm_utils.wrap_shm_features(on_loop, pending_handles=loop_handles)
+        writer, lease = asyncio.run(write(threaded, handles))
+    try:
+        assert len(loop_handles) == 6
+        assert len(handles) == 6 - full
+        assert writer.budget.held_bytes == lease.nbytes
+        assert set(compact_threads) == {threading.main_thread()}
+        assert threaded.mm_inputs.mm_items[0].feature.precomputed_hash == 1234
+        inline = 0
+        for value, loop_value, want in zip(
+            _feature_values(threaded), _feature_values(on_loop), expected
+        ):
+            if isinstance(value, ShmPointerMMData):
+                assert isinstance(loop_value, ShmPointerMMData)
+                value = pickle.loads(pickle.dumps(value)).materialize()
+            elif isinstance(loop_value, ShmPointerMMData):
+                # Inline, without the rest of the batch's storage.
+                assert value.untyped_storage().nbytes() == value.nbytes
+                inline += 1
+            assert (value is None and want is None) or torch.equal(value, want)
+        assert inline == full
+    finally:
+        for pointer in [*loop_handles, *handles]:
+            pointer.close_and_unlink()
+    lease.release()
+    assert writer.budget.held_bytes == 0
+
+
+@pytest.mark.parametrize("failure", ["cancel", "send"])
+def test_threaded_shm_write_failure_frees_segments_and_budget(failure):
+    """A started write cannot be stopped: cancellation waits for it, so its
+    segment is unlinked with the rest and the request's bytes return."""
+
+    async def run():
+        manager = _manager()
+        writer = manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=64 * _MiB)
+        request = _request([torch.ones(16), torch.ones(16)])
+        original = mm_utils.ShmPointerMMData
+        created = []
+        started = threading.Event()
+        proceed = threading.Event()
+
+        def allocate(*args, **kwargs):
+            started.set()
+            assert proceed.wait(5)
+            pointer = original(*args, **kwargs)
+            created.append(pointer)
+            return pointer
+
+        manager._dispatch_to_scheduler = Mock(side_effect=RuntimeError("send failed"))
+        if failure == "send":
+            proceed.set()
+        with patch.object(mm_utils, "ShmPointerMMData", side_effect=allocate):
+            task = asyncio.create_task(manager._send_one_request(request))
+            if failure == "cancel":
+                assert await asyncio.to_thread(started.wait, 5)
+                task.cancel()
+                await asyncio.sleep(0.05)
+                assert not task.done()
+                proceed.set()
+            with pytest.raises(
+                asyncio.CancelledError if failure == "cancel" else RuntimeError
+            ):
+                await task
+        try:
+            assert created
+            assert all(not os.path.exists(f"/dev/shm/{p.shm_name}") for p in created)
+            assert writer.budget.held_bytes == 0
+        finally:
+            for pointer in created:
+                pointer.close_and_unlink()
+
+    asyncio.run(run())
+
+
+def test_dispatched_shm_features_hold_the_budget_until_released():
+    async def run():
+        manager = _manager()
+        writer = manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=64 * _MiB)
+        request = _request(torch.ones(256))
+        manager._dispatch_to_scheduler = Mock(return_value=None)
+        await manager._send_one_request(request)
+        state = manager.rid_to_state[request.rid]
+        try:
+            assert state.dispatched
+            assert writer.budget.held_bytes == state.shm_feature_lease.nbytes == 1024
+        finally:
+            mm_utils.discard_shm_features(request)
+        state.shm_feature_lease.release()
+        assert writer.budget.held_bytes == 0
 
     asyncio.run(run())
 
