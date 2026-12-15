@@ -23,6 +23,33 @@ def _has_routed_moe_layers(hf_config: Any) -> bool:
     return num_hidden_layers is None or num_dense_blocks < num_hidden_layers
 
 
+def _require_bfloat16(cfg: Any, hf_config: Any) -> None:
+    """Raise unless --dtype resolved against the checkpoint is bfloat16 (ROCm)."""
+    # lazy: arg_groups stays torch/model_config-free at import time
+    import torch
+
+    from sglang.srt.configs.model_config import _get_and_verify_dtype
+
+    dtype_cfg = hf_config
+    if (
+        dtype_cfg is not None
+        and not isinstance(dtype_cfg, dict)
+        and getattr(dtype_cfg, "dtype", None) is None
+        and (legacy_dtype := getattr(dtype_cfg, "__dict__", {}).get("torch_dtype"))
+        is not None
+    ):
+        dtype_cfg = {
+            "dtype": legacy_dtype,
+            "model_type": getattr(dtype_cfg, "model_type", ""),
+        }
+    dtype = _get_and_verify_dtype(dtype_cfg or {}, cfg.dtype)
+    if dtype != torch.bfloat16:
+        raise ValueError(
+            "Ergo on ROCm requires bfloat16 dtype; "
+            f"got {dtype} (from --dtype {cfg.dtype!r})."
+        )
+
+
 @_register_for("ErgoForCausalLM")
 def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg, overrides = resolving_view(server_args), {}
@@ -61,6 +88,8 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
                 "Ergo on ROCm supports the MXFP4 checkpoint only; got checkpoint "
                 f"quantization {ckpt_quant!r} and --quantization {cfg.quantization!r}."
             )
+        # The AITER A16W4 route kernel takes bf16 activations only.
+        _require_bfloat16(cfg, hf_config)
         if cfg.moe_runner_backend not in ("auto", "aiter"):
             raise ValueError(
                 "Ergo on ROCm requires --moe-runner-backend aiter (default); "
