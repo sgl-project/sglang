@@ -57,6 +57,14 @@ def _quantize_weight_per_channel(
 
 
 @cache
+def _int8_quantizer():
+    # Keep the backend import lazy without resolving it for every projection.
+    from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+
+    return per_token_quant_int8
+
+
+@cache
 def _int8_scaled_mm_for_device(device: torch.device):
     # The native INT8 kernel dispatches through SM90. Later architectures
     # use Triton's INT32 accumulation with the same token and channel scales.
@@ -109,19 +117,56 @@ class Pi05Int8Linear(nn.Module):
             output_dtype=module.weight.dtype,
         )
 
-    def forward(self, x: torch.Tensor):
-        from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+    @staticmethod
+    def use_sm80(x: torch.Tensor) -> bool:
+        # The extra launches pay off under graph replay but regress eager latency.
+        return (
+            x.is_cuda
+            and torch.version.cuda is not None
+            and torch.cuda.is_current_stream_capturing()
+            and not torch.is_grad_enabled()
+            and torch.cuda.get_device_capability(x.device) == (8, 0)
+        )
 
+    def forward(self, x: torch.Tensor, *, fuse_gelu_mul: bool = False):
         leading = x.shape[:-1]
-        x_q, x_scale = per_token_quant_int8(
-            x.reshape(-1, self.in_features).to(torch.bfloat16)
-        )
-        # int8_scaled_mm takes the weight as a [K, N] column-major operand.
-        scaled_mm = _int8_scaled_mm_for_device(x.device)
-        out = scaled_mm(
-            x_q, self.weight.t(), x_scale, self.weight_scale, torch.bfloat16, self.bias
-        )
-        out = out.reshape(*leading, self.out_features).to(self.output_dtype)
+        if fuse_gelu_mul:
+            from sglang.kernels.ops.diffusion import pi05_gelu_quant
+
+            x_q, x_scale = pi05_gelu_quant(x.view(-1, 2 * self.in_features))
+        else:
+            flat = x.reshape(-1, self.in_features)
+            if flat.dtype != torch.bfloat16:
+                flat = flat.to(torch.bfloat16)
+            x_q, x_scale = _int8_quantizer()(flat)
+        if (
+            self.out_features == 1024
+            and Pi05Int8Linear.use_sm80(x)
+            and self.in_features in (2048, 4096)
+            and x_q.shape[0] == 50
+            and self.bias is None
+            and self.weight.is_contiguous()
+            and not self.weight.is_neg()
+            and not self.weight_scale.is_neg()
+            and self.weight_scale.is_contiguous()
+            and self.weight_scale.dtype == torch.float32
+        ):
+            from sglang.kernels.ops.diffusion import pi05_split_k
+
+            out = pi05_split_k(x_q, self.weight, x_scale, self.weight_scale)
+        else:
+            scaled_mm = _int8_scaled_mm_for_device(x.device)
+            out = scaled_mm(
+                x_q,
+                self.weight.t(),
+                x_scale,
+                self.weight_scale,
+                torch.bfloat16,
+                self.bias,
+            )
+        out = out.reshape(*leading, self.out_features)
+        if out.dtype != self.output_dtype:
+            out = out.to(self.output_dtype)
         return out if self.tensor_output else (out, None)
 
 

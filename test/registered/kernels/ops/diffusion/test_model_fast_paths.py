@@ -3074,5 +3074,55 @@ def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
     assert gate.disabled == (mode == "mismatch")
 
 
+@unittest.skipUnless(
+    torch.version.cuda
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() == (8, 0),
+    "Requires CUDA SM80",
+)
+class TestPi05MlpSM80(CustomTestCase):
+    @torch.no_grad()
+    def test_mlp_dispatch(self):
+        from sglang.kernels.ops import diffusion
+        from sglang.multimodal_gen.runtime.models.vlas.pi05_core import PiGemmaMLP
+        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+            Pi05Fp8OnlineLinear,
+            Pi05Int8Linear,
+        )
+        from sglang.srt.layers.activation import GeluAndMul
+
+        x = torch.randn(50, 8192, device="cuda", dtype=torch.bfloat16)
+        layer = torch.nn.Linear(
+            4096, 1024, bias=False, device="cuda", dtype=torch.bfloat16
+        )
+        mlp = SimpleNamespace(
+            gate_up_proj=torch.nn.Identity(),
+            act_fn=GeluAndMul(approximate="tanh"),
+            down_proj=Pi05Int8Linear.from_module(layer),
+        )
+        with patch.object(
+            diffusion, "pi05_gelu_quant", wraps=diffusion.pi05_gelu_quant
+        ) as fused:
+            PiGemmaMLP.forward(mlp, x)
+            fused.assert_not_called()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                y = PiGemmaMLP.forward(mlp, x)
+            fused.assert_called_once()
+        x.normal_()
+        graph.replay()
+        self.assertTrue(torch.equal(y, mlp.down_proj(mlp.act_fn(x))))
+        # Simulate the FP8 interface without launching unsupported FP8 math on SM80.
+        mlp.down_proj = Pi05Fp8OnlineLinear.from_module(layer)
+        with patch.object(mlp.down_proj, "forward", side_effect=lambda value: value):
+            self.assertTrue(torch.equal(PiGemmaMLP.forward(mlp, x), mlp.act_fn(x)))
+            fp8_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(fp8_graph):
+                out = PiGemmaMLP.forward(mlp, x)
+            x.normal_()
+            fp8_graph.replay()
+            self.assertTrue(torch.equal(out, mlp.act_fn(x)))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -42,6 +42,7 @@ from sglang.kernels.spec import (
     KernelSpec,
 )
 
+_CUDA_SM80_ONLY = frozenset({CapabilityRequirement.cuda(min_sm=(8, 0), max_sm=(8, 0))})
 _CPU = frozenset({CapabilityRequirement.CPU})
 # Hopper (Gluon) and Blackwell datacenter kernels, nothing else.
 _CUDA_SM9X_SM10X = frozenset(
@@ -57,6 +58,18 @@ _CUDA_SM9X_SM10X = frozenset(
 # (operator id, backend, exported symbol, capabilities). Private KDA targets
 # keep their fully qualified module:attribute path and stay out of __all__.
 _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
+    (
+        "diffusion.pi05_split_k",
+        KernelBackend.TRITON,
+        "pi05_split_k",
+        _CUDA_SM80_ONLY,
+    ),
+    (
+        "diffusion.pi05_gelu_quant",
+        KernelBackend.TRITON,
+        "pi05_gelu_quant",
+        _CUDA_SM80_ONLY,
+    ),
     (
         "diffusion.lingbot_vla_rmsnorm",
         KernelBackend.TRITON,
@@ -688,6 +701,8 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
 # then symbol. The registry and lazy imports share these module paths.
 # ---------------------------------------------------------------------------
 _EXPORTS: dict[str, str] = {
+    "pi05_split_k": "gemm.pi05_split_k_triton",
+    "pi05_gelu_quant": "activation.pi05_gelu_quant_triton",
     "can_use_fused_packed_swiglu_fp8_rowwise": "quantization.swiglu_fp8_rowwise_triton",
     "fused_packed_swiglu_fp8_rowwise": "quantization.swiglu_fp8_rowwise_triton",
     "apply_matrix_rope": "rope.matrix_rope",

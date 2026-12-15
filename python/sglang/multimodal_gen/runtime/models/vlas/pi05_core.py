@@ -43,6 +43,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.vla.pi05_int8 import Pi05Int8Linear
 from sglang.multimodal_gen.runtime.vla.pi05_ragged import VLARaggedPrefixCache
 from sglang.multimodal_gen.runtime.vla.prefix_cache import VLADensePrefixCache
 from sglang.srt.layers.activation import GeluAndMul
@@ -203,6 +204,23 @@ class PiGemmaMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up = linear_forward(self.gate_up_proj, x)
+        # Online FP8 inherits from Pi05Int8Linear but uses different scales.
+        if (
+            type(self.down_proj) is Pi05Int8Linear
+            and Pi05Int8Linear.use_sm80(gate_up)
+            and not gate_up.is_neg()
+            and not self.act_fn._forward_hooks
+            and not self.act_fn._forward_pre_hooks
+            and not self.down_proj._forward_pre_hooks
+            and not self.down_proj._forward_hooks
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+            and gate_up.shape[-1] == 2 * self.down_proj.in_features
+            and gate_up.shape[-1] in (8192, 32768)
+            and 0 < gate_up.numel() < 2**31
+        ):
+            output = self.down_proj(gate_up, fuse_gelu_mul=True)
+            return output[0] if isinstance(output, tuple) else output
         return linear_forward(self.down_proj, self.act_fn(gate_up))
 
 
