@@ -101,12 +101,18 @@ class TestNPURoutingInputs(CustomTestCase):
         torch.testing.assert_close(counts.cpu(), 1 + histogram.int())
 
     def test_decode_counts_follow_live_dispatch_on_graph_replay(self):
+        for logical, physical, top_k in [(19, 23, 8), (384, 384, 6), (384, 400, 6)]:
+            with self.subTest(logical=logical, physical=physical, top_k=top_k):
+                self._check_decode_replay(logical, physical, top_k)
+
+    def _check_decode_replay(self, logical, physical, top_k):
         _, info = self._router().routing_inputs()
-        # Non-power-of-two logical table and a partial final counter tile.
-        dispatch = torch.arange(19, dtype=torch.int64, device="npu")
+        dispatch = torch.arange(logical, dtype=torch.int64, device="npu")
         info.partial_logical_to_rank_dispatch_physical_map = dispatch
-        ids = (torch.arange(32 * 8, dtype=torch.int32) % 19).view(32, 8).npu()
-        counts = torch.zeros(23, dtype=torch.int32, device="npu")
+        # Exercise both ends of the table even when a decode batch is small.
+        ids = (torch.arange(32 * top_k, dtype=torch.int32) - 1) % logical
+        ids = ids.view(32, top_k).npu()
+        counts = torch.zeros(physical, dtype=torch.int32, device="npu")
         valid = torch.tensor([32], dtype=torch.int32, device="npu")
         with patch.object(
             npu_topk, "get_global_expert_distribution_recorder"
@@ -121,8 +127,8 @@ class TestNPURoutingInputs(CustomTestCase):
 
         counts.fill_(1)
         expected_counts = torch.ones_like(counts, device="cpu")
-        for shift, rows in [(0, 32), (4, 13), (1, 0)]:
-            mapping = torch.arange(19) + shift
+        for shift, rows in [(0, 32), (physical - 1, 13), (1, 0)]:
+            mapping = (torch.arange(logical) + shift) % physical
             dispatch.copy_(mapping)
             valid.fill_(rows)
             graph.replay()

@@ -163,7 +163,7 @@ def _map_and_record_routes(
             dispatch = info.partial_logical_to_rank_dispatch_physical_map
             if (
                 dispatch is not None
-                and counts.numel() <= 256
+                and counts.numel() <= 512
                 and topk_ids.numel() <= 32768
             ):
                 return map_and_record(topk_ids, dispatch, counts, num_token_non_padded)
