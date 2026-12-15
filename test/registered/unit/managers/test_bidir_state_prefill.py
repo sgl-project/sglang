@@ -207,18 +207,28 @@ class TestBidirStatePrefill(CustomTestCase):
         self.assertEqual(cache.calls, [])
 
     def _scheduler(self, tree_cache, *, kv_weight_version_tracker=None):
-        s = Scheduler.__new__(Scheduler)
-        s.tree_cache = tree_cache
-        s.kv_weight_version_tracker = kv_weight_version_tracker
-        s.waiting_queue = IndexedReqList(ListKind.WAITING, track=is_bidir_state_prefill)
-        s.streamed = []
-        s.request_retirer = leaving_retirer()
-        s.output_streamer = SimpleNamespace(
-            stream_output=lambda reqs, return_logprob: s.streamed.append(
-                (list(reqs), return_logprob)
+        class _StubScheduler:
+            disaggregation_mode = Scheduler.disaggregation_mode
+            _finish_cached_state_prefill = Scheduler._finish_cached_state_prefill
+            _finish_cached_bidir_state_prefills = (
+                Scheduler._finish_cached_bidir_state_prefills
             )
-        )
-        return s
+
+            def __init__(self):
+                self.tree_cache = tree_cache
+                self.kv_weight_version_tracker = kv_weight_version_tracker
+                self.waiting_queue = IndexedReqList(
+                    ListKind.WAITING, track=is_bidir_state_prefill
+                )
+                self.streamed = []
+                self.request_retirer = leaving_retirer()
+                self.output_streamer = SimpleNamespace(
+                    stream_output=lambda reqs, return_logprob: self.streamed.append(
+                        (list(reqs), return_logprob)
+                    )
+                )
+
+        return _StubScheduler()
 
     def test_scheduler_finishes_only_cached_state_prefills(self):
         cached = _req(STATE, len(STATE), rid="cached")
