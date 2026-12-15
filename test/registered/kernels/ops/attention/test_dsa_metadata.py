@@ -1,7 +1,9 @@
 import unittest
+from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.attention.dsa import metadata as dsa_metadata
 from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_decode_metadata,
     fused_dsa_draft_extend_metadata,
@@ -552,21 +554,40 @@ class TestDSAMetadataKernels(CustomTestCase):
             static_extend_len=True,
         )
 
-    def _bounded_vs_unbounded(self, launch, buffers):
-        """Run ``launch(bounded_grid=...)`` twice on copies of ``buffers`` filled with one
-        sentinel; returns the two output dicts."""
-        outs = []
-        for bounded in (False, True):
-            bufs = {k: v.clone().fill_(-7) for k, v in buffers.items()}
-            launch(bufs, bounded_grid=bounded)
-            outs.append(bufs)
+    def _bounded_vs_unbounded(self, launch, buffers, kernel_name):
+        """Run ``launch`` on copies of ``buffers`` filled with one sentinel, first with
+        one program per column block (no cap on programs per row), then with the bounded
+        grid; checks that the first launch used the larger grid and returns the two
+        output dicts."""
+        kernel = getattr(dsa_metadata, kernel_name)
+        grids, outs = [], []
+
+        class _GridSpy:
+            def __getitem__(self, grid):
+                grids.append(grid[0])
+                return kernel[grid]
+
+        with mock.patch.object(dsa_metadata, kernel_name, _GridSpy()):
+            for bounded in (False, True):
+                bufs = {k: v.clone().fill_(-7) for k, v in buffers.items()}
+                if bounded:
+                    launch(bufs)
+                else:
+                    with mock.patch.object(
+                        dsa_metadata, "_bounded_splits", lambda rows: 1 << 30
+                    ):
+                        launch(bufs)
+                outs.append(bufs)
+        # Equal grids would make the comparison vacuous.
+        self.assertEqual(len(grids), 2)
+        self.assertGreater(grids[0], grids[1])
         return outs
 
     def test_bounded_grid_writes_the_same_cells(self):
-        """The bounded grid (SGLANG_OPT_DSA_METADATA_BOUNDED_GRID) caps programs per row and
-        strides each over its row's live blocks: every output cell, stale tails included,
-        must equal the one-program-per-block grid's, in decode and draft extend. 64 rows of
-        a 65536-wide table give 128 programs per row over up to 512 blocks."""
+        """The bounded grid caps programs per row and strides each over its row's live
+        blocks: every output cell, stale tails included, must equal the
+        one-program-per-block grid's, in decode and draft extend. 64 rows of a 65536-wide
+        table give 128 programs per row over up to 512 blocks."""
         bs, width, page = 64, 65536, 64
         lens = [0, 1, 127, 128, 129, 4095, 4096, 65535, 65536, 30001, 513, 64]
         seq_lens_values = [
@@ -591,7 +612,7 @@ class TestDSAMetadataKernels(CustomTestCase):
             if wide:
                 buffers["page_table_1"] = torch.empty((bs, width), **i32)
 
-            def decode(b, *, bounded_grid):
+            def decode(b):
                 fused_dsa_decode_metadata(
                     seq_lens=seq_lens,
                     req_pool_indices=req_pool_indices,
@@ -601,11 +622,12 @@ class TestDSAMetadataKernels(CustomTestCase):
                     max_len=width,
                     dsa_index_topk=2048,
                     physical_page_size=page,
-                    bounded_grid=bounded_grid,
                     **{k: v for k, v in b.items() if k != "page_table_1"},
                 )
 
-            ref, out = self._bounded_vs_unbounded(decode, buffers)
+            ref, out = self._bounded_vs_unbounded(
+                decode, buffers, "_fused_dsa_decode_metadata_kernel"
+            )
             for k in ref:
                 _assert_equal(out[k], ref[k], f"decode {k} (wide={wide})")
 
@@ -624,7 +646,7 @@ class TestDSAMetadataKernels(CustomTestCase):
             if wide:
                 buffers["page_table_1"] = torch.empty((rows, width), **i32)
 
-            def draft_extend(b, *, bounded_grid):
+            def draft_extend(b):
                 fused_dsa_draft_extend_metadata(
                     seq_lens=seq_lens,
                     extend_seq_lens=extend_seq_lens,
@@ -639,11 +661,12 @@ class TestDSAMetadataKernels(CustomTestCase):
                     max_extend_len=next_n,
                     max_total_len=rows,
                     static_extend_len=True,
-                    bounded_grid=bounded_grid,
                     **{k: v for k, v in b.items() if k != "page_table_1"},
                 )
 
-            ref, out = self._bounded_vs_unbounded(draft_extend, buffers)
+            ref, out = self._bounded_vs_unbounded(
+                draft_extend, buffers, "_fused_dsa_draft_extend_metadata_kernel"
+            )
             for k in ref:
                 _assert_equal(out[k], ref[k], f"draft extend {k} (wide={wide})")
 
