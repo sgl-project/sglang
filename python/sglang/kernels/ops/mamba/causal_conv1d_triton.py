@@ -602,7 +602,7 @@ def _causal_conv1d_fn_triton(
     if output_split_tail:
         if output_split_size <= 0 or (dim - output_split_tail) % output_split_size:
             raise ValueError("output_split_size must divide dim - output_split_tail")
-        out = torch.empty(dim * cu_seqlen, dtype=x.dtype, device=x.device)
+        out = o_ptr = torch.empty(dim * cu_seqlen, dtype=x.dtype, device=x.device)
     elif output_split_size:
         if output_split_size < 0 or dim % output_split_size:
             raise ValueError("output_split_size must be positive and divide dim")
