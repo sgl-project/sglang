@@ -596,6 +596,8 @@ class StaticKVStorage:
         # ``rotation_base``: the first page's rotation phase under logical-page
         # KV sharding; only the page-interleaved pool frees by it.
         if sub_pool == _WINDOW:
+            # The prefix tree evicts window rows that a chunk still in flight may read.
+            self._wait_for_forward(ids)
             self._allocator.free_swa_segment(ids, start_pos=0)
         elif rotation_base is not None and isinstance(
             self._allocator, PageInterleavePoolAllocator

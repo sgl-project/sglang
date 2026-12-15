@@ -145,6 +145,20 @@ class TestStaticKVFreeFence(unittest.TestCase):
         self.assertTrue(torch.equal(window_ids, incoming + 500))
         self.assertTrue(torch.equal(events[2][1], kept))
 
+    def test_bound_fence_orders_the_tree_window_eviction_after_the_forward(self):
+        """Window rows the prefix tree evicts (SWA eviction under pool pressure) may
+        still be read by a chunk in flight: their free waits for the forward."""
+        events = []
+        storage = _static_storage(events)
+        forward_stream = object()
+        storage.bind_free_fence(forward_stream)
+        rows = torch.arange(128, 192)
+        with _current_stream_recording(events):
+            storage.free_units("swa", rows)
+        self.assertEqual([event[0] for event in events], ["wait", "free"])
+        self.assertIs(events[0][1], forward_stream)
+        self.assertTrue(torch.equal(events[1][1], rows))
+
     def test_pool_without_a_window_pool_binds_no_fence(self):
         """A FULL-only pool keeps main's path: its frees rewrite no row mapping the
         launched forward reads, so binding the fence does not make them wait."""
