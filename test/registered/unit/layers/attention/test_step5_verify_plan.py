@@ -1,15 +1,14 @@
 import unittest
-from types import SimpleNamespace
 
 import torch
 
 from sglang.kernels.ops.attention.step5_dsa_indexer import STEP5_PAGE_SIZE
 from sglang.srt.configs.step5 import step5_verify_tokens
 from sglang.srt.layers.attention.step5_backend import (
-    Step5AttnBackend,
     Step5CompressionPlan,
+    step5_last_query_position,
+    step5_score_capacity,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -72,45 +71,31 @@ class TestStep5VerifyPlan(CustomTestCase):
         self.assertTrue(torch.equal(query_positions, prefill_positions))
 
 
-def _backend(*, context_len: int, row_width: int, verify_tokens: int):
-    backend = Step5AttnBackend.__new__(Step5AttnBackend)
-    backend.context_len = context_len
-    backend.region_size = REGION
-    backend.verify_tokens = verify_tokens
-    backend.req_to_token_pool = SimpleNamespace(
-        req_to_token=torch.zeros(2, row_width, dtype=torch.int32)
-    )
-    return backend
-
-
-def _batch(mode: ForwardMode, *, seq_len=None, host_bound=None):
-    return SimpleNamespace(
-        forward_mode=mode,
-        seq_lens_cpu=None if seq_len is None else torch.tensor([7, seq_len]),
-        max_seq_len_host=host_bound,
-    )
-
-
 class TestStep5ScoreWidth(CustomTestCase):
     def test_verify_window_scores_every_completed_region(self):
-        backend = _backend(context_len=8192, row_width=8199, verify_tokens=4)
-        verify = _batch(ForwardMode.TARGET_VERIFY, seq_len=4101)
-        self.assertEqual(backend._last_query_position(verify, 4), 4104)
-        decode = _batch(ForwardMode.DECODE, seq_len=4105)
-        self.assertEqual(backend._last_query_position(decode, 1), 4104)
+        common = dict(max_seq_len_host=None, position_limit=8199)
+        verify = step5_last_query_position(
+            max_seq_len=4101, is_verify=True, width=4, **common
+        )
+        self.assertEqual(verify, 4104)
+        self.assertEqual(verify // REGION, 513)
+        decode = step5_last_query_position(
+            max_seq_len=4105, is_verify=False, width=1, **common
+        )
+        self.assertEqual(decode, 4104)
 
     def test_host_bound_covers_one_forward_in_flight(self):
-        backend = _backend(context_len=8192, row_width=8199, verify_tokens=4)
-        verify = _batch(ForwardMode.TARGET_VERIFY, host_bound=4105)
-        self.assertEqual(backend._last_query_position(verify, 4), 4108)
-        self.assertIsNone(
-            backend._last_query_position(_batch(ForwardMode.TARGET_VERIFY), 4)
+        common = dict(max_seq_len=None, is_verify=True, width=4, position_limit=8199)
+        self.assertEqual(
+            step5_last_query_position(max_seq_len_host=4105, **common), 4108
         )
+        self.assertIsNone(step5_last_query_position(max_seq_len_host=None, **common))
 
     def test_graph_score_width_fits_the_request_row(self):
-        backend = _backend(context_len=8128, row_width=8199, verify_tokens=4)
-        self.assertEqual(backend._score_capacity(4), 8199 // REGION)
-        self.assertEqual(backend._score_capacity(1), (8128 - 1) // REGION)
+        self.assertEqual(
+            step5_score_capacity(position_limit=8199, region_size=REGION),
+            8199 // REGION,
+        )
 
     def test_draft_width_without_speculation_is_one(self):
         self.assertEqual(

@@ -336,6 +336,27 @@ class Step5IndexerMetadata(msgspec.Struct, frozen=True, kw_only=True):
     selection_workspace: Step5SelectionWorkspace
 
 
+def step5_last_query_position(
+    *,
+    max_seq_len: int | None,
+    max_seq_len_host: int | None,
+    is_verify: bool,
+    width: int,
+    position_limit: int,
+) -> int | None:
+    if max_seq_len is not None:
+        end = max_seq_len + width if is_verify else max_seq_len
+    elif max_seq_len_host is not None:
+        end = max_seq_len_host + width
+    else:
+        return None
+    return min(end, position_limit) - 1
+
+
+def step5_score_capacity(*, position_limit: int, region_size: int) -> int:
+    return max(1, (position_limit - 1) // region_size)
+
+
 def wrap_step5_attention_backend(runner, full_attn_backend: AttentionBackend):
     """Compose target sparse attention with the configured public SWA backend."""
     if runner.is_draft_worker:
@@ -619,18 +640,18 @@ class Step5AttnBackend(AttentionBackend):
         return self.req_to_token_pool.req_to_token.shape[1]
 
     def _last_query_position(self, fb: ForwardBatch, width: int) -> int | None:
-        if fb.seq_lens_cpu is not None:
-            end = int(fb.seq_lens_cpu.max())
-            if fb.forward_mode.is_target_verify():
-                end += width
-        elif fb.max_seq_len_host is not None:
-            end = fb.max_seq_len_host + width
-        else:
-            return None
-        return min(end, self._position_limit(width)) - 1
+        return step5_last_query_position(
+            max_seq_len=None if fb.seq_lens_cpu is None else int(fb.seq_lens_cpu.max()),
+            max_seq_len_host=fb.max_seq_len_host,
+            is_verify=fb.forward_mode.is_target_verify(),
+            width=width,
+            position_limit=self._position_limit(width),
+        )
 
     def _score_capacity(self, width: int) -> int:
-        return max(1, (self._position_limit(width) - 1) // self.region_size)
+        return step5_score_capacity(
+            position_limit=self._position_limit(width), region_size=self.region_size
+        )
 
     def _build_decode_metadata(
         self,

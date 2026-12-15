@@ -8,22 +8,19 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
-    MultiLayerEagleDraftWorker,
+    draft_step_capture_mode,
 )
-
-
-def _worker(*, chain: bool, steps: int) -> MultiLayerEagleDraftWorker:
-    worker = object.__new__(MultiLayerEagleDraftWorker)
-    worker.chain_mtp_hidden_states = chain
-    worker.speculative_num_steps = steps
-    return worker
 
 
 class TestMultiLayerEagleCaptureMode(CustomTestCase):
     def test_last_chain_depth_captures_nothing(self):
-        worker = _worker(chain=True, steps=3)
         modes = [
-            worker._draft_step_capture_mode(step, CaptureHiddenMode.FULL)
+            draft_step_capture_mode(
+                chain_mtp_hidden_states=True,
+                step=step,
+                num_steps=3,
+                mode=CaptureHiddenMode.FULL,
+            )
             for step in range(3)
         ]
         self.assertEqual(
@@ -32,9 +29,13 @@ class TestMultiLayerEagleCaptureMode(CustomTestCase):
         )
 
     def test_non_chain_depths_keep_their_mode(self):
-        worker = _worker(chain=False, steps=3)
         self.assertEqual(
-            worker._draft_step_capture_mode(2, CaptureHiddenMode.LAST),
+            draft_step_capture_mode(
+                chain_mtp_hidden_states=False,
+                step=2,
+                num_steps=3,
+                mode=CaptureHiddenMode.LAST,
+            ),
             CaptureHiddenMode.LAST,
         )
 

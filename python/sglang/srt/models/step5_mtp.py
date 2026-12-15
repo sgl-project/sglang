@@ -36,6 +36,55 @@ _MTP_OWN_WEIGHTS = {
 }
 
 
+def mtp_target_name(name: str, *, layer_id: int) -> tuple[str, str | int | None] | None:
+    layer_prefix = f"model.layers.{layer_id}."
+    if not name.startswith(layer_prefix):
+        return None
+    local = name.removeprefix(layer_prefix)
+    if local in _MTP_OWN_WEIGHTS:
+        return _MTP_OWN_WEIGHTS[local], None
+    for param, source, shard in _STACKED_PARAMS_MAPPING:
+        if f".{source}." in f".{local}":
+            return f"decoder.{local.replace(source, param)}", shard
+    return f"decoder.{local}", None
+
+
+def load_mtp_layer_weights(
+    params_dict: dict[str, nn.Parameter],
+    weights: Iterable[tuple[str, torch.Tensor]],
+    *,
+    layer_id: int,
+) -> dict[str, set]:
+    loaded_shards: dict[str, set] = {}
+    for name, weight in weights:
+        mapped = mtp_target_name(name, layer_id=layer_id)
+        if mapped is None:
+            continue
+        target, shard = mapped
+        if target not in params_dict:
+            raise ValueError(f"Unknown Step5 MTP weight: {name}")
+        param = params_dict[target]
+        if shard is None:
+            weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            weight_loader(param, weight)
+            loaded_shards.setdefault(target, set()).update(_required_shards(target))
+        else:
+            param.weight_loader(param, weight, shard)
+            loaded_shards.setdefault(target, set()).add(shard)
+    return loaded_shards
+
+
+def missing_mtp_weights(
+    params_dict: dict[str, nn.Parameter], loaded_shards: dict[str, set]
+) -> list[str]:
+    missing = []
+    for name in sorted(params_dict.keys() - {"embed_tokens.weight"}):
+        absent = _required_shards(name) - loaded_shards.get(name, set())
+        if absent:
+            missing.append(f"{name} {sorted(map(str, absent))}")
+    return missing
+
+
 class Step5MTP(nn.Module):
     mtp_layer_id_is_depth = True
     own_quant_config = staticmethod(keeps_no_quant_config)
@@ -149,44 +198,15 @@ class Step5MTP(nn.Module):
             hidden_states_before_norm=hidden_states_before_norm,
         )
 
-    def _target_name(self, name: str) -> tuple[str, str | int | None] | None:
-        layer_prefix = f"model.layers.{self.layer_id}."
-        if not name.startswith(layer_prefix):
-            return None
-        local = name.removeprefix(layer_prefix)
-        if local in _MTP_OWN_WEIGHTS:
-            return _MTP_OWN_WEIGHTS[local], None
-        for param, source, shard in _STACKED_PARAMS_MAPPING:
-            if f".{source}." in f".{local}":
-                return f"decoder.{local.replace(source, param)}", shard
-        return f"decoder.{local}", None
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params_dict = dict(self.named_parameters())
-        loaded_shards: dict[str, set] = {}
-        for name, weight in weights:
-            mapped = self._target_name(name)
-            if mapped is None:
-                continue
-            target, shard = mapped
-            if target not in params_dict:
-                raise ValueError(f"Unknown Step5 MTP weight: {name}")
-            param = params_dict[target]
-            if shard is None:
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, weight)
-                loaded_shards.setdefault(target, set()).update(_required_shards(target))
-            else:
-                param.weight_loader(param, weight, shard)
-                loaded_shards.setdefault(target, set()).add(shard)
+        loaded_shards = load_mtp_layer_weights(
+            params_dict, weights, layer_id=self.layer_id
+        )
         if not self._checkpoint_loaded:
-            missing = []
-            for name in params_dict.keys() - {"embed_tokens.weight"}:
-                absent = _required_shards(name) - loaded_shards.get(name, set())
-                if absent:
-                    missing.append(f"{name} {sorted(map(str, absent))}")
+            missing = missing_mtp_weights(params_dict, loaded_shards)
             if missing:
-                raise ValueError(f"Step5 MTP weights not loaded: {sorted(missing)}")
+                raise ValueError(f"Step5 MTP weights not loaded: {missing}")
         self.post_load_weights()
         return set(loaded_shards)
 

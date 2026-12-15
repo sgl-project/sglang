@@ -111,6 +111,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def draft_step_capture_mode(
+    *,
+    chain_mtp_hidden_states: bool,
+    step: int,
+    num_steps: int,
+    mode: CaptureHiddenMode,
+) -> CaptureHiddenMode:
+    if chain_mtp_hidden_states and step == num_steps - 1:
+        return CaptureHiddenMode.NULL
+    return mode
+
+
 class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
     last_draft_extend_staged: bool = False
 
@@ -579,9 +591,12 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
     def _draft_step_capture_mode(
         self, step: int, mode: CaptureHiddenMode
     ) -> CaptureHiddenMode:
-        if self.chain_mtp_hidden_states and step == self.speculative_num_steps - 1:
-            return CaptureHiddenMode.NULL
-        return mode
+        return draft_step_capture_mode(
+            chain_mtp_hidden_states=self.chain_mtp_hidden_states,
+            step=step,
+            num_steps=self.speculative_num_steps,
+            mode=mode,
+        )
 
     def _apply_deferred_mamba_init_to_draft_pools(self, forward_batch) -> None:
         if (
