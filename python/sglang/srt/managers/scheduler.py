@@ -1490,11 +1490,12 @@ class Scheduler(
             )
 
     def _s17_reload_switches(self, arm: int) -> None:
-        """Same-server A/B flip (l16_loopstat.on_flip): re-read the S17 switches."""
-        prepass = os.environ.get("SGLANG_S17_SPF_PREPASS", "0")
+        """Same-server A/B flip (l16_loopstat.on_flip): re-read the S17 switches, with the Rubin defaults."""
+        s17_spf_switches.cache_clear()
+        fill_ids, prepass = s17_spf_switches()
         self._s17_spf_prepass = prepass in ("1", "2")
         self._s17_spf_prepass_until_ready = prepass == "2"
-        self.policy._s17_fill_ids = os.environ.get("SGLANG_S17_SPF_FILL_IDS", "0") == "1"
+        self.policy._s17_fill_ids = fill_ids
         self.policy._s17_pre_short = prepass == "2"
         self.policy._s17_pre = None
 
