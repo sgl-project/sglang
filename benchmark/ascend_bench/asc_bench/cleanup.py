@@ -18,6 +18,7 @@ Sleep = Callable[[float], None]
 DEFAULT_BUDGET_MB = 500
 DEFAULT_TIMEOUT_S = 240
 DEFAULT_POLL_S = 5.0
+DEFAULT_GRACE_S = 30.0
 
 
 def wait_hbm_freed(
@@ -27,6 +28,7 @@ def wait_hbm_freed(
     budget_mb: int = DEFAULT_BUDGET_MB,
     timeout_s: int = DEFAULT_TIMEOUT_S,
     poll_s: float = DEFAULT_POLL_S,
+    grace_s: float = DEFAULT_GRACE_S,
     extra_kill: Callable[[], None] | None = None,
     log: Callable[[str], None] = lambda _msg: None,
     sleep: Sleep = time.sleep,
@@ -35,10 +37,14 @@ def wait_hbm_freed(
     """Wait until per-device HBM usage is back near the pre-run baseline.
 
     Returns True when freed (or when no probe exists — degraded mode waits
-    a short grace period and trusts the process-group kill).  On timeout,
-    ``extra_kill`` is invoked once (straggler sweep by PID) and polling
-    continues until the deadline; returning False means the node is still
-    dirty and the caller must flag the cell.
+    a short grace period and trusts the process-group kill).
+
+    ``extra_kill`` (straggler sweep) is only invoked once the usage has been
+    above budget for ``grace_s`` — right after SIGTERM/SIGKILL the driver is
+    still reclaiming memory, and an immediate sweep would fire on a healthy
+    node.  It runs at most once; polling continues until the deadline.
+    Returning False means the node is still dirty and the caller must flag
+    the cell.
     """
     if probe is None:
         log("hbm probe unavailable; degraded mode — fixed grace wait")
@@ -46,7 +52,9 @@ def wait_hbm_freed(
         return True
 
     baseline = baseline or {}
-    deadline = monotonic() + timeout_s
+    start = monotonic()
+    deadline = start + timeout_s
+    escalate_at = min(deadline, start + max(0.0, grace_s))
     killed_stragglers = False
     while monotonic() < deadline:
         usage = probe()
@@ -59,7 +67,11 @@ def wait_hbm_freed(
             if not dirty:
                 return True
             log(f"hbm still above baseline: {dirty}")
-        if not killed_stragglers and extra_kill is not None:
+        if (
+            not killed_stragglers
+            and extra_kill is not None
+            and monotonic() >= escalate_at
+        ):
             log("invoking straggler kill and re-probing")
             extra_kill()
             killed_stragglers = True
@@ -78,13 +90,34 @@ STRAGGLER_PATTERNS = (
 def kill_stragglers(
     patterns: Iterable[str] = STRAGGLER_PATTERNS,
     *,
+    session_id: int | None = None,
     run: Callable[..., Any] = subprocess.run,
     log: Callable[[str], None] = lambda _msg: None,
 ) -> None:
     """Best-effort SIGKILL sweep for engine processes that survived the
-    process-group kill (orphaned workers keep holding HBM).  Silently
-    no-ops where pkill is unavailable (e.g. Windows dev hosts).
+    process-group kill (orphaned workers keep holding HBM).
+
+    When ``session_id`` is given (the server was started in its own session,
+    so its sid equals its pid), only processes in that session are killed —
+    this avoids hitting unrelated SGLang jobs on a shared host.  If the
+    session-scoped kill is unavailable or has no effect, fall back to the
+    process-name patterns.  Silently no-ops where pkill is unavailable
+    (e.g. Windows dev hosts).
     """
+    if session_id is not None:
+        try:
+            proc = run(
+                ["pkill", "-9", "-s", str(session_id)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            proc = None
+        if proc is not None and proc.returncode == 0:
+            log(f"pkill -9 -s {session_id} killed straggler(s) in the server session")
+            return
+
     for pattern in patterns:
         try:
             proc = run(

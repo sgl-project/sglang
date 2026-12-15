@@ -109,9 +109,13 @@ def test_config_flags_exist_in_sglang_source():
             missing.append(f"runner bench flag {flag} not in bench_serving")
     if "sglang-oai" not in bench_text:
         missing.append("runner backend choice 'sglang-oai' not in bench_serving")
-    for flag in RUNNER_GSM8K_FLAGS:
-        if flag not in gsm_text:
-            missing.append(f"runner gsm8k flag {flag} not in gsm8k bench sources")
+    # sglang deleted benchmark/gsm8k in Sep 2026 (moved to sgl-eval). When the
+    # script is absent from the checkout there is nothing to scan; the gate
+    # still accepts a user-supplied script via ASCEND_BENCH_GSM8K_SCRIPT.
+    if GSM8K_SCRIPT.exists():
+        for flag in RUNNER_GSM8K_FLAGS:
+            if flag not in gsm_text:
+                missing.append(f"runner gsm8k flag {flag} not in gsm8k bench sources")
 
     assert not missing, "unknown flags:\n" + "\n".join(missing)
 

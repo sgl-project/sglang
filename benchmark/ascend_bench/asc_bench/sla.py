@@ -145,12 +145,17 @@ def evaluate(
         for row in rows.values()
         if row.sla_pass and not row.unrankable and row.accuracy_ok is not False
     ]
-    eligible.sort(
-        key=lambda row: (
-            -row.mean.get(RANK_METRIC, math.inf),
-            row.mean.get(TIEBREAK_METRIC, math.inf),
+    def _rank_key(row: Row) -> tuple[float, float]:
+        # Missing rank metric must sort last, not first: -inf would put it on
+        # top. A None value is treated the same as a missing key.
+        primary = row.mean.get(RANK_METRIC)
+        secondary = row.mean.get(TIEBREAK_METRIC)
+        return (
+            -primary if isinstance(primary, (int, float)) else math.inf,
+            secondary if isinstance(secondary, (int, float)) else math.inf,
         )
-    )
+
+    eligible.sort(key=_rank_key)
     for rank, row in enumerate(eligible, start=1):
         row.rank = rank
     return sorted(

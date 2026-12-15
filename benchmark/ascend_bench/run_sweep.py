@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 """Run a configuration-driven benchmark sweep for SGLang (Ascend NPU aware).
 
-Usage (from a sglang checkout, on the benchmark host):
+Usage (on the benchmark host):
 
-    python benchmark/ascend_bench/run_sweep.py \
-        --config benchmark/ascend_bench/configs/cookbook/qwen3-8b-bf16.yaml \
+    python run_sweep.py \
+        --config configs/cookbook/qwen3-8b-bf16.yaml \
         --workdir /mnt/ascend_bench_runs
 """
 

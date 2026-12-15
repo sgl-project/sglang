@@ -23,6 +23,7 @@ run:
   bench_timeout_s: 60
   hbm_timeout_s: 1
   hbm_poll_s: 0.1
+  hbm_kill_grace_s: 0
 """
 
 
@@ -187,3 +188,34 @@ def test_hbm_gate_invokes_straggler_kill(tmp_path):
     )
     assert runner.run_cell(cell) == "failed_hbm"
     assert kills == [1]
+
+
+def test_hbm_gate_passes_server_session_to_straggler_kill(tmp_path):
+    kills = []
+    calls = {"n": 0}
+
+    def probe():
+        calls["n"] += 1
+        return {0: 100} if calls["n"] == 1 else {0: 9000}
+
+    def killer(session_id=None):
+        kills.append(session_id)
+
+    runner, cell = make_runner(tmp_path, probe=probe, straggler_kill=killer)
+    assert runner.run_cell(cell) == "failed_hbm"
+    assert kills == [4321]  # server pid == its session id (start_new_session)
+
+
+def test_result_rows_keeps_latest_terminal_record_per_cell(tmp_path):
+    path = tmp_path / "manifest.jsonl"
+    records = [
+        {"cell_id": "c1", "status": "failed_bench"},
+        {"cell_id": "c2", "status": "done"},
+        {"cell_id": "c1", "status": "done"},
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    rows = Manifest.result_rows(path)
+    assert len(rows) == 2
+    by = {r["cell_id"]: r for r in rows}
+    assert by["c1"]["status"] == "done"
+    assert by["c2"]["status"] == "done"

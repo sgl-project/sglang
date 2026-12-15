@@ -2,8 +2,7 @@
 """Diff two benchmark run directories by cell_hash (regression check).
 
 Usage:
-    python benchmark/ascend_bench/compare.py RUN_A RUN_B \
-        --metrics output_throughput p99_ttft_ms
+    python compare.py RUN_A RUN_B --metrics output_throughput p99_ttft_ms
 """
 
 from __future__ import annotations

@@ -114,6 +114,7 @@ class RunSpec:
     hbm_budget_mb: int = 500
     hbm_timeout_s: int = 240
     hbm_poll_s: float = 5.0
+    hbm_kill_grace_s: float = 30.0
     python: str | None = None
     gsm8k: Gsm8kSpec | None = None
 
@@ -269,6 +270,7 @@ def _parse(raw: dict[str, Any], source: str | None) -> BenchConfig:
         hbm_budget_mb=int(run_raw.get("hbm_budget_mb", 500)),
         hbm_timeout_s=int(run_raw.get("hbm_timeout_s", 240)),
         hbm_poll_s=float(run_raw.get("hbm_poll_s", 5.0)),
+        hbm_kill_grace_s=float(run_raw.get("hbm_kill_grace_s", 30.0)),
         python=run_raw.get("python"),
         gsm8k=gsm8k,
     )
@@ -276,6 +278,8 @@ def _parse(raw: dict[str, Any], source: str | None) -> BenchConfig:
         errors.append("run.repeats must be >= 1")
     if run.hbm_poll_s <= 0:
         errors.append("run.hbm_poll_s must be > 0")
+    if run.hbm_kill_grace_s < 0:
+        errors.append("run.hbm_kill_grace_s must be >= 0")
     if "--max-concurrency" not in workload_axes and mult is not None:
         errors.append(
             "workload.num_prompts_mult requires --max-concurrency in workload.axes"

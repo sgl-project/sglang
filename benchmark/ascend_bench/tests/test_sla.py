@@ -87,3 +87,14 @@ def test_non_finite_metrics_are_skipped():
     row = rows["h"]
     assert row.mean["output_throughput"] == 150.0
     assert "request_rate" not in row.mean
+
+
+def test_row_missing_rank_metric_ranks_last():
+    sla = type("S", (), {"thresholds": {}, "cv_max": 0.15})()
+    no_metric = make_row("aaa", {"p99_ttft_ms": 100})
+    real = make_row("bbb", {"output_throughput": 50.0, "p99_ttft_ms": 100})
+    rows = {"aaa": no_metric, "bbb": real}
+    out = evaluate(rows, sla)
+    assert real.rank == 1
+    assert no_metric.rank == 2
+    assert [r.cell_hash for r in out] == ["bbb", "aaa"]

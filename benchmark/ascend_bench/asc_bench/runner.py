@@ -21,7 +21,28 @@ from asc_bench.sla import parse_last_metrics
 HEALTH_POLL_S = 2.0
 KILL_GRACE_S = 5.0
 DEFAULT_PORT = 30000
-GSM8K_SCRIPT = Path(__file__).resolve().parents[2] / "gsm8k" / "bench_sglang.py"
+def _gsm8k_script() -> Path:
+    """Locate bench_sglang.py.
+
+    Order: explicit override, then the sglang-checkout layout
+    (benchmark/gsm8k next to benchmark/ascend_bench), then the bundled-skill
+    layout (gsm8k next to the tooling directory). The accuracy gate is
+    advisory, so a missing script degrades to accuracy=None.
+    """
+    override = os.environ.get("ASCEND_BENCH_GSM8K_SCRIPT")
+    if override:
+        return Path(override)
+    here = Path(__file__).resolve()
+    for cand in (
+        here.parents[2] / "gsm8k" / "bench_sglang.py",
+        here.parents[1] / "gsm8k" / "bench_sglang.py",
+    ):
+        if cand.exists():
+            return cand
+    return here.parents[2] / "gsm8k" / "bench_sglang.py"
+
+
+GSM8K_SCRIPT = _gsm8k_script()
 
 # status enum: launching|healthy|benching|done|failed_launch|
 #              failed_health_timeout|failed_bench|failed_hbm|failed_unknown
@@ -147,10 +168,15 @@ class Manifest:
 
     @classmethod
     def result_rows(cls, path: Path) -> list[dict[str, Any]]:
-        """All terminal per-cell records (done or failed_*), in file order."""
+        """One terminal record per cell: the latest (``done`` or ``failed_*``).
+
+        A cell retried after a failure (``--retry-failed``) has several
+        terminal records in the manifest; rendering must count it once and
+        use its latest state, not list both the stale failure and the retry.
+        """
         if not path.exists():
             return []
-        rows: list[dict[str, Any]] = []
+        by_cell: dict[str, dict[str, Any]] = {}
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 try:
@@ -158,9 +184,10 @@ class Manifest:
                 except json.JSONDecodeError:
                     continue
                 status = record.get("status")
-                if status == "done" or status in FAILURE_STATUSES:
-                    rows.append(record)
-        return rows
+                cell_id = record.get("cell_id")
+                if cell_id and (status == "done" or status in FAILURE_STATUSES):
+                    by_cell[cell_id] = record
+        return list(by_cell.values())
 
 
 def stderr_tail(path: Path, lines: int = 40) -> str | None:
@@ -284,7 +311,19 @@ class Runner:
         cell: Cell,
         baseline: dict[int, int] | None,
         durations: dict[str, float],
+        server_pid: int | None = None,
     ) -> bool:
+        extra_kill = None
+        if self.straggler_kill is not None:
+
+            def extra_kill() -> None:  # noqa: ANN202 - local closure
+                # Scope to the server's session when the hook supports it;
+                # fall back to a zero-arg hook (tests, custom callers).
+                try:
+                    self.straggler_kill(session_id=server_pid)  # type: ignore[call-arg]
+                except TypeError:
+                    self.straggler_kill()  # type: ignore[call-arg]
+
         started = time.monotonic()
         freed = wait_hbm_freed(
             self.hbm_probe,
@@ -292,7 +331,8 @@ class Runner:
             budget_mb=self.cfg.run.hbm_budget_mb,
             timeout_s=self.cfg.run.hbm_timeout_s,
             poll_s=self.cfg.run.hbm_poll_s,
-            extra_kill=self.straggler_kill,
+            grace_s=self.cfg.run.hbm_kill_grace_s,
+            extra_kill=extra_kill,
             log=lambda msg: self.log(f"[{cell.cell_id}] {msg}"),
         )
         durations["hbm_gate_s"] = round(time.monotonic() - started, 1)
@@ -327,7 +367,7 @@ class Runner:
     ) -> str:
         """Kill the server, run the HBM gate, and record the terminal state."""
         self._kill_tree(server)
-        freed = self._hbm_check(cell, baseline, durations)
+        freed = self._hbm_check(cell, baseline, durations, server_pid=server.pid)
         if status == "done" and not freed:
             status = "failed_hbm"
             extra["detail"] = "HBM not freed after kill; node may be dirty"

@@ -30,12 +30,14 @@ def _run(cmd: list[str], timeout: float = 30.0) -> str | None:
 
 
 def parse_hbm_used_mb(text: str) -> dict[int, int] | None:
-    """Parse ``npu-smi info`` output into ``{device_index: used_mb}``.
+    """Parse ``npu-smi info`` output into ``{device: used_mb}``.
 
-    Only chip rows (identified by their bus id) are considered; the memory
-    cell reads ``<aicore%> <used> / <total>``.  A real ``npu-smi info``
-    sample from the target host should replace
-    ``tests/fixtures/npu_smi_sample.txt`` and pin this parser.
+    ``device`` is the chip row's ``Phy-ID`` (unique across cards) when
+    present, falling back to the per-card ``Chip`` column.  Only chip rows
+    (identified by their bus id) are considered; the memory cell reads
+    ``<aicore%> <used> / <total>``.  A real ``npu-smi info`` sample from the
+    target host should replace ``tests/fixtures/npu_smi_sample.txt`` and pin
+    this parser.
     """
     used: dict[int, int] = {}
     for line in text.splitlines():
@@ -45,8 +47,14 @@ def parse_hbm_used_mb(text: str) -> dict[int, int] | None:
         if not any(_BUS_ID_RE.match(cell) for cell in cells):
             continue
         first = cells[1].split() if len(cells) > 1 else []
-        device = int(first[0]) if first and first[0].isdigit() else None
-        if device is None:
+        # The first column is the per-card `Chip` number (0/1) and repeats on
+        # every card; the second is `Phy-ID`, unique across the host. Keying
+        # by Chip would collapse multi-card hosts onto two keys.
+        if len(first) > 1 and first[1].isdigit():
+            device = int(first[1])
+        elif first and first[0].isdigit():
+            device = int(first[0])
+        else:
             continue
         for cell in cells:
             match = _MEM_TAIL_RE.search(cell)

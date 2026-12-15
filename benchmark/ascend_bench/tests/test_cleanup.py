@@ -42,6 +42,7 @@ def test_extra_kill_runs_once_then_success():
         budget_mb=100,
         timeout_s=100,
         poll_s=1,
+        grace_s=0,
         extra_kill=extra_kill,
         sleep=clock.sleep,
         monotonic=clock.monotonic,
@@ -63,6 +64,7 @@ def test_timeout_returns_false_when_still_dirty():
         budget_mb=100,
         timeout_s=10,
         poll_s=2,
+        grace_s=0,
         extra_kill=extra_kill,
         sleep=clock.sleep,
         monotonic=clock.monotonic,
@@ -104,3 +106,74 @@ def test_kill_stragglers_ignores_missing_pkill():
         raise FileNotFoundError("no pkill")
 
     kill_stragglers(run=fake_run)  # must not raise
+
+
+def test_extra_kill_waits_for_grace_period():
+    clock = Clock()
+    kills = []
+
+    def extra_kill():
+        kills.append(clock.now)
+
+    ok = wait_hbm_freed(
+        lambda: {0: 9000},
+        {0: 100},
+        budget_mb=100,
+        timeout_s=7,
+        poll_s=1,
+        grace_s=5,
+        extra_kill=extra_kill,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+    assert ok is False
+    assert kills == [5.0]  # escalated once, only after the grace window
+
+
+def test_grace_longer_than_timeout_never_escalates():
+    clock = Clock()
+    kills = []
+
+    ok = wait_hbm_freed(
+        lambda: {0: 9000},
+        {0: 100},
+        budget_mb=100,
+        timeout_s=3,
+        poll_s=1,
+        grace_s=60,
+        extra_kill=lambda: kills.append(1),
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+    assert ok is False
+    assert kills == []
+
+
+def test_kill_stragglers_scopes_to_session_when_given():
+    calls = []
+
+    class FakeResult:
+        returncode = 0
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return FakeResult()
+
+    kill_stragglers(session_id=4321, run=fake_run)
+    assert calls == [["pkill", "-9", "-s", "4321"]]
+
+
+def test_kill_stragglers_falls_back_to_patterns_if_session_kill_fails():
+    calls = []
+
+    class FakeResult:
+        def __init__(self, rc):
+            self.returncode = rc
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return FakeResult(1 if "-s" in cmd else 0)
+
+    kill_stragglers(session_id=4321, run=fake_run)
+    assert calls[0] == ["pkill", "-9", "-s", "4321"]
+    assert calls[1:] == [["pkill", "-9", "-f", p] for p in STRAGGLER_PATTERNS]
