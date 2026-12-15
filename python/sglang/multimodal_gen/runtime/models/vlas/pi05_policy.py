@@ -1576,6 +1576,9 @@ class Pi05PolicyModel(nn.Module):
         )
         if (
             graph_enabled
+            # RTC corrects each velocity before the Euler update. The full-loop
+            # graph only implements unguided integration.
+            and rtc_guidance is None
             and self.loop_graph_runner.enabled
             and split is None
             and not action_sp_enabled
