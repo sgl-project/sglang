@@ -9,6 +9,7 @@ Thresholds are read off ``self`` so a config can tune them as class attributes.
 
 import concurrent.futures
 import json
+import math
 import random
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +19,8 @@ from types import SimpleNamespace
 import numpy as np
 import requests
 
-from sglang.srt.utils.common import kill_process_tree
+from sglang.srt.utils import is_sail
+from sglang.srt.utils.process import kill_process_tree
 from sglang.test.kits.radix_cache_server_kit import run_radix_attention_test
 from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
@@ -259,6 +261,17 @@ class SpecLogprobKit:
     # noise of the fixture dtype: ~0.25 observed for bf16 (up to 0.36 on
     # some CI runners), ~8x smaller for fp16 (3 extra mantissa bits).
     logprob_match_delta = 0.5
+    # Top-k / probe-token entries below this logprob (p < 4.5e-5) are compared
+    # only for presence, not value: they carry no probability mass, and their
+    # decode-vs-prefill gap is larger than at the head of the distribution
+    # (e.g. -18.875 vs -19.5 for a top-5 entry on Qwen3-14B with torch 2.15,
+    # while the sampled tokens differ by < 0.08).
+    logprob_tail_floor = -10.0
+
+    def _assert_logprob_entry_close(self, decode_val, score_val):
+        if max(decode_val, score_val) < self.logprob_tail_floor:
+            return
+        self.assertAlmostEqual(decode_val, score_val, delta=self.logprob_match_delta)
 
     def test_logprob_start_len(self):
         logprob_start_len = 4
@@ -461,9 +474,7 @@ class SpecLogprobKit:
                     common_ids = set(dec_top.keys()) & set(scr_top.keys())
                     self.assertGreater(len(common_ids), 0)
                     for tid in common_ids:
-                        self.assertAlmostEqual(
-                            dec_top[tid], scr_top[tid], delta=self.logprob_match_delta
-                        )
+                        self._assert_logprob_entry_close(dec_top[tid], scr_top[tid])
 
                 self.assertEqual(len(decode_tid_logprobs), len(score_tid_logprobs))
                 for pos in range(len(decode_tid_logprobs)):
@@ -471,9 +482,7 @@ class SpecLogprobKit:
                     scr_tid = {t[1]: t[0] for t in score_tid_logprobs[pos]}
                     self.assertEqual(set(dec_tid.keys()), set(scr_tid.keys()))
                     for tid in dec_tid:
-                        self.assertAlmostEqual(
-                            dec_tid[tid], scr_tid[tid], delta=self.logprob_match_delta
-                        )
+                        self._assert_logprob_entry_close(dec_tid[tid], scr_tid[tid])
 
     def test_token_ids_logprob_ragged(self):
         """Regression: ragged token_ids_logprob lists in one batch must not crash."""
@@ -535,8 +544,13 @@ class SpecPenaltyKit:
 class SpecFeatureKit:
     """Radix attention, constrained decoding, concurrent abort."""
 
+    radix_num_nodes = 400
+    radix_seed = None
+
     def test_radix_attention(self):
-        run_radix_attention_test(self.base_url)
+        run_radix_attention_test(
+            self.base_url, num_nodes=self.radix_num_nodes, seed=self.radix_seed
+        )
         self.assertIsNone(self.process.poll())
 
     def test_request_abort(self):
@@ -696,3 +710,66 @@ class SpecGrammarKit:
             f"got {len(output_logprobs)} logprobs vs {completion_tokens} completion tokens",
         )
         json.loads(out["text"])
+
+
+class SpecSamplingMaskKit:
+    """return_sampling_mask on a mixed greedy/sampling batch: one mask per output
+    token, each output token inside its mask, and greedy rows as singletons."""
+
+    def test_sampling_mask(self):
+        response = requests.post(
+            self.base_url + "/generate",
+            json={
+                "text": ["The capital of France is"] * 4,
+                "sampling_params": [
+                    {
+                        "temperature": 0.0,
+                        "top_k": 1,
+                        "max_new_tokens": 7,
+                        "ignore_eos": True,
+                    },
+                    {
+                        "temperature": 1.0,
+                        "top_k": 10,
+                        "top_p": 0.95,
+                        "max_new_tokens": 7,
+                        "ignore_eos": True,
+                    },
+                ]
+                * 2,
+                "return_sampling_mask": True,
+                "sampling_logprobs_mode": [
+                    "selected",
+                    "selected",
+                    "support",
+                    "support",
+                ],
+            },
+            # SAIL JIT uses sailify and mixed-architecture compilation, which takes
+            # longer; extend the request timeout on SAIL.
+            timeout=600 if is_sail() else 60,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        outputs = response.json()
+        self.assertEqual(len(outputs), 4)
+        for request_idx, output in enumerate(outputs):
+            output_ids = output["output_ids"]
+            meta_info = output["meta_info"]
+            masks = meta_info["output_token_sampling_mask"]
+            logprobs = meta_info["output_token_sampling_logprobs"]
+            self.assertEqual(len(output_ids), 7)
+            self.assertEqual(len(masks), len(output_ids))
+            self.assertEqual(len(logprobs), len(output_ids))
+            for output_id, mask, logprob in zip(output_ids, masks, logprobs):
+                self.assertIn(output_id, mask)
+                if request_idx >= 2:
+                    self.assertEqual(len(logprob), len(mask))
+                    self.assertTrue(all(math.isfinite(value) for value in logprob))
+                    self.assertAlmostEqual(
+                        sum(math.exp(value) for value in logprob), 1.0, places=5
+                    )
+                else:
+                    self.assertTrue(math.isfinite(logprob))
+                if request_idx % 2 == 0:
+                    self.assertEqual(mask, [output_id])
+                    self.assertEqual(logprob, [0.0] if request_idx >= 2 else 0.0)

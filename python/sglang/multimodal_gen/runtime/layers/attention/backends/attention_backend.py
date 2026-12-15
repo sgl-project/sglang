@@ -4,11 +4,8 @@
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/attention/backends/abstract.py
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
-
-if TYPE_CHECKING:
-    pass
+from dataclasses import dataclass
+from typing import Any, Generic, TypeVar
 
 import torch
 
@@ -40,11 +37,6 @@ def trailing_padding_used_len(
 class AttentionBackend(ABC):
     """Abstract class for attention backends."""
 
-    # For some attention backends, we allocate an output tensor before
-    # calling the custom op. When piecewise cudagraph is enabled, this
-    # makes sure the output tensor is allocated inside the cudagraph.
-    accept_output_buffer: bool = False
-
     @staticmethod
     @abstractmethod
     def get_enum() -> AttentionBackendEnum:
@@ -75,20 +67,6 @@ class AttentionBackend(ABC):
 
     @staticmethod
     @abstractmethod
-    def get_metadata_cls() -> type["AttentionMetadata"]:
-        raise NotImplementedError
-
-    # @staticmethod
-    # @abstractmethod
-    # def get_state_cls() -> Type["AttentionState"]:
-    #     raise NotImplementedError
-
-    # @classmethod
-    # def make_metadata(cls, *args, **kwargs) -> "AttentionMetadata":
-    #     return cls.get_metadata_cls()(*args, **kwargs)
-
-    @staticmethod
-    @abstractmethod
     def get_builder_cls() -> type["AttentionMetadataBuilder"]:
         return None
 
@@ -100,34 +78,12 @@ class AttentionMetadata:
     # Current step of diffusion process
     current_timestep: int
 
-    def asdict_zerocopy(self, skip_fields: set[str] | None = None) -> dict[str, Any]:
-        """Similar to dataclasses.asdict, but avoids deepcopying."""
-        if skip_fields is None:
-            skip_fields = set()
-        # Note that if we add dataclasses as fields, they will need
-        # similar handling.
-        return {
-            field.name: getattr(self, field.name)
-            for field in fields(self)
-            if field.name not in skip_fields
-        }
-
 
 T = TypeVar("T", bound=AttentionMetadata)
 
 
 class AttentionMetadataBuilder(ABC, Generic[T]):
     """Abstract class for attention metadata builders."""
-
-    @abstractmethod
-    def __init__(self) -> None:
-        """Create the builder, remember some configuration and parameters."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def prepare(self) -> None:
-        """Prepare for one batch."""
-        raise NotImplementedError
 
     @abstractmethod
     def build(
@@ -138,20 +94,44 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         raise NotImplementedError
 
 
-class AttentionLayer(Protocol):
-    _k_scale: torch.Tensor
-    _v_scale: torch.Tensor
-    _k_scale_float: float
-    _v_scale_float: float
+class UlyssesQKVFormat(ABC):
+    """The format an attention consumer takes its Ulysses-exchanged Q/K/V in.
 
-    def forward(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: AttentionMetadata,
-    ) -> torch.Tensor: ...
+    A quantized kernel converts Q/K/V to its own operands right after the input
+    all-to-all. When that conversion can run on each rank's sequence shard and
+    give the same bytes, the exchange can carry the converted operands instead
+    of BF16. Contract: ``attend`` over the exchanged ``encode`` records returns
+    the bytes the impl's ``forward`` returns on the BF16 exchange. An
+    ``encode`` that needs statistics of the whole sequence (a max, which any
+    reduction order gives exactly) reduces them over ``group`` itself.
+    """
+
+    # bytes of one (token, head) record
+    record_bytes: int
+
+    @abstractmethod
+    def encode(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        """Write the [B, S_local, H, D] shards into ``out``.
+
+        ``out`` is uint8 [world, B * S_local, H / world, record_bytes]: block p
+        holds the heads rank p attends over.
+        """
+
+    @abstractmethod
+    def attend(self, received: torch.Tensor) -> torch.Tensor:
+        """Attend over uint8 [B, S, H / world, record_bytes] received records.
+
+        Returns the [B, S, H / world, D] output ``forward`` would return.
+        """
+
+    def exchange_output(self, output: torch.Tensor) -> torch.Tensor | None:
+        """Return ``attend``'s output to the sequence shards, [B, S / world, H, D].
+
+        None takes the BF16 output all-to-all.
+        """
+        return None
 
 
 class AttentionImpl(ABC, Generic[T]):
@@ -206,6 +186,33 @@ class AttentionImpl(ABC, Generic[T]):
         attn_metadata: T,
     ) -> torch.Tensor:
         raise NotImplementedError
+
+    def forward_into(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor | None,
+        attn_metadata: T,
+    ) -> bool:
+        """Write what ``forward`` returns into ``out`` (any token stride), or with
+        ``out=None`` only answer; False, having written nothing, when this
+        backend cannot serve these inputs that way."""
+        return False
+
+    def ulysses_qkv_format(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        group,
+    ) -> UlyssesQKVFormat | None:
+        """The format to exchange these [B, S_local, H, D] shards in, or None for BF16.
+
+        Called on every rank with rank-consistent shapes; the answer must agree
+        across ``group``, since a format's ``encode`` may enter collectives.
+        """
+        return None
 
     def forward_varlen(
         self,

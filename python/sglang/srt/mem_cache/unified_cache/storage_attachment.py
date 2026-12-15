@@ -14,9 +14,11 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Optional
 
+from sglang.srt.mem_cache.buffer_mode.pipeline import validate_buffer_only_stack
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
+from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_STORAGE,
     StorageMetricsCollector,
@@ -27,6 +29,12 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
+
+
+def _publishes_kv_events(controller) -> bool:
+    backend = controller.storage_backend
+    return backend is not None and backend.publishes_kv_events
+
 
 # Kept in sync with the server-args choices; validated here so an admin request
 # carrying a bad policy is rejected before it can touch the controller.
@@ -64,6 +72,19 @@ class StorageAttachment:
         )
         if invalid is not None:
             return False, invalid
+        if (
+            hicache_write_policy == "write_back"
+            and cache.host_memory_mode == "buffer_only"
+        ):
+            # Startup resolves write_back to write_through in buffer_only mode:
+            # there is no host tier to write back to, so an eviction would only
+            # queue a backup it then drops.
+            return (
+                False,
+                "hicache_write_policy write_back is not supported with "
+                "--hicache-host-memory-mode buffer_only: host memory is only a "
+                "staging buffer. Use write_through.",
+            )
 
         controller = cache.cache_controller
         if controller is None:
@@ -71,6 +92,23 @@ class StorageAttachment:
                 False,
                 "HiCache is not initialized (no cache controller); "
                 "launch with --enable-hierarchical-cache to attach a backend.",
+            )
+
+        # Write-back can retain auxiliary host rows without FULL, or backed
+        # descendants below an unbacked FULL ancestor. Those states are invalid
+        # for write-through insertion and eviction. Check before changing any
+        # policy, including on the same-backend update and re-attach paths.
+        if (
+            cache.is_write_back
+            and cache.host_memory_mode != "buffer_only"
+            and hicache_write_policy in ("write_through", "write_through_selective")
+            and not cache.tree_core.is_write_through_compatible()
+        ):
+            return (
+                False,
+                "Cannot switch HiCache from write_back to write_through while "
+                "the cache has host data without its FULL prefix. "
+                "Flush the cache before changing the write policy.",
             )
 
         if cache.enable_storage:
@@ -89,10 +127,6 @@ class StorageAttachment:
                 "HiCache storage backend already enabled with same backend; "
                 "policies updated.",
             )
-
-        # Apply policies before the controller attach, so the storage threads
-        # observe the new values as soon as they start.
-        self._apply_policies(hicache_storage_prefetch_policy, hicache_write_policy)
 
         logger.info(f"Attaching HiCache storage backend: {storage_backend}")
         try:
@@ -113,7 +147,25 @@ class StorageAttachment:
                 f"'{storage_backend_extra_config_json}': {e}",
             )
 
+        original_policies = (
+            cache.prefetch_stop_policy,
+            controller.write_policy,
+            cache.write_through_threshold,
+            cache.is_write_back,
+        )
         try:
+            if cache.host_memory_mode == "buffer_only":
+                validate_buffer_only_stack(
+                    sidecar_pool_specs=cache.sidecar_pool_specs,
+                    host_pool_group=cache.host_pool_group,
+                    swa_component=cache.component_of(TREE_WINDOW),
+                    further_window_components=tuple(
+                        cache.components[ct] for ct in cache.window_slots()[1:]
+                    ),
+                    storage_prefetch_threshold=prefetch_threshold,
+                )
+            # New workers must see the requested policy from their first operation.
+            self._apply_policies(hicache_storage_prefetch_policy, hicache_write_policy)
             controller.attach_storage_backend(
                 storage_backend=storage_backend,
                 prefetch_threshold=prefetch_threshold,
@@ -122,10 +174,39 @@ class StorageAttachment:
                 host_pools=controller.mem_pool_host.entries,
             )
         except Exception as e:
+            (
+                cache.prefetch_stop_policy,
+                controller.write_policy,
+                cache.write_through_threshold,
+                cache.is_write_back,
+            ) = original_policies
             logger.exception(
                 f"Failed to attach storage backend '{storage_backend}': {e}"
             )
             return False, f"Failed to attach storage backend '{storage_backend}': {e}"
+
+        if _publishes_kv_events(controller):
+            # The KV event topic and router sources are fixed at scheduler start;
+            # a failed rollback leaves it attached but silent (no launch-time reducer).
+            (
+                cache.prefetch_stop_policy,
+                controller.write_policy,
+                cache.write_through_threshold,
+                cache.is_write_back,
+            ) = original_policies
+            rejected = (
+                f"Storage backend '{storage_backend}' publishes KV events and "
+                "must be configured when launching the worker"
+            )
+            try:
+                controller.detach_storage_backend()
+            except Exception as e:
+                logger.exception("Failed to detach a rejected storage backend.")
+                return False, (
+                    f"{rejected}; detaching it failed ({e}), so it is still "
+                    "attached. Retry the detach."
+                )
+            return False, f"{rejected}."
 
         self.apply_runtime_config(
             storage_backend=storage_backend,
@@ -137,10 +218,16 @@ class StorageAttachment:
             enable_storage_metrics=cache._enable_metrics_flag,
             extra_metric_labels=cache.extra_metric_labels,
         )
+        # Presence beliefs describe the previous backend; a retained positive
+        # would skip that page's backup to the new one forever.
+        cache.storage_existence_cache.clear()
         return True, "Attached HiCache storage backend successfully."
 
-    def detach(self) -> tuple[bool, str]:
+    def detach(self, *, shutdown: bool = False) -> tuple[bool, str]:
         """Disable the storage backend at runtime.
+
+        A backend that publishes KV events is detached only at ``shutdown``:
+        its residency stream lives as long as the worker.
 
         The caller must ensure there are no running or queued requests. Ordering
         matters and is the reason this is not just ``controller.detach()``:
@@ -158,6 +245,11 @@ class StorageAttachment:
         controller = cache.cache_controller
         if controller is None:
             return False, "HiCache storage backend is not initialized."
+        if not shutdown and cache.storage_kv_events_enabled:
+            return False, (
+                "The storage backend publishes KV events for the worker's "
+                "lifetime; restart the worker to change or detach it."
+            )
 
         try:
             cache.drain_storage_control_queues_local()
@@ -190,7 +282,7 @@ class StorageAttachment:
         """
         try:
             if self._cache.enable_storage:
-                self.detach()
+                self.detach(shutdown=True)
         except Exception:
             logger.exception("Failed to detach storage backend on process shutdown.")
 
@@ -238,7 +330,12 @@ class StorageAttachment:
                 )
 
         cache.enable_storage = enable_storage
-        cache.prefetch_threshold = prefetch_threshold
+        # Sharded storage needs a full page to choose and allocate its owner.
+        cache.prefetch_threshold = (
+            max(prefetch_threshold, cache.page_size)
+            if enable_storage and cache._uses_sharded_storage()
+            else prefetch_threshold
+        )
         cache.prefetch_timeout_base = prefetch_timeout_base
         cache.prefetch_timeout_per_page = (
             cache.page_size / 1024 * prefetch_timeout_per_ki_token
@@ -265,13 +362,14 @@ class StorageAttachment:
         """
         cache = self._cache
         controller = cache.cache_controller
+        config = controller.storage_config
         attn_cp_rank, attn_cp_size = controller.get_attn_cp_rank_and_size()
         labels = {
             "storage_backend": storage_backend,
-            "tp_rank": controller.tp_rank,
-            "dp_rank": controller.dp_rank,
-            "pp_rank": controller.pp_rank,
-            "pp_size": controller.pp_size,
+            "tp_rank": config.tp_rank,
+            "dp_rank": config.dp_rank,
+            "pp_rank": config.pp_rank,
+            "pp_size": config.pp_size,
             "attn_cp_rank": attn_cp_rank,
             "attn_cp_size": attn_cp_size,
         }
@@ -350,7 +448,7 @@ class StorageAttachment:
         and `ongoing_backup` are already empty, so this normally finds nothing. It
         earns its keep on the atexit path, which has no such guard.
 
-        Two deliberate departures from `release_aborted_request`, which does the
+        Two deliberate departures from `_abandon_attempt`, which does the
         same bookkeeping while the storage threads are still running:
 
         * no cross-rank barrier -- at process exit the other ranks may already be
@@ -373,25 +471,13 @@ class StorageAttachment:
                     cache.revoke_pending_prefetch(handle)
                     continue
                 completed_tokens, _ = controller.terminate_prefetch(info.operation)
-                del cache.ongoing_prefetch[handle]
-                if info.anchor_lock_params is not None:
-                    cache.dec_host_lock_ref(
-                        info.anchor_node_id, info.anchor_lock_params
-                    )
-                if cache.buffer_pipeline is not None:
-                    cache.buffer_pipeline.pop_prefix_ctx(handle)
-                    cache.buffer_pipeline.release_anchor_lock(handle)
-                controller.append_host_mem_release(
-                    host_indices=info.host_indices[:completed_tokens],
-                    extra_pools=[
-                        x for xfers in info.comp_xfers.values() for x in xfers
-                    ],
-                )
-                controller.prefetch_tokens_occupied = max(
-                    0,
-                    controller.prefetch_tokens_occupied
-                    - cache._prefetch_occupied_span(
-                        info.prefetch_key, info.host_indices
+                cache._retire_ongoing_prefetch(
+                    handle,
+                    info.host_indices[:completed_tokens],
+                    (
+                        [x for xfers in info.comp_xfers.values() for x in xfers]
+                        if info.operation.pool_transfers_done
+                        else None
                     ),
                 )
             except Exception:
@@ -404,8 +490,13 @@ class StorageAttachment:
                 cache.dec_host_lock_ref(node_id, lock_params)
             except Exception:
                 logger.exception("Failed to release host lock for backup op %s", ack_id)
+        cache._backup_requested_tokens.clear()
 
         for handle in list(cache._storage_prefetch_hit_remaining_by_reqid):
             cache.discard_storage_prefetch_accounting(handle)
         cache.prefetch_loaded_tokens_by_reqid.clear()
         cache.prefetch_loaded_storage_start_by_reqid.clear()
+        if cache._heals_storage_swa_gap:
+            cache._storage_swa_gap_end_by_reqid.clear()
+        cache.storage_prefetch_retries.clear()
+        cache._storage_prefetch_wait.clear()

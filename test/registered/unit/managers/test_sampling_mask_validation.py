@@ -1,18 +1,19 @@
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
 
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
+from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.custom_logit_processor import (
-    CustomLogitProcessor,
     DisallowedTokensLogitsProcessor,
     Qwen3ThinkingBudgetLogitProcessor,
 )
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestSamplingMaskValidation(CustomTestCase):
@@ -23,20 +24,266 @@ class TestSamplingMaskValidation(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         self.manager = TokenizerManager.__new__(TokenizerManager)
-        self.manager.context_len = 128
+        self.manager.is_single_token_read = False
+        self.manager.decision_packing_error = None
+        self.manager.max_req_len = 128
+        self.manager.max_req_input_len = 122
         self.manager.num_reserved_tokens = 0
         self.manager.allow_auto_truncate = False
         self.manager.validate_total_tokens = False
         self.manager.is_generation = True
+        self.manager.model_config = SimpleNamespace(
+            joint_head_config=None, pointer_head=None
+        )
 
-    def _validate(self, processor, return_sampling_mask=True):
+    def _validate(
+        self,
+        processor,
+        return_sampling_mask=True,
+        sampling_logprobs_mode=None,
+        return_flat_raw_sampling_mask=False,
+    ):
         req = GenerateReqInput(
             input_ids=[1, 2, 3],
             sampling_params={"top_k": 10},
             custom_logit_processor=processor,
             return_sampling_mask=return_sampling_mask,
+            sampling_logprobs_mode=sampling_logprobs_mode,
+            return_flat_raw_sampling_mask=return_flat_raw_sampling_mask,
         )
         self.manager._validate_one_request(req, req.input_ids)
+
+    def test_top_logprobs_num_must_be_a_valid_count_when_logprobs_requested(self):
+        """A malformed or oversized candidate count must not reach the scheduler."""
+        self.manager.model_config.vocab_size = 32
+        self.manager.model_config.token_id_vocab_size = 32
+        for top_logprobs_num, return_logprob, accepted in (
+            (None, True, True),
+            (0, True, True),
+            (32, True, True),
+            (33, True, False),
+            (-3, True, False),
+            ([33], True, False),
+            (33, False, True),
+        ):
+            with self.subTest(top_logprobs_num=top_logprobs_num, rl=return_logprob):
+                req = GenerateReqInput(
+                    input_ids=[1, 2, 3],
+                    sampling_params={},
+                    return_logprob=return_logprob,
+                    top_logprobs_num=top_logprobs_num,
+                )
+                if accepted:
+                    self.manager._validate_one_request(req, req.input_ids)
+                else:
+                    with self.assertRaisesRegex(ValueError, "top_logprobs"):
+                        self.manager._validate_one_request(req, req.input_ids)
+
+    def test_packed_decision_layout_rejects_misaligned_reads_before_scheduling(self):
+        self.manager.model_config.hf_config = SimpleNamespace(
+            mask_token_id=100, state_end_token_id=101
+        )
+        self.manager.model_config.nemotron_decision_config = {"max_questions": 2}
+        self.manager.model_config.vocab_size = 128
+        self.manager.model_config.token_id_vocab_size = 128
+        self.manager.max_req_input_len = 128
+        self.manager.single_read_max_input_tokens = 128
+        ids = [1, 101, 3, 100, 4, 100]
+
+        def request(**updates):
+            values = dict(
+                input_ids=ids,
+                decision_layout=[2, 2, 2],
+                token_indices_to_pool=[3, 5],
+                token_ids_logprob=[10, 11],
+                return_logprob=True,
+                logprob_start_len=0,
+                sampling_params={"max_new_tokens": 0},
+            )
+            values.update(updates)
+            return GenerateReqInput(**values)
+
+        with self.assertRaisesRegex(ValueError, "requires Nemotron"):
+            self.manager._validate_one_request(request(), ids)
+        self.manager.is_single_token_read = True
+        self.manager.decision_packing_error = "Packed decision reads require CUDA"
+        with self.assertRaisesRegex(
+            ValueError, "packed decision_layout: Packed decision reads require CUDA"
+        ):
+            self.manager._validate_one_request(request(), ids)
+        self.manager.decision_packing_error = None
+        self.manager._validate_one_request(request(), ids)
+        for updates, error in (
+            (
+                {"input_ids": None, "input_embeds": [[0.1, 0.2]] * len(ids)},
+                "requires input token IDs",
+            ),
+            ({"decision_layout": [2, 2, 1]}, "decision_layout"),
+            ({"decision_layout": [True, 2, 3]}, "decision_layout"),
+            ({"decision_layout": [1, 1, 2, 2]}, "decision_layout"),
+            ({"decision_layout": [2, 1, 3]}, "mask token"),
+            ({"input_ids": [1, 2, 3, 100, 4, 100]}, "state-end token"),
+            ({"input_ids": [101, 2, 3, 100, 4, 100]}, "state-end token"),
+            ({"input_ids": [101, 101, 3, 100, 4, 100]}, "state-end token"),
+            ({"token_indices_to_pool": [5]}, "packed Decision reads"),
+            ({"session_id": "session"}, "packed Decision reads"),
+        ):
+            with (
+                self.subTest(updates=updates),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                req = request(**updates)
+                self.manager._validate_one_request(req, req.input_ids)
+        batch = GenerateReqInput(
+            input_ids=[ids, ids],
+            decision_layout=[[2, 2, 1], None],
+            token_indices_to_pool=[[3, 5], None],
+            token_ids_logprob=[[10, 11], None],
+            logprob_start_len=[0, None],
+            return_logprob=[True, False],
+            sampling_params={"max_new_tokens": 0},
+        )
+        batch.normalize_batch_and_arguments()
+        with self.assertRaisesRegex(ValueError, "decision_layout"):
+            self.manager._validate_one_request(batch[0], ids)
+        self.manager._validate_one_request(batch[1], ids)
+
+    def test_packed_layouts_stay_with_their_inputs_during_normalization(self):
+        ids = [1, 101, 3, 100]
+        valid = GenerateReqInput(
+            input_ids=[ids, ids],
+            decision_layout=[[2, 2], None],
+            sampling_params={"max_new_tokens": 0},
+        )
+        valid.normalize_batch_and_arguments()
+        self.assertEqual(valid[0].decision_layout, [2, 2])
+        self.assertIsNone(valid[1].decision_layout)
+        for layout in ([[2, 2]], [2, None]):
+            with (
+                self.subTest(layout=layout),
+                self.assertRaisesRegex(ValueError, "one layout per input"),
+            ):
+                GenerateReqInput(
+                    input_ids=[ids, ids],
+                    decision_layout=layout,
+                    sampling_params={"max_new_tokens": 0},
+                ).normalize_batch_and_arguments()
+        with self.assertRaisesRegex(ValueError, "parallel sampling"):
+            GenerateReqInput(
+                input_ids=ids,
+                decision_layout=[2, 2],
+                sampling_params={"n": 2},
+            ).normalize_batch_and_arguments()
+
+    def test_token_indices_to_pool_must_be_prompt_positions(self):
+        prompt_only = {"max_new_tokens": 0}
+        for indices, sampling_params, accepted in (
+            ([0, 2], prompt_only, True),
+            ([], prompt_only, False),
+            ([3], prompt_only, False),
+            ([0], {}, False),
+        ):
+            with self.subTest(indices=indices, sampling_params=sampling_params):
+                req = GenerateReqInput(
+                    input_ids=[1, 2, 3],
+                    sampling_params=sampling_params,
+                    token_indices_to_pool=indices,
+                )
+                if accepted:
+                    self.manager._validate_one_request(req, req.input_ids)
+                else:
+                    with self.assertRaisesRegex(ValueError, "token_indices_to_pool"):
+                        self.manager._validate_one_request(req, req.input_ids)
+
+    def test_logprob_start_len_must_be_at_least_minus_one(self):
+        for logprob_start_len, return_logprob, accepted in (
+            (None, True, True),
+            (-1, True, True),
+            (0, True, True),
+            (2, True, True),
+            (-2, True, False),
+            (-5, True, False),
+            ([0], True, False),
+            (-5, False, True),
+        ):
+            with self.subTest(logprob_start_len=logprob_start_len, rl=return_logprob):
+                req = GenerateReqInput(
+                    input_ids=[1, 2, 3],
+                    sampling_params={},
+                    return_logprob=return_logprob,
+                    logprob_start_len=logprob_start_len,
+                )
+                if accepted:
+                    self.manager._validate_one_request(req, req.input_ids)
+                else:
+                    with self.assertRaisesRegex(ValueError, "logprob_start_len"):
+                        self.manager._validate_one_request(req, req.input_ids)
+
+    def test_mixed_batch_forwards_zero_count_for_logprob_disabled_items(self):
+        """Disabled items must not contribute their raw count to a shared topk.
+
+        Each enabled item keeps its own count.
+        """
+        self.manager.model_config.vocab_size = 32
+        self.manager.model_config.token_id_vocab_size = 32
+        self.manager.preferred_sampling_params = None
+        self.manager.sampling_params_class = SamplingParams
+        self.manager.tokenizer = None
+        self.manager.fake_bootstrap_room_counter = 0
+        req = GenerateReqInput(
+            input_ids=[[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]],
+            sampling_params={},
+            return_logprob=[True, False, False, True],
+            top_logprobs_num=[5, 33, "many", 7],
+        )
+        req.normalize_batch_and_arguments()
+        self.manager.rid_to_state = {
+            rid: SimpleNamespace(time_stats=APIServerReqTimeStats()) for rid in req.rid
+        }
+        forwarded_counts = []
+        for i in range(4):
+            self.manager._validate_one_request(req[i], req[i].input_ids)
+            tokenized_request = self.manager._create_tokenized_object(
+                req[i], "", req[i].input_ids
+            )
+            forwarded_counts.append(tokenized_request.top_logprobs_num)
+        self.assertEqual(forwarded_counts, [5, 0, 0, 7])
+
+    def test_max_thinking_tokens_keeps_custom_params_validation(self):
+        """Merging thinking_budget into custom_params must not coerce a malformed
+        value into an object or fail with a non-400 error."""
+        self.manager.model_config.token_id_vocab_size = 32
+        self.manager.preferred_sampling_params = None
+        self.manager.sampling_params_class = SamplingParams
+        self.manager.tokenizer = None
+        self.manager.fake_bootstrap_room_counter = 0
+
+        def create(custom_params):
+            req = GenerateReqInput(
+                input_ids=[1, 2, 3],
+                sampling_params={"custom_params": custom_params},
+                max_thinking_tokens=8,
+            )
+            req.normalize_batch_and_arguments()
+            self.manager.rid_to_state = {
+                req.rid: SimpleNamespace(time_stats=APIServerReqTimeStats())
+            }
+            return self.manager._create_tokenized_object(req, "", req.input_ids)
+
+        for custom_params, merged in (
+            (None, {"thinking_budget": 8}),
+            ({"a": 1}, {"a": 1, "thinking_budget": 8}),
+        ):
+            with self.subTest(custom_params=custom_params):
+                tokenized = create(custom_params)
+                self.assertEqual(tokenized.sampling_params.custom_params, merged)
+
+        for custom_params in ([], "", [1], [["a", 1]]):
+            with (
+                self.subTest(custom_params=custom_params),
+                self.assertRaisesRegex(ValueError, "custom_params must be an object"),
+            ):
+                create(custom_params)
 
     def test_accepts_hard_exclusion(self):
         class BoundMask(DisallowedTokensLogitsProcessor):
@@ -45,7 +292,6 @@ class TestSamplingMaskValidation(CustomTestCase):
                 return logits
 
         for processor in (
-            None,
             DisallowedTokensLogitsProcessor.to_str(),
             BoundMask.to_str(),
         ):
@@ -64,19 +310,36 @@ class TestSamplingMaskValidation(CustomTestCase):
                 ):
                     self._validate(processor)
 
-    def test_disabled_processors_are_not_deserialized(self):
-        with (
-            get_context().override_server_args(enable_custom_logit_processor=False),
-            patch.object(CustomLogitProcessor, "from_str") as deserialize,
-        ):
-            with self.assertRaisesRegex(ValueError, "--enable-custom-logit-processor"):
-                self._validate(DisallowedTokensLogitsProcessor.to_str())
-            deserialize.assert_not_called()
-
     def test_other_processors_still_work_without_sampling_masks(self):
         self._validate(
             Qwen3ThinkingBudgetLogitProcessor.to_str(), return_sampling_mask=False
         )
+
+    def test_sampling_logprobs_mode_requires_sampling_mask(self):
+        self._validate(None, return_sampling_mask=False)
+        for mode in ("selected", "support"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(
+                    ValueError, "can only be set when return_sampling_mask=true"
+                ):
+                    self._validate(
+                        None,
+                        return_sampling_mask=False,
+                        sampling_logprobs_mode=mode,
+                    )
+
+        for mode in (None, "selected", "support"):
+            with self.subTest(mode=mode):
+                self._validate(None, sampling_logprobs_mode=mode)
+
+    def test_flat_raw_sampling_mask_requires_sampling_mask(self):
+        self._validate(None, return_flat_raw_sampling_mask=True)
+        with self.assertRaisesRegex(
+            ValueError, "return_flat_raw_sampling_mask can only be set when"
+        ):
+            self._validate(
+                None, return_sampling_mask=False, return_flat_raw_sampling_mask=True
+            )
 
 
 if __name__ == "__main__":

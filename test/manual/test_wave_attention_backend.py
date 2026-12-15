@@ -1,26 +1,21 @@
-"""
-Usage:
-python3 -m unittest test_wave_attention_backend.TestWaveAttnBackend.test_mmlu
-"""
-
 import unittest
 from types import SimpleNamespace
 
 from sglang.srt.utils import kill_process_tree
-from sglang.test.run_eval import run_eval
+from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     is_in_ci,
     popen_launch_server,
-    run_bench_one_batch,
+    run_bench_model_batch,
 )
 
 
 class TestWaveAttnBackend(unittest.TestCase):
     def test_latency(self):
-        _, output_throughput, _ = run_bench_one_batch(
+        _, output_throughput, _ = run_bench_model_batch(
             DEFAULT_MODEL_NAME_FOR_TEST,
             [
                 "--attention-backend",
@@ -51,7 +46,7 @@ class TestWaveAttnBackend(unittest.TestCase):
                 num_threads=32,
             )
 
-            metrics = run_eval(args)
+            metrics = run_sgl_eval(args)
             self.assertGreaterEqual(metrics["score"], 0.65)
         finally:
             kill_process_tree(process.pid)

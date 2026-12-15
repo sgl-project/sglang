@@ -58,8 +58,8 @@ from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
     ComfyFp8Config,
     ComfyFullPrecisionFp8LinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_int8_config import (
-    KitchenInt8Config,
+from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
+    ConvRotInt8Config,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a4_config import (
     KitchenW4A4Config,
@@ -70,12 +70,16 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a8_conf
 from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
     NunchakuConfig,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+    ConvRotInt8ComfyKitchenLinearMethod,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8Config,
     Fp8LinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.kitchen_int8 import (
-    KitchenInt8LinearMethod,
+from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+    MixedPrecisionConfig,
+    PrecisionRule,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
@@ -84,12 +88,16 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     ModelOptFp8LinearMethod,
     _prepare_nvfp4_weight_bytes,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
+from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import (
+    ComfyMXFP8LinearMethod,
+    MXFP8Config,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders import transformer_loader
 from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
     TransformerLoader,
     _default_quantized_attention_backend,
     _resolve_checkpoint_load_device,
+    _validate_fsdp_quantization,
     _warn_if_expected_param_dtype_missing,
 )
 from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
@@ -141,6 +149,13 @@ from sglang.srt.layers.quantization.bitsandbytes import (
 from sglang.srt.layers.quantization.fp8 import Fp8Config as SRTFp8Config
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod as SRTFp8LinearMethod
 
+# convrot_int8 picks its kernel backend from the GPU; pin comfy_kitchen so these
+# cases do not depend on the runner.
+_CONVROT_JIT_AVAILABLE = (
+    "sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config."
+    "_jit_available"
+)
+
 
 class _FakeFluxTransformer:
     pass
@@ -166,38 +181,53 @@ def _make_quant_config(name: str, **attrs):
 
 class TestTransformerQuantHelpers(unittest.TestCase):
     def test_modelopt_fp8_packed_cutlass_preserves_checkpoint_shard_scales(self):
-        method = ModelOptFp8LinearMethod(
-            ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
-        )
-        method.cutlass_fp8_supported = True
-        layer = torch.nn.Module()
-        layer.logical_widths = [2, 2, 2]
-        weight = (
-            torch.arange(24, dtype=torch.float32).reshape(6, 4).to(torch.float8_e4m3fn)
-        )
-        layer.register_parameter(
-            "weight", torch.nn.Parameter(weight.clone(), requires_grad=False)
-        )
-        layer.register_parameter(
-            "weight_scale",
-            torch.nn.Parameter(
-                torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32),
-                requires_grad=False,
-            ),
-        )
-        layer.register_parameter(
-            "input_scale",
-            torch.nn.Parameter(torch.ones(3, dtype=torch.float32), requires_grad=False),
-        )
+        for fnuz in (False, True):
+            with (
+                self.subTest(fnuz=fnuz),
+                patch(
+                    "sglang.multimodal_gen.runtime.layers.quantization."
+                    "modelopt_quant.is_fp8_fnuz",
+                    return_value=fnuz,
+                ),
+            ):
+                method = ModelOptFp8LinearMethod(
+                    ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+                )
+                method.cutlass_fp8_supported = True
+                layer = torch.nn.Module()
+                layer.logical_widths = [2, 2, 2]
+                values = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+                values[0, 0] = -0.0
+                weight = values.to(torch.float8_e4m3fn)
+                scales = torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32)
+                layer.register_parameter(
+                    "weight", torch.nn.Parameter(weight.clone(), requires_grad=False)
+                )
+                layer.register_parameter(
+                    "weight_scale",
+                    torch.nn.Parameter(scales.clone(), requires_grad=False),
+                )
+                layer.register_parameter(
+                    "input_scale",
+                    torch.nn.Parameter(torch.ones(3), requires_grad=False),
+                )
 
-        method.process_weights_after_loading(layer)
+                method.process_weights_after_loading(layer)
 
-        torch.testing.assert_close(layer.weight, weight.t(), rtol=0, atol=0)
-        torch.testing.assert_close(
-            layer.weight_scale,
-            torch.tensor([[0.1], [0.1], [0.2], [0.2], [0.3], [0.3]]),
-        )
-        torch.testing.assert_close(layer.input_scale, torch.tensor(1.0))
+                factor = 2 if fnuz else 1
+                expected_dtype = torch.float8_e4m3fnuz if fnuz else torch.float8_e4m3fn
+                self.assertEqual(layer.weight.dtype, expected_dtype)
+                expected_scales = scales.repeat_interleave(2).view(-1, 1)
+                torch.testing.assert_close(layer.weight_scale, expected_scales * factor)
+                torch.testing.assert_close(
+                    layer.input_scale, torch.tensor(float(factor))
+                )
+                torch.testing.assert_close(
+                    layer.weight.t().float() * layer.weight_scale,
+                    weight.float() * expected_scales,
+                    atol=0,
+                    rtol=0,
+                )
 
     def test_modelopt_fp8_packed_cutlass_requantizes_incomplete_shard_scales(self):
         method = ModelOptFp8LinearMethod(
@@ -577,6 +607,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             nunchaku_config=None,
             quantization=None,
             quantization_ignored_layers=None,
+            quantization_overrides=None,
             revision="test-revision",
             tp_size=1,
             dit_cpu_offload=False,
@@ -707,10 +738,17 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             )
 
     @patch(
-        "sglang.multimodal_gen.runtime.layers.quantization.kitchen_int8."
+        "sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config."
+        "_comfy_kitchen_available",
+        return_value=True,
+    )
+    @patch(
+        "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen."
         "_load_comfy_kitchen"
     )
-    def test_inspect_minimax_h3_safetensors_detects_curve_and_comfy_format(self, _load):
+    def test_inspect_minimax_h3_safetensors_detects_curve_and_comfy_format(
+        self, _load, _available
+    ):
         marker = json.dumps(
             {
                 "format": "int8_tensorwise",
@@ -847,13 +885,26 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             }
         )
 
-        self.assertIsInstance(config, KitchenInt8Config)
+        self.assertIsInstance(config, ConvRotInt8Config)
         self.assertTrue(config.is_checkpoint_int8_serialized)
         self.assertTrue(config.checkpoint_uses_native_qkv_layout)
-        self.assertFalse(KitchenInt8Config().checkpoint_uses_native_qkv_layout)
+        self.assertFalse(ConvRotInt8Config().checkpoint_uses_native_qkv_layout)
         self.assertFalse(_needs_device_weight_postprocess(config))
         self.assertTrue(config.supports_input_partition("blocks.0.mlp.fc1", 6400))
         self.assertFalse(config.supports_input_partition("blocks.0.mlp.fc1", 3200))
+
+    @patch(_CONVROT_JIT_AVAILABLE, return_value=False)
+    def test_online_convrot_int8_loads_on_the_host_under_offload(self, _jit):
+        """Online convrot_int8 quantizes each layer through its own CUDA round
+        trip, so the loader must not require the whole BF16 DiT on the GPU
+        (an offloaded 62 GB H3 DiT has to stay on the host during load)."""
+        config = ConvRotInt8Config()
+
+        self.assertFalse(config.is_checkpoint_int8_serialized)
+        self.assertFalse(_needs_device_weight_postprocess(config))
+        spec = TransformerQuantLoadSpec([], config, None, None)
+        self.assertTrue(spec.is_convrot_int8)
+        self.assertFalse(spec.is_serialized_convrot_int8)
 
     def test_minimax_h3_w4a8_metadata_resolves_serialized_kitchen(self):
         metadata = {
@@ -891,6 +942,36 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         self.assertTrue(markers["blocks.0.mlp.fc1"]["_has_codebook"])
         self.assertTrue(config.supports_input_partition("blocks.0.mlp.fc1", 256))
         self.assertFalse(config.supports_input_partition("blocks.0.mlp.fc1", 128))
+
+    def test_metadata_layer_names_relative_to_the_diffusion_model(self):
+        """Community INT8 converters name _quantization_metadata layers without the
+        tensors' model.diffusion_model. prefix; ComfyUI strips it before matching."""
+        from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+            inspect_comfy_quant_markers,
+        )
+
+        layer = "blocks.0.attn.qkv_proj"
+        metadata = {
+            "_quantization_metadata": json.dumps(
+                {"layers": {layer: {"format": "int8_tensorwise"}}}
+            )
+        }
+        with tempfile.NamedTemporaryFile(suffix=".safetensors") as checkpoint:
+            save_file(
+                {
+                    f"model.diffusion_model.{layer}.weight": torch.ones(
+                        (2, 4), dtype=torch.int8
+                    ),
+                    f"model.diffusion_model.{layer}.weight_scale": torch.ones(2, 1),
+                },
+                checkpoint.name,
+                metadata=metadata,
+            )
+            markers = inspect_comfy_quant_markers([checkpoint.name])
+
+        self.assertEqual(
+            markers[f"model.diffusion_model.{layer}"]["format"], "int8_tensorwise"
+        )
 
     @patch(
         "sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a8."
@@ -1003,9 +1084,10 @@ class TestTransformerQuantHelpers(unittest.TestCase):
                 new=object(),
             ),
             patch(
-                "sglang.multimodal_gen.runtime.layers.quantization.kitchen_int8."
+                "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen."
                 "_load_comfy_kitchen"
             ),
+            patch(_CONVROT_JIT_AVAILABLE, return_value=False),
         ):
             config = resolve_minimax_h3_checkpoint_quantization(markers)
             w4a4 = ReplicatedLinear(
@@ -1030,12 +1112,13 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         self.assertEqual(int8.weight.shape, (3, 256))
         self.assertEqual(set(config.selected), {"w4a4", "int8"})
 
+    @patch(_CONVROT_JIT_AVAILABLE, return_value=False)
     @patch(
-        "sglang.multimodal_gen.runtime.layers.quantization.kitchen_int8."
+        "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen."
         "_load_comfy_kitchen"
     )
-    def test_serialized_kitchen_constructs_int8_weight_and_row_scale(self, _load):
-        config = KitchenInt8Config(
+    def test_serialized_kitchen_constructs_int8_weight_and_row_scale(self, _load, _jit):
+        config = ConvRotInt8Config(
             layer_markers={
                 "proj": {
                     "format": "int8_tensorwise",
@@ -1150,6 +1233,68 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             )
 
         self.assertIsInstance(method, NPUMXFP8LinearMethod)
+
+    def test_comfy_mxfp8_scales_are_not_interleaved_twice(self):
+        config = MXFP8Config(
+            is_checkpoint_fp8_serialized=True,
+            layer_markers={"blocks.0.attn.out_proj": {"format": "mxfp8"}},
+        )
+        method = config.get_quant_method(
+            LinearBase(input_size=64, output_size=32), "blocks.0.attn.out_proj"
+        )
+        self.assertIsInstance(method, ComfyMXFP8LinearMethod)
+        self.assertIsInstance(method, SRTFp8LinearMethod)
+        # Renaming the SRT hook would silently restore the double interleave.
+        self.assertTrue(
+            hasattr(SRTFp8LinearMethod, "_process_mxfp8_linear_weight_scale")
+        )
+
+        checkpoint_scale = torch.arange(64, dtype=torch.uint8).reshape(32, 2)
+        layer = torch.nn.Module()
+        layer.weight_scale_inv = torch.nn.Parameter(
+            checkpoint_scale.clone(), requires_grad=False
+        )
+        method.mxfp8_dense_backend = SimpleNamespace(
+            is_flashinfer_cutlass=lambda: True,
+            is_flashinfer_cutedsl=lambda: False,
+        )
+
+        method._process_mxfp8_linear_weight_scale(layer)
+
+        self.assertEqual(layer.weight_scale_inv_swizzled.shape, torch.Size([64]))
+        torch.testing.assert_close(
+            layer.weight_scale_inv_swizzled.data, checkpoint_scale.flatten()
+        )
+
+        # scales converted from block-FP8 are row-major, so SRT still interleaves them
+        converted = torch.zeros(32, 2, dtype=torch.uint8)
+        with patch.object(
+            SRTFp8LinearMethod, "_process_mxfp8_linear_weight_scale"
+        ) as srt_hook:
+            method._process_mxfp8_linear_weight_scale(layer, scale_u8=converted)
+        srt_hook.assert_called_once_with(layer, scale_u8=converted)
+
+    def test_config_driven_mxfp8_keeps_srt_scale_processing(self):
+        config = MXFP8Config(is_checkpoint_fp8_serialized=True)
+        method = config.get_quant_method(
+            LinearBase(input_size=64, output_size=32), "blocks.0.attn.out_proj"
+        )
+        self.assertIsNone(config.layer_markers)
+        self.assertIsInstance(method, ComfyMXFP8LinearMethod)
+
+        layer = torch.nn.Module()
+        layer.weight_scale_inv = torch.nn.Parameter(
+            torch.arange(64, dtype=torch.uint8).reshape(32, 2), requires_grad=False
+        )
+        method.mxfp8_dense_backend = SimpleNamespace(
+            is_flashinfer_cutlass=lambda: True,
+            is_flashinfer_cutedsl=lambda: False,
+        )
+        with patch.object(
+            SRTFp8LinearMethod, "_process_mxfp8_linear_weight_scale"
+        ) as srt_hook:
+            method._process_mxfp8_linear_weight_scale(layer)
+        srt_hook.assert_called_once_with(layer, scale_u8=None)
 
     def test_comfy_full_precision_fp8_dequantizes_before_linear(self):
         layer = torch.nn.Module()
@@ -1378,6 +1523,43 @@ class TestTransformerQuantHelpers(unittest.TestCase):
 
         self.assertIsInstance(quant_config, Fp8Config)
         self.assertEqual(quant_config.ignored_layers, ignored_layers)
+
+    def _resolve_online_quant_config(self, method, ignored_layers):
+        return _resolve_quant_config(
+            hf_config={},
+            server_args=self._make_server_args(
+                quantization=method,
+                quantization_ignored_layers=ignored_layers,
+            ),
+            safetensors_list=[],
+            component_model_path="/unused/component/path",
+        )
+
+    def test_online_quant_configs_accepting_ignored_layers_receive_them(self):
+        # The online methods that honour `ignored_layers` in their
+        # `get_quant_method` must be handed the CLI patterns.
+        ignored_layers = ["blocks.0.attn.out_proj", "condition_proj"]
+        for method in ("fp8", "mxfp4", "mxfp6", "a6w4", "convrot_int8"):
+            with self.subTest(method=method):
+                quant_config = self._resolve_online_quant_config(method, ignored_layers)
+                self.assertEqual(quant_config.ignored_layers, ignored_layers)
+
+    def test_online_quant_config_without_ignored_layers_param_does_not_raise(self):
+        # Methods outside the online-quant set must be built without the
+        # kwarg rather than raising TypeError when the CLI flag is set.
+        quant_config = self._resolve_online_quant_config(
+            "mxfp4_npu", ["blocks.0.attn.out_proj"]
+        )
+        self.assertIsNotNone(quant_config)
+        self.assertFalse(hasattr(quant_config, "ignored_layers"))
+
+    def test_unset_ignored_layers_leaves_config_default(self):
+        # Omitting the kwarg when the flag is unset must match the previous
+        # behaviour of passing ignored_layers=None explicitly.
+        for ignored_layers in (None, []):
+            with self.subTest(ignored_layers=ignored_layers):
+                quant_config = self._resolve_online_quant_config("fp8", ignored_layers)
+                self.assertEqual(quant_config.ignored_layers, [])
 
     @patch(
         "sglang.multimodal_gen.runtime.loader.transformer_load_utils.build_nvfp4_config_from_safetensors_list",
@@ -1731,16 +1913,19 @@ class TestTransformerQuantHelpers(unittest.TestCase):
                 ),
                 ModelOptFp4LinearMethod,
             )
-        with patch(
-            "sglang.multimodal_gen.runtime.layers.quantization."
-            "kitchen_int8._load_comfy_kitchen"
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.layers.quantization."
+                "convrot_int8_comfy_kitchen._load_comfy_kitchen"
+            ),
+            patch(_CONVROT_JIT_AVAILABLE, return_value=False),
         ):
             self.assertIsInstance(
                 config.get_quant_method(
                     LinearBase(input_size=256, output_size=32),
                     "blocks.0.attn.out_proj",
                 ),
-                KitchenInt8LinearMethod,
+                ConvRotInt8ComfyKitchenLinearMethod,
             )
         self.assertIsInstance(
             config.get_quant_method(
@@ -1942,6 +2127,122 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         self.assertIsInstance(block.proj_mlp.quant_method, UnquantizedLinearMethod)
         self.assertIsInstance(block.proj_out.quant_method, UnquantizedLinearMethod)
         self.assertIsInstance(block.attn.to_q.quant_method, UnquantizedLinearMethod)
+
+
+class _FakeFusedQkvTransformer:
+    packed_modules_mapping = {"to_qkv": ["to_q", "to_k", "to_v"]}
+
+
+class TestMixedPrecisionLoading(unittest.TestCase):
+    """The loader treats a mixed config as the union of its routed formats."""
+
+    def _server_args(self, **overrides):
+        defaults = dict(
+            transformer_weights_path=None,
+            pipeline_config=SimpleNamespace(
+                dit_precision="bf16",
+                dit_config=SimpleNamespace(
+                    arch_config=SimpleNamespace(
+                        param_names_mapping={},
+                        reverse_param_names_mapping={},
+                        quant_ignore_remap={},
+                    )
+                ),
+            ),
+            nunchaku_config=None,
+            quantization="mxfp4",
+            quantization_ignored_layers=None,
+            quantization_overrides=None,
+            revision="test-revision",
+            tp_size=1,
+            dit_cpu_offload=False,
+            direct_gpu_weight_loading=False,
+            text_encoder_cpu_offload=False,
+        )
+        defaults.update(overrides)
+        return SimpleNamespace(**defaults)
+
+    def _load_spec(self, server_args):
+        return resolve_transformer_quant_load_spec(
+            hf_config={},
+            server_args=server_args,
+            safetensors_list=[],
+            component_model_path="/unused/component/path",
+            model_cls=_FakeFusedQkvTransformer,
+            cls_name=_FakeFusedQkvTransformer.__name__,
+        )
+
+    def test_ignored_shards_keep_a_fused_layer_unquantized_in_every_format(self):
+        """The model's fused-layer mapping reaches each routed config, so
+        ignoring every shard of ``to_qkv`` keeps it unquantized whichever
+        format the layer is routed to."""
+        ignored = [
+            f"blocks.{block}.attn.{shard}"
+            for block in (0, 1)
+            for shard in ("to_q", "to_k", "to_v")
+        ]
+        spec = self._load_spec(
+            self._server_args(
+                quantization_overrides=["blocks.0=fp8"],
+                quantization_ignored_layers=ignored,
+            )
+        )
+        config = spec.quant_config
+        layer = LinearBase(input_size=16, output_size=48)
+
+        self.assertIsInstance(config, MixedPrecisionConfig)
+        for sub_config in config.sub_configs:
+            self.assertEqual(
+                _FakeFusedQkvTransformer.packed_modules_mapping,
+                sub_config.packed_modules_mapping,
+            )
+        for prefix, format_name in (
+            ("blocks.0.attn.to_qkv", "fp8"),
+            ("blocks.1.attn.to_qkv", "mxfp4"),
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(format_name, config.format_for(prefix))
+                self.assertIsInstance(
+                    config.get_quant_method(layer, prefix), UnquantizedLinearMethod
+                )
+
+    def test_device_postprocess_follows_the_routed_formats(self):
+        """A mix that holds FP8 or MXFP4 quantizes on the device after load,
+        like each of those formats alone."""
+        for base_format, rule_format in (
+            ("mxfp4", "fp8"),
+            ("convrot_int8", "fp8"),
+            ("convrot_int8", "mxfp4"),
+        ):
+            with self.subTest(base=base_format, rule=rule_format):
+                config = MixedPrecisionConfig(
+                    base_format=base_format,
+                    rules=(PrecisionRule(pattern="blocks.0", format=rule_format),),
+                )
+                spec = TransformerQuantLoadSpec([], config, None, None)
+
+                self.assertTrue(_needs_device_weight_postprocess(config))
+                self.assertFalse(spec.is_convrot_int8)
+
+    def test_fsdp_pins_comfy_kitchen_for_a_routed_convrot_config(self):
+        config = MixedPrecisionConfig(
+            base_format="mxfp4",
+            rules=(PrecisionRule(pattern="blocks.0", format="convrot_int8"),),
+        )
+        (convrot,) = [
+            sub_config
+            for sub_config in config.sub_configs
+            if isinstance(sub_config, ConvRotInt8Config)
+        ]
+        spec = TransformerQuantLoadSpec([], config, None, None)
+
+        convrot.backend = "auto"
+        _validate_fsdp_quantization(spec)
+        self.assertEqual("comfy_kitchen", convrot.backend)
+
+        convrot.backend = "jit"
+        with self.assertRaisesRegex(ValueError, "diffusion FSDP"):
+            _validate_fsdp_quantization(spec)
 
 
 if __name__ == "__main__":

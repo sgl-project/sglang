@@ -22,6 +22,7 @@ from torch import nn
 
 from sglang.kernels.ops.attention.vision_rope import (
     apply_fused_qk_complex_rope,
+    can_use_fused_qk_complex_rope,
     precompile_fused_qk_complex_rope,
 )
 from sglang.srt.environ import envs
@@ -35,10 +36,11 @@ from sglang.srt.layers.attention.vision import (
 from sglang.srt.models.kimi_vl_moonvit import tpool_patch_merger
 from sglang.srt.multimodal.mm_utils import concat_or_single
 from sglang.srt.runtime_context import get_mm
-from sglang.srt.utils import get_bool_env_var, is_hip, print_info_once
+from sglang.srt.utils import is_hip, print_info_once
+from sglang.srt.utils.aiter import use_aiter
 
 _is_hip = is_hip()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 
 if _use_aiter:
     from aiter.ops.triton.conv.conv2d import conv2d as aiter_conv2d
@@ -110,32 +112,6 @@ def apply_rope(
     xq_out = torch.view_as_real(xq_ * freqs_cis).flatten(-2)
     xk_out = torch.view_as_real(xk_ * freqs_cis).flatten(-2)
     return xq_out.type_as(xq), xk_out.type_as(xk)
-
-
-def _can_use_fused_rope(hidden_states: torch.Tensor, freqs_cis: torch.Tensor) -> bool:
-    return _can_use_fused_rope_for_shape(
-        dtype=hidden_states.dtype,
-        device=hidden_states.device,
-        freqs_cis=freqs_cis,
-    )
-
-
-def _can_use_fused_rope_for_shape(
-    *,
-    dtype: torch.dtype,
-    device: torch.device,
-    freqs_cis: torch.Tensor,
-) -> bool:
-    if not (
-        device.type == "cuda"
-        and freqs_cis.is_cuda
-        and device == freqs_cis.device
-        and dtype in (torch.bfloat16, torch.float16)
-        and freqs_cis.dtype == torch.complex64
-    ):
-        return False
-    major, _ = torch.cuda.get_device_capability(device)
-    return major >= 9
 
 
 def sdpa_varlen_attention(
@@ -223,9 +199,9 @@ class Learnable2DInterpPosEmbDividedFixed(nn.Module):
         self.weight = nn.Parameter(torch.empty(height, width, dim))
         self.register_buffer(
             "time_weight",
-            torch.from_numpy(get_1d_sincos_pos_embed(dim, num_frames))
-            .float()
-            .unsqueeze(1),
+            torch.tensor(
+                get_1d_sincos_pos_embed(dim, num_frames), dtype=torch.float32
+            ).unsqueeze(1),
             persistent=False,
         )
 
@@ -450,15 +426,13 @@ class MoonViTEncoderLayer(nn.Module):
             implementation_backends = ()
         else:
             implementation_backends = (attention_backend,)
-        self.attention_backend_impls = nn.ModuleDict(
-            {
-                backend: QKV_BACKEND_IMPL[backend](
-                    use_data_parallel=True,
-                    workspace_buffer=attention_workspace,
-                )
-                for backend in implementation_backends
-            }
-        )
+        self.attention_backend_impls: dict[str, nn.Module] = {
+            backend: QKV_BACKEND_IMPL[backend](
+                use_data_parallel=True,
+                workspace_buffer=attention_workspace,
+            )
+            for backend in implementation_backends
+        }
 
     def _attention(
         self,
@@ -681,7 +655,7 @@ class MoonViT3dEncoder(nn.Module):
             segment_bounds=tuple(zip(cumulative_lengths[:-1], cumulative_lengths[1:])),
             rope_freqs_cis=rope_freqs_cis,
             attention=attention,
-            use_fused_rope=_can_use_fused_rope_for_shape(
+            use_fused_rope=can_use_fused_qk_complex_rope(
                 dtype=dtype,
                 device=device,
                 freqs_cis=rope_freqs_cis,
@@ -704,12 +678,6 @@ class MoonViT3dEncoder(nn.Module):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
                 grid_thw_list=grid_thw_list,
-            )
-            forward_metadata = replace(
-                forward_metadata,
-                use_fused_rope=_can_use_fused_rope(
-                    hidden_states, forward_metadata.rope_freqs_cis
-                ),
             )
         attention = forward_metadata.attention
         cu_seqlens = attention.cu_seqlens

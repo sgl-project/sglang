@@ -4,34 +4,41 @@
 
 from typing import Any
 
-import numpy as np
 import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion import (
+    FUSED_LINEAR_GELU,
+    HUNYUAN_QKNORM,
     BitExactFusionGate,
     can_use_linear_gelu,
-    fused_gelu_active,
     fused_linear_gelu_tanh,
     hunyuan_qkv_rope_pack,
-    mark_fused_gelu_site,
-    mark_hunyuan_qknorm_site,
     tensors_equal,
     try_hunyuan_qknorm,
 )
-from sglang.multimodal_gen.configs.models.dits import HunyuanVideoConfig
+from sglang.multimodal_gen.configs.models.dits import (
+    HunyuanVideo15Config,
+    HunyuanVideoConfig,
+)
 from sglang.multimodal_gen.configs.models.fsdp import (
     is_double_block,
     is_refiner_block,
     is_single_block,
     is_txt_in,
 )
-from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
 from sglang.multimodal_gen.runtime.distributed import divide, get_tp_world_size
+from sglang.multimodal_gen.runtime.distributed.communication_op import (
+    sequence_model_parallel_all_gather,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_parallel_world_size,
     get_sp_parallel_rank,
     get_sp_world_size,
+)
+from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+    SpShard,
+    tail_attn_meta,
 )
 from sglang.multimodal_gen.runtime.layers.attention import (
     LocalAttention,
@@ -53,6 +60,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
+    NDRotaryEmbedding,
     _apply_rotary_emb,
     get_rotary_pos_embed,
 )
@@ -67,10 +75,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
-from sglang.multimodal_gen.runtime.models.dits.common import modulate
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
-    current_platform,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -106,10 +112,10 @@ class HunyuanMLP(MLP):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        mark_fused_gelu_site(self, "fc_in")
+        FUSED_LINEAR_GELU.mark(self, "fc_in")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if fused_gelu_active(self) and can_use_linear_gelu(self.fc_in, x):
+        if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(self.fc_in, x):
             x = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
         else:
             x, _ = self.fc_in(x)
@@ -147,6 +153,8 @@ def _hunyuan_pack_qkv(
     verified = sig in _HUNYUAN_QKV_PACK_SIGS
     can_attempt = (
         not _HUNYUAN_QKV_PACK.disabled
+        and img_q.shape[1] > 0
+        and txt_q.shape[1] > 0
         and img_q.is_cuda
         and img_q.dtype == torch.bfloat16
         and img_q.shape[-1] <= 128
@@ -173,9 +181,6 @@ def _hunyuan_pack_qkv(
         sig=sig,
         equal=tensors_equal,
         logger=logger,
-        mismatch_msg=(
-            "HunyuanVideo fused QKV RoPE pack is not bit-exact on this platform"
-        ),
     )
 
 
@@ -202,33 +207,6 @@ def _hunyuan_pack_qkv_reference(
     )
 
 
-class MixedRowParallelLinear(RowParallelLinear):
-    def __init__(self, input_sizes: list[int], output_size: int, **kwargs):
-        self.input_sizes = input_sizes
-        super().__init__(sum(input_sizes), output_size, **kwargs)
-
-    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
-        input_dim = getattr(param, "input_dim", None)
-        if input_dim is not None:
-            shards = []
-            offset = 0
-            for input_size in self.input_sizes:
-                loaded_shard = loaded_weight.narrow(input_dim, offset, input_size)
-                shard_size = input_size // self.tp_size
-                loaded_shard = loaded_shard.narrow(
-                    input_dim, self.tp_rank * shard_size, shard_size
-                )
-                shards.append(loaded_shard)
-                offset += input_size
-            loaded_weight = torch.cat(shards, dim=input_dim)
-        if len(loaded_weight.shape) == 0:
-            loaded_weight = loaded_weight.reshape(1)
-        param.data.copy_(loaded_weight)
-
-    def weight_loader_v2(self, param: nn.Parameter, loaded_weight: torch.Tensor):
-        self.weight_loader(param, loaded_weight)
-
-
 class MMDoubleStreamBlock(nn.Module):
     """
     A multimodal DiT block with separate modulation for text and image/video,
@@ -247,7 +225,6 @@ class MMDoubleStreamBlock(nn.Module):
     ):
         super().__init__()
 
-        self.deterministic = False
         self.num_attention_heads = num_attention_heads
         tp_size = get_tp_world_size()
         self.local_num_attention_heads = divide(num_attention_heads, tp_size)
@@ -359,12 +336,59 @@ class MMDoubleStreamBlock(nn.Module):
 
         self.attn = USPAttention(
             num_heads=self.local_num_attention_heads,
+            global_num_heads=num_attention_heads,
             head_size=head_dim,
             causal=False,
             supported_attention_backends=supported_attention_backends,
             prefix=f"{prefix}.attn",
         )
-        mark_hunyuan_qknorm_site(self)
+        HUNYUAN_QKNORM.mark(self)
+
+    def _stream_qkv(self, x, shift, scale, attn_norm, attn_qkv, q_norm, k_norm):
+        """Q, K, V of one stream; a sequence-parallel rank may hold no rows of it."""
+        batch_size, seq_len, hidden_size = x.shape
+        if seq_len == 0:
+            # in the projection's output dtype: concatenating a wider empty
+            # tensor would promote the other stream, and SP ranks would diverge
+            device_type = x.device.type
+            empty = x.new_empty(
+                batch_size,
+                0,
+                self.local_num_attention_heads,
+                hidden_size // self.num_attention_heads,
+                dtype=(
+                    torch.get_autocast_dtype(device_type)
+                    if torch.is_autocast_enabled(device_type)
+                    else x.dtype
+                ),
+            )
+            return empty, empty, empty
+        qkv, _ = attn_qkv(attn_norm(x, shift, scale))
+        qkv = qkv.view(batch_size, seq_len, 3, self.local_num_attention_heads, -1)
+        q, k = _hunyuan_qknorm(self, qkv[:, :, 0], qkv[:, :, 1], q_norm, k_norm)
+        return q, k, qkv[:, :, 2]
+
+    @staticmethod
+    def _stream_out(
+        x,
+        attn,
+        attn_gate,
+        mlp_shift,
+        mlp_scale,
+        mlp_gate,
+        attn_proj,
+        residual_mlp_norm,
+        mlp,
+        mlp_residual,
+    ):
+        """Attention projection, gated residual and MLP of one stream."""
+        if x.shape[1] == 0:
+            return x
+        attn_out, _ = attn_proj(attn.reshape(*x.shape[:2], -1))
+        mlp_input, residual = residual_mlp_norm(
+            x, attn_out, attn_gate, mlp_shift, mlp_scale
+        )
+        return mlp_residual(mlp(mlp_input), mlp_gate, residual)
 
     def forward(
         self,
@@ -374,6 +398,7 @@ class MMDoubleStreamBlock(nn.Module):
         freqs_cis: tuple,
         txt_is_sharded: bool = False,
         seq_lens: list[int] | None = None,
+        joint_attn_kwargs: dict | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Process modulation vectors
         img_mod_outputs = self.img_mod(vec)
@@ -396,46 +421,34 @@ class MMDoubleStreamBlock(nn.Module):
             txt_mlp_gate,
         ) = torch.chunk(txt_mod_outputs, 6, dim=-1)
 
-        # Prepare image for attention using fused operation
-        img_attn_input = self.img_attn_norm(img, img_attn_shift, img_attn_scale)
-        # Get QKV for image
-        img_qkv, _ = self.img_attn_qkv(img_attn_input)
-        batch_size, image_seq_len = img_qkv.shape[0], img_qkv.shape[1]
-
-        # Split QKV
-        img_qkv = img_qkv.view(
-            batch_size, image_seq_len, 3, self.local_num_attention_heads, -1
+        img_q, img_k, img_v = self._stream_qkv(
+            img,
+            img_attn_shift,
+            img_attn_scale,
+            self.img_attn_norm,
+            self.img_attn_qkv,
+            self.img_attn_q_norm,
+            self.img_attn_k_norm,
         )
-        img_q, img_k, img_v = img_qkv[:, :, 0], img_qkv[:, :, 1], img_qkv[:, :, 2]
-
-        # Apply QK-Norm if needed
-        img_q, img_k = _hunyuan_qknorm(
-            self, img_q, img_k, self.img_attn_q_norm, self.img_attn_k_norm
+        txt_q, txt_k, txt_v = self._stream_qkv(
+            txt,
+            txt_attn_shift,
+            txt_attn_scale,
+            self.txt_attn_norm,
+            self.txt_attn_qkv,
+            self.txt_attn_q_norm,
+            self.txt_attn_k_norm,
         )
-
-        # Prepare text for attention using fused operation
-        txt_attn_input = self.txt_attn_norm(txt, txt_attn_shift, txt_attn_scale)
-
-        # Get QKV for text
-        txt_qkv, _ = self.txt_attn_qkv(txt_attn_input)
-        batch_size, text_seq_len = txt_qkv.shape[0], txt_qkv.shape[1]
-
-        # Split QKV
-        txt_qkv = txt_qkv.view(
-            batch_size, text_seq_len, 3, self.local_num_attention_heads, -1
-        )
-        txt_q, txt_k, txt_v = txt_qkv[:, :, 0], txt_qkv[:, :, 1], txt_qkv[:, :, 2]
-
-        # Apply QK-Norm if needed
-        txt_q, txt_k = _hunyuan_qknorm(
-            self, txt_q, txt_k, self.txt_attn_q_norm, self.txt_attn_k_norm
-        )
+        image_seq_len, text_seq_len = img.shape[1], txt.shape[1]
 
         cos, sin = freqs_cis
         q, k, v = _hunyuan_pack_qkv(img_q, img_k, img_v, txt_q, txt_k, txt_v, cos, sin)
 
         # Run distributed attention
-        if txt_is_sharded:
+        if joint_attn_kwargs is not None:
+            # both streams are already split across SP ranks by the caller
+            attn = self.attn(q, k, v, **joint_attn_kwargs)
+        elif txt_is_sharded:
             attn = self.attn(
                 q,
                 k,
@@ -450,31 +463,30 @@ class MMDoubleStreamBlock(nn.Module):
                 num_replicated_suffix=text_seq_len,
             )
         img_attn, txt_attn = attn.split([image_seq_len, text_seq_len], dim=1)
-        img_attn_out, _ = self.img_attn_proj(
-            img_attn.reshape(batch_size, image_seq_len, -1)
+        img = self._stream_out(
+            img,
+            img_attn,
+            img_attn_gate,
+            img_mlp_shift,
+            img_mlp_scale,
+            img_mlp_gate,
+            self.img_attn_proj,
+            self.img_attn_residual_mlp_norm,
+            self.img_mlp,
+            self.img_mlp_residual,
         )
-        # Use fused operation for residual connection, normalization, and modulation
-        img_mlp_input, img_residual = self.img_attn_residual_mlp_norm(
-            img, img_attn_out, img_attn_gate, img_mlp_shift, img_mlp_scale
+        txt = self._stream_out(
+            txt,
+            txt_attn,
+            txt_attn_gate,
+            txt_mlp_shift,
+            txt_mlp_scale,
+            txt_mlp_gate,
+            self.txt_attn_proj,
+            self.txt_attn_residual_mlp_norm,
+            self.txt_mlp,
+            self.txt_mlp_residual,
         )
-
-        # Process image MLP
-        img_mlp_out = self.img_mlp(img_mlp_input)
-        img = self.img_mlp_residual(img_mlp_out, img_mlp_gate, img_residual)
-
-        # Process text attention output
-        txt_attn_out, _ = self.txt_attn_proj(
-            txt_attn.reshape(batch_size, text_seq_len, -1)
-        )
-
-        # Use fused operation for residual connection, normalization, and modulation
-        txt_mlp_input, txt_residual = self.txt_attn_residual_mlp_norm(
-            txt, txt_attn_out, txt_attn_gate, txt_mlp_shift, txt_mlp_scale
-        )
-
-        # Process text MLP
-        txt_mlp_out = self.txt_mlp(txt_mlp_input)
-        txt = self.txt_mlp_residual(txt_mlp_out, txt_mlp_gate, txt_residual)
 
         return img, txt
 
@@ -494,10 +506,13 @@ class MMSingleStreamBlock(nn.Module):
         supported_attention_backends: set[AttentionBackendEnum] | None = None,
         prefix: str = "",
         quant_config: QuantizationConfig | None = None,
+        linear_prefix: str | None = None,
     ):
         super().__init__()
+        # ``prefix`` numbers attention layers across double and single blocks;
+        # quantization looks linears up by their module path, ``linear_prefix``.
+        attn_prefix, prefix = prefix, linear_prefix or prefix
 
-        self.deterministic = False
         self.hidden_size = hidden_size
         self.num_attention_heads = num_attention_heads
         tp_size = get_tp_world_size()
@@ -520,9 +535,10 @@ class MMSingleStreamBlock(nn.Module):
         )
 
         # Combined projection and MLP output
-        self.linear2 = MixedRowParallelLinear(
-            [hidden_size, mlp_hidden_dim],
+        self.linear2 = RowParallelLinear(
+            hidden_size + mlp_hidden_dim,
             hidden_size,
+            input_sizes=[hidden_size, mlp_hidden_dim],
             bias=True,
             input_is_parallel=True,
             params_dtype=dtype,
@@ -557,12 +573,13 @@ class MMSingleStreamBlock(nn.Module):
 
         self.attn = USPAttention(
             num_heads=self.local_num_attention_heads,
+            global_num_heads=num_attention_heads,
             head_size=head_dim,
             causal=False,
             supported_attention_backends=supported_attention_backends,
-            prefix=f"{prefix}.attn",
+            prefix=f"{attn_prefix}.attn",
         )
-        mark_hunyuan_qknorm_site(self)
+        HUNYUAN_QKNORM.mark(self)
 
     def forward(
         self,
@@ -662,6 +679,13 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         quant_config: QuantizationConfig | None = None,
     ):
         super().__init__(config=config, hf_config=hf_config)
+        # Original-name checkpoints (community GGUFs) order the final modulation
+        # [shift, scale]; the Diffusers layout this model follows is [scale, shift].
+        self._swap_final_modulation = (
+            quant_config is not None
+            and quant_config.get_name() == "gguf"
+            and "final_layer.adaLN_modulation.1.weight" in quant_config.tensor_meta
+        )
 
         self.patch_size = [config.patch_size_t, config.patch_size, config.patch_size]
         self.in_channels = config.in_channels
@@ -669,7 +693,6 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         self.out_channels = (
             config.in_channels if config.out_channels is None else config.out_channels
         )
-        self.unpatchify_channels = self.out_channels
         self.guidance_embeds = config.guidance_embeds
         self.rope_dim_list = list(config.rope_axes_dim)
         self.rope_theta = config.rope_theta
@@ -763,6 +786,7 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
                     supported_attention_backends=self._supported_attention_backends,
                     prefix=f"{config.prefix}.single_blocks.{i + config.num_layers}",
                     quant_config=quant_config,
+                    linear_prefix=f"{config.prefix}.single_blocks.{i}",
                 )
                 for i in range(config.num_single_layers)
             ]
@@ -779,6 +803,19 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         self.__post_init__()
 
         self.layer_names = ["double_blocks", "single_blocks"]
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        if not self._swap_final_modulation:
+            return
+        linear = self.final_layer.adaLN_modulation.linear
+        for name in ("weight", "qweight", "bias"):
+            param = getattr(linear, name, None)
+            if param is None:
+                continue
+            half = param.shape[0] // 2
+            with torch.no_grad():
+                param.copy_(torch.cat([param[half:], param[:half]]))
 
     # TODO: change the input the FORWARD_BATCH Dict
     # TODO: change output to a dict
@@ -806,7 +843,6 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         """
         forward_context = get_forward_context()
         forward_batch = forward_context.forward_batch
-        enable_teacache = forward_batch is not None and forward_batch.enable_teacache
         enable_spectrum = forward_batch is not None and forward_batch.enable_spectrum
 
         if guidance is None:
@@ -837,16 +873,23 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
             ow // self.patch_size[2],
         )
 
-        # Get rotary embeddings
-        freqs_cos, freqs_sin = get_rotary_pos_embed(
-            (tt * get_sp_world_size(), th, tw),
-            self.hidden_size,
-            self.num_attention_heads,
-            self.rope_dim_list,
-            self.rope_theta,
+        # Get rotary embeddings, built on the host and uploaded once per request
+        rope_cache = (
+            {}
+            if forward_batch is None
+            else forward_batch.extra.setdefault("_hunyuanvideo_rope", {})
         )
-        freqs_cos = freqs_cos.to(x.device)
-        freqs_sin = freqs_sin.to(x.device)
+        rope_key = (tt, th, tw, x.device)
+        if rope_key not in rope_cache:
+            freqs_cos, freqs_sin = get_rotary_pos_embed(
+                (tt * get_sp_world_size(), th, tw),
+                self.hidden_size,
+                self.num_attention_heads,
+                self.rope_dim_list,
+                self.rope_theta,
+            )
+            rope_cache[rope_key] = (freqs_cos.to(x.device), freqs_sin.to(x.device))
+        freqs_cos, freqs_sin = rope_cache[rope_key]
         # Prepare modulation vectors
         vec = self.time_in(t)
 
@@ -896,9 +939,6 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         elif self.should_skip_forward_for_cached_states(img=img, vec=vec):
             img = self.retrieve_cached_states(img)
         else:
-            if enable_teacache:
-                original_img = img.clone()
-
             # Process through double stream blocks
             for index, block in enumerate(self.double_blocks):
                 double_block_args = [
@@ -929,8 +969,6 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
             # Extract image features
             img = x[:, :img_seq_len, ...]
 
-            if enable_teacache:
-                self.maybe_cache_states(img, original_img)
             if enable_spectrum:
                 self.spectrum_record_features(img)
 
@@ -941,109 +979,11 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
 
         return img
 
-    def maybe_cache_states(
-        self, hidden_states: torch.Tensor, original_hidden_states: torch.Tensor
-    ) -> None:
-        self.previous_residual = hidden_states - original_hidden_states
-
     def should_skip_forward_for_cached_states(self, **kwargs) -> bool:
-        forward_context = get_forward_context()
-        forward_batch = forward_context.forward_batch
-        if forward_batch is None:
-            return False
-        current_timestep = forward_context.current_timestep
-        enable_teacache = forward_batch.enable_teacache
-
-        if not enable_teacache:
+        forward_batch = get_forward_context().forward_batch
+        if forward_batch is None or not forward_batch.enable_teacache:
             return False
         raise NotImplementedError("teacache is not supported yet for HunyuanVideo")
-
-        teacache_params = forward_batch.teacache_params
-        assert teacache_params is not None, "teacache_params is not initialized"
-        assert isinstance(teacache_params, TeaCacheParams), (
-            "teacache_params is not a TeaCacheParams"
-        )
-        num_inference_steps = forward_batch.num_inference_steps
-        teache_thresh = teacache_params.teacache_thresh
-
-        coefficients = teacache_params.coefficients
-
-        if current_timestep == 0:
-            self.cnt = 0
-
-        inp = kwargs["img"].clone()
-        vec_ = kwargs["vec"].clone()
-        # convert to DTensor
-        vec_ = torch.distributed.tensor.DTensor.from_local(
-            vec_,
-            torch.distributed.DeviceMesh(
-                current_platform.device_type,
-                list(range(get_sp_world_size())),
-                mesh_dim_names=("dp",),
-            ),
-            [torch.distributed.tensor.Replicate()],
-        )
-
-        inp = torch.distributed.tensor.DTensor.from_local(
-            inp,
-            torch.distributed.DeviceMesh(
-                current_platform.device_type,
-                list(range(get_sp_world_size())),
-                mesh_dim_names=("dp",),
-            ),
-            [torch.distributed.tensor.Replicate()],
-        )
-
-        # txt_ = kwargs["txt"].clone()
-
-        # inp = img.clone()
-        # vec_ = vec.clone()
-        # txt_ = txt.clone()
-        (
-            img_mod1_shift,
-            img_mod1_scale,
-            img_mod1_gate,
-            img_mod2_shift,
-            img_mod2_scale,
-            img_mod2_gate,
-        ) = self.double_blocks[0].img_mod(vec_).chunk(6, dim=-1)
-        normed_inp = self.double_blocks[0].img_attn_norm.norm(inp)
-        modulated_inp = modulate(normed_inp, shift=img_mod1_shift, scale=img_mod1_scale)
-        if self.cnt == 0 or self.cnt == num_inference_steps - 1:
-            should_calc = True
-            self.accumulated_rel_l1_distance = 0
-        else:
-            coefficients = [
-                7.33226126e02,
-                -4.01131952e02,
-                6.75869174e01,
-                -3.14987800e00,
-                9.61237896e-02,
-            ]
-            rescale_func = np.poly1d(coefficients)
-            assert self.previous_modulated_input is not None, (
-                "previous_modulated_input is not initialized"
-            )
-            self.accumulated_rel_l1_distance += rescale_func(
-                (
-                    (modulated_inp - self.previous_modulated_input).abs().mean()
-                    / self.previous_modulated_input.abs().mean()
-                )
-                .cpu()
-                .item()
-            )
-            if self.accumulated_rel_l1_distance < teache_thresh:
-                should_calc = False
-            else:
-                should_calc = True
-                self.accumulated_rel_l1_distance = 0
-        self.previous_modulated_input = modulated_inp
-        self.cnt += 1
-
-        return not should_calc
-
-    def retrieve_cached_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return hidden_states + self.previous_residual
 
 
 class SingleTokenRefiner(nn.Module):
@@ -1266,4 +1206,291 @@ class FinalLayer(nn.Module):
         return x
 
 
-EntryClass = HunyuanVideoTransformer3DModel
+class HunyuanVideo15ByT5Projection(nn.Module):
+    """Projects ByT5 glyph-text states into the DiT width."""
+
+    def __init__(self, in_dim, hidden_dim, out_dim, dtype=None, prefix: str = ""):
+        super().__init__()
+        self.norm = nn.LayerNorm(in_dim, dtype=dtype)
+        self.linear_1 = ReplicatedLinear(
+            in_dim, hidden_dim, params_dtype=dtype, prefix=f"{prefix}.linear_1"
+        )
+        self.linear_2 = ReplicatedLinear(
+            hidden_dim, hidden_dim, params_dtype=dtype, prefix=f"{prefix}.linear_2"
+        )
+        self.linear_3 = ReplicatedLinear(
+            hidden_dim, out_dim, params_dtype=dtype, prefix=f"{prefix}.linear_3"
+        )
+        self.act = nn.GELU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x, _ = self.linear_1(self.norm(x))
+        x, _ = self.linear_2(self.act(x))
+        x, _ = self.linear_3(self.act(x))
+        return x
+
+
+class HunyuanVideo15VisionProjection(nn.Module):
+    """Projects SigLIP image states into the DiT width."""
+
+    def __init__(self, in_dim, out_dim, dtype=None, prefix: str = ""):
+        super().__init__()
+        self.norm_in = nn.LayerNorm(in_dim, dtype=dtype)
+        self.linear_1 = ReplicatedLinear(
+            in_dim, in_dim, params_dtype=dtype, prefix=f"{prefix}.linear_1"
+        )
+        self.linear_2 = ReplicatedLinear(
+            in_dim, out_dim, params_dtype=dtype, prefix=f"{prefix}.linear_2"
+        )
+        self.norm_out = nn.LayerNorm(out_dim, dtype=dtype)
+        self.act = nn.GELU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x, _ = self.linear_1(self.norm_in(x))
+        x, _ = self.linear_2(self.act(x))
+        return self.norm_out(x)
+
+
+def plan_joint_shard(
+    num_img: int, num_txt: int, sp_size: int, sp_rank: int
+) -> tuple[SpShard, slice, slice]:
+    """Split the joint [image; text] token sequence into equal contiguous SP chunks.
+
+    Returns the shard and this rank's image and text row ranges. Any padding
+    lands at the tail of the last rank, so attention masks it through the
+    tail-pad metadata without moving rows.
+    """
+    total = num_img + num_txt
+    local_len = -(-total // sp_size)
+    if local_len * sp_size - total >= local_len:
+        raise ValueError(
+            f"{total} tokens are too few to split across {sp_size} SP ranks"
+        )
+    shard = SpShard(
+        orig_len=total,
+        local_len=local_len,
+        num_pad=local_len * sp_size - total,
+        sp_size=sp_size,
+        sp_rank=sp_rank,
+    )
+    start, end = sp_rank * local_len, (sp_rank + 1) * local_len
+    img_rows = slice(min(start, num_img), min(end, num_img))
+    txt_rows = slice(max(start - num_img, 0), max(min(end, total) - num_img, 0))
+    return shard, img_rows, txt_rows
+
+
+class HunyuanVideo15Transformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
+    """HunyuanVideo-1.5 DiT: 54 HunyuanVideo double-stream blocks over the video
+    tokens and a joint Qwen2.5-VL / ByT5 / SigLIP condition stream."""
+
+    _fsdp_shard_conditions = [is_double_block, is_refiner_block]
+    _compile_conditions = [is_double_block, is_txt_in]
+    param_names_mapping = HunyuanVideo15Config().param_names_mapping
+    reverse_param_names_mapping = HunyuanVideo15Config().reverse_param_names_mapping
+    lora_param_names_mapping = HunyuanVideo15Config().lora_param_names_mapping
+
+    def __init__(
+        self,
+        config: HunyuanVideo15Config,
+        hf_config: dict[str, Any],
+        quant_config: QuantizationConfig | None = None,
+    ):
+        super().__init__(config=config, hf_config=hf_config)
+
+        self.patch_size = [config.patch_size_t, config.patch_size, config.patch_size]
+        self.in_channels = config.in_channels
+        self.out_channels = config.out_channels
+        self.num_channels_latents = config.num_channels_latents
+        self.hidden_size = config.hidden_size
+        self.num_attention_heads = config.num_attention_heads
+        self.dtype = config.dtype
+        if sum(config.rope_axes_dim) != self.hidden_size // self.num_attention_heads:
+            raise ValueError(
+                f"rope_axes_dim {config.rope_axes_dim} does not sum to the head dim"
+            )
+        self.rotary_emb = NDRotaryEmbedding(
+            rope_dim_list=list(config.rope_axes_dim),
+            rope_theta=config.rope_theta,
+            dtype=torch.float32,
+        )
+
+        prefix = config.prefix
+        self.img_in = PatchEmbed(
+            self.patch_size,
+            self.in_channels,
+            self.hidden_size,
+            dtype=config.dtype,
+            prefix=f"{prefix}.img_in",
+        )
+        self.txt_in = SingleTokenRefiner(
+            config.text_embed_dim,
+            self.hidden_size,
+            self.num_attention_heads,
+            depth=config.num_refiner_layers,
+            dtype=config.dtype,
+            prefix=f"{prefix}.txt_in",
+        )
+        self.byt5_in = HunyuanVideo15ByT5Projection(
+            config.text_embed_2_dim,
+            2048,
+            self.hidden_size,
+            dtype=config.dtype,
+            prefix=f"{prefix}.byt5_in",
+        )
+        self.vision_in = HunyuanVideo15VisionProjection(
+            config.image_embed_dim,
+            self.hidden_size,
+            dtype=config.dtype,
+            prefix=f"{prefix}.vision_in",
+        )
+        # rows: 0 = Qwen2.5-VL text, 1 = ByT5 glyph text, 2 = SigLIP image
+        self.cond_type_embedding = nn.Embedding(3, self.hidden_size, dtype=config.dtype)
+        self.time_in = TimestepEmbedder(
+            self.hidden_size,
+            act_layer="silu",
+            dtype=config.dtype,
+            prefix=f"{prefix}.time_in",
+        )
+        self.time_r_in = (
+            TimestepEmbedder(
+                self.hidden_size,
+                act_layer="silu",
+                dtype=config.dtype,
+                prefix=f"{prefix}.time_r_in",
+            )
+            if config.use_meanflow
+            else None
+        )
+        self.double_blocks = nn.ModuleList(
+            [
+                MMDoubleStreamBlock(
+                    self.hidden_size,
+                    self.num_attention_heads,
+                    mlp_ratio=config.mlp_ratio,
+                    dtype=config.dtype,
+                    supported_attention_backends=self._supported_attention_backends,
+                    prefix=f"{prefix}.double_blocks.{i}",
+                    quant_config=quant_config,
+                )
+                for i in range(config.num_layers)
+            ]
+        )
+        self.final_layer = FinalLayer(
+            self.hidden_size,
+            self.patch_size,
+            self.out_channels,
+            dtype=config.dtype,
+            prefix=f"{prefix}.final_layer",
+        )
+
+        self.__post_init__()
+
+        self.layer_names = ["double_blocks"]
+
+    def _condition_tokens(
+        self,
+        encoder_hidden_states: list[torch.Tensor],
+        image_embeds: torch.Tensor | None,
+        timestep: torch.Tensor,
+    ) -> torch.Tensor:
+        """[image, glyph text, text] condition tokens. The text inputs hold only
+        valid rows, which equals the reference's key mask over padded ones."""
+        mllm_states, byt5_states = encoder_hidden_states
+        type_embeds = self.cond_type_embedding.weight
+        tokens = []
+        if image_embeds is not None:
+            tokens.append(self.vision_in(image_embeds) + type_embeds[2])
+        if byt5_states.shape[1] > 0:
+            tokens.append(self.byt5_in(byt5_states) + type_embeds[1])
+        tokens.append(self.txt_in(mllm_states, timestep) + type_embeds[0])
+        return torch.cat(tokens, dim=1)
+
+    def _image_rope(
+        self, grid: tuple[int, int, int], start: int, end: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """RoPE for flattened image tokens [start, end), cached per request."""
+        forward_batch = get_forward_context().forward_batch
+        cache = (
+            {}
+            if forward_batch is None
+            else forward_batch.extra.setdefault("_hunyuanvideo15_rope", {})
+        )
+        key = (grid, start, end, device)
+        if key not in cache:
+            frame_stride = grid[1] * grid[2]
+            index = torch.arange(start, end, device=device)
+            positions = torch.stack(
+                (
+                    index // frame_stride,
+                    index % frame_stride // grid[2],
+                    index % grid[2],
+                ),
+                dim=1,
+            )
+            cache[key] = self.rotary_emb.forward_uncached(positions)
+        return cache[key]
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: list[torch.Tensor],
+        timestep: torch.Tensor,
+        encoder_hidden_states_image: list[torch.Tensor] | None = None,
+        timestep_r: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        batch_size, channels, frames, height, width = hidden_states.shape
+        if channels < self.in_channels:
+            # text-to-video: no condition latent and an all-zero frame mask
+            hidden_states = torch.cat(
+                [
+                    hidden_states,
+                    hidden_states.new_zeros(
+                        batch_size, self.in_channels - channels, frames, height, width
+                    ),
+                ],
+                dim=1,
+            )
+        grid = (
+            frames // self.patch_size[0],
+            height // self.patch_size[1],
+            width // self.patch_size[2],
+        )
+        num_img = grid[0] * grid[1] * grid[2]
+
+        vec = self.time_in(timestep)
+        if self.time_r_in is not None:
+            vec = vec + self.time_r_in(timestep_r)
+        image_embeds = (
+            encoder_hidden_states_image[0] if encoder_hidden_states_image else None
+        )
+        txt = self._condition_tokens(encoder_hidden_states, image_embeds, timestep)
+        img = self.img_in(hidden_states)
+
+        shard, img_rows, txt_rows = plan_joint_shard(
+            num_img, txt.shape[1], get_sp_world_size(), get_sp_parallel_rank()
+        )
+        joint_attn_kwargs = {}
+        if shard.sp_size > 1:
+            img, txt = img[:, img_rows], txt[:, txt_rows]
+            if shard.local_pad > 0:
+                txt = nn.functional.pad(txt, (0, 0, 0, shard.local_pad))
+            meta = tail_attn_meta(shard, img.shape[0], img.device)
+            if meta is not None:
+                joint_attn_kwargs["attn_mask_meta"] = meta
+        freqs_cis = self._image_rope(grid, img_rows.start, img_rows.stop, img.device)
+
+        for block in self.double_blocks:
+            img, txt = block(
+                img, txt, vec, freqs_cis, joint_attn_kwargs=joint_attn_kwargs
+            )
+
+        img = self.final_layer(img, vec)
+        if shard.sp_size > 1:
+            img = nn.functional.pad(img, (0, 0, 0, shard.local_len - img.shape[1]))
+            img = sequence_model_parallel_all_gather(img.contiguous(), dim=1)
+            img = img[:, :num_img]
+        return unpatchify(img, *grid, self.patch_size, self.out_channels)
+
+
+EntryClass = [HunyuanVideoTransformer3DModel, HunyuanVideo15Transformer3DModel]

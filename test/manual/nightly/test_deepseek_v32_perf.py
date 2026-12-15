@@ -24,9 +24,8 @@ class TestNightlyDeepseekV32Performance(unittest.TestCase):
                     "--trust-remote-code",
                     "--tp",
                     "8",
-                    "--dp",
+                    "--attn-dp-size",
                     "8",
-                    "--enable-dp-attention",
                     "--model-loader-extra-config",
                     '{"enable_multithread_load": true}',
                 ],
@@ -37,9 +36,8 @@ class TestNightlyDeepseekV32Performance(unittest.TestCase):
                     "--trust-remote-code",
                     "--tp",
                     "8",
-                    "--dp",
+                    "--attn-dp-size",
                     "8",
-                    "--enable-dp-attention",
                     "--speculative-algorithm",
                     "EAGLE",
                     "--speculative-num-steps",
@@ -60,9 +58,8 @@ class TestNightlyDeepseekV32Performance(unittest.TestCase):
                     "--trust-remote-code",
                     "--tp",
                     "8",
-                    "--dp",
+                    "--attn-dp-size",
                     "8",
-                    "--enable-dp-attention",
                     "--attention-backend",
                     "dsa",
                     "--dsa-prefill-backend",
@@ -94,7 +91,7 @@ class TestNightlyDeepseekV32Performance(unittest.TestCase):
         cls.runner = NightlyBenchmarkRunner(RESULT_DIR, cls.__name__, cls.base_url)
         cls.runner.setup_result_directory()
 
-    def test_bench_one_batch(self):
+    def test_server_batch(self):
         failed_variants = []
 
         try:
