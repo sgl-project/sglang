@@ -76,7 +76,7 @@ def build_linker_storage_layout(
 ) -> LinkerStorageLayout:
     """Match HiCache's page-unified keys and bytes for a dense MHA or MLA pool."""
     memory = get_memory()
-    if memory.kv_storage_key_scheme != "unified":
+    if memory.hicache_storage_key_scheme != "unified":
         return LinkerStorageLayout(get_model().model_path, None, pool_group.entry_map)
     # Side pools (indexers, windows, Mamba state, drafts) have no page-unified
     # byte order yet, so reject them instead of keying them ad hoc.
@@ -85,7 +85,7 @@ def build_linker_storage_layout(
     )
     if side_pools:
         raise ValueError(
-            "--kv-storage-key-scheme unified with the direct linker supports only a "
+            "--hicache-storage-key-scheme unified with the direct linker supports only a "
             f"dense MHA or MLA KV pool; this model also has: {', '.join(side_pools)}."
         )
     primary = pool_group.entry_map.get(PoolName.KV)
@@ -96,7 +96,7 @@ def build_linker_storage_layout(
     )
     if canonical is None:
         raise ValueError(
-            "--kv-storage-key-scheme unified with the direct linker requires a dense "
+            "--hicache-storage-key-scheme unified with the direct linker requires a dense "
             "MHA or MLA KV pool without packed drafts or scale buffers."
         )
     entry, local_heads = canonical
@@ -112,7 +112,7 @@ def build_linker_storage_layout(
         page_size=entry.page_size,
         rank_replicated=local_heads == 0,
         local_kv_heads=local_heads,
-        head_group=memory.kv_storage_head_partition,
+        head_group=memory.hicache_storage_head_partition,
         attn_tp_rank=parallel.attn_tp_rank,
         attn_tp_size=parallel.attn_tp_size,
         attn_cp_size=params.attn_cp_size,

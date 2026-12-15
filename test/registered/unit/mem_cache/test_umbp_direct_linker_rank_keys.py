@@ -1,25 +1,26 @@
 """Unit tests for the UMBP direct linker's rank-replicated key handling."""
 
 import ctypes
+import os
 import unittest
+from enum import Enum
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
-import sglang.srt.mem_cache.unified_cache.unified_cache_linker as unified_cache_linker
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
-from sglang.srt.mem_cache.hybrid_cache.linker_key_identity import (
-    LinkerStorageLayout,
-)
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
-from sglang.srt.mem_cache.storage.umbp import umbp_direct_linker
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.storage.umbp import umbp_direct_linker, umbp_store
 from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import (
     UMBPDirectLinker,
     _ordered_layers,
     _storage_suffix,
 )
-from sglang.srt.mem_cache.storage.umbp.umbp_store import UMBPStore
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -101,42 +102,66 @@ class TestPackedDraftRanges(CustomTestCase):
 
 
 class TestUnifiedKeys(CustomTestCase):
-    def test_mori_rejects_several_head_groups_per_rank(self):
-        layout = LinkerStorageLayout(
-            "org/model", {PoolName.KV: ["H0", "H1"]}, {}, head_group_num=2
-        )
-        params = SimpleNamespace(
+    def _make_linker(self, head_partition, client=None):
+        pool = MHATokenToKVPool(
+            size=10,
             page_size=2,
-            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: None),
-            tp_cache_group=None,
+            dtype=torch.bfloat16,
+            layer_num=3,
+            device="cpu",
+            enable_memory_saver=False,
+            head_num=4,
+            head_dim=8,
+            kv_cache_layout="nhd",
+            enable_alt_stream=False,
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: pool),
+            page_size=pool.page_size,
+        )
+        config = SimpleNamespace(
+            dram=SimpleNamespace(capacity_bytes=0),
+            ssd=SimpleNamespace(ssd_backend="file"),
+            distributed=None,
+            standalone_process=None,
+        )
+        # Only the external Mori client and its configuration are simulated.
+        imported = (
+            lambda cfg: client,
+            SimpleNamespace(from_environment=lambda: config),
+            SimpleNamespace(Standalone="standalone"),
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         with (
-            mock.patch.object(
-                umbp_direct_linker,
-                "resolve_hybrid_device_pool_group",
-                return_value=SimpleNamespace(rank_replicated=False),
+            mock.patch.object(umbp_store, "_import_umbp_client", return_value=imported),
+            mock.patch.dict(os.environ, UMBP_LAYER_GROUP="2"),
+            get_context().override_server_args(
+                served_model_name="model",
+                hicache_storage_key_scheme="unified",
+                hicache_storage_head_partition=head_partition,
             ),
-            mock.patch.object(
-                umbp_direct_linker, "build_linker_storage_layout", return_value=layout
-            ),
-            self.assertRaisesRegex(ValueError, "one KV head group per rank"),
+            get_parallel().override(attn_tp_rank=0, attn_dcp_rank=0),
         ):
-            UMBPDirectLinker(None, params, components=set())
+            linker = UMBPDirectLinker(
+                None,
+                params,
+                components={ComponentType.FULL},
+                extra_config={"extra_backend_tag": "tenant"},
+            )
+        self.addCleanup(linker.close)
+        return linker, pool
+
+    def test_mori_rejects_several_head_groups_per_rank(self):
+        with self.assertRaisesRegex(ValueError, "one KV head group per rank"):
+            self._make_linker(head_partition=2)
 
     def test_unified_offload_and_layer_wise_restore(self):
-        buffers = [
-            torch.arange(12 * 4 * 8, dtype=torch.int16).reshape(12, 4, 8) + 1000 * i
-            for i in range(6)
-        ]
-        entry = DevicePoolEntry(
-            name=PoolName.KV,
-            indices_from_pool=PoolName.KV,
-            device_pool=None,
-            components=[buffers],
-            layer_mapping={0: (0, 1), 1: (2, 3), 2: (4, 5)},
-            page_size=2,
-            rows_are_pages=False,
-        )
         objects = {}
 
         def put(keys, object_sizes, ptrs, sizes, offsets):
@@ -161,22 +186,24 @@ class TestUnifiedKeys(CustomTestCase):
                     ctypes.memmove(ptr, objects[key][offset : offset + length], length)
             return [True] * len(keys)
 
-        linker = UMBPDirectLinker.__new__(UMBPDirectLinker)
-        linker.storage = UMBPStore.__new__(UMBPStore)
-        linker.storage.config_prefix = "tenant_model"
-        linker.storage.kv_rank_suffix = "unused"
-        linker.storage.linker_pool_suffixes = {PoolName.KV: ["H0"]}
-        linker.storage.client = SimpleNamespace(
+        mode = Enum("DeploymentMode", "Local StandaloneProcess")
+        client = SimpleNamespace(
+            get_deployment_mode=lambda: mode.Local,
+            supports_ranged_io=lambda: True,
+            register_memory=lambda ptr, size: True,
             batch_put_ranges_from_ptr=put,
             batch_get_ranges_into_ptr=get,
             batch_exists=lambda keys: [key in objects for key in keys],
         )
-        linker.pools = linker.storage.registered_pools = {PoolName.KV: entry}
-        linker.pool_layers = {PoolName.KV: _ordered_layers(entry)}
-        linker.layer_group = 2
-        linker.num_layers = 3
-        linker._async_offload_index_snapshot = False
-        linker._stats = {"offload": 0, "offload_batches": 0}
+        linker, pool = self._make_linker(head_partition=4, client=client)
+        entry = linker.pools[PoolName.KV]
+        buffers = [
+            buffer.view(torch.int16)
+            for pair in zip(pool.k_buffer, pool.v_buffer, strict=True)
+            for buffer in pair
+        ]
+        for i, buffer in enumerate(buffers):
+            buffer.copy_(torch.arange(buffer.numel()).reshape_as(buffer) + 1000 * i)
         # A packed page carries six ranges, so each call holds one object.
         self.enterContext(mock.patch.object(umbp_direct_linker, "RANGES_PER_CALL", 6))
         range_meta = self.enterContext(
@@ -186,7 +213,6 @@ class TestUnifiedKeys(CustomTestCase):
                 wraps=entry.get_prepared_layers_range_meta,
             )
         )
-        linker.layer_done_counter = unified_cache_linker.LayerWiseLoadCounter(3)
         counter_index = linker.layer_done_counter.update_producer()
         ready = SimpleNamespace(synchronize=lambda: None)
         source_slots = torch.tensor([6, 7, 2, 3])
@@ -196,10 +222,13 @@ class TestUnifiedKeys(CustomTestCase):
         )
         self.assertTrue(linker._run_offload([([offload], ready)]))
         self.assertEqual(linker._page_exists(["a", "b"], offload), [True, True])
+        (suffix,) = linker.storage.linker_pool_suffixes[PoolName.KV]
+        self.assertRegex(suffix, r"^ukv1-[0-9a-f]{16}_L0-3_H0$")
         for page, start in (("a", 6), ("b", 2)):
             expected = torch.stack([b[start : start + 2] for b in buffers])
             self.assertEqual(
-                objects[f"tenant_model_{page}_H0"], expected.numpy().tobytes()
+                objects[f"tenant_model-dtype_bfloat16_{page}_{suffix}"],
+                expected.numpy().tobytes(),
             )
 
         load = PoolTransfer(name=PoolName.KV, keys=["a", "b"], host_indices=dest_slots)

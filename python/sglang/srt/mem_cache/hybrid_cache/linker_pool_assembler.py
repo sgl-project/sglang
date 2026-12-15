@@ -458,7 +458,7 @@ def _build_kv_device_pool_group(
         return _build_dsa_device_pool_group(kvcache, page_size, mtp_draft_device_pools)
     if (
         not isinstance(kvcache, (MHATokenToKVPool, MLATokenToKVPool))
-        or get_memory().kv_storage_key_scheme != "unified"
+        or get_memory().hicache_storage_key_scheme != "unified"
     ):
         raise ValueError(
             "The direct external linker supports only DSA among single KV "

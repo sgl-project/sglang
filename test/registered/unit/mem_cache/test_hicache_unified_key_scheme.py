@@ -38,7 +38,7 @@ def _resolve(**overrides):
         model_path="dummy",
         enable_hierarchical_cache=True,
         hicache_storage_backend="file",
-        kv_storage_key_scheme="unified",
+        hicache_storage_key_scheme="unified",
     )
     fields.update(overrides)
     args = ServerArgs(**fields)
@@ -53,27 +53,27 @@ class TestUnifiedKeySchemeArgs(CustomTestCase):
     def test_page_unified_storage_requires_distinct_keys(self):
         with self.assertRaisesRegex(ValueError, "requires.*unified"):
             _resolve(
-                kv_storage_key_scheme="rank-suffix",
+                hicache_storage_key_scheme="rank-suffix",
                 hicache_mem_layout="page_unified",
             )
         args = _resolve(
-            kv_storage_key_scheme="rank-suffix",
+            hicache_storage_key_scheme="rank-suffix",
             hicache_mem_layout="page_unified",
             hicache_storage_backend=None,
         )
         self.assertEqual(resolution_result(args, "hicache_mem_layout"), "page_unified")
 
     def test_partition_configs_require_the_unified_scheme(self):
-        with self.assertRaisesRegex(ValueError, "require --kv-storage-key-scheme"):
+        with self.assertRaisesRegex(ValueError, "require --hicache-storage-key-scheme"):
             _resolve(
-                kv_storage_key_scheme="rank-suffix",
-                kv_storage_head_partition=2,
+                hicache_storage_key_scheme="rank-suffix",
+                hicache_storage_head_partition=2,
             )
 
     def test_non_positive_partition_config_is_refused(self):
         for field in (
-            "kv_storage_head_partition",
-            "kv_storage_layer_partition",
+            "hicache_storage_head_partition",
+            "hicache_storage_layer_partition",
         ):
             with (
                 self.subTest(field=field),
@@ -98,10 +98,10 @@ class TestUnifiedKeySchemeArgs(CustomTestCase):
             _resolve(
                 **linker_args,
                 unified_cache_external_linker_backend=backend,
-                kv_storage_head_partition=2,
+                hicache_storage_head_partition=2,
             )
         for fields, message in (
-            (dict(kv_storage_layer_partition=4), "layer-partition"),
+            (dict(hicache_storage_layer_partition=4), "layer-partition"),
             (dict(pp_size=2, disaggregation_mode="prefill"), "PP"),
             (dict(attn_cp_size=2, enable_prefill_cp=True), "attention CP"),
             (dict(dcp_size=2), "DCP"),
@@ -187,9 +187,9 @@ class TestDSV4ControllerUnifiedKeys(CustomTestCase):
             pp_size=2,
         )
         memory = SimpleNamespace(
-            kv_storage_key_scheme="unified",
-            kv_storage_head_partition=None,
-            kv_storage_layer_partition=None,
+            hicache_storage_key_scheme="unified",
+            hicache_storage_head_partition=None,
+            hicache_storage_layer_partition=None,
         )
         with (
             patch(
@@ -284,9 +284,9 @@ class TestControllerUnifiedKeys(CustomTestCase):
 
     def _suffixes(self, controller, *, attn_cp_size=1):
         memory = SimpleNamespace(
-            kv_storage_key_scheme="unified",
-            kv_storage_head_partition=4,
-            kv_storage_layer_partition=4,
+            hicache_storage_key_scheme="unified",
+            hicache_storage_head_partition=4,
+            hicache_storage_layer_partition=4,
         )
         parallel = SimpleNamespace(
             tp_rank=5,
@@ -402,7 +402,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
                             config.is_storage_writer, (tp_rank, cp_rank) in expected
                         )
                         memory = SimpleNamespace(
-                            kv_storage_key_scheme=(
+                            hicache_storage_key_scheme=(
                                 "unified" if unified else "rank-suffix"
                             )
                         )
@@ -510,9 +510,9 @@ class TestControllerUnifiedKeys(CustomTestCase):
                     pp_size=2,
                 )
                 memory = SimpleNamespace(
-                    kv_storage_key_scheme="unified",
-                    kv_storage_head_partition=2,
-                    kv_storage_layer_partition=2,
+                    hicache_storage_key_scheme="unified",
+                    hicache_storage_head_partition=2,
+                    hicache_storage_layer_partition=2,
                 )
                 with (
                     patch(

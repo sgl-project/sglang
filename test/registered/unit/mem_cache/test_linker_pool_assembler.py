@@ -398,49 +398,46 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         )
         from sglang.srt.runtime_context import get_context, get_parallel
 
-        def make_pool(cls):
-            pool = cls.__new__(cls)
-            pool.page_size = 2
-            pool.layer_num = 1
-            pool.start_layer = 0
-            pool.dtype = pool.store_dtype = torch.bfloat16
-            pool.kv_cache_dim = 16
-            pool.kv_buffer = [torch.zeros((8, 1, 16), dtype=pool.store_dtype)]
-            return pool
-
-        dsa = make_pool(DSATokenToKVPool)
-        dsa.index_key_cache = SimpleNamespace(
-            buffer=[torch.zeros((4, 64), dtype=torch.uint8)]
+        pool_kwargs = dict(
+            size=64,
+            page_size=64,
+            dtype=torch.bfloat16,
+            kv_lora_rank=8,
+            qk_rope_head_dim=8,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
         )
-        mla = make_pool(MLATokenToKVPool)
 
         def build(target, drafts=()):
             params = CacheInitParams(
                 disable=False,
                 req_to_token_pool=None,
                 token_to_kv_pool_allocator=None,
-                page_size=2,
+                page_size=target.page_size,
+                mtp_draft_device_pools=drafts,
             )
-            params.mtp_draft_device_pools = drafts
-            with (
-                get_context().override_server_args(
-                    served_model_name="org/target", kv_storage_key_scheme="unified"
-                ),
-                get_parallel().override(attn_tp_rank=0),
-            ):
-                group = resolve_hybrid_device_pool_group(
-                    kvcache=target,
-                    page_size=2,
-                    params=params,
-                    components={ComponentType.FULL},
-                )
-                return build_linker_storage_layout(target, group, params=params)
+            group = resolve_hybrid_device_pool_group(
+                kvcache=target,
+                page_size=target.page_size,
+                params=params,
+                components={ComponentType.FULL},
+            )
+            return build_linker_storage_layout(target, group, params=params)
 
-        self.assertEqual(list(build(mla).entries), [PoolName.KV])
-        with self.assertRaisesRegex(ValueError, "indexer"):
-            build(dsa)
-        with self.assertRaisesRegex(ValueError, "without packed drafts"):
-            build(mla, drafts=(make_pool(MLATokenToKVPool),))
+        with (
+            get_context().override_server_args(
+                served_model_name="org/target", hicache_storage_key_scheme="unified"
+            ),
+            get_parallel().override(attn_tp_rank=0, attn_cp_size=1, attn_dcp_size=1),
+        ):
+            mla = MLATokenToKVPool(**pool_kwargs)
+            dsa = DSATokenToKVPool(index_head_dim=128, kv_cache_dim=16, **pool_kwargs)
+            self.assertEqual(list(build(mla).entries), [PoolName.KV])
+            with self.assertRaisesRegex(ValueError, "indexer"):
+                build(dsa)
+            with self.assertRaisesRegex(ValueError, "without packed drafts"):
+                build(mla, drafts=(MLATokenToKVPool(**pool_kwargs),))
 
     def test_unified_linker_rejects_non_token_major_mha(self):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -468,7 +465,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             page_size=2,
         )
         with (
-            get_context().override_server_args(kv_storage_key_scheme="unified"),
+            get_context().override_server_args(hicache_storage_key_scheme="unified"),
             self.assertRaisesRegex(ValueError, "token-major"),
         ):
             resolve_hybrid_device_pool_group(

@@ -1999,9 +1999,9 @@ class TestShardedStorageAttach(CustomTestCase):
                 cache_controller_module,
                 "get_memory",
                 return_value=SimpleNamespace(
-                    kv_storage_key_scheme=key_scheme,
-                    kv_storage_head_partition=1,
-                    kv_storage_layer_partition=1,
+                    hicache_storage_key_scheme=key_scheme,
+                    hicache_storage_head_partition=1,
+                    hicache_storage_layer_partition=1,
                 ),
             ),
         ):

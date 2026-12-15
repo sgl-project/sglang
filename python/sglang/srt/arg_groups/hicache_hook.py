@@ -289,12 +289,12 @@ def _dsa_mtp_packs_into_dcp_host(server_args: Any) -> bool:
 
 
 def resolve_hicache_key_scheme(server_args: Any):
-    """Validate --kv-storage-key-scheme and resolve what it implies."""
+    """Validate --hicache-storage-key-scheme and resolve what it implies."""
     cfg = resolving_view(server_args)
-    unified = cfg.kv_storage_key_scheme == "unified"
+    unified = cfg.hicache_storage_key_scheme == "unified"
     partition_configs = (
-        cfg.kv_storage_head_partition is not None
-        or cfg.kv_storage_layer_partition is not None
+        cfg.hicache_storage_head_partition is not None
+        or cfg.hicache_storage_layer_partition is not None
     )
     if not unified:
         if (
@@ -303,16 +303,16 @@ def resolve_hicache_key_scheme(server_args: Any):
         ):
             raise ValueError(
                 "--hicache-mem-layout page_unified with storage requires "
-                "--kv-storage-key-scheme unified to distinguish its byte order."
+                "--hicache-storage-key-scheme unified to distinguish its byte order."
             )
         if partition_configs:
             raise ValueError(
-                "--kv-storage-head-partition / --kv-storage-layer-partition "
-                "require --kv-storage-key-scheme unified."
+                "--hicache-storage-head-partition / --hicache-storage-layer-partition "
+                "require --hicache-storage-key-scheme unified."
             )
         return
 
-    for name in ("kv_storage_head_partition", "kv_storage_layer_partition"):
+    for name in ("hicache_storage_head_partition", "hicache_storage_layer_partition"):
         value = getattr(cfg, name)
         if value is not None and value <= 0:
             raise ValueError(
@@ -321,25 +321,25 @@ def resolve_hicache_key_scheme(server_args: Any):
     if cfg.enable_unified_cache_external_linker:
         if (
             cfg.unified_cache_external_linker_backend not in ("mooncake", "mori")
-            or cfg.kv_storage_layer_partition is not None
+            or cfg.hicache_storage_layer_partition is not None
             or cfg.pp_size > 1
             or cfg.attn_cp_size > 1
             or cfg.dcp_size > 1
         ):
             raise ValueError(
-                "--kv-storage-key-scheme unified with the direct linker requires "
+                "--hicache-storage-key-scheme unified with the direct linker requires "
                 "the Mooncake or Mori backend, PP, attention CP, and DCP sizes of 1, "
-                "and no --kv-storage-layer-partition."
+                "and no --hicache-storage-layer-partition."
             )
         return
     if cfg.hicache_storage_backend is None:
         raise ValueError(
-            "--kv-storage-key-scheme unified names L3 objects, so it needs "
+            "--hicache-storage-key-scheme unified names L3 objects, so it needs "
             "--hicache-storage-backend."
         )
     if cfg.hicache_storage_backend not in UNIFIED_KEY_SCHEME_STORAGE_BACKENDS:
         raise NotImplementedError(
-            f"--kv-storage-key-scheme unified supports the "
+            f"--hicache-storage-key-scheme unified supports the "
             f"{', '.join(UNIFIED_KEY_SCHEME_STORAGE_BACKENDS)} backends; got "
             f"{cfg.hicache_storage_backend!r}."
         )
@@ -348,12 +348,12 @@ def resolve_hicache_key_scheme(server_args: Any):
         # part of the model-global grid, so they would land inside a named
         # chunk unnamed.
         raise NotImplementedError(
-            "--kv-storage-key-scheme unified does not support speculative "
+            "--hicache-storage-key-scheme unified does not support speculative "
             "decoding: the draft layers are not part of the L3 layer grid."
         )
     if cfg.dcp_size > 1:
         raise NotImplementedError(
-            "--kv-storage-key-scheme unified does not support decode "
+            "--hicache-storage-key-scheme unified does not support decode "
             "context parallelism (--dcp-size > 1): a DCP rank holds "
             "sub-page slices, which need token-granule storage keys."
         )
@@ -364,7 +364,7 @@ def resolve_hicache_key_scheme(server_args: Any):
     resolutions = {}
     if cfg.hicache_mem_layout != "page_unified":
         logger.warning(
-            "--kv-storage-key-scheme unified stores objects in the "
+            "--hicache-storage-key-scheme unified stores objects in the "
             "page_unified byte order; replacing --hicache-mem-layout %r.",
             cfg.hicache_mem_layout,
         )
@@ -373,7 +373,7 @@ def resolve_hicache_key_scheme(server_args: Any):
         # Only the kernel backend relayouts; the copy engine moves a page block
         # verbatim and cannot produce this order.
         logger.warning(
-            "--kv-storage-key-scheme unified needs the kernel io backend; "
+            "--hicache-storage-key-scheme unified needs the kernel io backend; "
             "replacing --hicache-io-backend %r.",
             cfg.hicache_io_backend,
         )

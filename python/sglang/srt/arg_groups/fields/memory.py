@@ -223,7 +223,7 @@ class Memory(msgspec.Struct):
         ),
     ] = 8
 
-    kv_storage_key_scheme: A[
+    hicache_storage_key_scheme: A[
         str,
         Arg(
             help=(
@@ -245,11 +245,11 @@ class Memory(msgspec.Struct):
             choices=["rank-suffix", "unified"],
         ),
     ] = "rank-suffix"
-    kv_storage_head_partition: A[
+    hicache_storage_head_partition: A[
         Optional[int],
         Arg(
             help=(
-                "KV heads per L3 chunk under --kv-storage-key-scheme "
+                "KV heads per L3 chunk under --hicache-storage-key-scheme "
                 "unified. A FLEET-WIDE agreement, not a local tuning knob: it "
                 "fixes chunk boundaries, and the boundaries are part of the key "
                 "namespace. Set it to total_kv_heads divided by the lcm of the "
@@ -261,13 +261,13 @@ class Memory(msgspec.Struct):
             ),
         ),
     ] = None
-    kv_storage_layer_partition: A[
+    hicache_storage_layer_partition: A[
         Optional[int],
         Arg(
             help=(
-                "Layers per L3 chunk under --kv-storage-key-scheme "
+                "Layers per L3 chunk under --hicache-storage-key-scheme "
                 "unified; the pipeline-parallel counterpart of "
-                "--kv-storage-head-partition and equally fleet-wide. Every "
+                "--hicache-storage-head-partition and equally fleet-wide. Every "
                 "stage must START on a multiple of it; only the final stage may "
                 "end short, and that remainder forms the last chunk. Unset, "
                 "each stage stores its own layer range and shares only with an "

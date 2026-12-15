@@ -185,8 +185,8 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             # the Mooncake linker repacks them through GPU staging.
             raise ValueError(
                 "The Mori linker needs one KV head group per rank under "
-                f"--kv-storage-key-scheme unified, but this rank holds "
-                f"{layout.head_group_num}. Set --kv-storage-head-partition to "
+                f"--hicache-storage-key-scheme unified, but this rank holds "
+                f"{layout.head_group_num}. Set --hicache-storage-head-partition to "
                 "the rank's KV head count, or use the Mooncake linker."
             )
         self.pools = layout.entries
