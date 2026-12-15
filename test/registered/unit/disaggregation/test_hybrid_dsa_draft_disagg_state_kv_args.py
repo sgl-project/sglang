@@ -6,6 +6,10 @@ from types import SimpleNamespace
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.utils import setup_state_kv_args
+from sglang.srt.mem_cache.dsa_cache_layer_split import (
+    LayerSplitDSATokenToKVPool,
+    LayerSplitIndexKeyCache,
+)
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -20,6 +24,7 @@ def _dsa_pool(tag, layers):
     pool = object.__new__(DSATokenToKVPool)
     pool.use_dsa = True
     pool.layer_num = layers
+    pool.model_layer_ids = tuple(range(layers))
     pool.index_kpool = 4
     pool.kpool_use_compress = True
     pool.index = [f"{tag}I{i}" for i in range(layers)]
@@ -75,9 +80,34 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         )
         return kv_args
 
+    def test_index_k_ids_follow_owned_buffers(self):
+        pool = object.__new__(LayerSplitDSATokenToKVPool)
+        pool.model_layer_ids = (12, 16, 20, 24)
+        pool.layer_num = 4
+        pool.start_layer = 8
+        pool._is_layer_owned = lambda layer: layer in (10, 11)
+        cache = object.__new__(LayerSplitIndexKeyCache)
+        cache.pool = pool
+        pool.index_key_cache = cache
+        self.assertEqual(pool.get_index_k_state_layer_ids(), [20, 24])
+
+    def test_plain_dsa_publishes_global_index_k_ids(self):
+        self.target = _dsa_pool("t", 4)
+        self.target.model_layer_ids = (12, 13, 14, 18)
+        self.target.layer_router = SimpleNamespace(
+            sub_pool=lambda kind: None, wrapped_view=lambda: None
+        )
+        args = self._run(None)
+        self.assertEqual(
+            args.state_layer_ids[args.state_types.index(StateType.DSA)],
+            [12, 13, 14, 18],
+        )
+
     def test_draft_entries_follow_the_targets_in_the_same_components(self):
         draft = _dsa_pool("d", 1)
+        self.target_dsa.model_layer_ids = tuple(range(0, 44, 4))
         kv_args = self._run(draft)
+        self.assertEqual(kv_args.state_layer_ids[1], [*range(0, 44, 4), NUM_LAYERS])
         self.assertEqual(
             kv_args.state_types, [StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL]
         )
