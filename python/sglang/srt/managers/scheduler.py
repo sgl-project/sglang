@@ -827,12 +827,7 @@ class Scheduler(
 
         # Init PD disaggregation; its queues take the request retirer.
         self.init_disaggregation()
-        if self.rust_server is not None:
-            self.rust_server.bind_pd_queues(
-                self.disaggregation_mode,
-                self.disagg_prefill_bootstrap_queue,
-                self.disagg_decode_prealloc_queue,
-            )
+        self.maybe_bind_pd_shutdown_drain()
 
         # Init Ngram Embedding
         self.maybe_init_ngram_embedding()
@@ -1986,6 +1981,14 @@ class Scheduler(
                 dtype=self.model_config.dtype,
                 hf_config=self.model_config.hf_config,
                 scheduler=self,
+            )
+
+    def maybe_bind_pd_shutdown_drain(self) -> None:
+        if self.rust_server is not None:
+            self.rust_server.bind_pd_queues(
+                self.disaggregation_mode,
+                self.disagg_prefill_bootstrap_queue,
+                self.disagg_decode_prealloc_queue,
             )
 
     def init_streams(self, model_runner) -> None:
