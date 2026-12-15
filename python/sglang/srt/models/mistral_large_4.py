@@ -7,12 +7,8 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
-    is_fp8_indexer_supported,
-)
 from sglang.kernels.ops.attention.ssmax import ssmax_scale_q
 from sglang.srt.configs.model_config import dsa_kv_source_layers
-from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from sglang.srt.layers.moe import get_moe_runner_backend
@@ -137,16 +133,6 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.indexer.q_input_norm = LayerNorm(
                 self.hidden_size, eps=config.indexer_norm_eps
             )
-            if (
-                not envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.is_set()
-                and envs.SGLANG_DSA_FUSE_TOPK.get()
-                and is_fp8_indexer_supported()
-                and self.indexer.n_heads in (32, 64)
-                and self.indexer.index_topk in (512, 1024, 2048)
-                and self.indexer.num_init_tokens == 0
-                and self.indexer.num_local_tokens == 0
-            ):
-                self.indexer.use_prefill_lite_topk = True
 
     def _build_nope_projections(
         self, *, quant_config: Optional[QuantizationConfig], prefix: str

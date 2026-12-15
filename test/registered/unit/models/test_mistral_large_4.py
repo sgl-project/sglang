@@ -775,6 +775,37 @@ class TestMistralLarge4IndexerSSMax(CustomTestCase):
         factor = log1p_pos[:4, None] * s + b
         self.assertTrue(torch.equal(out, (weights.float() * factor).to(weights.dtype)))
 
+    def test_sampled_prefill_topk_defaults_on_for_ml4_and_respects_opt_out(self):
+        """ML4 enables LITE_TOPK by default when SGLANG_OPT_USE_PREFILL_LITE_TOPK
+        is unset, respects explicit =0 opt-out, and leaves other models off."""
+        indexer = object.__new__(Indexer)
+        indexer._INDEX_K_DTYPE = "fp8"
+        indexer.n_heads = 64
+        indexer.index_topk = 2048
+        indexer.num_init_tokens = 0
+        indexer.num_local_tokens = 0
+        indexer.linear_gate = None
+
+        ml4_cfg = SimpleNamespace(architectures=["MistralLarge4ForCausalLM"])
+        other_cfg = SimpleNamespace(architectures=["DeepseekV32ForCausalLM"])
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k != "SGLANG_OPT_USE_PREFILL_LITE_TOPK"
+        }
+
+        with (
+            patch.object(dsa_indexer_mod, "is_fp8_indexer_supported", return_value=True),
+            patch.dict(os.environ, clean_env, clear=True),
+        ):
+            self.assertEqual(
+                indexer._choose_sampled_prefill_topk(ml4_cfg),
+                dsa_indexer_mod.SampledPrefillTopk.LITE_TOPK,
+            )
+            self.assertIsNone(indexer._choose_sampled_prefill_topk(other_cfg))
+            with patch.dict(os.environ, {"SGLANG_OPT_USE_PREFILL_LITE_TOPK": "0"}):
+                self.assertIsNone(indexer._choose_sampled_prefill_topk(ml4_cfg))
+
 
 if __name__ == "__main__":
     unittest.main()

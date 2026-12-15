@@ -3462,12 +3462,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or self.attn_tp_size
                             == target_rank_registration_info.dst_attn_tp_size
                         ):
-                            dst_kv_item_lens = (
-                                target_rank_registration_info.dst_kv_item_lens
-                            )
                             extra_kwargs = (
-                                {"dst_kv_item_lens": dst_kv_item_lens}
-                                if dst_kv_item_lens and 0 in dst_kv_item_lens
+                                {
+                                    "dst_kv_item_lens": target_rank_registration_info.dst_kv_item_lens
+                                }
+                                if target_rank_registration_info.has_elided_dst_kv
                                 else {}
                             )
                             ret = self.send_kvcache(

@@ -34,6 +34,7 @@ from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
 )
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
 from sglang.srt.compilation.compilation_config import register_split_op
+from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_dcp import (
     dcp_all_gather_rows_,
@@ -523,6 +524,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.ssmax_scaling_s: Optional[nn.Parameter] = None
         self.ssmax_scaling_b: Optional[nn.Parameter] = None
         self.q_input_norm: Optional[nn.Module] = None
+        self._q_input_norm_fp8_fusable: Optional[bool] = None
         if config is not None and getattr(config, "indexer_ssmax_scaling", False):
             if not self.use_dsa_indexer_fusion:
                 raise NotImplementedError(
@@ -549,7 +551,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
         if enable_flashindexer:
             self._init_flashindexer_gate()
-        self.sampled_prefill_topk = self._choose_sampled_prefill_topk()
+        self.sampled_prefill_topk = self._choose_sampled_prefill_topk(config)
         if dsa_shards_index_k() and (self.num_init_tokens or self.num_local_tokens):
             raise ValueError(
                 "DSA with --dcp-size > 1 does not support index_init_tokens / "
@@ -688,10 +690,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             logger.info("Enabled AITER fused FP8 DSA indexer writer")
             _FUSED_FP8_WRITER_LOGGED = True
 
-    def _choose_sampled_prefill_topk(self) -> Optional[SampledPrefillTopk]:
+    def _choose_sampled_prefill_topk(
+        self, config: Optional[Any] = None
+    ) -> Optional[SampledPrefillTopk]:
         """None keeps dense logits + top-k."""
+        if envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.is_set():
+            use_prefill_lite_topk = envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get()
+        else:
+            use_prefill_lite_topk = envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get() or (
+                config is not None and is_mistral_large_4(config)
+            )
         if not (
-            envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get()
+            use_prefill_lite_topk
             and envs.SGLANG_DSA_FUSE_TOPK.get()
             and self.num_init_tokens == 0
             and self.num_local_tokens == 0
@@ -897,47 +907,56 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _norm_q_lora(self, q_lora: torch.Tensor) -> torch.Tensor:
         return q_lora if self.q_input_norm is None else self.q_input_norm(q_lora)
 
-    def _can_fuse_q_input_norm_fp8(self, q_lora: torch.Tensor) -> bool:
+    def _is_q_input_norm_fp8_fusable(self) -> bool:
+        if self._q_input_norm_fp8_fusable is not None:
+            return self._q_input_norm_fp8_fusable
+        fusable = False
         if (
-            self.q_input_norm is None
-            or not _is_cuda
-            or not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
-            or q_lora.ndim != 2
-            or q_lora.dtype != torch.bfloat16
-            or not q_lora.is_cuda
-            or q_lora.shape[1] % 128 != 0
-            or torch.compiler.is_compiling()
+            self.q_input_norm is not None
+            and _is_cuda
+            and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
         ):
-            return False
-        from functools import partial
+            from functools import partial
 
-        from sglang.srt.layers.layernorm import LayerNorm
-        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
-        from sglang.srt.layers.quantization.fp8_utils import (
-            _deepgemm_block_fp8_supported,
-            deepgemm_w8a8_block_fp8_linear_with_fallback,
-        )
-
-        if not isinstance(self.q_input_norm, LayerNorm):
-            return False
-        method = self.wq_b.quant_method
-        if not (
-            type(method) is Fp8LinearMethod
-            and method.weight_block_size == [128, 128]
-            and method.quant_config.activation_scheme == "dynamic"
-            and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
-            and self.wq_b.bias is None
-            and self.wq_b.weight_scale_inv is not None
-        ):
-            return False
-        backend = method.w8a8_block_fp8_linear
-        if isinstance(backend, partial):
-            backend = backend.func
-        return (
-            backend is deepgemm_w8a8_block_fp8_linear_with_fallback
-            and _deepgemm_block_fp8_supported(
-                self.wq_b.weight.shape, method.weight_block_size, torch.bfloat16
+            from sglang.srt.layers.layernorm import LayerNorm
+            from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+            from sglang.srt.layers.quantization.fp8_utils import (
+                _deepgemm_block_fp8_supported,
+                deepgemm_w8a8_block_fp8_linear_with_fallback,
             )
+
+            method = self.wq_b.quant_method
+            if (
+                isinstance(self.q_input_norm, LayerNorm)
+                and type(method) is Fp8LinearMethod
+                and method.weight_block_size == [128, 128]
+                and method.quant_config.activation_scheme == "dynamic"
+                and not (
+                    method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8
+                )
+                and self.wq_b.bias is None
+                and self.wq_b.weight_scale_inv is not None
+            ):
+                backend = method.w8a8_block_fp8_linear
+                if isinstance(backend, partial):
+                    backend = backend.func
+                fusable = (
+                    backend is deepgemm_w8a8_block_fp8_linear_with_fallback
+                    and _deepgemm_block_fp8_supported(
+                        self.wq_b.weight.shape, method.weight_block_size, torch.bfloat16
+                    )
+                )
+        self._q_input_norm_fp8_fusable = fusable
+        return fusable
+
+    def _can_fuse_q_input_norm_fp8(self, q_lora: torch.Tensor) -> bool:
+        return (
+            self._is_q_input_norm_fp8_fusable()
+            and q_lora.ndim == 2
+            and q_lora.dtype == torch.bfloat16
+            and q_lora.is_cuda
+            and q_lora.shape[1] % 128 == 0
+            and not torch.compiler.is_compiling()
         )
 
     def _project_q(

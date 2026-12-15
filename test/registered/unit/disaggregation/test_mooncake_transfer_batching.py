@@ -868,6 +868,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             dst_aux_ptrs=[2000],
             dst_aux_item_lens=[16],
             num_draft_entries=None,
+            has_elided_dst_kv=False,
         )
         manager = SimpleNamespace(
             enable_trace=False,

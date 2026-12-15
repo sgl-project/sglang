@@ -1682,7 +1682,14 @@ class TestNixlElidedSharedKV(CustomTestCase):
         self.assertEqual(num_kv_slots([128, 0, 512], [32, 0, 128]), 4)
         self.assertEqual(num_kv_slots([0, 0], [0, 0]), 0)
 
-    def _make_manager(self, *, src_item_lens, dst_item_lens):
+    def _make_manager(
+        self,
+        *,
+        src_item_lens,
+        dst_item_lens,
+        src_mem_kinds=None,
+        dst_mem_kinds=None,
+    ):
         mgr = object.__new__(NixlKVManager)
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.is_mla_backend = True
@@ -1690,10 +1697,14 @@ class TestNixlElidedSharedKV(CustomTestCase):
         mgr.attn_tp_size = 4
         mgr.pp_size = 1
         mgr.src_mem_kind = "VRAM"
-        src_ptrs = [0x1000, 0x2000, 0x3000]
-        dst_ptrs = [0x5000, 0x6000, 0x7000]
+        n = len(src_item_lens)
+        src_mem_kinds = src_mem_kinds or ["VRAM"] * n
+        dst_mem_kinds = dst_mem_kinds or ["VRAM"] * n
+        src_ptrs = [0x1000 * (i + 1) for i in range(n)]
+        dst_ptrs = [0x5000 + 0x1000 * i for i in range(n)]
         src_data_lens = [item_len * 4 for item_len in src_item_lens]
         mgr._num_slots_src = num_kv_slots(src_data_lens, src_item_lens)
+        mgr._prepared_kv_num_entries = 0
         mgr.kv_args = SimpleNamespace(
             gpu_id=0,
             engine_rank=0,
@@ -1703,7 +1714,7 @@ class TestNixlElidedSharedKV(CustomTestCase):
             kv_data_ptrs=src_ptrs,
             kv_data_lens=src_data_lens,
             kv_item_lens=src_item_lens,
-            kv_data_mem_kinds=["VRAM"] * 3,
+            kv_data_mem_kinds=src_mem_kinds,
             mla_compression_ratios=None,
         )
         agent = ReloadFakeAgent()
@@ -1740,7 +1751,7 @@ class TestNixlElidedSharedKV(CustomTestCase):
             agent_name="decode",
             agent_metadata=b"decode",
             dst_kv_ptrs=dst_ptrs,
-            dst_kv_mem_kinds=["VRAM"] * 3,
+            dst_kv_mem_kinds=dst_mem_kinds,
             dst_aux_ptrs=[],
             dst_aux_item_lens=None,
             dst_state_data_ptrs=[],
@@ -1813,6 +1824,27 @@ class TestNixlElidedSharedKV(CustomTestCase):
         src_descs, dst_descs = agent.get_xfer_descs_calls
         np.testing.assert_array_equal(src_descs[0], [[0x1020, 32, 0], [0x3080, 128, 0]])
         np.testing.assert_array_equal(dst_descs[0], [[0x5040, 32, 0], [0x7100, 128, 0]])
+
+    def test_mixed_memory_prepared_kv_skips_elided_layers_and_sends_active_count(self):
+        mgr, agent = self._make_manager(
+            src_item_lens=[32, 0, 64, 128],
+            dst_item_lens=[32, 0, 64, 128],
+            src_mem_kinds=["VRAM", "VRAM", "VRAM", "VRAM"],
+            dst_mem_kinds=["DRAM", "DRAM", "DRAM", "VRAM"],
+        )
+        segments = mgr.decode_kv_args_table["decode"].kv_xfer_segments
+        self.assertIsNotNone(segments)
+        self.assertEqual([seg.num_entries for seg in segments], [2, 1])
+        mgr.send_kvcache_mixed(
+            "decode",
+            np.array([1], dtype=np.int32),
+            np.array([2], dtype=np.int32),
+        )
+        self.assertEqual(len(agent.prepped_calls), 2)
+        np.testing.assert_array_equal(agent.prepped_calls[0][0], [1, 5])
+        np.testing.assert_array_equal(agent.prepped_calls[0][1], [2, 6])
+        np.testing.assert_array_equal(agent.prepped_calls[1][0], [1])
+        np.testing.assert_array_equal(agent.prepped_calls[1][1], [2])
 
 
 class TestNixlPrefillComplete(CustomTestCase):

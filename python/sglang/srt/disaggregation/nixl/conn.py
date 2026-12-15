@@ -523,6 +523,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         # no decode staging protocol or advertised topology changes are needed.
         self._cp_slice_pack_buffers = []
         self._num_slots_src: int = 0
+        self._prepared_kv_num_entries: int = 0
         self._peer_reload_lock = threading.Lock()
         self._peer_reload_times: Dict[str, float] = {}
 
@@ -1039,7 +1040,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         kv_data_lens: list[int],
         num_slots: Optional[int] = None,
         kv_xfer_lens: Optional[list[int]] = None,
-    ) -> None:
+    ) -> int:
         if kv_xfer_lens is None:
             kv_xfer_lens = kv_item_lens
         if not (
@@ -1067,8 +1068,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 StridedRun(key=key, offset=0, length=xfer_len, stride=item_len, count=n)
             )
         if not runs:
-            return
+            return 0
         self.transport.prepare(remote=self._remote(peer_name), layout=layout, runs=runs)
+        return len(runs)
 
     def _init_equal_tp_prep_handle(
         self,
@@ -1092,7 +1094,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             kv_item_lens = self.kv_args.kv_item_lens
         if kv_data_lens is None:
             kv_data_lens = self.kv_args.kv_data_lens
-        self._prep_equal_tp_dlist(
+        num_entries = self._prep_equal_tp_dlist(
             peer_name=peer_name,
             layout=_KV_LAYOUT,
             keys=keys,
@@ -1101,6 +1103,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             num_slots=num_slots,
             kv_xfer_lens=kv_xfer_lens,
         )
+        if not peer_name:
+            self._prepared_kv_num_entries = num_entries
 
     def _init_hetero_tp_prep_handle(
         self,
@@ -2262,9 +2266,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if info.dst_num_slots is not None
                 else self._num_slots_src
             )
-            num_layers = sum(
-                1 for item_len in self.kv_args.kv_item_lens if item_len > 0
-            )
+            num_layers = self._prepared_kv_num_entries
             src_indices = repeat_indices_over_layers(
                 prefill_kv_indices, num_layers, self._num_slots_src
             )
