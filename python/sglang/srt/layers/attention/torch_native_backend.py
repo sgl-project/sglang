@@ -40,12 +40,15 @@ class TorchNativeAttnBackend(AttentionBackend):
         sliding_window_size: int,
         device: torch.device,
         query_offset: int = 0,
+        causal: bool = True,
     ) -> torch.Tensor:
         q_pos = torch.arange(
             query_offset, query_offset + q_len, device=device
         ).unsqueeze(1)
         k_pos = torch.arange(kv_len, device=device).unsqueeze(0)
-        return (k_pos <= q_pos) & (k_pos >= q_pos - sliding_window_size)
+        # Bidirectional decoder layers use the same radius on both sides.
+        right = q_pos if causal else q_pos + sliding_window_size
+        return (k_pos <= right) & (k_pos >= q_pos - sliding_window_size)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
@@ -151,6 +154,7 @@ class TorchNativeAttnBackend(AttentionBackend):
                     kv_len=seq_len_kv,
                     sliding_window_size=sliding_window_size,
                     device=per_req_query.device,
+                    causal=causal,
                 )
                 is_causal = False
 
@@ -311,9 +315,13 @@ class TorchNativeAttnBackend(AttentionBackend):
         q_ = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         o_ = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
 
-        causal = True
-        if layer.is_cross_attention or layer.attn_type == AttentionType.ENCODER_ONLY:
-            causal = False
+        # Both decoder types can be windowed, but only the standard decoder
+        # is causal. Cross-attention and encoder-only calls stay unwindowed.
+        is_decoder = (
+            not layer.is_cross_attention
+            and layer.attn_type != AttentionType.ENCODER_ONLY
+        )
+        causal = is_decoder and layer.attn_type != AttentionType.DECODER_BIDIRECTIONAL
 
         self._run_sdpa_forward_extend(
             q_,
@@ -330,14 +338,7 @@ class TorchNativeAttnBackend(AttentionBackend):
             enable_gqa=use_gqa,
             causal=causal,
             is_cross_attn=layer.is_cross_attention,
-            sliding_window_size=(
-                layer.sliding_window_size
-                if causal
-                and not layer.is_cross_attention
-                and layer.sliding_window_size is not None
-                and layer.sliding_window_size > -1
-                else None
-            ),
+            sliding_window_size=layer.sliding_window_size if is_decoder else None,
         )
         return o
 
