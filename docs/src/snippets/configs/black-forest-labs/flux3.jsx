@@ -110,6 +110,8 @@ return {
           label: "FP8R",
           subtitle: "Rowwise FP8 DiT",
           flags: [],
+          disabled: (s) => s.hw === "arc_b",
+          disableReason: "FP8R is not supported on Intel Arc B-Series (BMG).",
         },
         {
           id: "nvfp4",
@@ -163,7 +165,13 @@ return {
       options: [
         { id: "auto", label: "Recommended", flags: [], recommended: true },
         { id: "eager", label: "Eager", flags: [] },
-        { id: "bcg", label: "Breakable CUDA graphs", flags: [] },
+        {
+          id: "bcg",
+          label: "Breakable CUDA graphs",
+          flags: [],
+          disabled: (s) => s.hw === "arc_b",
+          disableReason: "Breakable CUDA graphs require an NVIDIA CUDA GPU.",
+        },
       ],
     },
     {
