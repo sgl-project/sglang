@@ -234,7 +234,11 @@ def create_unified_radix_cache(
         ctx.enable_hierarchical_cache
         or get_disagg().disaggregation_decode_retraction_backup == "host_pool"
     ):
-        cache.init_hicache(server_args, params)
+        cache.init_hicache(
+            server_args,
+            params,
+            enable_hicache_caching=ctx.enable_hierarchical_cache,
+        )
         ctx.tp_worker.register_hicache_layer_transfer_counter(
             cache.cache_controller.layer_done_counter
         )
