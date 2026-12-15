@@ -60,6 +60,9 @@ class BenchmarkMetrics:
     p99_tpot_ms: float
 
     # ITL - Inter-Token Latency (ms)
+    # Which convention produced the values below: "per-token" divides each streamed
+    # chunk's gap by the tokens it carried, "per-chunk" reports the gap as-is.
+    itl_convention: str
     mean_itl_ms: float
     median_itl_ms: float
     std_itl_ms: float
@@ -117,11 +120,25 @@ def calculate_metrics(
     e2e_latencies: List[float] = []
     retokenized_itls: List[float] = []
 
-    use_retokenized_itl = (
-        accept_length is not None
-        and accept_length > 0
-        and backend in ("sglang-oai", "sglang-oai-chat")
+    # Per-token ITL divides each streamed chunk's gap by the tokens that chunk carried.
+    # It only differs from the per-chunk gap when chunks carry more than one token, which
+    # is observable from the response stream for any streaming backend. Gating it on the
+    # backend name instead means one run can measure two systems under two definitions.
+    # backend and accept_length are no longer read here; callers still pass them.
+    # text_chunks holds every chunk after the first, so a stream of single-token chunks
+    # has output_len == len(text_chunks) + 1. output_len is only a token count when
+    # output_len_exact is set; otherwise it may be the requested max of a stream that
+    # stopped early, and the gaps stay per-chunk.
+    # completion_tokens also counts tokens that stream no text: the EOS or stop token
+    # and the tokens of a matched stop string. Each request may carry 2 such tokens. The
+    # surplus beyond that must exceed 10% of the run's chunks, so a few requests with a
+    # long stop string or swallowed markup cannot relabel the run.
+    counted = [o for o in outputs if o.success and o.output_len_exact and o.text_chunks]
+    surplus_tokens = sum(
+        max(0, o.output_len - (len(o.text_chunks) + 1) - 2) for o in counted
     )
+    num_chunks = sum(len(o.text_chunks) + 1 for o in counted)
+    use_retokenized_itl = surplus_tokens > 0.1 * num_chunks
 
     for i in range(len(outputs)):
         if outputs[i].success:
@@ -135,7 +152,12 @@ def calculate_metrics(
                 total_input_vision += input_requests[i].vision_prompt_len
             if output_len > 1:
                 tpots.append((outputs[i].latency - outputs[i].ttft) / (output_len - 1))
-            if use_retokenized_itl:
+            if use_retokenized_itl and len(outputs[i].itl) != len(
+                outputs[i].text_chunks
+            ):
+                # Gaps that cannot be matched to their text stay as recorded.
+                retokenized_itls += outputs[i].itl
+            elif use_retokenized_itl:
                 pending_itl = 0.0
                 for k, itl in enumerate(outputs[i].itl):
                     chunk = outputs[i].text_chunks[k]
@@ -155,8 +177,7 @@ def calculate_metrics(
                     adjusted_itl = (itl + pending_itl) / num_tokens
                     pending_itl = 0.0
                     retokenized_itls.extend([adjusted_itl] * num_tokens)
-            else:
-                itls += outputs[i].itl
+            itls += outputs[i].itl
             ttfts.append(outputs[i].ttft)
 
             e2e_latencies.append(outputs[i].latency)
@@ -256,9 +277,25 @@ def calculate_metrics(
             else:
                 print("tip: install termplotlib and gnuplot to plot the metrics")
 
+    chunk_itls = itls
     itls = retokenized_itls if use_retokenized_itl else itls
+    # The native sglang backend already splits each chunk's gap over its tokens.
+    split_by_request = any(o.success and o.multi_token_chunks for o in outputs)
+    itl_convention = (
+        "per-token" if use_retokenized_itl or split_by_request else "per-chunk"
+    )
+    if use_retokenized_itl and chunk_itls and itls:
+        ratio = float(np.median(chunk_itls)) / max(float(np.median(itls)), 1e-12)
+        if ratio > 1.1:
+            print(
+                f"warning: ITL is reported with the '{itl_convention}' convention. The "
+                f"per-chunk convention would report a {ratio:.2f}x larger median, because "
+                f"chunks carry multiple tokens here. Harnesses differ on this, so do not "
+                f"compare these ITL numbers against a tool that uses the other convention."
+            )
     metrics = BenchmarkMetrics(
         completed=completed,
+        itl_convention=itl_convention,
         total_input=total_input,
         total_input_text=total_input_text,
         total_input_vision=total_input_vision,

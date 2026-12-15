@@ -186,6 +186,8 @@ def simulator_calculate_metrics(*args, **kwargs):
 
     metric_names = {field.name for field in fields(traffic_metrics.BenchmarkMetrics)}
     values = {name: backend_metrics.get(name, -1) for name in metric_names}
+    # The simulator records one latency per generated token.
+    values["itl_convention"] = "per-token"
     return traffic_metrics.BenchmarkMetrics(**values), output_lens
 
 

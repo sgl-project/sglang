@@ -97,6 +97,12 @@ class RequestFuncOutput:
     tpot: Optional[float] = None  # Time per output token
     itl: List[float] = field(default_factory=list)  # List of inter-token latencies
     text_chunks: List[Union[str, Tuple[str, ...]]] = field(default_factory=list)
+    # A chunk carried several tokens and its gap was split over them in itl.
+    multi_token_chunks: bool = False
+    # output_len counts the generated tokens: it came from the server's usage block,
+    # or the request set ignore_eos with no stop or stop_token_ids. A grammar's
+    # terminal state or the context limit can still end such a stream early.
+    output_len_exact: bool = False
     prompt_len: int = 0
     error: str = ""
     output_len: int = 0
@@ -263,6 +269,17 @@ async def _stream_payloads(response: aiohttp.ClientResponse, prefix: bytes = b"d
             yield line[len(prefix) :] if line.startswith(prefix) else line
 
 
+def _runs_to_max_tokens(payload: Dict[str, Any]) -> bool:
+    """With ignore_eos and no stop strings, a stream usually ends at its max_tokens.
+
+    A grammar's terminal state (response_format, regex, json_schema, ebnf, tools)
+    or the context limit can still end it early.
+    """
+    return bool(payload.get("ignore_eos")) and not (
+        payload.get("stop") or payload.get("stop_token_ids")
+    )
+
+
 class _TokenTimer:
     """Fills a streamed request's TTFT and inter-token latencies from the arrival
     times of the chunks its caller records."""
@@ -291,6 +308,8 @@ class _TokenTimer:
         else:
             if text_chunk is not None:
                 self.output.text_chunks.append(text_chunk)
+            if num_tokens > 1:
+                self.output.multi_token_chunks = True
             gap = (now - self.last_time) / num_tokens
             self.output.itl.extend([gap] * num_tokens)
         self.last_time = now
@@ -523,6 +542,7 @@ async def async_request_openai_completions(
             headers[ROUTING_KEY_HEADER] = request_func_input.routing_key
 
         output = RequestFuncOutput.init_new(request_func_input)
+        output.output_len_exact = _runs_to_max_tokens(payload)
 
         generated_chunks: Dict[int, List[str]] = {}
         output_len = request_func_input.output_len
@@ -566,6 +586,8 @@ async def async_request_openai_completions(
                             received_frame = True
                         # A last usage-summary chunk may carry no text or choices.
                         output_len = usage_tracker.record(data, choices)
+                        if output.output_len_reported:
+                            output.output_len_exact = True
                         if not choices:
                             continue
 
@@ -700,6 +722,7 @@ async def async_request_openai_chat_completions(
             headers[ROUTING_KEY_HEADER] = request_func_input.routing_key
 
         output = RequestFuncOutput.init_new(request_func_input)
+        output.output_len_exact = _runs_to_max_tokens(payload)
 
         generated_chunks: Dict[int, List[str]] = {}
         tool_names: Dict[Tuple[int, int], List[str]] = {}
@@ -803,6 +826,8 @@ async def async_request_openai_chat_completions(
                             # Check for usage info in final chunks. OpenAI-compatible
                             # servers may emit usage-only chunks with choices=[].
                             output_len = usage_tracker.record(data, choices)
+                            if output.output_len_reported:
+                                output.output_len_exact = True
                             _record_server_prompt_len(data, output)
 
                             if args.cache_report:
