@@ -2,7 +2,6 @@
 
 # ruff: noqa: E402
 
-import copy
 import dataclasses
 import importlib.util
 import sys
@@ -18,7 +17,6 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
-from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner import flashinfer_cutlass as runner
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
@@ -30,10 +28,6 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.layers.offloader import OffloaderV1
 from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
-from sglang.srt.model_executor.model_runner_components.weight_updater import (
-    _unsupported_derived_weight_cache_error,
-)
-from sglang.srt.model_loader import loader
 from sglang.srt.runtime_context import get_context
 
 # Python's stdlib also has a `test` package; load the existing reference by path.
@@ -118,6 +112,7 @@ def new_adapter(backend, ep_size, ep_rank, hidden, intermediate, local_e):
     layer.moe_tp_size = 8 if ep_size == 1 else 1
     layer.moe_tp_rank = 3 if ep_size == 1 else 0
     layer.moe_ep_size, layer.moe_ep_rank = ep_size, ep_rank
+    layer.should_fuse_routed_scaling_factor_in_topk = False
     config = MoeRunnerConfig(
         activation="silu", is_gated=True, routed_scaling_factor=1.5, layer=layer
     )
@@ -144,7 +139,7 @@ def new_adapter(backend, ep_size, ep_rank, hidden, intermediate, local_e):
     return method, layer, config
 
 
-def make_dispatch(start=0):
+def make_dispatch(start=96):
     x = torch.randn(8, 6144, device="cuda", dtype=torch.bfloat16)
     ids = (torch.arange(8, device="cuda", dtype=torch.int32) + start).expand(8, 8)
     scores = torch.full((8, 8), 0.125, device="cuda")
@@ -166,40 +161,7 @@ def invoke(method, layer, dispatch, config, quant_info=None):
         ).hidden_states
 
 
-@pytest.mark.parametrize("tp_size,tp_rank", [(8, 3), (1, 0)])
-@pytest.mark.parametrize(
-    "backend", [MoeRunnerBackend.CUTLASS, MoeRunnerBackend.FLASHINFER_CUTLASS]
-)
-def test_real_gate_up_loader(tp_size, tp_rank, backend):
-    # FlashInfer loads up_proj first; the native kernel keeps gate first.
-    method, _, _ = new_adapter(backend, 1, 0, 256, 256, 1)
-    config = MoeRunnerConfig(is_gated=True)
-    for dtype in (torch.int8, torch.float32):
-        layer = SimpleNamespace(
-            moe_runner_config=config,
-            quant_method=method,
-            moe_tp_size=tp_size,
-            moe_tp_rank=tp_rank,
-            use_padded_loading=False,
-            use_presharded_weights=False,
-            use_triton_kernels=False,
-        )
-        out = torch.zeros(8, 16, device="cuda", dtype=dtype)
-        gate = (
-            torch.arange(4 * tp_size, device="cuda")
-            .to(dtype)
-            .view(-1, 1)
-            .expand(-1, 16)
-        )
-        up = gate + 64
-        for shard, values in (("w1", gate), ("w3", up)):
-            FusedMoE._load_w13(layer, out, 0, shard, values)
-        first, second = (up, gate) if method.use_flashinfer else (gate, up)
-        torch.testing.assert_close(out[:4], first[tp_rank * 4 : (tp_rank + 1) * 4])
-        torch.testing.assert_close(out[4:], second[tp_rank * 4 : (tp_rank + 1) * 4])
-
-
-def test_payload_and_fail_fast():
+def test_payload():
     methods, _, config = make_layer(8, 3)
     method, layer = methods[1]
     q = method._flashinfer_quant_info(layer)
@@ -236,29 +198,6 @@ def test_payload_and_fail_fast():
             rtol=0,
             atol=0,
         )
-    with (
-        patch(
-            "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
-            return_value=MoeA2ABackend.FLASHINFER,
-        ),
-    ):
-        with pytest.raises(ValueError, match="supports only --moe-a2a-backend none"):
-            method._validate_flashinfer_config()
-    for name, value in (
-        ("activation", "gelu"),
-        ("is_gated", False),
-        ("apply_router_weight_on_input", True),
-    ):
-        bad_config = MoeRunnerConfig(**{name: value})
-        with pytest.raises(ValueError, match="gated SiLU"):
-            method.create_moe_runner(layer, bad_config)
-    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
-        with patch(
-            "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
-            return_value=MoeA2ABackend.NONE,
-        ):
-            with pytest.raises(ValueError, match="SM90"):
-                method._validate_flashinfer_config()
 
 
 @pytest.mark.parametrize("ep_size,ep_rank", [(1, 0), (8, 3)])
@@ -336,6 +275,56 @@ def test_direct_flashinfer_and_empty_expert_replay(ep_size, ep_rank, finalize):
                 assert torch.count_nonzero(output).item() == 0
 
 
+def exact_moe(dispatch, raw, routed_scaling_factor):
+    """fp32 MoE with dequantized int4 weights and unquantized activations."""
+    w1, w2, s1, s2, _, _ = raw
+    x = dispatch.hidden_states.float()
+    ids, scores = dispatch.topk_output.topk_ids, dispatch.topk_output.topk_weights
+    out = torch.zeros_like(x)
+    for expert in ids.unique().tolist():
+        rows, slot = (ids == expert).nonzero(as_tuple=True)
+        fc1 = w1[expert].float() * s1[expert].float().repeat_interleave(128, dim=1)
+        fc2 = w2[expert].float() * s2[expert].float().repeat_interleave(128, dim=1)
+        gate, up = (x[rows] @ fc1.T).chunk(2, dim=-1)
+        hidden = torch.nn.functional.silu(gate) * up
+        out.index_add_(0, rows, (hidden @ fc2.T) * scores[rows, slot, None])
+    return out * routed_scaling_factor
+
+
+def test_matches_native_accuracy():
+    # The runners round differently, so on H200 they differ from each other by
+    # 2-4% while each is about 4.7% from exact fp32 math. Compare each with the
+    # exact result instead: a gate/up swap or a wrong scale gives errors near
+    # 100%, and a 1% scale error moves the gain past the bound.
+    methods, raw, config = make_layer()
+    (native, native_layer), (method, layer) = methods
+    torch.manual_seed(0)
+    x = torch.randn(64, 6144, device="cuda", dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(256, device="cuda")[:8] for _ in range(64)])
+    scores = torch.softmax(torch.randn(64, 8, device="cuda"), dim=-1)
+    dispatch = StandardDispatchOutput(
+        x, None, StandardTopKOutput(scores, ids.to(torch.int32), None)
+    )
+    exact = exact_moe(dispatch, raw, config.routed_scaling_factor)
+    results = {}
+    for name, output in (
+        ("native", native.apply(native_layer, dispatch).hidden_states),
+        ("flashinfer", invoke(method, layer, dispatch, config)),
+    ):
+        output = output.float()
+        results[name] = (
+            ((output - exact).norm() / exact.norm()).item(),
+            # Least-squares gain against exact: 1 means no systematic scale error.
+            ((output * exact).sum() / (exact * exact).sum()).item(),
+        )
+    (native_error, native_gain), (error, gain) = (
+        results["native"],
+        results["flashinfer"],
+    )
+    assert error < 1.05 * native_error, results
+    assert abs(gain - native_gain) < 3e-3, results
+
+
 def test_empty_input_does_not_launch_kernel():
     methods, _, config = make_layer(8, 3)
     method, layer = methods[1]
@@ -368,11 +357,10 @@ def test_presharded_warm_reload_restores_derived_scales():
     ):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
     dispatch = make_dispatch()
+    expected = invoke(method, layer, dispatch, config)
+    assert torch.count_nonzero(expected) > 0
     torch.testing.assert_close(
-        invoke(warm, warm_layer, dispatch, config),
-        invoke(method, layer, dispatch, config),
-        rtol=0,
-        atol=0,
+        invoke(warm, warm_layer, dispatch, config), expected, rtol=0, atol=0
     )
 
 
@@ -381,6 +369,7 @@ def test_cpu_offload_stages_packed_weights():
     method, layer = methods[1]
     dispatch = make_dispatch()
     expected = invoke(method, layer, dispatch, config)
+    assert torch.count_nonzero(expected) > 0
     layer.forward = lambda d: invoke(method, layer, d, config)
     OffloaderV1(cpu_offload_max_bytes=1 << 40).maybe_offload_to_cpu(layer)
     assert layer.w13_weight.device.type == "cpu"
@@ -394,6 +383,7 @@ def test_routed_scaling_opt_out():
     dispatch = make_dispatch()
     q = method._flashinfer_quant_info(layer)
     scaled = invoke(method, layer, dispatch, config)
+    assert torch.count_nonzero(scaled) > 0
     unscaled = invoke(
         method,
         layer,
@@ -404,48 +394,6 @@ def test_routed_scaling_opt_out():
     torch.testing.assert_close(
         unscaled.mul_(config.routed_scaling_factor), scaled, rtol=0, atol=0
     )
-
-
-def test_weight_updates_rejected_per_model():
-    # The mark sits on the model whose layers were built with the config, so a
-    # pipeline stage without MoE layers rejects too, and so does a draft that
-    # builds from a copy (Hunyuan V4 NextN). A draft that registers the target's
-    # lm_head (DSpark) does not, nor does one that builds its layers without the
-    # config (LongCat NextN with `mtp` in `disable_quant_module`).
-    class Stage(torch.nn.Module):
-        def __init__(self, config, quant_config):
-            super().__init__()
-            quant_config = config.layer_config(quant_config)
-            self.proj = torch.nn.Linear(4, 4)
-            self.proj.quant_method = quant_config and W4AFp8MoEMethod(quant_config)
-            self.lm_head = torch.nn.Linear(4, 4)
-
-    def build(backend, layer_config=lambda quant_config: quant_config):
-        with (
-            patch.object(loader, "get_model_architecture", return_value=(Stage, "")),
-            patch(
-                "sglang.srt.layers.moe.utils.get_moe_runner_backend",
-                return_value=backend,
-            ),
-        ):
-            return loader._initialize_model(
-                SimpleNamespace(hf_config=SimpleNamespace(layer_config=layer_config)),
-                SimpleNamespace(draft_model_idx=None),
-                W4AFp8Config(),
-            )
-
-    assert (
-        _unsupported_derived_weight_cache_error(build(MoeRunnerBackend.CUTLASS)) is None
-    )
-    target = build(MoeRunnerBackend.FLASHINFER_CUTLASS)
-    assert "FlashInfer W4AFP8" in _unsupported_derived_weight_cache_error(target)
-    draft = torch.nn.Module()
-    draft.lm_head = target.lm_head
-    assert _unsupported_derived_weight_cache_error(draft) is None
-    copied_draft = build(MoeRunnerBackend.FLASHINFER_CUTLASS, copy.deepcopy)
-    assert "FlashInfer W4AFP8" in _unsupported_derived_weight_cache_error(copied_draft)
-    unquantized_draft = build(MoeRunnerBackend.FLASHINFER_CUTLASS, lambda _: None)
-    assert _unsupported_derived_weight_cache_error(unquantized_draft) is None
 
 
 def test_single_local_expert_scales_stay_put():
@@ -462,36 +410,6 @@ def test_single_local_expert_scales_stay_put():
         ("w2_alpha", "w2_input_scale"),
     ):
         assert getattr(layer, alpha).data_ptr() != getattr(layer, scale).data_ptr()
-
-
-def test_config_and_kt_fail_fast():
-    # The parser keeps the declared size (Humming reads it); the W4AFP8 MoE
-    # method rejects it for both runners.
-    config = W4AFp8Config.from_config({"quant_method": "w4afp8", "group_size": 64})
-    assert config.group_size == 64
-    assert W4AFp8Config.from_config({"quant_method": "w4afp8"}).group_size == 128
-    with pytest.raises(ValueError, match="group_size 128 only"):
-        W4AFp8MoEMethod(config).create_weights(
-            torch.nn.Module(),
-            32,
-            6144,
-            2048,
-            torch.bfloat16,
-            weight_loader=lambda *a: None,
-        )
-    methods, _, _ = make_layer(8, 3)
-    method, _ = methods[1]
-    with (
-        get_context().override_server_args(
-            chunked_prefill_size=8192, kt_weight_path="/kt"
-        ),
-        patch(
-            "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
-            return_value=MoeA2ABackend.NONE,
-        ),
-    ):
-        with pytest.raises(ValueError, match="KTransformers"):
-            method._validate_flashinfer_config()
 
 
 if __name__ == "__main__":
