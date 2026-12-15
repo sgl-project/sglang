@@ -217,6 +217,10 @@ alternatives can be inventoried and compared:
   (`"<group>.<name>"`), a backend, and an import path (`"module:attr"`). No
   `torch` or kernel backend is imported, and no JIT compilation is triggered,
   until a kernel is actually called.
+- Within an operator group, `_register_op("group.name", backend)`
+  constructs the target `sglang.kernels.ops.group.name:name`. Pass
+  `module="submodule"` when the file and function names differ. Use an
+  explicit `KernelSpec` for aliases, bound methods and external targets.
 - `select_kernel(op, backend=None)` resolves an op to its fixed call path.
   There is **no** priority ranking or heuristic auto-selection: an op with a
   single backend resolves to it; an op with several backends must be resolved
