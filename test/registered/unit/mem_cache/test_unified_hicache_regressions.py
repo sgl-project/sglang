@@ -1,6 +1,5 @@
 """Host reloads must preserve ID domains, allocation ownership, and stream order."""
 
-import threading
 import unittest
 from collections import deque
 from types import SimpleNamespace
@@ -13,10 +12,10 @@ from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo, MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import _split_hicache_size
-from sglang.srt.mem_cache.kv.memory.host_backing import _SharedPageEnvelopeHostBacking
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.hicache_write_back_fixtures import layout_ledger, write_back_cache
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
     chain_snapshot,
@@ -225,7 +224,6 @@ class TestTransferStreamOrdering(unittest.TestCase):
 
     def test_pp_follower_enqueues_acked_load_back_before_unlock(self):
         from sglang.srt.managers.cache_controller import HiCacheAck, LayerDoneCounter
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         num_layers = envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.get() + 4
         engine = L2TransferEngine("kernel")
@@ -250,11 +248,8 @@ class TestTransferStreamOrdering(unittest.TestCase):
         event.attach_submission(submission)
         self.assertFalse(submission.finished)
 
-        cache = object.__new__(UnifiedRadixCache)
-        cache.components = {}
+        cache, _, _ = write_back_cache("python", device_tokens=16, host_tokens=16)
         cache.pp_rank = 1
-        cache.buffer_pipeline = None
-        cache.metrics_collector = None
         cache.cache_controller = SimpleNamespace(
             ack_load_queue=[
                 HiCacheAck(
@@ -267,16 +262,17 @@ class TestTransferStreamOrdering(unittest.TestCase):
             finish_load_submissions=counter.finish_submissions,
         )
         cache.ongoing_load_back = {7: ("node", "lock", "host_lock")}
-        cache.tree_core = SimpleNamespace(finish_load_back=Mock())
         enqueued_at_unlock = []
-        cache.dec_lock_ref = Mock(
-            side_effect=lambda *_: enqueued_at_unlock.append(len(enqueued))
-        )
-        cache.dec_host_lock_ref = Mock(
-            side_effect=lambda *_: enqueued_at_unlock.append(len(enqueued))
-        )
 
-        cache.loading_check(finish_count=1)
+        def unlock(*_):
+            enqueued_at_unlock.append(len(enqueued))
+
+        with (
+            patch.object(cache.tree_core, "finish_load_back"),
+            patch.object(cache, "dec_lock_ref", side_effect=unlock),
+            patch.object(cache, "dec_host_lock_ref", side_effect=unlock),
+        ):
+            cache.loading_check(finish_count=1)
 
         self.assertTrue(submission.finished)
         self.assertEqual(enqueued_at_unlock, [num_layers, num_layers])
@@ -284,13 +280,7 @@ class TestTransferStreamOrdering(unittest.TestCase):
         self.assertEqual(cache.ongoing_load_back, {})
 
     def test_shared_host_layout_load_back_releases_lease_at_submission(self):
-        ledger = object.__new__(_SharedPageEnvelopeHostBacking)
-        ledger.lock = threading.RLock()
-        ledger._layout_condition = threading.Condition(ledger.lock)
-        ledger._layout_users = 0
-        ledger._layout_lease_state = _SharedPageEnvelopeHostBacking._LayoutLeaseState()
-        ledger._compacting = False
-        ledger._pending_transfer_events = {}
+        ledger = layout_ledger()
 
         num_layers = envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.get() + 4
         engine = L2TransferEngine("kernel")

@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
+from sglang.srt.mem_cache.kv.memory.host_backing import _SharedPageEnvelopeHostBacking
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.group import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -70,6 +71,18 @@ class SlotOnlyHostPool(HostKVCache):
 
     def destroy(self):
         pass
+
+
+def layout_ledger() -> _SharedPageEnvelopeHostBacking:
+    """A shared host layout's transfer ledger, without its pages."""
+    ledger = object.__new__(_SharedPageEnvelopeHostBacking)
+    ledger.lock = threading.RLock()
+    ledger._layout_condition = threading.Condition(ledger.lock)
+    ledger._layout_users = 0
+    ledger._layout_lease_state = _SharedPageEnvelopeHostBacking._LayoutLeaseState()
+    ledger._compacting = False
+    ledger._pending_transfer_events = {}
+    return ledger
 
 
 class DoneEvent:

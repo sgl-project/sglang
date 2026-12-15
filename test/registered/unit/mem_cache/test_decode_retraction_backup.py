@@ -1,5 +1,4 @@
 import ctypes
-import threading
 import unittest
 from array import array
 from itertools import product
@@ -37,7 +36,6 @@ from sglang.srt.mem_cache.common import (
     restore_kv_cache,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
-from sglang.srt.mem_cache.kv.memory.host_backing import _SharedPageEnvelopeHostBacking
 from sglang.srt.mem_cache.kv_cache_builder import maybe_register_hicache_draft
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.memory_pool import (
@@ -59,6 +57,7 @@ from sglang.srt.speculative.base_spec_worker import (
 )
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.hicache_write_back_fixtures import layout_ledger
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
@@ -94,18 +93,6 @@ class _LayoutHostPool(HostKVCache):
 
     def set_from_flat_data_page(self, *args):
         raise NotImplementedError
-
-
-def _layout_ledger() -> _SharedPageEnvelopeHostBacking:
-    """A shared host layout's transfer ledger, without its pages."""
-    ledger = object.__new__(_SharedPageEnvelopeHostBacking)
-    ledger.lock = threading.RLock()
-    ledger._layout_condition = threading.Condition(ledger.lock)
-    ledger._layout_users = 0
-    ledger._layout_lease_state = _SharedPageEnvelopeHostBacking._LayoutLeaseState()
-    ledger._compacting = False
-    ledger._pending_transfer_events = {}
-    return ledger
 
 
 class TestDecodeRetractionBackup(CustomTestCase):
@@ -912,7 +899,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
         """A shared host layout keeps a finish event per device-to-host stream, so
         compacting it waits for a held copy behind a quick fenced one."""
         engine, fence = self._engine_and_fence()
-        ledger = _layout_ledger()
+        ledger = layout_ledger()
         indices = torch.arange(4, device=self.device)
         transfer = L2Transfer(_LayoutHostPool(ledger), None, indices, indices)
 
