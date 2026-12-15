@@ -328,14 +328,45 @@ _HIP_BATCH_SHIM = r"""
 
 typedef int (*batch_fn)(void**, void**, size_t*, size_t, void*, size_t*, size_t, size_t*, void*);
 
+static batch_fn real_batch(void) {
+  static batch_fn cached;
+  if (cached != NULL) {
+    return cached;
+  }
+  cached = (batch_fn)dlsym(RTLD_NEXT, "hipMemcpyBatchAsync");
+  if (cached != NULL) {
+    return cached;
+  }
+  /* RTLD_NEXT only searches the global scope. When the HIP runtime reaches the
+     process through a dlopen'd module, such as a JIT kernel, it is not there
+     and RTLD_NEXT returns NULL; ask the loaded libamdhip64 directly. */
+  static const char* const sonames[] = {"libamdhip64.so", "libamdhip64.so.7",
+                                        "libamdhip64.so.6"};
+  for (unsigned i = 0; i < sizeof(sonames) / sizeof(sonames[0]); ++i) {
+    void* handle = dlopen(sonames[i], RTLD_LAZY | RTLD_NOLOAD);
+    if (handle == NULL) {
+      continue;
+    }
+    cached = (batch_fn)dlsym(handle, "hipMemcpyBatchAsync");
+    if (cached != NULL) {
+      return cached;
+    }
+  }
+  return NULL;
+}
+
 int hipMemcpyBatchAsync(void** dsts, void** srcs, size_t* sizes, size_t count, void* attrs,
                         size_t* attrs_idxs, size_t num_attrs, size_t* fail_idx, void* stream) {
-  batch_fn real = (batch_fn)dlsym(RTLD_NEXT, "hipMemcpyBatchAsync");
+  batch_fn real = real_batch();
   const char* err = getenv("SHIM_BATCH_ERROR");
   if (err == NULL) {
-    return real(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, fail_idx, stream);
+    /* Unresolvable means the copy cannot be forwarded; report what the caller
+       already handles rather than calling a null pointer. */
+    return real == NULL ? HIP_ERROR_NOT_SUPPORTED
+                        : real(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, fail_idx,
+                               stream);
   }
-  if (atoi(err) == HIP_ERROR_NOT_SUPPORTED) {
+  if (atoi(err) == HIP_ERROR_NOT_SUPPORTED && real != NULL) {
     /* count 0 sets HIP's last error, as the ROCm 7.1/7.2 rejection does. */
     real(dsts, srcs, sizes, 0, attrs, attrs_idxs, num_attrs, fail_idx, stream);
   }
