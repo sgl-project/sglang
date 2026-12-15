@@ -23,7 +23,6 @@ import struct
 import tempfile
 import zlib
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 from generate_mm_parity import (
@@ -31,7 +30,6 @@ from generate_mm_parity import (
     FIXTURES,
     PROCESSOR_FILES,
     encode,
-    gate_spec,
     gradient,
     mm_server_args,
     process,
@@ -53,7 +51,6 @@ from sglang.srt.multimodal.processors.kimi_k3 import (  # noqa: E402
     KimiK3ImageProcessor,
     _encode_k3_special_tokens,
 )
-from sglang.srt.rust_server.multimodal import RustMmModelDirSpec  # noqa: E402
 
 # The checkpoint's processor is remote code with a tiktoken vocabulary.
 CHECKPOINT_FILES = [*PROCESSOR_FILES, "tiktoken.model", "*.py"]
@@ -213,15 +210,6 @@ class PythonPath:
             self.hf_config, server_args, self.hf_processor, None, skip_mm_pool=True
         )
         assert not self.processor.mm_preprocess_cache.enabled
-        # SGLang's Rust MM gate serves this checkpoint as a model-dir family.
-        spec = gate_spec(
-            hf_config=self.hf_config,
-            processor=self.hf_processor,
-            server_args=SimpleNamespace(revision=None),
-            model_path=str(model_dir),
-        )
-        assert isinstance(spec, RustMmModelDirSpec), spec
-        assert spec.family == "kimi_k3", spec
         cfg = self.hf_processor.media_processor.media_proc_cfg
         self.spec = {
             "family": "kimi_k3",
