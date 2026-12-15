@@ -1056,8 +1056,8 @@ def launch_gluon_qsa_block_topk_select_gfx950(
         raise ValueError("QSA top-k logits rows must be 16-byte aligned")
     if cols >= 1 << 29:
         raise ValueError("QSA top-k rows exceed the 2 GiB buffer-load reach")
-    if topk >= 1 << 16 or topk & (topk - 1):
-        raise ValueError("QSA top-k selection needs a power-of-two topk < 65536")
+    if topk <= 0 or topk >= 1 << 16 or topk & (topk - 1):
+        raise ValueError("QSA top-k selection needs a positive power-of-two topk < 65536")
     # Rows of up to GROUP * topk scores list every finite score, so the
     # list must hold them: its 4096 entries keep 64 spare slots.
     cap = max(_SELECT_LIST, 2 * topk)

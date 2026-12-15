@@ -61,14 +61,18 @@ def _gfx950_indexer_enabled() -> bool:
 def _use_gfx950_indexer(
     q: torch.Tensor, compressed_cache: torch.Tensor, block_topk: int
 ) -> bool:
+    # Head width 128 matches the gfx950 shared-memory profile; larger heads
+    # (e.g. 320 rounded to 512) exceed the 160 KiB workgroup limit.
     return (
         _gfx950_indexer_enabled()
         and q.is_cuda
         and q.dtype == torch.bfloat16
+        and q.shape[-1] == 128
         and compressed_cache.dtype == torch.bfloat16
         and compressed_cache.dim() == 4
         and compressed_cache.shape[2] == 1
         and compressed_cache.is_contiguous()
+        and 0 < block_topk <= 2048
         and block_topk & (block_topk - 1) == 0
         and not is_batch_invariant_mode_enabled()
     )
@@ -708,15 +712,26 @@ class QSAIndexer(MultiPlatformOp):
         )
 
         rows = q.shape[0]
-        lengths = compressed_lengths.to(torch.int32)
-        page_table = compressed_page_table.to(torch.int32)
+        # .to(int32) does not densify a strided int32 view; scorer and selector
+        # disagree on stride, so normalize metadata before launch.
+        lengths = compressed_lengths.to(torch.int32).reshape(-1).contiguous()
+        page_table = compressed_page_table.to(torch.int32).contiguous()
+        if page_table.stride(-1) != 1:
+            page_table = page_table.contiguous()
         request_rows = torch.arange(rows, device=q.device, dtype=torch.int32)
         if rows_per_request > 1 and rows % rows_per_request == 0:
             # Verify rows of one request are consecutive and share its page-table row.
-            page_table = page_table[::rows_per_request]
-            request_rows = request_rows // rows_per_request
+            page_table = page_table[::rows_per_request].contiguous()
+            request_rows = (request_rows // rows_per_request).contiguous()
         else:
             rows_per_request = 1
+        # Score-free path when every complete-block count fits in top-k.
+        if rows > 0 and int(lengths.max().item()) <= self.block_topk:
+            out = lengths.new_full((rows, self.block_topk), -1)
+            cols = torch.arange(self.block_topk, device=q.device, dtype=torch.int32)
+            live = cols[None, :] < lengths[:, None]
+            out = torch.where(live, cols[None, :].expand_as(out), out)
+            return out
         logits = launch_gluon_qsa_block_scores_gfx950(
             q[:, : self.index_n_heads],
             compressed_cache.view(-1, 1, compressed_cache.shape[-1]),
