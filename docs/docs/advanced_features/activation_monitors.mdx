@@ -72,8 +72,9 @@ The safetensors file holds, for each tap's layer, `layers.<layer_id>.weight`
 shaped `[outputs, hidden]` and, with `per_tap_standardization`,
 `layers.<layer_id>.mean` and `layers.<layer_id>.scale` shaped `[hidden]`, plus an
 optional `bias` shaped `[outputs]`, all FP32. The score is
-`((hidden - mean) * scale) @ weight.T + bias`, computed in FP32 with the mean
-subtracted before the projection. For a probe trained as
+`(hidden - mean) @ (weight * scale).T + bias`: `weight * scale` is folded once at
+load and rounded to FP32, and the mean is subtracted from the FP32 activations
+before the projection. For a probe trained as
 `dot((hidden - mu) / sd, w) + b`, store `mean = mu` and `scale = 1 / sd`; fold a
 temperature into `weight` and `bias`.
 
