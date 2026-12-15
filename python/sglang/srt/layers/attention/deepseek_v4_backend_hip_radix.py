@@ -93,6 +93,7 @@ from sglang.srt.layers.attention.dsv4.metadata import (
     PagedIndexerMetadata,
     copy_metadata,
     maybe_copy_inplace,
+    unpadded_batch,
 )
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
@@ -2666,8 +2667,6 @@ class DeepseekV4HipRadixBackend(
             self._refresh_fp4_prefill_workspace(replay_batch)
             return
         assert isinstance(capture_metadata, DSV4Metadata), type(capture_metadata)
-        from sglang.srt.models.deepseek_v4_replay_tail import _unpadded_batch
-
         if static_forward_batch is None:
             static_forward_batch = forward_batch
         # break-time consumers read the live batch's eager build; the padded loc feeds
@@ -2677,7 +2676,7 @@ class DeepseekV4HipRadixBackend(
         max_seq_len = self._graph_metadata_max_seq_len(forward_batch)
         # DP attention pads the live batch; the breaks read only its live rows.
         live = self._prefill_metadata_for_batch(
-            _unpadded_batch(forward_batch), max_seq_len_override=max_seq_len
+            unpadded_batch(forward_batch), max_seq_len_override=max_seq_len
         )
         self.prefill_graph_replay_batch = forward_batch
         self.forward_metadata = live
