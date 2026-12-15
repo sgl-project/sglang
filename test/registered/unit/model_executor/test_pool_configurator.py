@@ -1055,6 +1055,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
             mr.spec_aux_config = SimpleNamespace(
                 eagle_draft_num_layers=None,
                 dflash_draft_num_layers=5,
+                draft_model_config=None,
             )
             with mock_cpu_env():
                 from sglang.srt.model_executor.pool_configurator import (

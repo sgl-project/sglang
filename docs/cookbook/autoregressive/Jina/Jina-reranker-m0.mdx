@@ -6,6 +6,8 @@ modalities: [text]
 use_cases: [reranking]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=reranking">Reranking</a></div>
+
 ## 📝 Community Contribution Welcome
 
 This guide is currently under development. We welcome community contributions!
