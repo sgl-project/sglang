@@ -4,8 +4,8 @@ Muse Spark EP8 / EP4 layout: 32 or 64 local experts, top-8 routing, hidden 4096,
 checkpoint weights (per-32 E8M0 scales) used as stored. For M (a multiple of 8, up to MAX_ROWS) rows:
 
 1-2. ``_route_quant_a4``, one launch: per-row MXFP4 quantization of the input (unless the caller passes it,
-   ``quantized``) and, per local expert, its 16-row blocks placed after the lower experts' and its routes ranked in
-   token order into them;
+   ``quantized``) and, per local expert, its BLOCK_M-row blocks (16, or 32 from LARGE_ROWS tokens) placed after the lower
+   experts' and its routes ranked in token order into them;
 3. ``_expert_a4`` (ACT): gate/up ``dot_scaled`` GEMMs, SiLU-and-mul rounded to BF16, MXFP4 re-quantization;
 4. ``_expert_a4``: down GEMM into unweighted per-(token, slot) BF16 rows.
 
@@ -24,9 +24,10 @@ from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
 
 MAX_ROWS = 512
 BLOCK_M = 16
-# From 384 rows, 32-slot blocks: an expert with 17-32 routes reads its weights once instead of twice (MI355X per
-# layer at M 512: 199.7 -> 180.1 us at 32 local experts, 358.1 -> 328.6 at 64); below, 16 is as fast or faster.
-BLOCK_M_LARGE, LARGE_ROWS = 32, 384
+# From 64 rows, 32-slot blocks: an expert with 17-32 routes reads its weights once instead of twice. Routing is
+# skewed, so the hot experts of the slowest EP4 rank pass 16 routes long before the mean does (MI355X, 64 local
+# experts, slowest of 4 ranks: 6-7% faster at 80-112 rows, 10-21% at 128-352, never slower); outputs bitwise equal.
+BLOCK_M_LARGE, LARGE_ROWS = 32, 64
 
 
 @triton.jit
@@ -37,6 +38,7 @@ def _route_quant_a4(
     X,
     Q,
     QS,
+    LOAD,
     M: tl.constexpr,
     START: tl.constexpr,
     E: tl.constexpr,
@@ -51,7 +53,9 @@ def _route_quant_a4(
     # input rows (_prepare_body, four 1024-column tiles a row).
     pid = tl.program_id(0)
     if pid < E:
-        _scatter_body(IDS, SORTED, EXPERT, pid, M, START, E, S, PER_E, BM, NB, NBB)
+        _scatter_body(
+            IDS, SORTED, EXPERT, LOAD, pid, M, START, E, S, PER_E, BM, NB, NBB
+        )
     elif QUANT:
         _prepare_body(X, Q, QS, pid - E)
 
@@ -74,6 +78,7 @@ def _scatter_body(
     IDS,
     SORTED,
     EXPERT,
+    LOAD,
     e,
     M: tl.constexpr,
     START: tl.constexpr,
@@ -86,7 +91,8 @@ def _scatter_body(
 ):
     # Local expert e (one program each). Counts every local expert's routes and places its blocks after the lower
     # experts' (fixed block order, nothing to clear between calls); the last also marks the unused tail blocks (-1).
-    # Its routes are ranked in token order into its blocks (sentinel M*8).
+    # Its routes are ranked in token order into its blocks (sentinel M*8). LOAD (int32 per global expert, or None)
+    # accumulates the expert's blocks over the calls.
     ee = tl.arange(0, E)
     s = tl.arange(0, S)
     ids = tl.load(IDS + s, s < M * 8, other=-1)
@@ -106,6 +112,8 @@ def _scatter_body(
     count = tl.sum(hit.to(tl.int32), axis=0)
     blocks = tl.cdiv(count, BM)
     if blocks > 0:
+        if LOAD is not None:
+            tl.store(LOAD + START + e, tl.load(LOAD + START + e) + blocks)
         eb = tl.arange(0, PER_E)
         tl.store(EXPERT + first + eb, e, eb < blocks)
         rank = tl.cumsum(hit.to(tl.int32), axis=0) - 1
@@ -263,11 +271,13 @@ def compact_a4_experts(
     shuffled=False,
     quantized=None,
     block_m=None,
+    load=None,
 ):
     """Per-(token, slot) expert outputs BF16 [M * 8, 4096] for the 32 or 64 local experts starting at ``local_start``.
 
     Weights and scales are uint8 [E, N, K] views, as stored or (``shuffled``) in the a4w4 preshuffle layout.
-    ``quantized`` = the input's per-row MXFP4 (uint8 [M, 2048], uint8 [M, 128]) in place of quantizing ``x``."""
+    ``quantized`` = the input's per-row MXFP4 (uint8 [M, 2048], uint8 [M, 128]) in place of quantizing ``x``.
+    ``load`` = int32 per global expert: each local expert's blocks of this call are added to its entry."""
     m, h = ids.shape[0], w2.shape[1]
     if not (
         compact_a4_applies(m, h, w13, w2, s13, s2)
@@ -305,6 +315,7 @@ def compact_a4_experts(
         x,
         q,
         qs,
+        load,
         m,
         local_start,
         e_local,

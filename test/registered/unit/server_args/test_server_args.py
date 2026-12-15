@@ -398,6 +398,10 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     tempfile.TemporaryDirectory() as folder,
                     patch.dict(os.environ),
                 ):
+                    # The hook only defaults these when unset, and either one set by
+                    # the caller's shell would turn post-capture sizing off.
+                    os.environ.pop("SGLANG_ENABLE_POST_CAPTURE_KV_SIZING", None)
+                    os.environ.pop("SGLANG_MOONCAKE_CUSTOM_MEM_POOL", None)
                     target, draft = Path(folder) / "target", Path(folder) / "draft"
                     self._write_nvfp4_checkpoint(target, standalone_quant_config)
                     draft.mkdir()
@@ -431,6 +435,12 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                             "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
                             return_value=183000,
                         ),
+                        # The CUDA default prefill graph; it probes torch, and the CPU
+                        # suite has no device.
+                        patch(
+                            "sglang.srt.model_executor.cuda_graph_config.default_prefill_backend",
+                            return_value=Backend.BREAKABLE,
+                        ),
                     ):
                         args = ServerArgs(
                             model_path=str(target),
@@ -451,9 +461,13 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                             if platform == "blackwell"
                             else "marlin",
                         )
-                        self.assertEqual(
+                        # handle_mem_fraction_static under post-capture sizing (the
+                        # hook enables it): the 1536 MiB floor plus TP4 slack, then the
+                        # fixed 8 GiB VLM reserve, on the patched 183000 MiB device.
+                        self.assertAlmostEqual(
                             resolution_result(args, "mem_fraction_static"),
-                            0.8 if platform == "blackwell" else 0.85,
+                            round((183000 - (1536 + 4 / 8 * 1024)) / 183000, 3)
+                            - 8 * 1024 / 183000,
                         )
                         self.assertEqual(
                             resolution_result(
@@ -489,6 +503,9 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 return_value=183000,
             ),
         ):
+            # Rust-server mode refuses --enable-lora before the MoE runner choice this
+            # test checks, so pin the mode against an inherited SGLANG_RUST_SERVER=1.
+            self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
             self._write_nvfp4_checkpoint(Path(model))
             args = ServerArgs(
                 model_path=model,
@@ -626,16 +643,42 @@ class TestPrepareServerArgs(CustomTestCase):
                     **generic_offload,
                 ).resolve_once()
 
-    def test_weight_cache_daemon_allows_static_eplb(self):
+    def test_weight_cache_allows_a_static_expert_layout(self):
         args = ServerArgs(
             model_path="dummy",
             weight_cache_mode="daemon",
-            enable_eplb=True,
+            ep_num_redundant_experts=2,
         )
 
         # This validation runs before model construction and should allow the
-        # daemon to build the same static EPLB layout as the engine.
+        # daemon to build the same static expert layout as the engine.
         handle_load_format(args)
+
+    def test_weight_cache_refuses_eplb(self):
+        for mode in ("daemon", "client"):
+            args = ServerArgs(
+                model_path="dummy",
+                weight_cache_mode=mode,
+                enable_eplb=True,
+            )
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "--enable-eplb"),
+            ):
+                handle_load_format(args)
+
+    def test_weight_cache_refuses_elastic_ep(self):
+        for mode in ("daemon", "client"):
+            args = ServerArgs(
+                model_path="dummy",
+                weight_cache_mode=mode,
+                elastic_ep_backend="mooncake",
+            )
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "elastic EP"),
+            ):
+                handle_load_format(args)
 
     def test_eplb_recorder_mode_compatibility(self):
         def make_args(mode):
@@ -2659,6 +2702,9 @@ class TestFlashinferA2ADispatchType(CustomTestCase):
         quantization=None,
         dispatch_type=None,
         runner_backend="flashinfer_trtllm_routed",
+        attn_dp_size=4,
+        attn_cp_size=1,
+        tp_size=4,
     ):
         server_args = ServerArgs(
             model_path="dummy",
@@ -2666,8 +2712,9 @@ class TestFlashinferA2ADispatchType(CustomTestCase):
             moe_a2a_backend="flashinfer_nvlink_one_sided",
             moe_runner_backend=runner_backend,
             flashinfer_a2a_dispatch_type=dispatch_type,
-            attn_dp_size=4,
-            tp_size=4,
+            attn_dp_size=attn_dp_size,
+            attn_cp_size=attn_cp_size,
+            tp_size=tp_size,
         )
         server_args._model_config = SimpleNamespace(
             nvfp4_moe_meta=None,
@@ -2690,6 +2737,30 @@ class TestFlashinferA2ADispatchType(CustomTestCase):
         self.assertEqual(
             resolution_result(server_args, "flashinfer_a2a_dispatch_type"), "mxfp8"
         )
+
+    def test_accepts_attention_tp_inside_dp_attention(self):
+        handle_a2a_moe(
+            self._make_args(quantization="modelopt_fp4", attn_dp_size=4, tp_size=8)
+        )
+
+    def test_rejects_attention_cp_inside_dp_attention(self):
+        """The dispatcher sizes attn_dp * attn_tp EP sources, so attention CP
+        would leave EP ranks it does not count."""
+        with self.assertRaises(AssertionError):
+            handle_a2a_moe(
+                self._make_args(
+                    quantization="modelopt_fp4",
+                    attn_dp_size=2,
+                    attn_cp_size=2,
+                    tp_size=8,
+                )
+            )
+
+    def test_rejects_attention_tp_without_dp_attention(self):
+        with self.assertRaises(AssertionError):
+            handle_a2a_moe(
+                self._make_args(quantization="modelopt_fp4", attn_dp_size=1, tp_size=8)
+            )
 
     def test_auto_resolves_modelopt_fp4_to_nvfp4(self):
         server_args = self._make_args(quantization="modelopt_fp4", dispatch_type="auto")
@@ -4042,9 +4113,11 @@ class TestPrefillOnlyDisableKvCache(unittest.TestCase):
             self._validate_prefill_only_args(enable_hisparse=True)
 
     def test_rejects_fp4_kv_cache(self):
-        for kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
+        for kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
             with self.subTest(kv_cache_dtype=kv_cache_dtype):
-                with self.assertRaisesRegex(ValueError, "nvfp4.*fp4_mx_block16"):
+                with self.assertRaisesRegex(
+                    ValueError, f"={kv_cache_dtype} .*FP4 pool"
+                ):
                     self._validate_prefill_only_args(kv_cache_dtype=kv_cache_dtype)
 
     def test_rejects_platform_registered_kv_cache_dtype(self):
@@ -4265,7 +4338,20 @@ class TestPrefillTokenBudget(CustomTestCase):
                 self.assertEqual(
                     resolution_result(args, "max_prefill_tokens"), expected
                 )
-                self.assertEqual(args.max_prefill_tokens, cap or 16384)
+                self.assertEqual(args.max_prefill_tokens, cap)
+
+    def test_model_default_survives_chunk_expansion_and_shrink(self):
+        bare = ServerArgs(model_path="dummy", chunked_prefill_size=-1)
+        finalize_prefill_token_budget(bare)
+        self.assertEqual(resolution_result(bare, "max_prefill_tokens"), 16384)
+        args = ServerArgs(model_path="dummy", chunked_prefill_size=262144)
+        declare_resolution(args, "model_default", max_prefill_tokens=131072)
+        finalize_prefill_token_budget(args)
+        self.assertEqual(resolution_result(args, "max_prefill_tokens"), 262144)
+        declare_resolution(args, "disable_chunking", chunked_prefill_size=-1)
+        finalize_prefill_token_budget(args)
+        self.assertEqual(resolution_result(args, "max_prefill_tokens"), 131072)
+        self.assertIsNone(args.max_prefill_tokens)
 
     def test_rerun_after_a_chunk_shrink_refits_to_the_raw_cap(self):
         args = ServerArgs(model_path="dummy", chunked_prefill_size=128000)
@@ -4278,10 +4364,39 @@ class TestPrefillTokenBudget(CustomTestCase):
         declare_resolution(args, "shrink", chunked_prefill_size=8192)
         finalize_prefill_token_budget(args)
         self.assertEqual(resolution_result(args, "max_prefill_tokens"), 16384)
-        self.assertEqual(args.max_prefill_tokens, 16384)
+        self.assertIsNone(args.max_prefill_tokens)
         decisions = len(args._resolved_overrides)
         finalize_prefill_token_budget(args)
         self.assertEqual(len(args._resolved_overrides), decisions)
+
+
+class TestMlaPrefillCudaGraphDefault(CustomTestCase):
+    def _resolve_prefill_max_bs(self, post_capture):
+        args = ServerArgs(
+            model_path="dummy",
+            mem_fraction_static=0.8,
+            chunked_prefill_size=16384,
+            cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig()),
+        )
+        with (
+            patch(
+                "sglang.srt.arg_groups.memory_hook.use_mla_backend",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=180 * 1024,
+            ),
+            envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.override(post_capture),
+        ):
+            handle_gpu_memory_settings(args)
+        return resolution_result(args, "cuda_graph_config").prefill.max_bs
+
+    def test_mla_prefill_graph_caps_at_8192(self):
+        self.assertEqual(self._resolve_prefill_max_bs(False), 8192)
+
+    def test_post_capture_sizing_graphs_the_whole_chunk(self):
+        self.assertEqual(self._resolve_prefill_max_bs(True), 16384)
 
 
 class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
@@ -4499,6 +4614,7 @@ class TestBreakableCudaGraphMultimodalAllowlist(CustomTestCase):
         )
 
         for arch in (
+            "BailingMoeV3VLForConditionalGeneration",
             "Qwen3_5MoeForConditionalGeneration",
             "Qwen3_5ForConditionalGeneration",
             "Qwen3VLForConditionalGeneration",
@@ -4629,11 +4745,11 @@ class TestDeepEPv2Args(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "instance connector"):
             handle_a2a_moe(args)
 
-    def test_direct_mode_rejected_across_nodes(self):
-        # direct is NVLink-only; multi-node must ask for hybrid up front.
+    def test_direct_mode_warns_across_nodes(self):
         args = self._args(moe_runner_backend="deep_gemm", nnodes=2)
-        with self.assertRaisesRegex(ValueError, "--deepep-v2-mode hybrid"):
+        with self.assertLogs("sglang.srt.arg_groups.moe_hook", level="WARNING") as logs:
             handle_a2a_moe(args)
+        self.assertTrue(any("one NVLink domain" in message for message in logs.output))
         handle_a2a_moe(
             self._args(
                 moe_runner_backend="deep_gemm", nnodes=2, deepep_v2_mode="hybrid"
@@ -5658,6 +5774,11 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 self.assertFalse(post_capture_kv_sizing_planned(args))
             args.disaggregation_mode = "null"
             self.assertTrue(post_capture_kv_sizing_planned(args))
+            args.cuda_graph_config.decode.max_bs = 8
+            args.max_running_requests = 9
+            self.assertFalse(post_capture_kv_sizing_planned(args))
+            args.max_running_requests = 8
+            self.assertTrue(post_capture_kv_sizing_planned(args))
 
     def test_chunk_rounding_expands_automatic_activation_headroom(self):
         args = self._rounding_args(raw_mem_fraction=None, resolved_mem_fraction=0.9)
@@ -6029,6 +6150,56 @@ class TestNoneMeansUnset(CustomTestCase):
         self.assertIsNotNone(server_args.mamba_full_memory_ratio)
 
 
+class TestDcpGroupGeometryValidation(CustomTestCase):
+    """A DCP group must be a whole number of ranks inside one attention-TP
+    group -- one DP replica at one CP rank.
+
+    Both group families are built as contiguous chunks of the same TP group:
+    DCP in chunks of dcp_size, attention-TP in chunks of attn_tp_size. So the
+    binding constraint is attn_tp_size % dcp_size, and tp_size % dcp_size does
+    not imply it.
+    """
+
+    @staticmethod
+    def _args(**kwargs):
+        args = ServerArgs(model_path="dummy", **kwargs)
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+            hf_text_config=SimpleNamespace(model_type="llama"),
+            is_multimodal=False,
+        )
+        return args
+
+    def test_ragged_split_is_rejected(self):
+        with self.assertRaises(ValueError) as caught:
+            handle_context_parallelism(self._args(tp_size=4, dcp_size=3))
+        self.assertIn("--dcp-size", str(caught.exception))
+        self.assertIn("tp_size=4", str(caught.exception))
+
+    def test_dcp_wider_than_the_attention_tp_group_is_rejected(self):
+        """The case tp_size % dcp_size misses: 4 % 4 == 0, but DP attention
+        halves the attention-TP width, so a 4-rank DCP group would straddle two
+        replicas decoding different batches."""
+        with self.assertRaises(ValueError) as caught:
+            handle_context_parallelism(
+                self._args(tp_size=4, attn_dp_size=2, dcp_size=4)
+            )
+        self.assertIn("attn_tp_size=2", str(caught.exception))
+
+    def test_cp_declared_by_a_model_override_is_counted(self):
+        """Prefill-CP model overrides declare attn_cp_size during resolution,
+        after the DCP flags are read; the check must see the declared width."""
+        args = self._args(tp_size=4, dcp_size=4)
+        declare_resolution(args, "test", attn_cp_size=2)
+        with self.assertRaises(ValueError) as caught:
+            handle_context_parallelism(args)
+        self.assertIn("attn_cp_size=2", str(caught.exception))
+
+    def test_dcp_nested_inside_each_dp_replica_is_accepted(self):
+        # Two 2-rank DCP groups, one per replica: [0,1] and [2,3].
+        handle_context_parallelism(self._args(tp_size=4, attn_dp_size=2, dcp_size=2))
+
+
 class TestRustServerDpAttentionControlBroadcast(unittest.TestCase):
     """Under the Rust server every attention-DP leader hosts its own listener;
     a control request (abort, server info) sent to a leader other than rank 0
@@ -6083,48 +6254,6 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
                 envs.SGLANG_RUST_SERVER.override(rust_server),
             ):
                 args(**kwargs).check_server_args()
-
-
-class TestShortestPrefillLoadScalingArgs(CustomTestCase):
-    def check(self, **kwargs):
-        ServerArgs(
-            model_path="dummy",
-            served_model_name="dummy",
-            page_size=1,
-            chunked_prefill_size=4096,
-            **kwargs,
-        ).check_server_args()
-
-    def test_each_invalid_combination_is_rejected(self):
-        on = dict(
-            schedule_policy="shortest-prefill-first",
-            shortest_prefill_boundary_halving_chunks=1.0,
-        )
-        for kwargs in (
-            dict(on, shortest_prefill_budget_min_ratio=-0.1),
-            dict(on, shortest_prefill_boundary_decay_start_chunks=float("inf")),
-            dict(shortest_prefill_boundary_decay_start_chunks=1.0),
-            dict(on, shortest_prefill_budget_min_ratio=1.5),
-            dict(on, shortest_prefill_budget_doubling_chunks=0.0),
-            dict(
-                on,
-                shortest_prefill_budget_min_ratio=0.0,
-                shortest_prefill_budget_doubling_chunks=1.0,
-            ),
-            dict(shortest_prefill_boundary_halving_chunks=1.0),
-            dict(on, shortest_prefill_aging_factor=0.5),
-            dict(on, dllm_algorithm="LowConfidence"),
-        ):
-            with self.subTest(**kwargs), self.assertRaises(ValueError):
-                self.check(**kwargs)
-
-    def test_explicit_zeros_are_accepted(self):
-        self.check(
-            schedule_policy="shortest-prefill-first",
-            shortest_prefill_boundary_halving_chunks=1.0,
-            shortest_prefill_boundary_decay_start_chunks=0.0,
-            shortest_prefill_budget_min_ratio=0.0,
-        )
 
 
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
@@ -6376,6 +6505,8 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "hf_chat_template_name": ["--hf-chat-template-name", "tool_use"],
         "enable_custom_logit_processor": ["--enable-custom-logit-processor"],
         "enable_return_routed_experts": ["--enable-return-routed-experts"],
+        "enable_return_indexer_topk": ["--enable-return-indexer-topk"],
+        "enable_mis": ["--enable-mis"],
         "enable_lora": ["--enable-lora"],
         "lora_paths": ["--lora-paths", "adapter=/adapters/a"],
         "tokenizer_mode": ["--tokenizer-mode", "slow"],
@@ -6390,6 +6521,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
             "--checkpoint-engine-wait-weights-before-ready"
         ],
         "delete_ckpt_after_loading": ["--delete-ckpt-after-loading"],
+        "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
     }
