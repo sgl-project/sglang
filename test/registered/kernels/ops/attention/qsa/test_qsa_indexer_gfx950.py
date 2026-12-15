@@ -24,13 +24,21 @@ _ON_GFX950 = is_hip() and torch.cuda.is_available() and is_gfx95_supported()
 _HEADS, _DIM, _PAGE, _TOPK, _RATIO, _PADDED_HEADS = 4, 128, 16, 512, 4, 16
 
 
+class _IndexerStub:
+    """Decode-path attrs only; skips QSAIndexer.__init__ (config/RoPE/Linear)."""
+
+    select_decode_tokens = qsa_indexer.QSAIndexer.select_decode_tokens
+    _gfx950_select_decode_blocks = qsa_indexer.QSAIndexer._gfx950_select_decode_blocks
+
+    def __init__(self):
+        self.index_n_heads = _HEADS
+        self.block_topk = _TOPK
+        self.compress_ratio = _RATIO
+        self.token_topk = _TOPK * _RATIO
+
+
 def _indexer():
-    indexer = qsa_indexer.QSAIndexer.__new__(qsa_indexer.QSAIndexer)
-    indexer.index_n_heads = _HEADS
-    indexer.block_topk = _TOPK
-    indexer.compress_ratio = _RATIO
-    indexer.token_topk = _TOPK * _RATIO
-    return indexer
+    return _IndexerStub()
 
 
 def _decode_inputs(requests, rows_per_request, max_blocks, seed):
