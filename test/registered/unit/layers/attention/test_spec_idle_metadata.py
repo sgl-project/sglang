@@ -1,10 +1,11 @@
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
 
+from sglang.srt.layers.attention import triton_backend, wave_backend
 from sglang.srt.layers.attention.flashinfer_mla_backend import (
     FlashInferMLAIndicesUpdaterDecode,
 )
@@ -28,6 +29,8 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class _StubRunnerIds:
+    window_sub_pools = ()
+    window_storage = IdSpaceKind.FULL
     is_translating = False
     reads_are_translated = False
     needs_read_translate = False
@@ -50,26 +53,52 @@ class _StubRunnerIds:
         return False
 
 
+def _cpu_runner(device, max_bs=8, max_kv_len=32):
+    runner = Mock(
+        device=device,
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        runner_ids=_StubRunnerIds(),
+        page_size=1,
+        sliding_window_size=None,
+        is_draft_worker=False,
+    )
+    runner.req_to_token_pool = SimpleNamespace(
+        size=max_bs,
+        row_width=max_kv_len,
+        req_to_token=torch.zeros(
+            (max_bs, max_kv_len), dtype=torch.int32, device=device
+        ),
+    )
+    runner.model_config = Mock(
+        num_attention_heads=4,
+        head_dim=64,
+        v_head_dim=64,
+        qk_rope_head_dim=32,
+        qk_nope_head_dim=64,
+        kv_lora_rank=64,
+        scaling=0.1,
+    )
+    runner.model_config.get_max_num_attention_heads.return_value = 4
+    runner.model_config.get_num_kv_heads.return_value = 4
+    runner.token_to_kv_pool.layer_router.sub_pool.return_value = None
+    runner.token_to_kv_pool.get_value_buffer.return_value = torch.zeros((1, 4, 64))
+    runner.decode_num_tokens_per_req.return_value = 1
+    runner.spec_algorithm.is_dspark.return_value = False
+    return runner
+
+
 def _make_triton_backend(device: torch.device, max_bs: int = 8, max_kv_len: int = 32):
-    backend = TritonAttnBackend.__new__(TritonAttnBackend)
-    backend.device = device
-    backend.dcp_size = 1
-    backend.num_head = 4
-    backend.v_head_dim = 64
-    backend.max_kv_len = max_kv_len
-    backend.max_kv_splits = 4
-    backend.max_bs = max_bs
-    backend.dllm_attention = None
-    backend._dense_one_shot_kv_indptr = None
-    backend._anchor_window_fill = None
-    backend.window_lengths = {}
-    backend.window_write_sub_pools = ()
-    backend.window_kv_indptr = {}
-    backend.sliding_window_size = None
-    backend.use_sliding_window_kv_pool = False
-    backend.kv_indptr = torch.zeros(max_bs + 1, dtype=torch.int32, device=device)
-    backend.qo_indptr = torch.zeros(max_bs + 1, dtype=torch.int32, device=device)
-    backend.mask_indptr = torch.zeros(max_bs + 1, dtype=torch.int64, device=device)
+    runner = _cpu_runner(device, max_bs, max_kv_len)
+    with (
+        get_context().override_server_args(triton_attention_num_kv_splits=4),
+        get_parallel().override(attn_tp_size=1, attn_dcp_size=1),
+        patch.object(triton_backend, "get_device_core_count", return_value=0),
+        patch.object(triton_backend, "is_arch_support_pdl", return_value=False),
+        patch.object(triton_backend, "cuda_graph_fully_disabled", return_value=True),
+        patch.object(triton_backend, "mambaish_config", return_value=None),
+    ):
+        backend = TritonAttnBackend(runner)
     backend.cuda_graph_kv_indices = torch.zeros(
         max_bs * max_kv_len, dtype=torch.int64, device=device
     )
@@ -89,12 +118,7 @@ def _make_triton_backend(device: torch.device, max_bs: int = 8, max_kv_len: int 
     backend.cuda_graph_lean_locks = None
     backend.cuda_graph_uneven_batch = None
     backend.cuda_graph_window_out_cache_loc = {}
-    backend.runner_ids = _StubRunnerIds()
     backend.get_num_kv_splits = lambda dst, lens, *args, **kwargs: dst.fill_(1)
-    backend.extra_v_head_dims = ()
-    backend.lean_total_programs = 0
-    backend.lean_block_m = 16
-    backend.lean_v_head_dim = 64
     return backend
 
 
@@ -208,18 +232,29 @@ def test_triton_out_graph_idle_with_verify_spec_info(in_capture: bool):
 
 def test_wave_idle_falls_back_when_spec_kv_indptr_is_none():
     device = torch.device("cpu")
-    wave = WaveAttnBackend.__new__(WaveAttnBackend)
-    wave.device = device
-    wave.num_head = 4
-    wave.v_head_dim = 64
-    wave.max_kv_len = 32
-    wave.max_kv_splits = 4
-    wave.kv_indptr = torch.zeros(9, dtype=torch.int32, device=device)
+    # Wave kernels and the process-wide compiler cache are ROCm-only dependencies.
+    modules = {
+        name: MagicMock()
+        for name in (
+            "wave_lang",
+            "wave_lang.kernel",
+            "wave_lang.kernel.wave",
+            "wave_lang.kernel.wave.cache",
+            "sglang.srt.layers.attention.wave_ops.decode_attention",
+            "sglang.srt.layers.attention.wave_ops.extend_attention",
+        )
+    }
+    with (
+        patch.dict(sys.modules, modules),
+        get_context().override_server_args(triton_attention_num_kv_splits=4),
+        get_parallel().override(attn_tp_size=1, tp_rank=0),
+        patch.object(wave_backend, "get_device_core_count", return_value=0),
+    ):
+        wave = WaveAttnBackend(_cpu_runner(device))
     wave.cuda_graph_kv_indices = torch.zeros(256, dtype=torch.int32, device=device)
     wave.cuda_graph_attn_logits = torch.zeros((8, 4, 4, 64), device=device)
     wave.cuda_graph_attn_lse = torch.zeros((8, 4, 4), device=device)
     wave.cuda_graph_num_kv_splits = torch.ones((8,), dtype=torch.int32, device=device)
-    wave.req_to_token = torch.zeros((8, 32), dtype=torch.int32, device=device)
     wave.get_num_kv_splits = lambda dst, lens: dst.fill_(1)
 
     called = []
@@ -248,16 +283,13 @@ def test_wave_idle_falls_back_when_spec_kv_indptr_is_none():
 
 def test_flashinfer_mla_decode_updater_handles_idle_draft_inputs():
     device = torch.device("cpu")
-    updater = FlashInferMLAIndicesUpdaterDecode.__new__(
-        FlashInferMLAIndicesUpdaterDecode
+    backend = SimpleNamespace(
+        runner_ids=_StubRunnerIds(),
+        kv_indptr=torch.zeros(3, dtype=torch.int32, device=device),
+        q_indptr_decode=torch.arange(3, dtype=torch.int32, device=device),
     )
-    updater.scaling = 0.1
-    updater.num_local_heads = 4
-    updater.kv_lora_rank = 64
-    updater.qk_rope_head_dim = 32
-    updater.data_type = torch.bfloat16
-    updater.kv_cache_dtype = torch.bfloat16
-    updater.attn_backend = SimpleNamespace(runner_ids=_StubRunnerIds())
+    with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
+        updater = FlashInferMLAIndicesUpdaterDecode(_cpu_runner(device), backend)
 
     specs = _all_idle_spec_inputs(device)
     q_indptr = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
