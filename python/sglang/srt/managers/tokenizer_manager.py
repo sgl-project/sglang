@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from array import array
 from collections import deque
 from contextlib import nullcontext
@@ -51,6 +52,7 @@ from typing import (
 )
 
 import fastapi
+import msgspec
 import numpy as np
 import pybase64
 import torch
@@ -69,10 +71,14 @@ from sglang.srt.configs.model_config import (
     is_encoderless_language_only_model,
     is_minimax_sparse,
 )
-from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+from sglang.srt.configs.nemotron_decision import (
+    is_nemotron_decision,
+    nemotron_decision_packing_error,
+    validate_packed_decision_request,
+)
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
@@ -106,6 +112,7 @@ from sglang.srt.managers.embedding_truncation import (
     truncate_embedding_input,
 )
 from sglang.srt.managers.io_struct import (
+    TENSOR_LORA_PATH,
     AbortReq,
     ActiveRanksOutput,
     BaseBatchReq,
@@ -159,6 +166,8 @@ from sglang.srt.managers.multimodal_processor import get_mm_processor, import_pr
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
     get_request_return_hidden_states_mode,
 )
 from sglang.srt.managers.scheduler_input_blocker import input_blocker_guard_region
@@ -769,6 +778,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Init model config
         self.init_model_config()
         self._validate_cuda_vmm_feature_transport_support()
+        self.init_pd_decode_mm_feature_support()
 
         # Initialize tokenizer and multimodalprocessor
         self.init_tokenizer_and_processor()
@@ -822,6 +832,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_config = model_config_class.from_server_args(server_args)
         self.is_generation = self.model_config.is_generation
         self.is_single_token_read = is_nemotron_decision(self.model_config.hf_config)
+        self.decision_packing_error = (
+            nemotron_decision_packing_error(
+                self.model_config.hf_config,
+                self.model_config.dtype,
+                get_device().device,
+            )
+            if self.is_single_token_read
+            else None
+        )
         self.single_read_max_input_tokens = (
             self.model_config.nemotron_decision_config["max_input_tokens"]
             if self.is_single_token_read
@@ -907,6 +926,51 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "--mm-feature-transport=cuda_vmm is not supported by model class "
                 f"{model_class.__name__}"
             )
+
+    def init_pd_decode_mm_feature_support(self) -> None:
+        self._pd_decode_metadata_only_mm_inputs = (
+            self._resolve_pd_decode_mm_feature_support()
+        )
+
+    def _resolve_pd_decode_mm_feature_support(self) -> bool:
+        disagg = get_disagg()
+        spec = get_spec()
+        if (
+            disagg.disaggregation_mode != "decode"
+            or disagg.disaggregation_transfer_backend == "fake"
+            or disagg.language_only
+            or disagg.enable_pd_role_switch
+            or not self.model_config.is_multimodal
+            or envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get()
+            or envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0
+            or spec.speculative_algorithm not in (None, "EAGLE", "EAGLE3")
+        ):
+            return False
+
+        from sglang.srt.model_loader.utils import (
+            supports_pd_decode_metadata_only_mm_inputs,
+        )
+
+        try:
+            if not supports_pd_decode_metadata_only_mm_inputs(self.model_config):
+                return False
+            if spec.speculative_algorithm is None:
+                return True
+
+            draft_config = ModelConfig.from_server_args(
+                self.server_args,
+                model_path=spec.speculative_draft_model_path,
+                model_revision=spec.speculative_draft_model_revision,
+                is_draft_model=True,
+                context_length=self.model_config.context_len,
+            )
+            return supports_pd_decode_metadata_only_mm_inputs(draft_config)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            # Fail closed on missing/invalid configs, optional deps, or unknown archs.
+            logger.debug(
+                "Could not resolve PD decode multimodal support", exc_info=True
+            )
+            return False
 
     def init_ipc_channels(self, port_args: PortArgs):
         context = zmq.asyncio.Context(2)
@@ -1046,8 +1110,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_update_tmp: List[UpdateWeightFromDiskReqOutput] = []
         self.is_pause = False
         self.is_pause_cond = asyncio.Condition()
-        # Future for awaiting pause/continue broadcast confirmation
-        self._pause_continue_future: Optional[asyncio.Future] = None
+        # Waiters keyed by internal control_id for pause/continue broadcasts
+        self._pause_continue_waiters: Dict[str, asyncio.Future] = {}
         # Serializes checkpoint prepare and restore within this process.
         self.checkpoint_lock = asyncio.Lock()
         # Whether the last checkpoint reply had a rank outside RUNNING, so
@@ -1690,13 +1754,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     attach_mm_routing_labels(
                         mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
                     )
-                if (
-                    envs.SGLANG_MM_PRECOMPUTE_HASH.get()
-                    and mm_inputs
-                    and mm_inputs.mm_items
-                ):
-                    await self.mm_processor.hash_executor.set_pad_values(
-                        mm_inputs.mm_items
+                if mm_inputs and mm_inputs.mm_items:
+                    mm_inputs = await self._prepare_mm_features_for_dispatch(
+                        obj, mm_inputs
                     )
         else:
             mm_inputs = None
@@ -1712,6 +1772,91 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
+        )
+
+    async def _prepare_mm_features_for_dispatch(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        mm_inputs: MultimodalProcessorOutput,
+    ) -> MultimodalProcessorOutput:
+        strippable_items = (
+            [
+                item
+                for item in mm_inputs.mm_items
+                if self._can_strip_decode_mm_item(item)
+            ]
+            if self._can_strip_decode_mm_features(obj)
+            else []
+        )
+        if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
+            await self.mm_processor.hash_executor.set_pad_values(mm_inputs.mm_items)
+        elif strippable_items:
+            await self.mm_processor.hash_executor.set_pad_values(strippable_items)
+
+        if not strippable_items:
+            return mm_inputs
+
+        # Padding and the radix namespace still depend on the full media identity.
+        strippable_ids = {
+            id(item)
+            for item in strippable_items
+            if item.identity is not None and item.pad_value is not None
+        }
+        if not strippable_ids:
+            return mm_inputs
+
+        return msgspec.structs.replace(
+            mm_inputs,
+            mm_items=[
+                (
+                    msgspec.structs.replace(
+                        item, feature=None, precomputed_embeddings=None
+                    )
+                    if id(item) in strippable_ids
+                    else item
+                )
+                for item in mm_inputs.mm_items
+            ],
+        )
+
+    def _can_strip_decode_mm_features(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+    ) -> bool:
+        disagg = get_disagg()
+        if (
+            disagg.disaggregation_mode != "decode"
+            or disagg.disaggregation_transfer_backend == "fake"
+            or disagg.language_only
+            or disagg.enable_pd_role_switch
+            or not isinstance(obj, GenerateReqInput)
+            or obj.bootstrap_room in (None, 0)
+            or not obj.bootstrap_host
+            or obj.bootstrap_host == FAKE_BOOTSTRAP_HOST
+            or obj.need_wait_for_mm_inputs
+            or obj.session_id is not None
+            or obj.session_params is not None
+        ):
+            return False
+
+        return (
+            self._pd_decode_metadata_only_mm_inputs
+            and not envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get()
+            and envs.SGLANG_MM_BUFFER_SIZE_MB.get() <= 0
+        )
+
+    @staticmethod
+    def _can_strip_decode_mm_item(item: MultimodalDataItem) -> bool:
+        # Published GPU transports need their normal receiver-side lease cleanup.
+        if (
+            (item.feature is None and item.precomputed_embeddings is None)
+            or item.keep_device_embedding
+            or item.has_cuda_ipc_proxy()
+        ):
+            return False
+        return all(
+            value is None or (isinstance(value, torch.Tensor) and value.is_cpu)
+            for value in (item.feature, item.precomputed_embeddings)
         )
 
     @staticmethod
@@ -1855,6 +2000,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A decision layout indexes the whole prompt, so it is checked before any
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
+        if isinstance(obj, GenerateReqInput) and obj.decision_layout is not None:
+            validate_packed_decision_request(
+                obj,
+                input_ids,
+                self.model_config,
+                is_single_token_read=self.is_single_token_read,
+                packing_error=self.decision_packing_error,
+            )
         if self.is_single_token_read:
             if isinstance(obj, GenerateReqInput) and obj.session_params is not None:
                 raise ValueError(
@@ -2412,6 +2565,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 lora_name=obj.lora_path,
                 input_embeds=input_embeds,
                 positional_embed_overrides=obj.positional_embed_overrides,
+                decision_layout=obj.decision_layout,
                 session_id=obj.session_id,
                 session_params=session_params,
                 custom_logit_processor=obj.custom_logit_processor,
@@ -3494,10 +3648,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _pause_continue_through_router(
         self, obj: Union[PauseGenerationReqInput, ContinueGenerationReqInput]
     ):
+        # A control request can reach a worker that has never served generation.
+        # Its receive loop must consume the router's broadcast acknowledgement.
+        self.auto_create_handle_loop()
         loop = asyncio.get_event_loop()
-        self._pause_continue_future = loop.create_future()
-        self._dispatch_to_scheduler(obj)
-        await self._pause_continue_future
+        # Always mint a fresh internal correlation ID per dispatch so overlapping
+        # control calls (even with caller-reused IDs) never overwrite a waiter.
+        control_id = uuid.uuid4().hex
+        dispatch_obj = copy.copy(obj)
+        dispatch_obj.control_id = control_id
+        future = loop.create_future()
+        self._pause_continue_waiters[control_id] = future
+        try:
+            self._dispatch_to_scheduler(dispatch_obj)
+            await future
+        finally:
+            self._pause_continue_waiters.pop(control_id, None)
 
     def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
         """Called from handle_loop when a broadcast arrives from the router."""
@@ -3513,10 +3679,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.is_pause = False
                 self.is_pause_cond.notify_all()
 
-        # Resolve the pending future if this worker initiated the pause/continue
-        if self._pause_continue_future and not self._pause_continue_future.done():
-            self._pause_continue_future.set_result(True)
-            self._pause_continue_future = None
+        # Resolve only the pending waiter whose internal control_id matches.
+        if obj.control_id is not None:
+            future = self._pause_continue_waiters.pop(obj.control_id, None)
+            if future is not None and not future.done():
+                future.set_result(True)
 
     async def update_weights_from_disk(
         self,
@@ -5220,8 +5387,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"All loaded adapters: {self.lora_ref_cache.keys()}."
                 )
 
-            logger.info(f"Reloading evicted adapter: {lora_path}")
             new_lora_ref = self.lora_ref_cache[lora_path]
+            if new_lora_ref.lora_path == TENSOR_LORA_PATH:
+                raise ValueError(
+                    f"LoRA adapter {lora_path} was loaded from tensors and is no "
+                    "longer loaded; load it from tensors again before using it."
+                )
+            logger.info(f"Reloading evicted adapter: {lora_path}")
             load_result = await self.load_lora_adapter(
                 LoadLoRAAdapterReqInput(
                     lora_name=new_lora_ref.lora_name,
