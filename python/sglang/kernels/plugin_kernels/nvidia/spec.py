@@ -391,10 +391,20 @@ class MegakernelSpec(msgspec.Struct, frozen=True):
     at load, e.g. for a draft model, is checked there against its ISA, tp_sizes,
     decode_graph_backends, hf_config, env and model_disable_reasons.
 
-    Optional prepare(built, view) runs after model preparation, once the attention
-    backends and pools exist, before autotune and graph capture. It receives a
-    typed PreparationView rather than the model runner and must be idempotent:
-    preparation may repeat when the warmup lifecycle resets for recapture.
+    The calls, in order, in each model process that runs the flag:
+
+    1. register_hooks() (optional; the served model's spec only), before any
+       worker or model is built: it registers the spec's hooks on SGLang's own
+       code with HookRegistry, in their wrapping order.
+    2. build(model, hf_config, context), once per model (target and each draft)
+       on every TP rank, after the weights load and every post-load transform and
+       before the KV cache is sized: what it allocates is not given to the KV
+       cache. A multi-token verify spec gets tensor_verify_build instead.
+    3. prepare(built, view) (optional), after model preparation, once the
+       attention backends and pools exist, before autotune and graph capture. It
+       receives a typed PreparationView rather than the model runner and must be
+       idempotent: preparation may repeat when the warmup lifecycle resets for
+       recapture.
     """
 
     name: str
@@ -417,6 +427,8 @@ class MegakernelSpec(msgspec.Struct, frozen=True):
     binding: str = ""
     # The build offers SupportsPrefillBody.
     prefill_graph: bool = False
+    # None: the spec hooks none of SGLang's code.
+    register_hooks: Optional[Callable[[], None]] = None
 
 
 # HF architecture -> the "module:attribute" path of its spec

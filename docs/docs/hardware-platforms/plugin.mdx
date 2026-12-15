@@ -163,6 +163,14 @@ The loader is called at these SRT entry points:
   </tbody>
 </table>
 
+With `--enable-nvidia-megakernel`, `run_scheduler_process()` then calls
+`install_megakernel_hooks()` (`kernel_plugins/nvidia/binding.py`), still before
+`Scheduler()` construction: the served megakernel spec's `register_hooks` registers
+its hooks under the plugin's source and `HookRegistry.apply_hooks()` applies them.
+These hooks exist only in processes that run the flag. The server refuses to
+start when one of their targets was already patched by `load_plugins()`, since
+`apply_hooks()` would skip it.
+
 > **Note**: Diffusion plugin registration and hook application each run once per process. Spawned subprocesses start from a blank interpreter and establish their own hooks — nothing the parent patched survives the spawn boundary. SRT's `load_plugins()` performs both phases in one call.
 
 ```text

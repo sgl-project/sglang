@@ -21,6 +21,7 @@ Usage:
     )
 """
 
+import contextlib
 import contextvars
 import functools
 import logging
@@ -28,7 +29,7 @@ import pkgutil
 import sys
 import types
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from enum import Enum
 from typing import NamedTuple
 
@@ -42,7 +43,8 @@ class HookSource(NamedTuple):
     dist_name: str | None  # distribution name, e.g. "sglang_xpu_platform"
 
 
-# Set by load_plugins() around each plugin's func() call, read by register().
+# Set by load_plugins() around each plugin's func() call and by registering_as(),
+# read by register().
 _current_plugin_source: contextvars.ContextVar[HookSource | None] = (
     contextvars.ContextVar("_current_plugin_source", default=None)
 )
@@ -70,9 +72,10 @@ class HookRegistry:
     """
     Global registry for function/method/class hooks.
 
-    Thread safety: All registration should happen during load_plugins()
-    phase (single-threaded). apply_hooks() should be called once before the
-    engine starts serving requests.
+    Thread safety: registration is single-threaded and happens before any
+    worker or model is built: during load_plugins(), or at the start of a model
+    process for hooks that depend on the server arguments. apply_hooks() runs
+    after each phase and skips targets it has already patched.
     """
 
     _hooks: dict[str, list[tuple[HookType, Callable, HookSource | None]]] = defaultdict(
@@ -103,8 +106,8 @@ class HookRegistry:
                 - REPLACE: fn(*args, **kwargs) -> result   (function replacement)
                            MyClass                         (class replacement)
             hook_type: Type of hook (default: AFTER).
-            source: Optional source info. If None, auto-read from context var
-                set by ``load_plugins()``.
+            source: Optional source info. If None, the source of the enclosing
+                ``registering_as()`` block, or the one ``load_plugins()`` sets.
 
         Raises:
             TypeError: If a class is passed with a hook_type other than REPLACE.
@@ -147,8 +150,8 @@ class HookRegistry:
         """
         Apply all registered hooks to their target functions/classes.
 
-        This performs the actual monkey-patching. Should be called once after
-        all plugins have been loaded and before the engine starts.
+        This performs the actual monkey-patching. Called after each registration
+        phase and before the engine starts; targets already patched are skipped.
 
         Targets with class REPLACE hooks are applied first, so that
         subsequent method-level hooks (AROUND, BEFORE, AFTER) on child
@@ -309,6 +312,26 @@ class HookRegistry:
             target,
             ", ".join(sources),
         )
+
+    @classmethod
+    @contextlib.contextmanager
+    def registering_as(cls, source: HookSource) -> Iterator[None]:
+        """Attribute the hooks registered inside the block to ``source``."""
+        token = _current_plugin_source.set(source)
+        try:
+            yield
+        finally:
+            _current_plugin_source.reset(token)
+
+    @classmethod
+    def hook_counts(cls) -> dict[str, int]:
+        """The number of hooks registered on each target."""
+        return {target: len(hooks) for target, hooks in cls._hooks.items()}
+
+    @classmethod
+    def applied_targets(cls) -> frozenset[str]:
+        """Targets apply_hooks() has patched; hooks added to them later never apply."""
+        return frozenset(cls._patched)
 
     @classmethod
     def reset(cls):

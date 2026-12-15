@@ -66,6 +66,7 @@ from sglang.srt.layers.attention.linear.utils import (
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP
+from sglang.srt.plugins.hook_registry import HookRegistry, HookSource
 from sglang.srt.runtime_context import (
     get_context,
     get_device,
@@ -1065,8 +1066,15 @@ PLUGIN_URL = "https://github.com/sgl-project/sgl-nvidia-mega"
 MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
 
 
-def device_isa() -> Optional[str]:
-    """This process's GPU as "sm_<major><minor>", or None without a visible GPU."""
+def device_isa(gpu_id: Optional[int] = None) -> Optional[str]:
+    """A GPU as "sm_<major><minor>", or None without a visible GPU: this process's
+    current device, or GPU ``gpu_id`` as get_device_sm() reads it, which tries NVML
+    first while CUDA has not started."""
+    if gpu_id is not None:
+        from sglang.srt.utils.device import get_device_sm
+
+        sm = get_device_sm(gpu_id)
+        return f"sm_{sm}" if sm else None
     if not torch.cuda.is_available():
         return None
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
@@ -1257,6 +1265,53 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
         logger.info(
             "%s: set %s=%s for %s", FLAG, name, getattr(envs, name).get(), spec.name
         )
+
+
+def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
+    """Register the served spec's hooks on SGLang's code and apply them; runs in each
+    model process before its workers and model are built, and only with the flag."""
+    if not megakernel_enabled():
+        return
+    archs = model_config_of(server_args).hf_config.architectures
+    if msa_serves(archs):
+        return
+    spec, _ = find_spec(architectures=archs, isa=device_isa(gpu_id))
+    if spec is None or spec.register_hooks is None:
+        return
+    before = HookRegistry.hook_counts()
+    with HookRegistry.registering_as(_plugin_source()):
+        spec.register_hooks()
+    targets = sorted(
+        target
+        for target, count in HookRegistry.hook_counts().items()
+        if count > before.get(target, 0)
+    )
+    # apply_hooks() skips a patched target, so these hooks would silently not run
+    _refuse(
+        [
+            f"{target} was patched at plugin load, before {spec.name} hooked it"
+            for target in targets
+            if target in HookRegistry.applied_targets()
+        ]
+    )
+    HookRegistry.apply_hooks()
+    logger.info(
+        "NVIDIA megakernel: %s hooks %d targets before the model is built",
+        spec.name,
+        len(targets),
+    )
+
+
+def _plugin_source() -> HookSource:
+    dist = next(
+        (
+            ep.dist.name
+            for ep in entry_points(group=GENERAL_PLUGINS_GROUP)
+            if ep.name == ENTRY_POINT and ep.dist
+        ),
+        None,
+    )
+    return HookSource(plugin_name=ENTRY_POINT, dist_name=dist)
 
 
 class _InstalledMegakernel(msgspec.Struct, frozen=True):
