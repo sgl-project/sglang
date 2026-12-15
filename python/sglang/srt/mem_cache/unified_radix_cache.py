@@ -92,6 +92,10 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
+from sglang.srt.mem_cache.storage_maintenance import (
+    StorageMaintenance,
+    StorageTouchOnHit,
+)
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -325,6 +329,22 @@ class UnifiedRadixCache(BasePrefixCache):
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
     linker: Optional[UnifiedCacheLinkerWrapper] = None
+    # SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL; set by init_hicache.
+    storage_touch_on_hit: Optional[StorageTouchOnHit] = None
+    _storage_maintenance: Optional[StorageMaintenance] = None
+
+    @property
+    def storage_maintenance(self) -> StorageMaintenance:
+        """Background touch of stored pages; started on first use."""
+        if self._storage_maintenance is None:
+            self._storage_maintenance = StorageMaintenance(
+                lambda: (
+                    None
+                    if self.cache_controller is None
+                    else self.cache_controller.storage_backend
+                )
+            )
+        return self._storage_maintenance
 
     def __init__(
         self,
@@ -667,6 +687,26 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.tree_core.kv_events.record_all_cleared()
 
+    def _pause_storage_maintenance(self) -> bool:
+        # A queued touch must neither overlap the backend's close() nor reach a
+        # backend attached later.
+        return self._storage_maintenance is None or self._storage_maintenance.pause()
+
+    def _resume_storage_maintenance(self) -> None:
+        if self._storage_maintenance is not None:
+            self._storage_maintenance.resume()
+
+    def _init_storage_retention(self) -> None:
+        touch_interval = envs.SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL.get()
+        if touch_interval > 0:
+            self.storage_touch_on_hit = StorageTouchOnHit(
+                self, touch_interval, self.storage_maintenance
+            )
+            logger.info(
+                "HiCache storage touch on hit: each node at most every %.1f s",
+                touch_interval,
+            )
+
     def init_hicache(self, server_args: ServerArgs, params: CacheInitParams) -> None:
         """Initialize HiCache infrastructure."""
         self.host_memory_mode = get_memory().hicache_host_memory_mode
@@ -766,6 +806,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 # drop-newest and punch storage holes.
                 write_backlog_cap=2 * self.token_to_kv_pool_allocator.size_full,
             )
+        self._init_storage_retention()
         # State initialization
         if self.buffer_pipeline is not None:
             self.cache_controller.host_write_staged_tokens_fn = lambda: (
@@ -855,7 +896,18 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.session.try_match_prefix(params)
         if result is not None:
             return result
-        return self._match_tree(params)
+        result = self._match_tree(params)
+        if (
+            self.storage_touch_on_hit is not None
+            and self.enable_storage
+            and params.req is not None
+            and result.device_prefix_len > 0
+        ):
+            try:
+                self.storage_touch_on_hit.on_device_hit(result.last_device_node)
+            except Exception:  # a lost touch only costs retention
+                logger.exception("HiCache storage touch on hit failed")
+        return result
 
     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:
         if self.disable:
@@ -4918,24 +4970,38 @@ class UnifiedRadixCache(BasePrefixCache):
                 "HiCache is not initialized; launch with "
                 "--enable-hierarchical-cache to attach a storage backend.",
             )
-        return self._storage_attachment.attach(
+        ok, message = self._storage_attachment.attach(
             storage_backend=storage_backend,
             storage_backend_extra_config_json=storage_backend_extra_config_json,
             served_model_name=served_model_name,
             hicache_storage_prefetch_policy=hicache_storage_prefetch_policy,
             hicache_write_policy=hicache_write_policy,
         )
+        if ok:
+            self._resume_storage_maintenance()
+        return ok, message
 
     def detach_storage_backend(self) -> tuple[bool, str]:
         """Detach (disable) the HiCache storage backend at runtime."""
         if self._storage_attachment is None:
             return False, "HiCache storage backend is not initialized."
-        return self._storage_attachment.detach()
+        if not self._pause_storage_maintenance():
+            self._storage_maintenance.resume()
+            return False, (
+                "A HiCache storage touch is still running; retry the detach."
+            )
+        ok, message = self._storage_attachment.detach()
+        if not ok:  # still attached
+            self._resume_storage_maintenance()
+        return ok, message
 
     def shutdown(self) -> None:
         """Best-effort auto-detach of the storage backend on process shutdown."""
         if self._storage_attachment is not None:
-            self._storage_attachment.shutdown()
+            # A backend call still running past the bound: leave the backend
+            # open rather than close it under that call.
+            if self._pause_storage_maintenance():
+                self._storage_attachment.shutdown()
 
     def clear_storage_backend(self) -> bool:
         if self._storage_attachment is None:

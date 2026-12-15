@@ -8,6 +8,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,7 @@ def handle_hicache(server_args: Any):
     2) Storage <-> layout compatibility (may rewrite layout).
     """
     cfg = resolving_view(server_args)
+    validate_hicache_storage_retention(server_args)
     from sglang.srt.mem_cache.unified_cache.linker_config import (
         UnifiedCacheLinkerConfig,
         parse_linker_load_options,
@@ -143,6 +145,24 @@ def handle_hicache(server_args: Any):
 
     # Step 3: DCP compatibility for the L2 (device<->host) path.
     resolve_hicache_dcp_compatibility(server_args)
+
+
+def validate_hicache_storage_retention(server_args: Any):
+    """SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL acts on the storage tier: it needs HiCache with a storage
+    backend."""
+    cfg = resolving_view(server_args)
+    value = envs.SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL.get()
+    if value < 0:
+        raise ValueError(
+            f"SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL must be >= 0, got {value}."
+        )
+    if value > 0 and (
+        not cfg.enable_hierarchical_cache or cfg.hicache_storage_backend is None
+    ):
+        raise ValueError(
+            "SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL requires --enable-hierarchical-cache and "
+            "--hicache-storage-backend."
+        )
 
 
 def handle_hicache_ratio_default(server_args: Any):
