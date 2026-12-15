@@ -56,11 +56,11 @@ class TritonV2LoRABackend(BaseLoRABackend):
     supports_prefill_cuda_graph = True
     skip_inactive_dense_lora = True
 
-    def __init__(self, max_loras_per_batch: int, device: torch.device, **kwargs):
-        super().__init__(max_loras_per_batch, device)
+    def __init__(self, max_device_loras: int, device: torch.device, **kwargs):
+        super().__init__(max_device_loras, device)
         self.lora_workspace = LoraWorkspace()
         self.runner = DenseLoraRunner(
-            self.lora_workspace, max_loras=max_loras_per_batch, device=device
+            self.lora_workspace, max_loras=max_device_loras, device=device
         )
         self.lm_head_runner: DenseLoraRunner | None = None
         self.decode_cuda_graph_batch_info: _BatchInfo | None = None
@@ -70,7 +70,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
             # Pruned/chunked logits run outside the model graph on their own rows.
             self.lm_head_runner = DenseLoraRunner(
                 LoraWorkspace(),
-                max_loras=self.max_loras_per_batch,
+                max_loras=self.max_device_loras,
                 device=self.device,
                 architecture=self.runner.architecture,
             )
@@ -95,7 +95,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
     def _new_batch(
         self, requests: int, tokens: int, *, graph: bool = False
     ) -> _BatchInfo:
-        slots = self.max_loras_per_batch
+        slots = self.max_device_loras
         head = 2 * slots
         alloc = torch.zeros if graph else torch.empty
         packed = alloc(head + 2 * requests + 1, dtype=torch.int32, device=self.device)
@@ -147,7 +147,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
         scalings: list[float],
         lengths: list[int] | None,
     ) -> None:
-        slots = self.max_loras_per_batch
+        slots = self.max_device_loras
         requests = len(weight_indices)
         if requests > batch.weight_indices.numel():
             raise ValueError("LoRA requests exceed the graph metadata capacity")
