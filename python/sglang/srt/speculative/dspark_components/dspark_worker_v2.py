@@ -190,6 +190,7 @@ def _target_vocab_shards_refusal(
     num_logits_processors: int,
     simulate_acc_len: float,
     observers_read_logits: bool,
+    verify_rule_allows: bool,
 ) -> Optional[str]:
     """Why DSpark verify on gfx95 keeps the stock gathered target logits, or None."""
     if (model_type, tp_size) not in _SHARDED_VERIFY_DSPARK_TARGETS:
@@ -200,6 +201,8 @@ def _target_vocab_shards_refusal(
         return "SGLANG_SIMULATE_ACC_LEN reads the gathered rows"
     if observers_read_logits:
         return "a verify observer reads the gathered rows"
+    if not verify_rule_allows:
+        return "rejection sampling or accept thresholds read the gathered rows"
     return None
 
 
@@ -677,6 +680,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             num_logits_processors=len(processors),
             simulate_acc_len=self._simulate_acc_len,
             observers_read_logits=self._observers.reads_target_logits,
+            verify_rule_allows=spec_allows_vocab_shards(get_spec()),
         )
         if refusal is None:
             indices = model.lm_head.shard_indices
@@ -732,7 +736,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             info.facts,
             return_logprob=verify.batch.return_logprob,
             has_local_keys=temperature_rows,
-        ) and spec_allows_vocab_shards(get_spec())
+        )
 
     @property
     def _simulated_acc_len_rng(self) -> Optional[torch.Generator]:

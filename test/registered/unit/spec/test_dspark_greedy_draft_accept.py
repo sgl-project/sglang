@@ -313,6 +313,7 @@ class TestTargetVocabShardsSwitch(CustomTestCase):
             num_logits_processors=1,
             simulate_acc_len=0.0,
             observers_read_logits=False,
+            verify_rule_allows=True,
         )
         cases = {
             "eligible": {},
@@ -322,6 +323,7 @@ class TestTargetVocabShardsSwitch(CustomTestCase):
             "two logits processors": dict(num_logits_processors=2),
             "simulated accept length": dict(simulate_acc_len=2.0),
             "observer reads full rows": dict(observers_read_logits=True),
+            "rejection sampling or accept thresholds": dict(verify_rule_allows=False),
         }
         for name, change in cases.items():
             with self.subTest(name):
@@ -422,10 +424,7 @@ class TestPerStepKeepOrGather(CustomTestCase):
         }
         draft_block = SimpleNamespace(vocab_shard=_draft_shard())
         for name, (want, worker_kwargs, step_kwargs) in cases.items():
-            with (
-                self.subTest(name),
-                mock.patch.object(dspark_worker_v2, "get_spec", return_value=_spec()),
-            ):
+            with self.subTest(name):
                 got = DSparkWorkerV2._keeps_target_vocab_shards(
                     _shard_worker(**worker_kwargs),
                     verify=_verify_step(**step_kwargs),
@@ -491,10 +490,7 @@ class TestPerStepKeepOrGather(CustomTestCase):
             def all_gather_into_tensor(self, out, local):
                 out.copy_(torch.cat([local, full[:, SHARD:].reshape(-1)]))
 
-        with (
-            mock.patch.object(dspark_worker_v2, "get_spec", return_value=_spec()),
-            mock.patch.object(LogitsLayout, "process_group", return_value=_TwoRanks()),
-        ):
+        with mock.patch.object(LogitsLayout, "process_group", return_value=_TwoRanks()):
             keeps = DSparkWorkerV2._keeps_target_vocab_shards(
                 _shard_worker(),
                 verify=_verify_step(return_logprob=True, all_greedy=True),
