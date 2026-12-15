@@ -117,59 +117,33 @@ def fused_qwen4_gate_value(
 
 
 @triton.jit
-def _qwen4_gate_activate(
-    gate,
-    SQRT_HIDDEN_SIZE: tl.constexpr,
-    USE_CUDA_PTX: tl.constexpr,
-):
-    if USE_CUDA_PTX:
-        gate = _round_bf16(div_rn_f32(gate, SQRT_HIDDEN_SIZE))
-        magnitude = _round_bf16(tl.maximum(tl.abs(gate), 1.0e-6))
-        root = _round_bf16(tl.sqrt_rn(magnitude))
-        sign = tl.where(
-            gate != gate,
-            gate,
-            tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0)),
-        )
-        signed_root = _round_bf16(root * sign)
-        activated = _round_bf16(div_rn_f32(1.0, 1.0 + cuda_expf(-signed_root)))
-        # cuda_expf uses cvt.sat.f32.f32 which clamps NaN to 0; preserve NaN explicitly.
-        return tl.where(gate != gate, gate, activated)
-    gate = round_bf16_to_fp32(gate * (1.0 / SQRT_HIDDEN_SIZE))
-    magnitude = round_bf16_to_fp32(tl.maximum(tl.abs(gate), 1.0e-6))
-    root = round_bf16_to_fp32(tl.sqrt(magnitude))
-    sign = tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0))
-    return round_bf16_to_fp32(tl.sigmoid(round_bf16_to_fp32(root * sign)))
-
-
-@triton.jit
 def _qwen4_gate_reduce_kernel(
     key_ptr,
     query_ptr,
     value_ptr,
     output_ptr,
     HIDDEN_SIZE: tl.constexpr,
-    SQRT_HIDDEN_SIZE: tl.constexpr,
     HC_COUNT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    USE_CUDA_PTX: tl.constexpr,
 ):
-    group = tl.program_id(0).to(tl.int64)
-    group_base = group * HIDDEN_SIZE
-    token_base = (group // HC_COUNT) * HIDDEN_SIZE
+    group = tl.program_id(0)
     hidden = tl.arange(0, BLOCK_SIZE)
     mask = hidden < HIDDEN_SIZE
-    key = tl.load(key_ptr + group_base + hidden, mask, other=0.0).to(tl.float32)
-    query = tl.load(query_ptr + group_base + hidden, mask, other=0.0).to(tl.float32)
-    if USE_CUDA_PTX:
-        product = _round_bf16(key * query)
-        gate = _round_bf16(tl.sum(product, 0))
-    else:
-        product = round_bf16_to_fp32(key * query)
-        gate = round_bf16_to_fp32(tl.sum(product, 0))
-    activated = _qwen4_gate_activate(gate, SQRT_HIDDEN_SIZE, USE_CUDA_PTX)
-    value = tl.load(value_ptr + token_base + hidden, mask, other=0.0).to(tl.float32)
-    tl.store(output_ptr + group_base + hidden, activated * value, mask)
+    key = tl.load(key_ptr + group * HIDDEN_SIZE + hidden, mask, other=0).to(tl.float32)
+    query = tl.load(query_ptr + group * HIDDEN_SIZE + hidden, mask, other=0).to(
+        tl.float32
+    )
+    product = round_bf16_to_fp32(key * query)
+    gate = round_bf16_to_fp32(tl.sum(product, 0))
+    gate = round_bf16_to_fp32(gate * (HIDDEN_SIZE**-0.5))
+    magnitude = round_bf16_to_fp32(tl.maximum(tl.abs(gate), 1.0e-6))
+    root = round_bf16_to_fp32(tl.sqrt(magnitude))
+    sign = tl.where(gate > 0, 1.0, tl.where(gate < 0, -1.0, 0.0))
+    activated = round_bf16_to_fp32(tl.sigmoid(round_bf16_to_fp32(root * sign)))
+    value = tl.load(
+        value_ptr + (group // HC_COUNT) * HIDDEN_SIZE + hidden, mask, other=0
+    ).to(tl.float32)
+    tl.store(output_ptr + group * HIDDEN_SIZE + hidden, activated * value, mask)
 
 
 def can_fuse_qwen4_gate_reduce(
@@ -177,19 +151,17 @@ def can_fuse_qwen4_gate_reduce(
     query: torch.Tensor,
     value: torch.Tensor,
 ) -> bool:
-    """Return whether ``gate_reduce + value`` can run in one Triton kernel."""
     return (
         key.is_cuda
         and key.dtype == torch.bfloat16
         and key.ndim == 3
-        and key.shape[1] > 0
-        and 0 < key.shape[2] <= _QWEN4_MAX_HIDDEN_SIZE
+        and key.shape[1:] == (_QWEN4_HC_COUNT, _QWEN4_HIDDEN_SIZE)
         and key.is_contiguous()
         and query.shape == key.shape
         and query.dtype == key.dtype
         and query.device == key.device
         and query.is_contiguous()
-        and value.shape == (key.shape[0], key.shape[2])
+        and value.shape == (key.shape[0], _QWEN4_HIDDEN_SIZE)
         and value.dtype == key.dtype
         and value.device == key.device
         and value.is_contiguous()
@@ -203,19 +175,14 @@ def _launch_qwen4_gate_reduce(
 ) -> torch.Tensor:
     output = torch.empty_like(key)
     if key.shape[0]:
-        hc_count, hidden_size = key.shape[1], key.shape[2]
-        block_size = triton.next_power_of_2(hidden_size)
-        _qwen4_gate_reduce_kernel[(key.shape[0] * hc_count,)](
+        _qwen4_gate_reduce_kernel[(key.shape[0] * _QWEN4_HC_COUNT,)](
             key,
             query,
             value,
             output,
-            HIDDEN_SIZE=hidden_size,
-            SQRT_HIDDEN_SIZE=math.sqrt(hidden_size),
-            HC_COUNT=hc_count,
-            BLOCK_SIZE=block_size,
-            USE_CUDA_PTX=_IS_NVIDIA_CUDA,
-            num_warps=_gate_num_warps(block_size),
+            HIDDEN_SIZE=_QWEN4_HIDDEN_SIZE,
+            HC_COUNT=_QWEN4_HC_COUNT,
+            BLOCK_SIZE=triton.next_power_of_2(_QWEN4_HIDDEN_SIZE),
             enable_fp_fusion=False,
         )
     return output
@@ -228,15 +195,28 @@ def fused_qwen4_gate_reduce(
     *,
     validate: bool = True,
 ) -> torch.Tensor:
-    """Fuse Qwen4 PLE gate dot-product, activation, and value scaling.
-
-    On NVIDIA CUDA, matches PyTorch eager unary/division ops via
-    ``sglang.kernels.numerics`` (at most 1 bf16 ULP from fp32 reduction
-    summation tree order). On ROCm/HIP, uses portable Triton math.
-    """
     if validate and not can_fuse_qwen4_gate_reduce(key, query, value):
         raise ValueError("unsupported input for Qwen4 PLE gate reduction")
     return _launch_qwen4_gate_reduce(key, query, value)
+
+
+@triton.jit
+def _qwen4_gate_activate_cuda(
+    gate,
+    SQRT_HIDDEN_SIZE: tl.constexpr,
+):
+    gate = _round_bf16(div_rn_f32(gate, SQRT_HIDDEN_SIZE))
+    magnitude = _round_bf16(tl.maximum(tl.abs(gate), 1.0e-6))
+    root = _round_bf16(tl.sqrt_rn(magnitude))
+    sign = tl.where(
+        gate != gate,
+        gate,
+        tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0)),
+    )
+    signed_root = _round_bf16(root * sign)
+    activated = _round_bf16(div_rn_f32(1.0, 1.0 + cuda_expf(-signed_root)))
+    # cuda_expf uses cvt.sat.f32.f32 which clamps NaN to 0; preserve NaN explicitly.
+    return tl.where(gate != gate, gate, activated)
 
 
 @triton.jit
@@ -289,7 +269,7 @@ def _qwen4_norm_gate_norm_kernel(
 
     product = _round_bf16(key_normed * query_normed)
     gate = _round_bf16(tl.sum(product, axis=0))
-    activated = _qwen4_gate_activate(gate, SQRT_HIDDEN_SIZE, True)
+    activated = _qwen4_gate_activate_cuda(gate, SQRT_HIDDEN_SIZE)
 
     value = tl.load(value_ptr + token_base + hidden, mask=mask, other=0.0).to(
         tl.float32
