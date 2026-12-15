@@ -144,6 +144,16 @@ def _get_bootstrap_session(bootstrap_addr: str) -> requests.Session:
     return session
 
 
+def _tcp_endpoints(bootstrap_infos: List[Dict]) -> Set[str]:
+    """The ZMQ endpoints of a connection_pool entry's prefill ranks."""
+    endpoints = set()
+    for info in bootstrap_infos:
+        ip, port = info.get("rank_ip"), info.get("rank_port")
+        if ip and port:
+            endpoints.add(NetworkAddress(ip, int(port)).to_tcp())
+    return endpoints
+
+
 def _pp_abort_key(bootstrap_room: int) -> str:
     # PPConsensusStore keys are int | str; a str key cannot collide with a room.
     return f"abort:{bootstrap_room}"
@@ -513,6 +523,9 @@ class CommonKVManager(BaseKVManager):
             self.enable_staging: bool = False
             self._staging_handler = None
             self.connection_pool: Dict[str, Dict[str, Union[str, int]]] = {}
+            # Endpoints of pool entries forget_prefill() dropped, by pool key,
+            # whose PUSH sockets may still be open (see retire_endpoints()).
+            self.retired_endpoints: Dict[str, Set[str]] = {}
             self.connection_lock = threading.Lock()
             self.required_prefill_response_num_table: Dict[int, int] = {}
             self.prefill_info_table: Dict[str, PrefillServerInfo] = {}
@@ -1277,7 +1290,20 @@ class CommonKVManager(BaseKVManager):
             for key in [
                 k for k in self.connection_pool if k.startswith(f"{bootstrap_addr}_")
             ]:
-                del self.connection_pool[key]
+                # Receivers in flight may still send on these sockets, so they
+                # are closed only when a refill replaces them or the node fails.
+                self.retired_endpoints.setdefault(key, set()).update(
+                    _tcp_endpoints(self.connection_pool.pop(key))
+                )
+
+    def retire_endpoints(self, bootstrap_key: str, bootstrap_infos: List[Dict]) -> None:
+        """A new pool entry replaced one forget_prefill() dropped: close the
+        sockets of the old endpoints it no longer lists; ports it reuses keep
+        their sockets."""
+        with self.connection_lock:
+            retired = self.retired_endpoints.pop(bootstrap_key, None)
+        for endpoint in (retired or set()) - _tcp_endpoints(bootstrap_infos):
+            CommonKVReceiver.disconnect_endpoint(endpoint)
 
     def _rebind_bootstrap_room(self, room: int, endpoint: Tuple[str, int]) -> None:
         # Late decode-rank binding: another decode rank takes the room over
@@ -2791,14 +2817,13 @@ class CommonKVManager(BaseKVManager):
             # Collect TCP endpoints from cached bootstrap_infos before deletion
             stale_endpoints = set()
             for k in keys_to_remove:
-                for info in self.connection_pool[k]:
-                    ip = info.get("rank_ip")
-                    port = info.get("rank_port")
-                    if ip and port:
-                        na = NetworkAddress(ip, int(port))
-                        stale_endpoints.add(na.to_tcp())
-            for k in keys_to_remove:
-                del self.connection_pool[k]
+                stale_endpoints |= _tcp_endpoints(self.connection_pool.pop(k))
+            for k in [
+                k
+                for k in self.retired_endpoints
+                if k.startswith(f"{failed_bootstrap_addr}_")
+            ]:
+                stale_endpoints |= self.retired_endpoints.pop(k)
             self.prefill_info_table.pop(failed_bootstrap_addr, None)
             # A prefill that a later request reaches again starts with no
             # misses; a kept count would drop it at its first missed heartbeat.
@@ -3509,6 +3534,8 @@ class CommonKVReceiver(BaseKVReceiver):
 
                 if cached_bootstrap_infos is not self.bootstrap_infos:
                     self.bootstrap_infos = cached_bootstrap_infos
+                else:
+                    self.kv_mgr.retire_endpoints(bootstrap_key, self.bootstrap_infos)
             else:
                 self.bootstrap_infos = cached_bootstrap_infos
 
