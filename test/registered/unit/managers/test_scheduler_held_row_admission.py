@@ -111,7 +111,7 @@ class TestHeldRowAdmission(CustomTestCase):
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
         )
-        s.schedule_planner.chunked_req_tokens.return_value = 8192
+        s.schedule_planner.next_chunk_tokens.return_value = 8192
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None

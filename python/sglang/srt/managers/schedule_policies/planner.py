@@ -74,6 +74,33 @@ WAITING_PREFIX_REFRESH_INTERVAL = 32
 FORCED_SKIP_MAX_IN_A_ROW = 4
 
 
+class ForcedChunkSkip:
+    """Test hook (SGLANG_TEST_FORCE_SKIP_CHUNK_PROB): skips the unfinished
+    chunked request at random passes. The seeded draw sequence is the same on
+    the TP and PP ranks of one attention-DP group, so they skip alike; DP ranks
+    draw independently."""
+
+    def __init__(self, prob: float):
+        self._prob = prob
+        self._rng = random.Random(0)
+        self._in_a_row = 0
+
+    @classmethod
+    def from_env(cls) -> Optional[ForcedChunkSkip]:
+        prob = envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
+        return cls(prob) if prob > 0 else None
+
+    def skips(self) -> bool:
+        if (
+            self._in_a_row < FORCED_SKIP_MAX_IN_A_ROW
+            and self._rng.random() < self._prob
+        ):
+            self._in_a_row += 1
+            return True
+        self._in_a_row = 0
+        return False
+
+
 class SchedulePlanner:
     """Plans each scheduling pass: ranks the waiting queue under the configured
     policy, matches prefixes for it, and bounds the resumed chunked request."""
@@ -196,9 +223,7 @@ class SchedulePlanner:
         self._fcfs_fallback = FcfsRanker()
         self._priority_fcfs = FcfsRanker(priority_sign)
         self._waiting_prefix_refresh_calls = 0
-        # Seeded, so every rank draws the same forced skips.
-        self._forced_skip_rng = random.Random(0)
-        self._forced_skips_in_a_row = 0
+        self._forced_skip = ForcedChunkSkip.from_env()
 
         self._in_batch_prefix_tree = RadixCache.create_simulated()
 
@@ -507,7 +532,7 @@ class SchedulePlanner:
             [req.cache_request_handle for req in waiting_queue]
         )
 
-    def chunked_req_tokens(
+    def next_chunk_tokens(
         self,
         chunked_req: Req,
         waiting_queue: List[Req],
@@ -519,8 +544,8 @@ class SchedulePlanner:
         """The most tokens the unfinished chunked request may take this pass, out
         of the chunk ``budget``: all of it, less the tokens kept for the waiting
         requests ranked ahead of it (shortest-prefill-first, UniBoost), or 0 to
-        skip it (SGLANG_TEST_FORCE_SKIP_CHUNK_PROB, or a spent budget)."""
-        if self._force_skip():
+        skip it."""
+        if self._forced_skip is not None and self._forced_skip.skips():
             return 0
         if not self.ranker.ranks_by_prefill_work or budget < 2 * page_size:
             return budget
@@ -547,17 +572,3 @@ class SchedulePlanner:
             return budget
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
-
-    def _force_skip(self) -> bool:
-        """Test hook: skip the chunked request at random passes. The seeded draw
-        sequence is the same on the TP and PP ranks of one attention-DP group,
-        so they skip alike; DP ranks draw independently."""
-        prob = envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
-        if prob <= 0 or self._forced_skips_in_a_row >= FORCED_SKIP_MAX_IN_A_ROW:
-            self._forced_skips_in_a_row = 0
-            return False
-        if self._forced_skip_rng.random() >= prob:
-            self._forced_skips_in_a_row = 0
-            return False
-        self._forced_skips_in_a_row += 1
-        return True

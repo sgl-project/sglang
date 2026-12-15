@@ -5468,13 +5468,17 @@ class Scheduler(
         resumed_req = self.chunked_req
         if resumed_req is not None:
             resumed_req.init_next_round_input()
-            chunk_tokens = self.schedule_planner.chunked_req_tokens(
-                resumed_req,
-                self.waiting_queue,
-                adder.chunk_budget(resumed_req),
-                self.page_size,
-                processed_tokens=self.processed_tokens_counter,
-            )
+            chunk_tokens = adder.chunk_budget(resumed_req)
+            # Without chunked prefill (a branch cut chunks the prompt) there is
+            # no chunk budget to share, so the planner has nothing to decide.
+            if adder.rem_chunk_tokens is not None:
+                chunk_tokens = self.schedule_planner.next_chunk_tokens(
+                    resumed_req,
+                    self.waiting_queue,
+                    chunk_tokens,
+                    self.page_size,
+                    processed_tokens=self.processed_tokens_counter,
+                )
             if (
                 adder.add_chunked_req(
                     resumed_req, chunk_tokens, self.truncation_align_size
@@ -5520,12 +5524,8 @@ class Scheduler(
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
-        # A parked chunk could not run this pass: admit no one ahead of it.
-        # One given 0 tokens has its rest reserved and lets others in, if the
-        # pass has chunk budget left.
-        chunk_waits = adder.chunked_req_waits
         if (
-            chunk_waits
+            adder.chunked_req_waits
             and self.disaggregation_mode == DisaggregationMode.PREFILL
             and self.has_bootstrapped_parked_chunk()
         ):
@@ -5547,7 +5547,7 @@ class Scheduler(
                 break
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
-            if chunk_waits or adder.budget_state() == AddReqResult.OTHER:
+            if adder.chunked_req_waits or adder.budget_state() == AddReqResult.OTHER:
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:

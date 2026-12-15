@@ -309,7 +309,9 @@ class PrefillAdder:
         self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
         self.new_chunked_req = None
         # The unfinished chunked request could not run this pass; only one is
-        # tracked, and others would take its room, so none is admitted.
+        # tracked, and others would take its room, so none is admitted. A
+        # skipped one does not wait: its rest is reserved, and others are
+        # admitted while the pass has chunk budget left.
         self.chunked_req_waits = False
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
@@ -965,11 +967,17 @@ class PrefillAdder:
         truncation_align_size: Optional[int] = None,
     ):
         """Add the unfinished chunked request's next chunk, of at most
-        ``chunk_tokens``; returns it while it is unfinished. At 0 it is skipped:
-        no chunk, its rest still reserved. Returned but not added otherwise, it
-        waits and closes this pass."""
-        if chunk_tokens == 0:
-            self._reserve_chunked_rest(req)
+        ``chunk_tokens``; returns it while it is unfinished. At 0 tokens, or with
+        no chunk budget left, it is skipped: no chunk, its rest still reserved.
+        Returned but not added otherwise, it waits and closes this pass."""
+        if chunk_tokens == 0 or self.chunk_budget(req) == 0:
+            req.extend_end = req.prefix_len
+            self._charge_chunk(
+                req,
+                prefix_tokens=0,
+                request_slot_reserve=self._request_slot_reserve_for_req(req),
+                admitted_chunk_limit=None,
+            )
             self.counted_reqs.append(req)
             return req
         result = self._add_chunked_req(req, chunk_tokens, truncation_align_size)
@@ -977,23 +985,37 @@ class PrefillAdder:
             self.chunked_req_waits = True
         return result
 
-    def _reserve_chunked_rest(self, req: Req) -> None:
-        """Reserve a skipped chunked request's unfinished rest and decode, with
-        the per-request overhead a chunk charges, so the requests admitted after
-        it cannot take the KV it still needs."""
+    def _charge_chunk(
+        self,
+        req: Req,
+        *,
+        prefix_tokens: int,
+        request_slot_reserve: int,
+        admitted_chunk_limit: Optional[int],
+    ) -> None:
+        """Charge the chunked request's chunk this pass, from ``prefix_len`` to
+        ``extend_end`` (empty when skipped). Requests admitted after a chunk
+        that does not finish the prompt, cut short or skipped, must stay off
+        the KV its rest and decode need in later passes."""
+        rest = len(req.full_untruncated_fill_ids) - req.extend_end
+        decode = self._admitted_decode_tokens(req)
         self._update_prefill_budget(
-            0,
-            0,
-            0,
+            prefix_tokens,
+            req.extend_len,
+            0 if rest else decode,
             req.retracted_stain,
             state_slots=self._state_slots_for_req(req),
             request_rows=self._request_rows_for_req(req),
-            request_slot_reserve=self._request_slot_reserve_for_req(req),
+            request_slot_reserve=request_slot_reserve,
             is_chunked_continuation=True,
+            # Its window rows behind the chunk are held, as its shape check
+            # credits them.
             cached_tokens=req.prefix_len,
-            unfinished_input_len=len(req.full_untruncated_fill_ids) - req.prefix_len,
-            deferred_max_new_tokens=self._admitted_decode_tokens(req),
-            commit_unfinished=True,
+            credited_window_tokens=self._credited_window_tokens(req, req.prefix_len),
+            unfinished_input_len=rest,
+            deferred_max_new_tokens=decode if rest else 0,
+            admitted_chunk_limit=admitted_chunk_limit,
+            commit_unfinished=rest > 0,
         )
 
     def _add_chunked_req(
@@ -1100,28 +1122,11 @@ class PrefillAdder:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
         req.extend_end = req.prefix_len + new_len
         self._admit(req)
-        self._update_prefill_budget(
-            prefix_tokens,
-            req.extend_len,
-            (self._admitted_decode_tokens(req) if not truncated else 0),
-            req.retracted_stain,
-            state_slots=self._state_slots_for_req(req),
-            request_rows=self._request_rows_for_req(req),
+        self._charge_chunk(
+            req,
+            prefix_tokens=prefix_tokens,
             request_slot_reserve=request_slot_reserve,
-            is_chunked_continuation=True,
-            # Its window rows behind the chunk are held, as its shape check
-            # credits them.
-            cached_tokens=req.prefix_len,
-            credited_window_tokens=self._credited_window_tokens(req, req.prefix_len),
-            unfinished_input_len=cand_extend_input_len - new_len,
-            deferred_max_new_tokens=(
-                self._admitted_decode_tokens(req) if truncated else 0
-            ),
             admitted_chunk_limit=_rem_tokens,
-            # Requests admitted after a chunk cut short (by the planner,
-            # memory or a branch cut) must stay off the KV its rest and
-            # decode need in later passes.
-            commit_unfinished=truncated,
         )
 
         # Return if chunked prefill not finished

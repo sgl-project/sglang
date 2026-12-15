@@ -323,7 +323,7 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         continuation = self.make_req("continuation", 16384)
 
         def limit(waiting, budget, planner=self.planner, processed_tokens=0):
-            return planner.chunked_req_tokens(
+            return planner.next_chunk_tokens(
                 continuation, waiting, budget, page, processed_tokens=processed_tokens
             )
 
@@ -366,7 +366,7 @@ class TestForcedChunkSkip(_ServerArgsTestCase):
     def skips(self, planner, passes):
         chunked = _make_req("chunked", "", list(range(64)))
         return [
-            planner.chunked_req_tokens(chunked, [], 4096, 16, processed_tokens=0) == 0
+            planner.next_chunk_tokens(chunked, [], 4096, 16, processed_tokens=0) == 0
             for _ in range(passes)
         ]
 
@@ -466,7 +466,7 @@ class TestShortestPrefillFirstWithPriority(CustomTestCase):
         policy = self.make_policy()
         # A shorter lower-priority request does not rank ahead of the chunk.
         self.assertEqual(
-            policy.chunked_req_tokens(
+            policy.next_chunk_tokens(
                 self.make_req("high_chunk", 16384, priority=10),
                 [self.make_req("low_short", 512, priority=0)],
                 4096,
@@ -477,7 +477,7 @@ class TestShortestPrefillFirstWithPriority(CustomTestCase):
         )
         # A longer higher-priority request does.
         self.assertEqual(
-            policy.chunked_req_tokens(
+            policy.next_chunk_tokens(
                 self.make_req("low_chunk", 1024, priority=0),
                 [self.make_req("high_long", 2048, priority=10)],
                 4096,

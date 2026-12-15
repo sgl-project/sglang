@@ -363,7 +363,7 @@ class TestPrefillAdder(CustomTestCase):
                         req.origin_input_ids = list(range(length))
                         req.full_untruncated_fill_ids = list(range(length))
                         req.num_matched_prefix_tokens = 0
-                chunk_tokens = planner.chunked_req_tokens(
+                chunk_tokens = planner.next_chunk_tokens(
                     continuation,
                     waiting,
                     adder.chunk_budget(continuation),
@@ -466,14 +466,15 @@ class TestPrefillAdder(CustomTestCase):
                         adder.add_chunked_req(req, adder.chunk_budget(req)), req
                     )
                     self.assertEqual(adder.can_run_list, [])
-                    self.assertIsNone(req.extend_end)
                     if decode_tokens == "grid":
+                        self.assertIsNone(req.extend_end)
                         self.assertTrue(adder.chunked_req_waits)
                         self.assertEqual(
                             (budget.total_offset, budget.current_offset), before
                         )
                     else:
                         self.assertEqual(adder.chunk_budget(req), 0)
+                        self.assertEqual(req.extend_end, req.prefix_len)
                         self.assertEqual(adder.counted_reqs, [req])
                         self.assertFalse(adder.chunked_req_waits)
 

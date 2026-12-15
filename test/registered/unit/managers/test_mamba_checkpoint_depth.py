@@ -273,6 +273,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         planner = object.__new__(SchedulePlanner)
         planner.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
         planner.ranker = ShortestPrefillFirstRanker(planner.tree_cache, 0.0)
+        planner._forced_skip = None
         adder = self._adder(strict=True)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
@@ -288,7 +289,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 cache_request_handle=None,
                 arrival_processed_tokens=0,
             )
-            chunk_tokens = planner.chunked_req_tokens(
+            chunk_tokens = planner.next_chunk_tokens(
                 chunked, [arrival], 64, 16, processed_tokens=0
             )
             self.assertEqual(chunk_tokens, 32)
