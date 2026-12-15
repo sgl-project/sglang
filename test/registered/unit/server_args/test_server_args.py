@@ -1075,6 +1075,27 @@ class TestPrepareServerArgs(CustomTestCase):
                 model_path="dummy", prefill_decode_interval_min_bs=-1
             ).resolve_once()
 
+    def test_prefill_decode_interval_min_steps(self):
+        options = dict(
+            model_path="dummy",
+            prefill_decode_interval=5,
+            prefill_decode_interval_min_bs=8,
+            prefill_decode_interval_min_steps=2,
+        )
+        ServerArgs(**options).resolve_once()
+        for change in (
+            dict(prefill_decode_interval_min_steps=-1),
+            dict(prefill_decode_interval_min_steps=6),
+            dict(prefill_decode_interval_min_bs=0),
+            dict(prefill_decode_interval=0),
+            dict(enable_prefill_delayer=True, prefill_delayer_mode="coalesce"),
+        ):
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(
+                    ValueError, "--prefill-decode-interval-min-steps"
+                ):
+                    ServerArgs(**(options | change)).resolve_once()
+
     def test_sampling_mask_max_tokens(self):
         self.assertEqual(ServerArgs(model_path="dummy").sampling_mask_max_tokens, 4096)
         self.assertEqual(

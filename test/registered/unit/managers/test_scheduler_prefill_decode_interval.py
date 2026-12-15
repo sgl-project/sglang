@@ -37,6 +37,7 @@ def _make_scheduler(
     scheduler.prefill_decode_interval = interval
     scheduler._prefill_decode_interval_remaining = 0
     scheduler.prefill_decode_interval_min_bs = min_bs
+    scheduler.prefill_decode_interval_min_steps = 0
     scheduler.require_mlp_sync = require_mlp_sync
     return scheduler
 
@@ -66,6 +67,37 @@ class TestPrefillDecodeIntervalMinBs(unittest.TestCase):
         self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(8)))
         self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(9)))
         self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(9)))
+
+    def test_small_batch_decodes_between_prefill_chunks(self):
+        scheduler = _make_scheduler(interval=5, min_bs=8)
+        scheduler.prefill_decode_interval_min_steps = 2
+        for _ in range(3):
+            _arm(scheduler)
+            for expected in (True, True, False):
+                self.assertEqual(
+                    scheduler._should_defer_prefill(_make_running_batch(3)), expected
+                )
+
+    def test_small_batch_counts_earlier_decode_rounds(self):
+        scheduler = _make_scheduler(interval=5, min_bs=8)
+        scheduler.prefill_decode_interval_min_steps = 2
+        _arm(scheduler)
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(10)))
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(7)))
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(7)))
+        _arm(scheduler)
+        for _ in range(3):
+            self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(8)))
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(6)))
+
+    def test_small_batch_never_delays_an_idle_worker(self):
+        scheduler = _make_scheduler(interval=5, min_bs=8)
+        scheduler.prefill_decode_interval_min_steps = 3
+        for size in (0, 4, 10):
+            _arm(scheduler)
+            batch = _make_running_batch(size, prefill_only=size > 0)
+            self.assertFalse(scheduler._should_defer_prefill(batch))
+            self.assertEqual(scheduler._prefill_decode_interval_remaining, 0)
 
     def test_running_batch_shrinking_below_threshold_ends_interval(self):
         scheduler = _make_scheduler(interval=4, min_bs=8)
@@ -252,6 +284,58 @@ class TestPrefillDecodeIntervalMinBsCollectives(CustomTestCase):
         ranks[1]._get_new_batch_prefill_raw.assert_called_once()
         self.assertEqual(self.group.log[0], ["prefill_delayer", "mlp_sync"])
         self.assertEqual(self.group.log[1], ["prefill_delayer", "mlp_sync"])
+
+    def test_small_batch_defers_with_peer_before_early_admission(self):
+        ranks = [
+            _make_dp_rank(self.group, min_bs=2, delayer=self._delayer())
+            for _ in range(2)
+        ]
+        for rank in ranks:
+            rank.prefill_decode_interval_min_steps = 1
+        self._run_round_after_extend(ranks, running_sizes=[3, 1])
+        for rank in ranks:
+            rank._get_new_batch_prefill_raw.assert_not_called()
+        steps = [
+            (lambda s=s, n=n: s.get_next_batch_to_run(_DecodingBatch(n), None))
+            for s, n in zip(ranks, [3, 1])
+        ]
+        self.assertEqual(self.group.run(steps), [None, None])
+        ranks[0]._get_new_batch_prefill_raw.assert_not_called()
+        ranks[1]._get_new_batch_prefill_raw.assert_called_once()
+        for log in self.group.log:
+            self.assertEqual(log, ["prefill_delayer", "mlp_sync"] * 2)
+
+    def test_empty_rank_preserves_the_minimum_for_a_decoding_peer(self):
+        ranks = [
+            _make_dp_rank(self.group, min_bs=2, delayer=self._delayer(), waiting=1)
+            for _ in range(2)
+        ]
+        for rank in ranks:
+            rank.prefill_decode_interval_min_steps = 1
+        self._run_round_after_extend(ranks, running_sizes=[3, 0])
+        for rank, log in zip(ranks, self.group.log):
+            rank._get_new_batch_prefill_raw.assert_not_called()
+            self.assertEqual(log, ["prefill_delayer", "mlp_sync"])
+
+    def test_empty_queues_do_not_rearm_the_interval(self):
+        ranks = [
+            _make_dp_rank(self.group, min_bs=2, delayer=self._delayer())
+            for _ in range(2)
+        ]
+        for rank in ranks:
+            rank.prefill_decode_interval_min_steps = 1
+        self._run_round_after_extend(ranks, running_sizes=[3, 1])
+        for _ in range(2):
+            steps = [
+                (lambda s=s, n=n: s.get_next_batch_to_run(_DecodingBatch(n), None))
+                for s, n in zip(ranks, [3, 1])
+            ]
+            self.assertEqual(self.group.run(steps), [None, None])
+        ranks[0]._get_new_batch_prefill_raw.assert_called_once()
+        self.assertEqual(ranks[1]._get_new_batch_prefill_raw.call_count, 2)
+        for rank, log in zip(ranks, self.group.log):
+            self.assertEqual(rank._prefill_decode_interval_remaining, 0)
+            self.assertEqual(log, ["prefill_delayer", "mlp_sync"] * 3)
 
     def test_deferring_rank_votes_nothing_prefillable(self):
         delayers = [self._delayer(), self._delayer()]

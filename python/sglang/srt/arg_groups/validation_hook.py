@@ -1023,6 +1023,21 @@ def validate_prefill_decode_interval(server_args: Any):
         raise ValueError("--prefill-decode-interval must be non-negative.")
     if cfg.prefill_decode_interval_min_bs < 0:
         raise ValueError("--prefill-decode-interval-min-bs must be non-negative.")
+    steps = cfg.prefill_decode_interval_min_steps
+    if steps < 0 or steps > (cfg.prefill_decode_interval or 0):
+        raise ValueError(
+            "--prefill-decode-interval-min-steps must be between 0 and "
+            "--prefill-decode-interval."
+        )
+    if steps and not cfg.prefill_decode_interval_min_bs:
+        raise ValueError(
+            "--prefill-decode-interval-min-steps requires a positive "
+            "--prefill-decode-interval-min-bs."
+        )
+    if steps and cfg.enable_prefill_delayer and cfg.prefill_delayer_mode == "coalesce":
+        raise ValueError(
+            "--prefill-decode-interval-min-steps does not apply in coalesce mode."
+        )
 
 
 def default_unset_prefill_decode_interval(server_args: Any):

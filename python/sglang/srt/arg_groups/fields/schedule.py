@@ -83,7 +83,22 @@ class Schedule(msgspec.Struct):
     ] = None
     prefill_decode_interval_min_bs: A[
         int,
-        "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, prefill is admitted every round so the batch fills quickly. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to apply the interval at any batch size.",
+        "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, --prefill-decode-interval-min-steps controls the delay before the next prefill. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to apply the interval at any batch size.",
+    ] = 0
+    prefill_decode_interval_min_steps: A[
+        int,
+        Arg(
+            help=(
+                "Minimum decode rounds after a prefill when the running batch is "
+                "below --prefill-decode-interval-min-bs. Rounds already spent "
+                "decoding count toward this minimum. The default of 0 admits "
+                "prefill immediately. A positive value lets active streams make "
+                "progress between long prefill chunks. Requires a positive batch "
+                "threshold and cannot exceed --prefill-decode-interval. With "
+                "data-parallel attention, idle ranks also wait these rounds "
+                "because a peer may still be decoding."
+            ),
+        ),
     ] = 0
     enable_dynamic_chunking: A[
         bool,
