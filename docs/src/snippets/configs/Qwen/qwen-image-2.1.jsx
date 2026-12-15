@@ -89,7 +89,7 @@ const config = {
       options: [
         {
           id: "platform", label: "Automatic", recommended: true,
-          flags: (s) => (s.hw === "b200" && Number(s.gpus_per_node) !== 1) || s.hw === "arc_b" ? ["--attention-backend fa"] : [],
+          flags: (s) => s.hw === "b200" && Number(s.gpus_per_node) !== 1 ? ["--attention-backend fa"] : [],
           description: "Uses cuDNN SDPA on one B200, SDPA on RTX PRO 6000, RTX 5090, DGX Spark, and Intel Xeon CPUs, and FlashAttention on the other listed GPUs.",
         },
         {
@@ -408,7 +408,7 @@ const config = {
       if (!requestVerified && !errors.length) warnings.push("This request shape is outside the verified HTTP matrix.");
       return {
         match: { hw: s.hw }, nnodes: Number(s.nodes), verified: serveVerified, flags,
-        env: s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
+        env: s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
         builder: {
           topology,
           topologySummary: s.hw === "xeon" ? "CPU" : `TP ${topology.tp_size} · Ulysses ${topology.ulysses_degree} · Ring ${topology.ring_degree}`,

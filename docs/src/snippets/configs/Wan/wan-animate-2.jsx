@@ -196,11 +196,7 @@ export const config = (() => {
           distilled(s) ? "--model-path {{DISTILLED_MODEL_PATH}}" : "--model-path {{MODEL_NAME}}",
           "--port {{PORT}}", "--num-gpus " + s.gpus_per_node,
         ];
-        const env = s.hw === "arc_b"
-          ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"]
-          : s.hw === "rtx4090"
-            ? ["PYTORCH_ALLOC_CONF=expandable_segments:True"]
-            : [];
+        const env = s.hw === "rtx4090" ? ["PYTORCH_ALLOC_CONF=expandable_segments:True"] : [];
         if (cfgDegree(s) === 2) flags.push("--enable-cfg-parallel");
         if (topology.tp_size > 1) flags.push("--tp-size " + topology.tp_size);
         if (topology.ulysses_degree > 1) flags.push("--ulysses-degree " + topology.ulysses_degree);
