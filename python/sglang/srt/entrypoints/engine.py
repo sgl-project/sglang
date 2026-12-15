@@ -147,6 +147,7 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
     reject_removed_kwargs,
+    translate_renamed_kwargs,
 )
 from sglang.srt.utils import (
     MultiprocessingSerializer,
@@ -162,6 +163,7 @@ from sglang.srt.utils import (
     normalize_serialized_named_tensor_payloads,
     numa_utils,
     set_ulimit,
+    warn_if_torch_cuda_untested,
 )
 from sglang.srt.utils.foundry_adapter import activate_foundry
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
@@ -310,6 +312,7 @@ class Engine(EngineScoreMixin, EngineBase):
             if "log_level" not in kwargs:
                 # Do not print logs by default
                 kwargs["log_level"] = "error"
+            translate_renamed_kwargs(kwargs)
             reject_removed_kwargs(self.server_args_class, kwargs)
             server_args = self.server_args_class(**kwargs)
             # There was no command line, so the call is what the operator
@@ -2020,6 +2023,7 @@ def _set_envs_and_config(server_args: ServerArgs):
                 "0.4.12",
                 "Please reinstall the latest version with `pip install sglang-kernel --force-reinstall`",
             )
+            warn_if_torch_cuda_untested()
 
     # Signal handlers can only be registered from the main thread.
     if threading.current_thread() is threading.main_thread():
