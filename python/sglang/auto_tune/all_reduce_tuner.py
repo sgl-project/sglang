@@ -2,19 +2,19 @@
 load a model.
 
     python -m sglang.auto_tune.all_reduce_tuner --devices 0,1,2,3,4,5,6,7 --sizes 16384 65536 1048576 \\
-        --n-rounds 3 --raw-results-dir raw_results --output-dir tune_out
+        --n-rounds 3 --output-dir tune_out
 
 This is a plain Python process, not a torchrun one. It
 
-  1. runs ``round`` (the scan, then one torchrun per mode and backend, see there) ``--n-rounds`` times, each time with
+  1. makes the directory of this sweep, ``--output-dir`` with the time it started, and roots everything the sweep
+     writes in it (``_sweep_directory``),
+  2. runs ``round`` (the scan, then one torchrun per mode and backend, see there) ``--n-rounds`` times, each time with
      its own seed from ``--seeds``, so every pass takes a new random order of the backends,
-  2. with ``--output-dir``, summarizes the raw results into the champion tables (``summary_round``).
+  3. summarizes the raw results into the champion tables (``summary_round``).
 
 Whatever a backend inherits from the one before it, such as GPU clocks, heat or leftover workspaces, falls on a
 different neighbour each time. A backend that hangs or crashes costs only its own torchrun (``--run-timeout``). The
-failures are listed at the end and the exit code is 1. Without ``--output-dir``, summarize afterwards:
-
-    python -m sglang.auto_tune.summary_round raw_results --output-dir tune_out
+failures are listed at the end and the exit code is 1.
 """
 
 from __future__ import annotations
@@ -23,6 +23,8 @@ import argparse
 import random
 import subprocess
 import sys
+import time
+from pathlib import Path
 from typing import List, Optional
 
 from sglang.auto_tune.round import (
@@ -37,13 +39,13 @@ from sglang.auto_tune.round import (
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Time every all-reduce backend per message size, eagerly and inside a CUDA graph, in several "
-        "rounds with the backend order shuffled, write the raw per-call results and optionally the champions.",
+        "rounds with the backend order shuffled, and write the raw per-call results and the champions into one "
+        "directory of this sweep.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 example:
   python -m sglang.auto_tune.all_reduce_tuner --devices 0,1,2,3,4,5,6,7 --qr-quant INT4 --n-rounds 3 \\
-      --modes eager graph --raw-results-dir raw_results --output-dir tune_out \\
-      --sizes 16384 65536 131072
+      --modes eager graph --output-dir tune_out --sizes 16384 65536 131072
 """,
     )
     add_round_arguments(parser)
@@ -62,15 +64,46 @@ example:
     )
     parser.add_argument(
         "--output-dir",
-        help="Summarize the raw results into summary_<mode>.csv and champions_<mode>.csv here once the rounds are "
-        "done. Default: no summary.",
+        default="all_reduce_tune",
+        help="The directory of this sweep, with the time it started added to the name. Everything the sweep writes "
+        "goes inside it: the raw results of every run under --raw-results-dir, their stacks and bug reports, and "
+        "summary_<mode>.csv and champions_<mode>.csv at the end, so --raw-results-dir and --stack-dir name places "
+        "inside it and cannot be absolute. Default all_reduce_tune.",
     )
     parser.add_argument(
         "--allow-lossy",
         action="store_true",
-        help="With --output-dir: let lossy backends compete for the champion.",
+        help="Let lossy backends compete for the champion in the summary.",
     )
     return parser
+
+
+def _sweep_directory(args: argparse.Namespace) -> Path:
+    """Make the directory of this sweep, ``--output-dir`` with the time it started, and root the run in it.
+
+    Everything the sweep writes goes inside: the raw results of every worker with their notes, stacks and bug
+    reports, and the champion tables at the end. ``--raw-results-dir`` and ``--stack-dir`` name places inside it, so
+    an absolute one, which would scatter the sweep, is refused. The directory is new, so no later summary can pool
+    two sweeps that were never meant to be compared.
+    """
+    for option, value in (
+        ("--raw-results-dir", args.raw_results_dir),
+        ("--stack-dir", args.stack_dir),
+    ):
+        if Path(value).is_absolute():
+            sys.exit(
+                f"{option} names a place inside --output-dir, so it cannot be absolute: {value}"
+            )
+    sweep = Path(f"{args.output_dir}_{time.strftime('%Y%m%dT%H%M%S')}")
+    try:
+        sweep.mkdir(parents=True)
+    except FileExistsError:
+        sys.exit(
+            f"{sweep} exists already, and a sweep writes into a directory of its own"
+        )
+    args.raw_results_dir = str(sweep / args.raw_results_dir)
+    args.stack_dir = str(sweep / args.stack_dir)
+    return sweep
 
 
 def main(argv: Optional[List[str]] = None) -> None:
@@ -81,13 +114,16 @@ def main(argv: Optional[List[str]] = None) -> None:
         sys.exit(
             f"--seeds needs one seed per round: {args.n_rounds}, got {len(args.seeds)}"
         )
+    # Before the scan: its own notes about the classes it did not plan belong to this sweep too.
+    sweep = _sweep_directory(args)
     names, devices = resolve_round(args)
     seeds = args.seeds or [
         random.SystemRandom().randrange(2**32) for _ in range(args.n_rounds)
     ]
     print(
         f"\n{len(names)} backends, {args.n_rounds} rounds, {args.n_iter} timed calls per size, modes "
-        f"{', '.join(args.modes)}, GPUs {','.join(devices)} (TP{len(devices)}), seeds {' '.join(map(str, seeds))}",
+        f"{', '.join(args.modes)}, GPUs {','.join(devices)} (TP{len(devices)}), seeds {' '.join(map(str, seeds))}, "
+        f"writing to {sweep}",
         flush=True,
     )
 
@@ -97,16 +133,12 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     summarize = [
         sys.executable, "-m", "sglang.auto_tune.summary_round", args.raw_results_dir,
-        "--output-dir", args.output_dir or "<dir>",
+        "--output-dir", str(sweep),
         *(["--allow-lossy"] if args.allow_lossy else []),
     ]  # fmt: skip
-    if args.output_dir:
-        print(f"\nSummarizing into {args.output_dir}", flush=True)
-        if subprocess.run(summarize).returncode:
-            failures.append("the summary failed")
-    else:
-        print(f"\nRaw results are under {args.raw_results_dir}. Summarize them with:")
-        print("  " + " ".join(["python", *summarize[1:]]))
+    print(f"\nSummarizing into {sweep}", flush=True)
+    if subprocess.run(summarize).returncode:
+        failures.append("the summary failed")
     report_failures(failures)
 
 

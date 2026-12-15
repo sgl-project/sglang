@@ -64,15 +64,11 @@ from typing import (
 )
 
 from sglang.auto_tune.aiter_comms import (
-    DEFAULT_AITER_DIR,
-    DEFAULT_SCAN_DIRS,
-    DEFAULT_SGLANG_DIR,
-    DEFAULT_SKIP,
+    SCAN_DIRS,
     OpenerSpec,
     backend_plan,
     format_scan,
     scan_aiter,
-    scan_dirs,
     scan_sglang,
     tree_commit,
     unmatched_skips,
@@ -276,7 +272,7 @@ def collect_meta(args: argparse.Namespace, world_size: int) -> Dict[str, str]:
     partition = re.search(
         r"\b(SPX|DPX|TPX|QPX|CPX)\b", run(["rocm-smi", "--showcomputepartition"])
     )
-    sha = tree_commit(args.aiter_dir)
+    sha = tree_commit(args.aiter_dir) if args.aiter_dir else ""
     if not sha:
         from importlib import metadata
 
@@ -330,15 +326,13 @@ def merge_meta(metas: Sequence[Mapping[str, str]]) -> Dict[str, str]:
 
 def plan_scanned_backends(
     *,
-    aiter_dir: str,
-    sglang_dir: str,
-    scandirs: Sequence[str],
+    aiter_dir: Optional[str],
+    sglang_dir: Optional[str],
     qr_quant: str,
     ignore_acr_max_size: bool,
     ignore_scr_max_size: bool,
     qr_cast_bf16_to_fp16: bool,
     skip: Sequence[str],
-    default_skips: bool = True,
     fly_algorithm: str = "mesh",
     verbose: bool = False,
     raw_results_dir: Optional[str] = None,
@@ -349,8 +343,8 @@ def plan_scanned_backends(
     it before any torchrun starts. With ``raw_results_dir`` it also writes why each class that was left out is not in
     the plan to the notes of the raw results (see ``add_note``).
     """
-    scan = scan_aiter(aiter_dir, scandirs)
-    sglang_scan = scan_sglang(sglang_dir, scandirs)
+    scan = scan_aiter(aiter_dir)
+    sglang_scan = scan_sglang(sglang_dir)
     plan, skipped, defaulted, left_out = backend_plan(
         scan,
         sglang_scan,
@@ -359,7 +353,6 @@ def plan_scanned_backends(
         ignore_scr_max_size=ignore_scr_max_size,
         qr_cast_bf16_to_fp16=qr_cast_bf16_to_fp16,
         skip=skip,
-        default_skips=default_skips,
     )
     if raw_results_dir:
         for stage, entries in (
@@ -378,7 +371,7 @@ def plan_scanned_backends(
                 )
     if verbose:
         print("Scan directories:", flush=True)
-        for entry in scan_dirs(scandirs):
+        for entry in SCAN_DIRS:
             print(f"  {entry}", flush=True)
         print(format_scan(scan, sglang_scan, qr_quant), flush=True)
         print(f"FlyDSL algorithm: {fly_algorithm}", flush=True)
@@ -424,18 +417,19 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
     """The options that decide which communicators the scan finds and how they are built."""
     parser.add_argument(
         "--aiter-dir",
-        default=DEFAULT_AITER_DIR,
         help=(
             "AITER source tree to parse for communicator classes and "
-            f"quantizations. Default {DEFAULT_AITER_DIR}."
+            "quantizations, for example /sgl-workspace/aiter. Without it "
+            "AITER is not parsed and only the SGLang classes compete."
         ),
     )
     parser.add_argument(
         "--sglang-dir",
-        default=DEFAULT_SGLANG_DIR,
         help=(
-            "Directory that contains the sglang package. Its device "
-            f"communicators are parsed and logged. Default {DEFAULT_SGLANG_DIR}."
+            "Directory that contains the sglang package, for example "
+            "/sgl-workspace/sglang/python. Its device communicators are "
+            "parsed and logged. Without it SGLang is not parsed and only "
+            "the AITER classes compete."
         ),
     )
     parser.add_argument(
@@ -463,23 +457,6 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
-        "--scandir",
-        nargs="+",
-        action="append",
-        default=[],
-        metavar="PATH",
-        help=(
-            "Directories or files to parse for communicator classes. A "
-            "relative path is taken under --aiter-dir or --sglang-dir, "
-            "whichever has it; an absolute path must be inside one of them. "
-            "'*' is allowed. Give it to replace the defaults, so list the "
-            "SGLang directory too if it should still be scanned. Repeat the "
-            "flag, or pass several paths after one --scandir. Default: "
-            + ", ".join(DEFAULT_SCAN_DIRS)
-            + "."
-        ),
-    )
-    parser.add_argument(
         "--fly-algorithm",
         default="mesh",
         choices=("mesh", "ring"),
@@ -504,19 +481,8 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
             "aiter.ops.flydsl.quick_allreduce_int4.QuickAllReduceInt4, or "
             "the class name alone. Use it when a class is obsolete on this "
             "AITER pin, or when its accuracy is not acceptable. Repeat the "
-            "flag, or pass several names after one --skip. It adds to the "
-            "classes left out by default, see --no-default-skips."
-        ),
-    )
-    parser.add_argument(
-        "--no-default-skips",
-        dest="default_skips",
-        action="store_false",
-        help=(
-            "Time the classes that are left out by default too. The list is empty, so this "
-            "changes nothing"
-            + "".join(f"; {name} ({why})" for name, why in DEFAULT_SKIP.items())
-            + "."
+            "flag, or pass several names after one --skip. It is the only "
+            "thing that leaves a class out: no class is skipped by default."
         ),
     )
     parser.add_argument(
@@ -546,16 +512,14 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
 class ScanKwargs(TypedDict):
     """The keywords ``plan_scanned_backends`` takes from the scan options, see ``scan_kwargs``."""
 
-    aiter_dir: str
-    sglang_dir: str
-    scandirs: Tuple[str, ...]
+    aiter_dir: Optional[str]
+    sglang_dir: Optional[str]
     qr_quant: str
     ignore_acr_max_size: bool
     ignore_scr_max_size: bool
     qr_cast_bf16_to_fp16: bool
     fly_algorithm: str
     skip: Tuple[str, ...]
-    default_skips: bool
 
 
 def scan_kwargs(args: argparse.Namespace) -> ScanKwargs:
@@ -563,34 +527,33 @@ def scan_kwargs(args: argparse.Namespace) -> ScanKwargs:
     return {
         "aiter_dir": args.aiter_dir,
         "sglang_dir": args.sglang_dir,
-        "scandirs": tuple(path for paths in args.scandir for path in paths),
         "qr_quant": args.qr_quant,
         "ignore_acr_max_size": args.ignore_acr_max_size,
         "ignore_scr_max_size": args.ignore_scr_max_size,
         "qr_cast_bf16_to_fp16": bool(args.qr_cast_bf16_to_fp16),
         "fly_algorithm": args.fly_algorithm,
         "skip": tuple(name for names in args.skip for name in names),
-        "default_skips": bool(args.default_skips),
     }
 
 
 def _scan_cli_args(args: argparse.Namespace) -> List[str]:
     """The command-line words that give another process the same scan arguments."""
     words = [
-        "--aiter-dir", args.aiter_dir,
-        "--sglang-dir", args.sglang_dir,
         "--qr-quant", args.qr_quant,
         "--qr-cast-bf16-to-fp16", str(int(args.qr_cast_bf16_to_fp16)),
         "--fly-algorithm", args.fly_algorithm,
         "--ignore-acr-max-size", str(int(args.ignore_acr_max_size)),
         "--ignore-scr-max-size", str(int(args.ignore_scr_max_size)),
     ]  # fmt: skip
-    for paths in args.scandir:
-        words += ["--scandir", *paths]
+    # A tree the sweep did not name is not parsed, by the worker either, so the option is left out there too.
+    for option, tree in (
+        ("--aiter-dir", args.aiter_dir),
+        ("--sglang-dir", args.sglang_dir),
+    ):
+        if tree is not None:
+            words += [option, tree]
     for names in args.skip:
         words += ["--skip", *names]
-    if not args.default_skips:
-        words.append("--no-default-skips")
     return words
 
 
@@ -712,6 +675,8 @@ def parse_checked(
         parser.error("--calibration-time must be positive")
     if any(size <= 0 or size % 2 for size in args.sizes):
         parser.error("--sizes must be positive multiples of 2 bytes (bf16 tensors)")
+    if args.aiter_dir is None and args.sglang_dir is None:
+        parser.error("give --aiter-dir, --sglang-dir or both: there is no tree to scan")
     args.sizes = sorted(set(args.sizes))
     if args.stack_dir is None:
         args.stack_dir = str(Path(args.raw_results_dir) / "stacks")
