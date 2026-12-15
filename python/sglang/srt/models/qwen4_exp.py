@@ -14,10 +14,13 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from safetensors.torch import load_file
 from torch import nn
+from transformers.utils import cached_file
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+from sglang.srt.configs.model_config import load_joint_head_config
 from sglang.srt.configs.qwen4_exp import (
     QWEN4_MODEL_TYPES,
     Qwen4ExpConfig,
@@ -53,6 +56,7 @@ from sglang.srt.layers.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
+from sglang.srt.layers.joint_schema_head import JointSchemaHead, JointSchemaPooler
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
     SumGroup,
@@ -2692,10 +2696,32 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
 
+        # Cloudflare/clef-2 is a Clef decision checkpoint on a Qwen4 backbone. Its
+        # joint schema head scores every option of every question from the final
+        # hidden states and LM head rows, as Clef does on Qwen3.5. Qwen4 configs
+        # load as Qwen4-Exp, so the architecture name cannot tell Clef-2 apart from
+        # a plain Qwen4 checkpoint; the head files are the marker.
+        model = get_model()
+        joint_head_config = load_joint_head_config(model.model_path, model.revision)
+        if joint_head_config is not None:
+            self.pooler = JointSchemaPooler(
+                JointSchemaHead(**joint_head_config), lambda: self.lm_head.weight
+            )
+
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
         head = self.lm_head.weight if self.pp_group.is_last_rank else None
         return embed, head
+
+    def _load_joint_head(self) -> None:
+        """Load joint_head.safetensors, which the checkpoint index leaves out."""
+        model = get_model()
+        state_dict = load_file(
+            cached_file(
+                model.model_path, "joint_head.safetensors", revision=model.revision
+            )
+        )
+        self.pooler.head.load_state_dict(state_dict, strict=True)
 
     @torch.no_grad()
     def forward(
@@ -3118,6 +3144,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
 
+        if isinstance(self.pooler, JointSchemaPooler):
+            self._load_joint_head()
+            loaded_params.update(
+                f"pooler.head.{name}" for name, _ in self.pooler.head.named_parameters()
+            )
         return loaded_params
 
     def precompile_kernels_after_loading(self) -> None:
