@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import logging
+import threading
 import time
 from enum import Enum
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional
@@ -1378,6 +1379,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self.w13_swiglu_interleaved = False
         self.use_flashinfer_batch_invariant = False
         self._w13_bi_interleaved = False
+        self._w13_bi_pending_post_load = False
+        self._w13_bi_lock = threading.Lock()
 
     def create_weights(
         self,
@@ -1535,17 +1538,16 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             layer.w13_kernel.process_weights_after_loading(layer, "w13")
             layer.w2_kernel.process_weights_after_loading(layer, "w2")
 
-        if (
-            self.use_flashinfer_batch_invariant
-            and layer.moe_runner_config.is_gated
-            and not self._w13_bi_interleaved
-        ):
-            from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
-                interleave_w13_gate_up_inplace,
-            )
+        if self.use_flashinfer_batch_invariant and layer.moe_runner_config.is_gated:
+            with self._w13_bi_lock:
+                if not self._w13_bi_interleaved:
+                    from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+                        interleave_w13_gate_up_inplace,
+                    )
 
-            interleave_w13_gate_up_inplace(layer.w13_weight.data)
-            self._w13_bi_interleaved = True
+                    interleave_w13_gate_up_inplace(layer.w13_weight.data)
+                    self._w13_bi_interleaved = True
+                self._w13_bi_pending_post_load = False
 
         self._maybe_interleave_w13_for_fused_swiglu(layer)
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
@@ -1732,13 +1734,16 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         """Restore canonical destinations for loader-free P2P/RDMA refits."""
-        if self._w13_bi_interleaved:
-            from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
-                restore_w13_gate_up_inplace,
-            )
+        if self.use_flashinfer_batch_invariant and layer.moe_runner_config.is_gated:
+            with self._w13_bi_lock:
+                if self._w13_bi_interleaved:
+                    from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+                        restore_w13_gate_up_inplace,
+                    )
 
-            restore_w13_gate_up_inplace(layer.w13_weight.data)
-            self._w13_bi_interleaved = False
+                    restore_w13_gate_up_inplace(layer.w13_weight.data)
+                    self._w13_bi_interleaved = False
+                self._w13_bi_pending_post_load = True
 
         if not self.use_flashinfer_trtllm_moe:
             return
@@ -1759,16 +1764,21 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         param: torch.nn.Parameter,
     ) -> None:
         """Restore ``[gate; up]`` row order before a weight load writes ``w13_weight``."""
-        if not self._w13_bi_interleaved:
+        if (
+            not self.use_flashinfer_batch_invariant
+            or not layer.moe_runner_config.is_gated
+            or param is not getattr(layer, "w13_weight", None)
+        ):
             return
-        if param is not getattr(layer, "w13_weight", None):
-            return
-        from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
-            restore_w13_gate_up_inplace,
-        )
+        with self._w13_bi_lock:
+            if self._w13_bi_interleaved:
+                from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+                    restore_w13_gate_up_inplace,
+                )
 
-        restore_w13_gate_up_inplace(layer.w13_weight.data)
-        self._w13_bi_interleaved = False
+                restore_w13_gate_up_inplace(layer.w13_weight.data)
+                self._w13_bi_interleaved = False
+            self._w13_bi_pending_post_load = True
 
     def maybe_restore_flashinfer_trtllm_bf16_weight_shape_for_load(
         self,
@@ -2032,6 +2042,12 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             )
             return self.runner.run(dispatch_output, quant_info)
         elif self.use_flashinfer_batch_invariant:
+            if self._w13_bi_pending_post_load:
+                raise RuntimeError(
+                    "flashinfer_batch_invariant gated W13 weights are in canonical "
+                    "[gate; up] order after a weight write; call end_weight_update() "
+                    "or process_weights_after_loading() before running forward."
+                )
             from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
                 FlashInferBatchInvariantMoeQuantInfo,
             )

@@ -400,11 +400,14 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
         self.assertTrue(torch.equal(static_out, expected_after))
 
         # Partial refit #2: raw weight_loader call WITHOUT restore_weights_before_loading
-        # (exercises maybe_restore_flashinfer_bi_w13_for_load entry hook).
+        # (exercises maybe_restore_flashinfer_bi_w13_for_load entry hook, and
+        # verifies forward refuses canonical W13 until post-load runs).
         new_w3_e2 = torch.randn(inter, hidden, device="cuda", dtype=torch.bfloat16) / 10
         w3_ref = w3_src.clone()
         w3_ref[2] = new_w3_e2
         layer.weight_loader(layer.w13_weight, new_w3_e2, "experts.2.w3.weight", "w3", 2)
+        with self.assertRaisesRegex(RuntimeError, "process_weights_after_loading"):
+            layer(x, topk_out)
         layer.quant_method.process_weights_after_loading(layer)
         fresh_layer_2 = build_loaded_layer(w1_ref, w3_ref, w2_src)
         expected_after_2 = fresh_layer_2(x, topk_out)
