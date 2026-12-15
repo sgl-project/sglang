@@ -165,8 +165,7 @@ class TestPreemptDecodeRelease(CustomTestCase):
             send_abort_output=Mock(),
             stream_output=Mock(),
         )
-        batch = ScheduleBatch.__new__(ScheduleBatch)
-        batch.reqs = [keep, victim]
+        batch = ScheduleBatch(reqs=[keep, victim])
         batch.filter_batch = Mock()
 
         def _release(req, tree_cache, *, checkpoint):
