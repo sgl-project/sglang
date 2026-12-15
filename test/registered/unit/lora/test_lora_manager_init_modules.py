@@ -364,6 +364,24 @@ class TestAutoDetectTargets(CustomTestCase):
             },
         )
 
+    def test_model_scoped_targets_stay_with_their_model(self):
+        """`wqkv`/`wo` LoRA implements Ergo's packing; another model with those
+        leaf names (InternLM2, Kimi vision towers) must not auto-detect them."""
+
+        class _ScopedModel(torch.nn.Module):
+            model_lora_target_modules = frozenset({"wqkv", "wo"})
+
+        def detect(model):
+            attn = torch.nn.Module()
+            attn.wqkv = _MockLinearBase()
+            attn.wo = _MockLinearBase()
+            model.attention = attn
+            with patch("sglang.srt.layers.linear.LinearBase", _MockLinearBase):
+                return auto_detect_lora_target_modules(model)
+
+        self.assertEqual(detect(torch.nn.Module()), set())
+        self.assertEqual(detect(_ScopedModel()), {"wqkv", "wo"})
+
 
 class TestAttentionGateTargets(CustomTestCase):
     def test_attention_gate_is_explicit_and_never_stacked_with_mlp(self):

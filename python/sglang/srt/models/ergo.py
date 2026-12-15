@@ -61,6 +61,12 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
 
+# LoRA targets only Ergo's modules carry; other models' `wqkv` packs differently.
+_MODEL_LORA_TARGETS = ("wqkv", "wo", "shared_up_proj", "shared_down_proj")
+# The leading dense feed-forward has no LoRA path.
+_ROUTED_EXPERT_LORA_TARGETS = ("up_proj", "down_proj")
+_LORA_TARGET_MODULES = (*_MODEL_LORA_TARGETS, *_ROUTED_EXPERT_LORA_TARGETS)
+
 
 class ErgoModel(nn.Module):
     def __init__(self, c: ErgoConfig, qcfg=None, prefix: str = "") -> None:
@@ -93,6 +99,8 @@ class ErgoModel(nn.Module):
 
 
 class ErgoForCausalLM(nn.Module):
+    model_lora_target_modules = frozenset(_MODEL_LORA_TARGETS)
+
     def __init__(self, config: ErgoConfig, quant_config=None, prefix: str = "") -> None:
         super().__init__()
         self.config, self.model = config, ErgoModel(config, quant_config, prefix)
@@ -644,15 +652,6 @@ class ErgoResidual(nn.Module):
         self.residual_coefficient.copy_(rc)
 
 
-# The leading dense feed-forward has no LoRA path.
-_ROUTED_EXPERT_LORA_TARGETS = ("up_proj", "down_proj")
-_LORA_TARGET_MODULES = (
-    "wqkv",
-    "wo",
-    "shared_up_proj",
-    "shared_down_proj",
-    *_ROUTED_EXPERT_LORA_TARGETS,
-)
 _SHARED_EXPERT_WEIGHT_SUFFIXES = (".shared_up_proj.weight", ".shared_down_proj.weight")
 _DEFAULT_PACKED_ALLREDUCE_MAX_BYTES = 16 * 1024 * 1024
 
