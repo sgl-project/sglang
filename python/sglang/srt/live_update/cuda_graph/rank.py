@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import collections
 import gc
+import logging
 from typing import (
     Callable,
     Mapping,
@@ -45,11 +46,13 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphPlan,
     GraphSwap,
     GraphUpdateRefused,
+    KernelCommunication,
     KernelRef,
     KernelSwap,
     OpSwap,
     RegionSwap,
     TopologyEdit,
+    communication_error,
 )
 from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater, GraphReceipt
 from sglang.srt.live_update.kernels import KernelAdapter, KernelBuild
@@ -62,11 +65,21 @@ from sglang.srt.live_update.scheduler import RankScheduler
 class GraphAwareKernelAdapter(Protocol):
     """Optional for a KernelAdapter: describe a build switch on captured graphs."""
 
+    def graph_communication(self, build: KernelBuild) -> KernelCommunication:
+        """Metadata only, before any probe. Return UNKNOWN for mixed or unresolved dispatch."""
+
     def graph_swaps(
-        self, previous: Sequence[KernelBuild], builds: Sequence[KernelBuild]
+        self,
+        previous: Sequence[KernelBuild],
+        builds: Sequence[KernelBuild],
+        *,
+        communication: KernelCommunication,
+        group=None,
     ) -> Optional[Sequence[GraphSwap]]:
         """Return replacements covering the old builds, or None if coverage is unknown.
 
+        Pass communication to probes and swaps. Use only coordinated probes and
+        canaries for collectives, in the same order on all participating ranks.
         Verify op and region launchers before planning and supply them separately
         to rebuild(op_impls=...). Only verified swaps may cover changed wrappers.
         """
@@ -78,7 +91,7 @@ class ReleasableKernelAdapter(Protocol):
     whether a captured graph can still launch code of its module before ``KernelAdapter.release`` unloads it."""
 
     def graph_kernels(self, builds: Sequence[KernelBuild]) -> list[KernelRef]:
-        """A function of every module ``builds`` were loaded into (with its CUfunction handle)."""
+        """Look up a loaded CUfunction per module without running any launcher."""
 
 
 T = TypeVar("T")
@@ -89,15 +102,11 @@ def _owns(adapter: KernelAdapter, build: KernelBuild) -> bool:
     return adapter.family == build.family if build.family else adapter.owns(build.path)
 
 
-def graph_swaps(
-    adapters: Sequence[KernelAdapter],
-    previous: Sequence[KernelBuild],
-    builds: Sequence[KernelBuild],
-) -> Optional[list[GraphSwap]]:
-    """Bind swaps to every old module of the affected builds. Incomplete provenance forces recapture."""
+def _graph_inputs(adapters, previous, builds):
+    """Resolve metadata for the whole transaction before entering any adapter's probes."""
     if any(sum(_owns(a, b) for a in adapters) != 1 for b in (*previous, *builds)):
         return None
-    swaps: list[GraphSwap] = []
+    jobs = []
     for adapter in adapters:
         mine = [b for b in builds if _owns(adapter, b)]
         old = [b for b in previous if _owns(adapter, b)]
@@ -107,13 +116,80 @@ def graph_swaps(
             return None
         if not isinstance(adapter, ReleasableKernelAdapter):
             return None
+        mode = adapter.graph_communication(old[0])
+        if not isinstance(mode, KernelCommunication) or not mode.allows(old[0].name):
+            return None
+        if any(
+            adapter.graph_communication(b) is not mode or not mode.allows(b.name)
+            for b in (*old[1:], *mine)
+        ):
+            return None
         modules = set()
         for build in old:
             refs = adapter.graph_kernels([build])
-            if not refs or any(not ref.func for ref in refs):
+            if not refs or any(
+                not ref.func or not mode.allows(ref.name) for ref in refs
+            ):
                 return None
             modules.update(driver.func_module(ref.func) for ref in refs)
-        found = adapter.graph_swaps(old, mine)
+        jobs.append((adapter, old, mine, mode, modules))
+    return jobs
+
+
+def graph_swaps(
+    adapters: Sequence[KernelAdapter],
+    previous: Sequence[KernelBuild],
+    builds: Sequence[KernelBuild],
+    *,
+    group=None,
+) -> Optional[list[GraphSwap]]:
+    """All ranks in group must enter before any adapter may warm up a collective."""
+    try:
+        jobs = _graph_inputs(adapters, previous, builds)
+    except Exception:
+        # Adapter metadata is external code. A local exception must not strand
+        # the other ranks in the preflight vote.
+        logging.getLogger(__name__).exception("Cannot determine graph communication")
+        jobs = None
+    world = (
+        torch.distributed.get_world_size(group)
+        if torch.distributed.is_initialized()
+        else 1
+    )
+    if world > 1:
+        # Even a failed rank votes, before peers can enter a different probe path.
+        signature = (
+            None
+            if jobs is None
+            else [
+                (
+                    a.family,
+                    mode.value,
+                    len(old),
+                    [(b.name, b.digest) for b in (*old, *new)],
+                )
+                for a, old, new, mode, _ in jobs
+            ]
+        )
+        gathered = [None] * world
+        torch.distributed.all_gather_object(gathered, signature, group=group)
+        if any(other != signature for other in gathered):
+            return None
+    if jobs is None:
+        return None
+    # Run at most one collective adapter, before any local probe can fail.
+    jobs.sort(key=lambda job: job[3] is not KernelCommunication.COLLECTIVE)
+    if jobs and jobs[0][3] is KernelCommunication.COLLECTIVE:
+        if world < 2 or (
+            len(jobs) > 1 and jobs[1][3] is KernelCommunication.COLLECTIVE
+        ):
+            return None
+    swaps: list[GraphSwap] = []
+    for adapter, old, mine, mode, modules in jobs:
+        try:
+            found = adapter.graph_swaps(old, mine, communication=mode, group=group)
+        except GraphUpdateRefused:
+            return None
         if not found:
             return None
         for swap in found:
@@ -131,6 +207,8 @@ def graph_swaps(
                 if swap.schedule_only or not swap.verified or swap.mismatches:
                     return None
             else:
+                return None
+            if swap.communication is not mode or communication_error(swap):
                 return None
             swaps.append(
                 msgspec.structs.replace(swap, source_modules=tuple(sorted(modules)))

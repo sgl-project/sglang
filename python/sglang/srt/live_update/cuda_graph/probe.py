@@ -32,6 +32,7 @@ from sglang.srt.live_update.cuda_graph.registry import (
 )
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
+    KernelCommunication,
     KernelRef,
     KernelSwap,
     Launch,
@@ -45,8 +46,34 @@ from sglang.srt.live_update.cuda_graph.spec import (
 )
 
 
-def probe(fn: Callable[[], object]) -> list[tuple[KernelRef, Launch]]:
+def _allows(communication, *symbols):
+    # Before capture only the adapter, wrapper or supplied kernel name may be known.
+    return all(
+        communication.allows(s if isinstance(s, str) else getattr(s, "__name__", ""))
+        for s in symbols
+    )
+
+
+def _require_local(communication, *symbols):
+    if communication is not KernelCommunication.LOCAL or not _allows(
+        communication, *symbols
+    ):
+        raise GraphUpdateRefused(
+            "expected explicitly local launchers, not unknown or collective"
+        )
+
+
+def probe(
+    fn: Callable[[], object], *, communication=KernelCommunication.UNKNOWN
+) -> list[tuple[KernelRef, Launch]]:
     """The kernels one call of ``fn`` launches, in order. ``fn`` runs eagerly first so lazy setup is not captured."""
+    _require_local(communication, fn)
+    launches = _probe(fn)
+    _require_local(communication, *(ref.name for ref, _ in launches))
+    return launches
+
+
+def _probe(fn):
     fn()
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph(keep_graph=True)
@@ -85,12 +112,15 @@ def activation_pdl_canary(
     consumer: Callable[[], torch.Tensor],
     target: KernelRef,
     launch: Launch,
+    *,
+    communication=KernelCommunication.UNKNOWN,
 ) -> Optional[tuple[int, int, int]]:
     """Check a trusted dense consumer behind a real producer, using scratch storage only.
 
     An edge proves launcher opt-in, not the placement of griddepcontrol.wait. Only
     use this for reviewed kernels that tie their device wait to the launcher flag.
     """
+    _require_local(communication, target.name, consumer)
     from sglang.kernels.ops.activation.activation import silu_and_mul
 
     rows, cols = x.shape
@@ -139,6 +169,7 @@ def canary(
     old: Sequence[Callable[[], torch.Tensor]],
     new: Sequence[Callable[[], torch.Tensor]],
     *,
+    communication=KernelCommunication.UNKNOWN,
     launch: Optional[LaunchOverride] = None,
     labels: Sequence[str] = (),
 ) -> tuple[str, ...]:
@@ -149,11 +180,12 @@ def canary(
     and the replay compared bit for bit with the new call run eagerly. A mismatch means the new kernel reads
     the old launch's arguments or launch configuration differently; ``labels[i]`` names the call (default i).
     """
+    _require_local(communication, *old, *new)
     if not old or len(old) != len(new):
         raise GraphUpdateRefused("kernel canary needs nonempty paired samples")
     bad = []
     for i, (o, n) in enumerate(zip(old, new, strict=True)):
-        new_ref, _ = _single(n)
+        new_ref, _ = _single(n, communication)
         want = n().clone()
         o()
         torch.cuda.synchronize()
@@ -162,6 +194,7 @@ def canary(
             got = o()
         template = driver.as_graph(g.raw_cuda_graph())
         (k,) = driver.kernel_nodes(template)
+        _require_local(communication, k.name)
         label = labels[i] if i < len(labels) else str(i)
         resolved = launch.resolve(k.launch) if launch is not None else k.launch
         # Check ABI and hardware limits before launching: repointing a single-struct node at a kernel
@@ -199,7 +232,10 @@ def verify_swap(
     labels: Sequence[str] = (),
 ) -> KernelSwap:
     """Run ``canary`` for ``swap`` (applying ``swap.launch``) and record the result as ``canary_verified``."""
-    mismatches = canary(old, new, launch=swap.launch, labels=labels)
+    _require_local(swap.communication, swap.old.name, swap.new.name)
+    mismatches = canary(
+        old, new, communication=swap.communication, launch=swap.launch, labels=labels
+    )
     return msgspec.structs.replace(
         swap, mismatches=mismatches, canary_verified=True, collective_verified=False
     )
@@ -330,7 +366,8 @@ def verify_stateful_swap(
     swap: KernelSwap, samples: Sequence[StatefulSample]
 ) -> KernelSwap:
     """Canary non-collective kernels with side effects, without zeroing their input/output buffers."""
-    if not samples or is_collective(swap.old.name) or is_collective(swap.new.name):
+    _require_local(swap.communication, swap.old.name, swap.new.name)
+    if not samples:
         raise GraphUpdateRefused("stateful verification needs local, nonempty samples")
     allocated = samples[0].allocated_output
     if any(s.allocated_output != allocated for s in samples):
@@ -359,30 +396,39 @@ def verify_stateful_swap(
     )
 
 
-def _single(fn_or_launches) -> tuple[KernelRef, Launch]:
+def _single(fn_or_launches, communication) -> tuple[KernelRef, Launch]:
     launches = (
         fn_or_launches
         if isinstance(fn_or_launches, (list, tuple))
-        else probe(fn_or_launches)
+        else probe(fn_or_launches, communication=communication)
     )
     if len(launches) != 1:
         raise ValueError(
             f"the op launched {len(launches)} kernels; a kernel swap needs exactly one"
         )
-    return launches[0]
+    ref, launch = launches[0]
+    if not communication.allows(ref.name):
+        raise GraphUpdateRefused(f"conflicting collective kernel: {ref.name}")
+    return ref, launch
 
 
 def swap_from_probes(
     old: Sequence[Callable[[], object]],
     new: Sequence[Callable[[], object]],
     *,
+    communication=KernelCommunication.UNKNOWN,
     launch: Optional[LaunchOverride] = None,
     infer_launch: bool = False,
     pdl_safe: bool = False,
     covered_functions: Sequence[str] = (),
 ) -> KernelSwap:
-    """A KernelSwap from calls of the old and the new op at the same shapes, pairwise."""
-    pairs = [(_single(o), _single(n)) for o, n in zip(old, new, strict=True)]
+    """Collective swaps accept only launch records from coordinated probes, never eager calls."""
+    if communication is not KernelCommunication.COLLECTIVE:
+        _require_local(communication)
+    pairs = [
+        (_single(o, communication), _single(n, communication))
+        for o, n in zip(old, new, strict=True)
+    ]
     olds = {r for (r, _), _ in pairs}
     news = {r for _, (r, _) in pairs}
     if len(olds) != 1 or len(news) != 1:
@@ -391,6 +437,7 @@ def swap_from_probes(
     if launch is None and infer_launch and not unchanged:
         launch = infer_launch_override([(lo, ln) for (_, lo), (_, ln) in pairs])
     return KernelSwap(
+        communication=communication,
         old=olds.pop(),
         new=news.pop(),
         launch=launch,
@@ -504,7 +551,7 @@ def capture_op_params(
     *,
     warmup: bool = True,
     chunk_size: int = 32,
-    allow_collective: bool = False,
+    communication=KernelCommunication.UNKNOWN,
     strict_stage: bool = False,
     preserve_internal_pdl: bool = False,
 ) -> tuple[list[torch.cuda.CUDAGraph], list[list[CapturedNode]]]:
@@ -516,6 +563,11 @@ def capture_op_params(
     Refuses if ``new_fn`` allocates temporary CUDA memory during capture, emits non-kernel/memset nodes or
     branches, emits zero nodes, or launches an unverified/unpatchable collective kernel.
     """
+    collective = communication is KernelCommunication.COLLECTIVE
+    if warmup or not collective:
+        _require_local(communication, new_fn)
+    elif not _allows(communication, new_fn):
+        raise GraphUpdateRefused("unsupported collective launcher")
     if not sites:
         return [], []
     op = sites[0].op
@@ -575,7 +627,7 @@ def capture_op_params(
         incident = topology.chain_edges(raw, chunk_added)
         for added, links in zip(chunk_added, incident, strict=True):
             chain = _build_captured_chain(
-                op, raw, added, allow_collective=allow_collective, incident=links
+                op, raw, added, allow_collective=collective, incident=links
             )
             if preserve_internal_pdl and len(chain) > 1:
                 internal = {
@@ -708,10 +760,12 @@ class ReplayCheck:
     reset: Callable[[], None]
     eager: Callable[[], tuple[torch.Tensor, ...]]
     outputs: tuple[torch.Tensor, ...]
+    communication: KernelCommunication = KernelCommunication.UNKNOWN
 
     @torch.no_grad()
     def verify(self, graph: torch.cuda.CUDAGraph, template) -> None:
         # A local check must never issue collectives or advance a live RNG stream.
+        _require_local(self.communication)
         if (
             torch.distributed.is_initialized()
             and torch.distributed.get_world_size() > 1
@@ -768,6 +822,7 @@ def verify_schedule_swap(
     Use preloaded trusted launchers with immutable inputs, no communication
     and no persistent side effects. Return all variable intermediates too.
     """
+    _require_local(swap.communication, swap.region, old_fn, new_fn)
     if (
         not samples
         or swap.covered_kernel_paths
@@ -933,6 +988,7 @@ def capture_region_templates(
     The caller has checked the live region boundaries and complete canary
     coverage. No captured node, graph, module or tensor survives in a cache.
     """
+    _require_local(swap.communication, swap.region, new_fn)
     dispatch = region_dispatch(new_fn)
     if dispatch is None:
         raise GraphUpdateRefused(f"region {swap.region}: missing launcher dispatch")
@@ -951,6 +1007,7 @@ def capture_region_templates(
     keep, chains = capture_op_params(
         new_fn,
         selected,
+        communication=swap.communication,
         warmup=False,
         preserve_internal_pdl=swap.preserve_internal_pdl,
     )
@@ -1006,6 +1063,7 @@ def verify_region_swap(
     the new build's eager entry, including all IDs. This does not certify old/new equivalence.
     Keep both libraries loaded through rollback; this is not a package update mechanism.
     """
+    _require_local(swap.communication, swap.region, reference, new_fn, private_target)
     if reason := swap.scratch_error():
         raise GraphUpdateRefused(reason)
     if swap.templated and (
@@ -1068,6 +1126,7 @@ def verify_region_swap(
             tmp, (chain,) = capture_op_params(
                 new_fn,
                 [site],
+                communication=swap.communication,
                 warmup=False,
                 preserve_internal_pdl=swap.preserve_internal_pdl,
             )
@@ -1144,6 +1203,7 @@ def verify_stage_swap(
     must return None, use flat arguments and expose all writes through those arguments.
     Never warm up on dummy indices or execute the rest of the op here.
     """
+    _require_local(swap.communication, swap.op, old_fn, new_fn)
     if not samples or swap.collective_verified:
         raise GraphUpdateRefused("stage verification requires local samples")
     verified, bad = {}, []
@@ -1159,10 +1219,18 @@ def verify_stage_swap(
                 kwargs={k: _freeze_value(v) for k, v in actual_kw.items()},
             )
             old_graphs, (old,) = capture_op_params(
-                old_fn, [site], warmup=False, strict_stage=True
+                old_fn,
+                [site],
+                communication=swap.communication,
+                warmup=False,
+                strict_stage=True,
             )
             new_graphs, (new,) = capture_op_params(
-                new_fn, [site], warmup=False, strict_stage=True
+                new_fn,
+                [site],
+                communication=swap.communication,
+                warmup=False,
+                strict_stage=True,
             )
             before = stage_launch(site, old)
             after = stage_launch(site, new)
@@ -1227,8 +1295,19 @@ def _verify_op_swap(swap, old_fn, new_fn, samples, labels, *, collective, group=
     def clone_inputs(args, kwargs):
         return _clone_value(args), {k: _clone_value(v) for k, v in kwargs.items()}
 
-    if not agree(len(samples)):
-        raise GraphUpdateRefused("op canary needs matching nonempty samples")
+    if collective:
+        supported = (
+            swap.communication is KernelCommunication.COLLECTIVE
+            and _allows(swap.communication, swap.op, old_fn, new_fn)
+            and swap.stage_launches is None
+        )
+    else:
+        _require_local(swap.communication, swap.op, old_fn, new_fn)
+        supported = True
+    if not agree(len(samples) if supported else 0):
+        raise GraphUpdateRefused(
+            "op canary needs matching communication and nonempty samples"
+        )
     bad = []
     for i, (args, kwargs, pick_out) in enumerate(samples):
         label = labels[i] if i < len(labels) else str(i)
@@ -1254,6 +1333,11 @@ def _verify_op_swap(swap, old_fn, new_fn, samples, labels, *, collective, group=
             old_nodes = topology.ordered_subgraph_nodes(
                 template, driver.nodes(template)
             )
+            if any(
+                not swap.communication.allows(k.name)
+                for k in driver.kernel_nodes(template)
+            ):
+                raise GraphUpdateRefused("conflicting collective kernel in old op")
             site = OpSite(
                 op=swap.op,
                 nodes=tuple(old_nodes),
@@ -1261,7 +1345,7 @@ def _verify_op_swap(swap, old_fn, new_fn, samples, labels, *, collective, group=
                 kwargs={k: _freeze_value(v) for k, v in o_kwargs.items()},
             )
             tmp_gs, (new_chain,) = capture_op_params(
-                new_fn, [site], warmup=False, allow_collective=collective
+                new_fn, [site], warmup=False, communication=swap.communication
             )
             topology.splice_chain(
                 template, old_nodes, new_chain, pdl_safe=swap.pdl_safe
@@ -1304,20 +1388,37 @@ def _dist_barrier(group=None) -> None:
 def _dist_agree(value: bool | int, group=None) -> bool:
     """All ranks must report success or the same positive sample count."""
     if not torch.distributed.is_initialized():
-        return bool(value)
+        return False
     world = torch.distributed.get_world_size(group=group)
+    if world < 2:
+        return False
     gathered = [None] * world
     torch.distributed.all_gather_object(gathered, value, group=group)
     return bool(value) and all(v == value for v in gathered)
 
 
 def probe_collective(
-    fn: Callable[[], object], *, group=None
+    fn: Callable[[], object], *, communication=KernelCommunication.UNKNOWN, group=None
 ) -> list[tuple[KernelRef, Launch]]:
     """Like ``probe(fn)``, but synchronizes all ranks in ``group`` before the eager warmup so collective kernels
     (custom all-reduce, NVLink multicast, etc.) advance their peer flags in lockstep and never hang."""
-    _dist_barrier(group)
-    return probe(fn)
+    if not _dist_agree(
+        communication is KernelCommunication.COLLECTIVE and _allows(communication, fn),
+        group,
+    ):
+        raise GraphUpdateRefused("collective probe requires agreement across ranks")
+    try:
+        launches = _probe(fn)
+    except (GraphUpdateRefused, ValueError, RuntimeError):
+        launches = []
+    if not _dist_agree(
+        len(launches)
+        if all(communication.allows(ref.name) for ref, _ in launches)
+        else 0,
+        group,
+    ):
+        raise GraphUpdateRefused("unsupported collective kernel")
+    return launches
 
 
 def verify_collective_swap(
@@ -1332,9 +1433,8 @@ def verify_collective_swap(
     multicast). Every rank executes warmup, reference ``new`` calls, and repointed graph replays together so
     peer barriers and flag/tag counters stay strictly aligned. If any rank fails ABI checks, instantiation, or
     bit-exact comparison, all ranks record the mismatch and skip launching so no rank hangs."""
-    supported = not (
-        is_unpatchable_collective(swap.old.name)
-        or is_unpatchable_collective(swap.new.name)
+    supported = swap.communication is KernelCommunication.COLLECTIVE and _allows(
+        swap.communication, swap.old.name, swap.new.name, *old_calls, *new_calls
     )
     count = len(old_calls) if supported and len(old_calls) == len(new_calls) else 0
     if not _dist_agree(count, group):
@@ -1357,6 +1457,8 @@ def verify_collective_swap(
                 got = old_fn()
             template = driver.as_graph(g.raw_cuda_graph())
             (k,) = driver.kernel_nodes(template)
+            if k.func != swap.old.func or not swap.communication.allows(k.name):
+                raise GraphUpdateRefused("unexpected collective kernel")
             resolved = swap.launch.resolve(k.launch) if swap.launch else k.launch
             if arguments.swap_incompatibilities(
                 k.func,

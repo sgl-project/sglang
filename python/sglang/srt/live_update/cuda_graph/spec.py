@@ -86,6 +86,22 @@ def is_collective(name: str) -> bool:
     return any(marker in lowered for marker in COLLECTIVE_MARKERS)
 
 
+class KernelCommunication(str, enum.Enum):
+    """Adapter contract for both launchers, including every specialization and warmup."""
+
+    UNKNOWN = "unknown"
+    LOCAL = "local"
+    COLLECTIVE = "collective"
+
+    def allows(self, name: str) -> bool:
+        # Names may veto a declaration, never establish locality.
+        if self is KernelCommunication.LOCAL:
+            return not is_collective(name)
+        return self is KernelCommunication.COLLECTIVE and not is_unpatchable_collective(
+            name
+        )
+
+
 class KernelRef(msgspec.Struct, frozen=True, kw_only=True):
     """One kernel function loaded in this process."""
 
@@ -217,6 +233,7 @@ class KernelSwap(msgspec.Struct, frozen=True, kw_only=True):
 
     old: KernelRef
     new: KernelRef
+    communication: KernelCommunication = KernelCommunication.UNKNOWN
     # None: each node keeps the grid, block and shared memory it was captured with.
     launch: Optional[LaunchOverride] = None
     # Probes showed that the new host launcher picks the same launch configuration as the old one.
@@ -257,6 +274,7 @@ class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
     """
 
     op: str
+    communication: KernelCommunication = KernelCommunication.UNKNOWN
     # ``new`` waits for its producer (griddepcontrol.wait), so programmatic (PDL) in-edges stay valid.
     pdl_safe: bool = False
     # Canary (probe.verify_op_swap / verify_collective_op_swap): sample labels at which replay differed.
@@ -296,6 +314,7 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     """
 
     region: str
+    communication: KernelCommunication = KernelCommunication.UNKNOWN
     verified: dict[str, str] = {}
     mismatches: tuple[str, ...] = ()
     covered_functions: tuple[str, ...] = ()
@@ -438,6 +457,39 @@ class TopologyEdit(msgspec.Struct, frozen=True, kw_only=True):
 
     kind: EditKind
     kernel: KernelRef
+    communication: KernelCommunication = KernelCommunication.UNKNOWN
+
+
+def communication_error(change: GraphSwap | TopologyEdit) -> Optional[str]:
+    """Shared by planning and apply, including plans received from another process."""
+    mode = change.communication
+    if isinstance(change, KernelSwap):
+        names = (change.old.name, change.new.name)
+    elif isinstance(change, OpSwap):
+        names = (change.op,)
+    else:
+        names = (
+            change.region if isinstance(change, RegionSwap) else change.kernel.name,
+        )
+    if not isinstance(mode, KernelCommunication) or not all(
+        mode.allows(n) for n in names
+    ):
+        return f"{names}: unknown communication or conflicting collective kernel"
+    if isinstance(change, (RegionSwap, TopologyEdit)) or (
+        isinstance(change, OpSwap) and change.stage_launches is not None
+    ):
+        if mode is not KernelCommunication.LOCAL:
+            return f"{names}: this edit requires local kernels"
+    if isinstance(change, (KernelSwap, OpSwap)):
+        if mode is KernelCommunication.COLLECTIVE:
+            if (
+                not (change.canary_verified and change.collective_verified)
+                or change.mismatches
+            ):
+                return f"{names}: collective requires a successful all-rank canary"
+        elif change.collective_verified:
+            return f"{names}: local declaration conflicts with collective verification"
+    return None
 
 
 class GraphInventory(msgspec.Struct, frozen=True, kw_only=True):

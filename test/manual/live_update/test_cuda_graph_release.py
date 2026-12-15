@@ -34,6 +34,7 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphAction,
     GraphPlan,
     GraphUpdateRefused,
+    KernelCommunication,
     LaunchOverride,
 )
 from sglang.srt.live_update.kernels import KernelBuild  # noqa: E402
@@ -147,7 +148,12 @@ class TestCudaGraphRelease(unittest.TestCase):
 
     def _swap(self, *, pdl_safe: bool, back: bool = False):
         old, new = (self.build, silu_and_mul) if back else (silu_and_mul, self.build)
-        return swap_from_probes(_calls(old), _calls(new), pdl_safe=pdl_safe)
+        return swap_from_probes(
+            _calls(old),
+            _calls(new),
+            pdl_safe=pdl_safe,
+            communication=KernelCommunication.LOCAL,
+        )
 
     def _commit(self, swap, action):
         gp = self.step.decide(plan=PLAN, swaps=[swap])
@@ -255,12 +261,21 @@ class TestCudaGraphRelease(unittest.TestCase):
         self.assertTrue(torch.equal(self._run(), self.base))
 
     def test_canary_catches_a_kernel_that_reads_its_arguments_differently(self):
-        self.assertEqual(canary(*_paired(silu_and_mul, self.build)), ())
+        self.assertEqual(
+            canary(
+                *_paired(silu_and_mul, self.build),
+                communication=KernelCommunication.LOCAL,
+            ),
+            (),
+        )
         olds, news = _paired(silu_and_mul, self.build.input_width)
-        mismatches = canary(olds, news)
+        mismatches = canary(olds, news, communication=KernelCommunication.LOCAL)
         self.assertEqual(len(mismatches), len(olds))
         swap = swap_from_probes(
-            _calls(silu_and_mul), _calls(self.build.input_width), pdl_safe=True
+            _calls(silu_and_mul),
+            _calls(self.build.input_width),
+            pdl_safe=True,
+            communication=KernelCommunication.LOCAL,
         )
         self.assertTrue(swap.launcher_unchanged)  # only the canary can tell
         swap = msgspec.structs.replace(swap, mismatches=mismatches)
@@ -272,7 +287,12 @@ class TestCudaGraphRelease(unittest.TestCase):
         # Two independent JIT libraries with the exact same C++ symbol name, different CUfunction handles.
         second = _Build()
         try:
-            swap = swap_from_probes(_calls(self.build), _calls(second), pdl_safe=True)
+            swap = swap_from_probes(
+                _calls(self.build),
+                _calls(second),
+                pdl_safe=True,
+                communication=KernelCommunication.LOCAL,
+            )
             self.assertEqual(swap.old.name, swap.new.name)
             self.assertNotEqual(swap.old.func, swap.new.func)
             # Patch self.g to self.build first, then verify a un-applied swap to second fails verify().
@@ -307,9 +327,15 @@ class TestCudaGraphRelease(unittest.TestCase):
                 _calls(self.build),
                 launch=override,
                 pdl_safe=True,
+                communication=KernelCommunication.LOCAL,
             )
             self.assertEqual(
-                canary(*_paired(silu_and_mul, self.build), launch=override), ()
+                canary(
+                    *_paired(silu_and_mul, self.build),
+                    launch=override,
+                    communication=KernelCommunication.LOCAL,
+                ),
+                (),
             )
             before_grids = {
                 e.graph(): [

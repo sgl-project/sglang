@@ -31,6 +31,7 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphAction,
     GraphPlan,
     GraphUpdateRefused,
+    KernelCommunication,
     OpSwap,
     RegionSwap,
     is_random,
@@ -57,6 +58,7 @@ class TestGraphSafety(CustomTestCase):
             rpc._calls(PARAMS["old"], PARAMS),
             rpc._calls(PARAMS["new"], PARAMS),
             pdl_safe=True,
+            communication=KernelCommunication.LOCAL,
         )
 
     def capture(self, rows, fn=silu_and_mul):
@@ -74,7 +76,42 @@ class TestGraphSafety(CustomTestCase):
         self.assertFalse(rejected.canary_verified or rejected.collective_verified)
         for verify in (verify_op_swap, verify_collective_op_swap):
             with self.assertRaises(GraphUpdateRefused):
-                verify(OpSwap(op="act"), self.fail, self.fail, [])
+                verify(
+                    OpSwap(op="act", communication=KernelCommunication.LOCAL),
+                    self.fail,
+                    self.fail,
+                    [],
+                )
+
+    def test_unknown_communication_never_runs_a_launcher(self):
+        unknown = msgspec.structs.replace(
+            self.swap, communication=KernelCommunication.UNKNOWN
+        )
+        with self.assertRaises(GraphUpdateRefused):
+            probe(self.fail)
+
+        def custom_allreduce():
+            self.fail("marker conflict reached warmup")
+
+        with self.assertRaises(GraphUpdateRefused):
+            probe(custom_allreduce, communication=KernelCommunication.LOCAL)
+        with self.assertRaises(GraphUpdateRefused):
+            swap_from_probes([self.fail], [self.fail])
+        with self.assertRaises(GraphUpdateRefused):
+            verify_swap(unknown, [self.fail], [self.fail])
+        with self.assertRaises(GraphUpdateRefused):
+            verify_op_swap(
+                OpSwap(op="opaque"), self.fail, self.fail, [((), {}, self.fail)]
+            )
+        with self.assertRaises(GraphUpdateRefused):
+            verify_region_swap(RegionSwap(region="opaque"), self.fail, self.fail, [()])
+        with self.assertRaises(GraphUpdateRefused):
+            self.step.updater.apply(
+                GraphPlan(action=GraphAction.PATCH, swaps=(unknown,))
+            )
+        with patch.object(rpc, "_resolve", side_effect=AssertionError):
+            with self.assertRaises(GraphUpdateRefused):
+                rpc._calls("custom:opaque", PARAMS)
 
     def test_rng_names_ignore_case(self):
         self.assertTrue(is_random("at::PhiloxCudaState"))
@@ -196,7 +233,7 @@ class TestGraphSafety(CustomTestCase):
         tmp = silu_and_mul(x)
         out = silu_and_mul(tmp)
         op = verify_op_swap(
-            OpSwap(op="chain", pdl_safe=False),
+            OpSwap(op="chain", pdl_safe=False, communication=KernelCommunication.LOCAL),
             chain,
             chain,
             [((x, tmp, out), {}, lambda a, k, r: a[2])],
@@ -276,6 +313,7 @@ class TestGraphSafety(CustomTestCase):
     def build_swaps(self, *swaps, refs=None):
         adapter = SimpleNamespace(
             family="jit",
+            graph_communication=lambda build: KernelCommunication.LOCAL,
             graph_kernels=Mock(return_value=[self.swap.old] if refs is None else refs),
             graph_swaps=Mock(return_value=swaps),
         )
@@ -286,6 +324,28 @@ class TestGraphSafety(CustomTestCase):
             old, path="new.so", digest="new", is_baseline=False
         )
         return graph_swaps([adapter], [old], [new])
+
+    def test_adapter_must_declare_both_builds_before_probing(self):
+        old = KernelBuild(name="opaque", family="jit", path="", digest="old")
+        new = msgspec.structs.replace(old, digest="new")
+        adapter = SimpleNamespace(
+            family="jit", graph_kernels=Mock(), graph_swaps=Mock()
+        )
+        self.assertIsNone(graph_swaps([adapter], [old], [new]))
+        for mode in (KernelCommunication.UNKNOWN, KernelCommunication.COLLECTIVE):
+            adapter.graph_communication = Mock(
+                side_effect=[KernelCommunication.LOCAL, mode]
+            )
+            self.assertIsNone(graph_swaps([adapter], [old], [new]))
+        adapter.graph_kernels.assert_not_called()
+        adapter.graph_swaps.assert_not_called()
+        self.assertIsNone(
+            self.build_swaps(
+                msgspec.structs.replace(
+                    self.swap, communication=KernelCommunication.COLLECTIVE
+                )
+            )
+        )
 
     def test_build_covers_sibling_even_on_keep(self):
         swaps = self.build_swaps(self.swap)
@@ -306,7 +366,7 @@ class TestGraphSafety(CustomTestCase):
     def test_build_op_covers_exact_sites_before_plan_and_apply(self):
         x = torch.randn(2, 128, dtype=torch.bfloat16, device="cuda")
         y = torch.empty_like(x[:, :64], memory_format=torch.contiguous_format)
-        op = OpSwap(op="act")
+        op = OpSwap(op="act", communication=KernelCommunication.LOCAL)
         self.assertIsNone(self.build_swaps(op))
         op = verify_op_swap(
             op, silu_and_mul, gelu_tanh_and_mul, [((x, y), {}, lambda a, k, r: a[1])]
@@ -317,7 +377,7 @@ class TestGraphSafety(CustomTestCase):
         with get_registry().scope("decode"), torch.cuda.graph(g):
             get_registry().record_op("act", silu_and_mul, x, y)
         self.addCleanup(g.reset)
-        foreign, _ = probe(lambda: x.neg())[0]
+        foreign, _ = probe(lambda: x.neg(), communication=KernelCommunication.LOCAL)[0]
         for invalid in (
             self.build_swaps(op, self.swap),
             self.build_swaps(op, refs=[foreign]),
@@ -346,8 +406,12 @@ class TestGraphSafety(CustomTestCase):
             torch.mul(x, -1, out=out[0])
 
         x = torch.randn(64, device="cuda")
-        ref, _ = probe(lambda: x.neg())[0]
-        region = RegionSwap(region="neg", covered_kernel_paths=PLAN.kernel_paths)
+        ref, _ = probe(lambda: x.neg(), communication=KernelCommunication.LOCAL)[0]
+        region = RegionSwap(
+            region="neg",
+            covered_kernel_paths=PLAN.kernel_paths,
+            communication=KernelCommunication.LOCAL,
+        )
         self.assertIsNone(self.build_swaps(region, refs=[ref]))
         launch(x, out=(torch.empty_like(x),))
         region = verify_region_swap(region, torch.neg, launch, [(x,)])
@@ -431,7 +495,10 @@ class TestGraphSafety(CustomTestCase):
         graphs = [self.capture(rows) for rows in (2, 5)]
         checks = {
             g: ReplayCheck(
-                lambda: None, lambda x=x: (gelu_tanh_and_mul(x).neg(),), (y,)
+                lambda: None,
+                lambda x=x: (gelu_tanh_and_mul(x).neg(),),
+                (y,),
+                communication=KernelCommunication.LOCAL,
             )
             for g, x, y in graphs
         }
@@ -442,7 +509,12 @@ class TestGraphSafety(CustomTestCase):
         self.step.undo()
         # The replacement activation is correct; the downstream negation is missing in eager.
         g, x, y = graphs[-1]
-        checks[g] = ReplayCheck(lambda: None, lambda: (gelu_tanh_and_mul(x),), (y,))
+        checks[g] = ReplayCheck(
+            lambda: None,
+            lambda: (gelu_tanh_and_mul(x),),
+            (y,),
+            communication=KernelCommunication.LOCAL,
+        )
         with self.assertRaisesRegex(GraphUpdateRefused, "differs from eager"):
             self.step.rebuild(replay_checks=checks)
         self.assertEqual(self.step.retire(), 0)

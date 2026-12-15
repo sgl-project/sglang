@@ -31,6 +31,7 @@ from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphAction,
     GraphUpdateRefused,
+    KernelCommunication,
     RegionSwap,
 )
 from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater  # noqa: E402
@@ -79,7 +80,11 @@ def _template_abs(x, *, out, bias=0.0):
 
 
 # These builds pass two null Triton scratch pointers after the user ABI.
-ABS_TEMPLATE = RegionSwap(region="abs", template_args=(0, 1, "scalar", "null", "null"))
+ABS_TEMPLATE = RegionSwap(
+    region="abs",
+    template_args=(0, 1, "scalar", "null", "null"),
+    communication=KernelCommunication.LOCAL,
+)
 
 
 def _workspace_abs(x, *, out, scratch, offset=0):
@@ -109,7 +114,10 @@ class TestRegionSwap(unittest.TestCase):
 
     def _canary(self, impl, samples=None):
         swap = verify_region_swap(
-            RegionSwap(region="abs"), _reference, impl, samples or [(self.x,)]
+            RegionSwap(region="abs", communication=KernelCommunication.LOCAL),
+            _reference,
+            impl,
+            samples or [(self.x,)],
         )
         self.assertFalse(swap.mismatches)
         return swap
@@ -240,7 +248,11 @@ class TestRegionSwap(unittest.TestCase):
         for x in xs:
             launch(x, out=(torch.empty_like(x),))
         swap = verify_region_swap(
-            RegionSwap(region="unary", template_args=(0, 1, "null", "null")),
+            RegionSwap(
+                region="unary",
+                template_args=(0, 1, "null", "null"),
+                communication=KernelCommunication.LOCAL,
+            ),
             original,
             launch,
             [(xs[0],)],
@@ -371,7 +383,11 @@ class TestRegionSwap(unittest.TestCase):
         x = self.x.abs() + 1
         before, after = old(x), target(x)
         swap = verify_region_swap(
-            RegionSwap(region="private"), old, launch, [(x,)], private_target=target
+            RegionSwap(region="private", communication=KernelCommunication.LOCAL),
+            old,
+            launch,
+            [(x,)],
+            private_target=target,
         )
         self.assertFalse(swap.mismatches, swap.mismatches)
         self.assertIsNotNone(swap.private_modules)
@@ -418,7 +434,14 @@ class TestRegionSwap(unittest.TestCase):
         x = torch.randn(8, 512, dtype=torch.bfloat16, device="cuda")
         expected = old(x)
         swap = verify_region_swap(
-            RegionSwap(region="pair", preserve_internal_pdl=True), old, launch, [(x,)]
+            RegionSwap(
+                region="pair",
+                preserve_internal_pdl=True,
+                communication=KernelCommunication.LOCAL,
+            ),
+            old,
+            launch,
+            [(x,)],
         )
         self.assertFalse(swap.mismatches, swap.mismatches)
         g = torch.cuda.CUDAGraph()
@@ -488,7 +511,9 @@ class TestRegionSwap(unittest.TestCase):
             scratch=torch.empty(512, device="cuda", dtype=torch.uint8),
         )
         swap = verify_region_swap(
-            RegionSwap(region="abs", scratch_bytes=512),
+            RegionSwap(
+                region="abs", scratch_bytes=512, communication=KernelCommunication.LOCAL
+            ),
             _reference,
             _workspace_abs,
             [(self.x,)],
@@ -511,6 +536,7 @@ class TestRegionSwap(unittest.TestCase):
                     (0, "scratch", "null", "null"),
                     ("scratch", 1, "null", "null"),
                 ),
+                communication=KernelCommunication.LOCAL,
             ),
             _reference,
             shifted,
@@ -638,7 +664,14 @@ class TestRegionSwap(unittest.TestCase):
     def test_scratch_rejects_bad_launchers_and_rebinding(self):
         def verify(fn):
             return verify_region_swap(
-                RegionSwap(region="abs", scratch_bytes=512), _reference, fn, [(self.x,)]
+                RegionSwap(
+                    region="abs",
+                    scratch_bytes=512,
+                    communication=KernelCommunication.LOCAL,
+                ),
+                _reference,
+                fn,
+                [(self.x,)],
             )
 
         def dirty(x, *, out, scratch):
@@ -706,7 +739,10 @@ class TestRegionSwap(unittest.TestCase):
 
         def verify(old, new):
             return verify_schedule_swap(
-                RegionSwap(region="wait"), old, new, [(self.x,)]
+                RegionSwap(region="wait", communication=KernelCommunication.LOCAL),
+                old,
+                new,
+                [(self.x,)],
             )
 
         fork(self.x, True)
@@ -780,7 +816,12 @@ class TestRegionSwap(unittest.TestCase):
             (allocates, "allocated"),
             (mutates, "modified inputs"),
         ):
-            swap = verify_region_swap(RegionSwap(region="pair"), pair, fn, [(self.x,)])
+            swap = verify_region_swap(
+                RegionSwap(region="pair", communication=KernelCommunication.LOCAL),
+                pair,
+                fn,
+                [(self.x,)],
+            )
             self.assertIn(reason, str(swap.mismatches))
 
     def test_unordered_rows_require_the_same_permutation_for_payloads(self):
@@ -797,7 +838,7 @@ class TestRegionSwap(unittest.TestCase):
 
         def check(fn, group=(0, 1)):
             return verify_region_swap(
-                RegionSwap(region="pairs"),
+                RegionSwap(region="pairs", communication=KernelCommunication.LOCAL),
                 original,
                 fn,
                 [(ids, values, perm)],
@@ -839,7 +880,7 @@ class TestRegionSwap(unittest.TestCase):
 
         def check(fn, mutable=(0,)):
             result = verify_region_swap(
-                RegionSwap(region="mutable"),
+                RegionSwap(region="mutable", communication=KernelCommunication.LOCAL),
                 original,
                 fn,
                 [(self.x,)],
@@ -867,7 +908,12 @@ class TestRegionSwap(unittest.TestCase):
         g = torch.cuda.CUDAGraph()
         with self.reg.scope("decode"), torch.cuda.graph(g):
             outputs = self.reg.record_region("pair", pair, self.x)
-        swap = verify_region_swap(RegionSwap(region="pair"), pair, launch, [(self.x,)])
+        swap = verify_region_swap(
+            RegionSwap(region="pair", communication=KernelCommunication.LOCAL),
+            pair,
+            launch,
+            [(self.x,)],
+        )
         gp = self.step.decide(plan=PLAN, swaps=[swap])
         self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
         with self.assertRaisesRegex(GraphUpdateRefused, "differs"):
@@ -966,7 +1012,10 @@ class TestRegionSwap(unittest.TestCase):
         )
         swap = verify_region_swap(
             RegionSwap(
-                region="rope", covered_functions=(fn,), covered_kernel_paths=(path,)
+                region="rope",
+                covered_functions=(fn,),
+                covered_kernel_paths=(path,),
+                communication=KernelCommunication.LOCAL,
             ),
             original,
             fused,

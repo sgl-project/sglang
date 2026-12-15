@@ -38,8 +38,17 @@ Where it meets SGLang:
 - Pass ``swaps=`` to ``GraphStep.decide`` for all three GraphSwap strategies. KernelSwap reuses arguments,
   OpSwap relaunches recorded calls, and RegionSwap replaces isolated subgraphs. Stages and regions still
   require isolated plans. Supply local launchers by name in ``rebuild(op_impls=...)``, not in the plan.
-- A build adapter returns these swaps from ``graph_swaps`` and identifies every old module via
-  ``graph_kernels``. Only verified op/region sites owned by the adapter can cover an old launch.
+- Before probing, the adapter declares ``graph_communication(build)`` for every old and new
+  build without running it. Use ``KernelCommunication.LOCAL`` only if all launch paths are local;
+  ``COLLECTIVE`` requires coordinated probes and canaries on the same group of at least two ranks.
+  Unknown or mixed communication within an adapter requires recapture. Kernel names can veto a
+  declaration but cannot establish locality. A false declaration can hang peers at the first warmup.
+- All ranks call ``rank.graph_swaps`` together. The adapter receives ``communication`` and ``group``
+  as keywords in ``graph_swaps``. Pass the mode to probes and swaps. For collectives use
+  ``probe_collective`` on each rank in the same order, pass its results to ``swap_from_probes``,
+  then call ``verify_collective_swap`` (or ``verify_collective_op_swap`` for an OpSwap).
+  Only one collective adapter can participate per transaction. ``graph_kernels`` identifies old
+  modules without launching. Only verified op/region sites owned by the adapter can cover an old launch.
   Unknown coverage (None) requires recapture for a kernel edit; an explicit empty list means no swaps.
 - Any graph change marks a saved graph archive stale (``RankScheduler.invalidate_cuda_graph_archive``, Part 2.4).
 
@@ -50,7 +59,8 @@ Replacing a static region (e.g. two ReLUs followed by RoPE):
   on one device. No RNG, aliasing, hidden side effects, communication, or nested recorded sites.
 - Supply a preloaded launcher ``fused(*inputs, out=outputs)`` writing the original buffers, with no
   allocations or return value. Keep the build alive through replay and rollback. Run
-  ``verify_region_swap(RegionSwap(region="relu_rope"), original, fused, samples)`` on scratch inputs
+  ``verify_region_swap(RegionSwap(region="relu_rope", communication=KernelCommunication.LOCAL),
+  original, fused, samples)`` on scratch inputs
   covering each layout. Only declare covered functions and source paths entirely owned by the region.
 - For ``template_args`` or ``template_chain``, apply the same ``registry.RegionDispatch(key)``
   to the original function (below ``@recorded_region``) and the out launcher before capture
@@ -92,7 +102,8 @@ Removing redundant stream waits (single rank only):
   This is only for trusted host scheduling changes: no kernel or launch attribute edits, input
   mutation, communication, RNG, or hidden state changes. The kernels must already have a unique
   order. Actual parallel branches and dependencies into or out of the interior are refused.
-- ``verify_schedule_swap(RegionSwap(region="route"), old_fn, new_fn, samples)`` checks the
+- ``verify_schedule_swap(RegionSwap(region="route", communication=KernelCommunication.LOCAL),
+  old_fn, new_fn, samples)`` checks the
   captured launches, argument bytes and CUDA dependency ports, then replays the new, original
   and pruned scratch graphs. The new graph must be exactly the original consecutive chain.
   Pass this swap to ``decide`` as above but omit it from ``op_impls``: rebuild removes only

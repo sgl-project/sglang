@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import os
 import socket
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
@@ -31,10 +33,16 @@ from sglang.srt.live_update.cuda_graph.probe import (
     verify_collective_op_swap,
     verify_collective_swap,
 )
-from sglang.srt.live_update.cuda_graph.rank import GraphStep
+from sglang.srt.live_update.cuda_graph.rank import GraphStep, graph_swaps
 from sglang.srt.live_update.cuda_graph.registry import get_registry
-from sglang.srt.live_update.cuda_graph.spec import GraphAction, GraphPlan, OpSwap
+from sglang.srt.live_update.cuda_graph.spec import (
+    GraphAction,
+    GraphPlan,
+    KernelCommunication,
+    OpSwap,
+)
 from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater
+from sglang.srt.live_update.kernels import KernelBuild
 from sglang.srt.live_update.plan import Level, Plan
 from sglang.srt.live_update.recorder import Stage
 from sglang.srt.runtime_context import get_parallel
@@ -118,13 +126,20 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         new_calls = [
             (lambda x=x: run_algo(x, AllReduceAlgo.TWO_SHOT_PUSH)) for x in inps
         ]
-        old_probes = [probe_collective(fn) for fn in old_calls]
-        new_probes = [probe_collective(fn) for fn in new_calls]
+        old_probes = [
+            probe_collective(fn, communication=KernelCommunication.COLLECTIVE)
+            for fn in old_calls
+        ]
+        new_probes = [
+            probe_collective(fn, communication=KernelCommunication.COLLECTIVE)
+            for fn in new_calls
+        ]
         swap = swap_from_probes(
             old_probes,
             new_probes,
             pdl_safe=True,
             infer_launch=True,
+            communication=KernelCommunication.COLLECTIVE,
         )
         # Before collective verification, planner must conservatively vote RECAPTURE.
         unverified_gp = step.decide(plan=plan, swaps=[swap])
@@ -139,6 +154,25 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         )
         assert swap.canary_verified and swap.collective_verified, swap
         assert swap.mismatches == (), swap
+        # No marker in the symbol: only adapter agreement can protect the first probe.
+        build = KernelBuild(name="opaque", family="jit", path="", digest="old")
+        new = msgspec.structs.replace(build, digest="new")
+        adapter = SimpleNamespace(
+            family="jit",
+            graph_kernels=lambda builds: [
+                msgspec.structs.replace(swap.old, name="opaque")
+            ],
+            graph_swaps=Mock(return_value=[swap]),
+        )
+        for mode in (KernelCommunication.UNKNOWN, KernelCommunication.LOCAL):
+            adapter.graph_communication = Mock(
+                return_value=mode if rank else KernelCommunication.COLLECTIVE
+            )
+            assert graph_swaps([adapter], [build], [new]) is None
+            adapter.graph_swaps.assert_not_called()
+        adapter.graph_communication = Mock(return_value=KernelCommunication.COLLECTIVE)
+        assert graph_swaps([adapter], [build], [new])
+        adapter.graph_swaps.assert_called_once()
         count = 0 if rank == 1 else len(old_calls)
         rejected = verify_collective_swap(swap, old_calls[:count], new_calls[:count])
         assert not rejected.canary_verified and not rejected.collective_verified
@@ -185,7 +219,13 @@ def _worker(rank: int, world_size: int, port: int) -> None:
             return res
 
         bad_swap = verify_collective_swap(
-            swap_from_probes(old_probes, new_probes, pdl_safe=True, infer_launch=True),
+            swap_from_probes(
+                old_probes,
+                new_probes,
+                pdl_safe=True,
+                infer_launch=True,
+                communication=KernelCommunication.COLLECTIVE,
+            ),
             old_calls,
             [(lambda x=x: bad_new(x)) for x in inps],
             labels=[f"{r}x{c}" for r, c in shapes],
@@ -215,7 +255,11 @@ def _worker(rank: int, world_size: int, port: int) -> None:
             return run_algo(inp, AllReduceAlgo.TWO_SHOT_PUSH)
 
         op_swap = verify_collective_op_swap(
-            OpSwap(op="custom_ar", pdl_safe=True),
+            OpSwap(
+                op="custom_ar",
+                pdl_safe=True,
+                communication=KernelCommunication.COLLECTIVE,
+            ),
             ar_op_old,
             ar_op_new,
             [((inps[0],), {}, lambda a, kw, r: r)],
@@ -232,7 +276,10 @@ def _worker(rank: int, world_size: int, port: int) -> None:
 
         args = (inps[0], torch.empty_like(inps[0]), object() if rank == 1 else None)
         rejected = verify_collective_op_swap(
-            OpSwap(op="neg"), neg, neg, [(args, {}, lambda a, kw, r: a[1])]
+            OpSwap(op="neg", communication=KernelCommunication.COLLECTIVE),
+            neg,
+            neg,
+            [(args, {}, lambda a, kw, r: a[1])],
         )
         assert rejected.mismatches == ("0",) and not rejected.collective_verified
 

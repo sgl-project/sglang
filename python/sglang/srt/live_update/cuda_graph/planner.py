@@ -22,12 +22,12 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphInventory,
     GraphPlan,
     GraphSwap,
+    KernelCommunication,
     KernelSwap,
     Launch,
     OpSwap,
     TopologyEdit,
-    is_collective,
-    is_unpatchable_collective,
+    communication_error,
     split_swaps,
 )
 from sglang.srt.live_update.plan import Level, Plan
@@ -74,6 +74,9 @@ def plan_graph_update(
             action=GraphAction.KEEP, reasons=(f"level {plan.level.value}",)
         )
 
+    for change in (*(swaps or ()), *edits):
+        if reason := communication_error(change):
+            return GraphPlan(action=GraphAction.RECAPTURE, reasons=(reason,))
     votes: list[tuple[GraphAction, str]] = []
     if Stage.BACKENDS in plan.rerun:
         votes.append(
@@ -92,13 +95,6 @@ def plan_graph_update(
         n = inventory.kernel_nodes.get(name, 0)
         if n == 0:
             votes.append((GraphAction.KEEP, f"no graph launches {name}"))
-        elif is_collective(name):
-            votes.append(
-                (
-                    GraphAction.RECAPTURE,
-                    f"{name} is a collective kernel: every rank must change it together",
-                )
-            )
         else:
             kept_edits.append(edit)
             votes.append(
@@ -135,27 +131,6 @@ def plan_graph_update(
             if n == 0:
                 votes.append((GraphAction.KEEP, f"no graph launches {swap.old.name}"))
                 continue
-            if is_unpatchable_collective(swap.old.name) or is_unpatchable_collective(
-                swap.new.name
-            ):
-                votes.append(
-                    (
-                        GraphAction.RECAPTURE,
-                        f"{swap.old.name} -> {swap.new.name} is an external/proxy collective kernel and must recapture",
-                    )
-                )
-                continue
-            if (is_collective(swap.old.name) or is_collective(swap.new.name)) and not (
-                swap.collective_verified and swap.canary_verified
-            ):
-                votes.append(
-                    (
-                        GraphAction.RECAPTURE,
-                        f"{swap.old.name} -> {swap.new.name} is a collective kernel: every rank must "
-                        "verify and change it together",
-                    )
-                )
-                continue
             if swap.mismatches:
                 votes.append(
                     (
@@ -177,9 +152,18 @@ def plan_graph_update(
             if swap.canary_verified:
                 verified_covered.update(swap.covered_functions)
             if not swap.pdl_safe and inventory.pdl_in_edges.get(swap.old.name, 0):
+                if swap.communication is KernelCommunication.COLLECTIVE:
+                    votes.append(
+                        (GraphAction.RECAPTURE, "cannot edit collective PDL edges")
+                    )
+                    continue
                 # The new kernel may read its input before the producer finishes: make the edges full ones.
                 kept_edits.append(
-                    TopologyEdit(kind=EditKind.SERIALIZE_INPUTS, kernel=swap.new)
+                    TopologyEdit(
+                        kind=EditKind.SERIALIZE_INPUTS,
+                        kernel=swap.new,
+                        communication=swap.communication,
+                    )
                 )
                 votes.append(
                     (

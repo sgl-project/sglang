@@ -16,6 +16,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphInventory,
     GraphPlan,
+    KernelCommunication,
     KernelRef,
     KernelSwap,
     Launch,
@@ -58,7 +59,10 @@ def _function_plan(*stages: Stage) -> Plan:
 
 def _swap(**kw) -> KernelSwap:
     return KernelSwap(
-        old=SILU, new=GELU, **({"launcher_unchanged": True, "pdl_safe": True} | kw)
+        old=SILU,
+        new=GELU,
+        **({"launcher_unchanged": True, "pdl_safe": True} | kw),
+        communication=KernelCommunication.LOCAL,
     )
 
 
@@ -122,6 +126,7 @@ class TestTemplateArgs(CustomTestCase):
             scratch_bytes=512,
             template_chain=((0, "scratch"), (("scratch", 1, "u32", "pad32"),)),
             verified={"a": "template:chain:512:ok"},
+            communication=KernelCommunication.LOCAL,
         )
         self.assertEqual(
             s, msgspec.json.decode(msgspec.json.encode(s), type=RegionSwap)
@@ -201,7 +206,10 @@ class TestTemplateArgs(CustomTestCase):
 
     def test_template_mode_must_match_canary(self):
         s = RegionSwap(
-            region="x", template_args=(0, 1, "null"), verified={"a": "template:ok"}
+            region="x",
+            template_args=(0, 1, "null"),
+            verified={"a": "template:ok"},
+            communication=KernelCommunication.LOCAL,
         )
         self.assertIsNone(s.refusal(["a"]))
         self.assertEqual(
@@ -273,8 +281,18 @@ class TestCudaGraphPlan(CustomTestCase):
     def test_unified_swaps_preserve_groups_and_module_coverage(self):
         inv = msgspec.structs.replace(INVENTORY, op_sites={"norm": 1})
         kernel = _swap(source_modules=(11,))
-        op = OpSwap(op="norm", canary_verified=True, source_modules=(22,))
-        unused = OpSwap(op="unused", canary_verified=True, source_modules=(33,))
+        op = OpSwap(
+            op="norm",
+            canary_verified=True,
+            source_modules=(22,),
+            communication=KernelCommunication.LOCAL,
+        )
+        unused = OpSwap(
+            op="unused",
+            canary_verified=True,
+            source_modules=(33,),
+            communication=KernelCommunication.LOCAL,
+        )
 
         def decide(swaps):
             return plan_graph_update(plan=_kernel_plan(), inventory=inv, swaps=swaps)
@@ -304,6 +322,7 @@ class TestCudaGraphPlan(CustomTestCase):
             stage_launches={"single": "transposed", "batch": "default"},
             covered_functions=("f.py::f",),
             covered_kernel_paths=("activation.cuh",),
+            communication=KernelCommunication.LOCAL,
         )
         valid = dict(plan=_kernel_plan(), inventory=inv, swaps=[stage])
         gp = plan_graph_update(**valid)
@@ -336,7 +355,12 @@ class TestCudaGraphPlan(CustomTestCase):
             dict(swaps=[msgspec.structs.replace(stage, collective_verified=True)]),
             dict(swaps=[msgspec.structs.replace(stage, mismatches=("batch",))]),
             dict(swaps=[msgspec.structs.replace(stage, covered_kernel_paths=())]),
-            dict(swaps=[stage, OpSwap(op="stage2")]),
+            dict(
+                swaps=[
+                    stage,
+                    OpSwap(op="stage2", communication=KernelCommunication.LOCAL),
+                ]
+            ),
             dict(swaps=[stage, _swap()]),
         ):
             with self.subTest(change=change):
@@ -351,6 +375,7 @@ class TestCudaGraphPlan(CustomTestCase):
             verified={"small": "fn1", "large": "fn2"},
             covered_functions=("f.py::f",),
             preserve_internal_pdl=True,
+            communication=KernelCommunication.LOCAL,
         )
         gp = plan_graph_update(
             plan=_function_plan(Stage.GRAPHS), inventory=inv, swaps=[swap]
@@ -368,6 +393,7 @@ class TestCudaGraphPlan(CustomTestCase):
             covered_kernel_paths=("activation.cuh",),
             verified={"bf16": "private:17:31:launch"},
             private_modules=(17, 31),
+            communication=KernelCommunication.LOCAL,
         )
 
         def decide(**changes):
@@ -401,6 +427,7 @@ class TestCudaGraphPlan(CustomTestCase):
             schedule_only=True,
             verified={"schedule:old": "schedule:new"},
             covered_functions=("f.py::f",),
+            communication=KernelCommunication.LOCAL,
         )
 
         def decide(s):
@@ -431,6 +458,7 @@ class TestCudaGraphPlan(CustomTestCase):
             covered_functions=("f.py::f",),
             verified={"small": "scratch:512:one", "large": "scratch:512:two"},
             scratch_bytes=512,
+            communication=KernelCommunication.LOCAL,
         )
 
         def decide(**changes):
@@ -458,6 +486,7 @@ class TestCudaGraphPlan(CustomTestCase):
             region="rk",
             verified={"a": "fn", "b": "fn"},
             covered_kernel_paths=("activation.cuh",),
+            communication=KernelCommunication.LOCAL,
         )
         valid = dict(plan=_kernel_plan(), inventory=inv, swaps=[swap])
         self.assertIs(plan_graph_update(**valid).action, GraphAction.REINSTANTIATE)
@@ -473,7 +502,9 @@ class TestCudaGraphPlan(CustomTestCase):
             dict(swaps=[msgspec.structs.replace(swap, mismatches=("b",))]),
             dict(swaps=[msgspec.structs.replace(swap, covered_kernel_paths=())]),
             dict(swaps=[swap, swap]),
-            dict(swaps=[swap, OpSwap(op="rk")]),
+            dict(
+                swaps=[swap, OpSwap(op="rk", communication=KernelCommunication.LOCAL)]
+            ),
             dict(swaps=[_swap(), swap]),
             dict(plan=_function_plan(Stage.GRAPHS)),
             dict(plan=msgspec.structs.replace(_kernel_plan(), rerun=(Stage.BACKENDS,))),
@@ -550,7 +581,14 @@ class TestCudaGraphPlan(CustomTestCase):
         )
         self.assertIs(gp.action, GraphAction.REINSTANTIATE)
         self.assertEqual(
-            gp.edits, (TopologyEdit(kind=EditKind.SERIALIZE_INPUTS, kernel=GELU),)
+            gp.edits,
+            (
+                TopologyEdit(
+                    kind=EditKind.SERIALIZE_INPUTS,
+                    kernel=GELU,
+                    communication=KernelCommunication.LOCAL,
+                ),
+            ),
         )
         self.assertFalse(gp.compact)
 
@@ -558,12 +596,19 @@ class TestCudaGraphPlan(CustomTestCase):
         ar = KernelRef(name="ncclDevKernel_AllReduce_Sum_bf16_RING_LL", func=3)
         inventory = GraphInventory(graphs=4, kernel_nodes={ar.name: 56})
         for swap in (
-            KernelSwap(old=ar, new=GELU, launcher_unchanged=True, pdl_safe=True),
+            KernelSwap(
+                old=ar,
+                new=GELU,
+                launcher_unchanged=True,
+                pdl_safe=True,
+                communication=KernelCommunication.LOCAL,
+            ),
             KernelSwap(
                 old=SILU,
                 new=KernelRef(name="cross_device_reduce_1stage<bf16>", func=4),
                 launcher_unchanged=True,
                 pdl_safe=True,
+                communication=KernelCommunication.LOCAL,
             ),
         ):
             inv = inventory if swap.old is ar else INVENTORY
@@ -573,7 +618,11 @@ class TestCudaGraphPlan(CustomTestCase):
 
     def test_edits_follow_the_kernels_the_graphs_launch(self):
         def plan(kernel, inventory=INVENTORY):
-            edit = TopologyEdit(kind=EditKind.DUPLICATE, kernel=kernel)
+            edit = TopologyEdit(
+                kind=EditKind.DUPLICATE,
+                kernel=kernel,
+                communication=KernelCommunication.LOCAL,
+            )
             return plan_graph_update(
                 plan=_kernel_plan(), inventory=inventory, swaps=[], edits=[edit]
             )
@@ -681,6 +730,7 @@ class TestCudaGraphPlan(CustomTestCase):
                 launcher_unchanged=True,
                 canary_verified=True,
                 verified_launches=(src,),
+                communication=KernelCommunication.LOCAL,
             )
 
         a, b = swap(1, launch), swap(2, other)
@@ -784,7 +834,10 @@ class TestCudaGraphPlan(CustomTestCase):
         self.assertIs(gp.action, GraphAction.RECAPTURE)
 
     def test_recording_error_disqualifies_all_sites_of_only_that_op(self):
-        bad, good = OpSwap(op="bad"), OpSwap(op="good")
+        bad, good = (
+            OpSwap(op="bad", communication=KernelCommunication.LOCAL),
+            OpSwap(op="good", communication=KernelCommunication.LOCAL),
+        )
         for sites in ({"good": 1}, {"good": 1, "bad": 2}):
             inv = GraphInventory(
                 graphs=2,
@@ -801,7 +854,10 @@ class TestCudaGraphPlan(CustomTestCase):
                     self.assertFalse(gp.op_swaps)
             for swap, expected in (
                 (good, GraphAction.PATCH),
-                (OpSwap(op="unused"), GraphAction.KEEP),
+                (
+                    OpSwap(op="unused", communication=KernelCommunication.LOCAL),
+                    GraphAction.KEEP,
+                ),
             ):
                 gp = plan_graph_update(plan=_kernel_plan(), inventory=inv, swaps=[swap])
                 self.assertIs(gp.action, expected)
@@ -815,6 +871,7 @@ class TestCudaGraphPlan(CustomTestCase):
             pdl_safe=True,
             canary_verified=True,
             covered_functions=(wrapper,),
+            communication=KernelCommunication.LOCAL,
         )
         plan = Plan(
             level=Level.MODEL_FORWARD,
@@ -842,6 +899,7 @@ class TestCudaGraphPlan(CustomTestCase):
             pdl_safe=False,
             canary_verified=True,
             covered_functions=(wrapper,),
+            communication=KernelCommunication.LOCAL,
         )
         self.assertIs(
             plan_graph_update(plan=plan, inventory=inv_pdl, swaps=[op_nopdl]).action,
@@ -854,6 +912,7 @@ class TestCudaGraphPlan(CustomTestCase):
             canary_verified=True,
             mismatches=("8x4096",),
             covered_functions=(wrapper,),
+            communication=KernelCommunication.LOCAL,
         )
         self.assertIs(
             plan_graph_update(plan=plan, inventory=inv, swaps=[op_bad]).action,
@@ -877,6 +936,40 @@ class TestCudaGraphPlan(CustomTestCase):
             GraphAction.RECAPTURE,
         )
 
+    def test_unmarked_kernel_and_op_need_an_explicit_contract(self):
+        ref = KernelRef(name="opaque_v2", func=11)
+        self.assertFalse(is_collective(ref.name))
+        inv = GraphInventory(
+            graphs=1, kernel_nodes={ref.name: 1}, op_sites={"opaque": 1}
+        )
+
+        def action(swap):
+            return plan_graph_update(
+                plan=_kernel_plan(), inventory=inv, swaps=[swap]
+            ).action
+
+        for change in (
+            KernelSwap(old=ref, new=ref, launcher_unchanged=True),
+            OpSwap(op="opaque"),
+        ):
+            self.assertIs(action(change), GraphAction.RECAPTURE)
+            remote = msgspec.structs.replace(
+                change,
+                communication=KernelCommunication.COLLECTIVE,
+                canary_verified=True,
+            )
+            self.assertIs(action(remote), GraphAction.RECAPTURE)
+            checked = msgspec.structs.replace(remote, collective_verified=True)
+            self.assertIs(action(checked), GraphAction.PATCH)
+            self.assertIs(
+                action(
+                    msgspec.structs.replace(
+                        checked, communication=KernelCommunication.LOCAL
+                    )
+                ),
+                GraphAction.RECAPTURE,
+            )
+
     def test_collective_verified_allows_jit_collective_but_never_unpatchable(self):
         # External/proxy collectives are always unpatchable, even if collective_verified=True.
         nccl_old = KernelRef(name="ncclDevKernel_AllReduce_SUM_f16_RING_LL", func=1)
@@ -892,6 +985,7 @@ class TestCudaGraphPlan(CustomTestCase):
             pdl_safe=True,
             canary_verified=True,
             collective_verified=True,
+            communication=KernelCommunication.COLLECTIVE,
         )
         self.assertIs(
             plan_graph_update(
@@ -912,7 +1006,11 @@ class TestCudaGraphPlan(CustomTestCase):
             new_r = KernelRef(name=cname, func=20)
             inv = GraphInventory(graphs=4, kernel_nodes={cname: 112})
             unverified = KernelSwap(
-                old=old_r, new=new_r, launcher_unchanged=True, pdl_safe=True
+                old=old_r,
+                new=new_r,
+                launcher_unchanged=True,
+                pdl_safe=True,
+                communication=KernelCommunication.COLLECTIVE,
             )
             self.assertIs(
                 plan_graph_update(
@@ -920,13 +1018,8 @@ class TestCudaGraphPlan(CustomTestCase):
                 ).action,
                 GraphAction.RECAPTURE,
             )
-            half_verified = KernelSwap(
-                old=old_r,
-                new=new_r,
-                launcher_unchanged=True,
-                pdl_safe=True,
-                collective_verified=True,
-                canary_verified=False,
+            half_verified = msgspec.structs.replace(
+                unverified, collective_verified=True
             )
             self.assertIs(
                 plan_graph_update(
@@ -934,14 +1027,7 @@ class TestCudaGraphPlan(CustomTestCase):
                 ).action,
                 GraphAction.RECAPTURE,
             )
-            verified = KernelSwap(
-                old=old_r,
-                new=new_r,
-                launcher_unchanged=True,
-                pdl_safe=True,
-                canary_verified=True,
-                collective_verified=True,
-            )
+            verified = msgspec.structs.replace(half_verified, canary_verified=True)
             gp = plan_graph_update(plan=_kernel_plan(), inventory=inv, swaps=[verified])
             self.assertIs(gp.action, GraphAction.PATCH)
             self.assertEqual(

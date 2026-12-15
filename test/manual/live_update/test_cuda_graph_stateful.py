@@ -23,6 +23,7 @@ from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E40
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphAction,
     GraphUpdateRefused,
+    KernelCommunication,
     KernelRef,
     KernelSwap,
 )
@@ -136,7 +137,10 @@ class TestStatefulSwap(unittest.TestCase):
             sample = StatefulSample(
                 str(offset), old, new, lambda: None, lambda: (x,), allocated_output=True
             )
-            swap = verify_stateful_swap(swap_from_probes([old], [new]), [sample])
+            swap = verify_stateful_swap(
+                swap_from_probes([old], [new], communication=KernelCommunication.LOCAL),
+                [sample],
+            )
             self.assertFalse(swap.mismatches, swap.mismatches)
             return swap
 
@@ -178,13 +182,16 @@ class TestStatefulSwap(unittest.TestCase):
 
         for new, mismatch in ((old, False), (wrong, True)):
             sample = StatefulSample("in-place", old, new, reset, lambda: (unchanged, x))
-            swap = verify_stateful_swap(swap_from_probes([old], [new]), [sample])
+            swap = verify_stateful_swap(
+                swap_from_probes([old], [new], communication=KernelCommunication.LOCAL),
+                [sample],
+            )
             self.assertEqual(swap.mismatches, ("in-place",) if mismatch else ())
             self.assertTrue(torch.all(x == 7))
 
     def test_refuse_collective_or_empty(self):
         ref = KernelRef(name="dcp_topk_merge")
-        swap = KernelSwap(old=ref, new=ref)
+        swap = KernelSwap(old=ref, new=ref, communication=KernelCommunication.LOCAL)
         with self.assertRaises(GraphUpdateRefused):
             verify_stateful_swap(
                 swap,
@@ -192,7 +199,12 @@ class TestStatefulSwap(unittest.TestCase):
             )
         local = KernelRef(name="local")
         with self.assertRaises(GraphUpdateRefused):
-            verify_stateful_swap(KernelSwap(old=local, new=local), [])
+            verify_stateful_swap(
+                KernelSwap(
+                    old=local, new=local, communication=KernelCommunication.LOCAL
+                ),
+                [],
+            )
 
     def test_allocated_output_is_checked_separately(self):
         x = torch.arange(64, dtype=torch.float32, device="cuda").view(8, 8)
@@ -218,7 +230,12 @@ class TestStatefulSwap(unittest.TestCase):
             sample = StatefulSample(
                 "allocated", before, new, reset, lambda: (x,), allocated_output=True
             )
-            swap = verify_stateful_swap(swap_from_probes([before], [new]), [sample])
+            swap = verify_stateful_swap(
+                swap_from_probes(
+                    [before], [new], communication=KernelCommunication.LOCAL
+                ),
+                [sample],
+            )
             self.assertEqual(not swap.mismatches, ok, swap.mismatches)
             self.assertTrue(torch.equal(x, initial))
 
@@ -242,7 +259,7 @@ class TestStatefulSwap(unittest.TestCase):
         def observe():
             return (x,)
 
-        swap = swap_from_probes([fill], [fill])
+        swap = swap_from_probes([fill], [fill], communication=KernelCommunication.LOCAL)
         reset()
         # An idempotent write would hide a missing reset in an output-only check.
         samples = [
@@ -287,7 +304,11 @@ class TestStatefulSwap(unittest.TestCase):
                     lambda c=cache: c.state,
                 )
             )
-        swap = swap_from_probes([s.old for s in samples], [s.new for s in samples])
+        swap = swap_from_probes(
+            [s.old for s in samples],
+            [s.new for s in samples],
+            communication=KernelCommunication.LOCAL,
+        )
         self.assertNotEqual(swap.old.func, swap.new.func)
         verified = verify_stateful_swap(swap, samples)
         self.assertFalse(verified.mismatches)

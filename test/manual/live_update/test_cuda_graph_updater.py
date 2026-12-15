@@ -27,6 +27,7 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     EditKind,
     GraphAction,
     GraphUpdateRefused,
+    KernelCommunication,
     KernelSwap,
     LaunchOverride,
     OpSwap,
@@ -97,10 +98,16 @@ class TestCudaGraphUpdater(unittest.TestCase):
         cls.base = cls._run(cls)
         cls.gelu_ref = gelu_tanh_and_mul(cls.h.clone())
         cls.silu = swap_from_probes(
-            _calls(silu_and_mul), _calls(silu_and_mul), pdl_safe=True
+            _calls(silu_and_mul),
+            _calls(silu_and_mul),
+            pdl_safe=True,
+            communication=KernelCommunication.LOCAL,
         )
         cls.gelu = swap_from_probes(
-            _calls(silu_and_mul), _calls(gelu_tanh_and_mul), pdl_safe=True
+            _calls(silu_and_mul),
+            _calls(gelu_tanh_and_mul),
+            pdl_safe=True,
+            communication=KernelCommunication.LOCAL,
         )
 
     def _run(self):
@@ -133,6 +140,7 @@ class TestCudaGraphUpdater(unittest.TestCase):
                 new=self.silu.new,
                 launch=LaunchOverride(block=block),
                 pdl_safe=True,
+                communication=KernelCommunication.LOCAL,
             )
             receipt = self.upd.apply(self.upd.plan(plan=PLAN, swaps=[swap]))
             try:
@@ -153,6 +161,7 @@ class TestCudaGraphUpdater(unittest.TestCase):
             new=self.gelu.new,
             launcher_unchanged=True,
             pdl_safe=False,
+            communication=KernelCommunication.LOCAL,
         )
         gp = self.upd.plan(plan=PLAN, swaps=[swap])
         self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
@@ -182,7 +191,13 @@ class TestCudaGraphUpdater(unittest.TestCase):
         gp = self.upd.plan(
             plan=PLAN,
             swaps=[],
-            edits=[TopologyEdit(kind=EditKind.DUPLICATE, kernel=self.silu.old)],
+            edits=[
+                TopologyEdit(
+                    kind=EditKind.DUPLICATE,
+                    kernel=self.silu.old,
+                    communication=KernelCommunication.LOCAL,
+                )
+            ],
         )
         self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
         receipt = self.upd.apply(gp)
@@ -195,17 +210,35 @@ class TestCudaGraphUpdater(unittest.TestCase):
 
     def test_refused_swap_leaves_graph_unchanged(self):
         t = torch.randn(4096, device="cuda", dtype=torch.bfloat16)
-        ((relu, _),) = probe(lambda: torch.relu(t))
+        ((relu, _),) = probe(
+            lambda: torch.relu(t), communication=KernelCommunication.LOCAL
+        )
         swap = KernelSwap(
-            old=self.silu.old, new=relu, launcher_unchanged=True, pdl_safe=True
+            old=self.silu.old,
+            new=relu,
+            launcher_unchanged=True,
+            pdl_safe=True,
+            communication=KernelCommunication.LOCAL,
         )
         with self.assertRaises(GraphUpdateRefused):
             self.upd.apply(self.upd.plan(plan=PLAN, swaps=[swap]))
         self.assertTrue(torch.equal(self._run(), self.base))
 
     def test_canary_passes_a_swap_that_keeps_argument_meaning(self):
-        self.assertEqual(canary(*_paired(silu_and_mul, gelu_tanh_and_mul)), ())
-        self.assertEqual(canary(*_paired(silu_and_mul, silu_and_mul)), ())
+        self.assertEqual(
+            canary(
+                *_paired(silu_and_mul, gelu_tanh_and_mul),
+                communication=KernelCommunication.LOCAL,
+            ),
+            (),
+        )
+        self.assertEqual(
+            canary(
+                *_paired(silu_and_mul, silu_and_mul),
+                communication=KernelCommunication.LOCAL,
+            ),
+            (),
+        )
 
     def test_canary_refuses_incompatible_abi_without_crashing(self):
         x = torch.randn(8, 2 * H, device="cuda", dtype=torch.bfloat16)
@@ -214,6 +247,7 @@ class TestCudaGraphUpdater(unittest.TestCase):
             [lambda: (silu_and_mul(x, o), o)[1]],
             [lambda: torch.relu(o)],
             labels=["abi_mismatch"],
+            communication=KernelCommunication.LOCAL,
         )
         self.assertEqual(mismatches, ("abi_mismatch",))
         self.assertTrue(torch.equal(self._run(), self.base))
@@ -242,6 +276,7 @@ class TestCudaGraphUpdater(unittest.TestCase):
             _calls(gelu_tanh_and_mul),
             pdl_safe=True,
             covered_functions=(wrapper,),
+            communication=KernelCommunication.LOCAL,
         )
         self.assertIs(
             self.upd.plan(plan=plan_wrapper, swaps=[unverified]).action,
@@ -342,7 +377,9 @@ class TestCudaGraphUpdater(unittest.TestCase):
         self.assertTrue(torch.equal(self._run(), self.base))
 
     def test_op_record_failure_invalidates_partial_and_stale_plans(self):
-        op = OpSwap(op="partial_act", pdl_safe=True)
+        op = OpSwap(
+            op="partial_act", pdl_safe=True, communication=KernelCommunication.LOCAL
+        )
         valid, invalid = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
         x = torch.randn_like(self.h)
         ref = silu_and_mul(x)
@@ -376,7 +413,7 @@ class TestCudaGraphUpdater(unittest.TestCase):
             self.assertIs(
                 self.upd.plan(plan=PLAN, swaps=[op]).action, GraphAction.RECAPTURE
             )
-            unused = OpSwap(op="never_called")
+            unused = OpSwap(op="never_called", communication=KernelCommunication.LOCAL)
             self.assertIs(
                 self.upd.plan(plan=PLAN, swaps=[unused]).action, GraphAction.KEEP
             )
@@ -417,6 +454,7 @@ class TestCudaGraphUpdater(unittest.TestCase):
                     op="act",
                     pdl_safe=True,
                     covered_functions=("python/sglang/jit_kernel/activation.py:silu",),
+                    communication=KernelCommunication.LOCAL,
                 ),
                 silu_and_mul,
                 gelu_tanh_and_mul,
@@ -479,7 +517,9 @@ class TestCudaGraphUpdater(unittest.TestCase):
         if high_prio != 0:
             cu = driver.cu
             attr_id = (
-                getattr(cu.CUkernelNodeAttrID, "CU_KERNEL_NODE_ATTRIBUTE_PRIORITY", None)
+                getattr(
+                    cu.CUkernelNodeAttrID, "CU_KERNEL_NODE_ATTRIBUTE_PRIORITY", None
+                )
                 or cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PRIORITY
             )
             hi_stream = torch.cuda.Stream(priority=high_prio)
@@ -556,8 +596,12 @@ class TestCudaGraphUpdater(unittest.TestCase):
         try:
             with reg.scope("decode"), torch.cuda.graph(g):
                 silu_and_mul(x, out_post)  # predecessor node outside op
-                reg.record_op("splice_op", multi_op, x, out)  # 3 nodes (memset + 2 kernels)
-                reg.record_op("splice_op", multi_op, x, out)  # adjacent 2nd site (3 nodes)
+                reg.record_op(
+                    "splice_op", multi_op, x, out
+                )  # 3 nodes (memset + 2 kernels)
+                reg.record_op(
+                    "splice_op", multi_op, x, out
+                )  # adjacent 2nd site (3 nodes)
                 silu_and_mul(x, out_post)  # successor node outside op
             torch.cuda.synchronize()
 
@@ -568,7 +612,11 @@ class TestCudaGraphUpdater(unittest.TestCase):
 
             # Canary N -> 1 (3 nodes -> 1 node) and apply.
             op_swap = verify_op_swap(
-                OpSwap(op="splice_op", pdl_safe=True),
+                OpSwap(
+                    op="splice_op",
+                    pdl_safe=True,
+                    communication=KernelCommunication.LOCAL,
+                ),
                 multi_op,
                 single_op,
                 [((x, out), {}, lambda a, kw, r: a[1])],

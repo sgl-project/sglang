@@ -32,6 +32,7 @@ from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphAction,
     GraphUpdateRefused,
+    KernelCommunication,
     OpSwap,
 )
 from sglang.srt.live_update.plan import FunctionPlan, Level, Plan  # noqa: E402
@@ -49,7 +50,12 @@ PLAN = Plan(
     ),
     kernel_paths=(PATH,),
 )
-SWAP = OpSwap(op=OP, covered_functions=(OP,), covered_kernel_paths=(PATH,))
+SWAP = OpSwap(
+    op=OP,
+    covered_functions=(OP,),
+    covered_kernel_paths=(PATH,),
+    communication=KernelCommunication.LOCAL,
+)
 
 
 def _load(side):
@@ -106,7 +112,9 @@ class _Decode:
             stage.assert_called_once()
             sample = stage.call_args.args, stage.call_args.kwargs
         for module in (old, new):
-            launches = probe(lambda: self.call(module))
+            launches = probe(
+                lambda: self.call(module), communication=KernelCommunication.LOCAL
+            )
             first = [
                 k.func for k, _ in launches if "_fwd_grouped_kernel_stage1" in k.name
             ]

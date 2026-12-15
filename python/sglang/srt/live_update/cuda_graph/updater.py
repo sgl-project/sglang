@@ -57,6 +57,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     KernelSwap,
     RegionSwap,
     TopologyEdit,
+    communication_error,
     is_random,
     split_swaps,
 )
@@ -169,6 +170,22 @@ def _still_old(k: driver.KernelNode, swap: KernelSwap) -> bool:
     return bool(
         swap.old.func and swap.old.func != swap.new.func and k.func == swap.old.func
     )
+
+
+def _check_op_communication(entries: Sequence[GraphEntry], swaps) -> None:
+    """A local-looking op id may wrap a known collective in the old graph."""
+    modes = {s.op: s.communication for s in swaps}
+    for entry in entries:
+        for site in entry.sites:
+            if site.region_signature or site.op not in modes:
+                continue
+            for node in site.nodes:
+                if driver.is_kernel_node(node) and not modes[site.op].allows(
+                    driver.kernel_node_at(node).name
+                ):
+                    raise GraphUpdateRefused(
+                        f"op {site.op}: conflicting collective kernel"
+                    )
 
 
 def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None:
@@ -334,11 +351,13 @@ class CudaGraphUpdater:
             edits=edits,
             compact=compact,
         )
-        if gp.source_modules or (gp.swaps and gp.op_swaps):
-            try:
+        try:
+            if gp.op_swaps:
+                _check_op_communication(self.registry.entries(), gp.op_swaps)
+            if gp.source_modules or (gp.swaps and gp.op_swaps):
                 _check_source_coverage(self.registry.entries(), gp)
-            except GraphUpdateRefused as exc:
-                gp = GraphPlan(action=GraphAction.RECAPTURE, reasons=(str(exc),))
+        except GraphUpdateRefused as exc:
+            gp = GraphPlan(action=GraphAction.RECAPTURE, reasons=(str(exc),))
         return gp
 
     @staticmethod
@@ -505,7 +524,7 @@ class CudaGraphUpdater:
                     impls[name],
                     sites,
                     warmup=not region and not stage and not swap.collective_verified,
-                    allow_collective=not region and swap.collective_verified,
+                    communication=swap.communication,
                     strict_stage=stage,
                     preserve_internal_pdl=region and swap.preserve_internal_pdl,
                 )
@@ -561,9 +580,14 @@ class CudaGraphUpdater:
             if gp.source_modules and gp.action is GraphAction.KEEP:
                 _check_source_coverage(self.registry.entries(), gp)
             return receipt
+        for change in (*gp.swaps, *gp.op_swaps, *gp.region_swaps, *gp.edits):
+            if reason := communication_error(change):
+                raise GraphUpdateRefused(reason)
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         entries = self.registry.entries()
+        if gp.op_swaps:
+            _check_op_communication(entries, gp.op_swaps)
         if gp.source_modules or (gp.swaps and gp.op_swaps):
             _check_source_coverage(entries, gp)
         tmp_graphs, relaunch, workspaces = self._relaunch_ops(gp, entries, op_impls)
