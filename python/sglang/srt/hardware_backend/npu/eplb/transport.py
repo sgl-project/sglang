@@ -15,12 +15,21 @@ _EPLB_WARMUP_BYTES_PER_PEER = 4 << 20
 
 # Forward votes use a Gloo group separate from the background plan exchange.
 class EplbControl:
-    def __init__(self, group: dist.ProcessGroup):
+    def __init__(self, group: dist.ProcessGroup, *, gather_votes: bool = False):
         self.group = group
         self.wait_seconds = 0.0
         # The forward thread owns votes and waits for each reduction to finish.
         self._vote_values = np.empty(8, dtype=np.int64)
         self._vote_flags = torch.from_numpy(self._vote_values)
+        # For small single-host groups, collecting 64 bytes per rank at the
+        # root costs fewer Gloo round trips than an all-reduce.
+        self._gather_votes = gather_votes
+        self._vote_rows = None
+        if gather_votes and group.rank() == 0:
+            self._rank_votes = np.empty(
+                (group.size(), self._vote_values.size), dtype=np.int64
+            )
+            self._vote_rows = list(torch.from_numpy(self._rank_votes).unbind())
 
     def vote(
         self, epoch: int, phase: int, layer: int, ready: bool, error: bool
@@ -37,7 +46,14 @@ class EplbControl:
             int(error),
         )
         start = time.perf_counter()
-        dist.all_reduce(self._vote_flags, op=dist.ReduceOp.MAX, group=self.group)
+        if self._gather_votes:
+            dist.gather(self._vote_flags, self._vote_rows, dst=0, group=self.group)
+            if self._vote_rows is not None:
+                self._rank_votes.max(axis=0, out=self._vote_values)
+            # All ranks must observe the same result before checking for drift.
+            dist.broadcast(self._vote_flags, src=0, group=self.group)
+        else:
+            dist.all_reduce(self._vote_flags, op=dist.ReduceOp.MAX, group=self.group)
         self.wait_seconds += time.perf_counter() - start
         (
             max_epoch,

@@ -128,7 +128,6 @@ def create_npu_async_eplb(
     local_error = None
     # Every rank participates in the setup vote, even if a local allocation fails.
     try:
-        control = EplbControl(control_group)
         import torch_npu
 
         _validate_migration_topology(world_size)
@@ -137,6 +136,9 @@ def create_npu_async_eplb(
                 "Async EPLB requires completed weight loading before migration setup"
             )
         parallel = get_parallel()
+        control = EplbControl(
+            control_group, gather_votes=parallel.nnodes == 1 and 4 <= world_size <= 16
+        )
         # Let TorchNPU derive its watchdog timeout from CANN by default.
         hccl_timeout = (
             timedelta(seconds=parallel.dist_timeout)
