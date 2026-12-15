@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from time import perf_counter
 from typing import (
@@ -1027,6 +1027,7 @@ class LayerwiseOffloadManager:
         residency_lifetime: str = RESIDENCY_LIFETIME_STAGE,
         pin_budget: HostPinBudget | None = None,
         pin_component_name: str = "layerwise offload",
+        pin_during_initialization: bool = True,
     ) -> None:
         self.model = model
         self.layers_attr_str = layers_attr_str
@@ -1042,6 +1043,8 @@ class LayerwiseOffloadManager:
         # was never reached. A private budget reads the same host limit.
         self._pin_budget = pin_budget if pin_budget is not None else HostPinBudget()
         self._pin_component_name = pin_component_name
+        self._pin_during_initialization = pin_during_initialization
+        self._layer_hosting: Dict[int, str] = {}
         # an explicit MPS zero avoids staging the next layer alongside the
         # active one; MPS has no transfer overlap to recover from that cost
         self.prefetch_size = (
@@ -1210,7 +1213,10 @@ class LayerwiseOffloadManager:
     ) -> torch.Tensor:
         if isinstance(target, DTensor):
             return DTensor.from_local(
-                local_tensor, target.device_mesh, target.placements
+                local_tensor,
+                target.device_mesh,
+                target.placements,
+                run_check=False,
             )
         return local_tensor
 
@@ -1343,7 +1349,11 @@ class LayerwiseOffloadManager:
         resident = [idx for idx in sorted(totals) if idx not in set(streamed)]
         for layer_idx in streamed + resident:
             layer_bytes = totals[layer_idx]
-            if self.pin_cpu_memory and pinned_bytes + layer_bytes <= spendable:
+            if (
+                self.pin_cpu_memory
+                and self._pin_during_initialization
+                and pinned_bytes + layer_bytes <= spendable
+            ):
                 hosting[layer_idx] = "pinned"
                 pinned_bytes += layer_bytes
                 pin_order.append(layer_idx)
@@ -1448,6 +1458,7 @@ class LayerwiseOffloadManager:
             }
 
         layer_hosting, untracked_bytes = self._plan_layer_hosting(layer_groups)
+        self._layer_hosting = dict(layer_hosting)
         try:
             for storage in self._initialize_host_stores(layer_groups, layer_hosting):
                 self._pin_budget.track_storage(storage)
@@ -2671,6 +2682,248 @@ class LayerwiseOffloadManager:
 
         return updated_names
 
+    @property
+    def pin_budget(self) -> HostPinBudget:
+        return self._pin_budget
+
+    def offloaded_weight_bytes(self) -> int:
+        """Total bytes of this manager's offloadable weights, from metadata.
+
+        Size-only companion to ``iter_cpu_weights``: it never materializes the
+        per-weight buffer views, so it is safe to call per request.
+        """
+        total = 0
+        for layer_meta in self._weight_metadata.values():
+            for meta in layer_meta.values():
+                # strided copies and weights left on their checkpoint mapping
+                # carry a shape, not a slot in a consolidated buffer
+                if meta.get("preserve_strides", False) or meta.get("mapped", False):
+                    numel = math.prod(meta["shape"])
+                else:
+                    numel = meta["numel"]
+                total += int(numel) * meta["dtype"].itemsize
+        return total
+
+    def layer_weight_bytes(self) -> dict[int, int]:
+        """Physical bytes copied to the device for each managed layer."""
+        totals = self.layer_host_store_bytes()
+        for layer_idx, tensors in self._mapped_cpu_weights.items():
+            totals[layer_idx] += sum(
+                tensor.numel() * tensor.element_size() for tensor in tensors.values()
+            )
+        return totals
+
+    def layer_host_store_bytes(self) -> dict[int, int]:
+        """Physical anonymous host-store bytes booked for each managed layer."""
+        totals = {layer_idx: 0 for layer_idx in self._weight_metadata}
+        for layer_idx, buffers in self._consolidated_cpu_weights.items():
+            totals[layer_idx] += sum(
+                buffer.untyped_storage().nbytes() for buffer in buffers.values()
+            )
+        for layer_idx, tensors in self._strided_cpu_weights.items():
+            totals[layer_idx] += sum(
+                tensor.untyped_storage().nbytes() for tensor in tensors.values()
+            )
+        return totals
+
+    def pinned_host_weight_bytes(self) -> int:
+        layer_bytes = self.layer_host_store_bytes()
+        return sum(
+            layer_bytes.get(layer_idx, 0) for layer_idx in self.pinned_layer_indices()
+        )
+
+    def pinnable_layer_indices(self) -> tuple[int, ...]:
+        """Layers whose anonymous host store can switch pinning in place."""
+        if not self.pin_cpu_memory:
+            return ()
+        return tuple(
+            layer_idx
+            for layer_idx, placement in sorted(self._layer_hosting.items())
+            if placement != "mapped"
+        )
+
+    def pinned_layer_indices(self) -> tuple[int, ...]:
+        return tuple(
+            layer_idx
+            for layer_idx, placement in sorted(self._layer_hosting.items())
+            if placement == "pinned"
+        )
+
+    def _repack_layer_host_store(self, layer_idx: int, *, pinned: bool) -> None:
+        if self._mapped_cpu_weights.get(layer_idx):
+            raise ValueError(
+                f"layer {layer_idx} retains checkpoint mappings and cannot be repacked"
+            )
+
+        consolidated: Dict[torch.dtype, torch.Tensor] = {}
+        for dtype, source in self._consolidated_cpu_weights.get(layer_idx, {}).items():
+            target = (
+                _pinned_empty(*source.shape, dtype=dtype)
+                if pinned
+                else torch.empty(source.shape, dtype=dtype)
+            )
+            target.copy_(source)
+            consolidated[dtype] = target
+
+        strided: Dict[str, torch.Tensor] = {}
+        for name, source in self._strided_cpu_weights.get(layer_idx, {}).items():
+            target = (
+                _pinned_empty(source.shape, dtype=source.dtype, stride=source.stride())
+                if pinned
+                else torch.empty_strided(
+                    size=source.shape, stride=source.stride(), dtype=source.dtype
+                )
+            )
+            target.copy_(source)
+            strided[name] = target
+
+        self._consolidated_cpu_weights[layer_idx] = consolidated
+        self._strided_cpu_weights[layer_idx] = strided
+
+    def _set_layer_pinned(self, layer_idx: int, *, pinned: bool) -> None:
+        current = self._layer_hosting[layer_idx]
+        if (current == "pinned") == pinned:
+            return
+        layer_bytes = self.layer_host_store_bytes().get(layer_idx, 0)
+        if pinned and not self._pin_budget.request(
+            component_name=self._pin_component_name,
+            weight_bytes=layer_bytes,
+        ):
+            raise MemoryError(
+                f"host pin budget cannot pin {self._pin_component_name} "
+                f"layer {layer_idx}"
+            )
+        # unpinned stores return their allowance through the storage finalizer
+        # when the repack drops them; a new pin hands its lease to the new stores
+        untracked_bytes = layer_bytes if pinned else 0
+        try:
+            self._repack_layer_host_store(layer_idx, pinned=pinned)
+            if pinned:
+                for stores in (
+                    self._consolidated_cpu_weights.get(layer_idx, {}),
+                    self._strided_cpu_weights.get(layer_idx, {}),
+                ):
+                    for tensor in stores.values():
+                        storage = tensor.untyped_storage()
+                        self._pin_budget.track_storage(storage)
+                        untracked_bytes -= storage.nbytes()
+        finally:
+            self._pin_budget.release(untracked_bytes)
+        self._layer_hosting[layer_idx] = "pinned" if pinned else "pageable"
+
+    def set_pinned_layers(self, pinned_layers: Iterable[int]) -> tuple[int, ...]:
+        """Reassign the manager's anonymous host stores between pin tiers.
+
+        Mapped layers stay mapped: materializing them would consume host RAM
+        outside the pin budget and can turn a bounded configuration into a host
+        OOM. Unpins run before new pins, so one component can hand its
+        allowance to another without a transient HostPin oversubscription.
+        Returns the previously pinned layers.
+        """
+        target = set(pinned_layers)
+        pinnable = set(self.pinnable_layer_indices())
+        if not target <= pinnable:
+            raise ValueError(
+                f"pinned layer selection contains non-pinnable layers: "
+                f"{sorted(target - pinnable)}"
+            )
+        previous = self.pinned_layer_indices()
+        current = set(previous)
+        changed_unpinned: list[int] = []
+        changed_pinned: list[int] = []
+        try:
+            for layer_idx in sorted(current - target):
+                self._set_layer_pinned(layer_idx, pinned=False)
+                changed_unpinned.append(layer_idx)
+            for layer_idx in sorted(target - current):
+                self._set_layer_pinned(layer_idx, pinned=True)
+                changed_pinned.append(layer_idx)
+        except Exception:
+            for layer_idx in reversed(changed_pinned):
+                self._set_layer_pinned(layer_idx, pinned=False)
+            for layer_idx in reversed(changed_unpinned):
+                self._set_layer_pinned(layer_idx, pinned=True)
+            raise
+        return previous
+
+    def _layer_bytes_by_residency(
+        self, resident_layers: int | None, residency_policy: str | None
+    ) -> tuple[list[int], list[int]]:
+        count = self.resident_layers if resident_layers is None else resident_layers
+        policy = self.residency_policy if residency_policy is None else residency_policy
+        streamed = set(
+            compute_streamed_layers(
+                num_layers=self.num_layers, resident_layers=count, policy=policy
+            )
+        )
+        layer_bytes = self.layer_weight_bytes()
+        resident = [
+            layer_bytes.get(index, 0)
+            for index in range(self.num_layers)
+            if index not in streamed
+        ]
+        return resident, [layer_bytes.get(index, 0) for index in streamed]
+
+    def resident_weight_bytes(
+        self,
+        resident_layers: int | None = None,
+        residency_policy: str | None = None,
+    ) -> int:
+        """Managed bytes retained across denoise steps for a layer count."""
+        resident, _ = self._layer_bytes_by_residency(resident_layers, residency_policy)
+        return sum(resident)
+
+    def peak_managed_device_weight_bytes(
+        self,
+        resident_layers: int | None = None,
+        residency_policy: str | None = None,
+    ) -> int:
+        """Conservative managed-weight working set during this component's use.
+
+        Resident layers coexist with the copy window. The layers in that window
+        change throughout the forward, so the largest streamed layers serve as a
+        placement-independent upper bound.
+        """
+        resident, streamed = self._layer_bytes_by_residency(
+            resident_layers, residency_policy
+        )
+        copy_window = min(max(1, self.prefetch_size), len(streamed))
+        return sum(resident) + sum(sorted(streamed, reverse=True)[:copy_window])
+
+    @torch.compiler.disable
+    def set_residency_layout(
+        self, resident_layers: int, residency_policy: str
+    ) -> tuple[int, str]:
+        """Change the stage-scoped resident set between requests.
+
+        CPU stores and hooks stay intact. The next component use loads the new
+        resident set once and keeps it across denoise steps; request teardown
+        still releases every layer, so other pipeline phases recover the VRAM.
+        Returns the previous ``(resident_layers, residency_policy)``.
+        """
+        target = min(max(0, int(resident_layers)), self.num_layers)
+        if residency_policy not in RESIDENCY_POLICIES:
+            raise ValueError(
+                f"unknown residency policy {residency_policy!r}; expected one of "
+                f"{RESIDENCY_POLICIES}"
+            )
+        previous = (self.resident_layers, self.residency_policy)
+        if (target, residency_policy) == previous:
+            return previous
+        self.release_all()
+        self.resident_layers = target
+        self.residency_policy = residency_policy
+        self._streamed_order = compute_streamed_layers(
+            num_layers=self.num_layers,
+            resident_layers=target,
+            policy=residency_policy,
+        )
+        self._resident_set = frozenset(range(self.num_layers)) - set(
+            self._streamed_order
+        )
+        self._residency_active = False
+        return previous
+
     def has_cpu_weight(self, name: str) -> bool:
         """True if ``name`` is stored in this manager's CPU buffers."""
         if not self.enabled:
@@ -3075,6 +3328,7 @@ class LayerwiseOffloadableModuleMixin:
         *,
         pin_budget: HostPinBudget | None = None,
         component_name: str | None = None,
+        pin_during_initialization: bool = True,
     ):
         self.park_non_layer_weights_between_uses = (
             server_args.performance_mode == "memory"
@@ -3153,6 +3407,7 @@ class LayerwiseOffloadableModuleMixin:
                 pin_cpu_memory=server_args.pin_cpu_memory,
                 pin_budget=pin_budget,
                 pin_component_name=pin_component_name,
+                pin_during_initialization=pin_during_initialization,
                 prefetch_size=prefetch_size,
                 resident_layers=resident_layers,
                 initialize=False,
@@ -3240,6 +3495,99 @@ class LayerwiseOffloadableModuleMixin:
             if not self.should_prefetch_layerwise_manager(manager):
                 continue
             manager.prepare_for_next_req(non_blocking=True)
+
+    def layerwise_residency_policies(self) -> tuple[str, ...]:
+        return tuple(
+            manager.residency_policy for manager in self.layerwise_offload_managers
+        )
+
+    def set_layerwise_residency_layout(
+        self,
+        resident_layers: Sequence[int],
+        residency_policies: Sequence[str],
+    ) -> tuple[tuple[int, ...], tuple[str, ...]]:
+        """Apply exact resident counts and policies to every managed group.
+
+        All-or-nothing: a failure restores the groups already changed. Returns
+        the previous ``(resident_layers, residency_policies)``.
+        """
+        if len(resident_layers) != len(self.layerwise_offload_managers):
+            raise ValueError("layerwise resident-layer group count changed")
+        if len(residency_policies) != len(self.layerwise_offload_managers):
+            raise ValueError("layerwise residency-policy group count changed")
+        previous = tuple(
+            (manager.resident_layers, manager.residency_policy)
+            for manager in self.layerwise_offload_managers
+        )
+        updated: list[LayerwiseOffloadManager] = []
+        try:
+            for manager, count, policy in zip(
+                self.layerwise_offload_managers,
+                resident_layers,
+                residency_policies,
+            ):
+                manager.set_residency_layout(count, policy)
+                updated.append(manager)
+        except Exception:
+            for manager, (count, policy) in zip(updated, previous):
+                manager.set_residency_layout(count, policy)
+            raise
+        return (
+            tuple(count for count, _ in previous),
+            tuple(policy for _, policy in previous),
+        )
+
+    def restore_layerwise_residency_layout(
+        self,
+        resident_layers: Sequence[int],
+        residency_policies: Sequence[str],
+    ) -> None:
+        self.set_layerwise_residency_layout(resident_layers, residency_policies)
+
+    def layerwise_pinned_layers(self) -> tuple[tuple[int, ...], ...]:
+        return tuple(
+            manager.pinned_layer_indices()
+            for manager in self.layerwise_offload_managers
+        )
+
+    def release_layerwise_pins_outside(
+        self, pinned_layers: Sequence[Sequence[int]]
+    ) -> None:
+        """Release pins not in ``pinned_layers`` without acquiring new ones."""
+        if len(pinned_layers) != len(self.layerwise_offload_managers):
+            raise ValueError("layerwise host-placement group count changed")
+        for manager, target in zip(self.layerwise_offload_managers, pinned_layers):
+            retained = set(manager.pinned_layer_indices()) & set(target)
+            manager.set_pinned_layers(retained)
+
+    def _apply_layerwise_pinned_layers(
+        self, pinned_layers: Sequence[Sequence[int]]
+    ) -> None:
+        # Release every allowance first, so a later group can take bytes an
+        # earlier group gives up without a transient budget rejection.
+        self.release_layerwise_pins_outside(pinned_layers)
+        for manager, target in zip(self.layerwise_offload_managers, pinned_layers):
+            manager.set_pinned_layers(target)
+
+    def set_layerwise_pinned_layers(
+        self, pinned_layers: Sequence[Sequence[int]]
+    ) -> tuple[tuple[int, ...], ...]:
+        """Pin exactly ``pinned_layers`` per group; returns the previous pins.
+
+        A failure restores the previous pins before re-raising.
+        """
+        previous = self.layerwise_pinned_layers()
+        try:
+            self._apply_layerwise_pinned_layers(pinned_layers)
+        except Exception:
+            self._apply_layerwise_pinned_layers(previous)
+            raise
+        return previous
+
+    def restore_layerwise_pinned_layers(
+        self, pinned_layers: Sequence[Sequence[int]]
+    ) -> None:
+        self._apply_layerwise_pinned_layers(pinned_layers)
 
     def prefetch_layerwise_attr(
         self, layers_attr: str, layer_idx: int, *, non_blocking: bool = True
