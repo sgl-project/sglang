@@ -412,7 +412,8 @@ Rejected configurations:
 - Pipeline parallelism.
 - Data-parallel replicas (`--dp-size` greater than 1).
 - Speculative draft models.
-- Shared or derived weight-cache modes that an in-place write would leave stale.
+- The shared weight cache (`--weight-cache-mode` other than `off`), because every attached engine reads the same weights.
+- Derived-weight caches that an in-place write would leave stale, such as compensated mHC weight splits and the HPC-Ops bf16xfp32 GEMM.
 - Attention data parallelism with local control broadcast. `--enable-dp-attention-local-control-broadcast` turns it on; the Rust server, DWDP, and elastic EP runtime scale-up turn it on automatically.
 
 For trainer publication and cache settings, see the [ModelExpress S3 refit guide](https://github.com/ai-dynamo/modelexpress/blob/0af7e9e4438394588710b8b213cafec5e78db8de/docs/S3_DELTA_WEIGHT_REFIT.md#sglang-backend).
