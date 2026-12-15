@@ -25,6 +25,21 @@ class _NoDequantMHAPool(MHAKVView):
         )
 
 
+def _hybrid_linear_pool(full_kv_pool):
+    pool = HybridLinearKVPool(
+        size=32,
+        dtype=torch.bfloat16,
+        page_size=1,
+        head_num=2,
+        head_dim=8,
+        full_attention_layer_ids=[1, 3],
+        device="cpu",
+        mamba_pool=None,
+    )
+    pool.full_kv_pool = full_kv_pool
+    return pool
+
+
 class _FallbackValuePool:
     start_layer = 2
 
@@ -35,13 +50,11 @@ class _FallbackValuePool:
 
 class TestHybridLinearKVPoolVHeadDim(CustomTestCase):
     def test_mha_view_reads_v_head_dim_without_dequantizing(self):
-        pool = HybridLinearKVPool.__new__(HybridLinearKVPool)
-        pool.full_kv_pool = _NoDequantMHAPool()
+        pool = _hybrid_linear_pool(_NoDequantMHAPool())
         self.assertEqual(pool.get_v_head_dim(), 128)
 
     def test_non_mha_pool_falls_back_to_value_buffer_shape(self):
-        pool = HybridLinearKVPool.__new__(HybridLinearKVPool)
-        pool.full_kv_pool = _FallbackValuePool()
+        pool = _hybrid_linear_pool(_FallbackValuePool())
         self.assertEqual(pool.get_v_head_dim(), 64)
 
 

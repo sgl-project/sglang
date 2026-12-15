@@ -21,7 +21,35 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (  # noqa: E402
 from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.models import qwen4_exp_mtp  # noqa: E402
+from sglang.srt.runtime_context import get_context, get_parallel  # noqa: E402
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput  # noqa: E402
+
+
+def _make_mtp(model, *, hc_count=1, logits_processor=None):
+    """A real draft model around `model`; inputs pass through embedding and fusion."""
+    config = SimpleNamespace(
+        hidden_size=4,
+        hc_count=hc_count,
+        vocab_size=16,
+        num_experts=4,
+        rms_norm_eps=1e-6,
+    )
+    with (
+        get_context().override_server_args(model_path="dummy", device="cpu"),
+        get_parallel().override(
+            pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+            enable_dp_lm_head=False,
+        ),
+        patch.object(qwen4_exp_mtp, "Qwen4ExpModel", lambda *a, **k: model),
+        patch.object(qwen4_exp_mtp, "ParallelLMHead", lambda *a, **k: None),
+        patch.object(
+            qwen4_exp_mtp, "LogitsProcessor", lambda *a, **k: logits_processor
+        ),
+    ):
+        mtp = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP(config)
+    mtp._prepare_input_embeds = lambda ids, fb, emb: torch.ones(ids.numel(), 4)
+    mtp._mtp_input_fusion = lambda emb, hid: emb + hid
+    return mtp
 
 
 class TestQSADraftExtendOpts(CustomTestCase):
@@ -34,7 +62,7 @@ class TestQSADraftExtendOpts(CustomTestCase):
             attn_cp_metadata=None,
         )
 
-        backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+        backend = QwenSparseAttnBackend()
         hip_flag = "sglang.srt.layers.attention.qwen_sparse_attn_backend._is_hip"
         with patch(hip_flag, False):
             self.assertIs(backend.selected_draft_extend_rows(batch), select_idx)
@@ -77,9 +105,7 @@ class TestQSADraftExtendOpts(CustomTestCase):
             store=store,
             view=SimpleNamespace(quant_method=None),
         )
-        backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
-        backend._fused_kv_pool_eligible = False
-        backend.qsa_profile = None
+        backend = QwenSparseAttnBackend()
         backend.token_to_kv_pool = SimpleNamespace(
             layer_router=SimpleNamespace(layer=lambda _: cache, read=lambda _: cache)
         )
@@ -125,19 +151,7 @@ class TestQSADraftExtendOpts(CustomTestCase):
         torch.testing.assert_close(cached, expected)
 
     def test_forward_selected_rows_slices_2d_mrope_positions(self):
-        mtp = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.__new__(
-            qwen4_exp_mtp.Qwen4ExpForCausalLMMTP
-        )
         seen_positions = []
-        mtp._npu_quant_context = lambda: nullcontext()
-        mtp._prepare_input_embeds = lambda ids, fb, emb: torch.ones(ids.numel(), 4)
-        mtp._mtp_input_fusion = lambda emb, hid: emb + hid
-        mtp.hc_count = 1
-        mtp.hidden_size = 4
-        mtp.lm_head = None
-        mtp.logits_processor = lambda ids, hid, head, meta: SimpleNamespace(
-            next_token_logits=hid
-        )
 
         class FakeModel:
             def forward_kv_only(self, positions, forward_batch, hidden_states):
@@ -147,7 +161,12 @@ class TestQSADraftExtendOpts(CustomTestCase):
                 seen_positions.append(positions.clone())
                 return hidden_states, None, []
 
-        mtp.model = FakeModel()
+        mtp = _make_mtp(
+            FakeModel(),
+            logits_processor=lambda ids, hid, head, meta: SimpleNamespace(
+                next_token_logits=hid
+            ),
+        )
         select_idx = torch.tensor([1, 3], dtype=torch.int64)
         positions_2d = torch.arange(15, dtype=torch.int64).reshape(3, 5)
         spec_info = EagleDraftExtendInput(
@@ -173,9 +192,7 @@ class TestQSADraftExtendOpts(CustomTestCase):
 
     def test_forward_extend_selected_rows_keeps_fp8_paged_output_until_finish(self):
         select_idx = torch.tensor([1, 3], dtype=torch.int64)
-        backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
-        backend._fused_kv_pool_eligible = False
-        backend.qsa_profile = None
+        backend = QwenSparseAttnBackend()
         fp8_result = torch.ones((2, 4), dtype=torch.float8_e4m3fn)
         backend._forward_paged_attention = lambda *args, **kwargs: fp8_result
         layer = SimpleNamespace(
@@ -205,16 +222,6 @@ class TestQSADraftExtendOpts(CustomTestCase):
         )
 
     def test_forward_selected_rows_skips_lm_head_when_hidden_only(self):
-        mtp = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.__new__(
-            qwen4_exp_mtp.Qwen4ExpForCausalLMMTP
-        )
-        mtp._npu_quant_context = lambda: nullcontext()
-        mtp._prepare_input_embeds = lambda ids, fb, emb: torch.ones(ids.numel(), 4)
-        mtp._mtp_input_fusion = lambda emb, hid: emb + hid
-        mtp.hc_count = 2
-        mtp.hidden_size = 4
-        mtp.lm_head = None
-        mtp.draft_extend_hidden_only = True
         logits_called = False
 
         def fail_logits(*args, **kwargs):
@@ -222,7 +229,6 @@ class TestQSADraftExtendOpts(CustomTestCase):
             logits_called = True
             raise AssertionError("logits_processor should be skipped")
 
-        mtp.logits_processor = fail_logits
         hc_out = torch.arange(16, dtype=torch.float32).reshape(2, 8)
 
         class FakeModel:
@@ -232,7 +238,8 @@ class TestQSADraftExtendOpts(CustomTestCase):
             def __call__(self, ids, positions, forward_batch, hidden_states):
                 return hidden_states, hc_out, []
 
-        mtp.model = FakeModel()
+        mtp = _make_mtp(FakeModel(), hc_count=2, logits_processor=fail_logits)
+        mtp.draft_extend_hidden_only = True
         select_idx = torch.tensor([1, 3], dtype=torch.int64)
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DRAFT_EXTEND_V2,
@@ -274,7 +281,19 @@ class TestQSADraftExtendOpts(CustomTestCase):
         self.assertTrue(torch.equal(ngram_a.context, ngram_b.context))
 
     def test_qsa_indexer_forward_xpu_and_npu_accept_selected_rows(self):
-        indexer = QSAIndexer.__new__(QSAIndexer)
+        config = SimpleNamespace(
+            hidden_size=32,
+            indexer_n_heads=2,
+            indexer_kv_heads=1,
+            indexer_head_dim=8,
+            indexer_budget=2048,
+            indexer_compress_ratio=4,
+            rms_norm_eps=1e-6,
+        )
+        # The forward is stubbed below; RoPE only has to fit the index head.
+        rotary_emb = SimpleNamespace(rotary_dim=8)
+        with get_context().override_server_args(model_path="dummy", device="cpu"):
+            indexer = QSAIndexer(config, layer_id=0, rotary_emb=rotary_emb)
         seen = []
         indexer._forward_impl = lambda *args, selected_rows=None, **kwargs: seen.append(
             selected_rows
@@ -287,12 +306,9 @@ class TestQSADraftExtendOpts(CustomTestCase):
         self.assertIs(seen[1], sel)
 
     def test_selected_layer_rows_guards_gathered_and_input_scattered(self):
-        mtp = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.__new__(
-            qwen4_exp_mtp.Qwen4ExpForCausalLMMTP
-        )
-        mtp.model = SimpleNamespace(start_layer=0, end_layer=1)
+        mtp = _make_mtp(SimpleNamespace(start_layer=0, end_layer=1))
         select_idx = torch.tensor([1, 3], dtype=torch.int64)
-        backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+        backend = QwenSparseAttnBackend()
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DRAFT_EXTEND_V2,
             attn_cp_metadata=None,
