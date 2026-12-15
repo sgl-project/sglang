@@ -99,3 +99,7 @@ class TestLogprobDevice(unittest.TestCase):
                     torch.testing.assert_close(
                         torch.cat(result.top_logprobs_idx[0]), idx.int()
                     )
+
+
+if __name__ == "__main__":
+    unittest.main()
