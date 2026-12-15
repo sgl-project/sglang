@@ -62,7 +62,6 @@ __all__ = [
 # tile.
 MAX_ROWS = 192
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
-_workspaces: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _mix_down_launch_metadata(grid, kernel, args):
@@ -569,39 +568,22 @@ def gluon_hyperconnection_mix_up_prefill_gfx950(
 def _workspace(
     device: torch.device, split_k: int, block_m: int, block_n: int, n_tiles: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return FP32 split partials and zeroed arrival counters for a tiling.
+    """Allocate FP32 split partials and zeroed arrival counters for one launch.
 
-    Sized for ``MAX_ROWS`` so one buffer serves every row count of the
-    tiling. The last split of each tile resets its counter, so the counters
-    are zero again whenever a launch completes; launches sharing a workspace
-    (one per device and tiling) must therefore be ordered on one stream, as
-    the model's hyper-connection layers are.
-
-    The first request for a tiling must run eagerly: under graph capture the
-    counter zero fill would only run when that one graph replays, while every
-    later launch of the tiling reuses the cached counters. Serving's eager
-    warmups before each capture allocate every tiling a graph uses.
+    Sized for ``MAX_ROWS`` so one buffer covers every row count of the tiling.
+    Each call gets its own buffers (no module-level cache), so concurrent
+    launches do not share counters and CUDA-graph capture can allocate during
+    capture without an eager warmup of a global table.
     """
-    index = torch.cuda.current_device() if device.index is None else device.index
-    key = (index, split_k, block_m, block_n, n_tiles)
-    workspace = _workspaces.get(key)
-    if workspace is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "gfx950 hyper-connection mix workspace is not initialized for "
-                "graph capture; run this row count eagerly before capture"
-            )
-        tiles = -(-MAX_ROWS // block_m) * n_tiles
-        workspace = (
-            torch.empty(
-                (tiles * split_k * block_m * block_n,),
-                dtype=torch.float32,
-                device=device,
-            ),
-            torch.zeros((tiles,), dtype=torch.int32, device=device),
-        )
-        _workspaces[key] = workspace
-    return workspace
+    tiles = -(-MAX_ROWS // block_m) * n_tiles
+    return (
+        torch.empty(
+            (tiles * split_k * block_m * block_n,),
+            dtype=torch.float32,
+            device=device,
+        ),
+        torch.zeros((tiles,), dtype=torch.int32, device=device),
+    )
 
 
 # Cold-cache rocprofv3 sweeps at the Qwen3.8 HC4/H2560/R320 shapes. Down:
