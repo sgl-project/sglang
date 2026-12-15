@@ -1,3 +1,3 @@
-from .main import run_sgl_diffusion_webui
+from .main import require_gradio_json_redirect, run_sgl_diffusion_webui
 
-__all__ = ["run_sgl_diffusion_webui"]
+__all__ = ["require_gradio_json_redirect", "run_sgl_diffusion_webui"]

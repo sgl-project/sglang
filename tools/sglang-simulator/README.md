@@ -114,15 +114,17 @@ The maintained tests define the supported first-version scope:
   pipeline parallelism (`--pp-size`) with intra-stage TP/EP folding, per-stage
   predictors, and BLOCKING / OFFLINE serving;
 - [`test/test_simulation_offline_blocking.py`](test/test_simulation_offline_blocking.py):
-  request pacing and token counts in `OFFLINE` and `BLOCKING` modes;
+  request pacing and token counts in `OFFLINE` and `BLOCKING` modes, plus
+  timestamped trace replay through the OFFLINE HTTP server;
 - [`test/test_simulation_cache_hit_ratio.py`](test/test_simulation_cache_hit_ratio.py):
-  single-instance HTTP serving with a timestamped trace and prefix-cache reuse
-  across repeated ShareGPT runs;
+  per-request and aggregate prefix-cache hits across repeated ShareGPT runs
+  on the in-process OFFLINE runner;
 - [`test/test_aisimulate_predictor.py`](test/test_aisimulate_predictor.py):
   batch and attention-DP step latency with Replay, ML, and the AISimulate SDK
   in SOL and SILICON modes, including uneven and idle ranks.
 - [`test/test_simulation_pd_e2e.py`](test/test_simulation_pd_e2e.py):
-  1P1D, 2P1D, 1P2D, 2P2D and 1P3D runs through the repository-level
+  BLOCKING serving through `sgl-router`, plus OFFLINE 1P1D, 2P1D, 1P2D,
+  2P2D and 1P3D runs through the repository-level
   [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py).
 
 From `tools/sglang-simulator`:
@@ -174,7 +176,7 @@ export SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-serving-001
 export SGLANG_SIMULATOR_OUTPUT_DIR="$SIMULATOR_OUTPUT_DIR"
 export SGLANG_ADMIN_API_KEY=<key>
 
-python3 benchmark/simulator/bench_serving.py \
+python3 benchmark/simulator/server_traffic.py \
   --simulator-mode offline \
   --backend sglang \
   --base-url http://127.0.0.1:30000 \
@@ -292,7 +294,7 @@ End-to-end PP workflow (collect on GPU → train per-stage ML predictor → simu
      --disable-overlap-schedule
    ```
    Use `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` with `SGLANG_SIMULATOR_OUTPUT_DIR`
-   and `benchmark/simulator/bench_serving.py --simulator-mode offline` to export
+   and `benchmark/simulator/server_traffic.py --simulator-mode offline` to export
    per-step `stage_latencies` and `pp_comm_latency` in `iteration.jsonl`.
 
 When comparing a CPU simulation with a CUDA deployment, copy the resolved
@@ -320,8 +322,8 @@ process/HTTP path, see
 | `BLOCKING` | Sleeps for predicted forward and visible L2-to-L1 load latency. |
 
 In `BLOCKING`, point your usual serving client at the simulator. For example,
-run `python -m sglang.benchmark.serving` with the same arguments used for a real
-server. The client measures TTFT, inter-token latency, throughput and end-to-end
+run `python -m sglang.benchmark.server_traffic` (`sglang.benchmark.serving` in releases
+before the rename) with the same arguments used for a real server. The client measures TTFT, inter-token latency, throughput and end-to-end
 duration. The simulator keeps no request or iteration history. Profiling, an
 admin key and a shared output directory are unnecessary for these measurements.
 
@@ -331,7 +333,7 @@ table and benchmark file then use the logical-time measurements from `metrics.js
 
 ## Configuration
 
-A simulator configuration has three sections:
+A minimal simulator configuration looks like this:
 
 ```json
 {
@@ -356,7 +358,10 @@ A simulator configuration has three sections:
 ```
 
 - `platform` describes the simulated accelerator and storage bandwidth.
-- `predictor` selects forward-latency prediction.
+- `predictor` selects forward-latency prediction. For debugging, use
+  `"predictor": {"name": "linear", "base_ms": 10.0, "per_token_ms": 0.0}`.
+  Both coefficients are optional. The predictor adds the base to the per-token
+  cost of scheduled tokens on each nonempty rank and takes the maximum across ranks.
 - `scheduler` supplies predictor backend metadata and simulator timing options.
   Set TP and EP through the native SGLang options `--tp-size` and `--ep-size`.
   The simulator rejects parallel sizes in this JSON section, including the old
@@ -365,6 +370,85 @@ A simulator configuration has three sections:
   context parallelism raises an error at startup.
   The ML regressor uses batch features. Select a bundle trained for the
   deployment topology when changing these widths.
+
+### Output length and speculative decoding
+
+Add either of these optional top-level fields to the simulator JSON:
+
+```json
+{
+  "output_length": {"distribution": "constant", "value": 128},
+  "spec_correct_drafts_histogram": [0.18, 0.20, 0.30]
+}
+```
+
+`output_length` samples a generation budget once per request. The policy clips the
+draw to the effective request length limit minus the prompt length. For example,
+a 4,096-token window with a 3,900-token prompt allows at most 196 output tokens.
+The scheduler ignores EOS and applies its usual KV admission limits. Omitting
+the field preserves the request budget. PD prefill keeps its handoff budget.
+Supported distributions are:
+
+| Distribution | Parameters | Output tokens |
+| --- | --- | --- |
+| `constant` | Positive integer `value` | `value` before clipping |
+| `poisson` | Positive `mean` | Poisson draw, at least one |
+| `lognormal_mixture` | Equal-length arrays `weights`, `mu`, `sigma` | Choose a component by probability, draw in natural log space, round to at least one |
+
+In `spec_correct_drafts_histogram`, entry `k` is the weight for a verify step
+with `k` correct drafts. The simulator normalizes these weights into 1,000
+slots by largest remainder. You can use a native
+`meta_info.spec_correct_drafts_histogram` as the weights.
+Each row draws independently and emits one additional bonus token. For
+example, `[0, 0, 1]` produces three tokens per full decode round. Both
+policies use `--random-seed` when supplied and zero otherwise.
+To model variation between requests, supply equal-frequency profiles, e.g.
+`"spec_correct_drafts_histogram": {"request_profiles": [[8, 1, 1], [1, 1, 8]]}`.
+Each scheduler shuffles the profiles, assigns each once per cycle, and uses
+the same profile for every verify round of a request. Each profile has the
+same width and its own 1,000 slots. To model per-request length-dependent
+acceptance (a fixed initial phase with a different acceptance histogram before
+reaching steady state), pair `"histogram"` or `"request_profiles"` with
+`"initial_steps"` and `"initial_histogram"` of the same width; each request
+samples `"initial_histogram"` for its first `initial_steps` verify steps
+before switching to the steady distribution. To
+calibrate, sort measured requests by
+their mean number of correct drafts, split them into equal-sized groups, and sum
+the per-request verify histograms in each group. For fake-PD benchmarks,
+validate on separate prompts with the same warm-up sequence and client
+concurrency used for calibration.
+
+The last round is capped by the remaining budget. Only committed tokens advance
+the request's KV positions. The replay or ML predictor receives the full
+verify width and the preceding KV length. The width defaults to the array
+length. Set `--speculative-num-draft-tokens` to model a wider verify pass,
+including its bonus token. Linear NEXTN/EAGLE settings with top-k 1 and DFLASH
+block verification are supported. With pipeline parallelism, the ingress leader samples the output budget
+once and forwards it with the request. For each verify step the first stage
+samples one correct-draft count per request. Each stage reserves the KV slots
+it can provide, and the final counts travel back with the output so every
+stage commits the same tokens. PP uses the native non-overlap schedule.
+To match a five-draft NEXTN deployment explicitly, pass
+`--speculative-algorithm NEXTN --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6`
+along with the six `spec_correct_drafts_histogram` weights in the simulator config.
+Use timings from the modeled draft-and-verify deployment for
+replay or ML prediction. AISimulate uses the draft depth as its `nextn`
+setting to estimate the cost of each verify round.
+
+OFFLINE profiles record each decode row's correct draft count in
+`iteration.jsonl` and timestamp tokens from the same round together.
+Python `/generate` returns native speculative decoding statistics in the final response's
+`meta_info` when the request ran a verify round, including `spec_verify_ct`,
+`spec_num_correct_drafts`, and `spec_correct_drafts_histogram`.
+Grammar-constrained, beam-search and logprob rows keep single-token progress.
+When KV space is tight or a recurrent-state checkpoint is due, a round may
+commit fewer drafts.
+
+This simulator setting models a linear draft chain in the ordinary worker.
+It follows the configured overlap schedule and disables mixed prefill/decode batches.
+The mock worker does not load draft weights. Configure the KV pool to match
+the measured deployment. Without `spec_correct_drafts_histogram`, decode retains the existing
+one-token behavior.
 
 ### Prefix-cache accuracy
 
@@ -395,6 +479,54 @@ batch or grouped-step latency model. Installing the package provides `sglang-sim
 and `sglang-simulator-train`, including a small collected training example.
 
 ## Prefill-decode disaggregation
+
+### BLOCKING serving with sgl-router
+
+From `tools/sglang-simulator`, launch separate Prefill and Decode HTTP workers.
+Set `MODEL` to a local model directory. Use the same tokenizer and model ID on
+both workers.
+
+```bash
+export SGLANG_USE_CPU_ENGINE=1 CUDA_VISIBLE_DEVICES=""
+export SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING
+export SGLANG_SIMULATOR_CONFIG_PATH="$PWD/examples/sim_configs/replay.json"
+
+python -m sglang_simulator.simulation.sglang.launch_server \
+  --model-path "$MODEL" --port 30001 --disaggregation-mode prefill \
+  --disaggregation-bootstrap-port 8998 &
+python -m sglang_simulator.simulation.sglang.launch_server \
+  --model-path "$MODEL" --port 30002 --disaggregation-mode decode &
+```
+
+Install the Router with `pip install sgl-router`. Start it in front of the workers
+and point a normal serving client at its HTTP port.
+
+```bash
+sgl-router --model-id "$MODEL" --tokenizer-path "$MODEL/tokenizer.json" \
+  --host 127.0.0.1 --port 30000 \
+  --worker-urls http://127.0.0.1:30001 http://127.0.0.1:30002
+```
+
+The Router discovers roles and bootstrap ports from each worker's `/server_info`.
+List all worker URLs for multiple instances. Give each Prefill on a host its own
+bootstrap port, reachable from both workers. A single-node Decode coordinates
+its ranks over local IPC. A multi-node Decode uses its own
+`--disaggregation-bootstrap-port` on the host in `--dist-init-addr`.
+For each routed request the
+workers use its bootstrap room to signal Decode allocation and Prefill completion.
+Only control messages cross the network. The client receives tokens from Decode
+after Prefill and the simulated KV sends complete.
+
+With `kv_transfer_config`, each native KV send incurs the configured latency
+and bandwidth cost for its page count plus any sampled excursion. Sends within
+a request run serially and can overlap later prefill chunks. While moving data,
+concurrent requests share their Prefill's outgoing bandwidth and their Decode's
+incoming bandwidth. Each transfer runs at the smaller of its two shares, updated
+as transfers start or finish. The fixed per-send latency consumes no bandwidth.
+Transfers with disjoint endpoints proceed independently. With an empty transfer
+config, BLOCKING still waits for Prefill to finish.
+
+### OFFLINE two-pass benchmark
 
 [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py) runs
 one workload on one or more prefill instances and one or more decode instances
@@ -490,13 +622,14 @@ The run has two passes with a transfer step between them:
    A prefill prefix hit already on the device is sent on its own when its batch
    starts, ahead of the forward, as SGLang does by default. A send moves whole
    pages, so a partial last page is charged as a full one. Sends of one request
-   are serial. As in SGLang, each prefill instance shards its sends over
-   `transfer_queues` queues by decode instance, and each queue sends one wave at
-   a time. Queues moving data out of one prefill instance, or into one decode
-   instance, share its bandwidth. Queue admission compares only each request's
-   next eligible wave, which becomes eligible after its predecessor finishes.
-   Cross-request order can therefore differ from strict production enqueue FIFO;
-   this is a timing-model approximation, not a replay of the worker queue.
+   are serial. As in SGLang's Mooncake backend, each prefill instance shards
+   its sends over `transfer_queues` queues by bootstrap room, and each queue
+   sends one wave at a time. Queues moving data out of one prefill instance, or
+   into one decode instance, share its bandwidth. Queue admission compares only
+   each request's next eligible wave, which becomes eligible after its
+   predecessor finishes. Cross-request order can therefore differ from strict
+   production enqueue FIFO; this is a timing-model approximation, not a replay
+   of the worker queue.
 3. The decode pass always starts each request at the end of its own prefill and holds
    it in the transfer queue until the part of the transfer that prefill did not
    hide has elapsed.
@@ -518,7 +651,7 @@ original exception, so they cannot continue into a later benchmark.
 
 Requirements:
 
-- PD simulation requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
+- The two-pass benchmark requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
   The paired runner replays workload timestamps and modelled KV deadlines.
   To benchmark a standalone Decode server with a live client, use
   `SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING`, `--disaggregation-mode decode`
@@ -526,7 +659,7 @@ Requirements:
   `bootstrap_host="2.2.2.2"` and a unique `bootstrap_room`. SGLang's fake
   receiver completes the handoff locally, including with Attention DP.
 - Prefill `ServerArgs` keep a valid production transfer backend so upstream
-  argument checks still apply. The simulator entry point swaps in no-network
+  argument checks still apply. The simulator entry point swaps in simulated
   managers, senders and receivers inside the simulation process only and never
   initializes a Mooncake engine, so CPU PD simulation needs neither Mooncake nor
   GPU drivers.
@@ -558,7 +691,7 @@ A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
 | `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Default `0`, for a bootstrap that completes before a request's first batch. |
 | `excursion` | Delays above the alpha-beta line, in the profile format below. |
 | `max_inflight_waves` | Sends of different requests that may overlap in one transfer queue. Default `1`, as a Mooncake queue sends one chunk at a time. |
-| `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). Decode instance `j` uses queue `j % transfer_queues`. Default `4`. |
+| `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). A request uses the queue Mooncake picks from its bootstrap room (a SplitMix64 hash modulo `transfer_queues`), so the requests of one decode instance spread over all queues. Default `4`. |
 | `visible_scale` | Scales only the wait decode observes; send times are unchanged. Default `1.0`. |
 | `chunked_prefill` | `false` sends each request in one wave. |
 | `seed` | Seed for excursion sampling, derived per request so runs are reproducible. |
@@ -596,9 +729,9 @@ Other models keep the size derived from the model config.
 
 The `ml` predictor makes two independent choices. By instance role, a prefill
 instance loads `prefill_database_path` when it is set, and every other instance
-loads `database_path`. By batch phase, a bundle with separate `prefill` and
-`decode` regressors runs `decode` for batches whose requests all extend by one
-token and `prefill` for every other batch; `prefill_scale_factor` and
+loads `database_path`. When a bundle has separate regressors, decode batches
+use `decode`, including multi-token verification. Prefill and mixed batches
+use `prefill`. The `prefill_scale_factor` and
 `decode_scale_factor` scale the two phases, as they do for `aisimulate`.
 Set `scheduler.ignore_cpu_overhead` to `true` to keep the simulator's own host
 time off the simulated clock. It requires the default `OFFLINE` simulation mode;
