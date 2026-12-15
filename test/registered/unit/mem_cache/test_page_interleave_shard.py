@@ -44,7 +44,6 @@ Pins the pure arithmetic that rotated owner-classed allocation hangs on:
 10. HiCache storage: rank-free keys, each rank reading and writing only its
     own pages, and prefetched chains stamped with a rotation base.
 
-Single-GPU extend and write sync checks live in ``test_page_interleave_no_host_sync.py``.
 The real MLA/MHA/MTP gathers (multicast and NCCL) and their fallbacks live in
 ``test_page_interleave_gather_multi_gpu.py``; ``MulticastAllGather`` itself is
 checked against NCCL in

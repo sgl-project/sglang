@@ -824,6 +824,49 @@ def _run_qsa(rank, world, port):
         print("PASS: QSA hybrid pool over a page-interleave full pool")
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+class TestPageInterleaveNoHostSync(CustomTestCase):
+    def test_extend_and_write_without_host_sync(self):
+        from test_page_interleave_shard import _sync_debug_error
+
+        # Run rank 0 locally; keep communication out of the sync checks.
+        group = SimpleNamespace(
+            world_size=_GATHER_WORLD, rank_in_group=0, cpu_group=None, device="cuda"
+        )
+        with (
+            envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(False),
+            envs.SGLANG_DEBUG_MEMORY_POOL.override(False),
+            unittest.mock.patch(
+                "sglang.srt.mem_cache.page_interleave_pool.PyNcclCommunicator"
+            ),
+        ):
+            pool = _mtp_make_pool(0, group, "mla", start_layer=0, layer_num=1)
+
+        span = _GATHER_GRANULE
+        table = torch.cat(
+            [_fake_req_to_token([1, q], 2 * span, pool.device) for q in (2, 3)]
+        )
+        indices = torch.tensor([1, 0], device=pool.device)
+        # A single CUDA request index and a write spanning both owners.
+        loc = table[1, :span].long()
+        (kv,) = _mtp_canonical("mla", loc, tag=1, local_layer=0)
+        layer = SimpleNamespace(layer_id=0)
+        with _sync_debug_error("cuda"):
+            pool.begin_shard_extend(table, indices[:1], [0], [span])
+            pool.set_kv_buffer(layer, loc, kv, None)
+        _mtp_check_persisted(pool, "mla", loc, tag=1, rank=0)
+        _mtp_check_scratch(pool, "mla", loc, prefix_len=0, tag=1, local_layer=0)
+
+        # Both requests reuse group 1: send its local page once, then padding.
+        seq_lens = torch.tensor([span + 1, 2 * span], device="cpu")
+        with (
+            unittest.mock.patch.object(pool, "_prefetch_layer"),
+            _sync_debug_error("cuda"),
+        ):
+            pool.begin_shard_extend(table, indices, [span] * 2, seq_lens)
+        self.assertEqual(pool._send_pages.tolist(), [1, 0])
+
+
 @unittest.skipIf(
     torch.cuda.device_count() < 2, "page-interleave gather needs 2 CUDA devices"
 )
