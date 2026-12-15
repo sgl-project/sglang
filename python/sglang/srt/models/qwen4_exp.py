@@ -2812,22 +2812,213 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 )
             return True
 
+        ple_int8_weight_seen = set()
+        ple_int8_scale_seen = set()
+        ple_int8_completed = set()
+
+        ple_int8_pending_scales = {}
+
+        PLE_INT8_GROUP_SIZE = 32
+        PLE_DEQUANT_CHUNK_ROWS = 131072
+
+        def get_ple_shard_bounds(emb, shard_idx: int) -> tuple[int, int]:
+            shard_size = (
+                emb.org_vocab_size + ple_num_sync_shards - 1
+            ) // ple_num_sync_shards
+            shard_start = shard_idx * shard_size
+            return shard_start, min(shard_start + shard_size, emb.org_vocab_size)
+
+        def get_ple_tp_shard_range(
+            emb, shard_start: int, shard_end: int
+        ) -> tuple[int, int, int]:
+            # Use the same TP overlap for the weight and its per-row scales.
+            tp_start = emb.shard_indices.org_vocab_start_index
+            tp_end = emb.shard_indices.org_vocab_end_index
+
+            ov_start = max(shard_start, tp_start)
+            ov_end = min(shard_end, tp_end)
+
+            if ov_start >= ov_end:
+                return 0, 0, 0
+
+            local_start = ov_start - tp_start
+            src_start = ov_start - shard_start
+            n_rows = ov_end - ov_start
+            return local_start, src_start, n_rows
+
         def copy_ple_rows_to_tp_embedding(
             emb, loaded_weight: torch.Tensor, row_start: int, row_end: int
         ) -> None:
-            tp_start = emb.shard_indices.org_vocab_start_index
-            tp_end = emb.shard_indices.org_vocab_end_index
-            ov_start = max(row_start, tp_start)
-            ov_end = min(row_end, tp_end)
-            if ov_start < ov_end:
-                local_start = ov_start - tp_start
-                src_start = ov_start - row_start
-                n_rows = ov_end - ov_start
+            local_start, src_start, n_rows = get_ple_tp_shard_range(
+                emb, row_start, row_end
+            )
+            if n_rows:
                 emb.weight.data[local_start : local_start + n_rows].copy_(
                     loaded_weight[src_start : src_start + n_rows].to(
                         device=emb.weight.device, dtype=emb.weight.dtype
                     )
                 )
+
+        @torch.no_grad()
+        def dequantize_ple_int8_shard(
+            dst: torch.Tensor,
+            local_scale: torch.Tensor,
+        ) -> None:
+            n_rows, embedding_dim = dst.shape
+            group_size = PLE_INT8_GROUP_SIZE
+            num_groups = embedding_dim // group_size
+
+            if local_scale.shape != (n_rows, num_groups):
+                raise ValueError(
+                    f"Expected local PLE scale shape {(n_rows, num_groups)}, "
+                    f"got {tuple(local_scale.shape)}"
+                )
+            for start in range(0, n_rows, PLE_DEQUANT_CHUNK_ROWS):
+                end = min(start + PLE_DEQUANT_CHUNK_ROWS, n_rows)
+
+                weight_chunk = (
+                    dst[start:end].float().reshape(end - start, num_groups, group_size)
+                )
+
+                scale_chunk = (
+                    local_scale[start:end]
+                    .to(device=dst.device)
+                    .reshape(end - start, num_groups, 1)
+                )
+                weight_chunk.mul_(scale_chunk)
+
+                dst[start:end].copy_(
+                    weight_chunk.reshape(
+                        end - start,
+                        embedding_dim,
+                    ).to(dtype=dst.dtype)
+                )
+
+        def load_ple_int8_shard(
+            mod_prefix: str,
+            emb,
+            shard_idx: int,
+            tensor_type: str,
+            loaded_weight: torch.Tensor,
+        ) -> None:
+            key = (mod_prefix, shard_idx)
+
+            if emb.weight.dtype != torch.bfloat16:
+                raise ValueError(
+                    "INT8 PLE loading requires BF16 embedding storage, "
+                    f"got {emb.weight.dtype} for {mod_prefix}"
+                )
+
+            if not 0 <= shard_idx < ple_num_sync_shards:
+                raise ValueError(
+                    f"Invalid PLE shard index {shard_idx}, "
+                    f"expected [0, {ple_num_sync_shards})"
+                )
+
+            embedding_dim = emb.weight.shape[1]
+            group_size = PLE_INT8_GROUP_SIZE
+
+            if embedding_dim % group_size != 0:
+                raise ValueError(
+                    f"Invalid PLE embedding dimension {embedding_dim} "
+                    f"for group size {group_size}"
+                )
+
+            num_groups = embedding_dim // group_size
+
+            if tensor_type == "weight":
+                if key in ple_int8_weight_seen:
+                    raise ValueError(f"Duplicate INT8 PLE weight for {key}")
+                if loaded_weight.dtype != torch.int8:
+                    raise ValueError(
+                        f"Expected INT8 PLE weight for {key}, got {loaded_weight.dtype}"
+                    )
+
+                if loaded_weight.ndim != 2 or loaded_weight.shape[1] != embedding_dim:
+                    raise ValueError(
+                        f"Invalid PLE weight shape for {key}: "
+                        f"{tuple(loaded_weight.shape)}"
+                    )
+
+                num_rows = loaded_weight.shape[0]
+
+            elif tensor_type == "scale":
+                if key in ple_int8_scale_seen:
+                    raise ValueError(f"Duplicate INT8 PLE scale for {key}")
+                if loaded_weight.dtype != torch.float32:
+                    raise ValueError(
+                        f"Expected FP32 PLE scale for {key}, got {loaded_weight.dtype}"
+                    )
+
+                if loaded_weight.ndim == 3 and loaded_weight.shape[-1] == 1:
+                    loaded_weight = loaded_weight.squeeze(-1)
+                if loaded_weight.ndim != 2 or loaded_weight.shape[1] != num_groups:
+                    raise ValueError(
+                        f"Invalid PLE scale shape for {key}: "
+                        f"expected [N, {num_groups}], "
+                        f"got {tuple(loaded_weight.shape)}"
+                    )
+                num_rows = loaded_weight.shape[0]
+
+            else:
+                raise ValueError(f"Unsupported PLE tensor type: {tensor_type}")
+
+            shard_start, shard_end = get_ple_shard_bounds(emb, shard_idx)
+            expected_rows = max(0, shard_end - shard_start)
+            if num_rows != expected_rows:
+                raise ValueError(
+                    f"Unexpected PLE {tensor_type} row count for {key}: "
+                    f"expected {expected_rows}, got {num_rows}"
+                )
+            local_start, src_start, n_rows = get_ple_tp_shard_range(
+                emb, shard_start, shard_end
+            )
+
+            if tensor_type == "weight":
+                # BF16 represents all INT8 values exactly while waiting for scale.
+                copy_ple_rows_to_tp_embedding(
+                    emb, loaded_weight, shard_start, shard_end
+                )
+
+                ple_int8_weight_seen.add(key)
+                if key not in ple_int8_scale_seen:
+                    return
+            else:
+                ple_int8_scale_seen.add(key)
+                if key not in ple_int8_weight_seen:
+                    if n_rows:
+                        # Avoid retaining the checkpoint's entire backing storage.
+                        local_scale = loaded_weight[src_start : src_start + n_rows]
+                        ple_int8_pending_scales[key] = local_scale.detach().to(
+                            device="cpu", copy=True
+                        )
+                    return
+
+            if n_rows:
+                local_scale = (
+                    ple_int8_pending_scales.pop(key)
+                    if tensor_type == "weight"
+                    else loaded_weight[src_start : src_start + n_rows]
+                )
+                dequantize_ple_int8_shard(
+                    emb.weight[local_start : local_start + n_rows], local_scale
+                )
+
+            ple_int8_completed.add(key)
+            loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
+
+        ple_quant_description = getattr(
+            getattr(self, "quant_config", None), "quant_description", {}
+        )
+
+        def get_ple_quant_type(mod_prefix: str, shard_idx: int) -> str | None:
+            key = f"{mod_prefix}.ngram_embedding.shard_{shard_idx}.quant_type"
+            checkpoint_key = key.replace(
+                "model.layers.", "model.language_model.layers.", 1
+            )
+            return ple_quant_description.get(
+                checkpoint_key, ple_quant_description.get(key)
+            )
 
         # Print warning once per load_weights() call
         ple_warned_downcast = False
@@ -2837,17 +3028,45 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
             if ".ngram_embedding.shard_" not in name:
                 return False
+
             import re
 
-            match = re.search(r"\.ngram_embedding\.shard_(\d+)\.weight$", name)
+            match = re.search(
+                r"\.ngram_embedding\.shard_(\d+)\.(weight|scale)$",
+                name,
+            )
+
             if not match:
                 return False
+
             shard_idx = int(match.group(1))
+            tensor_type = match.group(2)
+
             mod_prefix = name[: name.index(".ngram_embedding.shard_")]
             ple_mod = ple_modules.get(mod_prefix)
+
             if ple_mod is None:
                 return False
+
             emb = ple_mod.ngram_embedding
+
+            ple_quant_type = get_ple_quant_type(mod_prefix, shard_idx)
+            if ple_quant_type == "INT8_SYM":
+                load_ple_int8_shard(
+                    mod_prefix=mod_prefix,
+                    emb=emb,
+                    shard_idx=shard_idx,
+                    tensor_type=tensor_type,
+                    loaded_weight=loaded_weight,
+                )
+                return True
+
+            if loaded_weight.dtype == torch.int8 or tensor_type == "scale":
+                raise ValueError(
+                    "Unsupported or missing PLE quantization description "
+                    f"for {name}: quant_type={ple_quant_type!r}"
+                )
+
             if (
                 loaded_weight.dtype == torch.float8_e4m3fn
                 and emb.weight.dtype != torch.float8_e4m3fn
@@ -2889,10 +3108,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         "downcasting is lossy",
                         loaded_weight.dtype,
                     )
-            shard_size = (
-                emb.org_vocab_size + ple_num_sync_shards - 1
-            ) // ple_num_sync_shards
-            shard_start = shard_idx * shard_size
+            shard_start, _ = get_ple_shard_bounds(emb, shard_idx)
             actual_rows = loaded_weight.shape[0]
             shard_end = shard_start + actual_rows
             copy_ple_rows_to_tp_embedding(emb, loaded_weight, shard_start, shard_end)
@@ -3086,6 +3302,42 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         )
                         continue
             loaded_params.add(name)
+
+        expected_int8_shards = {
+            (mod_prefix, shard_idx)
+            for mod_prefix in ple_modules
+            for shard_idx in range(ple_num_sync_shards)
+            if get_ple_quant_type(mod_prefix, shard_idx) == "INT8_SYM"
+        }
+
+        if expected_int8_shards:
+            missing_weights = expected_int8_shards - ple_int8_weight_seen
+            missing_scales = expected_int8_shards - ple_int8_scale_seen
+            incomplete_shards = expected_int8_shards - ple_int8_completed
+
+            if missing_weights or missing_scales or incomplete_shards:
+                raise RuntimeError(
+                    "Incomplete ModelSlim INT8 PLE checkpoint: "
+                    f"missing weights={len(missing_weights)}, "
+                    f"missing scales={len(missing_scales)}, "
+                    f"incomplete shards={len(incomplete_shards)}. "
+                    f"Missing weight examples: "
+                    f"{sorted(missing_weights)[:5]}. "
+                    f"Missing scale examples: "
+                    f"{sorted(missing_scales)[:5]}."
+                )
+
+            if ple_int8_pending_scales:
+                raise RuntimeError(
+                    "Unconsumed INT8 PLE scales after weight loading: "
+                    f"{list(ple_int8_pending_scales)[:5]}"
+                )
+            logger.info(
+                "Loaded %d ModelSlim INT8_SYM PLE shards and dequantized "
+                "local rows into BF16 (group_size=%d)",
+                len(ple_int8_completed),
+                PLE_INT8_GROUP_SIZE,
+            )
 
         loaded_params.update(loaded_buffers)
         loaded_params.update(loaded_shard_params)
