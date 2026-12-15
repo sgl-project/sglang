@@ -26,6 +26,7 @@ import zmq.asyncio
 
 import sglang.srt.disaggregation.encoder.server as server_module
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.encoder.receiver import RDMA_ENCODER_TRANSFER_BACKENDS
 from sglang.srt.disaggregation.encoder.server import (
     ENCODER_MAX_BATCH_SIZE,
     ENCODER_MAX_BATCH_SIZE_EXPLICIT,
@@ -1110,7 +1111,7 @@ async def _push_embedding_to_prefill(
     req_id = request["req_id"]
     backend = enc.transfer_backend
 
-    if backend == "mooncake":
+    if backend in RDMA_ENCODER_TRANSFER_BACKENDS:
         return
 
     if backend == "zmq_to_scheduler" and request.get("embedding_port") is None:
@@ -1156,7 +1157,7 @@ async def send_staged_embedding(
     *,
     release_without_count: bool,
 ) -> bool:
-    """Send one Mooncake embedding and retire its state on any failure."""
+    """Send one Mooncake or NIXL embedding and retire its state on any failure."""
     req_id = request["req_id"]
     try:
         sent = await enc.send(
@@ -1249,11 +1250,12 @@ async def execute_encode_pipeline(
     *,
     send_sockets: Optional[List[zmq.Socket]] = None,
 ) -> Optional[dict]:
-    """Run the shared HTTP/DP and Mooncake/ZMQ request lifecycle.
+    """Run the shared HTTP/DP and Mooncake/NIXL/ZMQ request lifecycle.
 
-    Every backend publishes preprocess metadata. Mooncake has early consumers
-    and keeps the result until follow-up /send calls complete. ZMQ has no early
-    consumer: it waits for encode, sends the embedding, releases it, then returns.
+    Every backend publishes preprocess metadata. Mooncake and NIXL have early
+    consumers and keep the result until follow-up /send calls complete. ZMQ has
+    no early consumer: it waits for encode, sends the embedding, releases it,
+    then returns.
     """
     if err := validate_encode_request(request):
         raise server_module.BadRequestError(err)
@@ -1267,7 +1269,7 @@ async def execute_encode_pipeline(
     modality_str = modality.name.lower()
     time_stats.modality = modality_str
     time_stats.set_metrics_collector(server_module.encoder_metrics_collector)
-    backend = enc.transfer_backend
+    rdma_transfer = enc.transfer_backend in RDMA_ENCODER_TRANSFER_BACKENDS
 
     if server_module.encoder_metrics_collector is not None:
         server_module.encoder_metrics_collector.inc_requests_received(
@@ -1312,7 +1314,7 @@ async def execute_encode_pipeline(
         await _release_failed_request(
             enc,
             req_id,
-            preserve_metadata=backend == "mooncake" and error_published,
+            preserve_metadata=rdma_transfer and error_published,
         )
         _record_pipeline_result(modality, "error")
         raise
@@ -1323,7 +1325,7 @@ async def execute_encode_pipeline(
         await _release_failed_request(
             enc,
             req_id,
-            preserve_metadata=backend == "mooncake" and error_published,
+            preserve_metadata=rdma_transfer and error_published,
         )
         _record_pipeline_result(modality, "error")
         raise
@@ -1332,7 +1334,7 @@ async def execute_encode_pipeline(
     if error_msg:
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
         error_published = await _publish_pipeline_error(req_id, error_msg)
-        if backend == "mooncake":
+        if rdma_transfer:
             await _release_failed_request(
                 enc,
                 req_id,
@@ -1362,7 +1364,7 @@ async def execute_encode_pipeline(
             req_id, nbytes, embedding_len, embedding_dim
         )
 
-        if backend == "mooncake":
+        if rdma_transfer:
             request.pop("mm_items", None)
             request.update(
                 embedding_size=nbytes,

@@ -216,10 +216,16 @@ def _validate_external_encoder_handoff(cfg: Any) -> None:
         )
     if cfg.pp_size != 1 or num_dp_ranks_of(cfg) != 1:
         raise ValueError("External encoder handoff requires PP=1 and one DP rank.")
-    if cfg.encoder_transfer_backend not in ("auto", "zmq_to_scheduler"):
+    if cfg.encoder_transfer_backend not in (
+        "auto",
+        "zmq_to_scheduler",
+        "mooncake",
+        "nixl",
+    ):
         raise ValueError(
             "External encoder handoff requires --encoder-transfer-backend "
-            f"zmq_to_scheduler, got {cfg.encoder_transfer_backend}."
+            "zmq_to_scheduler, mooncake or nixl, got "
+            f"{cfg.encoder_transfer_backend}."
         )
     if cfg.enable_adaptive_dispatch_to_encoder:
         raise ValueError(

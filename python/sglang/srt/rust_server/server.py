@@ -532,12 +532,16 @@ class RustServer:
         listen_addr = NetworkAddress(get_serving().host, listen_port).to_host_port_str()
 
         external_encoder = envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get()
-        if external_encoder and (
-            get_disagg().encoder_transfer_backend != "zmq_to_scheduler"
+        # The backends for which each scheduler rank runs a receiver.
+        if external_encoder and get_disagg().encoder_transfer_backend not in (
+            "zmq_to_scheduler",
+            "mooncake",
+            "nixl",
         ):
             raise RuntimeError(
                 "External encoder handoff requires --encoder-transfer-backend "
-                f"zmq_to_scheduler, got {get_disagg().encoder_transfer_backend}."
+                "zmq_to_scheduler, mooncake or nixl, got "
+                f"{get_disagg().encoder_transfer_backend}."
             )
         # The router's encoder owns the media, so this worker starts no pipeline.
         rust_mm = scheduler.model_config.is_multimodal and not external_encoder
