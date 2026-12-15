@@ -47,6 +47,7 @@ def _serving(
         served_model_name="dummy",
         server_args=args,
         tokenizer=tokenizer,
+        mm_processor=None,
         model_config=SimpleNamespace(
             is_multimodal=is_multimodal,
             vocab_size=len(tokenizer),

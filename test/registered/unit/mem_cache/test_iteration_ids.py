@@ -44,9 +44,9 @@ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import TokenSpan
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -59,6 +59,7 @@ from sglang.test.unified_allocator_fixtures import (
     FakeKVCache,
     FakeUnifiedSWAKVPool,
     arena_of,
+    draft_part,
     stand_in_views,
 )
 
@@ -95,8 +96,10 @@ class TestIterationIds(CustomTestCase):
             head_dim=4,
             store_dtype=torch.bfloat16,
             grow_direction="down",
-            draft_region=DenseDraftRegion(
-                lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+            draft_part=draft_part(
+                MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+                )
             ),
         )
         swa_spec = MHASubPoolSpec(
@@ -115,9 +118,7 @@ class TestIterationIds(CustomTestCase):
             device=_DEV,
             enable_memory_saver=False,
             page_size=_PS,
-            fused_draft=FusedDraftPlacement.from_counts(
-                counts={"full": [1]}, regions={"full": full_spec.draft_region}
-            ),
+            fused_draft=FusedDraftPlacement.from_parts({"full": full_spec.draft_part}),
         )
         kvcache = FakeUnifiedSWAKVPool(pool)
         self.allocator = ChainAllocator(

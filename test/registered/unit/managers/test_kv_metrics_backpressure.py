@@ -25,7 +25,7 @@ class TestKvMetricsBackpressure(unittest.TestCase):
                 kv_events_config=None,
                 tree_cache=None,
                 send_metrics_from_scheduler=self.sender,
-                max_running_requests=16,
+                get_max_running_requests=lambda: 16,
                 max_total_num_tokens=1024,
                 get_stats=lambda: SimpleNamespace(
                     num_running_reqs=SimpleNamespace(total=2),

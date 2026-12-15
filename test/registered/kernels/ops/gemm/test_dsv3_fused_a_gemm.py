@@ -84,7 +84,10 @@ def _fp8_case(m, n, k, scale_format):
         )
         padded[:, : k // 128] = exponents.repeat_interleave(128, dim=0)[:n]
         packed = padded.view(torch.int32)
-        stored = packed.T.contiguous().T
+        # Maintain the production column stride even for K <= 512 (one column).
+        stored = torch.empty_strided(
+            packed.shape, (1, n), device=packed.device, dtype=packed.dtype
+        ).copy_(packed)
     effective_w = w.double() * scales.double().repeat_interleave(128, dim=0)[
         :n
     ].repeat_interleave(128, dim=1)
@@ -216,7 +219,12 @@ def fp8_projection(cuda_device, monkeypatch):
 
     # Backend selection is unrelated to the stored-layout dispatch contract.
     monkeypatch.setattr(fp8, "dispatch_w8a8_block_fp8_linear", lambda **kw: None)
-    # No server runtime context is published in a unit test.
+    # Simulate a worker with a published execution config.
+    monkeypatch.setattr(
+        runtime_context.RuntimeContext,
+        "is_config_namespace_published",
+        lambda self, name: name == "exec",
+    )
     monkeypatch.setattr(
         runtime_context,
         "get_exec",
@@ -230,7 +238,9 @@ def fp8_projection(cuda_device, monkeypatch):
         lambda: fp8_utils.Fp8GemmRunnerBackend.AUTO,
     )
     monkeypatch.setattr(dispatch, "_DEVICE_SM", 103)
-    monkeypatch.setattr(dispatch, "_FP8_SMALL_M_SHAPES", frozenset({(144, 640)}))
+    monkeypatch.setattr(
+        dispatch, "_FP8_SMALL_M_SHAPES", dispatch._FP8_SMALL_M_SHAPES | {(144, 640)}
+    )
     method = fp8.Fp8LinearMethod(
         fp8.Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
     )
@@ -259,6 +269,7 @@ def _fp8_projection_reference(layer, x):
     [
         "eligible",
         "unlisted_shape",
+        "unpublished",
         "sm90",
         "sm100",
         "sm107",
@@ -266,6 +277,9 @@ def _fp8_projection_reference(layer, x):
         "deterministic",
         "block32",
         "bad_scales",
+        "broadcast_scales",
+        "unaligned_weight",
+        "batch_invariant",
         "explicit_backend",
         "kill_switch",
     ],
@@ -281,6 +295,12 @@ def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
     block_size = [128, 128]
     if case == "unlisted_shape":
         monkeypatch.setattr(dispatch, "_FP8_SMALL_M_SHAPES", frozenset())
+    elif case == "unpublished":
+        monkeypatch.setattr(
+            runtime_context.RuntimeContext,
+            "is_config_namespace_published",
+            lambda self, name: False,
+        )
     elif case in ("sm90", "sm100", "sm107", "sm120"):
         monkeypatch.setattr(dispatch, "_DEVICE_SM", int(case[2:]))
     elif case == "deterministic":
@@ -297,6 +317,22 @@ def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
         fp8_projection.weight_scale_inv = torch.nn.Parameter(
             torch.ones((2, 4), device="cuda"), requires_grad=False
         )
+    elif case == "broadcast_scales":
+        scale = fp8_projection.weight_scale_inv
+        fp8_projection.weight_scale_inv = torch.nn.Parameter(
+            scale[:1].expand_as(scale), requires_grad=False
+        )
+    elif case == "unaligned_weight":
+        w = fp8_projection.weight
+        fp8_projection.weight = torch.nn.Parameter(
+            w.new_empty(w.numel() + 1)[1:].view_as(w), requires_grad=False
+        )
+    elif case == "batch_invariant":
+        from sglang.srt import batch_invariant_ops
+
+        monkeypatch.setattr(
+            batch_invariant_ops, "is_batch_invariant_mode_enabled", lambda: True
+        )
     elif case == "explicit_backend":
         monkeypatch.setattr(
             fp8_utils,
@@ -310,7 +346,34 @@ def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
     assert eligible == (case in ("eligible", "sm100", "sm107"))
 
 
-@pytest.mark.parametrize("case", ["too_many_rows", "strided", "fp16"])
+@pytest.mark.usefixtures("cuda_sm10x")
+@pytest.mark.parametrize("scale_format", ["fp32", "ue8m0"])
+@pytest.mark.parametrize(
+    "n,k",
+    [(2048, 4096), (1024, 2048), (2048, 512), (4608, 2048), (512, 2048), (2048, 256)],
+)
+def test_fp8_small_m_qwen(fp8_projection, monkeypatch, n, k, scale_format):
+    from sglang.kernels.ops.gemm import fused_a_gemm as dispatch
+
+    layer = fp8_projection
+    x, w, scales, effective_w = _fp8_case(16, n, k, scale_format)
+    layer.weight = torch.nn.Parameter(w, requires_grad=False)
+    layer.weight_scale_inv = torch.nn.Parameter(scales, requires_grad=False)
+    for sm in (100, 107, 103):
+        monkeypatch.setattr(dispatch, "_DEVICE_SM", sm)
+        assert dispatch.fp8_small_m_eligible(layer, [128, 128]) == (sm == 103)
+
+    method = layer.quant_method
+    method.process_weights_after_loading_block_quant(layer)
+    assert layer.small_m_w8a16
+    ref = (x.double() @ effective_w.T).bfloat16()
+    for m in (1, 2, 4, 8, 9, 16):
+        torch.testing.assert_close(
+            method.apply(layer, x[:m]), ref[:m], rtol=1e-2, atol=1e-3
+        )
+
+
+@pytest.mark.parametrize("case", ["too_many_rows", "strided", "unaligned", "fp16"])
 def test_fp8_small_m_linear_declines(fp8_projection, case):
     from sglang.kernels.ops.gemm.fused_a_gemm import fp8_small_m_linear
 
@@ -321,6 +384,8 @@ def test_fp8_small_m_linear_declines(fp8_projection, case):
     )
     if case == "strided":
         x = x.T.contiguous().T
+    elif case == "unaligned":
+        x = x.new_empty(x.numel() + 1)[1:].view_as(x)
     assert fp8_small_m_linear(fp8_projection, x) is None
 
 
@@ -336,11 +401,14 @@ def test_fp8_small_m_apply_after_weight_loading(fp8_projection):
         rtol=1e-2,
         atol=1e-3,
     )
-    # The kernel has no bias epilogue, so a call with a bias keeps the W8A8 path.
+    # Bias, pre-quantized activations and larger batches keep the W8A8 path.
     w8a8_out = object()
     method.w8a8_block_fp8_linear = lambda **kw: w8a8_out
     bias = torch.ones(144, device="cuda")
     assert method.apply(fp8_projection, x, bias=bias) is w8a8_out
+    assert method.apply(fp8_projection, x.new_zeros(17, 640)) is w8a8_out
+    quantized = (x.to(torch.float8_e4m3fn), torch.ones((3, 5), device="cuda"))
+    assert method.apply(fp8_projection, quantized) is w8a8_out
 
 
 @pytest.mark.usefixtures("cuda_sm10x")
