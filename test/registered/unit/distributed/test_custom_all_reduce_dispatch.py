@@ -320,19 +320,42 @@ class TestCommunicatorApi(CustomTestCase):
 
     @staticmethod
     def comm(config=None, built=True):
-        comm = object.__new__(car_v2.CustomAllReduceV2)
-        comm._eager_plan_cache = {}
-        comm.config = config if config is not None else _sm103(16)
-        comm.disabled = False
-        comm.world_size = 16
-        comm.max_size = 32 * MB
-        comm.rank = 0
-        comm.forced_algo = None
-        comm._in_capture = False
-        comm._supports_graph_inputs = False
-        comm._lease = object()
-        comm._lamport = MagicMock() if built else None
-        comm._inbox = comm._hier = comm._ring = comm._hier_ring = None
+        """A 16-rank SM103 communicator built by its constructor on CPU, with the
+        process group, the symmetric workspace and the lamport_two_shot buffer
+        stubbed; ``config`` then swaps the table, ``built=False`` drops the buffer."""
+
+        def all_gather_object(out, obj, group):
+            out[:] = [obj] * len(out)
+
+        plane = MagicMock()
+        plane.plan = lamport.LamportTwoShotAllReduce.plan
+        with (
+            patch.object(car_v2, "can_use_custom_all_reduce_v2", return_value=True),
+            patch.object(car_v2.dist, "get_rank", return_value=0),
+            patch.object(car_v2.dist, "get_world_size", return_value=16),
+            patch.object(car_v2, "get_all_reduce_config", return_value=_sm103(16)),
+            patch.object(car_v2, "in_the_same_node_as", return_value=[True] * 16),
+            patch.object(car_v2, "is_gfx1250_supported", return_value=False),
+            patch.object(car_v2, "register_v2_push_slot_bytes"),
+            patch.object(car_v2, "request_symm_workspace", return_value=MagicMock()),
+            patch.object(car_v2, "LamportTwoShotAllReduce", plane),
+            patch.object(
+                car_v2, "build_lamport_two_shot", return_value=(132, None)
+            ) as build,
+            patch.object(car_v2.dist, "all_gather_object", all_gather_object),
+            patch.object(car_v2, "IPCManager"),
+            patch.object(car_v2, "VmmGraphInputManager"),
+        ):
+            comm = car_v2.CustomAllReduceV2(
+                group=None, device=torch.device("cpu"), max_size=32 * MB
+            )
+        assert not comm.disabled and build.call_count == 1
+        assert comm._lamport is plane.return_value
+        assert comm.config.eager.lamport_two_shot == LAMPORT
+        if config is not None:
+            comm.config = config
+        if not built:
+            comm._lamport = None
         return comm
 
     def test_uses_lamport_two_shot_bounds(self):
@@ -441,13 +464,14 @@ class TestCommunicatorApi(CustomTestCase):
             comm = self.comm()
             comm.rank = rank
             comm.group = comm.device = None
+            planned = comm.config
             results = [(132, None)] * 16
             results[7] = (0, "RuntimeError: nvcc failed")
             with patch.object(car_v2.logger, "info") as info:
                 result, plane, _ = self.init_lamport(comm, results=results)
             self.assertIsNone(result)
             self.assertEqual(plane.call_count, 0)
-            self.assertEqual(comm.config, lamport.clear_lamport_ranges(_sm103(16)))
+            self.assertEqual(comm.config, lamport.clear_lamport_ranges(planned))
             self.assertFalse(comm.disabled)
             self.assertEqual(info.call_count, int(rank == 0))
             if rank == 0:
