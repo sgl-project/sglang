@@ -9,25 +9,39 @@ import logging
 from typing import Any, Optional, Sequence
 
 import msgspec
+import torch
 
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import (
+    KV_PART,
+    IndexKeyGeometry,
     KVLayerDecl,
+    MLAGeometry,
+    RequestLifetime,
     StateLifetime,
     WindowLifetime,
 )
+from sglang.srt.mem_cache.kv.layout.composite import (
+    CompositeSubPoolSpec,
+    UnitPartGeometry,
+)
+from sglang.srt.mem_cache.kv.layout.index_key import IndexKeyView
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
-from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec, MLAView
+from sglang.srt.mem_cache.kv.layout.mla import (
+    LayerMajorMLAView,
+    MLASubPoolSpec,
+    MLAView,
+)
 from sglang.srt.mem_cache.kv.layout.state import NGramView, ShortConvView, StateView
 from sglang.srt.mem_cache.kv.memory.arena import GB, KVArena, plan_bands
-from sglang.srt.mem_cache.kv.memory.fixed import FixedMemory
 from sglang.srt.mem_cache.kv.plan import (
     KVStoragePlan,
+    PlannedPart,
     PlannedSubPool,
     plan_kv_storage,
 )
-from sglang.srt.mem_cache.kv.requests import RequestTable, StateTracking
+from sglang.srt.mem_cache.kv.requests import RequestTable, RowUnits, StateTracking
 from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
 from sglang.srt.mem_cache.kv.sizing import (
     KVSizingInputs,
@@ -62,13 +76,11 @@ class UnifiedBuildContext(msgspec.Struct, frozen=True, kw_only=True):
     head_dim: Optional[int] = None
     # The request table (every plan) and the state storage (a plan with state).
     max_num_reqs: int = 0
-    model_context_len: int = 0
-    extra_max_context_len: int = 0
     state_cache_params: Optional[Any] = None
     enable_mamba_extra_buffer: bool = False
     enable_mamba_extra_buffer_lazy: bool = False
     speculative_num_draft_tokens: Optional[int] = None
-    disable_overlap_schedule: bool = True
+    launches_before_result: bool = False
     decode_pre_alloc_size: int = 0
     # Logged only: the state share governs the total budget, not the split.
     mamba_full_memory_ratio: Optional[float] = None
@@ -93,7 +105,7 @@ def _build_request_table(
         size=sized.max_running_requests,
         reserved_rows=sized.request_rows,
         pre_alloc_size=ctx.decode_pre_alloc_size,
-        max_context_len=ctx.model_context_len + ctx.extra_max_context_len,
+        row_width=sized.req_to_token_row_width,
         state_sub_pool=None if state is None else state.name,
         tracking=(
             None
@@ -110,51 +122,52 @@ def _build_request_table(
     )
 
 
+def _request_parts_of(
+    plan: KVStoragePlan, arena: KVArena, owner: str
+) -> dict[str, torch.Tensor]:
+    """The request sub-pools' views of the parts sub-pool ``owner`` declared,
+    by their names within ``owner``."""
+    prefix = f"{owner}."
+    return {
+        name.removeprefix(prefix): view
+        for sub_pool in plan.requests()
+        for name, view in sub_pool.spec.part_views(arena).items()
+        if name.startswith(prefix)
+    }
+
+
 def _build_state_storage(
     plan: KVStoragePlan,
     arena: KVArena,
     ctx: UnifiedBuildContext,
-    scratch: FixedMemory,
-    request_memory: FixedMemory,
 ) -> StateStorage:
     """The state sub-pool's storage, without its slots: those come from the
-    chain allocator's state band (`_wire_mamba_slot_allocator`)."""
+    chain allocator's state band (`_wire_mamba_slot_allocator`). Its verify
+    scratch is request parts, addressed by request unit."""
     state = plan.of_lifetime(StateLifetime)
     layer_ids = list(state.layer_ids)
+    request_parts = _request_parts_of(plan, arena, state.name)
+    windows = [
+        request_parts.get(f"intermediate_conv_window.{i}")
+        for i in range(len(state.spec.conv_state_shapes))
+    ]
+    speculative = windows[0] is not None
     pool = StateView(
         arena=arena,
         spec=state.spec,
         mamba_layer_ids=layer_ids,
         enable_memory_saver=ctx.enable_memory_saver,
-        request_parts={
-            name.removeprefix(f"{state.name}."): tensor
-            for name, tensor in request_memory.tensors.items()
-            if name.startswith(f"{state.name}.")
-        },
-        intermediate_ssm=scratch.tensors.get(f"{state.name}.intermediate_ssm"),
-        intermediate_conv_window=(
-            [
-                scratch.tensors[f"{state.name}.intermediate_conv_window.{i}"]
-                for i in range(len(state.spec.conv_state_shapes))
-            ]
-            if ctx.speculative_num_draft_tokens is not None and layer_ids
-            else None
-        ),
+        request_parts=request_parts,
+        intermediate_ssm=request_parts.get("intermediate_ssm"),
+        intermediate_conv_window=windows if speculative else None,
     )
-    part_scratch = {
-        name.removeprefix(f"{state.name}."): tensor
-        for name, tensor in scratch.tensors.items()
-        if name.startswith(f"{state.name}.")
-    }
     return StateStorage(
         sub_pool=state.name,
         pool=pool,
         slots=None,
         layer_map={layer_id: i for i, layer_id in enumerate(layer_ids)},
-        short_conv_pool=ShortConvView(
-            state.spec.extra_parts, pool.extra_views, part_scratch
-        ),
-        ngram_pool=NGramView(state.spec.extra_parts, pool.extra_views, part_scratch),
+        short_conv_pool=ShortConvView(state.spec.extra_parts, pool.extra_views, {}),
+        ngram_pool=NGramView(state.spec.extra_parts, pool.extra_views, {}),
     )
 
 
@@ -164,7 +177,11 @@ def _build_token_view(
     plan: KVStoragePlan,
     ctx: UnifiedBuildContext,
 ):
-    """A token sub-pool's view in its layout."""
+    """A token sub-pool's view in its layout; a composite's other parts are
+    bound by `_bind_unit_parts`."""
+    if isinstance(sub_pool.spec, CompositeSubPoolSpec):
+        kv = sub_pool.part(KV_PART)
+        return _unit_view(kv, sub_pool, arena, plan)
     if isinstance(sub_pool.spec, MLASubPoolSpec):
         # Addressed by the 0..N-1 index of its layers, so start_layer stays 0.
         return MLAView(
@@ -184,6 +201,51 @@ def _build_token_view(
     )
 
 
+def _unit_view(
+    part: PlannedPart, sub_pool: PlannedSubPool, arena: KVArena, plan: KVStoragePlan
+):
+    """The view a composite sub-pool's part is read through."""
+    geometry = part.geometry
+    if isinstance(geometry, UnitPartGeometry):
+        return geometry.unit_view(
+            arena=arena, spec=sub_pool.spec, part=part, page_size=plan.page_size
+        )
+    if isinstance(geometry, MLAGeometry) and geometry.layer_major:
+        return LayerMajorMLAView(
+            arena=arena,
+            spec=sub_pool.spec,
+            geometry=geometry,
+            page_size=plan.page_size,
+            model_layer_ids=part.layer_ids,
+        )
+    if isinstance(geometry, IndexKeyGeometry):
+        return IndexKeyView(
+            arena=arena,
+            spec=sub_pool.spec,
+            geometry=geometry,
+            page_size=plan.page_size,
+            model_layer_ids=part.layer_ids,
+        )
+    raise NotImplementedError(
+        f"sub-pool {sub_pool.name!r}: no view reads {type(geometry).__name__} "
+        "from a composite unit"
+    )
+
+
+def _bind_unit_parts(router, plan: KVStoragePlan, arena: KVArena) -> None:
+    """Routes each composite sub-pool's non-KV parts by part name."""
+    for sub_pool in plan.sub_pools:
+        for part in sub_pool.parts:
+            if part.name == KV_PART:
+                continue
+            router.bind_part(
+                sub_pool=sub_pool.name,
+                part=part.name,
+                view=_unit_view(part, sub_pool, arena, plan),
+                indices={layer_id: i for i, layer_id in enumerate(part.layer_ids)},
+            )
+
+
 def build_kv_storage(
     plan: KVStoragePlan,
     sized: SizedKVStorage,
@@ -198,9 +260,11 @@ def build_kv_storage(
     window = plan.primary_window()
     state = plan.of_lifetime(StateLifetime)
     for s in plan.sub_pools:
-        expected = None if plan.fused_draft is None else plan.fused_draft.region(s.name)
-        assert s.spec.draft_region is expected, (
-            f"sub-pool {s.name!r}: draft_region {s.spec.draft_region} does not "
+        expected = (
+            None if plan.fused_draft is None else plan.fused_draft.parts.get(s.name)
+        )
+        assert s.spec.draft_part is expected, (
+            f"sub-pool {s.name!r}: draft_part {s.spec.draft_part} does not "
             f"match the fused draft placement's {expected}"
         )
     arena = KVArena(
@@ -211,28 +275,11 @@ def build_kv_storage(
         enable_memory_saver=ctx.enable_memory_saver,
         backed_after_capture=ctx.post_capture_active,
     )
-    scratch = FixedMemory(
-        [d.part for d in plan.scratch],
-        rows=sized.scratch_rows,
-        device=ctx.device,
-        enable_memory_saver=ctx.enable_memory_saver,
-    )
-    request_memory = FixedMemory(
-        [d.part for d in plan.request_parts],
-        rows=sized.request_rows,
-        device=ctx.device,
-        enable_memory_saver=ctx.enable_memory_saver,
-    )
-    for sub_pool in plan.sub_pools:
-        parts = [d.part for d in plan.derived_parts if d.sub_pool == sub_pool.name]
-        if parts:
-            arena.page_parts[sub_pool.name] = FixedMemory(
-                parts,
-                rows=arena.extent_entries(sub_pool.name) // sub_pool.unit,
-                device=ctx.device,
-                enable_memory_saver=ctx.enable_memory_saver,
-            )
-    token_sub_pools = [s for s in plan.owner_first() if s is not state]
+    token_sub_pools = [
+        s
+        for s in plan.owner_first()
+        if s is not state and not isinstance(s.lifetime, RequestLifetime)
+    ]
     views = {s.name: _build_token_view(s, arena, plan, ctx) for s in token_sub_pools}
     # Without a window, capacity uses the configured cap;
     # window chains use the owner's current arena slots.
@@ -268,10 +315,11 @@ def build_kv_storage(
             if isinstance(s.lifetime, WindowLifetime)
         },
     )
+    _bind_unit_parts(token_to_kv_pool.layer_router, plan, arena)
     req_to_token_pool = _build_request_table(plan, ctx, sized)
     state_storage = None
     if state is not None:
-        state_storage = _build_state_storage(plan, arena, ctx, scratch, request_memory)
+        state_storage = _build_state_storage(plan, arena, ctx)
         views[state.name] = state_storage.pool
     legacy_capacities = {}
     if window is not None and state is not None:
@@ -288,6 +336,7 @@ def build_kv_storage(
             windows=tuple(
                 s.name for s in plan.sub_pools if isinstance(s.lifetime, WindowLifetime)
             ),
+            requests=tuple(s.name for s in plan.requests()),
         ),
         kvcache=token_to_kv_pool,
         views=views,
@@ -297,6 +346,7 @@ def build_kv_storage(
         forward_stream=ctx.forward_stream,
         lazy_compaction=ctx.lazy_compaction,
         full_cap_tokens=sized.full_cap_tokens,
+        request_rows=sized.request_rows,
         **legacy_capacities,
     )
     if window is None:
@@ -311,13 +361,19 @@ def build_kv_storage(
         _wire_mamba_slot_allocator(
             mamba_end=allocator.mamba_allocator,
             take=allocator.alloc_state_slots,
-            capacity=allocator.state_slots_available,
+            fits=allocator.state_slots_fit,
+            estimate=allocator.estimated_state_slots_available,
             state=state_storage,
             device=ctx.device,
         )
         allocator.state = state_storage
     allocator.plan = plan
-    allocator.request_memory = request_memory
+    if plan.requests():
+        req_to_token_pool.bind_row_units(
+            RowUnits(
+                bind=allocator.alloc_request_rows, free=allocator.free_request_rows
+            )
+        )
     allocator.storage = KVStorage(
         plan=plan,
         sized=sized,
@@ -325,8 +381,6 @@ def build_kv_storage(
         allocator=allocator,
         start_layer=ctx.start_layer,
         requests=req_to_token_pool,
-        scratch=scratch,
-        request_memory=request_memory,
     )
     _log_banner(
         "UNIFIED MEMORY POOL ENABLED -- sub-pools %s"
@@ -377,11 +431,10 @@ def build_unified_pools(
         or StateSlotStrategy(
             radix_cache=sizing.radix_cache,
             extra_buffer=ctx.enable_mamba_extra_buffer,
-            overlap=not ctx.disable_overlap_schedule,
+            overlap=ctx.launches_before_result,
             lazy=ctx.enable_mamba_extra_buffer_lazy,
         ),
         pre_alloc_rows=ctx.decode_pre_alloc_size,
-        extra_context_len=ctx.extra_max_context_len,
     )
     sized = size_plan(plan, sizing)
     return build_kv_storage(plan, sized, ctx)
