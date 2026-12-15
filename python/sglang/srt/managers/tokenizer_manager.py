@@ -679,6 +679,12 @@ def _requested_token_ids(obj: GenerateReqInput) -> Optional[list]:
     return obj.token_ids_logprob_rows
 
 
+def has_health_check_rid(rid: Union[str, List[str], None]) -> bool:
+    if isinstance(rid, list):
+        return any(is_health_check_request(one) for one in rid)
+    return is_health_check_request(rid)
+
+
 class HealthCheckRids:
     """Probe rids minted for ``/health_generate`` and not yet admitted: the only
     rids a request may carry with the reserved prefix.
@@ -1324,8 +1330,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
-        # Before any state is created for the request.
-        self._health_check_rids.admit(obj.rid)
+        if has_health_check_rid(obj.rid):
+            # Before any state is created for the request.
+            self._health_check_rids.admit(obj.rid)
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
