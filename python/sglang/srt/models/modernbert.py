@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-from typing import Iterable, Optional, Tuple
+import itertools
+from typing import Iterable, Optional, Sequence, Tuple
 
 import torch
 from torch import nn
@@ -175,6 +176,44 @@ class ModernBertSelfAttention(nn.Module):
         )
         self.dropout = nn.Dropout(config.attention_dropout)
 
+    @staticmethod
+    def _can_use_varlen_attention(q: torch.Tensor, seq_lens: Sequence[int]) -> bool:
+        # The flash kernel behind varlen_attn runs on NVIDIA GPUs in half
+        # precision only, and the lengths must cover every packed token.
+        return (
+            q.is_cuda
+            and torch.version.hip is None
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and sum(seq_lens) == q.shape[0]
+        )
+
+    def _forward_local_attention_varlen(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        seq_lens: Sequence[int],
+    ) -> torch.Tensor:
+        """Attend within every packed sequence in one kernel call."""
+        from torch.nn.attention.varlen import varlen_attn
+
+        offsets = torch.tensor(
+            list(itertools.accumulate(seq_lens, initial=0)), dtype=torch.int32
+        ).to(q.device, non_blocking=True)
+        max_len = max(seq_lens)
+        output = varlen_attn(
+            q,
+            k,
+            v,
+            offsets,
+            offsets,
+            max_len,
+            max_len,
+            scale=self.scaling,
+            window_size=(self.local_attention_window, self.local_attention_window),
+        )
+        return output.reshape(-1, self.num_heads * self.head_dim)
+
     def _forward_local_attention(
         self,
         q: torch.Tensor,
@@ -195,6 +234,9 @@ class ModernBertSelfAttention(nn.Module):
             seq_lens = forward_batch.seq_lens_cpu.tolist()
         else:
             seq_lens = forward_batch.seq_lens.tolist()
+
+        if self._can_use_varlen_attention(q, seq_lens):
+            return self._forward_local_attention_varlen(q, k, v, seq_lens)
 
         start = 0
         for seq_len in seq_lens:
