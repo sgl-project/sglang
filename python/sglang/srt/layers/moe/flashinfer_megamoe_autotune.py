@@ -34,8 +34,29 @@ logger = logging.getLogger(__name__)
 class _AutotuneContext:
     decode_num_tokens: int
     prefill_num_tokens: int
+    tuner: Any
+    # The managed store keeps knobs as FlashInfer protocol records, written as
+    # they are tuned; the JSON cache keeps them as namespaced records, saved
+    # when the context exits.
+    managed: bool
     records: dict
     dirty: bool = False
+
+    def lookup(self, key: str):
+        if self.managed:
+            return self.tuner.get_protocol_record(_CACHE_NAMESPACE, key)
+        return self.records.get(key)
+
+    def publish(self, key: str, knobs: dict) -> None:
+        if self.lookup(key) == knobs:
+            return
+        if self.managed:
+            self.tuner.publish_protocol_record(
+                _CACHE_NAMESPACE, key, knobs, persist=True
+            )
+        else:
+            self.records[key] = knobs
+            self.dirty = True
 
 
 _active_context: _AutotuneContext | None = None
@@ -47,6 +68,8 @@ _CACHE_NAMESPACE = "sglang_flashinfer_megamoe_knobs"
 def megamoe_autotune_context(
     decode_num_tokens: int,
     prefill_num_tokens: int,
+    *,
+    managed: bool,
 ):
     """Prepare profiles inside the engine's pre-capture FlashInfer autotune pass."""
     from flashinfer.autotuner import AutoTuner
@@ -57,7 +80,9 @@ def megamoe_autotune_context(
     context = _AutotuneContext(
         decode_num_tokens,
         prefill_num_tokens,
-        tuner.get_namespaced_records(_CACHE_NAMESPACE),
+        tuner,
+        managed,
+        {} if managed else tuner.get_namespaced_records(_CACHE_NAMESPACE),
     )
     _active_context = context
     try:
@@ -264,15 +289,13 @@ class MegaMoeTunedForward:
         # Rank zero decides whether every EP rank reuses or tunes this profile.
         # The context records also deduplicate layers with the same geometry.
         knobs = self._broadcast(
-            context.records.get(profile_key) if self.bootstrap.rank == 0 else None
+            context.lookup(profile_key) if self.bootstrap.rank == 0 else None
         )
         if not _valid_knobs(knobs):
             knobs = self._tune(profile_inputs, capacity)
             if self.bootstrap.rank == 0:
                 logger.info("MegaMoE tuned: capacity=%s, knobs=%s", capacity, knobs)
-        if context.records.get(profile_key) != knobs:
-            context.records[profile_key] = knobs
-            context.dirty = True
+        context.publish(profile_key, knobs)
         # Restore tuple-valued knobs after AutoTuner's JSON round trip, as
         # FlashInfer's native cache loader does.
         knobs = {

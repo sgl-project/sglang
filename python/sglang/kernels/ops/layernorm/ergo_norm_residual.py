@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+import torch
+import triton
+import triton.language as tl
+
+
+# x * rsqrt(mean(x^2) + eps) * weight matches F.rms_norm rounding order.
+@triton.jit
+def _ergo_norm_residual_norm_kernel(
+    ro, no, bp, rp, bw, bc, rc, nw, eps: tl.constexpr, H: tl.constexpr, B: tl.constexpr
+):
+    row, o = tl.program_id(0).to(tl.int64) * H, tl.arange(0, B)
+    m = o < H
+    br = tl.load(bp + row + o, mask=m, other=0.0).to(tl.float32)
+    bwv = tl.load(bw + o, mask=m, other=0.0)
+    bn = br * tl.rsqrt(tl.sum(br * br, axis=0) / H + eps) * bwv
+    bcv = tl.load(bc + o, mask=m, other=0.0)
+    rcv = tl.load(rc + o, mask=m, other=0.0)
+    res = bcv * bn + rcv * tl.load(rp + row + o, mask=m, other=0.0)
+    tl.store(ro + row + o, res, mask=m)
+    nwv = tl.load(nw + o, mask=m, other=0.0)
+    nxt = res * tl.rsqrt(tl.sum(res * res, axis=0) / H + eps) * nwv
+    tl.store(no + row + o, nxt, mask=m)
+
+
+def ergo_norm_residual_norm(branch, residual, bw, bc, rc, nw, *, eps: float):
+    if branch.shape != residual.shape or branch.dim() != 2:
+        raise ValueError(f"2D shape mismatch: {branch.shape}/{residual.shape}")
+    w = (bw, bc, rc, nw)
+    fp32 = (residual, *w)
+    if any(t.dtype != torch.float32 for t in fp32):
+        raise ValueError(f"residual/norm/coeff must be fp32: {[t.dtype for t in fp32]}")
+    nr, h = branch.shape
+    if any(t.shape != (h,) for t in w):
+        raise ValueError(f"norm weights/coefficients must be [{h}]")
+    r_out, n_in = torch.empty_like(residual), torch.empty_like(branch)
+    bh = triton.next_power_of_2(h)
+    nw_ = max(min(triton.next_power_of_2(triton.cdiv(h, 256)), 32), 4)
+    args = (r_out, n_in, branch.contiguous(), residual.contiguous(), *w)
+    _ergo_norm_residual_norm_kernel[(nr,)](*args, eps, h, bh, num_warps=nw_)
+    return r_out, n_in
