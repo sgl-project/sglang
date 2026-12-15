@@ -1,5 +1,6 @@
 import ctypes
 import ctypes.util
+import fcntl
 import functools
 import logging
 import math
@@ -8,6 +9,8 @@ import os
 import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from typing import Optional
 
 import torch
 
@@ -52,6 +55,136 @@ _MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", 14)
 _PROT_RW = mmap.PROT_READ | mmap.PROT_WRITE
 # Prefault chunks are THP-aligned so no huge page straddles two threads.
 _THP_SIZE = 2 * 1024 * 1024
+_MPOL_PREFERRED = 1
+_MPOL_BIND = 2
+# Free memory a NUMA bind must leave on the node beyond its low watermark.
+_NUMA_BIND_MARGIN = 4 << 30
+
+
+def _numa_node_avail_bytes(
+    node: int,
+    sysfs: str = "/sys/devices/system/node",
+    zoneinfo: str = "/proc/zoneinfo",
+) -> int:
+    """Free plus reclaimable file pages of `node`, minus its zones' low watermarks."""
+    meminfo = {}
+    with open(f"{sysfs}/node{node}/meminfo") as f:
+        for line in f:  # "Node 0 MemFree:   123456 kB"
+            parts = line.split()
+            if len(parts) >= 4:
+                meminfo[parts[2].rstrip(":")] = int(parts[3]) * 1024
+    low_pages, in_node = 0, False
+    with open(zoneinfo) as f:
+        for line in f:
+            if line.startswith("Node "):  # "Node 0, zone   Normal"
+                in_node = int(line.split(",")[0].split()[1]) == node
+            elif in_node:
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "low":
+                    low_pages += int(parts[1])
+    return (
+        meminfo["MemFree"]
+        + meminfo["Active(file)"]
+        + meminfo["Inactive(file)"]
+        - low_pages * mmap.PAGESIZE
+    )
+
+
+def _preferred_numa_node(libnuma) -> Optional[int]:
+    """The node of this thread's MPOL_PREFERRED policy (numa_bind_to_node sets it), else None."""
+    mode = ctypes.c_int()
+    mask = (ctypes.c_ulong * 16)()
+    if libnuma.get_mempolicy(
+        ctypes.byref(mode),
+        mask,
+        ctypes.c_ulong(len(mask) * 64),
+        None,
+        ctypes.c_ulong(0),
+    ):
+        return None
+    if mode.value & 0xFF != _MPOL_PREFERRED:
+        return None
+    for i, word in enumerate(mask):
+        if word:
+            return i * 64 + (word & -word).bit_length() - 1
+    return None
+
+
+@contextmanager
+def _numa_bound(base: int, nbytes: int):
+    """MPOL_BIND [base, base + nbytes) to this process's preferred NUMA node while it is populated.
+
+    MPOL_PREFERRED skips a node under its low watermark without reclaiming it, so a pool
+    populated there spills to the other socket instead of evicting the node's page cache.
+    A bind the node cannot hold would OOM-kill on that node, so then the pool stays
+    preferred and the expected spill is logged. Populates on one node run one at a time,
+    so each check sees the previous pool in place.
+    """
+    flag = envs.SGLANG_HICACHE_HOST_NUMA_BIND
+    if flag.is_set():
+        enabled = flag.get()
+    else:
+        from sglang.srt.utils import is_sm107
+
+        enabled = is_sm107()
+    node = libnuma = None
+    if enabled:
+        from sglang.srt.utils.numa_utils import get_libnuma
+
+        libnuma = get_libnuma()
+        if libnuma is not None and libnuma.numa_available() >= 0:
+            node = _preferred_numa_node(libnuma)
+    if node is None:
+        yield
+        return
+    try:
+        lock_fd = os.open(
+            f"/dev/shm/sglang_host_pool_numa{node}.lock", os.O_RDWR | os.O_CREAT, 0o600
+        )
+    except OSError:
+        lock_fd = None
+    try:
+        if lock_fd is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        avail = _numa_node_avail_bytes(node)
+        gib = 1 << 30
+        if avail < nbytes + _NUMA_BIND_MARGIN:
+            logger.warning(
+                "Host pool of %.2f GiB stays MPOL_PREFERRED on NUMA node %d: the node has "
+                "%.2f GiB free + file pages above its low watermark; up to %.2f GiB may land on other nodes.",
+                nbytes / gib,
+                node,
+                avail / gib,
+                (nbytes + _NUMA_BIND_MARGIN - avail) / gib,
+            )
+        else:
+            mask = (ctypes.c_ulong * (node // 64 + 1))()
+            mask[node // 64] = 1 << (node % 64)
+            libnuma.mbind.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.c_uint,
+            ]
+            if libnuma.mbind(base, nbytes, _MPOL_BIND, mask, len(mask) * 64 + 1, 0):
+                logger.warning(
+                    "mbind of a %.2f GiB host pool to NUMA node %d failed; it stays MPOL_PREFERRED.",
+                    nbytes / gib,
+                    node,
+                )
+            else:
+                logger.info(
+                    "Host pool of %.2f GiB bound to NUMA node %d (%.2f GiB free + file pages above its low watermark).",
+                    nbytes / gib,
+                    node,
+                    avail / gib,
+                )
+        yield
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
 
 
 @functools.cache
@@ -91,7 +224,8 @@ def _mmap_prefaulted(fileno: int, alloc_bytes: int, flags: int) -> mmap.mmap:
     """
     if _has_madv_populate_write():
         mm = mmap.mmap(fileno, alloc_bytes, flags=flags, prot=_PROT_RW)
-        mm.madvise(_MADV_POPULATE_WRITE)
+        with _numa_bound(ctypes.addressof(ctypes.c_char.from_buffer(mm)), alloc_bytes):
+            mm.madvise(_MADV_POPULATE_WRITE)
         return mm
     return mmap.mmap(fileno, alloc_bytes, flags=flags | _MAP_POPULATE, prot=_PROT_RW)
 
@@ -130,7 +264,10 @@ def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mma
         _libc.memset(base + off, 0, size)
 
     try:
-        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+        with (
+            _numa_bound(base, alloc_bytes),
+            ThreadPoolExecutor(max_workers=len(ranges)) as pool,
+        ):
             list(pool.map(_fault, ranges))
     except BaseException:
         mm.close()

@@ -928,6 +928,9 @@ class Envs:
     SGLANG_HUGEPAGE_SIZE = EnvStr("")
     # >0: prefault host pools with a private THP mapping using this many threads; 0 disables.
     SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS = EnvInt(0)
+    # MPOL_BIND each host pool to the process's MPOL_PREFERRED NUMA node while it is prefaulted,
+    # if the node can hold it (mmap_allocator._numa_bound). Unset: on on SM107, off elsewhere.
+    SGLANG_HICACHE_HOST_NUMA_BIND = EnvBool(False)
     SGLANG_TEST_HICACHE_BACKEND_RANDOM_DELAY = EnvFloat(None)
     SGLANG_TEST_HICACHE_BACKEND_RANDOM_FAILURE = EnvFloat(None)
 
