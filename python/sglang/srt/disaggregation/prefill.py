@@ -25,7 +25,7 @@ import time
 from functools import partial
 from http import HTTPStatus
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable, List, Mapping, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Mapping, NamedTuple, Optional
 
 import numpy as np
 import torch
@@ -1138,6 +1138,27 @@ class PrefillBootstrapQueue:
             self.kv_manager.register_buffer_to_engine()
 
 
+def _batch_extend_tokens(batch: Any) -> int:
+    extend_lens = getattr(batch, "extend_lens", None)
+    if extend_lens is not None:
+        return int(sum(extend_lens))
+    extend_num_tokens = getattr(batch, "extend_num_tokens", None)
+    if isinstance(extend_num_tokens, int) and not isinstance(extend_num_tokens, bool):
+        return extend_num_tokens
+    reqs = getattr(batch, "reqs", None)
+    if reqs:
+        return sum(int(getattr(r, "extend_input_len", 0) or 0) for r in reqs)
+    return 0
+
+
+def _is_eager_only_prefill_req(req: Any) -> bool:
+    return (
+        getattr(req, "multimodal_inputs", None) is not None
+        or bool(getattr(req, "input_embeds", None))
+        or getattr(req, "positional_embed_overrides", None) is not None
+    )
+
+
 class SchedulerDisaggregationPrefillMixin:
     """
     Mixin for Scheduler to handle disaggregation prefill
@@ -1519,6 +1540,27 @@ class SchedulerDisaggregationPrefillMixin:
             # bootstrap, transfer and cache workers reacquire the GIL.
             time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
 
+    def _should_drain_before_consecutive_prefill_launch(
+        self: Scheduler,
+        next_batch: ScheduleBatch,
+    ) -> bool:
+        if (
+            self.last_batch is None
+            or self.enable_continuous_input_polling
+            or not len(self.inflight_steps)
+        ):
+            return False
+        if envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get():
+            return True
+        min_tokens = envs.SGLANG_OPT_DISAGG_PREFILL_OVERLAP_MIN_TOKENS.get()
+        if min_tokens <= 0:
+            return False
+        oldest_batch = self.inflight_steps.oldest().batch
+        if _batch_extend_tokens(oldest_batch) < min_tokens:
+            return True
+        next_reqs = getattr(next_batch, "reqs", None) or ()
+        return any(_is_eager_only_prefill_req(req) for req in next_reqs)
+
     @torch.no_grad()
     def event_loop_overlap_disagg_prefill(self: Scheduler) -> None:
         """Run intake while pending copies finish, keeping at most two forwards.
@@ -1576,6 +1618,7 @@ class SchedulerDisaggregationPrefillMixin:
             ):
                 skip_batch_creation = False
 
+            drained_last_batch = False
             # Keep at most two batches in flight. On shutdown, launch nothing new
             # except the one selection whose MLP-sync gather carries this rank's
             # ShutdownReq to the other attention-DP ranks.
@@ -1607,6 +1650,10 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # Launch the current batch
                 if batch:
+                    if self._should_drain_before_consecutive_prefill_launch(batch):
+                        oldest = self.inflight_steps.popleft()
+                        self.process_batch_result(oldest.batch, oldest.result)
+                        drained_last_batch = True
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
                     _prefetch_last_send_indices(self, batch)
@@ -1621,46 +1668,47 @@ class SchedulerDisaggregationPrefillMixin:
                     self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
 
             if self.last_batch:
-                # L3 I/O (fenced on forward_stream) also makes the wait poll, so
-                # prefetch completions and write acks land during the forward.
-                pump_hicache = (
-                    poll_hicache_while_waiting
-                    and self.enable_hierarchical_cache
-                    and self.enable_hicache_storage
-                    and isinstance(self.tree_cache, UnifiedRadixCache)
-                )
-                # Poll until the oldest result is ready on all shard ranks while there
-                # is input to take, a transfer to retire or L3 I/O; otherwise block.
-                if (
-                    self.enable_continuous_input_polling
-                    or pump_hicache
-                    or (
-                        poll_transfers_while_waiting
-                        and self.disagg_prefill_transfer_queue
+                if not drained_last_batch:
+                    # L3 I/O (fenced on forward_stream) also makes the wait poll, so
+                    # prefetch completions and write acks land during the forward.
+                    pump_hicache = (
+                        poll_hicache_while_waiting
+                        and self.enable_hierarchical_cache
+                        and self.enable_hicache_storage
+                        and isinstance(self.tree_cache, UnifiedRadixCache)
                     )
-                ):
-                    oldest_batch_result = self.inflight_steps.oldest().result
+                    # Poll until the oldest result is ready on all shard ranks while there
+                    # is input to take, a transfer to retire or L3 I/O; otherwise block.
                     if (
-                        not self.gracefully_exit
-                        and not self.is_disagg_prefill_batch_result_ready(
-                            oldest_batch_result, batch_result_completion_status
+                        self.enable_continuous_input_polling
+                        or pump_hicache
+                        or (
+                            poll_transfers_while_waiting
+                            and self.disagg_prefill_transfer_queue
                         )
                     ):
-                        waiting_for_batch_result = True
-                        if poll_transfers_while_waiting:
-                            self.process_disagg_prefill_transfer_queue()
-                        if war_barrier_pending:
-                            self._apply_war_barrier()
-                            war_barrier_pending = False
-                        if pump_hicache:
-                            self._process_hicache_events(
-                                should_retry_storage_prefetch=False
+                        oldest_batch_result = self.inflight_steps.oldest().result
+                        if (
+                            not self.gracefully_exit
+                            and not self.is_disagg_prefill_batch_result_ready(
+                                oldest_batch_result, batch_result_completion_status
                             )
-                        self._yield_gil_if_needed()
-                        continue
-                # Process the oldest batch result.
-                oldest = self.inflight_steps.popleft()
-                self.process_batch_result(oldest.batch, oldest.result)
+                        ):
+                            waiting_for_batch_result = True
+                            if poll_transfers_while_waiting:
+                                self.process_disagg_prefill_transfer_queue()
+                            if war_barrier_pending:
+                                self._apply_war_barrier()
+                                war_barrier_pending = False
+                            if pump_hicache:
+                                self._process_hicache_events(
+                                    should_retry_storage_prefetch=False
+                                )
+                            self._yield_gil_if_needed()
+                            continue
+                    # Process the oldest batch result.
+                    oldest = self.inflight_steps.popleft()
+                    self.process_batch_result(oldest.batch, oldest.result)
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
