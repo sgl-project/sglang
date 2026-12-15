@@ -1948,6 +1948,22 @@ class Engine(EngineScoreMixin, EngineBase):
     # score() and async_score() are provided by EngineScoreMixin
 
 
+def _force_nccl_env(name: str, value: str, *, reason: str) -> None:
+    """Set an NCCL variable a server flag requires, warning when it replaces a value
+    the launcher set: NCCL reads only the final value."""
+    previous = os.environ.get(name)
+    if previous is not None and previous != value:
+        logger.warning(
+            "Overrode %s=%s with %s=%s, required by %s",
+            name,
+            previous,
+            name,
+            value,
+            reason,
+        )
+    os.environ[name] = value
+
+
 def _set_envs_and_config(server_args: ServerArgs):
     cfg = resolving_view(server_args)
     # Set global environments
@@ -1957,21 +1973,35 @@ def _set_envs_and_config(server_args: ServerArgs):
     if cfg.nnodes > 1 and is_mnnvl_fabric_device():
         os.environ.setdefault("NCCL_CUMEM_ENABLE", "1")
         os.environ.setdefault("NCCL_MNNVL_ENABLE", "1")
-    if "NCCL_CUMEM_ENABLE" not in os.environ or cfg.enable_symm_mem:
-        os.environ["NCCL_CUMEM_ENABLE"] = str(int(cfg.enable_symm_mem))
-    if (
-        "NCCL_NVLS_ENABLE" not in os.environ
-        or cfg.enable_nccl_nvls
-        or cfg.enable_symm_mem
-    ):
-        os.environ["NCCL_NVLS_ENABLE"] = str(
-            int(cfg.enable_nccl_nvls or cfg.enable_symm_mem)
-        )
-    if "NCCL_GRAPH_MIXING_SUPPORT" not in os.environ or cfg.enable_symm_mem:
+    if cfg.enable_symm_mem:
+        _force_nccl_env("NCCL_CUMEM_ENABLE", "1", reason="--enable-symm-mem")
+    else:
+        os.environ.setdefault("NCCL_CUMEM_ENABLE", "0")
+    if cfg.enable_nccl_nvls:
+        _force_nccl_env("NCCL_NVLS_ENABLE", "1", reason="--enable-nccl-nvls")
+    elif cfg.enable_symm_mem:
+        _force_nccl_env("NCCL_NVLS_ENABLE", "1", reason="--enable-symm-mem")
+    else:
+        os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+    if cfg.dcp_size > 1:
         # Note(wh): NCCL_GRAPH_MIXING_SUPPORT=0 can help improve performance for symmetric kernels.
         # details in https://github.com/NVIDIA/nccl-tests/issues/333#issuecomment-3103636985
-        if cfg.dcp_size > 1:
-            os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
+        if cfg.enable_symm_mem:
+            _force_nccl_env(
+                "NCCL_GRAPH_MIXING_SUPPORT",
+                "0",
+                reason="--enable-symm-mem with decode context parallelism",
+            )
+        else:
+            os.environ.setdefault("NCCL_GRAPH_MIXING_SUPPORT", "0")
+    # The per-node record of what NCCL reads, for comparing ranks and launchers.
+    logger.info(
+        "Using NCCL environment: %s",
+        " ".join(
+            f"{k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("NCCL_")
+        )
+        or "(none set)",
+    )
     os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
