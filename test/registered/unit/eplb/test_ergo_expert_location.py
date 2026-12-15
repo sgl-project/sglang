@@ -8,7 +8,7 @@ import contextlib
 import random
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -36,7 +36,6 @@ from sglang.srt.models.ergo import (
     ErgoForCausalLM,
     ErgoModel,
     ErgoMoEFeedForward,
-    ErgoNormScale,
 )
 from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
@@ -78,11 +77,40 @@ def _published(metadata):
         set_global_expert_location_metadata(previous, allow_overwrite=True)
 
 
+@contextlib.contextmanager
+def _moe_dependencies(ep_size, ep_rank, *, redundant=0, shared_tp=None):
+    parallel = types.SimpleNamespace(
+        moe_tp_size=1,
+        moe_ep_size=ep_size,
+        moe_ep_rank=ep_rank,
+        attn_tp_size=ep_size,
+        attn_tp_rank=ep_rank,
+        shared_experts_tp_size=shared_tp,
+        enable_dp_lm_head=False,
+    )
+    moe = types.SimpleNamespace(ep_num_redundant_experts=redundant)
+    with (
+        patch.object(ergo_mod, "get_parallel", return_value=parallel),
+        patch.object(ergo_mod, "get_exec", return_value=types.SimpleNamespace(moe=moe)),
+        patch.object(ergo_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend.NONE),
+        patch.object(ergo_mod, "use_ergo_mega_moe", return_value=False),
+        patch.object(
+            ergo_mod, "get_moe_runner_backend", return_value=MoeRunnerBackend.DEEP_GEMM
+        ),
+        patch.object(ergo_mod, "TopK"),
+        patch.object(ergo_mod, "FusedMoE") as experts,
+        patch.object(ergo_mod._lin, "ColumnParallelLinear") as up,
+        patch.object(ergo_mod._lin, "RowParallelLinear") as down,
+    ):
+        yield experts, up, down
+
+
 def _stand_in_ergo_model(
     *,
     layer_id: int,
     n_loc: int,
     ep_rank: int,
+    ep_size: int = 2,
     h: int = 8,
     mi: int = 4,
     dtype: torch.dtype = torch.bfloat16,
@@ -90,22 +118,6 @@ def _stand_in_ergo_model(
     quantize_experts_on_load: bool = False,
 ):
     """Lightweight ErgoForCausalLM + ErgoMoEFeedForward stand-in for CPU loading tests."""
-    em = object.__new__(ErgoForCausalLM)
-    nn.Module.__init__(em)
-    ff = object.__new__(ErgoMoEFeedForward)
-    nn.Module.__init__(ff)
-
-    em._weights_loaded = False
-    em.model = nn.Module()
-    em.model.layers = nn.ModuleList([nn.Module() for _ in range(layer_id + 1)])
-    em.model.layers[layer_id].feed_forward = ff
-
-    ff.layer_id = layer_id
-    ff.first_local_expert_id = ep_rank * n_loc
-    ff.end_local_expert_id = (ep_rank + 1) * n_loc
-    ff.quantize_experts_on_load = quantize_experts_on_load
-    ff.rms_norm_eps = 1e-6
-
     ex = nn.Module()
     ex.num_local_experts = n_loc
     ex.quant_method = quant_method
@@ -164,8 +176,25 @@ def _stand_in_ergo_model(
             torch.full((n_loc, h, mi), -1.0, dtype=dtype), requires_grad=False
         )
 
-    ff.experts = ex
-    ff.expert_output_norm = ErgoNormScale((n_loc, h))
+    config = _ergo_config(num_experts=n_loc * ep_size)
+    config.hidden_size = h
+    config.moe_intermediate_size = mi
+    backbone = nn.Module()
+    backbone.layers = nn.ModuleList([nn.Module() for _ in range(layer_id + 1)])
+    with (
+        _moe_dependencies(ep_size, ep_rank) as (experts, _, _),
+        patch.object(ergo_mod, "ErgoModel", return_value=backbone),
+        patch.object(ergo_mod._vpe, "ParallelLMHead", return_value=nn.Identity()),
+        patch.object(ergo_mod, "LogitsProcessor", return_value=nn.Identity()),
+    ):
+        experts.return_value = ex
+        em = ErgoForCausalLM(config)
+        ff = ErgoMoEFeedForward(config, layer_id, None, "ff")
+    backbone.layers[layer_id].feed_forward = ff
+    # These fixtures supply only the expert weights and per-expert scales.
+    ff.gate_kernel = ff.router_bias = None
+    ff.shared_expert_output_norm = nn.Identity()
+    ff.quantize_experts_on_load = quantize_experts_on_load
     ff.expert_output_norm.scale.data.fill_(-1.0)
     return em, ff
 
@@ -195,32 +224,12 @@ def _ergo_config(num_experts: int) -> ErgoConfig:
 class TestErgoExpertLocation(CustomTestCase):
     def test_routed_norm_slots_independent_of_shared_expert_tp(self):
         config = _ergo_config(num_experts=4)
-        moe = types.SimpleNamespace(ep_num_redundant_experts=2)
-        parallel = types.SimpleNamespace(
-            moe_tp_size=1, moe_ep_size=2, moe_ep_rank=1, attn_tp_size=2, attn_tp_rank=1
-        )
         for size, group in ((None, "replicated"), (1, "replicated"), (2, "attn_tp")):
-            parallel.shared_experts_tp_size = size
             with (
                 self.subTest(shared_tp=size),
-                patch.object(ergo_mod, "get_parallel", return_value=parallel),
-                patch.object(
-                    ergo_mod, "get_exec", return_value=types.SimpleNamespace(moe=moe)
-                ),
-                patch.object(
-                    ergo_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend.NONE
-                ),
-                patch.object(ergo_mod, "use_ergo_mega_moe", return_value=False),
-                patch.object(
-                    ergo_mod,
-                    "get_moe_runner_backend",
-                    return_value=MoeRunnerBackend.DEEP_GEMM,
-                ),
-                patch.object(ergo_mod, "TopK"),
-                patch.object(ergo_mod, "FusedMoE") as experts,
-                patch.object(ergo_mod._lin, "ColumnParallelLinear") as up,
-                patch.object(ergo_mod._lin, "RowParallelLinear") as down,
+                _moe_dependencies(2, 1, redundant=2, shared_tp=size) as mocks,
             ):
+                experts, up, down = mocks
                 ff = ErgoMoEFeedForward(config, lid=1, qcfg=None, prefix="ff")
                 self.assertEqual(experts.call_args.kwargs["num_experts"], 6)
                 self.assertEqual(
@@ -285,7 +294,12 @@ class TestErgoExpertLocation(CustomTestCase):
                             layout, ep_size=ep_size, nnodes=nnodes, moe_ep_rank=ep_rank
                         )
                         em, ff = _stand_in_ergo_model(
-                            layer_id=1, n_loc=n_loc, ep_rank=ep_rank, h=h, mi=mi
+                            layer_id=1,
+                            n_loc=n_loc,
+                            ep_rank=ep_rank,
+                            ep_size=ep_size,
+                            h=h,
+                            mi=mi,
                         )
                         pfx = "layers.1.feed_forward"
                         if not sharded:
@@ -350,7 +364,7 @@ class TestErgoExpertLocation(CustomTestCase):
             ep_rank=1,
             h=h,
             mi=mi,
-            quant_method=object.__new__(Fp8MoEMethod),
+            quant_method=Mock(spec=Fp8MoEMethod),
         )
         up_fp8 = (
             torch.arange(4 * mi * h, dtype=torch.float32)
@@ -403,7 +417,7 @@ class TestErgoExpertLocation(CustomTestCase):
             ep_rank=1,
             h=h,
             mi=mi,
-            quant_method=object.__new__(Mxfp4MoEMethod),
+            quant_method=Mock(spec=Mxfp4MoEMethod),
         )
         up_p4 = torch.arange(4 * mi * (h // 2), dtype=torch.uint8).reshape(
             4, mi, h // 2
@@ -436,7 +450,7 @@ class TestErgoExpertLocation(CustomTestCase):
 
         # 3. Online MXFP4 (both contiguous and non-contiguous slices into load_online_slab).
         recorded = []
-        qm_online = object.__new__(Mxfp4OnlineMoEMethod)
+        qm_online = Mock(spec=Mxfp4OnlineMoEMethod)
 
         def _fake_load_online_slab(layer, param_name, sl, slab):
             recorded.append((param_name, sl, slab.clone()))
@@ -599,7 +613,7 @@ class TestErgoExpertLocation(CustomTestCase):
             layer_id=1,
             n_loc=3,
             ep_rank=0,
-            quant_method=object.__new__(Fp8MoEMethod),
+            quant_method=Mock(spec=Fp8MoEMethod),
         )
         # Add a non-local global parameter and correction_bias; both must be excluded.
         global_param = nn.Parameter(torch.zeros((6, 1)), requires_grad=False)
@@ -610,14 +624,6 @@ class TestErgoExpertLocation(CustomTestCase):
         )
         # Layer 0 is dense (not ErgoMoEFeedForward).
         em.model.layers[0].feed_forward = nn.Linear(8, 8)
-        em._routed_experts_weights_of_layer = ergo_mod.LazyValue(
-            lambda: {
-                lid: layer.feed_forward.get_moe_weights()
-                for lid, layer in enumerate(em.model.layers)
-                if isinstance(layer.feed_forward, ErgoMoEFeedForward)
-            }
-        )
-
         weights_map = em.routed_experts_weights_of_layer
         self.assertEqual(list(weights_map.keys()), [1])
         ptrs = {t.data_ptr() for t in weights_map[1]}
@@ -632,12 +638,6 @@ class TestErgoExpertLocation(CustomTestCase):
             self.assertEqual(t.shape[0], 3)
 
     def test_ergo_model_forward_sets_current_layer_for_recorder(self):
-        model = object.__new__(ErgoModel)
-        nn.Module.__init__(model)
-        model.compute_dtype = torch.bfloat16
-        model.aux_capture_layer_ids = ()
-        model.norm = lambda x: x
-
         seen_layers = []
 
         class _FakeRecorder:
@@ -659,7 +659,18 @@ class TestErgoExpertLocation(CustomTestCase):
                 seen_layers.append(("run", self.lid))
                 return res, hidden
 
-        model.layers = nn.ModuleList([_FakeLayer(i) for i in range(3)])
+        config = _ergo_config(num_experts=4)
+        config.num_hidden_layers = 3
+        config.hidden_size = 8
+        with (
+            patch.object(ergo_mod, "is_dp_attention_enabled", return_value=False),
+            patch.object(ergo_mod._vpe, "VocabParallelEmbedding"),
+            patch.object(ergo_mod, "use_ergo_mega_moe", return_value=False),
+            patch.object(
+                ergo_mod, "ErgoBlock", side_effect=[_FakeLayer(i) for i in range(3)]
+            ),
+        ):
+            model = ErgoModel(config)
         embeds = torch.ones((2, 8), dtype=torch.bfloat16)
         with patch.object(
             ergo_mod,
@@ -690,10 +701,8 @@ class TestErgoExpertLocation(CustomTestCase):
     )
     def test_finalize_routes_uses_physical_slot_norm_scale(self):
         h, n_loc, eps = 64, 3, 1e-6
-        ff = object.__new__(ErgoMoEFeedForward)
-        nn.Module.__init__(ff)
-        ff.rms_norm_eps = eps
-        ff.expert_output_norm = ErgoNormScale((n_loc, h)).cuda()
+        _, ff = _stand_in_ergo_model(layer_id=1, n_loc=n_loc, ep_rank=1, h=h)
+        ff.expert_output_norm.cuda()
         # Distinct per-physical-slot scales simulating non-contiguous/replicated placement.
         scales = (
             torch.tensor([0.5, 2.0, 3.5], dtype=torch.float32, device="cuda")[:, None]
