@@ -362,7 +362,7 @@ class TestPuzzleExpertLocation(CustomTestCase):
         return LoRAManager(
             base_model=torch.nn.Linear(2, 2),
             base_hf_config=config,
-            max_loras_per_batch=2,
+            max_device_loras=2,
             load_config=None,
             dtype=torch.float32,
             server_args=server_args,
