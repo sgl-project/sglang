@@ -575,6 +575,17 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         config_keys=frozenset(("media_placeholder_token_id",)),
     ),
     RustMmFamily(
+        name="kimi_k3",
+        mm_processor="sglang.srt.multimodal.processors.kimi_k3:KimiK3ImageProcessor",
+        model_types=frozenset(("kimi_k3", "kimi_k31")),
+        # Its CPU path runs the checkpoint's processor, which resizes with PIL bicubic.
+        image_processors={"KimiK3VisionProcessor": "pil"},
+        model_dir_resolver=lambda *, processor, hf_config: dict(
+            image_token_id=hf_config.media_placeholder_token_id
+        ),
+        config_keys=frozenset(("media_placeholder_token_id",)),
+    ),
+    RustMmFamily(
         name="gemma4",
         mm_processor="sglang.srt.multimodal.processors.gemma4:Gemma4SGLangProcessor",
         model_types=frozenset(("gemma4",)),
