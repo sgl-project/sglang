@@ -292,7 +292,9 @@ return {
       const selected = { ...s, ...topology, attention };
       const best = graphRuns.find(({ execution, ...shape }) => matches(shape, selected));
       selected.execution = s.execution === "auto" ? best?.execution || "eager" : s.execution;
-      parallel.push(`--attention-backend ${attention === "sdpa" ? "torch_sdpa" : "fa"}`);
+      if (!(s.hw === "arc_b" && s.attention === "auto")) {
+        parallel.push(`--attention-backend ${attention === "sdpa" ? "torch_sdpa" : "fa"}`);
+      }
       if (selected.execution === "bcg") {
         const warmup = { quality: s.quality };
         if (s.mode === "i2i") Object.assign(warmup, { flux3_mode: "i2i", image_path: ["{{WARMUP_IMAGE}}"] });
@@ -317,7 +319,7 @@ return {
         nnodes: 1,
         verified: verified && !errors.length,
         verificationStatus: errors.length ? "error" : verified ? "verified" : "unverified",
-        env: s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
+        env: [],
         flags: [
           `--model-path ${modelOf(s)}`,
           ...parallel,

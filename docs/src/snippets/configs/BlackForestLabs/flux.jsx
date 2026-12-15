@@ -22,19 +22,9 @@ export const config = (() => {
     } else if (s.hw === "arc_b") {
       gpus = 2;
       tp = 2;
-      flags.push(
-        "--num-gpus 2",
-        "--tp-size 2",
-        "--dit-layerwise-offload true",
-        "--attention-backend fa",
-      );
+      flags.push("--num-gpus 2", "--tp-size 2");
     } else flags.push("--ulysses-degree=1", "--ring-degree=1");
-    return {
-      flags,
-      gpus,
-      topology: { tp_size: tp, ulysses_degree: 1, ring_degree: 1 },
-      env: s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
-    };
+    return { flags, gpus, topology: { tp_size: tp, ulysses_degree: 1, ring_degree: 1 } };
   };
   const defaults = {
     hw: "b200",

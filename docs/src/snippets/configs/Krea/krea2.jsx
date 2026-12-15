@@ -8,17 +8,13 @@ export const config = (() => {
     const flags = ["--model-path " + modelOf(s), ...["--port {{PORT}}"]];
     let gpus = 1;
     let t = { tp_size: 1, ulysses_degree: 1, ring_degree: 1 };
-    const env = s.hw === "arc_b"
-      ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"]
-      : s.hw === "xeon"
-        ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"]
-        : [];
+    const env = s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [];
     const warnings = [];
     const errors = [];
     if (s.hw === "arc_b") {
       gpus = 2;
       t = { tp_size: 2, ulysses_degree: 1, ring_degree: 1 };
-      flags.splice(1, 0, "--num-gpus 2", "--tp-size 2", "--dit-layerwise-offload true", "--attention-backend fa");
+      flags.splice(1, 0, "--num-gpus 2", "--tp-size 2");
       return { flags, gpus, topology: t, env, warnings, errors };
     }
     if (s.hw !== "xeon") {
