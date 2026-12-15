@@ -1601,6 +1601,34 @@ def causal_conv1d_fn_split_qkv(
     return q, k, v
 
 
+_split_block_table_loaded = False
+
+
+def warmup_split_block_table(x, weight, bias, conv_states, cache_indices, has_initial_state, q_dim, k_dim, activation):
+    """Load the block-table split launch at the first eager split conv (prefill graph capture), for both token-count
+    specializations (16-divisible or not); the first ragged batch while serving would otherwise load it with no
+    free device memory. One sequence on the padding slot, so the kernel writes nothing."""
+    global _split_block_table_loaded
+    if _split_block_table_loaded or x.shape[1] < 17 or torch.cuda.is_current_stream_capturing():
+        return
+    _split_block_table_loaded = True
+    for t in (16, 17):
+        causal_conv1d_fn(
+            x[:, :t], weight, bias,
+            conv_states=conv_states,
+            query_start_loc=torch.tensor([0, t], dtype=torch.int32, device=x.device),
+            seq_lens_cpu=[t],
+            cache_indices=cache_indices.new_full((1,), PAD_SLOT_ID),
+            has_initial_state=has_initial_state.new_zeros(1),
+            activation=activation,
+            block_table=torch.tensor([[0, 0], [0, 1], [0, 2]][: -(-t // CAUSAL_CONV1D_FWD_BLOCK_M)],
+                                     dtype=torch.int32, device=x.device),
+            split_dims=(q_dim, q_dim + k_dim),
+            launch_cfg=GDN_SPLIT_CONV_LAUNCH,
+        )
+    logger.info("GDN split conv: block-table launch loaded at init (16 and 17 tokens)")
+
+
 # HAS_EAGLE_TREE_CUSTOM_ATTN_MASK is added to support eagle tree attention mask
 # retrieve_next_token_ptr: [N, NP2_T], retrieve_next_sibling_ptr: [N, NP2_T]
 # e.g. for a sequence of length 4, the eagle tree attention structure is:
