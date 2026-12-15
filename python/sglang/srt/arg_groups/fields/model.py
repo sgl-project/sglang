@@ -197,8 +197,9 @@ class Model(msgspec.Struct):
                 'prefill only) and cache_strategy (the K/V the cache keeps: "first"; '
                 '"last"; "last_iteration", default). Example: '
                 '\'{"start":12,"end":15,"k":2,"anchor_beta":0.35}\'. Supported '
-                "for GptOss, Llama, Qwen2, Qwen3 and Qwen3Moe causal LMs; other "
-                "models fail at startup. Default: off."
+                "for GptOss, Llama, Qwen2, Qwen3 and Qwen3Moe causal LMs, and "
+                "for full-attention windows of dense Qwen3.5/Qwen3.8 models. "
+                "Default: off."
             )
         ),
     ] = None
