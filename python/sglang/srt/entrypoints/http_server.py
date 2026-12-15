@@ -2394,7 +2394,7 @@ def _sampled_decode_warmup_applies() -> bool:
     from sglang.srt.utils import get_device_sm
 
     # Read through NVML: this process keeps torch.cuda uninitialized.
-    return get_device_sm() == 103 and is_tep_layout()
+    return get_device_sm() in (103, 107) and is_tep_layout()
 
 
 def _execute_server_warmup(server_args: ServerArgs):

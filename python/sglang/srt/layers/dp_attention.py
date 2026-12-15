@@ -37,7 +37,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_sm103, is_xpu
+from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_sm103, is_sm107, is_xpu
 
 if is_xpu():
     # custom_all_reduce_v2 imports tvm_ffi, absent on XPU; isinstance(x, ()) is False.
@@ -512,8 +512,8 @@ def is_tep_layout() -> bool:
 
 @functools.lru_cache(maxsize=1)
 def is_sm103_tep() -> bool:
-    """GB300 in the TEP layout, the gate of the GB300 TEP decode paths."""
-    return is_sm103() and is_tep_layout()
+    """GB300, or Rubin unless SGLANG_Q38_TEP_SM107=0, in the TEP layout: the gate of the TEP decode paths."""
+    return (is_sm103() or (is_sm107() and envs.SGLANG_Q38_TEP_SM107.get())) and is_tep_layout()
 
 
 def get_dp_tp_group() -> GroupCoordinator:

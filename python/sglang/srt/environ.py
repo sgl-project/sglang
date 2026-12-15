@@ -343,6 +343,8 @@ class Envs:
     SGLANG_Q38C_HC_CLUSTER_M4ONLY = EnvBool(False)
     # Q38C megakernel GDN target verify; its call sites still read it raw as "1".
     SGLANG_Q38C_MK_GDN = EnvBool(False)
+    # Rubin (SM107) in the TEP layout takes the GB300 TEP decode paths (is_sm103_tep); 0 keeps them SM103-only.
+    SGLANG_Q38_TEP_SM107 = EnvBool(True)
     # Experimental FN target router + input NVFP4 quantization, SM103 TP1/EP1.
     SGLANG_Q38_ROUTER_FRONT = EnvBool(False)
     SGLANG_Q38_ROUTER_HYBRID = EnvBool(False)
