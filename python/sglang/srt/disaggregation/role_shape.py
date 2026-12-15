@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import gc
 import hashlib
 import itertools
 import json
@@ -811,6 +812,10 @@ def _install(scheduler) -> None:
             st.n,
             lambda g: moe_widths(par.tp_size, par.moe_dp_size, g, sh[role]["ep_size"]),
         )
+        # The module just built is in reference cycles. Left for a later collection, its blocks are freed into
+        # this process's cache at some moment, the next allocation that stays is cut out of one of them, and the
+        # rest of that block cannot go back to the GPU: about 2 GB less to size the KV pool from, on some starts.
+        gc.collect()
         torch.cuda.empty_cache()
         if probed != said:
             # the offsets m2n would use are the probe's: a module that serves and carries one tensor more is laid out otherwise
