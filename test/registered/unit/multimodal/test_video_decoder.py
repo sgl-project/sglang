@@ -102,23 +102,25 @@ class _FramesBackend(VideoDecoderBackend):
     """A third-party backend: only the abstract members, over in-memory frames."""
 
     def __init__(self, frames: np.ndarray):
-        self._frames = frames
+        self._bgr = frames[..., ::-1].copy()
         self.reads = []
 
     def __len__(self):
-        return len(self._frames)
+        return len(self._bgr)
 
     @property
     def avg_fps(self) -> float:
         return 8.0
 
     @property
-    def frame_shape(self) -> tuple[int, int]:
-        return self._frames.shape[1:3]
+    def frame_shape(self):
+        # Fixed-width sizes, as a C decoder reports them: 16 * 16 wraps to 0 in uint8.
+        return np.uint8(self._bgr.shape[1:3])
 
     def get_frames_at(self, indices):
         self.reads.append(list(indices))
-        return self._frames[indices]
+        # RGB as a view with negative strides, which torch.from_numpy rejects.
+        return self._bgr[indices][..., ::-1]
 
 
 class TestMediaGeometry(CustomTestCase):
@@ -280,9 +282,9 @@ class TestVideoDecoderBackendSelection(CustomTestCase):
         self.enterContext(patch.dict(video_decoder._VIDEO_DECODER_BACKENDS))
 
     def test_env_var_selects_a_registered_backend_under_the_wrapper_budget(self):
-        """A backend registered after import serves the video;
-        the wrapper bounds every read of it."""
-        frames = _make_frames(4, 8, 8)
+        """A backend registered after import serves the video.
+        Reads are bounded and contiguous, despite uint8 sizes and negative strides."""
+        frames = _make_frames(4, 16, 16)
         backend = _FramesBackend(frames)
         opened = []
 
@@ -297,17 +299,20 @@ class TestVideoDecoderBackendSelection(CustomTestCase):
         self.assertEqual(
             opened, [(b"video", {"device": "cuda", "num_decode_threads": 2})]
         )
-        np.testing.assert_array_equal(video[-1], frames[3])
+        expected = torch.from_numpy(frames)
+        self.assertTrue(torch.equal(torch.from_numpy(video[-1]), expected[3]))
+        out = torch.from_numpy(video.get_frames_at([1]))
+        self.assertTrue(torch.equal(out, expected[[1]]))
         out = video.get_frames_as_tensor([0, 2])
-        self.assertTrue(torch.equal(out, torch.from_numpy(frames[[0, 2]])))
-        with patch.object(media_budget, "MAX_DECODED_BYTES", 8 * 8 * 3):
+        self.assertTrue(torch.equal(out, expected[[0, 2]]))
+        with patch.object(media_budget, "MAX_DECODED_BYTES", 16 * 16 * 3):
             for read in (
                 lambda: video.get_frames_at([0, 1]),
                 lambda: video.get_frames_as_tensor([0, 1]),
                 lambda: video[0:2],
             ):
                 self.assertRaises(media_budget.MediaBudgetExceeded, read)
-        self.assertEqual(backend.reads, [[3], [0, 2]])
+        self.assertEqual(backend.reads, [[3], [1], [0, 2]])
 
     def test_an_unregistered_backend_is_not_a_client_error(self):
         """load_video reports every error but ImportError as a bad payload."""

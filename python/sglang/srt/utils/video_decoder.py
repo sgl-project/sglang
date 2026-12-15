@@ -1,6 +1,7 @@
 """Video decoding behind pluggable backends; torchcodec and decord are built in."""
 
 import logging
+import operator
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -39,6 +40,11 @@ def _try_cuda_backend() -> bool:
     return _cuda_backend_enabled
 
 
+def _contiguous(frames):
+    # torch.from_numpy rejects a view with negative strides, such as bgr[..., ::-1].
+    return np.ascontiguousarray(frames) if isinstance(frames, np.ndarray) else frames
+
+
 class VideoDecoderBackend(ABC):
     """One opened video; subclass it to add a decoder library.
 
@@ -48,7 +54,7 @@ class VideoDecoderBackend(ABC):
     "cuda" is the opening thread's current GPU; reads may come from other threads.
     Opening decodes at most one frame; frame_shape sizes each read for the budget.
     Frames are NHWC uint8 RGB, numpy on the host and a torch tensor on a device,
-    and stay valid after later reads.
+    and stay valid after later reads; a numpy view is copied if not C-contiguous.
     Raise ImportError when the library is missing; any other error at open is
     reported to the client as an undecodable video.
     """
@@ -65,7 +71,7 @@ class VideoDecoderBackend(ABC):
     @property
     @abstractmethod
     def frame_shape(self) -> tuple[int, int]:
-        """(height, width) of a decoded frame."""
+        """(height, width) of a decoded frame, as positive integers."""
 
     @abstractmethod
     def get_frames_at(self, indices: list):
@@ -75,7 +81,7 @@ class VideoDecoderBackend(ABC):
         """The frames of get_frames_at as a torch tensor."""
         import torch
 
-        frames = self.get_frames_at(indices)
+        frames = _contiguous(self.get_frames_at(indices))
         return frames if isinstance(frames, torch.Tensor) else torch.from_numpy(frames)
 
     def __getitem__(self, idx):
@@ -90,7 +96,7 @@ class VideoDecoderBackend(ABC):
         return "cpu"
 
     def close(self) -> None:
-        """Release what the backend holds."""
+        """Release what the backend holds; not called after a failed open."""
 
 
 VideoDecoderBackendFactory = Callable[..., VideoDecoderBackend]
@@ -166,7 +172,7 @@ class VideoDecoderWrapper:
         """Return one NHWC uint8 frame (numpy on CPU, tensor on CUDA)."""
         count = len(range(*idx.indices(len(self)))) if isinstance(idx, slice) else 1
         self._check_batch_size(count)
-        return self._backend[idx]
+        return _contiguous(self._backend[idx])
 
     @property
     def avg_fps(self) -> float:
@@ -180,7 +186,11 @@ class VideoDecoderWrapper:
 
     @cached_property
     def frame_shape(self) -> tuple[int, int]:
-        return self._backend.frame_shape
+        # Python ints: a backend's fixed-width sizes would wrap the byte budget.
+        height, width = map(operator.index, self._backend.frame_shape)
+        if height <= 0 or width <= 0:
+            raise ValueError(f"Invalid video frame shape: {height}x{width}")
+        return height, width
 
     def _check_batch_size(self, count):
         from sglang.srt.multimodal.media_budget import check_decoded_bytes
@@ -191,7 +201,7 @@ class VideoDecoderWrapper:
     def get_frames_at(self, indices: list):
         """Return NHWC uint8 frames (numpy on CPU, tensor on CUDA)."""
         self._check_batch_size(len(indices))
-        return self._backend.get_frames_at(indices)
+        return _contiguous(self._backend.get_frames_at(indices))
 
     def get_frames_as_tensor(self, indices: list):
         """Return frames at given indices as a torch tensor (NHWC, uint8)."""
@@ -278,8 +288,7 @@ class TorchCodecBackend(VideoDecoderBackend):
         return len(self._decoder)
 
     def __getitem__(self, idx):
-        frame = self._decoder[idx]
-        data = frame.data if hasattr(frame, "data") else frame
+        data = self._decoder[idx]
         return data if data.device.type != "cpu" else data.numpy()
 
     @property
@@ -293,10 +302,8 @@ class TorchCodecBackend(VideoDecoderBackend):
     @property
     def frame_shape(self) -> tuple[int, int]:
         metadata = self._decoder.metadata
-        height = getattr(metadata, "height", None)
-        width = getattr(metadata, "width", None)
-        if height and width:
-            return int(height), int(width)
+        if metadata.height and metadata.width:
+            return int(metadata.height), int(metadata.width)
         shape = self._decoder[0].shape
         return int(shape[-3]), int(shape[-2])
 
@@ -363,8 +370,7 @@ class DecordBackend(VideoDecoderBackend):
         return len(self._decoder)
 
     def __getitem__(self, idx):
-        frame = self._decoder[idx]
-        return frame.asnumpy() if hasattr(frame, "asnumpy") else np.array(frame)
+        return self._decoder[idx].asnumpy()
 
     @property
     def avg_fps(self) -> float:
@@ -379,6 +385,8 @@ class DecordBackend(VideoDecoderBackend):
         return self._decoder.get_batch(indices).asnumpy()
 
     def close(self) -> None:
+        # Release the reader first: it holds the temp file open.
+        self._decoder = None
         if self._tmp_path is not None:
             if os.path.exists(self._tmp_path):
                 os.unlink(self._tmp_path)
