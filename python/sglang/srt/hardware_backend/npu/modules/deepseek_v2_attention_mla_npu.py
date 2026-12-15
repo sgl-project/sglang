@@ -608,6 +608,10 @@ def prepare_dcp_extend_metadata_npu(
         torch.float16,
     ):
         return None
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+    # Draft workers keep a replicated KV pool even with a DCP target.
+    if getattr(backend, "is_draft_worker", False):
+        return None
     pool = getattr(backend, "token_to_kv_pool", None)
     # The gathered operator reads separate latent and RoPE buffers.
     if getattr(pool, "dsa_kv_cache_store_fp8", False) or not m.config.qk_rope_head_dim:
@@ -622,10 +626,6 @@ def prepare_dcp_extend_metadata_npu(
         m.config.qk_rope_head_dim,
         kv_cache_dtype.itemsize,
     ):
-        return None
-    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-    # Draft workers keep a replicated KV pool even with a DCP target.
-    if getattr(backend, "is_draft_worker", False):
         return None
     metadata = prepare_decode_context_parallel_metadata(
         kv_cache_dtype=kv_cache_dtype,
