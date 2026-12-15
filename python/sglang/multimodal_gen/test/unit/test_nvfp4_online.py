@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
     NVFP4OnlineLinearMethod,
     NVFP4PerTokenLinearMethod,
     default_exclusion_reason,
+    quantize_nvfp4_activation,
     quantize_weight_nvfp4,
 )
 
@@ -226,6 +227,43 @@ class TestNVFP4OnlineGemm(unittest.TestCase):
         error = (output.float() - reference).norm() / reference.norm()
         self.assertLess(error.item(), 1e-2)
         self.assertEqual(layer.weight.dtype, torch.uint8)
+
+        prequant = quantize_nvfp4_activation(layer, x)
+        output_prequant, _ = layer(prequant)
+        self.assertTrue(torch.equal(output, output_prequant))
+
+    def test_edge_block_uses_mxfp8_on_blackwell(self):
+        config = NVFP4OnlineConfig(default_exclusions=True, per_token=False)
+        layers = [
+            ReplicatedLinear(
+                512,
+                256,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=config,
+                prefix=f"layers.{i}.proj",
+            ).cuda()
+            for i in range(3)
+        ]
+        weight = (torch.randn(256, 512, device="cuda") * 0.02).bfloat16()
+        x = torch.randn(64, 512, device="cuda").bfloat16()
+        for layer in layers:
+            layer.weight.data.copy_(weight)
+            layer.quant_method.process_weights_after_loading(layer)
+        self.assertTrue(layers[0].nvfp4_edge_mxfp8)
+        self.assertFalse(layers[1].nvfp4_edge_mxfp8)
+        self.assertTrue(layers[2].nvfp4_edge_mxfp8)
+        out_edge, _ = layers[0](x)
+        ref = torch.nn.functional.linear(x.float(), weight.float())
+        rel_err = (out_edge.float() - ref).norm() / ref.norm()
+        self.assertLess(rel_err.item(), 0.05)
+
+        from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+            mxfp8_quantize_swizzled,
+        )
+
+        out_prequant, _ = layers[0](mxfp8_quantize_swizzled(x))
+        self.assertTrue(torch.equal(out_edge, out_prequant))
 
 
 @unittest.skipUnless(_sm100(), "per-token NVFP4 needs SM100/SM103")

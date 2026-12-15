@@ -11,20 +11,29 @@ export const config = (() => {
       instant: "fal/ideogram-v4-instant",
     })[s.checkpoint || "nf4"];
   const plan = (s) => {
-    const isTwoGpu5090 = s.hw === "rtx5090" && ["dev46", "dev46fp8"].includes(s.checkpoint) && Number(s.gpus_per_node) === 2;
+    const quant = s.checkpoint === "dev46" ? s.quantization || "native" : "native";
+    const isTwoGpu5090 =
+      s.hw === "rtx5090" &&
+      ((s.checkpoint === "dev46" && quant === "native") || s.checkpoint === "dev46fp8") &&
+      Number(s.gpus_per_node) === 2;
+    const isTwoGpuPro6000 =
+      s.hw === "rtxpro6000" &&
+      ((s.checkpoint === "dev46" && ["native", "mxfp8"].includes(quant)) || s.checkpoint === "dev46fp8") &&
+      Number(s.gpus_per_node) === 2;
+    const isTwoGpu = isTwoGpu5090 || isTwoGpuPro6000;
     const flags = [
       "--model-path " + modelOf(s),
       ...(s.hw === "xeon"
         ? ["--port {{PORT}}"]
-        : isTwoGpu5090
+        : isTwoGpu
           ? ["--num-gpus 2", "--tp-size 2", "--performance-mode auto", "--port {{PORT}}"]
           : ["--num-gpus 1", "--performance-mode auto", "--port {{PORT}}"]),
     ];
     if (s.hw === "arc_b" && ["fast", "instant"].includes(s.checkpoint)) {
       flags.splice(flags.length - 1, 0, "--dit-layerwise-offload");
     }
-    let gpus = isTwoGpu5090 ? 2 : 1;
-    let t = { tp_size: isTwoGpu5090 ? 2 : 1, ulysses_degree: 1, ring_degree: 1 };
+    let gpus = isTwoGpu ? 2 : 1;
+    let t = { tp_size: isTwoGpu ? 2 : 1, ulysses_degree: 1, ring_degree: 1 };
     const env = [];
     const warnings = [];
     const errors = [];
@@ -44,13 +53,41 @@ export const config = (() => {
         if (s.checkpoint === "dev46fp8") env.push("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0");
         flags.push("--component-residency all=resident");
       } else if (s.checkpoint === "dev46") {
-        flags.push("--component-residency dit=resident text_encoder=layerwise-offload vae=resident");
+        if (quant === "mxfp8") {
+          flags.push("--quantization mxfp8");
+          flags.push("--component-residency dit=resident text_encoder=layerwise-offload vae=resident");
+        } else if (quant === "nvfp4") {
+          flags.push("--quantization nvfp4");
+          flags.push("--component-residency all=resident");
+        } else {
+          flags.push("--component-residency dit=resident text_encoder=layerwise-offload vae=resident");
+        }
       } else if (s.checkpoint === "dev46fp8") {
         env.push("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0");
         flags.push("--component-residency all=resident");
       } else {
         flags.push("--component-residency all=resident");
       }
+    } else if (s.hw === "rtxpro6000" && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)) {
+      if (s.checkpoint === "dev46" && quant !== "native") {
+        flags.push("--quantization " + quant);
+        flags.push("--component-residency all=resident");
+      } else if (isTwoGpuPro6000 || s.checkpoint !== "dev46") {
+        flags.push("--component-residency all=resident");
+      }
+    } else if (s.checkpoint === "dev46" && quant !== "native") {
+      flags.push("--quantization " + quant);
+    }
+    if (s.checkpoint === "dev46" && quant !== "native") {
+      if (!["rtxpro6000", "rtx5090", "b200"].includes(s.hw))
+        errors.push(
+          "Online " + quant.toUpperCase() + " quantization requires a Blackwell GPU (RTX PRO 6000, RTX 5090, or B200).",
+        );
+      warnings.push(
+        "Online " +
+          quant.toUpperCase() +
+          " quantizes DiT linear layers at load time; outputs are approximate and may differ from native BF16.",
+      );
     }
     if (s.checkpoint === "nvfp4" && s.hw !== "b200")
       errors.push("The documented NVFP4 recipe requires Blackwell; select B200.");
@@ -74,13 +111,15 @@ export const config = (() => {
     ring_degree: 1,
     checkpoint: "nf4",
     mode: "t2i",
+    quantization: "native",
   };
   const config = {
     modelName: "Ideogram 4",
-    supportedHardware: ["cuda", "h200", "b200", "rtx5090", "xeon", "arc_b"],
+    supportedHardware: ["cuda", "h200", "b200", "rtxpro6000", "rtx5090", "xeon", "arc_b"],
     hardware: [
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
       { id: "h200", label: "H200", vram: "141 GB", vendor: "hopper" },
+      { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96 GB", vendor: "blackwell" },
       { id: "rtx5090", label: "RTX 5090", vram: "32 GB", vendor: "nvidia" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
       { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
@@ -118,6 +157,28 @@ export const config = (() => {
           },
         ],
       },
+      {
+        id: "quantization",
+        title: "Online quantization",
+        scope: "serve",
+        default: "native",
+        showWhen: (s) => s.checkpoint === "dev46" && ["rtxpro6000", "rtx5090", "b200"].includes(s.hw),
+        description:
+          "Native BF16 preserves release precision. Online MXFP8 and NVFP4 quantize the DiT on Blackwell at load time for faster inference; outputs are approximate. Restart to change.",
+        options: [
+          { id: "native", label: "Native BF16", recommended: true },
+          {
+            id: "mxfp8",
+            label: "MXFP8 DiT (Blackwell)",
+            showWhen: (s) => s.checkpoint === "dev46" && ["rtxpro6000", "rtx5090", "b200"].includes(s.hw),
+          },
+          {
+            id: "nvfp4",
+            label: "NVFP4 DiT (Blackwell)",
+            showWhen: (s) => s.checkpoint === "dev46" && ["rtxpro6000", "rtx5090", "b200"].includes(s.hw),
+          },
+        ],
+      },
     ],
     commandBuilder: {
       defaultSelection: defaults,
@@ -127,7 +188,15 @@ export const config = (() => {
           gpus_per_node: {
             min: 1,
             max: 2,
-            disabledWhen: (s) => !(s.hw === "rtx5090" && ["dev46", "dev46fp8"].includes(s.checkpoint)),
+            disabledWhen: (s) =>
+              !(
+                (s.hw === "rtx5090" &&
+                  ((s.checkpoint === "dev46" && (s.quantization || "native") === "native") ||
+                    s.checkpoint === "dev46fp8")) ||
+                (s.hw === "rtxpro6000" &&
+                  ((s.checkpoint === "dev46" && ["native", "mxfp8"].includes(s.quantization || "native")) ||
+                    s.checkpoint === "dev46fp8"))
+              ),
             disabledValue: 1,
           },
         },
@@ -149,6 +218,18 @@ export const config = (() => {
             ["t2i", "edit"].map((mode) => ({
               ...defaults, hw: "rtx5090", gpus_per_node: 2, tp_size: 2, checkpoint, mode,
               id: "rtx5090-2gpu-" + checkpoint + "-" + mode, default: false,
+            })),
+          ),
+          ...["dev46", "dev46fp8", "dev46nf4"].flatMap((checkpoint) =>
+            ["t2i", "edit"].map((mode) => ({
+              ...defaults, hw: "rtxpro6000", checkpoint, mode, id: "rtxpro6000-" + checkpoint + "-" + mode,
+              default: checkpoint === "dev46" && mode === "t2i",
+            })),
+          ),
+          ...["dev46", "dev46fp8"].flatMap((checkpoint) =>
+            ["t2i", "edit"].map((mode) => ({
+              ...defaults, hw: "rtxpro6000", gpus_per_node: 2, tp_size: 2, checkpoint, mode,
+              id: "rtxpro6000-2gpu-" + checkpoint + "-" + mode, default: false,
             })),
           ),
         ],
@@ -181,7 +262,7 @@ export const config = (() => {
         const verified =
           errors.length === 0 &&
           ((["h200", "rtx5090"].includes(s.hw) && ["fp8", "nf4"].includes(s.checkpoint)) ||
-            (s.hw === "rtx5090" && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)));
+            (["rtx5090", "rtxpro6000"].includes(s.hw) && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)));
         const status = errors.length ? "error" : verified ? "verified" : "unverified";
         const flags = [...p.flags];
         if (!flags.some((flag) => flag.startsWith("--port "))) flags.push("--port {{PORT}}");
