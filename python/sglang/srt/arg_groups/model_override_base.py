@@ -7,6 +7,9 @@ creating a dependency back to ``overrides.py``.
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import msgspec
+import torch
+
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 from sglang.srt.utils.device import is_mps
@@ -407,21 +410,44 @@ def flashinfer_fa2_serves_head_dims(model_config) -> bool:
     )
 
 
-# Limits of the paged MHA kernels behind intel_xpu, read off the generated
-# prefill/decode head-dim sets (src/FMHAPrefillXe20.cmake, src/FMHADecodeXe20.cmake)
-# and the decode dispatch's q_group_size check in sgl-kernel-xpu v0.6.0. v0.7.0
-# instantiates its "sink is only supported for head_size == 64, got N" message for
-# exactly the other six sizes, so both sets still hold there.
-_INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES = (64, 80, 96, 128, 192, 256, 512)
+class _IntelXpuMhaLimits(msgspec.Struct, frozen=True):
+    paged_head_sizes: frozenset
+    # page_size 1 gathers the KV cache into the no-page kernels.
+    nopage_head_sizes: frozenset
+    dtypes: frozenset
+    soft_cap_head_sizes: frozenset
+    alibi_head_sizes: frozenset
+    paged_bidirectional_blocks: bool
+
+
+# Keyed by get_xpu_arch. Read off src/FMHA{Prefill,Decode}Xe{20,35}.cmake and the
+# checks in flash_attentionXe{20,35}.cpp, which agree in v0.6.0, v0.7.0 and v0.8.0.
+_INTEL_XPU_MHA_LIMITS = {
+    "xe2": _IntelXpuMhaLimits(
+        paged_head_sizes=frozenset({64, 80, 96, 128, 192, 256, 512}),
+        nopage_head_sizes=frozenset({64, 72, 80, 96, 128, 192, 256, 512}),
+        # "mha_fwd only supports Half and BFloat16".
+        dtypes=frozenset({torch.float16, torch.bfloat16}),
+        # "logit soft-cap is only compiled for head_dim 128 and 256".
+        soft_cap_head_sizes=frozenset({128, 256}),
+        # alibi_slopes is "Supported for paged KV attention with head dimension 128".
+        alibi_head_sizes=frozenset({128}),
+        paged_bidirectional_blocks=True,
+    ),
+    # flash_attentionXe35 rejects fp16 q, softcap, ALiBi and bidirectional blocks.
+    "xe3p": _IntelXpuMhaLimits(
+        paged_head_sizes=frozenset({64, 128, 256}),
+        nopage_head_sizes=frozenset({64, 72, 96, 128}),
+        dtypes=frozenset({torch.bfloat16}),
+        soft_cap_head_sizes=frozenset(),
+        alibi_head_sizes=frozenset(),
+        paged_bidirectional_blocks=False,
+    ),
+}
+# Xe2's decode dispatch is built for q_group_size up to 16; Xe3P is held to it too.
 _INTEL_XPU_MAX_Q_GROUP_SIZE = 16
+# Both flash_attention sources reject sinks at any other head size.
 _INTEL_XPU_SINK_HEAD_SIZE = 64
-# alibi_slopes is "Supported for paged KV attention with head dimension 128",
-# per flash_attn_with_kvcache in v0.7.0.
-_INTEL_XPU_ALIBI_HEAD_SIZE = 128
-# Every paged and no-page prefill/decode library of v0.6.0 and v0.7.0 carries
-# "logit soft-cap is only compiled for head_dim 128 and 256", so the soft-cap
-# variants are a subset of the head sizes above, on every page size.
-_INTEL_XPU_SOFT_CAP_HEAD_SIZES = (128, 256)
 # _intel_xpu_page_constraint rewrites any other MHA page size, None included, to 128.
 _INTEL_XPU_MHA_PAGE_SIZES = (1, 64, 128)
 _INTEL_XPU_FALLBACK_PAGE_SIZE = 128
@@ -578,7 +604,8 @@ def _needs_logit_soft_cap(model_config) -> bool:
     """
     cap = getattr(model_config.hf_text_config, "attn_logit_softcapping", None)
     if cap is None:
-        return model_config.hf_config.architectures[0] in _SOFT_CAP_WITHOUT_CONFIG_ARCHS
+        architecture = (model_config.hf_config.architectures or [None])[0]
+        return architecture in _SOFT_CAP_WITHOUT_CONFIG_ARCHS
     return isinstance(cap, (int, float)) and cap > 0.0
 
 
@@ -591,9 +618,9 @@ def _needs_bidirectional_image_blocks(model_config) -> bool:
     Whether the mask covers the sliding layers alone is decided per forward and
     does not change that the kernel receives it.
     """
+    architecture = (model_config.hf_config.architectures or [None])[0]
     return (
-        model_config.is_multimodal
-        and model_config.hf_config.architectures[0] in _BIDIRECTIONAL_IMAGE_BLOCK_ARCHS
+        model_config.is_multimodal and architecture in _BIDIRECTIONAL_IMAGE_BLOCK_ARCHS
     )
 
 
@@ -653,6 +680,11 @@ def _intel_xpu_chunk_fits_page(cfg: Any) -> bool:
     return (chunk // cfg.attn_dp_size) % page_size == 0
 
 
+def intel_xpu_mha_limits() -> Optional[_IntelXpuMhaLimits]:
+    """The MHA kernel limits of this XPU's architecture; None for an unlisted one."""
+    return _INTEL_XPU_MHA_LIMITS.get(get_platform().xpu_arch)
+
+
 def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
     """Whether the intel_xpu MHA kernels serve this model and KV-cache config.
 
@@ -662,6 +694,11 @@ def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
     explicit --attention-backend intel_xpu is not routed through here and still
     reaches the kernel.
     """
+    limits = intel_xpu_mha_limits()
+    if limits is None:
+        return False
+    if model_config.dtype not in limits.dtypes:
+        return False
     if not _intel_xpu_kv_cache_is_unquantized(cfg, model_config):
         return False
     # SplitDecodeKernelRunner::initialize sizes V/O from params.d instead of
@@ -669,12 +706,13 @@ def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
     if model_config.has_asymmetric_kv:
         return False
     head_dims = {qk for qk, _vo in _attn_head_dim_pairs(model_config)}
-    if not head_dims.issubset(_INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES):
+    if not head_dims.issubset(limits.paged_head_sizes):
         return False
-    # sgl_kernel generates the soft-cap FMHA variants for two head sizes only;
-    # any other size raises inside torch.ops.sgl_kernel.fwd on the first forward.
+    if cfg.page_size == 1 and not head_dims.issubset(limits.nopage_head_sizes):
+        return False
+    # Any other head size raises inside torch.ops.sgl_kernel.fwd on the first forward.
     if _needs_logit_soft_cap(model_config) and not head_dims.issubset(
-        _INTEL_XPU_SOFT_CAP_HEAD_SIZES
+        limits.soft_cap_head_sizes
     ):
         return False
     if model_config.has_attention_sinks and head_dims != {_INTEL_XPU_SINK_HEAD_SIZE}:
@@ -685,12 +723,14 @@ def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
     # ModelConfig sets use_alibi for Baichuan only, hence the getattr.
     # page_size 1 raises "alibi_slopes requires page_size > 1" in sgl_kernel.
     if getattr(model_config, "use_alibi", False) and (
-        head_dims != {_INTEL_XPU_ALIBI_HEAD_SIZE} or cfg.page_size == 1
+        not head_dims.issubset(limits.alibi_head_sizes) or cfg.page_size == 1
     ):
         return False
     # The same no-page path carries no block mask either: "bidirectional_block_ids
-    # (bidirectional-block mask) requires page_size > 1". The paged sizes keep it.
-    if cfg.page_size == 1 and _needs_bidirectional_image_blocks(model_config):
+    # (bidirectional-block mask) requires page_size > 1". Xe2's paged sizes keep it.
+    if _needs_bidirectional_image_blocks(model_config) and (
+        cfg.page_size == 1 or not limits.paged_bidirectional_blocks
+    ):
         return False
     if _needs_xai_temperature_scaling(model_config):
         return False
