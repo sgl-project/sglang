@@ -1889,6 +1889,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             or v is None
         ):
             return None
+        if not self._fused_kv_pool_eligible:
+            # key()/value() of a quantized pool dequantize the whole layer.
+            self._resolve_prims_ts(layer=layer, k_buffer=None)
+            return None
         pool = self.token_to_kv_pool
         kc = pool.layer_router.read(layer.layer_id).key()
         vc = pool.layer_router.read(layer.layer_id).value()

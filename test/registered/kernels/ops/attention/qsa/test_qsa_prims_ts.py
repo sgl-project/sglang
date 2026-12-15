@@ -418,5 +418,25 @@ def test_backend_declines_other_compute_capability(monkeypatch):
     assert torch.equal(pool.get_key_buffer(0), stored)
 
 
+@needs_sparse
+def test_backend_declines_quantized_pool_before_reading_it(monkeypatch):
+    """A quantized pool, such as the FP4 cache Qwen4 uses by default on Blackwell,
+    keeps the default path, and the hook declines before it reads K or V: on such a
+    pool ``key()`` and ``value()`` dequantize the whole layer."""
+    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+        FP4E4M3Block16KVCacheMethod,
+    )
+
+    fp4 = dict(quant_method=FP4E4M3Block16KVCacheMethod())
+    backend, pool, step, blocks, _ = backend_step(9, pool_kwargs=fp4, **OPT_IN)
+
+    def dequantize(*args, **kwargs):
+        raise AssertionError("the hook dequantized the pool")
+
+    monkeypatch.setattr(pool.quant_method, "dequantize_kv_tensor", dequantize)
+    assert backend._try_prims_ts_decode(**step, indices=blocks) is None
+    assert backend._prims_ts_resolved and backend._prims_ts is None
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
