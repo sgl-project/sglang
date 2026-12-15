@@ -244,13 +244,10 @@ def init_custom_process_group(
     pg_options_param_name = (
         "backend_options" if torch_release >= (2, 6) else "pg_options"
     )
-    # The custom group spans independently launched processes, so it must not be
-    # split from this process's default group, which torch does whenever that
-    # group is bound to a device and runs the same backend (NCCL2 binds at init,
-    # legacy NCCL when given a device_id). The split cannot reach the other
-    # side's ranks: NCCL2 returns a non-member, and legacy NCCL a one-rank
-    # communicator that reduces locally. Hide the binding while creating the
-    # group, and keep its device, which NCCL2 would otherwise guess from the rank.
+    # Torch splits a new group from the default group when that group is bound to
+    # a device, and a split cannot reach the ranks of another launch. Hide the
+    # binding while creating the group, but keep its device, which NCCL2 would
+    # otherwise guess from the group rank.
     default_pg = _world.default_pg
     saved_bound_device_id = (
         default_pg.bound_device_id if default_pg is not None else None

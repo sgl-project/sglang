@@ -10,17 +10,16 @@ from sglang.srt.utils import init_custom_process_group
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=60, stage="base-b", runner_config="2-gpu-large")
+register_cuda_ci(est_time=60, stage="nightly", runner_config="2-gpu-large")
 
 _WORLD = 2
 
 
 def _run(rank, default_port, custom_port):
-    # The GPU differs from the group rank, so a device guessed from the rank fails.
+    # Each rank is its own launch with a one-rank default group bound to a GPU
+    # that differs from its group rank, so a device guessed from the rank fails.
     device = torch.device("cuda", _WORLD - 1 - rank)
     torch.cuda.set_device(device)
-    # Each rank is its own launch with a one-rank default group, like a trainer
-    # and an sglang worker; device_id binds that group to the GPU.
     dist.init_process_group(
         "nccl",
         init_method=f"tcp://127.0.0.1:{default_port + rank}",
