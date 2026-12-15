@@ -6,6 +6,7 @@ from torch import nn
 from sglang.kernels.ops.gemm.inkling2_linear import linear
 from sglang.kernels.ops.mamba.inkling2_sconv import (
     routed_sconv_epilogue,
+    sconv_prefill_finalize,
     short_convolution,
 )
 from sglang.kernels.ops.mamba.inkling_sconv_triton import update_sconv_cache
@@ -114,6 +115,7 @@ class ShortConvolution(InklingShortConvolution):
             track_mask=forward_batch.mamba_track_mask if decode else None,
             track_indices=meta.track_cache_indices if decode else None,
             window=self._intermediate_window() if verify else None,
+            window_rows=self.verify_scratch_rows(forward_batch) if verify else None,
         )
         if extend:
             update_sconv_cache(
@@ -143,5 +145,47 @@ class ShortConvolution(InklingShortConvolution):
             track_mask=None if verify else forward_batch.mamba_track_mask,
             track_indices=None if verify else meta.track_cache_indices,
             window=self._intermediate_window() if verify else None,
+            window_rows=self.verify_scratch_rows(forward_batch) if verify else None,
             round_bf16=routed.rows.dtype == torch.float32,
         )
+
+    def prefill_finalize_epilogue(self, hidden_states, attention, partial, forward_batch):
+        """Extend prefill: fused static SConv + finalize_layer residual update."""
+        assert not self.is_dynamic
+        meta = self._conv_state(forward_batch)
+        cache = self._sconv_cache()
+        self._prepare_extend_sconv_cache(
+            forward_batch, cache, hidden_states, meta.track_conv_indices
+        )
+        out = sconv_prefill_finalize(
+            hidden_states,
+            self._weight_2d(),
+            cache,
+            meta.precomputed,
+            attention,
+            partial,
+        )
+        if out is None:
+            conv = short_convolution(
+                hidden_states,
+                self._weight_2d(),
+                cache,
+                meta.precomputed,
+                decode=False,
+            )
+            if partial is None:
+                out = attention + conv
+            else:
+                from sglang.kernels.ops.elementwise.inkling2_residual_add import (
+                    residual_add,
+                )
+
+                out = residual_add(partial, attention, conv)
+        update_sconv_cache(
+            x=hidden_states,
+            sconv_cache=cache,
+            cache_indices=meta.cache_indices,
+            has_initial_state=meta.has_initial_state,
+            query_start_loc=meta.query_start_loc,
+        )
+        return out
