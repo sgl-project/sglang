@@ -20,7 +20,7 @@ from sglang.test.ascend.test_ascend_utils import (
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(
-    est_time=5400,
+    est_time=3600,
     suite="",
     nightly=True,
     disabled="performance testcase",
@@ -225,12 +225,13 @@ GLM_5_3_PD_SEP_MODEL_CONFIG = {
 # 16k/1k workload with a 0% prefix cache hit rate. run_aisbench.sh only enters
 # the aisbench prefix mode when repeat_rate > 0, so repeat_rate=0 runs the
 # standard perf mode, where every prompt is a different GSM8K question.
+# This workload measured 1570.4 token/s, so the baseline keeps about 10%
+# headroom on top of the -2% assertion tolerance.
 GLM_5_3_16K_PREFIX0_WORKLOAD = {
     "input_len": 16384,
     "repeat_rate": 0,
     "dataset_path": "/tmp/datasets/gsm8k_in16k/test.jsonl",
-    # No measured baseline yet for this workload, so only the TPOT baseline is checked.
-    "output_token_throughput": None,
+    "output_token_throughput": 1400,
 }
 
 
@@ -257,7 +258,9 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1k_Prefix90_20ms(
     repeat_rate = 0.9
     dp = 16
     tpot = 20
-    output_token_throughput = 800
+    # The 128k/1k prefix90 run measured 1323.4 token/s, so the baseline keeps
+    # about 10% headroom on top of the -2% assertion tolerance.
+    output_token_throughput = 1200
 
     @classmethod
     def setUpClass(cls):
