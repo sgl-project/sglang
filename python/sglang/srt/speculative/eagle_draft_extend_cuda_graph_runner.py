@@ -447,13 +447,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
     def captures_top1(self) -> bool:
         """Whether the captured draft extend also runs what the worker's eager path
-        runs after the forward: the stock top-1 proposal and the DSA seed gather
-        (SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH)."""
+        runs after the forward: the stock top-1 proposal and the DSA seed gather."""
         from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
 
         return (
-            envs.SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH.get()
-            and self.draft_runtime is STOCK_EAGLE_DRAFT_RUNTIME
+            self.draft_runtime is STOCK_EAGLE_DRAFT_RUNTIME
             and self.eagle_worker.topk == 1
             and not get_spec().speculative_use_rejection_sampling
             and _is_cuda
