@@ -616,7 +616,14 @@ def launch_gluon_qsa_sparse_attention_gfx950(
         return output
     # Workgroups own up to 16 query heads of one KV head's GQA group.
     head_blocks = triton.cdiv(group, 16)
-    num_splits = _num_splits(rows * num_kv_heads * head_blocks, width)
+    # Batch-invariant mode must not change the reduction with batch size.
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    num_splits = (
+        1
+        if is_batch_invariant_mode_enabled()
+        else _num_splits(rows * num_kv_heads * head_blocks, width)
+    )
     use_split = num_splits > 1
     if use_split:
         partial_out = torch.empty(

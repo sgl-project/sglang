@@ -1912,13 +1912,28 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
+        sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
+        prefix_lens = [
+            sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
+        ]
+        has_prefix = any(prefix_lens)
         gfx950_attention = _resolve_gfx950_sparse_attention()
-        if save_kv_cache and layout is None and gfx950_attention is not None:
+        # Skip Gluon when KV-sharded (scratch rows vs global slots) or on a
+        # fresh FP8-cache prompt (keep the direct BF16 k/v path below).
+        if (
+            save_kv_cache
+            and layout is None
+            and self._kv_shard_pool is None
+            and gfx950_attention is not None
+        ):
             # The current chunk's K/V was stored above, so every selected token is in the pool.
             pool = self.token_to_kv_pool
             k_buffer = pool.layer_router.read(layer.layer_id).key()
             v_buffer = pool.layer_router.read(layer.layer_id).value()
-            if _gfx950_attention_supported(q, k_buffer, v_buffer):
+            if _gfx950_attention_supported(q, k_buffer, v_buffer) and (
+                has_prefix or k_buffer.dtype == torch.bfloat16
+            ):
                 metadata = self._resolve_metadata(forward_batch)
                 slots = self._logical_to_physical(topk_indices, metadata)
                 output = gfx950_attention(
@@ -1935,11 +1950,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 return self._pad_extend_output(
                     output.reshape(q.shape[0], -1), num_output_rows
                 )
-        extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
-        sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
-        prefix_lens = [
-            sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
-        ]
         cu_seqlens_q = F.pad(
             forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
             (1, 0),
