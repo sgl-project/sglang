@@ -13,7 +13,7 @@ import unittest
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.linear import MergedColumnParallelLinear
+from sglang.srt.layers.linear import MergedColumnParallelLinear, QKVParallelLinear
 from sglang.srt.layers.quantization.blockwise_int8 import BlockInt8Config
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.utils import get_device_sm, is_sail
@@ -193,23 +193,23 @@ class TestSailW8A8Int8LinearNumerics(_Int8LinearCheck):
                 with self.subTest(fused=fused):
                     layer = MergedColumnParallelLinear(
                         input_size=k,
-                        output_sizes=[64, 64],
+                        output_sizes=[64, 32],
                         bias=True,
                         params_dtype=torch.bfloat16,
                         quant_config=ct_tensor,
                         prefix="model.layers.0.mlp.gate_up_proj",
                         parallel_group="replicated",
                     ).cuda()
-                    b = torch.randn((128,), device="cuda", dtype=torch.bfloat16) / 10
+                    b = torch.randn((96,), device="cuda", dtype=torch.bfloat16) / 10
                     layer.bias.data.copy_(b)
                     if fused:
                         w_int8, scale, w_dequant = _quantize_int8_tensor(
-                            rand_bf16(128, 10)
+                            rand_bf16(96, 10)
                         )
                         load_linear_weights(layer, weight=w_int8, weight_scale=scale)
                     else:
                         q0, s0, d0 = _quantize_int8_tensor(rand_bf16(64, 20))
-                        q1, s1, d1 = _quantize_int8_tensor(rand_bf16(64, 5))
+                        q1, s1, d1 = _quantize_int8_tensor(rand_bf16(32, 5))
                         w_dequant = torch.cat([d0, d1], dim=0)
                         load_linear_weights(
                             layer, shard_id=0, weight=q0, weight_scale=s0
@@ -225,6 +225,72 @@ class TestSailW8A8Int8LinearNumerics(_Int8LinearCheck):
                     out, _ = layer(x)
                     ref = x.float() @ w_dequant.T + b.float()
                     assert_output_close(self, out, ref, rtol=5e-2, atol=1e-1)
+
+    def test_compressed_tensors_qkv_reload_under_cudagraph(self):
+        """Captured graphs read updated Q/K/V weights and scales after in-place reloads."""
+
+        def build(cfg):
+            return QKVParallelLinear(
+                256,
+                64,
+                2,
+                1,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=cfg,
+                parallel_group="replicated",
+            ).cuda()
+
+        def load(layer, strategy: str, version: int):
+            gen = torch.Generator(device="cuda").manual_seed(version * 100)
+            for i, (shard, rows) in enumerate(zip("qkv", (128, 64, 64)), 1):
+                w = torch.randint(
+                    -64, 64, (rows, 256), generator=gen, device="cuda", dtype=torch.int8
+                )
+                shape = (rows, 1) if strategy == "channel" else (1,)
+                s = (
+                    torch.rand(shape, generator=gen, device="cuda") / 256
+                    + i * version / 128
+                )
+                layer.weight.weight_loader(layer.weight, w, shard)
+                layer.weight_scale.weight_loader(layer.weight_scale, s, shard)
+            layer.quant_method.process_weights_after_loading(layer)
+
+        torch.manual_seed(23)
+        for strategy in ("channel", "tensor"):
+            for dense, m in ((True, 1), (False, 8)):
+                with (
+                    self.subTest(strategy=strategy, dense=dense),
+                    envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(dense),
+                ):
+                    x = torch.randn((m, 256), device="cuda", dtype=torch.bfloat16) / 10
+                    cfg = make_compressed_tensors_w8a8_int8_config(strategy)
+                    layer = build(cfg)
+                    load(layer, strategy, 1)
+                    self.assertEqual(layer.scheme.use_deepgemm, dense)
+                    for _ in range(3):
+                        layer(x)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        graph_out, _ = layer(x)
+                    graph.replay()
+                    out_a = graph_out.clone()
+
+                    load(layer, strategy, 2)
+                    graph.replay()
+
+                    fresh_b = build(cfg)
+                    load(fresh_b, strategy, 2)
+                    expected_b, _ = fresh_b(x)
+                    self.assertFalse(torch.equal(out_a, graph_out))
+                    torch.testing.assert_close(graph_out, expected_b, rtol=0, atol=0)
+
+                    layer.weight_scale.data.mul_(2)
+                    graph.replay()
+                    torch.testing.assert_close(
+                        graph_out, expected_b * 2, rtol=0, atol=0
+                    )
+                    del graph
 
 
 @unittest.skipIf(is_sail(), "blockwise INT8 has no SAIL-specific path")

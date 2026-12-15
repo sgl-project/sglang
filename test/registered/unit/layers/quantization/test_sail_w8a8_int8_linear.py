@@ -19,6 +19,7 @@ from sglang.srt.hardware_backend.sail.quantization.w8a8_int8_linear import (
     can_use_sail_deepgemm_int8_linear,
     sail_apply_w8a8_int8_linear,
 )
+from sglang.srt.layers.linear import QKVParallelLinear, ReplicatedLinear
 from sglang.srt.layers.quantization import w8a8_int8 as w8a8_int8_mod
 from sglang.srt.layers.quantization.compressed_tensors import (
     compressed_tensors as ct_mod,
@@ -180,9 +181,7 @@ class TestSailW8A8Int8Linear(CustomTestCase):
         scheme.process_weights_after_loading(layer)
 
         self.assertTrue(scheme.use_deepgemm)
-        self.assertEqual(tuple(layer.weight.shape), (128, 96))
-        self.assertTrue(layer.weight.t().is_contiguous())
-        self.assertTrue(torch.equal(layer.weight.t(), raw_w))
+        self.assertTrue(torch.equal(layer.weight, raw_w))
         self.assertTrue(torch.equal(layer.weight_scale, raw_s))
 
     def test_process_weights_after_loading_tensor(self):
@@ -191,23 +190,45 @@ class TestSailW8A8Int8Linear(CustomTestCase):
             [124, 125, 126, 127, -127, -128, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
             dtype=torch.int8,
         )
-        scheme, layer = _build_scheme_layer(
-            strategy=QuantizationStrategy.TENSOR, partitions=[4, 4], k=16
-        )
-        raw_w = row.repeat(8, 1)
-        layer.weight.data.copy_(raw_w)
-        layer.weight_scale.data.copy_(torch.tensor([0.01, 0.04], dtype=torch.float32))
-        scheme.process_weights_after_loading(layer)
+        raw_w = row.repeat(15, 1)
+        raw_s = torch.tensor([0.01, 0.04], dtype=torch.float32)
 
-        expected_scales = torch.tensor([[0.01]] * 4 + [[0.04]] * 4, dtype=torch.float32)
-        self.assertEqual(tuple(layer.weight.shape), (16, 8))
-        self.assertTrue(torch.equal(layer.weight.t(), raw_w))
-        self.assertTrue(torch.equal(layer.weight_scale, expected_scales))
+        # Sharded loaders run process_weights_after_loading before copying state_dict.
+        with torch.device("meta"):
+            scheme, layer = _build_scheme_layer(
+                strategy=QuantizationStrategy.TENSOR, partitions=[4, 11], k=16
+            )
+        layer.to_empty(device="cpu")
+        layer.weight.data.copy_(raw_w)
+        layer.weight_scale.data.zero_()
+        scheme.process_weights_after_loading(layer)
+        self.assertTrue(torch.equal(layer.weight, raw_w))
+
+        raw_w = raw_w.flip(1)
+        layer.state_dict()["weight"].copy_(raw_w)
+        layer.state_dict()["weight_scale"].copy_(raw_s)
+        self.assertEqual(set(layer.state_dict()), {"weight", "weight_scale"})
+
+        x = torch.eye(16, dtype=torch.bfloat16)
+        with self._mock_gemm_backends(expected_layer=layer) as calls:
+            out = scheme.apply_weights(layer, x)
+        self.assertEqual(calls, {"deepgemm": 0, "triton": 1})
+        scales = torch.tensor([0.01] * 4 + [0.04] * 11, dtype=torch.float32)
+        oracle = (raw_w.t().float() * scales).to(torch.bfloat16)
+        self.assertTrue(torch.equal(out, oracle))
 
     @contextmanager
-    def _mock_gemm_backends(self):
+    def _mock_gemm_backends(self, expected_layer=None):
         calls = {"deepgemm": 0, "triton": 0}
         real_quant = sail_w8a8_linear.per_token_quant_int8
+
+        def check_storage(w_view, b_s):
+            if expected_layer is not None:
+                self.assertEqual(w_view.data_ptr(), expected_layer.weight.data_ptr())
+                if expected_layer.weight_scale.ndim == 2:
+                    self.assertEqual(
+                        b_s.data_ptr(), expected_layer.weight_scale.data_ptr()
+                    )
 
         def checked_per_token_quant(x):
             self.assertTrue(x.is_contiguous())
@@ -215,17 +236,18 @@ class TestSailW8A8Int8Linear(CustomTestCase):
 
         def fake_gemm_nt_i8i8bf16(a, a_s, b_nt, b_s, out):
             calls["deepgemm"] += 1
+            check_storage(b_nt, b_s)
             self.assertTrue(b_nt.is_contiguous())
+            self.assertTrue(b_s.is_contiguous())
             self.assertEqual(tuple(a_s.shape), (a.shape[0], 1))
             self.assertEqual(tuple(b_s.shape), (b_nt.shape[0], 1))
             out.copy_(_scaled_mm_fp32(a, a_s, b_nt, b_s).to(torch.bfloat16))
 
         def fake_triton_scaled_mm(a, b, a_s, b_s, out_dtype, bias=None):
             calls["triton"] += 1
-            acc = _scaled_mm_fp32(a, a_s, b.t(), b_s)
-            if bias is not None:
-                acc = acc + bias.float()
-            return acc.to(out_dtype)
+            check_storage(b, b_s)
+            out = _scaled_mm_fp32(a, a_s, b.t(), b_s).to(out_dtype)
+            return out + bias if bias is not None else out
 
         fake_ops = SimpleNamespace(gemm_nt_i8i8bf16=fake_gemm_nt_i8i8bf16)
         with (
@@ -312,15 +334,85 @@ class TestSailW8A8Int8Linear(CustomTestCase):
         layer.weight.data.copy_(w_nk)
         layer.weight_scale.data.copy_(ws)
 
-        with self._mock_gemm_backends() as calls:
+        with self._mock_gemm_backends(expected_layer=layer) as calls:
             scheme.process_weights_after_loading(layer)
             out = scheme.apply_weights(layer, x, bias=bias)
 
         self.assertFalse(scheme.use_deepgemm)
         self.assertEqual(calls, {"deepgemm": 0, "triton": 1})
         x_q, x_s = sail_w8a8_linear.per_token_quant_int8(x)
-        oracle = (_scaled_mm_fp32(x_q, x_s, w_nk, ws) + bias.float()).to(torch.bfloat16)
+        oracle = _scaled_mm_fp32(x_q, x_s, w_nk, ws).to(torch.bfloat16) + bias
         self.assertTrue(torch.equal(out, oracle))
+
+    def test_linear_reload_preserves_buffers_and_scales(self):
+        """In-place weight reloads preserve parameter loaders, addresses, and scales."""
+        x = torch.eye(64, dtype=torch.bfloat16)
+        qkv = (("q", 64), ("k", 32), ("v", 32))
+        cases = (
+            ("channel", qkv),
+            ("tensor", qkv),
+            ("tensor", ((None, 48),)),
+        )
+
+        for strategy, shards in cases:
+            with self.subTest(strategy=strategy, partitions=len(shards)):
+                cfg = make_compressed_tensors_w8a8_int8_config(strategy)
+                with _patch_ct_platform(sail=True):
+                    layer = (
+                        QKVParallelLinear(
+                            64,
+                            16,
+                            4,
+                            2,
+                            bias=False,
+                            params_dtype=torch.bfloat16,
+                            quant_config=cfg,
+                            parallel_group="replicated",
+                        )
+                        if len(shards) > 1
+                        else ReplicatedLinear(
+                            64,
+                            48,
+                            bias=False,
+                            params_dtype=torch.bfloat16,
+                            quant_config=cfg,
+                        )
+                    )
+
+                def load_and_run(version: int):
+                    gen = torch.Generator().manual_seed(version * 97)
+                    parts = []
+                    for i, (shard, rows) in enumerate(shards, 1):
+                        w = torch.randint(
+                            -64, 64, (rows, 64), generator=gen, dtype=torch.int8
+                        )
+                        s = (
+                            torch.rand((rows, 1), generator=gen) / 64 + i * version / 32
+                            if strategy == "channel"
+                            else torch.tensor([i * version / 32], dtype=torch.float32)
+                        )
+                        args = () if shard is None else (shard,)
+                        layer.weight.weight_loader(layer.weight, w, *args)
+                        layer.weight_scale.weight_loader(layer.weight_scale, s, *args)
+                        parts.append(w.t().float() * s.reshape(1, -1))
+                    layer.quant_method.process_weights_after_loading(layer)
+                    self.assertEqual(
+                        set(dict(layer.named_parameters())), {"weight", "weight_scale"}
+                    )
+                    with self._mock_gemm_backends(expected_layer=layer):
+                        out, _ = layer(x)
+                    self.assertTrue(
+                        torch.equal(out, torch.cat(parts, dim=1).to(torch.bfloat16))
+                    )
+                    ptrs = tuple(
+                        t.data_ptr() for t in (*layer.parameters(), *layer.buffers())
+                    )
+                    return out, ptrs
+
+                out_a, ptrs_a = load_and_run(1)
+                out_b, ptrs_b = load_and_run(2)
+                self.assertEqual(ptrs_a, ptrs_b)
+                self.assertFalse(torch.equal(out_a, out_b))
 
 
 if __name__ == "__main__":
