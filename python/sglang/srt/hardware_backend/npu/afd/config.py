@@ -307,7 +307,8 @@ def validate_attention(args, model):
         raise ValueError(
             "CAMP2P prefill graph needs non-speculative V4 with dsv4 attention and FFN graph"
         )
-    if getattr(args, "enable_two_batch_overlap", False) and (
+    overlap = getattr(args, "enable_two_batch_overlap", False)
+    if overlap and (
         args.tp_size != 1
         or args.speculative_algorithm is not None
         or (
@@ -320,6 +321,15 @@ def validate_attention(args, model):
             "AFD two-batch overlap needs TP1 without speculation and eager "
             "prefill, plus Async CAM for V4 decode graphs or a V2 dense prefix"
         )
+    if overlap:
+        from sglang.srt.environ import envs
+
+        for threshold in (
+            envs.SGLANG_NPU_AFD_DBO_PREFILL_MIN_TOKENS,
+            envs.SGLANG_NPU_AFD_DBO_DECODE_MIN_TOKENS,
+        ):
+            if threshold.get() < 2:
+                raise ValueError(f"{threshold.name} must be at least 2")
     cfg.source_rank(
         args.tp_size - 1, args.tp_size, replicas=getattr(args, "dp_size", 1)
     )

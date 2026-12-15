@@ -349,6 +349,8 @@ class TestAFD(unittest.TestCase):
             replace(decode, elastic_dir="relative")
 
     def test_overlap_contract(self):
+        from sglang.srt.environ import envs
+
         args = {
             "afd_config": json.dumps(asdict(self.cfg)),
             "device": "npu",
@@ -365,6 +367,15 @@ class TestAFD(unittest.TestCase):
             "speculative_algorithm": None,
         }
         validate_attention(SimpleNamespace(**args), self.model)
+        for threshold in (
+            envs.SGLANG_NPU_AFD_DBO_PREFILL_MIN_TOKENS,
+            envs.SGLANG_NPU_AFD_DBO_DECODE_MIN_TOKENS,
+        ):
+            with (
+                threshold.override(1),
+                self.assertRaisesRegex(ValueError, threshold.name),
+            ):
+                validate_attention(SimpleNamespace(**args), self.model)
         validate_attention(
             SimpleNamespace(**(args | {"disable_decode_cuda_graph": False})),
             self.model,

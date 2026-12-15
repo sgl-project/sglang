@@ -118,6 +118,15 @@ can set `AFD_DBO=1` on prefill alone and use `AFD_DECODE_GRAPH=1`
 on decode. Set role-specific options in their respective shells. DBO
 can increase latency substantially on small decode batches.
 
+With DBO enabled, set `SGLANG_NPU_AFD_DBO_PREFILL_MIN_TOKENS` and
+`SGLANG_NPU_AFD_DBO_DECODE_MIN_TOKENS` on attention workers to choose
+the minimum token count for a local split. Both default to 2 and must be
+at least 2. For example, a decode minimum of 16 leaves batches of 1–15
+requests unsplit even when the graph bucket holds 16. These batches run
+eagerly because the decode graphs capture two microbatches. A prefill
+minimum counts new tokens across the batch. Existing split alignment
+requirements still apply.
+
 V4 Async CAM can also combine `AFD_DBO=1` and `AFD_DECODE_GRAPH=1`.
 Graph replay divides the padded batch at the capture-time cut. Each half
 receives the live SWA slots and the compact C4/C128 slots for requests

@@ -1003,7 +1003,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             or (
                 get_disagg().afd_config is not None
                 and forward_batch.forward_mode.is_decode()
-                and forward_batch.batch_size >= 2
+                and forward_batch.batch_size
+                >= envs.SGLANG_NPU_AFD_DBO_DECODE_MIN_TOKENS.get()
             )
         )
 

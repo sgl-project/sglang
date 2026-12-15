@@ -12,6 +12,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
     compute_split_seq_index,
     compute_split_token_index,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
@@ -96,7 +97,12 @@ def prepare_local_batch(batch):
     ):
         return
     n = len(batch.input_ids)
-    if n < 2:
+    minimum = (
+        envs.SGLANG_NPU_AFD_DBO_DECODE_MIN_TOKENS
+        if batch.forward_mode.is_decode()
+        else envs.SGLANG_NPU_AFD_DBO_PREFILL_MIN_TOKENS
+    )
+    if n < minimum.get():
         return
     per_seq = 1 if batch.forward_mode.is_decode() else None
     index = compute_split_seq_index(

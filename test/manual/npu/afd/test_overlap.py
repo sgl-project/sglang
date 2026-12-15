@@ -101,6 +101,21 @@ class TestDispatchOrder(unittest.TestCase):
 
 
 class TestSlotPartition(unittest.TestCase):
+    def test_local_split_minimum(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.afd.overlap import prepare_local_batch
+
+        with (
+            envs.SGLANG_NPU_AFD_DBO_PREFILL_MIN_TOKENS.override(256),
+            envs.SGLANG_NPU_AFD_DBO_DECODE_MIN_TOKENS.override(16),
+        ):
+            for mode, n in ((ForwardMode.EXTEND, 255), (ForwardMode.DECODE, 15)):
+                batch = SimpleNamespace(
+                    forward_mode=mode, input_ids=range(n), tbo_children=None
+                )
+                prepare_local_batch(batch)
+                self.assertIsNone(batch.tbo_children)
+
     def test_graph_decode_padding(self):
         parent = SimpleNamespace(
             batch_size=8,
