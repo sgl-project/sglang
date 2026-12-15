@@ -31,3 +31,24 @@ cargo test -p sglang-api-types --test json_parity
 These tests are written but have not been executed. Only code generation and
 static checks have run; compilation, CPU execution, live engine restart and GPU
 validation remain pending. Tracking: https://github.com/sgl-project/sglang/issues/38075.
+
+## Process checkpoints
+
+With `SGLANG_RUST_SERVER=1`, use a single data-parallel rank, `--enable-memory-saver`
+and `--admin-api-key`. The native gRPC listener (`--grpc-port`) is incompatible
+with an admin key. Send the key as a bearer token on the HTTP requests below.
+
+1. Call `POST /checkpoint/prepare` or pass `--checkpoint-prepare-on-startup` to
+   prepare after warmup. The default mode aborts in-flight generation. Use
+   `POST /checkpoint/prepare?mode=retract` to requeue requests instead. After
+   restore the scheduler recomputes their prefixes, so subsequent tokens can
+   differ from uninterrupted generation even with greedy decoding.
+2. Poll `GET /checkpoint/status`. Only HTTP 200 (`prepared`) signals that the
+   scheduler has released the KV cache. An external tool captures the process.
+3. Call `POST /checkpoint/restore` on the restored process or in place. It
+   resumes the KV cache and releases the checkpoint pause. A repeated restore
+   leaves a subsequent user pause intact.
+
+Use `/ready` to check whether the frontend is accepting generation. It returns
+503 while paused. A successful prepare response alone does not establish that
+the process is ready to capture.

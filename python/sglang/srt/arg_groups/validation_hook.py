@@ -435,6 +435,11 @@ def check_server_args(server_args: Any):
         check_pipeline_parallel_compat(cfg)
 
     if cfg.checkpoint_prepare_on_startup:
+        if envs.SGLANG_RUST_SERVER.get() and num_dp_ranks_of(cfg) > 1:
+            raise ValueError(
+                "--checkpoint-prepare-on-startup requires a single DP rank "
+                "on the Rust server"
+            )
         assert cfg.enable_memory_saver, (
             "--checkpoint-prepare-on-startup requires --enable-memory-saver"
         )

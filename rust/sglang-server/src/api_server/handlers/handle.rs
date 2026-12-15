@@ -24,7 +24,6 @@ use crate::utils::error::Error;
 use crate::utils::fsm::RequestState;
 use crate::utils::threads::ThreadPanics;
 
-use super::checkpoint::CheckpointGate;
 use super::control::PEER_ABORT_MAX_IN_FLIGHT;
 use super::frontend_state::FrontendState;
 use super::generate::{Cancellation, Generation, Generations};
@@ -197,8 +196,9 @@ pub(super) struct CoreInner {
     pub(super) peer_abort_permits: tokio::sync::Semaphore,
     /// The pause flag and the model-facts cache; see `frontend_state`.
     pub(super) frontend: FrontendState,
-    /// Serializes this listener's checkpoint calls; see `checkpoint`.
-    pub(super) checkpoint: CheckpointGate,
+    /// True while a checkpoint owns the pause. Only prepare and restore
+    /// take the write lock. Ordinary control calls can still run together.
+    pub(super) checkpoint_pause: tokio::sync::RwLock<bool>,
     /// The generation requests this listener accepted and intake pushed to
     /// the local scheduler (see [`CoreHandle::set_pushed_counters`]).
     pub(super) pushed: OnceLock<Arc<PushedCounters>>,
@@ -237,7 +237,7 @@ impl CoreHandle {
                 graceful_close_timeout: OnceLock::new(),
                 peer_abort_permits: tokio::sync::Semaphore::new(PEER_ABORT_MAX_IN_FLIGHT),
                 frontend: FrontendState::new(&metadata),
-                checkpoint: CheckpointGate::default(),
+                checkpoint_pause: Default::default(),
                 metadata,
                 pushed: OnceLock::new(),
             }),

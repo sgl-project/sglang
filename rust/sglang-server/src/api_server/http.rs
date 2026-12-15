@@ -1,7 +1,6 @@
 mod anthropic;
 pub(crate) mod app;
 mod auth;
-mod checkpoint;
 mod connections;
 mod corpus;
 pub(crate) mod generate_body_hook;
