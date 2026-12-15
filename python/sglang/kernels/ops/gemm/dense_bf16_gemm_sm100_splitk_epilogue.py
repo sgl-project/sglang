@@ -60,6 +60,9 @@ _TMEM_POINTER_BYTES = 4
 #: Bytes per BF16/FP16 element.
 _AB_ELEMENT_BYTES = 2
 
+#: Bytes per FP32 operand element that the MMA reads as TF32.
+_TF32_ELEMENT_BYTES = 4
+
 #: Alignment of the A/B shared-memory buffers.
 _AB_BUFFER_ALIGN_BYTES = 1024
 
@@ -85,14 +88,15 @@ def _align_up(value: int, alignment: int) -> int:
 def _smem_bytes(
     tactic: SplitKTactic,
     ab_stages: int,
+    ab_element_bytes: int = _AB_ELEMENT_BYTES,
 ) -> int:
     """Mirror the device allocator's shared-memory layout."""
     cursor = (
         _align_up(
-            tactic.mma_m * _CTA_K * _AB_ELEMENT_BYTES * ab_stages,
+            tactic.mma_m * _CTA_K * ab_element_bytes * ab_stages,
             _AB_BUFFER_ALIGN_BYTES,
         )
-        + tactic.mma_n * _CTA_K * _AB_ELEMENT_BYTES * ab_stages
+        + tactic.mma_n * _CTA_K * ab_element_bytes * ab_stages
     )
 
     cursor = _align_up(cursor, _MBARRIER_BYTES)
@@ -117,12 +121,13 @@ def _smem_bytes(
 def _max_ab_stages_for(
     tactic: SplitKTactic,
     smem_capacity: int,
+    ab_element_bytes: int = _AB_ELEMENT_BYTES,
 ) -> int:
     return next(
         (
             stages
             for stages in range(_MAX_AB_STAGES, -1, -1)
-            if _smem_bytes(tactic, stages) <= smem_capacity
+            if _smem_bytes(tactic, stages, ab_element_bytes) <= smem_capacity
         ),
         0,
     )
@@ -136,6 +141,7 @@ def validate_tactic(
     *,
     smem_capacity: int = _SMEM_CAPACITY_BYTES,
     max_m: int = _MAX_M,
+    ab_element_bytes: int = _AB_ELEMENT_BYTES,
 ) -> None:
     """Reject a tactic that cannot serve ``(m, n, k)``."""
     if tactic.mma_m not in _SUPPORTED_MMA_M:
@@ -158,12 +164,12 @@ def validate_tactic(
             f"K={k} with CTA_K={_CTA_K} does not divide evenly across "
             f"split_k={tactic.split_k}"
         )
-    smem_bytes = _smem_bytes(tactic, tactic.ab_stages)
+    smem_bytes = _smem_bytes(tactic, tactic.ab_stages, ab_element_bytes)
     if smem_bytes > smem_capacity:
         raise ValueError(
             f"tactic {tactic} needs {smem_bytes} B of shared memory but only "
             f"{smem_capacity} B are available; max ab_stages is "
-            f"{_max_ab_stages_for(tactic, smem_capacity)}"
+            f"{_max_ab_stages_for(tactic, smem_capacity, ab_element_bytes)}"
         )
 
 
@@ -217,6 +223,7 @@ __all__ = [
     "run_splitk_dense",
     "run_splitk_dense_silu",
     "run_splitk_dense_gate",
+    "run_splitk_dense_tf32",
 ]
 
 
@@ -334,13 +341,57 @@ def _tcgen05_fence(*, before: bool, loc=None, ip=None) -> None:
 #: Rank that gathers partials and stores the output.
 OWNER_RANK = 0
 
+#: Named barrier of the ready-word epilogue (the gate epilogue uses 7).
+_READY_BARRIER_ID = 9
+
+#: Ready words: word 0 is the step; word _READY_WORD0 + 4 * b + q covers the
+#: 8-row public-M block b and the 64-column public-N quarter q.
+_READY_WORD0 = 4
+_READY_WORDS = 144
+_READY_QUARTERS = 4
+
+
+@dsl_user_op
+def _publish_ready_words(
+    ready_ptr: cute.Pointer,
+    offset_bytes: Int32,
+    num_blocks: int,
+    num_quarters: int,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Fence, then set this tile's ready words to the step in word 0.
+
+    Each relaxed store after ``fence.acq_rel.gpu`` releases the tile's stores.
+    """
+    stores = "".join(
+        f"st.relaxed.gpu.global.u32 [a+{4 * (_READY_QUARTERS * i + j)}], s;\n"
+        for i in range(num_blocks)
+        for j in range(num_quarters)
+    )
+    llvm.inline_asm(
+        None,
+        [ready_ptr.toint(loc=loc, ip=ip).ir_value(), offset_bytes.ir_value()],
+        "{\n.reg .u64 a;\n.reg .u64 d;\n.reg .u32 s;\n"
+        "ld.relaxed.gpu.global.u32 s, [$0];\n"
+        "cvt.u64.u32 d, $1;\n"
+        "add.u64 a, $0, d;\n"
+        "fence.acq_rel.gpu;\n" + stores + "}",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
 
 def _sigmoid_f32(v):
     return cute_math.rcp(cute_math.exp(v * -1.0) + 1.0)
 
 
 #: Epilogue modes; "none" preserves the vendored store path byte-for-byte.
-_EPILOGUE_MODES = ("none", "silu", "gate")
+#: "ready" stores as "none", then publishes per-tile ready words (mX).
+_EPILOGUE_MODES = ("none", "silu", "gate", "ready")
 
 #: Named barrier for the gate epilogue's SMEM staging round-trip.
 _GATE_BARRIER_ID = 7
@@ -376,6 +427,8 @@ class SplitKDenseGemmKernel:
 
         if epilogue_mode not in _EPILOGUE_MODES:
             raise ValueError(f"unsupported epilogue_mode={epilogue_mode}")
+        if epilogue_mode == "ready" and (has_bias or tactic.mma_m % 64):
+            raise ValueError("ready epilogue needs no bias and mma_m % 64 == 0")
         if epilogue_mode == "gate":
             if tactic.split_k != 1:
                 raise ValueError("gate epilogue requires split_k=1")
@@ -453,7 +506,7 @@ class SplitKDenseGemmKernel:
         mB: cute.Tensor,  # (Gemm_N, Gemm_K, Gemm_L), K-major
         mC: cute.Tensor,  # (Gemm_M, Gemm_N, Gemm_L), M-major
         mBias: cute.Tensor,  # Broadcast bias; dead when has_bias=False
-        mX: cute.Tensor,  # Gate activation; dead unless epilogue_mode="gate"
+        mX: cute.Tensor,  # Gate activation ("gate") or ready words ("ready")
         mOut: cute.Tensor,  # Gate output; dead unless epilogue_mode="gate"
     ):
         """Allocate storage and dispatch the specialized warps."""
@@ -648,6 +701,25 @@ class SplitKDenseGemmKernel:
                 bidx,
                 n_idx,
             )
+            # After the owner's tile stores: publish the tile's ready words.
+            if cutlass.const_expr(self.epilogue_mode == "ready"):
+                if split_rank == OWNER_RANK:
+                    cute.arch.barrier(
+                        barrier_id=_READY_BARRIER_ID,
+                        number_of_threads=self.epilog_threads,
+                    )
+                    if cute.arch.thread_idx()[0] == 128:
+                        word = (
+                            _READY_WORD0
+                            + _READY_QUARTERS * (n_idx * (self.cta_n // 8))
+                            + bidx * (self.cta_m // 64)
+                        )
+                        _publish_ready_words(
+                            mX.iterator,
+                            Int32(word * 4),
+                            self.cta_n // 8,
+                            self.cta_m // 64,
+                        )
 
     @cute.experimental.jit
     def dma_warp(
@@ -956,6 +1028,9 @@ import torch as _torch
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
 
+#: Operand dtypes of ``run_splitk_dense_tf32``.
+_TF32_TORCH_DTYPES = (_torch.float32,)
+
 
 @cute.experimental.jit
 def _bmm_no_bias(
@@ -1020,6 +1095,54 @@ def _bmm_gate(
     )
 
 
+@cute.experimental.jit
+def _bmm_tf32(
+    gemm_op: cutlass.Constexpr,
+    a: cute.Tensor,
+    b: cute.Tensor,
+    c: cute.Tensor,
+    stream: _cuda.CUstream,
+):
+    c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
+    gemm_op(
+        _as_tf32(a, mode=[1, 2, 0]),
+        _as_tf32(b, mode=[2, 1, 0]),
+        c,
+        cute.make_tensor(c.iterator, cute.select(c.layout, mode=[0, 1, 2])),
+        c,
+        c,
+        stream,
+    )
+
+
+@cute.experimental.jit
+def _bmm_tf32_ready(
+    gemm_op: cutlass.Constexpr,
+    a: cute.Tensor,
+    b: cute.Tensor,
+    c: cute.Tensor,
+    ready: cute.Tensor,
+    stream: _cuda.CUstream,
+):
+    c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
+    gemm_op(
+        _as_tf32(a, mode=[1, 2, 0]),
+        _as_tf32(b, mode=[2, 1, 0]),
+        c,
+        cute.make_tensor(c.iterator, cute.select(c.layout, mode=[0, 1, 2])),
+        ready,
+        c,
+        stream,
+    )
+
+
+def _as_tf32(tensor: cute.Tensor, *, mode: list[int]) -> cute.Tensor:
+    return cute.make_tensor(
+        cute.recast_ptr(tensor.iterator, dtype=cutlass.TFloat32),
+        cute.select(tensor.layout, mode=mode),
+    )
+
+
 def _from_dlpack_dynamic(tensor, leading_dim: int, assumed_align: int = 32):
     return from_dlpack(tensor, assumed_align=assumed_align).mark_layout_dynamic(
         leading_dim=leading_dim
@@ -1064,6 +1187,9 @@ def _make_compile_repr_tensors(
             strict=True,
         )
     )
+    if epilogue_mode == "ready":
+        ready = _torch.zeros((_READY_WORDS,), dtype=_torch.int32, device="cuda")
+        return (*tensors, _from_dlpack_dynamic(ready, 0, assumed_align=16))
     if epilogue_mode == "gate":
         return (
             *tensors,
@@ -1125,6 +1251,7 @@ def _get_compiled_splitk_kernel(
     epilogue_mode: str = "none",
     epilogue_scale: float = 1.0,
     epilogue_group: int = 1,
+    tf32: bool = False,
 ):
     key = (
         dtype,
@@ -1136,11 +1263,13 @@ def _get_compiled_splitk_kernel(
         epilogue_group,
         *leading_dims,
     )
+    if tf32:
+        key += ("tf32",)
     cached = _SPLITK_COMPILE_CACHE.get(key)
     if cached is not None:
         return cached
 
-    if dtype not in _SUPPORTED_TORCH_DTYPES:
+    if dtype not in (_TF32_TORCH_DTYPES if tf32 else _SUPPORTED_TORCH_DTYPES):
         raise ValueError(
             f"split-K dense GEMM supports {_SUPPORTED_TORCH_DTYPES}; got {dtype}"
         )
@@ -1157,7 +1286,15 @@ def _get_compiled_splitk_kernel(
         dtype, has_bias, *leading_dims, epilogue_mode=epilogue_mode
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream().cuda_stream)
-    if epilogue_mode == "gate":
+    if tf32:
+        assert not has_bias and epilogue_mode in ("none", "ready")
+        if epilogue_mode == "ready":
+            compiled = cute_ext.compile(
+                _bmm_tf32_ready, kernel, *compile_tensors, stream
+            )
+        else:
+            compiled = cute_ext.compile(_bmm_tf32, kernel, *compile_tensors[:3], stream)
+    elif epilogue_mode == "gate":
         compiled = cute_ext.compile(_bmm_gate, kernel, *compile_tensors, stream)
     elif has_bias:
         compiled = cute_ext.compile(_bmm_bias, kernel, *compile_tensors, stream)
@@ -1167,7 +1304,9 @@ def _get_compiled_splitk_kernel(
     return compiled
 
 
-def _validate_runtime_tensors(a, b, bias, out) -> tuple[int, int, int]:
+def _validate_runtime_tensors(
+    a, b, bias, out, *, dtypes: tuple = _SUPPORTED_TORCH_DTYPES
+) -> tuple[int, int, int]:
     tensors = (a, b, out) + ((bias,) if bias is not None else ())
     if any(not isinstance(tensor, _torch.Tensor) for tensor in tensors):
         raise ValueError("a, b, out, and bias must be torch tensors")
@@ -1175,10 +1314,8 @@ def _validate_runtime_tensors(a, b, bias, out) -> tuple[int, int, int]:
         raise ValueError("split-K dense GEMM accepts only 2D tensors")
     if a.device.type != "cuda" or any(tensor.device != a.device for tensor in tensors):
         raise ValueError("all tensors must be on the same CUDA device")
-    if a.dtype not in _SUPPORTED_TORCH_DTYPES or any(
-        tensor.dtype != a.dtype for tensor in tensors
-    ):
-        raise ValueError("a, b, out, and bias must share BF16 or FP16 dtype")
+    if a.dtype not in dtypes or any(tensor.dtype != a.dtype for tensor in tensors):
+        raise ValueError(f"a, b, out, and bias must share one dtype of {dtypes}")
 
     def _is_dense_2d(tensor: _torch.Tensor) -> bool:
         rows, cols = tensor.shape
@@ -1323,3 +1460,69 @@ def run_splitk_dense_gate(
         stream,
     )
     return out
+
+
+def run_splitk_dense_tf32(
+    a,
+    b,
+    out,
+    *,
+    pdl: bool,
+    tactic: SplitKTactic,
+    max_m: int = _MAX_M,
+    ready_words=None,
+):
+    """Run ``A[M,K] @ B[K,N]`` on FP32 operands that the MMA reads as TF32.
+
+    ``out`` is FP32; there is no bias. With ``ready_words`` (a contiguous, 16-byte
+    aligned int32 [144]), each output tile then sets its words ``4 + 4 * b + q``
+    (8-row block ``b`` of M, 64-column quarter ``q`` of N) to word 0, after a
+    ``fence.acq_rel.gpu``; ``out`` is bitwise the same as without it.
+    """
+    m, n, k = _validate_runtime_tensors(a, b, None, out, dtypes=_TF32_TORCH_DTYPES)
+    validate_tactic(tactic, m, n, k, max_m=max_m, ab_element_bytes=_TF32_ELEMENT_BYTES)
+    epilogue_mode = "none"
+    if ready_words is not None:
+        _validate_ready_words(ready_words, m=m, n=n, tactic=tactic)
+        epilogue_mode = "ready"
+    cute_tensors = _to_cute_swap(a, b, out, None)
+    compiled = _get_compiled_splitk_kernel(
+        dtype=a.dtype,
+        tactic=tactic,
+        use_pdl=pdl,
+        has_bias=False,
+        leading_dims=cute_tensors[4],
+        epilogue_mode=epilogue_mode,
+        tf32=True,
+    )
+    stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
+    if ready_words is None:
+        compiled(*cute_tensors[:3], stream)
+    else:
+        ready = _from_dlpack_dynamic(ready_words, 0, assumed_align=16)
+        compiled(*cute_tensors[:3], ready, stream)
+    return out
+
+
+def _validate_ready_words(ready_words, *, m: int, n: int, tactic: SplitKTactic):
+    if (
+        ready_words.dtype != _torch.int32
+        or ready_words.shape != (_READY_WORDS,)
+        or not ready_words.is_contiguous()
+        or ready_words.data_ptr() % 16
+    ):
+        raise ValueError(
+            "ready_words must be a contiguous, 16-byte aligned int32 [144]"
+        )
+    # Kernel-M carries public N; kernel-N tiles carry public M.
+    m_blocks = -(-m // tactic.mma_n) * (tactic.mma_n // 8)
+    if (
+        tactic.mma_m % 64
+        or -(-n // tactic.mma_m) * (tactic.mma_m // 64) > _READY_QUARTERS
+        or _READY_WORD0 + _READY_QUARTERS * m_blocks > _READY_WORDS
+    ):
+        raise ValueError(
+            f"ready words cover N <= 256 in 64-column quarters and "
+            f"{(_READY_WORDS - _READY_WORD0) // _READY_QUARTERS} 8-row blocks; "
+            f"got M={m}, N={n}, tactic {tactic}"
+        )

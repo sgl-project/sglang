@@ -25,6 +25,14 @@ struct Params {
   NormResidualParams norm;
 };
 
+// How this rank's slice reaches the slot. kLocalPublished: the producer already
+// multicast-stored it with push_local_slice's bytes and addresses. kLocalPublishedEarly:
+// as kLocalPublished, and the producer triggers PDL only after its own wait, so the
+// phase and `stream` are final at launch; the grid waits before its first store.
+inline constexpr int kLocalPush = 0;
+inline constexpr int kLocalPublished = 1;
+inline constexpr int kLocalPublishedEarly = 2;
+
 inline constexpr uint32_t kVec = 8;  // bf16 per 16B
 using Lamport = device::distributed::LamportTrait<bf16_t, kVec, /*kAtom=*/4>;
 
@@ -320,7 +328,8 @@ template <
     bool kPrefetchWeights,
     bool kPostNormIsInputScale,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    int kLocalSlice = muse_ag_norm::kLocalPush>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_all_gather_norm_residual_row_kernel(const __grid_constant__ muse_ag_norm::Params params) {
   using namespace device;
@@ -351,11 +360,20 @@ __global__ void __launch_bounds__(kNumThreads)
   const bool has_pre_weight = norm.has_pre_weight;
   const bool pre_bf16 = norm.pre_norm_bf16;
 
-  PDLWaitPrimary<kUsePDL>();
-  const uint32_t phase = params.counter->load();
+  constexpr bool kEarly = kLocalSlice == muse_ag_norm::kLocalPublishedEarly;
+  uint32_t phase;
+  if constexpr (kEarly) {
+    phase = params.counter->load_relaxed();
+  } else {
+    PDLWaitPrimary<kUsePDL>();
+    phase = params.counter->load();
+  }
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  if constexpr (kLocalSlice == muse_ag_norm::kLocalPush) {
+    muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  }
   PDLTriggerSecondary<kUsePDL>();
+  [[maybe_unused]] bool waited = !kEarly;
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
   for (uint32_t row = blockIdx.x; row < params.num_rows; row += gridDim.x) {
@@ -425,6 +443,13 @@ __global__ void __launch_bounds__(kNumThreads)
             p,
             muse_ag_norm::receive_row<kPacks, kNumThreads, kNLocal>(
                 gathered, params.num_rows, row, (threadIdx.x + p * kNumThreads) * kVec, p, receive_cache));
+    }
+    if constexpr (kEarly) {
+      // Before the first store: the row's slices all arrived, so every rank's producer ran.
+      if (!waited) {
+        PDLWaitPrimary<kUsePDL>();
+        waited = true;
+      }
     }
 
     sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem);
@@ -521,6 +546,9 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
+  if constexpr (kEarly) {
+    if (!waited) PDLWaitPrimary<kUsePDL>();
+  }
   __syncthreads();
   if (threadIdx.x == 0) params.counter->commit();
 }
@@ -536,9 +564,14 @@ template <
     bool kPostNormIsInputScale,
     bool kPrefetchWeights,
     bool kHasPostWeight,
-    bool kHasGate>
+    bool kHasGate,
+    int kLocalSlice = muse_ag_norm::kLocalPush>
 struct MuseSparkAllGatherNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
+  static_assert(
+      kLocalSlice >= muse_ag_norm::kLocalPush && kLocalSlice <= muse_ag_norm::kLocalPublishedEarly,
+      "kLocalSlice is one of muse_ag_norm::kLocal*");
+  static_assert(kClusterSize == 1 || kLocalSlice == muse_ag_norm::kLocalPush, "a published slice needs the row kernel");
   static constexpr int64_t kNLocal = kHidden / kWorld;
 
   static void
@@ -637,7 +670,8 @@ struct MuseSparkAllGatherNormResidual {
                   kPrefetchWeights,
                   kPostNormIsInputScale,
                   kHasPostWeight,
-                  kHasGate>,
+                  kHasGate,
+                  kLocalSlice>,
               params);
     } else {
       constexpr auto kernel = muse_spark_all_gather_norm_residual_cluster_kernel<

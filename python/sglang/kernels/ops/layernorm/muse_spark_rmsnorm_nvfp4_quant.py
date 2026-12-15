@@ -25,6 +25,12 @@ if TYPE_CHECKING:
 _BLOCK = 16
 _MAX_THREADS = 1024
 
+#: Quantizer device helpers (``sglang::device::norm_fp4_quant``), relative to the JIT
+#: ``csrc`` directory; self-contained, so other kernels can include it.
+NORM_FP4_QUANT_DEVICE_HEADER = "muse_spark/norm_fp4_quant_device.cuh"
+
+#: Ready words of a gate_mode 2 launch: word 0, then 4 per 8-row block.
+
 
 def _num_threads(hidden_size: int) -> int:
     blocks = hidden_size // _BLOCK
@@ -57,6 +63,22 @@ def _jit_module(hidden_size: int, num_threads: int) -> Module:
             (
                 "run_quant_static",
                 f"MuseSparkNormFp4Quant<{args}, true, false, true>::run",
+            ),
+        ],
+    )
+
+
+@cache_once
+def _jit_module_early(hidden_size: int, num_threads: int) -> Module:
+    args = make_cpp_args(hidden_size, num_threads, is_arch_support_pdl())
+    return load_jit(
+        "muse_spark_norm_fp4_quant_early",
+        *args,
+        cuda_files=["muse_spark/norm_fp4_quant.cuh"],
+        cuda_wrappers=[
+            (
+                "run_quant_static_early",
+                f"MuseSparkNormFp4Quant<{args}, true, false, true, true>::run_early",
             ),
         ],
     )
@@ -339,3 +361,105 @@ def fused_norm_fp4_quant_static(
         x, weight, None, fp4, sf, None, global_scale.reshape(1), float(eps), 0.0
     )
     return fp4, sf
+
+
+def fused_norm_fp4_quant_static_early(
+    x: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    eps: float,
+    global_scale: torch.Tensor,
+    *,
+    gate_mode: int = 0,
+    gate: Optional[torch.Tensor] = None,
+    gate_epoch: Optional[torch.Tensor] = None,
+    gate_err: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``fused_norm_fp4_quant_static`` (the same bytes) that triggers the PDL dependent
+    right after its own PDL wait, so the dependent's prologue overlaps the quantization.
+
+    ``gate_mode`` 1 and 2 add one CTA that holds the trigger until the dependent's
+    producer is far enough; the row CTAs never wait for it:
+
+    * 1: ``gate`` u64 (int64) tags ``[M * 8]``; ready when every ``tag >> 32`` equals
+      ``gate_epoch[0] + 1`` (int32 word; a wrap to 0 counts as 1).
+    * 2: ``gate`` int32 ``[>= 4 + ceil(M / 8) * 4]``; ready when words
+      ``[4, 4 + ceil(M / 8) * 4)`` equal word 0.
+
+    The gate waits at most 2 ms; each gate thread that gives up adds 1 to
+    ``gate_err[2]`` (int32 ``[>= 3]``, optional).
+    """
+    assert x.dtype == torch.bfloat16 and x.dim() == 2 and x.is_contiguous()
+    assert global_scale.dtype == torch.float32 and global_scale.numel() == 1
+    m, hidden_size = x.shape
+    _check_gate(
+        m=m,
+        device=x.device,
+        gate_mode=gate_mode,
+        gate=gate,
+        gate_epoch=gate_epoch,
+        gate_err=gate_err,
+    )
+    if weight is not None:
+        assert weight.dtype == torch.bfloat16 and weight.shape == (hidden_size,)
+        weight = weight.contiguous()
+    fp4 = torch.empty(m, hidden_size // 2, dtype=torch.uint8, device=x.device)
+    sf = torch.empty(m, hidden_size // _BLOCK, dtype=torch.uint8, device=x.device)
+    if m == 0:
+        return fp4, sf
+    module = _jit_module_early(hidden_size, _num_threads(hidden_size))
+    module.run_quant_static_early(
+        x,
+        weight,
+        None,
+        fp4,
+        sf,
+        None,
+        global_scale.reshape(1),
+        float(eps),
+        0.0,
+        gate if gate_mode else None,
+        gate_epoch if gate_mode == 1 else None,
+        gate_err,
+        int(gate_mode),
+    )
+    return fp4, sf
+
+
+def _check_gate(
+    *,
+    m: int,
+    device: torch.device,
+    gate_mode: int,
+    gate: Optional[torch.Tensor],
+    gate_epoch: Optional[torch.Tensor],
+    gate_err: Optional[torch.Tensor],
+) -> None:
+    if gate_mode not in (0, 1, 2):
+        raise ValueError(f"gate_mode must be 0, 1, or 2; got {gate_mode}")
+    if gate_err is not None and (
+        gate_err.dtype != torch.int32
+        or not gate_err.is_contiguous()
+        or gate_err.numel() < 3
+        or gate_err.device != device
+    ):
+        raise ValueError(
+            "gate_err must be a contiguous int32 tensor of at least 3 elements on x's device"
+        )
+    if gate_mode == 0:
+        return
+    if gate is None or not gate.is_contiguous() or gate.device != device:
+        raise ValueError("a gated launch needs a contiguous gate on x's device")
+    if gate_mode == 1:
+        if gate.dtype != torch.int64 or gate.numel() < m * 8:
+            raise ValueError(f"gate_mode 1 needs int64 tags [>= {m * 8}]")
+        if (
+            gate_epoch is None
+            or gate_epoch.dtype != torch.int32
+            or gate_epoch.numel() < 1
+            or gate_epoch.device != device
+        ):
+            raise ValueError("gate_mode 1 needs an int32 gate_epoch on x's device")
+    else:
+        num_words = 4 + -(-m // 8) * 4
+        if gate.dtype != torch.int32 or gate.numel() < num_words:
+            raise ValueError(f"gate_mode 2 needs int32 ready words [>= {num_words}]")

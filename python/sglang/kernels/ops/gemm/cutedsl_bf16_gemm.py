@@ -34,11 +34,13 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
+import msgspec
 import torch
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.runtime import from_dlpack, make_fake_stream
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.kernel_api_logging import debug_kernel_api
@@ -95,6 +97,92 @@ class WorkTileInfo(NamedTuple):
     K_idx_end: cutlass.Int32
 
 
+class TgvPublish(msgspec.Struct, frozen=True, kw_only=True):
+    """Store the output tile to a multicast Lamport push slot instead of C.
+
+    Element (token t, feature f) of the [M, N] output goes, as bf16 with every
+    all-zero 32-bit word replaced by 0x00008000, to
+    ``multicast_ptr + phase * half_bytes + ((rank * M + t) * N + f) * 2``, where
+    ``phase`` is bit 0 of the 32-bit word at ``phase_word_ptr``, read after the
+    PDL wait. The addresses are compiled into the kernel. SMEM is sized to the
+    pipeline rather than the whole SM so that a consumer CTA can co-reside.
+    """
+
+    multicast_ptr: int
+    phase_word_ptr: int
+    half_bytes: int
+    rank: int
+    # Trigger the PDL dependent from DMA_B right after this grid's own wait
+    # (instead of from DMA_A after its loads): every grid before this one has
+    # then completed when the dependent starts.
+    trigger_after_wait: bool = False
+
+
+def _publish_smem_bytes(
+    cta_m: int, cta_n: int, cta_k: int, num_ab_stage: int, use_2cta: bool
+) -> int:
+    # sA + sB stages; 3 KB covers the barriers, the TMEM slot and 1 KB alignment.
+    num_mma_ctas = 2 if use_2cta else 1
+    a_bytes = cta_m * cta_k * 2 * num_ab_stage
+    b_bytes = (cta_n // num_mma_ctas) * cta_k * 2 * num_ab_stage
+    return a_bytes + b_bytes + 3 * 1024
+
+
+@dsl_user_op
+def _ld_relaxed_gpu_u32(addr, *, loc=None, ip=None):
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [addr.ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.gpu.global.b32 $0, [$1];",
+            "=r,l,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_shared_bf16(saddr, val, *, loc=None, ip=None):
+    v16 = llvm.bitcast(T.i16(), val.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [cutlass.Int32(saddr).ir_value(loc=loc, ip=ip), v16],
+        "st.shared.b16 [$0], $1;",
+        "r,h,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _multimem_store_lamport_v4(saddr, addr, *, loc=None, ip=None):
+    """16 B from SMEM, every zero 32-bit word set to 0x8000, multimem-stored to all ranks."""
+    llvm.inline_asm(
+        None,
+        [cutlass.Int32(saddr).ir_value(loc=loc, ip=ip), addr.ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .b32 w<4>;\n\t.reg .pred p<4>;\n\t"
+        "ld.shared.v4.b32 {w0, w1, w2, w3}, [$0];\n\t"
+        "setp.eq.u32 p0, w0, 0;\n\tsetp.eq.u32 p1, w1, 0;\n\t"
+        "setp.eq.u32 p2, w2, 0;\n\tsetp.eq.u32 p3, w3, 0;\n\t"
+        "selp.b32 w0, 32768, w0, p0;\n\tselp.b32 w1, 32768, w1, p1;\n\t"
+        "selp.b32 w2, 32768, w2, p2;\n\tselp.b32 w3, 32768, w3, p3;\n\t"
+        "multimem.st.weak.global.v4.f32 [$1], {w0, w1, w2, w3};\n\t}",
+        "r,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 def _tcgen05_fence(*, before: bool) -> None:
     """``tcgen05.fence::{before,after}_thread_sync`` around an mbarrier hand-off of
     tcgen05 work (PTX ISA canonical tcgen05 synchronization patterns)."""
@@ -129,6 +217,7 @@ class TgvGemmCuteExtKernel:
         pdl_count: int = -1,
         has_bias: bool = False,
         out_dtype: Type[cutlass.Numeric] = cutlass.BFloat16,
+        publish: Optional[TgvPublish] = None,
     ):
         self.acc_dtype = acc_dtype
         self.out_dtype = out_dtype
@@ -170,13 +259,26 @@ class TgvGemmCuteExtKernel:
             self.cta_group = tcgen05.CtaGroup.ONE
             self.tma_op = cute_ext.OperationTypeEnum.SM90_TMA_LOAD
 
+        self.publish = publish
+        self.trigger_after_wait = publish is not None and publish.trigger_after_wait
+        self.smem_bytes = utils.get_smem_capacity_in_bytes("sm_100")
+        if publish is not None:
+            if has_bias or out_dtype is not cutlass.BFloat16 or cta_m % 8:
+                raise ValueError("publish needs a bias-free bf16 GEMM, cta_m % 8 == 0")
+            # The epilogue stages its tile in the A ring.
+            if cta_n > cta_k * num_ab_stage:
+                raise ValueError(f"publish: a {cta_m}x{cta_n} tile exceeds the A ring")
+            self.smem_bytes = _publish_smem_bytes(
+                cta_m, cta_n, cta_k, num_ab_stage, use_2cta
+            )
+
     def __repr__(self) -> str:
         return (
             f"TgvGemmCuteExtKernel_cta{self.cta_m}x{self.cta_n}x{self.cta_k}"
             f"_2cta{int(self.use_2cta)}_pdl{int(self.use_pdl)}"
             f"_bias{int(self.has_bias)}"
             f"_out{self.out_dtype.__name__.lower()}"
-        )
+        ) + ("" if self.publish is None else f"_publish{int(self.trigger_after_wait)}")
 
     @cute.experimental.jit
     def __call__(
@@ -204,7 +306,7 @@ class TgvGemmCuteExtKernel:
             grid=grid,
             block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape,
-            smem=cute.Int64(utils.get_smem_capacity_in_bytes("sm_100")),
+            smem=cute.Int64(self.smem_bytes),
             stream=stream,
             use_pdl=self.pdl_launch,
         )
@@ -512,6 +614,10 @@ class TgvGemmCuteExtKernel:
                 epi_tid,
                 c_dtype,
                 d_layout,
+                sA,
+                mC,
+                work_tile_info.M_idx,
+                work_tile_info.N_idx,
             )
 
         if cutlass.const_expr(self.use_2cta):
@@ -597,11 +703,11 @@ class TgvGemmCuteExtKernel:
                 empty_phase = empty_phase ^ 1
 
             # PDL: launch dependent grid at pdl_count (default -1 = end).
-            if cutlass.const_expr(self.use_pdl):
+            if cutlass.const_expr(self.use_pdl and not self.trigger_after_wait):
                 if k_tile == pdl_count:
                     cute.arch.griddepcontrol_launch_dependents()
 
-        if cutlass.const_expr(self.use_pdl):
+        if cutlass.const_expr(self.use_pdl and not self.trigger_after_wait):
             cute.arch.griddepcontrol_launch_dependents()
 
         # producer tail: drain the remaining bar_empty arrivals from MMA so the
@@ -638,6 +744,8 @@ class TgvGemmCuteExtKernel:
         # is weights (already resident), so DMA_A doesn't need this.
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.trigger_after_wait):
+                cute.arch.griddepcontrol_launch_dependents()
 
         # See dma_a_warp for empty_phase + fused arrive-and-expect-tx logic.
         empty_phase = cutlass.Int32(1)
@@ -830,6 +938,10 @@ class TgvGemmCuteExtKernel:
         epi_tid: cutlass.Int32,  # 0..127 within the 4 EPILOG warps
         c_dtype: cutlass.Constexpr,
         d_layout: cutlass.Constexpr,
+        sA: cute.Tensor,  # the A ring; staging for publish
+        mC: cute.Tensor,  # (Gemm_M, Gemm_N, Gemm_L): features x tokens
+        m_idx: cutlass.Int32,
+        n_idx: cutlass.Int32,
     ):
         # Sync with MMA's alloc_tmem (phase 0 of bar_tmem_alloc): 128 arrivals
         # from this warp + 32 from MMA = 160. tmem_base_ptr is uninitialized
@@ -998,7 +1110,53 @@ class TgvGemmCuteExtKernel:
         # stay untouched. So the C++ / vanilla-DSL kernels' explicit predicate
         # dance (make_identity_tensor + elem_less + basic_copy_if) isn't
         # needed; the explicit `predicated_tensor_origin` marker isn't either.
-        cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+        if cutlass.const_expr(self.publish is None):
+            cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+        else:
+            # Publish: multicast-store the bf16 tile, 16 B (8 features of one token)
+            # per store. The tile is staged token-major in the first bytes of the A
+            # ring: every MMA that read it retired once bar_mma_epilog fired.
+            publish = self.publish
+            sbase = sA.iterator.toint()
+            cD = cute.make_identity_tensor((self.cta_m, self.cta_n))
+            tDcD = thr_t2r.partition_D(cute.flat_divide(cD, epi_tile)[None, None, 0, 0])
+            for i in cutlass.range_constexpr(cute.size(rD)):
+                crd = tDcD[i]
+                _st_shared_bf16(sbase + (crd[1] * self.cta_m + crd[0]) * 2, rD[i])
+            cute.arch.barrier(barrier_id=1, number_of_threads=128)
+            # The phase word was committed by a grid that completed before this one's wait.
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+            phase = _ld_relaxed_gpu_u32(
+                cutlass.Int64(publish.phase_word_ptr)
+            ) & cutlass.Int32(1)
+            num_rows = mC.shape[1]  # kernel N = tokens
+            n_local = mC.shape[0]  # kernel M = this rank's features
+            vectors_per_token = self.cta_m // 8
+            for j in cutlass.range_constexpr(
+                (self.cta_m * self.cta_n // 8 + 127) // 128
+            ):
+                v = epi_tid + j * 128
+                n_l = v // vectors_per_token
+                m_l = (v - n_l * vectors_per_token) * 8
+                token = n_idx * self.cta_n + n_l
+                feat = m_idx * self.cta_m + m_l
+                if v < self.cta_m * self.cta_n // 8:
+                    if token < num_rows:
+                        if feat < n_local:
+                            elem = (
+                                cutlass.Int64(publish.rank) * cutlass.Int64(num_rows)
+                                + cutlass.Int64(token)
+                            ) * cutlass.Int64(n_local) + cutlass.Int64(feat)
+                            addr = (
+                                cutlass.Int64(publish.multicast_ptr)
+                                + cutlass.Int64(phase)
+                                * cutlass.Int64(publish.half_bytes)
+                                + elem * cutlass.Int64(2)
+                            )
+                            _multimem_store_lamport_v4(
+                                sbase + (n_l * self.cta_m + m_l) * 2, addr
+                            )
 
 
 # =====================================================================
@@ -1147,6 +1305,7 @@ def _get_compiled_cute_ext_kernel(
     a_leading: int,
     b_leading: int,
     c_leading: int,
+    publish: Optional[TgvPublish] = None,
 ):
     """Compile (or fetch from cache) a TgvGemmCuteExtKernel for the given
     config + layout pattern. Returns a callable with signature
@@ -1169,6 +1328,8 @@ def _get_compiled_cute_ext_kernel(
         b_leading,
         c_leading,
     )
+    if publish is not None:
+        key = key + (publish,)
     cached = _TGV_CUTE_EXT_COMPILE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -1193,6 +1354,7 @@ def _get_compiled_cute_ext_kernel(
         use_pdl=use_pdl,
         has_bias=has_bias,
         out_dtype=_TORCH_TO_CUTLASS_OUT_DTYPE[c_dtype],
+        publish=publish,
     )
 
     a_, b_, c_, bias_ = _make_compile_repr_tensors(
@@ -1303,8 +1465,13 @@ def _run_tgv(
     out: torch.Tensor,
     pdl: bool,
     tactic: int,
+    publish: Optional[TgvPublish] = None,
+    launch: bool = True,
 ) -> torch.Tensor:
-    """Dispatch one TGV GEMM: a (M, K) @ b (K, N) -> out (M, N), bias (N,)."""
+    """Dispatch one TGV GEMM: a (M, K) @ b (K, N) -> out (M, N), bias (N,).
+
+    ``launch=False`` only compiles the kernel.
+    """
     cta_m, cta_n, num_ab_stage, use_2cta = _resolve_tactic(tactic)
     has_bias = bias is not None
 
@@ -1328,7 +1495,10 @@ def _run_tgv(
         a_leading=a_leading,
         b_leading=b_leading,
         c_leading=c_leading,
+        publish=publish,
     )
+    if not launch:
+        return out
 
     stream = cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream)
 
@@ -1666,6 +1836,67 @@ def cutedsl_bf16_gemm(
     """out[M, N] = x[M, K] @ weight[N, K].T (+ bias[N]), all bf16, fp32 accum;
     ``tactic`` (an index into _TGV_CUTE_EXT_TACTIC_CONFIGS) overrides _pick_tactic."""
     return torch.ops.sglang.cutedsl_tgv_bf16_gemm(x, weight, bias, tactic)
+
+
+def _check_publish_operands(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, publish: TgvPublish
+) -> None:
+    if not is_sm100_supported():
+        raise RuntimeError("cutedsl_bf16_gemm_publish requires an SM10x GPU")
+    assert x.dtype == weight.dtype == out.dtype == torch.bfloat16
+    assert x.ndim == weight.ndim == out.ndim == 2 and x.shape[0] > 0
+    assert x.stride(-1) == 1 and weight.stride(-1) == 1 and out.is_contiguous()
+    m, n = out.shape
+    assert (m, n) == (x.shape[0], weight.shape[0])
+    # The epilogue stores whole 16-byte vectors of 8 features.
+    assert n % 8 == 0, f"published N must be a multiple of 8, got {n}"
+    assert publish.rank >= 0 and (publish.rank + 1) * m * n * 2 <= publish.half_bytes, (
+        "the published slice does not fit the push slot"
+    )
+
+
+@debug_kernel_api
+def cutedsl_bf16_gemm_publish(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    publish: TgvPublish,
+    tactic: int | None = None,
+) -> None:
+    """``x[M, K] @ weight[N, K].T`` stored only through ``publish`` (see TgvPublish).
+
+    ``out`` [M, N] bf16 gives the output shape and is not written. The values are
+    those of ``cutedsl_bf16_gemm`` with the same tactic (default ``_pick_tactic``).
+    """
+    _check_publish_operands(x, weight, out, publish)
+    if tactic is None:
+        tactic = _pick_tactic(x.shape[0], weight.shape[0], weight.shape[1])
+    _run_tgv(x, weight.t(), None, out, pdl=True, tactic=tactic, publish=publish)
+
+
+def prepare_cutedsl_bf16_gemm_publish(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    publish: TgvPublish,
+    tactic: int | None = None,
+) -> None:
+    """Compile what ``cutedsl_bf16_gemm_publish`` would run on these operands, without launching."""
+    _check_publish_operands(x, weight, out, publish)
+    if tactic is None:
+        tactic = _pick_tactic(x.shape[0], weight.shape[0], weight.shape[1])
+    _run_tgv(
+        x,
+        weight.t(),
+        None,
+        out,
+        pdl=True,
+        tactic=tactic,
+        publish=publish,
+        launch=False,
+    )
 
 
 @debug_kernel_api
