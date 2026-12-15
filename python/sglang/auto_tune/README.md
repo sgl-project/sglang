@@ -1,33 +1,101 @@
 # All-reduce tuner
 
-## Step 1: scan the collectives
+The tuner times every all-reduce backend it can build, a communicator class from AITER or SGLang, at a set of message sizes, eagerly and inside a CUDA graph, and picks the fastest one per size. It starts no server and loads no model.
 
-Step 1 lists the communicator classes in the AITER and SGLang source trees, and says which of them the tuner would open and at which regime. It reads source files only, so it needs no GPU, no torch and no `sglang` import.
+| Module | What it does |
+| --- | --- |
+| `aiter_comms.py` | Reads the AITER and SGLang source trees and lists the communicator classes, the collective each one offers and the quantization regimes it declares. Source only: no import, no torch, no GPU. Both a standalone script and the library the other modules get their competitor list from. |
+| `all_reduce_tuner.py` | The top-level command. Makes the directory of the sweep, `--output-dir` with the time it started, then runs `round.py` `--n-rounds` times, each with its own seed, and `summary_round.py`. Everything the sweep writes goes inside that one directory. |
+| `round.py` | One round: every backend in every mode, once, each in its own `torchrun`, in a random order. It also owns what the others share: the common options, the layout of the raw results, the `.meta.json` and `notes.jsonl`. |
+| `all_reduce_worker.py` | One `torchrun`, one rank per GPU. Opens one backend, times it at every size, measures its precision and writes one CSV. |
+| `summary_round.py` | Pools the rounds, takes the last arrival of every call and writes the per-backend table and the champion per size. The only module that needs pandas. |
+
+Everything one sweep writes goes into one directory, `--output-dir` with the time the sweep started:
+
+```text
+--output-dir tune_out
+  ->  tune_out_20261215T104500/          created once by all_reduce_tuner.py
+      ├── raw_results/                   --raw-results-dir, passed to every round and worker
+      │   ├── <backend>_<mode>/<backend>_<timestamp>.csv + .meta.json
+      │   ├── notes.jsonl
+      │   ├── bug_reports/
+      │   └── stacks/
+      ├── summary_eager.csv  champions_eager.csv
+      ├── summary_graph.csv  champions_graph.csv
+      └── notes.csv
+```
+
+How they interact:
+
+```mermaid
+flowchart TD
+    trees[("the AITER and SGLang source trees")] --> scan["aiter_comms.py: which classes exist, which can compete and at which regime"]
+    scan --> tuner["all_reduce_tuner.py: --n-rounds rounds, one seed each"]
+    tuner --> round["round.py: one round, every backend in every mode, shuffled, one torchrun each"]
+    round --> worker["all_reduce_worker.py: one backend, one mode, every size, one rank per GPU"]
+    worker --> raw[("the raw results: one CSV per run, its .meta.json beside it, notes.jsonl for what never ran")]
+    raw --> summary["summary_round.py: the last arrival of every call, the rounds pooled, median and p90"]
+    summary --> out[("summary and champions, one CSV each per mode, and notes.csv")]
+    scan -. "the same plan, called as a library" .-> round
+    scan -. "the same plan, called as a library" .-> worker
+```
+
+## Begin: scan the collectives
+
+Scan lists the communicator classes in the AITER and SGLang source trees, and says which of them the tuner would open and at which regime. It reads source files only, so it needs no GPU, no torch and no `sglang` import.
 
 Run it inside the container:
 
 ```bash
 python3 /sgl-workspace/sglang/python/sglang/auto_tune/aiter_comms.py \
+  --aiter-dir /sgl-workspace/aiter \
   --sglang-dir /sgl-workspace/sglang/python \
   --qr-quant INT4 \
-  --output /workspace/tuner_results/
+  --output /workspace/scanned_collectives_int4/
 ```
 
 Options:
 
 | Option | Meaning |
 | --- | --- |
-| `--aiter-dir` | AITER source tree. Default `/sgl-workspace/aiter`. |
-| `--sglang-dir` | Directory that contains the `sglang` package. |
-| `--scandir` | Paths to read instead of the defaults, relative to the two trees. |
+| `--aiter-dir` | AITER source tree to parse, for example `/sgl-workspace/aiter`. Without it AITER is not parsed. |
+| `--sglang-dir` | Directory that contains the `sglang` package to parse, for example `/sgl-workspace/sglang/python`. Without it SGLang is not parsed. |
 | `--qr-quant` | Regime to ask for, any name: `FP` (default), `FP8`, `INT8`, `INT6`, `INT4`, `INT3`, ... See "Who competes at `--qr-quant`" below. The `regime` column says what each class runs. |
-| `--skip` | Class names to mark as skipped, as a full name or the class name alone. |
-| `--no-default-skips` | Classify the classes in the default skip list as competing. That list is empty, so this changes nothing. |
+| `--skip` | Class names to mark as skipped, as a full name or the class name alone.  |
 | `--output` | CSV file to write, or a directory to write `aiter_comms.csv` into; a missing directory is created. Default `aiter_comms.csv` in the current directory. |
+
+A tree is parsed only when its option names it, so the example above, which names both, lists the classes of AITER and SGLang together. Drop `--aiter-dir` and only the SGLang classes are listed; giving neither option is refused, because there is nothing to scan. In each tree the scan reads the same fixed places, `aiter/dist/device_communicators`, `aiter/ops/flydsl/quick_allreduce*.py` and `sglang/srt/distributed/device_communicators`, and ignores the ones that tree does not have. The rest of both trees is kernels.
 
 The script prints the scan (the communicators of each tree with the commit that tree is checked out at, the QuickReduce regimes and the FlyDSL quantizations), then a table with one row per class, then the number of rows written.
 
-**The scanned tree has to be the imported one.** The worker builds a class the way the scanned source declares it, so a class imported from a tree nobody scanned would be timed as something it is not. `unscanned_source` answers whether `aiter` and `sglang` are imported from inside the scanned trees, or at least from a checkout of the same commit. The scan warns when they are not; the worker exits with `the results cannot be guaranteed correct` before it times anything.
+**The flow of the scan.** The classification at the end is `backend_plan`, which the launcher and the worker call as a library, so the CSV and the sweep never disagree about who competes.
+
+```mermaid
+flowchart TD
+    args(["python3 aiter_comms.py --qr-quant INT4 ..."]) --> files["_sources: the files of SCAN_DIRS that each named tree has"]
+    files --> parse["parse every file with ast: no import, no torch, no GPU"]
+    parse --> found["one FoundComm per communicator class: qualname, the collective methods it defines, the quantization in its name, the regimes it declares, the environment names its own module reads"]
+    found --> commit["tree_commit of each tree, and unscanned_source: do the installed aiter and sglang come from these trees?"]
+    commit --> each["for every class found"]
+    each --> skipq{"named in --skip?"}
+    skipq -- "yes" --> skipped["status skipped"]
+    skipq -- "no" --> callq{"does it define a collective the tuner can call?"}
+    callq -- "no" --> notopened["status not opened"]
+    callq -- "yes" --> regq{"run_regimes at --qr-quant"}
+    regq -- "it declares that regime and FP" --> both["status planned twice: class@regime and class@FP, two competitors"]
+    regq -- "it declares that regime, without FP" --> planned["status planned, at the regime asked for"]
+    both --> out
+    regq -- "other regimes, FP among them" --> planfp["status planned, at its lossless FP, with the reason"]
+    regq -- "other regimes, none lossless" --> leftout["status left out"]
+    planned --> out
+    planfp --> out
+    skipped --> out
+    notopened --> out
+    leftout --> out
+    out["print the scan and the table, write aiter_comms.csv, warn about any source the scan did not read"]
+```
+
+
 
 The CSV has one row per class, with these columns:
 
@@ -39,7 +107,7 @@ The CSV has one row per class, with these columns:
 | `methods` | Collective methods the class defines, separated by `;`. |
 | `quant_suffix` | Quantization in the class name, for example `INT4` for `QuickAllReduceInt4`. |
 | `status` | See below. |
-| `regime` | Planned classes: the regime the class runs. `--qr-quant` if the class offers it, `FP` if it offers regimes but not that one, `default` if it offers no regimes (a plain all-reduce). |
+| `regime` | Planned classes: the regime the class runs. `--qr-quant` if the class offers it, `FP` if it offers regimes but not that one, `default` if it offers no regimes (a plain all-reduce). A class that offers `--qr-quant` and `FP` runs both and has one row per regime. |
 | `invoked_by` | How that regime is selected. Empty for `default`. |
 | `reason` | Why the class runs `FP` instead of `--qr-quant`, or why it is left out or not opened. |
 
@@ -49,19 +117,22 @@ The CSV has one row per class, with these columns:
 | --- | --- |
 | `planned` | The class has a collective method and competes. The scan reads source only, so it does not know whether the class can be constructed. |
 | `skipped` | Named in `--skip`, or skipped by default. The `reason` column says which. |
-| `left out` | The class offers regimes, not `--qr-quant`, and no lossless default. It does not compete at this quant. |
+| `left out` | The class offers regimes, not `--qr-quant`, and no lossless default. It does not selected compete at this quant. |
 | `not opened` | The class defines no collective method to call. |
 
-### Who competes at `--qr-quant`
+### Who is selected at `--qr-quant`
 
-The sweep stays lossless. The option picks the regime of the classes that have regimes, and a class competes at it only if its own source declares it or it has a lossless default.
+The option picks the regime of the classes that have regimes, and a class competes at it only if its own source declares it or it has a lossless default.
 
 | Class | What it runs when `--qr-quant` is X |
 | --- | --- |
-| Offers X | Regime X. |
+| Offers X and lossless `FP` | Both, as two competitors: `<class>@X` and `<class>@FP`. |
+| Offers X, without `FP` | Regime X, under its plain class name. |
 | Offers regimes, not X, and `FP` among them | `FP` (lossless). The reason column says so. |
 | Offers regimes, not X, and no `FP` | Left out. It does not compete. |
 | Offers no regimes | Its plain all-reduce, `regime` = `default`. |
+
+**A class that has both runs both.** `--qr-quant INT4` times SGLang's `QuickAllReduce` twice per round and mode, once at `INT4` and once at `FP`, and the two are separate competitors from there on: separate names, separate CSVs, separate rows in `summary_<mode>.csv`. It costs one extra run per such class, and it buys the choice back at the end. The lossy one is the faster of the pair, and whether it may win is decided by `--allow-lossy` in the summary, so a sweep that comes out with lossy champions you do not want to ship is re-summarized rather than re-run. The `@` form appears only for a class that competes twice; a class with one regime keeps its plain name.
 
 The classes with regimes today:
 
@@ -80,24 +151,23 @@ All other classes (`CudaCommunicator`, `CustomAllreduce`, `PyNcclCommunicator`, 
 
 Examples:
 
-- `--qr-quant FP`: both QuickReduce classes run `FP`. The FlyDSL classes are left out, because INT4 is their only regime and it is lossy.
-- `--qr-quant INT4`: all four classes run `INT4`, FlyDSL included.
-- `--qr-quant INT8`: SGLang `QuickAllReduce` runs `INT8`. AITER `QuickAllReduce` runs `FP`. The FlyDSL classes are left out.
-- `--qr-quant FP8`: AITER `QuickAllReduce` runs `FP8`. SGLang `QuickAllReduce` runs `FP`. The FlyDSL classes are left out.
+- `--qr-quant FP`: both QuickReduce classes run `FP`, once each. The FlyDSL classes are left out, because INT4 is their only regime and it is lossy.
+- `--qr-quant INT4`: both QuickReduce classes run twice, at `INT4` and at `FP`, so six competitors come out of the four classes; FlyDSL runs `INT4` alone, its only regime.
+- `--qr-quant INT8`: SGLang `QuickAllReduce` runs `INT8` and `FP`. AITER `QuickAllReduce` runs `FP` alone, since it declares no `INT8`. The FlyDSL classes are left out.
+- `--qr-quant FP8`: AITER `QuickAllReduce` runs `FP8` and `FP`. SGLang `QuickAllReduce` runs `FP` alone. The FlyDSL classes are left out.
 
 FlyDSL's INT8 is not in this AITER pin, so `INT8` never runs on FlyDSL. `--skip` still removes a class by name when you want fewer backends.
 
-### Skipped by default
+### Who is left out
 
-No class is left out of a sweep for its name. The tuner runs on more than one architecture, so a class written for another device still competes, and one that fails to open on this machine is reported as a skip for that run. `--skip` is how a run leaves a class out by name.
+A manager that defines no collective method at all is `not opened`, see the status table.
 
-A class that forwards its all-reduce to parts it holds, like SGLang's `CustomAllReduceV2` (`_inbox`, `_hier_ring`, `_hier`, `_ring`), is a backend: it is the class SGLang runs, and the choice between its parts is part of what is timed. A manager that defines no collective method at all is `not opened`, see the status table. `--no-default-skips` changes nothing while the list is empty.
+A backend that declines a message size (for example one below its minimum) is not timed at that size and has no rows there, so the other backends decide that size.
 
-`QuickAllReduceInt4` competes, which keeps AITER trees that ship no `FlyDSLQuickAllReduce` usable.
 
-Sizes are decided per size. A backend that declines a message size (for example one below its minimum) is not timed at that size and has no rows there, so the other backends decide that size.
+### Past the size cap
 
-The sizes the shipped eager and graph configs were tuned at (`ar-tune/allreduce_configs_eager.json` and `allreduce_configs_graph.json`, both 27 sizes, each a bf16 tensor):
+The sizes example:
 
 | bytes | | bytes | | bytes | |
 | --- | --- | --- | --- | --- | --- |
@@ -113,8 +183,6 @@ The sizes the shipped eager and graph configs were tuned at (`ar-tune/allreduce_
 | 786432 | 768 KiB | | | | |
 | 1048576 | 1 MiB | | | | |
 
-### Past the size cap
-
 A custom all-reduce declines a message above its cap, and the cap is a configuration value, not a hardware limit: SGLang's `_MAX_CAR_SIZE` is 8 MiB, 16 MiB or 128 MiB depending on the architecture, and AITER reads `AITER_CUSTOM_AR_MAX_SIZE`. Above it `should_custom_ar` returns False and the server falls back to NCCL. Most of the sizes in the table above are past the 8 MiB cap.
 
 `--ignore-acr-max-size` (AITER) and `--ignore-scr-max-size` (SGLang) time those sizes anyway, and both default to `1`. Without them a sweep records "declined" for the class at every size past the cap and cannot answer the question that is usually being asked, which is whether the cap should be raised. They also keep the comparison honest: lifting one side only would give that class rows at sizes where the other has none, so the champion there would be decided by the flag rather than by speed. Pass `0` to a flag to stop that class at its cap.
@@ -123,27 +191,9 @@ Nothing is faked. The oversized tensor goes through the call the class itself pr
 
 A champion that won past the cap is only usable if the server's cap is raised too, since otherwise the server never takes that path.
 
-## What each file does
+**Why the two flags are still there.** A plain sweep never needs them: both default to `1`, which is the behaviour we want, and the only thing passing `0` buys is the opposite. They stay because this is the path that writes an oversized payload through a buffer the class allocated, and the tuner has a history of `SIGSEGV` (`exitcode: -11`) in which a past-cap tensor was the suspect. A segfault takes the whole worker down, so it leaves no note and no row to read, and `--ignore-acr-max-size 0` is how a run confirms or clears that suspicion in one go, without editing the code of a container that is already built. Narrow it to one tree: the flags are separate because AITER and SGLang allocate their buffers differently, so `0` on one side and `1` on the other says which class it is. The run that does this is a diagnosis and not a measurement: with one side capped, the champion past the cap is decided by the flag rather than by speed.
 
-The tuner times every all-reduce backend (a communicator class from AITER or SGLang) at a set of message sizes and picks the fastest one per size. The files below form a pipeline: scan, launch, time, store, summarize.
 
-| File | What it does |
-| --- | --- |
-| `aiter_comms.py` | Step 1. Scans the AITER and SGLang source trees (no imports, no GPU) for communicator classes, and decides which ones can compete at the requested `--qr-quant` and with which regime. Reports the commit of each tree and whether the image imports that source (`unscanned_source`). Runs standalone and writes `aiter_comms.csv`. The other files use it as a library to get the list of backends. |
-| `aiter_comms.csv` | Output of `aiter_comms.py`, not source. One row per class. Overwritten at every run. |
-| `all_reduce_tuner.py` | The top-level command, `python -m sglang.auto_tune.all_reduce_tuner --devices 0,1,2,3,4,5,6,7 --sizes ... --n-rounds 3 --output-dir out`. A plain Python process that starts no server and loads no model. It runs `round.py` `--n-rounds` times, each with its own seed (`--seeds`), then, with `--output-dir`, `summary_round.py`. Failed runs are listed at the end and the exit code is 1. |
-| `round.py` | One round, `python -m sglang.auto_tune.round --devices ... --sizes ... --seed 1`: scans for the backends, then for every mode starts one distributed run of `all_reduce_worker.py` per backend, in a random order from `--seed`. A run that hangs or crashes is killed after `--run-timeout` and costs only itself. It also holds what the round, the workers and the summary share: the layout of the raw results on disk (`<raw dir>/<backend>_<mode>/<backend>_<timestamp>.csv`, columns `round`, `iter`, `device`, `size`, `backend`, `mode`, `quant`, `t0`, `t1`, `precision_error`, written with the `csv` module, so the worker needs no pandas), the `.meta.json` beside every CSV (`collect_meta`: tp size, gfx arch, partition mode, aiter pin, QuickReduce options, FlyDSL schedule and the timing parameters including `ingraph_calls`, so a champion is only pooled with measurements of the same setup) and `notes.jsonl` (`add_note`: why a backend has no CSV). It also holds the options the worker, the round and the tuner share, and checks them (`parse_checked`). It does not import torch at module level. |
-| `all_reduce_worker.py` | The worker, one distributed run with one rank per GPU. `main` opens one backend once (`open_backend`), fixes what every size is timed under in a `TimingPlan`, calls `run_backend` for every message size, gathers the rows of all ranks on rank 0 and writes one CSV. `run_backend` is one size on one rank: it checks the precision, warms the backend up and times `--n-iter` calls (eager) or graph replays (graph) in bursts behind a spin kernel (`time_bursts`: the spin kernel, the barriers and the CUDA events). `precision_error` says how far the backend's output is from a float32 `dist.all_reduce` and, in graph mode, how far a replay is from the same calls launched eagerly (the larger of the two), so a lossy codec and a graph that reads stale peer memory can both be told apart. The file also holds graph capture, the check that every rank agrees (`agree`), and the `.pr` bug report (`report_nonfinite`) for a non-finite output, one file per output with the input's seed to regenerate it. |
-| `summary_round.py` | `python -m sglang.auto_tune.summary_round <raw dir> --output-dir out`. The only part that needs pandas. Takes the last arrival of every call, `max(t1) - max(t0)` over the ranks per all-reduce, pools the calls and rounds of each backend and writes `summary_<mode>.csv` (median and p90 per backend and size) and `champions_<mode>.csv` (the best, the second and the third backend per size, with the gain). Lossy backends do not compete unless `--allow-lossy`. It refuses to pool rounds whose meta files differ, and CSVs of an older version. |
-| `__init__.py` | Only a comment. Import the submodules directly, for example `python -m sglang.auto_tune.all_reduce_tuner`. |
-How the files fit together:
-
-```text
-aiter_comms.py  ->  round.py (scan, then one run     ->  all_reduce_worker.py  ->  one raw CSV per run + .meta.json  ->  summary_round.py  ->  champions_<mode>.csv
- (scan)              per mode and backend)                (time one backend)                                              (last arrival, pool, pick
-                                                                                                                           the best three per size)
-all_reduce_tuner.py = round.py n times with n seeds, then summary_round.py
-```
 
 ### The tuner: `all_reduce_tuner.py` and one round: `round.py`
 
@@ -155,12 +205,13 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --devices 0,1,2,3,4,5,6,7 \
   --qr-quant INT4 \
   --sizes 16384 40960 65536 98304 131072 196608 262144 393216 524288 786432 1048576 1572864 2097152 3145728 4194304 6291456 8388608 12582912 16777216 25165824 33554432 50331648 67108864 100663296 134217728 201326592 268435456 \
+  --aiter-dir /sgl-workspace/aiter \
+  --sglang-dir /sgl-workspace/sglang/python \
   --modes graph \
   --n-rounds 3 \
   --n-iter 64 \
   --allow-lossy \
-  --raw-results-dir /workspace/raw_results_tp8_graph \
-  --output-dir /workspace/tune_out_tp8_graph
+  --output-dir /workspace/tune_tp8_graph
 ```
 
 
@@ -170,15 +221,20 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --devices 0,1,2,3,4,5,6,7 \
   --qr-quant INT4 \
   --sizes 16384 268435456 \
+  --aiter-dir /sgl-workspace/aiter \
+  --sglang-dir /sgl-workspace/sglang/python \
   --modes graph \
-  --n-rounds 3 \
-  --n-iter 64 \
+  --n-rounds 2 \
+  --n-iter 16 \
   --allow-lossy \
-  --raw-results-dir /workspace/raw_results_tp8_graph \
-  --output-dir /workspace/tune_out_tp8_graph
+  --output-dir /workspace/tune_tp8_graph
 ```
 
+**Lossy backends are timed either way.** Every competitor the scan planned runs in every round, and its raw results are written and summarized whatever `--allow-lossy` says. The flag reaches only the champion tables: without it a backend whose `precision_error` is above `--max-precision-error` cannot be champion, runner-up or third, and is listed under the table with the sizes it beat the champion at. Since a class that offers a lossy regime and `FP` competes at both, the lossless alternative is already measured, so changing your mind about lossy champions costs one `summary_round` over the same raw results, not another sweep.
 
+**The scanned tree has to be the imported one.** The worker builds a class the way the scanned source declares it, so a class imported from a tree nobody scanned would be timed as something it is not. `unscanned_source` answers whether `aiter` and `sglang` are imported from inside the scanned trees, or at least from a checkout of the same commit. The scan warns when they are not; the worker exits with `the results cannot be guaranteed correct` before it times anything.
+
+**Where it writes.** The example command above writes everything into `/workspace/tune_tp8_graph_<timestamp>`, laid out as in the preamble: the raw results of every round and worker under `raw_results`, with their notes, stacks and bug reports, and the champion tables beside it. The directory must not exist yet, so a new sweep never lands among the results of an older one, and a later summary cannot pool two sweeps that were never meant to be compared. For this reason the time the sweep started is always added to `--output-dir`, to a path you pass and to the default `all_reduce_tune` alike.
 
 | Option | Meaning |
 | --- | --- |
@@ -194,17 +250,46 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
 | `--calibration-time` | Milliseconds the process spends once, before the first size, measuring how fast the spin clock of its GPU ticks, so that `--spin-time` can be given in microseconds. Default 10. |
 | `--warmup` | Untimed calls or replays per size before the timed ones. Default 20. |
 | `--ingraph-calls` | Graph mode: all-reduces captured back to back in one graph. Default 10. |
-| `--qr-quant`, `--skip`, `--no-default-skips`, `--aiter-dir`, `--sglang-dir`, `--scandir` | The scan options of Step 1. The launcher runs the same scan itself, so `aiter_comms.py` does not need to be run first, and `aiter_comms.csv` is not read. The scan decides which backends are timed and at which regime. `--qr-quant` takes any regime name and follows "Who competes at `--qr-quant`" above. A class that declares it but cannot run it in this setup (for example `INT3` above TP2) is skipped, see below. |
+| `--qr-quant`, `--skip`, `--aiter-dir`, `--sglang-dir` | The scan options of the scan step. At least one tree is required, and only a named tree competes. The launcher runs the same scan itself, so `aiter_comms.py` does not need to be run first, and `aiter_comms.csv` is not read. The scan decides which backends are timed and at which regime. `--qr-quant` takes any regime name and follows "Who competes at `--qr-quant`" above. A class that declares it but cannot run it in this setup (for example `INT3` above TP2) is skipped, see below. |
 | `--ignore-acr-max-size`, `--ignore-scr-max-size` | Time a custom all-reduce past its cap, see "Past the size cap" above. Both default `1`. |
-| `--raw-results-dir` | Where the raw CSVs go. Default `raw_results`. |
-| `--output-dir` | Summarize the raw results here once the rounds are done. Default: print the summary command instead. |
-| `--allow-lossy` | With `--output-dir`: let lossy backends compete for the champion. |
+| `--output-dir` | The directory of this sweep, with the time it started added to the name: `--output-dir /workspace/tune_tp8` writes `/workspace/tune_tp8_20261215T104500`. It must not exist yet. Default `all_reduce_tune` in the current directory. |
+| `--raw-results-dir`, `--stack-dir` | Names inside `--output-dir`, defaults `raw_results` and `raw_results/stacks`. An absolute path is refused, because it would scatter the sweep; say where the sweep goes with `--output-dir`. |
+| `--allow-lossy` | Let lossy backends compete for the champion in the summary. |
 | `--run-timeout` | Seconds one run, which times every size of one backend, may take before it is killed with its workers. Default 900, `0` waits forever. |
 | `--timeout` | Seconds a worker may make no progress before every rank writes its stack. Default 20, `0` turns it off. |
 
 The launcher prints the scan first, then `[i/N] round R <mode>: <backend>` for every run.
 
-**The schedule.** One run is `python -m torch.distributed.run --standalone --nproc_per_node=<GPUs> -m sglang.auto_tune.all_reduce_worker`: it times one backend in one mode at all `--sizes` and writes one CSV. It is the unit that can hang or fail.
+**The flow of a sweep.** The outer loop is `all_reduce_tuner.py`, the inner one `run_round` in `round.py`.
+
+```mermaid
+flowchart TD
+    start(["python -m sglang.auto_tune.all_reduce_tuner"]) --> check["parse_checked: refuse options no timing can use, sort the sizes"]
+    check --> sweep["_sweep_directory: make --output-dir with the time it started, and root --raw-results-dir and --stack-dir in it"]
+    sweep --> dev["resolve_round: the GPU list from --devices and --tp, and the backend names from the scan; exit when the scan found none"]
+    dev --> seeds["one seed per round, from --seeds or drawn at random, and printed"]
+    seeds --> rloop["next round"]
+
+    subgraph ROUND["run_round in round.py: one round"]
+      direction TB
+      sched["schedule: for every mode a fresh random permutation of the backends"] --> one["next pair of mode and backend: print the progress line, build the torchrun command line"]
+      one --> run["start it in a process group of its own, with HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES set to the device list, so rank i runs on the i-th GPU"]
+      run --> wait{"exit 0 within --run-timeout?"}
+      wait -- "no: timed out" --> kill["kill the process group, note run failed, go on"]
+      wait -- "no: exit code" --> kill
+      wait -- "yes" --> nextrun["next pair"]
+      kill --> nextrun
+      nextrun --> sched
+    end
+
+    rloop --> sched
+    nextrun --> more{"more rounds?"}
+    more -- "yes" --> rloop
+    more -- "no" --> summary["run summary_round on the raw results of the sweep, writing the tables beside them"]
+    summary --> fail(["report_failures: every failed run on stderr, exit 1 when there was one"])
+```
+
+**The unit and the schedule.** One run is `python -m torch.distributed.run --standalone --nproc_per_node=<GPUs> -m sglang.auto_tune.all_reduce_worker`: it times one backend in one mode at all `--sizes` and writes one CSV. It is the unit that can hang or fail. `schedule()` in `round.py` puts those runs in order: it yields the `(mode, backend)` pair of every run of one round, in the order the launcher starts them.
 
 - A **round** has one pass per mode. In a pass the backends come in a random permutation (`random.sample`, seeded by the seed of the round), and each backend gets one run.
 - `--n-rounds` repeats the round. Every pass takes a new permutation, so a backend never always follows the same neighbour, and clock speed, heat or leftover buffers are spread over different neighbours. The `round` column of the CSV says which round wrote it.
@@ -218,7 +303,11 @@ With backends A, B, C, `--n-rounds 2` and mode `eager`, the launcher could start
 
 Each letter is one run. A round finishes all its modes before the next round starts. The total number of runs is `backends x modes x n_rounds`, for example 16 x 2 x 3 = 96. The summary pools all rounds of a backend and mode.
 
-**Skipped is not failed.** A backend that cannot run in this setup is skipped: its run prints `[<backend>] skipped: could not be opened here, <why>` and exits 0. The reason is the exception it raised while opening (for example `DpxHierAllReduce requires pairs`), or that it reported itself unavailable or disabled (for example PyMscclpp without the `mscclpp` module, or a custom all-reduce at a world size it does not support). A class that reports both is judged by `available`: `disabled` is the state the server turns on and off per call through `change_state`, which PyNccl and PyMscclpp leave True after a successful build, so the worker times their calls inside that scope. A backend that declines every `--sizes` value prints `skipped: it declined every size` and also exits 0. Neither writes a CSV, so it simply does not compete. Both are notes in `notes.jsonl`.
+**Skipped is not failed.** A backend that cannot run in this setup is skipped: its run prints `[<backend>] skipped: could not be opened here, <why>` and exits 0. The reason is the exception it raised while opening (for example `DpxHierAllReduce requires pairs`), or that it reported itself unavailable or disabled (for example PyMscclpp without the `mscclpp` module, or a custom all-reduce at a world size it does not support). 
+
+Some classes report `available`, some report `disabled`, and a few report both. When both are there the worker believes `available`, because for PyNccl and PyMscclpp `disabled=True` does not mean the class is broken: their collective is simply switched off between calls, and the server switches it on for one call at a time with the `change_state` scope. A successful build leaves them switched off, so reading `disabled` would skip two working backends. The worker treats them as usable and runs each call inside `change_state(enable=True)`, the way the server does. 
+
+A backend that declines every `--sizes` value prints `skipped: it declined every size` and also exits 0. Neither writes a CSV, so it simply does not compete. Both are notes in `notes.jsonl`.
 
 **Timeout.** If a run hangs or crashes, `--run-timeout` kills it and its workers, and it writes nothing. The launcher records the failure as a note, goes on with the next run, and lists the failed ones at the end with exit code 1.
 
@@ -230,96 +319,109 @@ One run of the worker times one backend in one mode. The launcher starts it, and
 python -m torch.distributed.run --standalone --nproc_per_node=8 -m sglang.auto_tune.all_reduce_worker \
   --reduce-backend aiter.dist.device_communicators.custom_all_reduce.CustomAllreduce \
   --mode graph --sizes 32768 1048576 --n-iter 40 --burst 2 --spin-time 500 \
-  --raw-results-dir raw_results
+  --aiter-dir /sgl-workspace/aiter --raw-results-dir raw_results
 ```
 
 `--nproc_per_node` is one process per GPU: each rank binds `cuda:LOCAL_RANK`, and it defaults to 1, which would time an all-reduce against no peer.
 
-**The flow of one process.** Every rank runs this, in step. A step that is a collective is marked, because a rank that skips it leaves the others waiting.
+**The flow of one run.** Every rank runs this, in step. A step that is a collective is marked, because a rank that skips it leaves the others waiting.
 
 ```mermaid
 flowchart TD
-    start(["torch.distributed.run starts one process per GPU"]) --> args["parse_args"]
-    args --> source["unscanned_source: does this image import the trees the scan reads? else exit"]
-    source --> init["bind cuda:LOCAL_RANK, arm StackWatchdog, join the NCCL group"]
-    init --> open["make the gloo cpu group, scan, open_backend: open only --reduce-backend"]
-    open --> facts["read_facts: every attribute of the communicator the timing needs, read once"]
-    facts --> opened{"opened on this rank?"}
-    opened -- "no" --> skipmsg["rank 0 prints skipped and why, notes it, exit 0, no CSV"]
-    opened -- "yes" --> prep["backend.prepare sizes"]
-    prep --> bench["time_size for every size, see the next chart"]
-    bench --> gather["collective: all_gather_object, every rank's rows to rank 0"]
-    gather --> rank0{"rank 0?"}
-    rank0 -- "no" --> close
-    rank0 -- "yes" --> rows{"any rows?"}
-    rows -- "no" --> declined["print declined every size, note it, no CSV"]
-    rows -- "yes" --> write["collect_meta, then write_results: one CSV and its .meta.json"]
-    write --> close["barrier, backend.close, destroy_process_group, watchdog.close"]
-    declined --> close
-    skipmsg --> close
+    start(["torchrun, one process per GPU: every rank runs main"]) --> guard{"LOCAL_RANK set?"}
+    guard -- "no" --> exit1(["exit: it needs one process per GPU"])
+    guard -- "yes" --> src{"unscanned_source: does this image import the aiter and sglang trees the scan read?"}
+    src -- "no" --> exit2(["exit: the results cannot be guaranteed correct"])
+    src -- "yes" --> setup["bind cuda:LOCAL_RANK, arm StackWatchdog, init_process_group nccl, add the gloo group the openers attach to"]
+    setup --> plan["plan_scanned_backends: --reduce-backend must be one of them"]
+    plan --> env
+
+    subgraph OPEN["open_backend: one class, once"]
+      direction TB
+      env["set what the class reads while it is built: the QuickReduce regime and cast, or AITER_FLY_AR for FlyDSL, then put the old values back"] --> imp["import the module the scan named and take the class: cls"]
+      imp --> ctor["comm = _construct(cls, group, device, algorithm): the communicator instance, built with only the arguments cls declares, from group or cpu_group, device, rank, world_size and algorithm"]
+      ctor --> facts["facts = read_facts(comm): min_bytes, staging pool, disabled, available, the capture scope, the change_state scope, close"]
+      facts --> ready{"available, else disabled?"}
+      ready -- "not ready" --> skipped
+      ready -- "ready" --> agreeopen{"collective agree: did every rank open it?"}
+      agreeopen -- "no" --> skipped
+      agreeopen -- "yes" --> pick["backend = _pick_collective(comm, facts, params): one Backend wrapping the one collective the scan saw, by _quant, _quick, _custom, _pcie, _fly, outplace_all_reduce or _plain"]
+      pick --> scope["a comm that keeps a change_state scope gets check and call wrapped in it, PyNccl and PyMscclpp"]
+    end
+
+    skipped(["rank 0 prints skipped and why, notes it, exit 0, no CSV"])
+    scope --> prep["backend.prepare of every size, TimingPlan: mode, warmup, n_iter, burst, spin time, calibrated spin clock"]
+    prep --> loop
+
+    subgraph SIZE["time_size, then run_backend: once per --sizes value"]
+      direction TB
+      loop["next size: barrier, backend.check on an empty tensor"] --> agreechk{"collective agree: every rank accepts it?"}
+      agreechk -- "no" --> declinedsize["rank 0 prints skipped, no rows for this size"]
+      agreechk -- "yes" --> acc["eager_error: the backend on a clone against a float32 dist.all_reduce, and whether it reduced into its input"]
+      acc --> step["step: one out-of-place call, on a copy when the backend is in-place"]
+      step --> mode{"--mode"}
+      mode -- "graph" --> cap["capture_graph: eager warmup, then --ingraph-calls calls captured inside the comm's capture scope when it brings one"]
+      cap --> gerr["warmup replays, graph_error: a replay against the same calls launched eagerly, the larger error wins"]
+      gerr --> bursts
+      mode -- "eager" --> warm["--warmup eager calls"]
+      warm --> bursts["time_bursts: --n-iter calls in bursts of --burst, queued behind the spin kernel, timed with CUDA events on the host clock"]
+      bursts --> agreerun{"collective agree: did no rank raise?"}
+      agreerun -- "yes" --> rows["keep this rank's rows: iter, size, backend, mode, quant, t0, t1, precision_error"]
+      agreerun -- "no" --> dropped["rank 0 prints dropped, no rows for this size"]
+      rows --> next["empty the allocator cache, barrier"]
+      declinedsize --> next
+      dropped --> next
+      next --> loop
+    end
+
+    next --> gather["collective all_gather_object: every rank's rows to rank 0"]
+    gather --> any{"rank 0 has rows?"}
+    any -- "no" --> none(["print declined every size, note it, no CSV"])
+    any -- "yes" --> meta["collect_meta: tp size, gfx, partition, aiter pin, timing options, plus capture own or none in graph mode"]
+    meta --> write["write_results: one CSV and its .meta.json, then print written to"]
+    write --> close
+    none --> close
+    skipped --> close
+    close(["barrier, backend.close, destroy_process_group, watchdog.close"])
 ```
 
-**Who captures its own graph.** Only a class with a `capture()` scope of its own registers its captured buffers with the peers: in SGLang that is `CustomAllreduce` and `CustomAllReduceV2`, and QuickReduce, PyNccl and PyMscclpp bring none. A class without one is captured plainly and still timed, so a graph run says which it was: `written to <csv> (captured in the class's own capture())` or `(captured plainly: the class brings no capture())`, and the same is `capture: own` or `capture: none` in the `.meta.json` beside the rows. It takes no part in the pooling, where only `META_KEYS` decides. Whether a plain capture replayed what it should is what the graph half of `precision_error` measures.
+**Who captures its own graph.** Some classes bring a `capture()` scope, and some do not. A class that brings one tells its peers which buffers the graph will use while the graph is being captured, which is what makes the replay safe. In SGLang only `CustomAllreduce` and `CustomAllReduceV2` do that; QuickReduce, PyNccl and PyMscclpp bring no such scope.
+
+A class without the scope is still captured and still timed, just plainly, with no buffers announced to anyone. That is a weaker measurement, so a graph run says which of the two it was: the line it prints ends in `(captured in the class's own capture())` or `(captured plainly: the class brings no capture())`.
+
+It is written down as well. When a run has rows to write, the worker writes the CSV and, next to it, `<csv name>.meta.json`, the setup that run was measured in (`collect_meta`: tp size, GPU architecture, AITER pin, the timing options). The capture goes in there as `capture: own` or `capture: none`.
+
+That matters because of pooling. Pooling is what `summary_round` does with the several CSVs of one backend and mode, one per round: it puts their calls together and reports one median and one p90 per size. Runs measured in different setups must not be put together, so the summary compares their meta files first and refuses when they disagree. Only the keys in `META_KEYS` take part in that comparison, and `capture` is not one of them: it is recorded for you to read, and it never joins or splits anything.
+
+A plain capture could in principle replay the wrong thing, and you do not have to guess whether it did. In graph mode the worker runs the calls twice: once by replaying the graph, once by launching the same calls from Python. It compares the two results, and the difference is the graph part of `precision_error`. A replay that went wrong shows up there as a large error.
 
 **What one timed call is.** One out-of-place all-reduce, the call a server makes: the backends compete on the same job, and `GroupCoordinator.all_reduce` hands its result on rather than reducing in place. A backend that reduces into its input instead, which `eager_error` sees when its output is the tensor it was given, is called on a copy, the way `_all_reduce_out_place` clones for PyMscclpp and for its own in-place fallback. That copy is part of what such a backend costs a server, so it is timed with it.
 
-**The flow of one size.** This is `time_size`, with the work in `run_backend`.
-
-```mermaid
-flowchart TD
-    size["next size: barrier"] --> chk["backend.check on an empty tensor, then collective agree: does every rank accept it?"]
-    chk --> ok{"all ranks accept?"}
-    ok -- "no" --> declined["rank 0 prints skipped, no rows for this size"]
-    ok -- "yes" --> acc["run_backend: eager_error, the backend on a clone against a float32 dist.all_reduce"]
-    acc --> mode{"--mode"}
-    mode -- "graph" --> cap["capture_graph: eager warmup, capture --ingraph-calls calls inside backend.capture if it has one, barrier"]
-    cap --> rep["--warmup replays, then graph_error: a replay against the same calls launched eagerly; precision_error is the larger error"]
-    rep --> rung["run = graph.replay"]
-    mode -- "eager" --> warm["--warmup eager calls"]
-    warm --> rune["run = step"]
-    rung --> bursts
-    rune --> bursts["time_bursts: --n-iter calls of run in bursts of --burst, see the next chart"]
-    bursts --> rows["this rank's rows: one per kept call, with t0, t1 and the precision_error of the size"]
-    rows --> agree{"collective agree: did no rank raise?"}
-    agree -- "yes" --> append["keep the rows"]
-    agree -- "no" --> dropped["rank 0 prints dropped, no rows for this size"]
-    append --> next["empty the allocator cache, barrier"]
-    dropped --> next
-    declined --> nextsize(["next size"])
-    next --> nextsize
-```
-
-**The flow of the timed calls.** This is `time_bursts` in `all_reduce_worker.py`.
-
-```mermaid
-flowchart TD
-    b0["next burst of --burst calls: make the anchor, start and end events"] --> b1["barrier: synchronize, then meet the other ranks, so the queue is empty"]
-    b1 --> b2["host = perf_counter, then record the anchor event"]
-    b2 --> b3["queue the spin kernel torch.cuda._sleep of --spin-time"]
-    b3 --> b4["per call: record start, run, record end. The host queues them while the GPU spins"]
-    b4 --> b5["barrier: every event of the burst has completed"]
-    b5 --> b6["drop the first call; for the others t0 = host + anchor to start, t1 = host + anchor to end"]
-    b6 --> more{"more calls?"}
-    more -- "yes" --> b0
-    more -- "no" --> out(["the kept calls as iter, t0, t1"])
-```
-
-The loop in code:
+**The flow of the timed calls.** This is `time_bursts` in `all_reduce_worker.py`:
 
 ```python
+spin_cycles = int(spin_time * cycles_per_us)
+kept = []
 for begin in range(0, n_iter, burst):
+    count = min(burst, n_iter - begin)           # the last burst can be shorter
+    anchor = torch.cuda.Event(enable_timing=True)
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(count)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(count)]
     barrier()                                    # synchronize and meet: the queue is empty
     host = time.perf_counter()
     anchor.record()
     torch.cuda._sleep(spin_cycles)               # keeps the GPU busy while the host queues the burst
     for start, end in zip(starts, ends):
         start.record()
-        run()                                    # eager: one call; graph: one replay of --ingraph-calls calls
+        call()                                   # eager: one call; graph: one replay of --ingraph-calls calls
         end.record()
     barrier()                                    # every event of the burst has completed
-    for i in range(1, count):                    # the first call of every burst is dropped
-        t0 = host + anchor.elapsed_time(starts[i]) / 1e3
-        t1 = host + anchor.elapsed_time(ends[i]) / 1e3
+    for offset in range(1, count):               # the first call of every burst is dropped
+        kept.append((
+            begin + offset,
+            host + anchor.elapsed_time(starts[offset]) / 1e3,
+            host + anchor.elapsed_time(ends[offset]) / 1e3,
+        ))
 ```
 
 **Why it is timed this way.**
@@ -345,7 +447,6 @@ The worker averages nothing; `summary_round` does.
 | `--warmup` | Warmup calls (eager) or replays (graph) per size, before the timed ones. Default 20. |
 | `--ingraph-calls` | Graph mode: all-reduces captured back to back in one graph. Default 10. It goes to the meta file, and the summary divides a graph replay by it. |
 | `--round` | The launcher's round, written to every row. Default 0. |
-| `--no-default-skips` | Time the classes in the default skip list too. The list is empty, so this changes nothing. |
 | `--timeout` | Seconds the worker may make no progress before every rank writes its stack and rank 0 prints the tails. Default 20, `0` turns it off. The worker beats a watchdog every time the ranks meet, so a dump means it is stuck, not that it is slow. The dumps go to `--stack-dir`, which defaults to `<raw results dir>/stacks`. |
 
 ### The summary: `summary_round.py`
@@ -355,7 +456,24 @@ python3 -m sglang.auto_tune.summary_round /workspace/raw_results --output-dir /w
 python3 -m sglang.auto_tune.summary_round /workspace/raw_results --output-dir /workspace/tune_out_lossy --allow-lossy
 ```
 
-For every CSV, size and call it takes the last arrival, `(max(t1) - max(t0)) / calls` over the ranks in microseconds per all-reduce, where `calls` is 1 in eager mode and the `ingraph_calls` of the meta file in graph mode. A rank that started early only waited for the others, and that wait is not the backend's. `summary_<mode>.csv` has the median and the p90 of that over the calls and rounds of each backend and size, with `n_rounds`, `n_calls`, the worst `precision_error`, and `lossy`. `champions_<mode>.csv` has per size the `champion`, the `runner_up` and the `third`, their timings, `gain_pct` and the setup of the meta files. A lossy backend, such as a QuickReduce class swept at `--qr-quant INT4`, is left out of that table, but it is printed under it with the sizes it ran, its worst `precision_error`, how many sizes it beat the champion at and by how much at its best one, so the filter never hides a win. Pass `--allow-lossy` to let it compete instead.
+**The flow of a summary.**
+
+```mermaid
+flowchart TD
+    start(["python -m sglang.auto_tune.summary_round RAW_DIR --output-dir OUT"]) --> notes["_notes_table: the notes.jsonl of the raw dirs, one row per backend, mode, stage and reason, with a count"]
+    notes --> find["csv_files: every backend and mode directory under the raw dirs, and every CSV in it"]
+    find --> per["_last_arrival of each CSV: refuse one that lacks a column, and in graph mode read ingraph_calls from its meta file"]
+    per --> last["per size and call: max(t1) minus max(t0) over the ranks, in microseconds, divided by the all-reduces of one timed call"]
+    last --> pool["pool every round of a backend and size: median timing, p90, n_rounds, n_calls, the worst precision_error"]
+    pool --> lossy["lossy: precision_error above --max-precision-error"]
+    lossy --> setup{"_setups: do the meta files of a mode agree?"}
+    setup -- "no" --> stop(["exit, naming what differs: summarize one setup and one version at a time"])
+    setup -- "yes" --> champ["_champions: per size the champion, the runner-up and the third by timing, the lossy ones left out unless --allow-lossy"]
+    champ --> excl["_excluded: per lossy backend the sizes it ran, its worst error, how many sizes it beat the champion at and its best lead there"]
+    excl --> write(["write and print summary and champions for this mode, then notes.csv"])
+```
+
+For every CSV, size and call it takes the last arrival, `(max(t1) - max(t0)) / calls` over the ranks in microseconds per all-reduce, where `calls` is 1 in eager mode and the `ingraph_calls` of the meta file in graph mode. A rank that started early only waited for the others, and that wait is not the backend's. `summary_<mode>.csv` has the median and the p90 of that over the calls and rounds of each backend and size, with `n_rounds`, `n_calls`, the worst `precision_error`, and `lossy`. `champions_<mode>.csv` has per size the `champion`, the `runner_up` and the `third`, their timings, `gain_pct` and the setup of the meta files. A lossy backend, such as `<class>@INT4` from a sweep at `--qr-quant INT4`, is left out of that table, but it is printed under it with the sizes it ran, its worst `precision_error`, how many sizes it beat the champion at and by how much at its best one, so the filter never hides a win. Its lossless twin `<class>@FP` was timed in the same rounds and stays in the table, so the champion is a measured backend either way. Pass `--allow-lossy` to let the lossy one compete instead.
 
 | Option | Meaning |
 | --- | --- |
