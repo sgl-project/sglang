@@ -565,25 +565,6 @@ def test_async_tp_interrupted_submission_cannot_be_retried(failure):
         assert writer.call_count == int(failure == "writer")
 
 
-def test_async_tp_cache_peer_rejection_per_projection():
-    state = AsyncTp()
-    state.cpu_group = object()
-    votes = []
-
-    def all_reduce(vote, op, group):
-        assert vote.device.type == "cpu" and group is state.cpu_group
-        assert op == torch.distributed.ReduceOp.MIN
-        votes.append(vote.item())
-        if len(votes) == 1:
-            vote.zero_()  # Only the peer rejected the first projection.
-
-    with patch.object(torch.distributed, "all_reduce", side_effect=all_reduce):
-        for _ in range(2):
-            assert not state.validate_projection(("proj", 4), lambda: True)
-        assert state.validate_projection(("proj", 1), lambda: True)
-    assert votes == [1, 1]
-
-
 @pytest.mark.parametrize("push", [False, True])
 def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
     legacy, state = TpPeerPartials(), AsyncTp()
@@ -648,11 +629,7 @@ def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
             assert torch.equal(parts.reduce(), x[rows] + 1)
 
         pending.consume(check_band)
-        assert (
-            tuple(seen)
-            == plan.consumer_slices(11)
-            == (slice(0, 3), slice(3, 6), slice(6, 11))
-        )
+        assert seen == [slice(0, 3), slice(3, 6), slice(6, 11)]
         with pytest.raises(RuntimeError, match="already consumed"):
             pending.consume(check_band)
 

@@ -2633,8 +2633,8 @@ class ServerArgs(DisaggServerArgsMixin):
             action=StoreBoolean,
             default=ServerArgs.enable_async_tp,
             help=(
-                "Enable asynchronous tensor parallelism. Currently supported "
-                "only for Cosmos3 BF16 and ModelOpt FP8."
+                "Enable asynchronous tensor parallelism for Cosmos3 BF16 and "
+                "ModelOpt FP8 requests with lossless or high quality."
             ),
         )
         parser.add_argument(

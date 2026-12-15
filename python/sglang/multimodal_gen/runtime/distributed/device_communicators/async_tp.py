@@ -3,20 +3,16 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
-import torch.distributed as dist
 
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
 from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
     TpPeerPartials,
 )
-
-logger = logging.getLogger(__name__)
 
 
 class AsyncTpPlan(NamedTuple):
@@ -38,11 +34,6 @@ class AsyncTpPlan(NamedTuple):
                 )
             previous = boundary
         return chunks
-
-    def consumer_slices(self, rows: int) -> tuple[slice, ...]:
-        chunks = self.producer_slices(rows)
-        ends = [0, *(chunks[i - 1].stop for i in self.publish_after), rows]
-        return tuple(slice(start, end) for start, end in zip(ends, ends[1:]))
 
 
 @dataclass
@@ -82,25 +73,11 @@ class AsyncTp(TpPeerPartials):
         self.compute_stream = None
         self.pending: AsyncTpPlan | PendingPartials | None = None
         self.signal = 0
-        self.projection_checks: dict[tuple, bool] = {}
 
     def ready(self, tp_group) -> bool:
         if self.pending is not None:
             raise RuntimeError("Consume pending TP partials before another projection")
         return super().ready(tp_group)
-
-    def validate_projection(self, key: tuple, check: Callable[[], bool]) -> bool:
-        """Both ranks must approve a new projection before either can publish."""
-        if key not in self.projection_checks:
-            try:
-                eligible = check()
-            except (RuntimeError, ValueError, ImportError, OSError) as error:
-                logger.warning("TP projection validation failed: %s", error)
-                eligible = False
-            vote = torch.tensor([int(eligible)], dtype=torch.int32, device="cpu")
-            dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.cpu_group)
-            self.projection_checks[key] = bool(vote.item())
-        return self.projection_checks[key]
 
     def submit(
         self,
@@ -113,7 +90,6 @@ class AsyncTp(TpPeerPartials):
     ) -> PartialSum | PendingPartials | None:
         """Stage a rank-agreed plan, or return None before acquiring a slot.
 
-        The caller validates its projection for these slices on both ranks.
         Consume all rows on the issuing stream before the next submission.
         """
         if (

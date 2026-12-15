@@ -32,7 +32,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8_step_precisi
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     ModelOptFp8Config as HfModelOptFp8Config,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits import cosmos3_async_tp
+from sglang.test.test_utils import CustomTestCase
 
 # The published checkpoint schema (transformer/config.json,
 # quantization_config.runtime.diffusion_step_policy), shared with vLLM-Omni.
@@ -248,7 +250,7 @@ class TestStepPolicyDispatch(unittest.TestCase):
             controller.set_step(step_index=5, num_steps=5)
 
 
-class TestInstallAndDispatch(unittest.TestCase):
+class TestCosmos3AsyncTP(CustomTestCase):
     def test_async_tp_requires_a_step_policy_for_fp8(self):
         from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
             Cosmos3OmniTransformer,
@@ -292,18 +294,18 @@ class TestInstallAndDispatch(unittest.TestCase):
         column.weight.fill_(0.5)
         plan = cosmos3_async_tp._band_plan(len(hidden))
         activation, write = cosmos3_async_tp._prepare_projection(row, hidden, "bf16")
-        self.assertTrue(
-            cosmos3_async_tp._matches_native_partial(
-                row, hidden, activation, write, plan
-            )
+        output = torch.empty_like(hidden)
+        for chunk in plan.producer_slices(len(hidden)):
+            write(activation[chunk], output[chunk])
+        torch.testing.assert_close(
+            output, row.apply_quant_method(hidden)[0], rtol=0, atol=0
         )
+
         expected, _ = column(hidden)
         output = torch.empty_like(expected)
-        for band in plan.consumer_slices(len(hidden)):
+        for band in (slice(0, 2), slice(2, 4), slice(4, 7)):
             cosmos3_async_tp._write_column_rows(column, hidden[band], output[band])
-        self.assertTrue(
-            torch.equal(output.view(torch.int16), expected.view(torch.int16))
-        )
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
         attn.to_out = torch.nn.Sequential(row)
         self.assertIsNone(model.async_tp_mode)
         attn.to_out = row
@@ -330,7 +332,11 @@ class TestInstallAndDispatch(unittest.TestCase):
             weight=torch.empty((32, 16), dtype=quantized.dtype).t(),
             input_scale=torch.tensor(1.0),
             weight_scale=torch.ones(32, 1),
+            output_size_per_partition=32,
         )
+        self.assertTrue(cosmos3_async_tp._supports_fp8_out(layer))
+        with mock.patch.object(layer, "input_scale", None):
+            self.assertFalse(cosmos3_async_tp._supports_fp8_out(layer))
         output = torch.empty(7, 32, dtype=rows.dtype)[4:]
         with (
             mock.patch.object(
@@ -353,26 +359,45 @@ class TestInstallAndDispatch(unittest.TestCase):
             out=output,
         )
 
-    def test_tp2_checks_partial_bits_including_last_short_chunk(self):
-        hidden = torch.arange(14, dtype=torch.bfloat16).flip(0).view(1, 7, 2)
-        layer = SimpleNamespace(output_size=2, apply_quant_method=lambda x: (x, None))
-        activation = hidden.view(7, 2).clone()
+    @torch.no_grad()
+    def test_async_tp_follows_each_request_quality(self):
+        args = SimpleNamespace(enable_async_tp=True)
+        hidden = mock.Mock(
+            is_cuda=True, device="cpu", dtype=torch.bfloat16, shape=(7, 4)
+        )
+        hidden.numel.return_value = 28
+        hidden.is_contiguous.return_value = True
+        layers = [object(), object()]
 
-        def matches_native():
-            return cosmos3_async_tp._matches_native_partial(
-                layer,
-                hidden,
-                activation,
-                lambda x, out: out.copy_(x),
-                AsyncTpPlan(3),
-            )
+        def plan(quality):
+            batch = SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
+            with set_forward_context(0, None, batch):
+                return cosmos3_async_tp.plan_tp2(layers, hidden, None)
 
-        self.assertTrue(matches_native())
-        # A signed zero passes a floating-point equality check but must
-        # disqualify the projection from the bitwise-identical fast path.
-        activation[-1, -1] = -0.0
-        self.assertTrue(torch.equal(activation, hidden.view_as(activation)))
-        self.assertFalse(matches_native())
+        with (
+            mock.patch.multiple(
+                cosmos3_async_tp,
+                get_global_server_args=lambda: args,
+                get_tp_world_size=lambda: 2,
+                get_tp_group=mock.Mock(),
+                _standard_layer=lambda *_: True,
+            ),
+            mock.patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=False
+            ),
+            mock.patch.object(torch.distributed, "all_reduce") as vote,
+            mock.patch.object(cosmos3_async_tp.ASYNC_TP, "ready", return_value=True),
+        ):
+            plans = plan("lossless")
+            self.assertTrue(plans[0].attention.publish_after)
+            self.assertTrue(plans[0].down.publish_after)
+            self.assertFalse(plans[-1].down.publish_after)
+            self.assertIsNone(plan("exact"))
+            self.assertEqual(plan("high"), plans)
+            self.assertIsNone(cosmos3_async_tp.plan_tp2(layers, hidden, None))
+            args.enable_async_tp = False
+            self.assertIsNone(plan("high"))
+            self.assertEqual(vote.call_count, 2)
 
     def test_tp2_fallback_preserves_wrapped_forward_and_hooks(self):
         class WrappedProjection(torch.nn.Module):
@@ -389,45 +414,6 @@ class TestInstallAndDispatch(unittest.TestCase):
                     layer, hidden, hidden, plan=plan
                 )
                 self.assertTrue(torch.equal(actual, expected))
-        actual = cosmos3_async_tp.cosmos3_column_parallel(layer, hidden)
-        self.assertTrue(torch.equal(actual, expected))
-
-    def test_tp2_full_column_stays_native_after_band_validation(self):
-        hidden = torch.ones(1, 8, 4, dtype=torch.bfloat16)
-        layer = mock.Mock()
-        layer.quant_method.controller.use_high_precision.return_value = False
-        layer.input_scale = torch.tensor(1.0)
-        layer.weight_scale = torch.ones(4, 1)
-        layer.output_size_per_partition = 4
-        widths = []
-
-        def write_rows(rows, weight, scale_a, scale_b, *, out):
-            self.assertIs(out.dtype, hidden.dtype)
-            widths.append(len(rows))
-            out.copy_(rows)
-
-        with (
-            mock.patch.object(
-                cosmos3_async_tp, "MergedColumnParallelLinear", type(layer)
-            ),
-            mock.patch.object(
-                cosmos3_async_tp, "static_quant_fp8", side_effect=lambda x, scale: (x,)
-            ),
-            mock.patch.object(cosmos3_async_tp, "fp8_scaled_mm_out", write_rows),
-            mock.patch.object(cosmos3_async_tp.ASYNC_TP, "projection_checks", {}),
-            mock.patch.object(torch.distributed, "all_reduce") as vote,
-        ):
-            # Revisit M=8 to check that a cache hit still returns the native output.
-            for m in (8, 1, 2, 7, 8):
-                rows = hidden[:, :m]
-                native = rows.clone()
-                layer.return_value = (native, None)
-                self.assertIs(
-                    cosmos3_async_tp.cosmos3_column_parallel(layer, rows), native
-                )
-            self.assertEqual(layer.call_count, 5)
-            self.assertEqual(widths, [2, 2, 4, 1, 1, 2, 2, 3])
-            self.assertEqual(vote.call_count, 3)
 
     def test_tp2_requires_a_common_precision_mode(self):
         group = SimpleNamespace(device_group=object())
@@ -481,6 +467,8 @@ class TestInstallAndDispatch(unittest.TestCase):
         self.assertEqual(projected, [2, 2, 4])
         torch.testing.assert_close(output, expected[..., :2] * 2, rtol=0, atol=0)
 
+
+class TestInstallAndDispatch(unittest.TestCase):
     def test_install_wraps_only_modelopt_fp8_linears(self):
         fp8_layer, _, _ = _make_loaded_fp8_linear()
         bf16_layer = ReplicatedLinear(

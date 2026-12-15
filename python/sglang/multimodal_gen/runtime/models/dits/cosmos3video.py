@@ -81,7 +81,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_async_tp import (
     Tp2Plan,
-    cosmos3_column_parallel,
     cosmos3_row_parallel,
     plan_tp2,
     project_ready_rows,
@@ -1191,10 +1190,6 @@ class Cosmos3GenDecoderLayer(nn.Module):
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-            if tp2_plan is not None:
-                attention_args["qkv"] = cosmos3_column_parallel(
-                    self.cross_attention.to_qkv, hidden_states
-                )
 
         if tp2_plan is not None:
             attention_args["output_plan"] = tp2_plan.attention
@@ -1225,10 +1220,6 @@ class Cosmos3GenDecoderLayer(nn.Module):
             hidden_states, residual = self.post_attention_layernorm(
                 hidden_states, residual
             )
-            if tp2_plan is not None:
-                mlp_args["gate_up"] = cosmos3_column_parallel(
-                    self.mlp.gate_up_proj, hidden_states
-                )
         if tp2_plan is not None:
             mlp_args["output_plan"] = tp2_plan.down
         hidden_states = self.mlp(hidden_states, **mlp_args)

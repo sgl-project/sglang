@@ -31,6 +31,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8_step_precisi
     StepMixedPrecisionFp8LinearMethod,
     dequantize_fp8_w8a16_weight,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.srt.batch_invariant_ops.batch_invariant_ops import (
     is_batch_invariant_mode_enabled,
@@ -72,6 +75,7 @@ def _standard_norm(norm) -> bool:
 def supports_tp2_projections(layer, controller, group=None) -> bool:
     """Check all four native projections before bypassing their forwards."""
     attn, mlp = layer.cross_attention, layer.mlp
+    w8a8 = _precision(controller) == "w8a8"
     for projection, expected in (
         (attn.to_qkv, MergedColumnParallelLinear),
         (attn.to_out, RowParallelLinear),
@@ -98,6 +102,7 @@ def supports_tp2_projections(layer, controller, group=None) -> bool:
             and method.path == GENERATION_PATH
             and type(method.base_method) in MODELOPT_FP8_LINEAR_METHODS
             and method.base_method.cutlass_fp8_supported
+            and (not w8a8 or _supports_fp8_out(projection))
         ):
             return False
     return True
@@ -151,17 +156,6 @@ def _standard_layer(layer, controller, group, width) -> bool:
     )
 
 
-def _column_key(layer, m: int, k: int):
-    return (
-        "cosmos3-column",
-        layer.quant_method,
-        layer.prefix,
-        m,
-        layer.output_size_per_partition,
-        k,
-    )
-
-
 def _precision(controller) -> str:
     if controller is None:
         return "bf16"
@@ -187,14 +181,13 @@ def plan_tp2(layers, hidden, controller) -> list[Tp2Plan] | None:
         or hidden.numel() == 0
         or get_tp_world_size() != 2
         or not get_global_server_args().enable_async_tp
+        or not request_allows_lossless()
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
-    state = ASYNC_TP
     group = get_tp_group()
     width = hidden.shape[-1]
-    # Agree on this forward before any per-projection collectives, even
-    # when a hook is present on only one rank.
+    # Hooks or unsupported projections on either rank require a common fallback.
     eligible = (
         envs.SGLANG_DIFFUSION_TP_PEER_PARTIALS
         and hidden.dtype is torch.bfloat16
@@ -208,42 +201,32 @@ def plan_tp2(layers, hidden, controller) -> list[Tp2Plan] | None:
     precision = _precision(controller)
     if not _agree_on_mode(group, hidden.device, eligible, precision):
         return None
-    if not state.ready(group):
+    if not ASYNC_TP.ready(group):
         return None
     if precision == "w8a16":
         # At M=10560, swapping these counts changes cuBLAS accumulation order.
         return [Tp2Plan(AsyncTpPlan(5), AsyncTpPlan(4))] * len(layers)
 
-    rows = hidden.numel() // width
-    bands = _band_plan(rows)
-    whole = AsyncTpPlan(bands.chunks)
-
-    def for_column(column):
-        if state.projection_checks.get(_column_key(column, rows, width)):
-            return bands
-        return whole
-
-    # Check new shapes against the native column before consuming bands.
+    bands = _band_plan(hidden.numel() // width)
     # Only the last down projection has no subsequent QKV consumer.
     return [
-        Tp2Plan(
-            for_column(layer.mlp.gate_up_proj),
-            for_column(layers[i + 1].cross_attention.to_qkv)
-            if i + 1 < len(layers)
-            else whole,
-        )
-        for i, layer in enumerate(layers)
+        Tp2Plan(bands, bands if i + 1 < len(layers) else AsyncTpPlan(bands.chunks))
+        for i in range(len(layers))
     ]
 
 
-def _has_static_fp8_scales(layer, rows) -> bool:
+def _supports_fp8_out(layer) -> bool:
+    weight = layer.weight
     scale_a, scale_b = layer.input_scale, layer.weight_scale
     return (
-        scale_a is not None
+        weight.dtype is torch.float8_e4m3fn
+        and weight.stride(0) == 1
+        and weight.shape[0] % 16 == weight.shape[1] % 16 == 0
+        and scale_a is not None
         and scale_b is not None
         and scale_a.numel() == 1
         and scale_b.numel() == layer.output_size_per_partition
-        and scale_a.device == scale_b.device == rows.device
+        and scale_a.device == scale_b.device == weight.device
         and scale_a.dtype is scale_b.dtype is torch.float32
         and scale_a.is_contiguous()
         and scale_b.is_contiguous()
@@ -251,26 +234,20 @@ def _has_static_fp8_scales(layer, rows) -> bool:
 
 
 def _write_fp8_rows(layer, rows, output):
+    scale = layer.input_scale
+    if rows.is_cuda and torch.cuda.get_device_capability(rows.device)[0] < 9:
+        # Older CUTLASS epilogues require one scale per row.
+        scale = scale.repeat(rows.shape[0])
     fp8_scaled_mm_out(
         rows,
         layer.weight,
-        layer.input_scale,
+        scale,
         layer.weight_scale,
         out=output,
     )
 
 
 # Row-parallel producers
-
-
-def _matches_native_partial(layer, hidden, activation, write_rows, plan):
-    """Check local output bits before any rank publishes a staged projection."""
-    m, n = activation.shape[0], layer.output_size
-    staged = torch.empty((m, n), device=hidden.device, dtype=torch.bfloat16)
-    for region in plan.producer_slices(m):
-        write_rows(activation[region], staged[region])
-    native, _ = layer.apply_quant_method(hidden)
-    return torch.equal(staged.view(torch.int16), native.reshape(m, n).view(torch.int16))
 
 
 def _prepare_projection(layer, rows, precision):
@@ -302,34 +279,8 @@ def cosmos3_row_parallel(
     method = layer.quant_method
     precision = _precision(getattr(method, "controller", None))
     rows = hidden.reshape(-1, hidden.shape[-1]).contiguous()
-    m, k = rows.shape
-    key = (
-        "cosmos3-row",
-        method,
-        precision,
-        layer.prefix,
-        m,
-        layer.output_size,
-        k,
-        hidden.dtype,
-        plan.chunks,
-    )
-    state = ASYNC_TP
-    prepared = None
-
-    def matches_native():
-        nonlocal prepared
-        if precision == "w8a8" and not _has_static_fp8_scales(layer, rows):
-            return False
-        prepared = _prepare_projection(layer, rows, precision)
-        return _matches_native_partial(layer, hidden, *prepared, plan)
-
-    if not state.validate_projection(key, matches_native):
-        return layer(hidden)[0]
-    if prepared is None:
-        prepared = _prepare_projection(layer, rows, precision)
-    activation, write_rows = prepared
-    result = state.submit(layer, activation, like, write_rows=write_rows, plan=plan)
+    activation, write_rows = _prepare_projection(layer, rows, precision)
+    result = ASYNC_TP.submit(layer, activation, like, write_rows=write_rows, plan=plan)
     if result is None:
         return layer(hidden)[0]
     if isinstance(result, PendingPartials):
@@ -341,7 +292,7 @@ def cosmos3_row_parallel(
 
 
 def _write_column_rows(layer, rows: torch.Tensor, output: torch.Tensor) -> None:
-    """Write a contiguous row range of an approved projection into BF16 output."""
+    """Write a contiguous range of projected rows into BF16 output."""
     if type(layer.quant_method) is UnquantizedLinearMethod:
         torch.mm(rows, layer.weight.t(), out=output)
         return
@@ -361,34 +312,3 @@ def project_ready_rows(pending: PendingPartials, norm, column, residual):
 
     pending.consume(consume_rows)
     return output.view(*residual.shape[:-1], n)
-
-
-def cosmos3_column_parallel(layer, hidden: torch.Tensor) -> torch.Tensor:
-    """Return the native column and check its future consumer slices once."""
-    native, _ = layer(hidden)
-    if type(layer) is not MergedColumnParallelLinear:
-        return native
-    precision = _precision(getattr(layer.quant_method, "controller", None))
-    if precision == "w8a16":
-        return native
-
-    rows = hidden.view(-1, hidden.shape[-1])
-    m, k = rows.shape
-    plan = _band_plan(m)
-    if not plan.publish_after:
-        return native
-    key = _column_key(layer, m, k)
-
-    def matches_native():
-        if precision == "w8a8" and not _has_static_fp8_scales(layer, rows):
-            return False
-        n = layer.output_size_per_partition
-        output = hidden.new_empty((m, n))
-        for band in plan.consumer_slices(m):
-            _write_column_rows(layer, rows[band], output[band])
-        return torch.equal(
-            output.view(torch.int16), native.view(m, n).view(torch.int16)
-        )
-
-    ASYNC_TP.validate_projection(key, matches_native)
-    return native
