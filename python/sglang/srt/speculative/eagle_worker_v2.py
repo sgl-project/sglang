@@ -106,10 +106,7 @@ from sglang.srt.speculative.eagle_worker_common import (
     prepare_for_draft_extend,
     run_eagle_verify,
 )
-from sglang.srt.speculative.pp_draft_embedding import (
-    resolve_draft_embed_and_head,
-    resolve_target_embed_and_head,
-)
+from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
@@ -486,15 +483,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if not self.draft_lm_head_nvfp4:
             return
         from sglang.srt.speculative.draft_lm_head_nvfp4 import (
-            refresh_nvfp4_draft_lm_head,
+            refresh_draft_lm_head_from_target,
         )
 
-        # The target getter only: the draft resolver may reload the draft's
-        # embedding from the checkpoint on a PP stage without one.
-        _, head = resolve_target_embed_and_head(self.target_worker.model_runner.model)
-        if self.hot_token_id is not None:
-            head = head[self.hot_token_id]
-        refresh_nvfp4_draft_lm_head(self.draft_runner.model.lm_head, head)
+        refresh_draft_lm_head_from_target(
+            head=self.draft_runner.model.lm_head,
+            target_model=self.target_worker.model_runner.model,
+            hot_token_id=self.hot_token_id,
+        )
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner

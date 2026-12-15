@@ -2130,7 +2130,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     def refresh_weight_copies(self) -> None:
         """Re-copy derived weights after an online weight update (the hot-vocab
         lm_head rows of --speculative-token-map)."""
-        if isinstance(self.draft_model, DFlash2DraftModel):
+        if hasattr(self.draft_model, "refresh_hot_vocab"):
             self.draft_model.refresh_hot_vocab()
 
     def _bind_hot_vocab(self) -> None:

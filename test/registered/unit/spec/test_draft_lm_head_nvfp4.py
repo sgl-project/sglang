@@ -15,6 +15,7 @@ from sglang.srt.speculative import eagle_worker_v2
 from sglang.srt.speculative.draft_lm_head_nvfp4 import (
     make_nvfp4_draft_lm_head,
     quantize_nvfp4,
+    refresh_draft_lm_head_from_target,
     refresh_nvfp4_draft_lm_head,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -134,22 +135,16 @@ class TestOnlineWeightUpdate(CustomTestCase):
     def test_refresh_reads_the_target_head_without_reloading_the_draft_embedding(self):
         """Under PP the draft resolver can reload the draft embedding from disk;
         the refresh must read only the target's current head."""
-        worker = object.__new__(eagle_worker_v2.EagleDraftWorker)
         head = make_nvfp4_draft_lm_head(_head(seed=0))
         updated = _head(seed=1).weight.data
         target = SimpleNamespace(get_embed_and_head=lambda: (None, updated))
-        worker.target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(model=target)
-        )
-        worker.draft_runner = SimpleNamespace(model=SimpleNamespace(lm_head=head))
-        worker.hot_token_id = None
-        worker.draft_lm_head_nvfp4 = True
-        with mock.patch.object(
-            eagle_worker_v2,
-            "resolve_draft_embed_and_head",
+        with mock.patch(
+            "sglang.srt.speculative.pp_draft_embedding.resolve_draft_embed_and_head",
             side_effect=AssertionError("draft resolver called"),
         ):
-            worker.refresh_weight_copies()
+            refresh_draft_lm_head_from_target(
+                head=head, target_model=target, hot_token_id=None
+            )
         deq = _dequantize(*quantize_nvfp4(updated))
         x = torch.randn(2, 2048, device="cuda").to(torch.bfloat16)
         ref = x.float() @ deq.T
@@ -164,12 +159,11 @@ class TestOnlineWeightUpdate(CustomTestCase):
         )
         from sglang.srt.speculative.standalone_worker_v2 import StandaloneDraftWorker
 
-        for draft_cls in (StandaloneDraftWorker, FrozenKVMTPDraftWorker):
-            spec_worker = object.__new__(eagle_worker_v2.EAGLEWorkerV2)
-            spec_worker._draft_worker = object.__new__(draft_cls)
-            spec_worker.refresh_weight_copies()
-        spec_worker._draft_worker = None
-        spec_worker.refresh_weight_copies()
+        self.assertFalse(StandaloneDraftWorker.draft_lm_head_nvfp4)
+        FrozenKVMTPDraftWorker.refresh_weight_copies(SimpleNamespace())
+        eagle_worker_v2.EAGLEWorkerV2.refresh_weight_copies(
+            SimpleNamespace(_draft_worker=None)
+        )
 
 
 if __name__ == "__main__":
