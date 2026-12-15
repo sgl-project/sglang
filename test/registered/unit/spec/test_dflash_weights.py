@@ -20,6 +20,7 @@ class TestDFlashHeadWeights(CustomTestCase):
     def make_model(self):
         model = DFlashDraftModel.__new__(DFlashDraftModel)
         nn.Module.__init__(model)
+        model.use_hc = False
         model.projector_type = None
         model.corrector = None
         model.layers = nn.ModuleList()
