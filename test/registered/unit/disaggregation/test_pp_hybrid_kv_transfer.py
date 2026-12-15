@@ -1,5 +1,5 @@
 """Unit tests for full-attention KV transfer with prefill pp_size > 1 on
-hybrid-linear models and NPU MLA pools."""
+hybrid-linear models, NPU MLA pools and MiniMax sparse pools."""
 
 import unittest
 from types import SimpleNamespace
@@ -16,12 +16,18 @@ from sglang.srt.disaggregation.prefill import (
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
     build_transfer_entry_pairs,
+    check_stage_state_wires,
     setup_state_kv_args,
+    state_wire,
 )
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MLATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
+    MiniMaxSparseKVPool,
+    MLATokenToKVPool,
+)
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
@@ -710,6 +716,47 @@ class TestDraftBandPairsAcrossPipelineStages(CustomTestCase):
                 (2 * len(stage1) + 1, 2 * len(full) + 1),
             ],
         )
+
+
+def _minimax_m3_stage(start_layer: int, end_layer: int) -> MiniMaxSparseKVPool:
+    """MiniMax-M3 shape: dense layers 0-2, then K-only sparse layers 3-6."""
+    return MiniMaxSparseKVPool(
+        size=8,
+        page_size=4,
+        dtype=torch.float32,
+        head_num=2,
+        head_dim=8,
+        idx_head_dim=16,
+        dense_layer_ids=[0, 1, 2],
+        sparse_layer_ids=[3, 4, 5, 6],
+        disable_value_sparse_layer_ids=[3, 4, 5, 6],
+        device="cpu",
+        start_layer=start_layer,
+        end_layer=end_layer,
+    )
+
+
+class TestMiniMaxStateEntriesAcrossPipelineStages(CustomTestCase):
+    """Bug regression: peers pair state entries by position, but a MiniMax PP
+    stage registered its index-K and dense-KV entries only when it held such
+    layers. A stage holding only dense layers listed dense KV first, where a
+    decode holding every layer lists index K, and the decode refused the
+    prefill at the handshake."""
+
+    def test_every_stage_lists_the_decode_entries(self):
+        decode = KVArgs()
+        setup_state_kv_args(decode, _static_storage(_minimax_m3_stage(0, 7)))
+        for stages in (((0, 3), (3, 7)), ((0, 2), (2, 5), (5, 7))):
+            with self.subTest(stages=stages):
+                wires = []
+                for start, end in stages:
+                    stage = KVArgs()
+                    setup_state_kv_args(
+                        stage, _static_storage(_minimax_m3_stage(start, end))
+                    )
+                    self.assertEqual(stage.state_types, decode.state_types)
+                    wires.append(state_wire(stage))
+                check_stage_state_wires(wires, state_wire(decode))
 
 
 if __name__ == "__main__":

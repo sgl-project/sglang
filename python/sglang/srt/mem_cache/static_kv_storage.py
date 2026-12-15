@@ -1075,28 +1075,22 @@ def _static_state_entries(
                 "PD disaggregation for MiniMax sparse layers with index value "
                 "(index_kv_pool) is not yet supported; only K-only sparse layers are."
             )
-        # Both components hold only this PP stage's layers, so publish global
-        # layer ids for the peers to pair entries by.
-        if token_to_kv_pool.index_k_pool is not None:
-            dp, dl, il = token_to_kv_pool.get_index_k_state_buf_infos()
+        # Peers pair state components by their position in this list, so both
+        # are registered by the whole model: a PP stage holding none of a
+        # component's layers registers it empty, and the global layer ids pair
+        # a stage's entries with a decode peer holding every layer.
+        if token_to_kv_pool.model_has_k_only_sparse_layers:
             add(
                 StateType.MINIMAX_INDEX_K,
-                dp,
-                dl,
-                il,
+                *token_to_kv_pool.get_index_k_state_buf_infos(),
                 layer_ids=token_to_kv_pool.get_index_k_state_layer_ids(),
             )
-        dense_ptrs, dense_lens, dense_item_lens = (
-            token_to_kv_pool.get_dense_kv_state_buf_infos()
-        )
-        # An all-sparse pool has no dense layers; registering an empty component
+        # An all-sparse model has no dense layers; registering an empty component
         # would make every transfer carry a state with nothing to move.
-        if dense_ptrs:
+        if token_to_kv_pool.model_has_dense_layers:
             add(
                 StateType.MINIMAX_DENSE_KV,
-                dense_ptrs,
-                dense_lens,
-                dense_item_lens,
+                *token_to_kv_pool.get_dense_kv_state_buf_infos(),
                 layer_ids=token_to_kv_pool.get_dense_kv_state_layer_ids(),
             )
     elif hasattr(token_to_kv_pool, "get_state_buf_infos"):
