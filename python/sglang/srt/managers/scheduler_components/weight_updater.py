@@ -60,6 +60,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightsFromTensorReqOutput,
 )
+from sglang.srt.managers.mm_schedule import drop_held_video_tails
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
     ListKind,
@@ -167,6 +168,8 @@ class SchedulerWeightUpdaterManager:
     ) -> Tuple[bool, str]:
         """Flush the cache the old weights produced. A flush refused because
         requests are still running or queued fails the update call."""
+        # Held encoder rows came from the old weights, flush or not.
+        drop_held_video_tails()
         if recv_req.flush_cache and not self.flush_cache(
             empty_cache=recv_req.torch_empty_cache
         ):

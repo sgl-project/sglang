@@ -491,6 +491,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         be freed anyway, and the retained embeddings must survive segment reuse."""
         pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
         req1, addr1, slot1 = _make_rdma_waiting_req(pool, fill_val=13)
+        rid = req1.rid
         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
         mm_inputs1 = MultimodalInputs.from_processor_output(
             req1.recv_req.mm_inputs, requires_mm_token_modalities=False
@@ -500,7 +501,10 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         gc.collect()
 
         session_req = SimpleNamespace(
-            multimodal_inputs=mm_inputs1, session=object(), finished_reason=None
+            rid=rid,
+            multimodal_inputs=mm_inputs1,
+            session=object(),
+            finished_reason=None,
         )
         Scheduler._release_mm_inputs(None, session_req)
         gc.collect()
@@ -655,6 +659,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
     def test_prepare_mm_inputs_records_lease_even_when_embed_raises(self):
         pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
         req1, _, slot1 = _make_rdma_waiting_req(pool, fill_val=8)
+        rid = req1.rid
         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
         mm_inputs1 = MultimodalInputs.from_processor_output(
             req1.recv_req.mm_inputs, requires_mm_token_modalities=False
@@ -690,6 +695,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
             ),
             contains_mm_inputs=lambda: True,
             mm_inputs=[mm_inputs1],
+            rids=[rid],
             extend_prefix_lens_cpu=[0],
             extend_seq_lens_cpu=[64],
         )

@@ -48,6 +48,7 @@ from sglang.srt.managers.mm_cache_proof import (
     MediaCacheProof,
 )
 from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
+from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
@@ -1075,6 +1076,7 @@ class Req(ReqDllmMixin):
 
     def release_mm_inputs_on_abort(self) -> None:
         """Release this turn's media without invalidating session history."""
+        release_held_video_tail(self.rid)
         if self.session is None:
             if self.multimodal_inputs is not None:
                 self.multimodal_inputs.release_features()
@@ -1529,6 +1531,8 @@ class Req(ReqDllmMixin):
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
         self.retraction_count += 1
+        # Prefill restarts; the next chunk boundaries may differ.
+        release_held_video_tail(self.rid)
 
         self.prefix_len = 0
         self.routed_experts = None
