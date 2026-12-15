@@ -12,6 +12,17 @@ from sglang.srt.runtime_context import get_platform
 register_dspark_dp_a2a_backends("ErgoForCausalLM", ("none", "deepep_v2"))
 
 
+def _has_routed_moe_layers(hf_config: Any) -> bool:
+    if hf_config is None:
+        return False
+    num_experts = getattr(hf_config, "num_experts", 0) or 0
+    if num_experts <= 0:
+        return False
+    num_hidden_layers = getattr(hf_config, "num_hidden_layers", None)
+    num_dense_blocks = getattr(hf_config, "num_dense_blocks", 0) or 0
+    return num_hidden_layers is None or num_dense_blocks < num_hidden_layers
+
+
 @_register_for("ErgoForCausalLM")
 def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg, overrides = resolving_view(server_args), {}
@@ -37,14 +48,77 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     quant = cfg.quantization or get_quantization_config(hf_config)
     if cfg.moe_runner_backend == "auto":
         overrides["moe_runner_backend"] = "deep_gemm"
+    elif cfg.moe_runner_backend == "flashinfer_mxfp4" and _has_routed_moe_layers(
+        hf_config
+    ):
+        raise ValueError(
+            "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
+            "supported with --moe-runner-backend flashinfer_mxfp4; use "
+            "--moe-runner-backend deep_gemm (default)."
+        )
     if quant == "mxfp4" and not get_platform().is_sm100:
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
+    a2a_backend = cfg.moe_a2a_backend or "none"
+    a2a_explicit = server_args.moe_a2a_backend is not None
+    if a2a_backend == "megamoe":
+        if not get_platform().is_sm100:
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe requires a Blackwell GPU."
+            )
+        if quant not in ("mxfp4", "mxfp8"):
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe requires mxfp4 or mxfp8 "
+                f"quantization; got {quant!r}."
+            )
+        if cfg.enable_w4a4_mxfp4_megamoe:
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe does not support "
+                "--enable-w4a4-mxfp4-megamoe (ReLU2 MegaMoE uses FP8 activations)."
+            )
+        if cfg.attn_dp_size > 1:
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe does not support attention DP "
+                f"(got --attn-dp-size {cfg.attn_dp_size})."
+            )
+        runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
+        if runner != "deep_gemm":
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe requires "
+                f"--moe-runner-backend deep_gemm (or auto); got {runner!r}."
+            )
+        # lazy: arg_groups stays torch/model_config-free at import time
+        import torch
+
+        from sglang.srt.configs.model_config import _get_and_verify_dtype
+
+        dtype_cfg = hf_config
+        if (
+            dtype_cfg is not None
+            and not isinstance(dtype_cfg, dict)
+            and getattr(dtype_cfg, "dtype", None) is None
+            and (legacy_dtype := getattr(dtype_cfg, "__dict__", {}).get("torch_dtype"))
+            is not None
+        ):
+            dtype_cfg = {
+                "dtype": legacy_dtype,
+                "model_type": getattr(dtype_cfg, "model_type", ""),
+            }
+        resolved_dtype = _get_and_verify_dtype(dtype_cfg or {}, cfg.dtype)
+        if resolved_dtype != torch.bfloat16:
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe requires bfloat16 dtype; "
+                f"got {resolved_dtype} (from --dtype {cfg.dtype!r})."
+            )
     if cfg.ep_size > 1:
-        if cfg.moe_a2a_backend == "none":
-            overrides["moe_a2a_backend"] = "deepep_v2"
-        elif cfg.moe_a2a_backend != "deepep_v2":
-            msg = f"Ergo EP>1 requires deepep_v2; got {cfg.moe_a2a_backend!r}."
-            raise ValueError(msg)
+        if a2a_backend == "none":
+            if not a2a_explicit:
+                overrides["moe_a2a_backend"] = "deepep_v2"
+        elif a2a_backend not in ("deepep_v2", "megamoe"):
+            raise ValueError(
+                "Ergo with --ep-size > 1 requires --moe-a2a-backend deepep_v2 "
+                "(default), megamoe, or none (all-reduce EP); "
+                f"got {a2a_backend!r}."
+            )
     if not cfg._speculative_draft_quantization_explicitly_set:
         overrides["speculative_draft_model_quantization"] = None
     # Draft context-projection values exceed FP8 E4M3 range; keep draft KV in BF16.
