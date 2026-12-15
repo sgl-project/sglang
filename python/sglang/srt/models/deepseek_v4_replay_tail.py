@@ -244,9 +244,17 @@ class DecoderReplayTail:
         else:
             counts = forward_batch.global_num_tokens_cpu
             self.runner.ready(max(counts) if dp and counts else num_tokens)
+        _fi_tuning = False
+        try:
+            from flashinfer.autotuner import AutoTuner
+
+            _fi_tuning = bool(AutoTuner.get().is_tuning_mode)
+        except Exception:
+            pass
         if (
             tail_in_graph
             or get_is_capture_mode()
+            or _fi_tuning
             or is_unified_kv_triton()
             or get_global_expert_distribution_recorder().recording
             or not self.runner.warm
