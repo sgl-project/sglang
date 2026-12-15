@@ -87,11 +87,19 @@ class PrefillReferenceTest(CustomTestCase):
                 current_mapping,
             )
 
+        sgl_kernel_pkg = ModuleType("sgl_kernel_npu")
+        sgl_kernel_pkg.__path__ = []
+        sgl_kernel_ops = ModuleType("sgl_kernel_npu.operators")
+        sgl_kernel_ops.__path__ = []
         adapter.prefill_plan = prefill_plan
         self.enterContext(
             patch.dict(
                 sys.modules,
-                {"sgl_kernel_npu.sparsity_driven_kv_offload.row_metadata": adapter},
+                {
+                    "sgl_kernel_npu": sgl_kernel_pkg,
+                    "sgl_kernel_npu.operators": sgl_kernel_ops,
+                    "sgl_kernel_npu.operators.mem_cache": adapter,
+                },
             )
         )
 

@@ -395,9 +395,11 @@ class TestPDSplitKVPool(CustomTestCase):
         )
         package = ModuleType("memfabric_hybrid")
         package.offload = offload
-        row_module = ModuleType(
-            "sgl_kernel_npu.sparsity_driven_kv_offload.row_metadata"
-        )
+        sgl_kernel_pkg = ModuleType("sgl_kernel_npu")
+        sgl_kernel_pkg.__path__ = []
+        sgl_kernel_ops = ModuleType("sgl_kernel_npu.operators")
+        sgl_kernel_ops.__path__ = []
+        row_module = ModuleType("sgl_kernel_npu.operators.mem_cache")
         row_module.copy_rows_metadata = lambda s, d, si, di, valid: (
             s,
             d,
@@ -411,7 +413,12 @@ class TestPDSplitKVPool(CustomTestCase):
             ),
             patch.dict(
                 sys.modules,
-                {"memfabric_hybrid": package, row_module.__name__: row_module},
+                {
+                    "memfabric_hybrid": package,
+                    "sgl_kernel_npu": sgl_kernel_pkg,
+                    "sgl_kernel_npu.operators": sgl_kernel_ops,
+                    row_module.__name__: row_module,
+                },
             ),
             patch.object(
                 torch, "npu", SimpleNamespace(current_device=lambda: 0), create=True

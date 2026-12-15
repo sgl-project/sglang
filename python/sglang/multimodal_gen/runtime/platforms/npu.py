@@ -150,8 +150,8 @@ class NPUPlatformBase(Platform):
                 logger.error(f"Failed to import Block Sparse Attention backend: {e}")
                 raise ImportError(
                     "Block Sparse Attention backend is not installed. "
-                    "It requires `attentions` for sparse block estimation and `sgl_kernel_npu` "
-                    "for block-sparse attention. "
+                    "It requires `sgl_kernel_npu` for sparse block estimation and "
+                    "block-sparse attention. "
                     "Manual installation from source is required. See https://github.com/sgl-project/sgl-kernel-npu."
                 ) from e
 
@@ -168,7 +168,7 @@ class NPUPlatformBase(Platform):
                 logger.error(f"Failed to import Rain Fusion Attention backend: {e}")
                 raise ImportError(
                     "Rain Fusion Attention backend is not installed. "
-                    "It requires the `attentions` module which can be installed along with sgl_kernel_npu. "
+                    "It requires the `sgl_kernel_npu` package. "
                     "Manual installation from source is required. See https://github.com/sgl-project/sgl-kernel-npu."
                 ) from e
 
