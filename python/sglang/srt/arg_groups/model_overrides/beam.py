@@ -64,7 +64,7 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
     if (
         quantization in ("modelopt_fp4", "NVFP4")
         and cfg.moe_runner_backend == "auto"
-        and cfg.moe_a2a_backend == "none"
+        and cfg.moe_a2a_backend in (None, "none")
     ):
         # trtllm-gen MoE kernels are SM100-only; SM120 runs FlashInfer's CUTLASS
         # NVFP4 MoE instead.
