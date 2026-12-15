@@ -1349,18 +1349,8 @@ class CPUGraphRunner:
         )
         return True
 
-    def _can_skip_guard_eval_for_batch(self, forward_batch: ForwardBatch) -> bool:
-        if not self.skip_guard_eval_on_replay:
-            return False
-        if getattr(forward_batch, "return_pooled_hidden_states", False):
-            return False
-        lora_ids = getattr(forward_batch, "lora_ids", None)
-        if lora_ids and any(lora_id is not None for lora_id in lora_ids):
-            return False
-        return True
-
-    def _get_skip_guard_context(self, forward_batch: ForwardBatch):
-        if self._can_skip_guard_eval_for_batch(forward_batch):
+    def _get_skip_guard_context(self):
+        if self.skip_guard_eval_on_replay:
             return torch.compiler.set_stance(skip_guard_eval_unsafe=True)
         return empty_context()
 
@@ -1953,7 +1943,7 @@ class CPUGraphRunner:
                                 ),
                                 forward_batch=prepared_forward_batch,
                             ),
-                            self._get_skip_guard_context(prepared_forward_batch),
+                            self._get_skip_guard_context(),
                         ):
                             output = graphs[prepared_forward_batch.batch_size](
                                 prepared_forward_batch.input_ids,
