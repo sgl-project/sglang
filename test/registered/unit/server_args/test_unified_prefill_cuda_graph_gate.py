@@ -22,7 +22,9 @@ prefill graph.
 
 The FULL backend is the exception, and for a reason that is not about unified
 memory: its metadata path (`_init_full_cg_prefill_metadata`) is implemented
-only by the fa3/fa4 family. Anything else lands in the decode-shaped
+only by the fa3/fa4 family (and only on models without linear-attention
+layers) and by backends registered with `full_prefill_cuda_graph=True`.
+Anything else lands in the decode-shaped
 `_apply_cuda_graph_metadata`, which has no EXTEND branch.
 
 Pinned here: FULL survives on fa3/fa4, FULL is disabled with a warning on any
@@ -126,6 +128,30 @@ class TestUnifiedPrefillCudaGraphGate(unittest.TestCase):
         resolved = resolution_result(sa, "cuda_graph_config")
         self.assertEqual(resolved.prefill.backend, Backend.DISABLED)
 
+    def test_fa3_full_prefill_falls_back_on_linear_attention_models(self):
+        """BUG REGRESSION. fa3/fa4 keep FULL whatever the decode backend, but
+        not on a model with linear-attention layers: no in-tree linear backend
+        runs its extend inside a full prefill graph, so Qwen3.5 with fa3 prefill
+        and triton decode crashed at capture instead of falling back."""
+        for linear_config, expected in (
+            (None, Backend.FULL),
+            (object(), Backend.DISABLED),
+        ):
+            for attn in (("fa3", "triton"), ("fa3", "fa3"), ("fa4", "fa4")):
+                with (
+                    self.subTest(linear=linear_config is not None, attn=attn),
+                    patch("sglang.srt.arg_groups.kv_cache_hook.model_config_of"),
+                    patch(
+                        "sglang.srt.arg_groups.kv_cache_hook.mambaish_config",
+                        return_value=linear_config,
+                    ),
+                ):
+                    cg = _run_handler(
+                        prefill_backend=Backend.FULL, attention_backends=attn
+                    )
+                    self.assertEqual(cg.prefill.backend, expected)
+                    self.assertEqual(cg.decode.backend, Backend.FULL)
+
     def test_registered_full_prefill_backend_keeps_full(self):
         """A prefill backend registered with ``full_prefill_cuda_graph=True`` (one
         defined outside SGLang) keeps FULL, whatever the decode backend; without
@@ -142,9 +168,18 @@ class TestUnifiedPrefillCudaGraphGate(unittest.TestCase):
                 (names[0], Backend.FULL),
                 (names[1], Backend.DISABLED),
             ):
-                with self.subTest(backend=name):
+                # A registered backend vouches for the model's linear layers too.
+                with (
+                    self.subTest(backend=name),
+                    patch("sglang.srt.arg_groups.kv_cache_hook.model_config_of"),
+                    patch(
+                        "sglang.srt.arg_groups.kv_cache_hook.mambaish_config",
+                        return_value=object(),
+                    ),
+                ):
                     cg = _run_handler(
-                        prefill_backend=Backend.FULL, attention_backends=(name, "triton")
+                        prefill_backend=Backend.FULL,
+                        attention_backends=(name, "triton"),
                     )
                     self.assertEqual(cg.prefill.backend, expected)
         finally:
