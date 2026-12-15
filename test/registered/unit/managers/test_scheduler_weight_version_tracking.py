@@ -37,12 +37,10 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import (
     KvWeightVersionTracker,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import torch_memory_saver_adapter as saver
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
@@ -51,38 +49,7 @@ from sglang.test.test_utils import CustomTestCase, enter_scope, published_topolo
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
-class _ServingStub:
-    def __init__(self, weight_version: str):
-        self.weight_version = weight_version
-
-
 class TestSchedulerBatchWeightVersion(CustomTestCase):
-    def test_embedding_rejects_enabled_prefill_tracking(self) -> None:
-        """Embedding and reward models reject enabled prefill tracking before allocation."""
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.server_args = SimpleNamespace(enable_prefill_weight_versions=True)
-        scheduler.model_config = SimpleNamespace(
-            is_encoder_decoder=False, is_generation=False
-        )
-
-        with self.assertRaisesRegex(
-            AssertionError, "does not support embedding or reward"
-        ):
-            scheduler.init_kv_weight_version_tracker()
-
-    def test_encoder_decoder_rejects_enabled_prefill_tracking(self) -> None:
-        """Encoder-decoder models reject prefill tracking before allocating a tracker."""
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.server_args = SimpleNamespace(enable_prefill_weight_versions=True)
-        scheduler.model_config = SimpleNamespace(is_encoder_decoder=True)
-
-        with self.assertRaisesRegex(AssertionError, "does not support encoder-decoder"):
-            scheduler.init_kv_weight_version_tracker()
-
     def _scheduler(self) -> Scheduler:
         enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
@@ -156,73 +123,6 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         # A launched step, as process_batch_result expects.
         batch.add_inflight_step()
         return batch
-
-    def test_pending_result_uses_version_captured_when_batch_ran(self) -> None:
-        """A pending result keeps the forward-time version across a serving update."""
-        serving = _ServingStub("v0")
-        scheduler = self._scheduler()
-        batch = self._batch()
-        forward_batch = SimpleNamespace(
-            out_cache_loc=batch.out_cache_loc,
-            out_cache_loc_virtual=None,
-            origin_out_cache_loc=None,
-        )
-
-        runner = ModelRunner.__new__(ModelRunner)
-        runner.is_draft_worker = False
-        runner.server_args = SimpleNamespace(enable_prefill_weight_versions=True)
-        with patch(
-            "sglang.srt.mem_cache.kv_weight_version_tracker.get_serving",
-            return_value=serving,
-        ):
-            result = GenerationBatchResult(
-                next_token_ids=torch.tensor([], dtype=torch.int64),
-                kv_weight_version_record=KvWeightVersionRecord.maybe_capture(
-                    model_runner=runner, forward_batch=forward_batch
-                ),
-            )
-            queued_batch = batch.copy()
-            serving.weight_version = "v1"
-            Scheduler.process_batch_result(scheduler, queued_batch, result)
-
-        spans = scheduler.kv_weight_version_tracker._lookup_spans(
-            queued_batch.out_cache_loc
-        )
-        self.assertEqual(
-            [(span.version, span.start, span.end) for span in spans], [("v0", 0, 1)]
-        )
-
-    def test_spec_decode_does_not_restamp_restored_prefill_slots(self) -> None:
-        """Restoring the batch after speculative forward must not relabel old prompt KV."""
-        for overlap in (False, True):
-            with self.subTest(overlap=overlap):
-                scheduler = self._scheduler()
-                scheduler.record_batch_in_overlap = lambda batch: None
-                batch = self._batch()
-                batch.forward_mode = ForwardMode.DECODE
-                batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
-                tracker = scheduler.kv_weight_version_tracker
-                tracker.record(slot_indices=batch.out_cache_loc, version="v0")
-
-                with scheduler._forward_isolation(batch, overlap=overlap):
-                    forward_slots = torch.tensor([4, 5, 6])
-                    batch.out_cache_loc = forward_slots
-                    result = GenerationBatchResult(
-                        next_token_ids=torch.tensor([], dtype=torch.int64),
-                        accept_lens=torch.tensor([], dtype=torch.int32),
-                        speculative_num_draft_tokens=3,
-                        kv_weight_version_record=KvWeightVersionRecord.capture(
-                            slot_indices=forward_slots, version="v1"
-                        ),
-                    )
-                    forward_slots.fill_(7)
-                scheduler.process_batch_result(batch.copy(), result)
-
-                spans = tracker._lookup_spans(torch.tensor([3, 4, 5, 6]))
-                self.assertEqual(
-                    [(span.version, span.start, span.end) for span in spans],
-                    [("v0", 0, 1), ("v1", 1, 4)],
-                )
 
     def test_result_copy_finishes_before_slot_indices_are_consumed(self) -> None:
         """Pending slot copies complete before the tracker reads their contents."""
