@@ -38,12 +38,13 @@ from sglang.srt.parser.inkling_tokenizer import (
     MESSAGE_MODEL,
 )
 from sglang.srt.parser.reasoning_parser import (
-    BaseReasoningFormatDetector,
     ErgoReasoningDetector,
     InklingDetector,
 )
 from sglang.srt.parser.reasoning_parser import KimiK3Detector as KimiK3ReasoningDetector
-from sglang.srt.parser.reasoning_parser import Qwen3Detector
+from sglang.srt.parser.reasoning_parser import (
+    Qwen3Detector,
+)
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase

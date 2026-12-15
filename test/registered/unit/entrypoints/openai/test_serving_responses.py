@@ -4,7 +4,6 @@ import functools
 import sys
 import unittest
 from contextlib import asynccontextmanager
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 

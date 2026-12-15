@@ -23,7 +23,6 @@ from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from sglang.srt.environ import envs
 from sglang.srt.parser.reasoning_parser import (
-    BaseReasoningFormatDetector,
     ErgoReasoningDetector,
     ReasoningParser,
 )
