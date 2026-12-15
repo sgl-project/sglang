@@ -764,13 +764,13 @@ def mean_kernel(
     # program computes it.
     for pid in range(tl.program_id(0), M * K, tl.num_programs(0)):
         # Compute output indices
-        m_idx = pid // K
-        k_idx = pid % K
+        m_idx = (pid // K).to(tl.int64)
+        k_idx = (pid % K).to(tl.int64)
 
         # Accumulate sum across reduction dimension
         acc = 0.0
         for n_start in range(0, N, BLOCK_SIZE):
-            n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
+            n_offsets = (n_start + tl.arange(0, BLOCK_SIZE)).to(tl.int64)
             mask = n_offsets < N
 
             # Calculate input indices
