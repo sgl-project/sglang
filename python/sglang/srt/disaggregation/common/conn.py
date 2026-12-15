@@ -2923,6 +2923,8 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
+    _speculative_zero_prefix: bool = False
+
     def __init__(
         self,
         mgr: CommonKVManager,
