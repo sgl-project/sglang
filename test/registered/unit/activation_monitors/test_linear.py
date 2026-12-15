@@ -160,6 +160,47 @@ class TestLinearMonitor(CustomTestCase):
                         self.assertTrue(step.out_valid.all())
                         self.assertEqual(monitor._projected.data_ptr(), storage)
 
+    def test_standardization_centers_before_projection(self):
+        tap = TapSpec(
+            "layer.1.input", 1, "layer_input", "residual", (2,), torch.bfloat16
+        )
+        self.config.update(
+            tap_ids=[tap.tap_id],
+            outputs=[{"name": "score", "score_type": "logit"}],
+            weights_sha256=None,
+        )
+        mean = torch.tensor([2**24 - 1.0, 0.0])
+        scale = torch.tensor([0.5, 1.0])
+        weight = torch.tensor([[1.0, 0.125]])
+        bias = torch.tensor([0.125])
+        save_file(
+            {
+                "layers.1.weight": weight,
+                "layers.1.mean": mean,
+                "layers.1.scale": scale,
+                "bias": bias,
+            },
+            self.path / "model.safetensors",
+        )
+        monitor = self.load()
+        rows = 1026
+        hidden = torch.full((rows, 2), 2**24, dtype=torch.bfloat16)
+        hidden[:, 1] = torch.arange(rows) % 4
+        hidden[-1, 0] = float("inf")
+        monitor.allocate(
+            MonitorAllocation(rows, torch.device("cpu"), {tap.tap_id: tap})
+        )
+        valid = torch.ones(rows, dtype=torch.bool)
+        step = MonitorStep(valid, torch.empty(rows, 1), torch.zeros_like(valid))
+        monitor.on_tap(tap.tap_id, hidden)
+        monitor.run(step)
+
+        # A mean folded into the bias would absorb the small second feature.
+        expected = ((hidden[:-1].float() - mean) * scale) @ weight.t() + bias
+        torch.testing.assert_close(step.out[:-1], expected)
+        self.assertTrue(step.out_valid[:-1].all())
+        self.assertFalse(step.out_valid[-1])
+
     def test_invalid_artifact_contract(self):
         cases = (
             ("format_version", 2),
