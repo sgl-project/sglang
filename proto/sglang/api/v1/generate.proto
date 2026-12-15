@@ -87,6 +87,10 @@ message GenerateRequest {
   int64 routed_experts_start_len = 38;
   BoolOrList return_sampling_mask = 39;
   OptionalStringList modalities = 40;
+  // Private language-only ingress. Names the encoder an external router has
+  // already asked to encode this request's media, so the worker only registers
+  // its receive address there. Requires unexpanded input_ids and a rid.
+  optional string encoder_handoff = 41 [(sglang.json.v1.field_json).raw_json = true];
 }
 
 // Per-request Unlimited-OCR options. The processor owns mode validation and
@@ -235,12 +239,13 @@ message CachedTokensDetails {
 }
 
 message GenerateResponse {
-  // JSON key order is FIELD-NUMBER order: text, meta_info, then the
-  // conditionally-present output_ids and index — matching frame_value's
+  // JSON key order is FIELD-NUMBER order: text, meta_info, then output_ids
+  // and the conditionally-present index — matching frame_value's
   // insertion order byte-for-byte.
   string text = 1;
   GenerateMetaInfo meta_info = 2;
-  // Omitted while empty (a text-only frame).
+  // Set on every frame, as Python's output_ids is: empty when the frame
+  // carries no tokens (a zero-token finish, a text-only delta).
   TokenIds output_ids = 3;
   // Batch position; only on batch responses/frames.
   optional uint32 index = 4;

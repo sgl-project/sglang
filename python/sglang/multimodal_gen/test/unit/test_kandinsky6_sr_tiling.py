@@ -11,6 +11,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.k
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.kandinsky6_sr.tiled import (
     plan_tiles,
     prepare_tile_latents,
+    stitch_tiles,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.kandinsky6_sr.tiling import (
     compute_tile_grid_even,
@@ -38,6 +39,36 @@ def test_hann_blending_preserves_constant_color_including_corners(
     torch.testing.assert_close(
         result, torch.full_like(result, value), rtol=1e-5, atol=1e-2
     )
+
+
+@pytest.mark.parametrize("width", [32, 48])
+def test_stitch_uint8_matches_float_window_across_frame_chunks(width):
+    # 32 pixels has a single full-frame tile; 48 requires overlapping tiles.
+    plan = plan_tiles(
+        frame_hw=(16, width),
+        visual_size=64,
+        tiling_scale=2,
+        tile_min_overlap=0.2,
+        spatial_factor=1,
+        resolutions={64: [(32, 64)]},
+    )
+    gen = torch.Generator().manual_seed(42)
+    tiles = [
+        torch.randint(256, (3, 9, 32, 64), generator=gen, dtype=torch.uint8)
+        for _ in range(plan.pixel_grid.total_tiles)
+    ]
+    original = [tile.clone() for tile in tiles]
+    expected = (
+        stitch_tiles_hanning(
+            [tile.float() for tile in tiles], plan.pixel_grid, 16, width, scale=2
+        )
+        .clamp(0, 255)
+        .to(torch.uint8)
+    )
+    if len(tiles) == 1:
+        assert not torch.equal(expected, tiles[0])
+    assert torch.equal(stitch_tiles(tiles, plan), expected)
+    assert all(torch.equal(tile, before) for tile, before in zip(tiles, original))
 
 
 def test_uncovered_pixels_are_zero_not_nan():

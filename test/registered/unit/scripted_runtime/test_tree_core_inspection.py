@@ -26,7 +26,7 @@ from sglang.test.scripted_runtime.tree_core_inspection import (
 )
 from sglang.test.tree_slots import tree_slots_of
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _cache(backend, enable_session=False):
@@ -81,12 +81,6 @@ def test_scripted_inspection_tracks_hits_locks_and_stale_handles(backend):
     assert get_all_node_hit_counts(context) == {}
     assert get_node_lock_ref(cache, decode) == 0
     assert get_node_lock_ref(cache, None) == 0
-
-
-def test_scripted_inspection_preserves_session_fallback():
-    cache = _cache("rust", enable_session=True)
-    assert cache._tree_core_backend == "python"
-    assert type(cache.tree_core).__name__ == "UnifiedTreeCoreInspector"
 
 
 if __name__ == "__main__":

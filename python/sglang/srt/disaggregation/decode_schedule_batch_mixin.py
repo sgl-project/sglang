@@ -9,6 +9,7 @@ import torch
 from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
+from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.utils.device import async_h2d
@@ -114,10 +115,9 @@ class ScheduleBatchDisaggregationDecodeMixin:
         self.extend_input_logprob_token_ids = None
         self.multimodal_inputs = [r.multimodal_inputs for r in reqs]
 
-        # Build sampling info
-        self.sampling_info = SamplingBatchInfo.from_schedule_batch(
-            self,
-            self.model_config.vocab_size,
+        # Per-request sampling state is built at each launch.
+        self.sampling_info = SamplingBatchInfo(
+            vocab_size=self.model_config.vocab_size, device=self.device
         )
 
     def process_prebuilt(
@@ -151,9 +151,7 @@ class ScheduleBatchDisaggregationDecodeMixin:
                         FINISH_ABORT(error_message, HTTPStatus.INTERNAL_SERVER_ERROR)
                     )
                 req.grammar.finished = req.finished()
-        last_tokens_tensor = async_h2d(
-            last_tokens, dtype=torch.int64, device=self.device
-        )
+        last_tokens_tensor = direct_load_back_ints_to_device(last_tokens, self.device)
 
         spec_info = self.spec_algorithm.build_disagg_draft_input(
             self,

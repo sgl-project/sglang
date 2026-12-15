@@ -15,7 +15,7 @@ import unittest
 import requests
 
 from sglang.srt.utils import kill_process_tree
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_DRAFT_MODEL_EAGLE3,
     DEFAULT_TARGET_MODEL_EAGLE3,
@@ -26,6 +26,7 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=95, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=135, stage="base-b", runner_config="1-gpu-small-amd")
 
 PROMPTS = [
     "What is the capital of France? Answer in one sentence.",
@@ -101,7 +102,7 @@ class TestEagle3MultiLoRA(CustomTestCase):
                 "--max-lora-rank=64",
                 # +1: the base model occupies a memory-pool slot too, and the
                 # batches below co-batch base requests with adapter requests.
-                f"--max-loras-per-batch={len(ADAPTERS) + 1}",
+                f"--max-device-loras={len(ADAPTERS) + 1}",
                 "--mem-fraction-static=0.7",
                 f"--cuda-graph-max-bs-decode={DECODE_GRAPH_MAX_BS}",
                 "--enable-metrics",
