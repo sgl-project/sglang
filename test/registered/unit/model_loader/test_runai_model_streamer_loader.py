@@ -1,15 +1,25 @@
 import concurrent.futures
+import json
+import os
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import torch
+from safetensors.torch import save_file
 
 import sglang.srt.model_loader.loader as loader_mod
 import sglang.srt.model_loader.utils as model_loader_utils
 import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.distributed import (
+    destroy_distributed_environment,
+    init_distributed_environment,
+)
 from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.models.deepseek_v4 import (
     _dequant_fp8_wo_a,
@@ -19,10 +29,391 @@ from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=110, suite="base-a-test-cpu")
+
+
+class _FakeModel:
+    def eval(self):
+        return self
+
+
+def _distributed_selection_worker(rank, rendezvous, directory, scenario):
+    # Two WORLD ranks without a TP group: RunAI's distribution is not TP-scoped.
+    init_distributed_environment(
+        world_size=2,
+        rank=rank,
+        local_rank=rank,
+        distributed_init_method="file://" + rendezvous,
+        backend="gloo",
+        timeout=30,
+    )
+    try:
+        root = "s3://bucket/checkpoint"
+        if scenario == "different_roots":
+            root += f"/rank-{rank}"
+        files = [root + "/" + name + ".safetensors" for name in ("main", "draft")]
+        cache = os.path.join(directory, str(rank))
+        os.makedirs(cache)
+        if scenario != "missing_index" or rank == 0:
+            names = ("main", "draft")
+            if scenario == "different_maps" and rank == 1:
+                names = ("draft", "main")
+            with open(os.path.join(cache, "model.safetensors.index.json"), "w") as f:
+                json.dump(
+                    {
+                        "weight_map": {
+                            name + ".weight": path.rsplit("/", 1)[1]
+                            for name, path in zip(names, files)
+                        }
+                    },
+                    f,
+                )
+        source = loader_mod.RunaiModelStreamerLoader.Source(
+            model_or_path=root,
+            revision=None,
+            is_unused_weight=(
+                None
+                if scenario == "no_hook" and rank == 1
+                else lambda name: not name.startswith("draft.")
+            ),
+        )
+        loader = loader_mod.RunaiModelStreamerLoader(
+            LoadConfig(
+                load_format=LoadFormat.RUNAI_STREAMER,
+                model_loader_extra_config={"distributed": True},
+            )
+        )
+        loader.target_device_str = "cpu"
+
+        def reader(paths, *_args, **_kwargs):
+            yield from ((path, torch.ones(1)) for path in paths)
+
+        with (
+            patch.object(loader_mod, "get_server_args", return_value=None),
+            patch.object(runai_utils, "list_safetensors", return_value=files),
+            patch.object(
+                runai_utils.ObjectStorageModel, "get_path", return_value=cache
+            ),
+            patch.object(weight_utils, "runai_safetensors_weights_iterator", reader),
+        ):
+            _, prepared = loader._prepare_weights(root, revision=None)
+            received = [name for name, _ in loader._get_weights_iterator(source)]
+        expected = (
+            [path for path in prepared if path.endswith("/draft.safetensors")]
+            if scenario == "healthy"
+            else prepared
+        )
+        assert received == expected, (rank, scenario, received, expected)
+    finally:
+        destroy_distributed_environment()
 
 
 class TestRunaiModelStreamerLoader(CustomTestCase):
+    def test_stage_local_selection_does_not_enter_world_collective(self):
+        files = ["/model/main.safetensors", "/model/draft.safetensors"]
+        for group in (None, SimpleNamespace(world_size=1)):
+            with self.subTest(group=group):
+                loader = loader_mod.RunaiModelStreamerLoader(
+                    LoadConfig(
+                        load_format=LoadFormat.RUNAI_STREAMER,
+                        model_loader_extra_config={"distributed": True},
+                        load_group=group,
+                    )
+                )
+                loader.target_device_str = "cpu"
+                source = loader.Source("/model", None)
+                with (
+                    patch.object(
+                        loader, "_prepare_weights", return_value=("/model", files)
+                    ),
+                    patch.object(
+                        loader, "_select_safetensors_files", return_value=files[1:]
+                    ),
+                    patch.object(
+                        torch.distributed, "is_initialized", return_value=True
+                    ),
+                    patch.object(torch.distributed, "get_world_size", return_value=2),
+                    patch.object(
+                        loader_mod,
+                        "get_parallel",
+                        side_effect=AssertionError(
+                            "stage-local loading must not use WORLD"
+                        ),
+                    ),
+                    patch.object(
+                        weight_utils,
+                        "runai_safetensors_weights_iterator",
+                        return_value=iter(()),
+                    ) as streamer,
+                ):
+                    list(loader._get_weights_iterator(source))
+                streamer.assert_called_once_with(
+                    files[1:], True, "cpu", load_group=group
+                )
+
+    def test_remote_selection_honors_source_index(self):
+        with tempfile.TemporaryDirectory() as cache:
+            root = "s3://bucket/model"
+            files = [root + "/main.safetensors", root + "/draft.safetensors"]
+            with open(os.path.join(cache, "custom.index.json"), "w") as index:
+                json.dump(
+                    {
+                        "weight_map": {
+                            "main.weight": "main.safetensors",
+                            "draft.weight": "draft.safetensors",
+                        }
+                    },
+                    index,
+                )
+            loader = loader_mod.RunaiModelStreamerLoader(
+                LoadConfig(load_format=LoadFormat.RUNAI_STREAMER)
+            )
+            loader.target_device_str = "cpu"
+            for index_name, expected in (
+                ("custom.index.json", files[1:]),
+                (None, files),
+            ):
+                with (
+                    self.subTest(index=index_name),
+                    patch.object(
+                        runai_utils.ObjectStorageModel, "get_path", return_value=cache
+                    ),
+                    patch.object(runai_utils, "list_safetensors", return_value=files),
+                    patch.object(loader_mod, "get_server_args", return_value=None),
+                    patch.object(
+                        weight_utils,
+                        "runai_safetensors_weights_iterator",
+                        return_value=iter(()),
+                    ) as streamer,
+                ):
+                    source = loader.Source(
+                        root,
+                        None,
+                        safetensors_index_file=index_name,
+                        is_unused_weight=lambda name: not name.startswith("draft."),
+                    )
+                    list(loader._get_weights_iterator(source))
+                    self.assertEqual(streamer.call_args.args[0], expected)
+
+    def test_distributed_selection_agrees_before_streaming(self):
+        for scenario in (
+            "healthy",
+            "missing_index",
+            "different_maps",
+            "no_hook",
+            "different_roots",
+        ):
+            with (
+                self.subTest(scenario=scenario),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                torch.multiprocessing.spawn(
+                    _distributed_selection_worker,
+                    args=(os.path.join(directory, "rendezvous"), directory, scenario),
+                    nprocs=2,
+                    join=True,
+                )
+
+    def test_local_selection_precedes_streaming(self):
+        with tempfile.TemporaryDirectory() as directory:
+            files = [
+                os.path.join(directory, name + ".safetensors")
+                for name in ("main", "draft", "mixed")
+            ]
+            for path, tensors in zip(
+                files,
+                (
+                    {"main.weight": torch.ones(1)},
+                    {"draft.weight": torch.ones(1)},
+                    {"main.bias": torch.ones(1), "draft.bias": torch.ones(1)},
+                ),
+            ):
+                save_file(tensors, path)
+            config = SimpleNamespace(
+                model_path=directory,
+                revision=None,
+                hf_config=SimpleNamespace(architectures=["Unknown"]),
+            )
+            for kind in ("draft", "unadapted", "prefix", "remapped"):
+                with self.subTest(kind=kind):
+                    loader = loader_mod.RunaiModelStreamerLoader(
+                        LoadConfig(
+                            load_format=LoadFormat.RUNAI_STREAMER,
+                            draft_model_idx=0 if kind == "remapped" else None,
+                        )
+                    )
+                    loader.target_device_str = "cpu"
+                    model = _FakeModel()
+                    if kind != "unadapted":
+                        model.is_unused_checkpoint_weight = lambda name: (
+                            not name.startswith("draft.")
+                        )
+                    source = loader.Source.init_new(config, model)
+                    if kind == "prefix":
+                        source.prefix = "nested."
+                    with (
+                        patch.object(loader_mod, "get_server_args", return_value=None),
+                        patch.object(
+                            runai_utils, "list_safetensors", return_value=files
+                        ),
+                        patch.object(
+                            weight_utils,
+                            "runai_safetensors_weights_iterator",
+                            return_value=iter(()),
+                        ) as streamer,
+                    ):
+                        list(loader._get_weights_iterator(source))
+                    self.assertEqual(
+                        streamer.call_args.args[0],
+                        files[1:] if kind == "draft" else files,
+                    )
+
+    def test_remote_selection_uses_weights_index_and_keeps_extra_mtp(self):
+        for scheme in ("s3", "gs", "az"):
+            with (
+                self.subTest(scheme=scheme),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = f"{scheme}://bucket/checkpoint"
+                files = [
+                    root + "/" + name
+                    for name in (
+                        "main/part.safetensors",
+                        "draft/part.safetensors",
+                        "mixed.safetensors",
+                        "mtp.safetensors",
+                    )
+                ]
+                with open(
+                    os.path.join(directory, "model.safetensors.index.json"), "w"
+                ) as index:
+                    json.dump(
+                        {
+                            "weight_map": {
+                                "main.weight": "main/part.safetensors",
+                                "draft.weight": "draft/part.safetensors",
+                                "main.bias": "mixed.safetensors",
+                                "draft.bias": "mixed.safetensors",
+                            }
+                        },
+                        index,
+                    )
+                config = SimpleNamespace(
+                    model_path="unrelated-config-directory",
+                    model_weights=root,
+                    revision=None,
+                    hf_config=SimpleNamespace(
+                        architectures=["Glm4MoeForCausalLMNextN"],
+                        num_nextn_predict_layers=1,
+                    ),
+                )
+                model = _FakeModel()
+                model.is_unused_checkpoint_weight = lambda name: (
+                    not name.startswith("draft.")
+                )
+                loader = loader_mod.RunaiModelStreamerLoader(
+                    LoadConfig(load_format=LoadFormat.RUNAI_STREAMER)
+                )
+                loader.target_device_str = "cpu"
+                with (
+                    patch.object(loader_mod, "get_server_args", return_value=None),
+                    patch.object(
+                        runai_utils.ObjectStorageModel,
+                        "get_path",
+                        return_value=directory,
+                    ) as cache,
+                    patch.object(runai_utils, "list_safetensors", return_value=files),
+                    patch.object(
+                        weight_utils,
+                        "runai_safetensors_weights_iterator",
+                        return_value=iter(()),
+                    ) as streamer,
+                ):
+                    list(loader._get_all_weights(config, model))
+                self.assertEqual(streamer.call_args.args[0], files[1:])
+                self.assertTrue(
+                    all(call.args[0] == root for call in cache.call_args_list)
+                )
+
+    def test_remote_checkpoint_index(self):
+        for scheme in ("s3", "gs", "az"):
+            for relative_cache in (False, True):
+                with (
+                    self.subTest(scheme=scheme, relative_cache=relative_cache),
+                    tempfile.TemporaryDirectory() as cache_dir,
+                ):
+                    model_path = f"{scheme}://bucket/model"
+                    shard = "model-00001-of-00001.safetensors"
+                    files = [
+                        f"{model_path}/{shard}",
+                        f"{model_path}/mtp.safetensors",
+                        f"{model_path}/unused.safetensors",
+                    ]
+                    cache_root = (
+                        os.path.relpath(cache_dir) if relative_cache else cache_dir
+                    )
+                    with (
+                        patch.object(
+                            runai_utils.envs.SGLANG_CACHE_DIR,
+                            "get",
+                            return_value=cache_root,
+                        ),
+                        patch.object(loader_mod, "get_server_args", return_value=None),
+                        patch.object(
+                            runai_utils, "list_safetensors", return_value=files
+                        ) as list_safetensors,
+                        patch.object(
+                            weight_utils,
+                            "runai_safetensors_weights_iterator",
+                            return_value=iter(()),
+                        ) as streamer,
+                    ):
+                        metadata = runai_utils.ObjectStorageModel.get_path(model_path)
+                        os.makedirs(metadata, exist_ok=True)
+                        loader = loader_mod.RunaiModelStreamerLoader(
+                            LoadConfig(load_format=LoadFormat.RUNAI_STREAMER)
+                        )
+                        self.assertEqual(
+                            loader._prepare_weights(model_path, revision=None),
+                            (model_path, files),
+                        )
+                        list_safetensors.assert_called_with(path=model_path)
+
+                        with open(
+                            os.path.join(metadata, "model.safetensors.index.json"), "w"
+                        ) as f:
+                            json.dump({"weight_map": {"weight": shard}}, f)
+                        self.assertEqual(
+                            loader._prepare_weights(model_path, revision=None),
+                            (model_path, [files[0]]),
+                        )
+
+                        loader.target_device_str = "cpu"
+                        source = loader_mod.RunaiModelStreamerLoader.Source(
+                            model_or_path=model_path,
+                            revision=None,
+                            model_config=cast(
+                                ModelConfig,
+                                SimpleNamespace(
+                                    hf_config=SimpleNamespace(
+                                        architectures=["Glm4MoeForCausalLMNextN"],
+                                        num_nextn_predict_layers=1,
+                                    )
+                                ),
+                            ),
+                        )
+                        list(loader._get_weights_iterator(source))
+                        streamer.assert_called_once_with(
+                            files[:2],
+                            True,
+                            "cpu",
+                            load_group=loader.load_config.load_group,
+                        )
+
+                        list_safetensors.return_value = [files[-1]]
+                        with self.assertRaisesRegex(RuntimeError, shard):
+                            loader._prepare_weights(model_path, revision=None)
+
     def test_local_directory_wildcard_rejected(self):
         """A directory wildcard must fail loudly on local paths too, not match nothing."""
         loader = loader_mod.RunaiModelStreamerLoader(
