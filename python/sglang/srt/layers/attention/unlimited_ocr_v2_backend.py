@@ -94,6 +94,7 @@ class UnlimitedOCRV2Metadata:
         "cu_seqlens_q",
         "cu_seqlens_q_host",
         "prefix_lens_host",
+        "seq_lens_host",
         "max_query_len",
         "max_seq_len",
         "max_block",
@@ -130,6 +131,7 @@ class UnlimitedOCRV2Metadata:
         self.use_prefill_twin = False
         self.cu_seqlens_q_host = None
         self.prefix_lens_host = None
+        self.seq_lens_host = None
 
 
 class UnlimitedOCRV2AttnBackend(AttentionBackend):
@@ -939,6 +941,7 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
             md.max_seq_len = self.model_config.context_len
         else:
             md.max_seq_len = int(seq_lens_cpu.max().item())
+            md.seq_lens_host = seq_lens_cpu.tolist()
         if _uses_static_width(
             use_decode_twin=md.use_decode_twin,
             use_prefill_twin=md.use_prefill_twin,
@@ -1432,6 +1435,8 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
             out_slots=router.out_slots,
             score_buf=self._prefill_score_scratch(md),
             cu_seqlens_q_host=md.cu_seqlens_q_host,
+            context_lens_host=(None if md.use_prefill_twin else md.prefix_lens_host),
+            seq_lens_host=None if md.use_prefill_twin else md.seq_lens_host,
             score_geom=md.score_geom,
         )
         return width
