@@ -374,17 +374,6 @@ def _cp_allgather_and_save_kv_npu(
 class AscendAttnBackend(AttentionBackend):
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
-        modelslim_cache_layout = (
-            model_runner.kv_cache_configurator.modelslim_cache_layout
-        )
-        if (
-            modelslim_cache_layout is not None
-            and model_runner.spec_algorithm.is_ngram()
-        ):
-            raise ValueError(
-                "NGRAM on NPU does not support ModelSlim quantized KV caches."
-            )
-
         self.forward_metadata = None
         self.device = model_runner.device
         self.is_draft_worker = model_runner.is_draft_worker
@@ -396,6 +385,9 @@ class AscendAttnBackend(AttentionBackend):
         self.model_dtype = model_runner.model_config.dtype
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
+        modelslim_cache_layout = (
+            model_runner.kv_cache_configurator.modelslim_cache_layout
+        )
         self.use_quant_flash_attn = (
             modelslim_cache_layout is not None
             and modelslim_cache_layout.layout == "gqa_mxfp8"
@@ -3627,6 +3619,11 @@ class AscendAttnBackend(AttentionBackend):
             if not self.graph_mode:
                 num_token_padding = query.shape[0]
                 query = query[: forward_batch.global_num_token_non_padded_cpu]
+                # Trim DP padding rows so actualSeqLengthsKv matches the
+                # operator's batchSize (TND layout); only target_verify has a
+                # uniform per-request width.
+                if forward_batch.forward_mode.is_target_verify():
+                    real_bs = query.shape[0] // self.speculative_num_draft_tokens
 
             if self.forward_metadata.seq_lens_cpu_int is None:
                 # Graph mode: bind the Python list, which graph.update can
@@ -3636,43 +3633,37 @@ class AscendAttnBackend(AttentionBackend):
                 actual_seq_lengths_kv = (
                     self.forward_metadata.seq_lens_cpu_int.cpu().int().tolist()
                 )
+            if (
+                not self.graph_mode
+                and forward_batch.forward_mode.is_target_verify()
+                and len(actual_seq_lengths_kv) > real_bs
+            ):
+                actual_seq_lengths_kv = actual_seq_lengths_kv[:real_bs]
+
+            if is_ngram:
+                actual_seq_lengths = [self.speculative_num_draft_tokens] * (
+                    query.shape[0] // self.speculative_num_draft_tokens
+                )
+            elif forward_batch.forward_mode.is_draft_extend_v2():
+                extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
+                if not self.graph_mode:
+                    extend_seq_lens_cpu = extend_seq_lens_cpu[
+                        : forward_batch._original_batch_size
+                    ]
+                actual_seq_lengths = np.array(extend_seq_lens_cpu).cumsum().tolist()
+            else:
+                # Static across replays ([spec_draft, 2*spec_draft, ...]).
+                actual_seq_lengths = np.arange(
+                    self.speculative_num_draft_tokens,
+                    self.speculative_num_draft_tokens + query.shape[0],
+                    self.speculative_num_draft_tokens,
+                )
+
+            if not self.graph_mode:
+                actual_bs = len(actual_seq_lengths)
+                actual_seq_lengths_kv = actual_seq_lengths_kv[:actual_bs]
 
             is_swa_layer = layer.sliding_window_size != -1
-            if is_ngram:
-                # The paged MHA TND split-fuse path only accepts causal masks.
-                query = query.reshape(
-                    -1,
-                    self.speculative_num_draft_tokens,
-                    layer.tp_q_head_num * layer.qk_head_dim,
-                )
-                actual_seq_lengths = [query.shape[1]] * query.shape[0]
-                input_layout = "BSH"
-                mask = self.forward_metadata.ngram_attn_mask
-                sparse_mode = 0
-            else:
-                input_layout = "TND"
-                if forward_batch.forward_mode.is_draft_extend_v2():
-                    extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
-                    if not self.graph_mode:
-                        extend_seq_lens_cpu = extend_seq_lens_cpu[
-                            : forward_batch._original_batch_size
-                        ]
-                    actual_seq_lengths = np.array(extend_seq_lens_cpu).cumsum().tolist()
-                else:
-                    # Static across replays ([spec_draft, 2*spec_draft, ...]).
-                    actual_seq_lengths = np.arange(
-                        self.speculative_num_draft_tokens,
-                        self.speculative_num_draft_tokens + query.shape[0],
-                        self.speculative_num_draft_tokens,
-                    )
-
-                if layer.attn_type == AttentionType.ENCODER_ONLY:
-                    mask = None
-                    sparse_mode = 0
-                else:
-                    mask = self.mtp_mask
-                    sparse_mode = 4 if is_swa_layer else 3
-
             if (
                 is_swa_layer
                 and self.is_hybrid_swa
@@ -3681,15 +3672,31 @@ class AscendAttnBackend(AttentionBackend):
                 block_table = self.forward_metadata.block_tables_swa
             else:
                 block_table = self.forward_metadata.block_tables
-            if not self.graph_mode:
-                # Drop DP padding rows using the query batch size.
-                actual_bs = len(actual_seq_lengths)
-                actual_seq_lengths_kv = actual_seq_lengths_kv[:actual_bs]
-                if (
-                    forward_batch.forward_mode.is_target_verify()
-                    and block_table.shape[0] > actual_bs
-                ):
-                    block_table = block_table[:actual_bs]
+            if (
+                not self.graph_mode
+                and forward_batch.forward_mode.is_target_verify()
+                and block_table.shape[0] > real_bs
+            ):
+                # Drop DP padding rows (see real_bs comment above).
+                block_table = block_table[:real_bs]
+
+            input_layout = "TND"
+            if is_ngram:
+                # The paged MHA TND split-fuse path only accepts causal masks.
+                input_layout = "BSH"
+                query = query.reshape(
+                    -1,
+                    self.speculative_num_draft_tokens,
+                    layer.tp_q_head_num * layer.qk_head_dim,
+                )
+                mask = self.forward_metadata.ngram_attn_mask
+                sparse_mode = 0
+            elif layer.attn_type == AttentionType.ENCODER_ONLY:
+                mask = None
+                sparse_mode = 0
+            else:
+                mask = self.mtp_mask
+                sparse_mode = 4 if is_swa_layer else 3
 
             if self.is_hybrid_swa or self.use_fias_v2_bsnd:
                 attn_output, _ = fused_infer_attention_score_v2(
@@ -3883,6 +3890,8 @@ class AscendAttnBackend(AttentionBackend):
                             dim=1,
                         )
 
+            mask = self.forward_metadata.ngram_attn_mask if is_ngram else self.mtp_mask
+            sparse_mode = 0 if is_ngram else 3
             num_query_heads = q_nope.shape[1]
             if self.use_fias_v2_bsnd:
                 # The existing paged MLA cache is [block, KV_N, page, D].
@@ -3949,8 +3958,8 @@ class AscendAttnBackend(AttentionBackend):
                         softmax_scale=layer.scaling,
                         block_table=block_table,
                         block_size=self.page_size,
-                        sparse_mode=3,
-                        atten_mask=self.mtp_mask,
+                        sparse_mode=sparse_mode,
+                        atten_mask=mask,
                         actual_seq_qlen=(
                             None
                             if modelslim_kv_scheme is not None
@@ -3993,18 +4002,13 @@ class AscendAttnBackend(AttentionBackend):
                     value_quant_mode=0,
                 )
             else:
-                if is_ngram:
-                    verify_sparse_mode = 0
-                    verify_mask = self.forward_metadata.ngram_attn_mask
-                    verify_pre_tokens = FULL_ATTENTION_WINDOW
-                    verify_next_tokens = 0
-                elif layer.attn_type == AttentionType.ENCODER_ONLY:
-                    # DFLASH draft blocks are ENCODER_ONLY: mutually visible
-                    # (non-causal) with a per-layer look-back window. sparse_mode=4
-                    # bands off the tril diagonal in atten_mask and widens by
-                    # pre/next tokens, so the tril mtp_mask with pre=window /
-                    # next=FULL yields keys [p - window, end] per row; a maskless
-                    # sparse_mode=4 is rejected by the kernel.
+                # DFLASH draft blocks are ENCODER_ONLY: mutually visible
+                # (non-causal) with a per-layer look-back window. sparse_mode=4
+                # bands off the tril diagonal in atten_mask and widens by
+                # pre/next tokens, so the tril mtp_mask with pre=window /
+                # next=FULL yields keys [p - window, end] per row; a maskless
+                # sparse_mode=4 is rejected by the kernel.
+                if layer.attn_type == AttentionType.ENCODER_ONLY:
                     is_swa_verify = layer.sliding_window_size != -1
                     verify_sparse_mode = 4 if is_swa_verify else 0
                     verify_mask = self.mtp_mask if is_swa_verify else None
@@ -4022,6 +4026,11 @@ class AscendAttnBackend(AttentionBackend):
                         if layer.sliding_window_size != -1
                         else FULL_ATTENTION_WINDOW
                     )
+                    verify_next_tokens = 0
+                if is_ngram:
+                    verify_sparse_mode = sparse_mode
+                    verify_mask = mask
+                    verify_pre_tokens = FULL_ATTENTION_WINDOW
                     verify_next_tokens = 0
                 workspace = fused_infer_attention_score_get_max_workspace(
                     q_nope,

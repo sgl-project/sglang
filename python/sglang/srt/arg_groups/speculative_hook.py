@@ -1665,12 +1665,14 @@ def _handle_ngram(server_args: ServerArgs) -> None:
             "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
         )
 
-    if cfg.speculative_ngram_max_bfs_breadth <= 0:
-        raise ValueError("--speculative-ngram-max-bfs-breadth must be positive.")
     declare_resolution(
         server_args,
         "_handle_ngram",
         enable_mixed_chunk=False,
+    )
+    declare_resolution(
+        server_args,
+        "_handle_ngram",
         speculative_eagle_topk=cfg.speculative_ngram_max_bfs_breadth,
     )
     if cfg.speculative_num_draft_tokens is None:
