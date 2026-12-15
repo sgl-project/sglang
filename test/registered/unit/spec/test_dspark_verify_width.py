@@ -324,22 +324,23 @@ class TestController(unittest.TestCase):
 
 
 def _executor(**kw):
-    ex = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
-    ex.gamma, ex.verify_num_draft_tokens = FULL - 1, FULL
-    ex.verify_epilogue = kw.get("epilogue")
-    ex.kv_injector = kw.get("kv_injector")
-    ex.target_worker = SimpleNamespace(
+    target_worker = SimpleNamespace(
         model_runner=SimpleNamespace(
-            attn_backend=SimpleNamespace(needs_cpu_seq_lens=False)
+            attn_backend=SimpleNamespace(needs_cpu_seq_lens=False),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="test")
+            ),
         )
     )
-    ex.target_logits_processor = None
-    ex._block_verification = False
-    ex._rejection_noise = None
-    ex._simulated_num_correct_drafts = None
-    ex._simulated_bonus_seed = None
-    ex._tp_sync = SpecTpSync(SimpleNamespace(world_size=1, rank_in_group=0))
-    return ex
+    return TargetVerifyExecutor(
+        target_worker=target_worker,
+        gamma=FULL - 1,
+        verify_num_draft_tokens=FULL,
+        model_runner=None,
+        kv_injector=kw.get("kv_injector"),
+        tp_sync=SpecTpSync(SimpleNamespace(world_size=1, rank_in_group=0)),
+        verify_epilogue=kw.get("epilogue"),
+    )
 
 
 def _accept_case():
