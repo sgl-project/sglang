@@ -28,6 +28,7 @@ from sglang.srt.layers.moe.token_dispatcher.standard import (
     StandardDispatchOutput,
 )
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
 from sglang.srt.models import ergo as ergo_mod
@@ -206,7 +207,15 @@ class TestErgoExpertLocation(CustomTestCase):
                 patch.object(
                     ergo_mod, "get_exec", return_value=types.SimpleNamespace(moe=moe)
                 ),
-                patch.object(ergo_mod, "get_moe_runner_backend"),
+                patch.object(
+                    ergo_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend.NONE
+                ),
+                patch.object(ergo_mod, "use_ergo_mega_moe", return_value=False),
+                patch.object(
+                    ergo_mod,
+                    "get_moe_runner_backend",
+                    return_value=MoeRunnerBackend.DEEP_GEMM,
+                ),
                 patch.object(ergo_mod, "TopK"),
                 patch.object(ergo_mod, "FusedMoE") as experts,
                 patch.object(ergo_mod._lin, "ColumnParallelLinear") as up,
@@ -723,6 +732,18 @@ class TestErgoExpertLocation(CustomTestCase):
         )
         res = ff._finalize_routes(d_out, StandardCombineInput(hs.clone()))
         torch.testing.assert_close(res.hidden_states.float(), ref, atol=2e-2, rtol=2e-2)
+
+        # DeepGEMM returns compact rows and indices into those rows.
+        valid = ids >= 0
+        indices = torch.full_like(ids, -1)
+        rows = hs[valid]
+        indices[valid] = torch.arange(rows.shape[0], device="cuda", dtype=torch.int32)
+        indexed = ff._finalize_routes(
+            d_out, StandardCombineInput(rows, route_index=indices)
+        )
+        torch.testing.assert_close(
+            indexed.hidden_states.float(), ref, atol=2e-2, rtol=2e-2
+        )
 
         # 2. DeepEPv2CombineInput EXPANDED layout (expert_rmsnorm_masked_inplace).
         alignment = 4
