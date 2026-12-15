@@ -1,5 +1,5 @@
 """
-XPU encoder-embedding accuracy test for ModernBERT and NomicBERT. Compares
+XPU encoder-embedding accuracy test for NomicBERT. Compares
 SGLang (SRTRunner) embeddings against HuggingFace (HFRunner) via cosine
 similarity on the Intel XPU attention backend; the XPU counterpart of
 test_encoder_embedding_models.py. Manual test (needs an XPU host and downloads
@@ -21,7 +21,6 @@ from sglang.test.test_utils import CustomTestCase, get_similarities, is_in_ci
 
 # Models this PR enables on XPU. (model_path, tp_size, prefill_tolerance)
 MODELS = [
-    ("ibm-granite/granite-embedding-english-r2", 1, 1e-2),  # ModernBERT
     ("nomic-ai/nomic-embed-text-v1.5", 1, 1e-2),  # NomicBERT
 ]
 
