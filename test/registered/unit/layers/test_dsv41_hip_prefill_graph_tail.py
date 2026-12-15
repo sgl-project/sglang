@@ -452,11 +452,14 @@ class TestHipTailMegaMhcSeams(CustomTestCase):
             taken.append((i, "fused"))
             return State()
 
-        tail = object.__new__(replay_tail.DecoderReplayTail)
-        tail._model = SimpleNamespace(
-            layers={20: layer(20), 21: layer(21)}, dspark_layers_to_capture=set()
+        tail = replay_tail.DecoderReplayTail(
+            model=SimpleNamespace(
+                layers={20: layer(20), 21: layer(21)}, dspark_layers_to_capture=set()
+            ),
+            layer_ids=range(20, 22),
+            row_step=SWA_WINDOW,
+            max_rows=SWA_WINDOW,
         )
-        tail._layer_ids = range(20, 22)
         mode = MagicMock()
         mode.is_extend_without_speculative.return_value = prefill
         with (
