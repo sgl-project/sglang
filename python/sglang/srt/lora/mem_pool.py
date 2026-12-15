@@ -622,8 +622,11 @@ class LoRAMemoryPool:
             for name in self.target_modules
             & {"gate_up_proj", "down_proj", "kv_a_proj_with_mqa"}
         }
+        # Shared-expert wrappers (InklingSharedFusedMoE) keep their own buffers.
         has_wrapped_moe = any(
-            isinstance(m, FusedMoEWithLoRA) for m in base_model.modules()
+            isinstance(m, FusedMoEWithLoRA)
+            and not getattr(m.base_layer, "is_shared_fused_moe", False)
+            for m in base_model.modules()
         )
 
         def alloc_per_layer(

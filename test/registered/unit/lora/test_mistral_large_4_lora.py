@@ -206,6 +206,12 @@ class TestMistralLarge4LoRA(unittest.TestCase):
         self.assertEqual(set(load(_DummyML4Model()).layers[0].weights), set(tensors))
         with self.assertRaisesRegex(ValueError, "fuses them into qkv_proj"):
             load(_DummyLlama())
+        # q+k without v hits the same missing slice on a fused qkv_proj.
+        k_key = key_a.replace("q_proj", "k_proj")
+        tensors[k_key] = torch.randn(16, 6144)
+        tensors[k_key.replace("lora_A", "lora_B")] = torch.randn(1024, 16)
+        with self.assertRaisesRegex(ValueError, "fuses them into qkv_proj"):
+            load(_DummyLlama())
 
     def test_regex_resolves_attention_slices_of_a_fused_qkv_proj(self):
         self.assertEqual(

@@ -295,13 +295,17 @@ class LoRAAdapter(nn.Module):
                 target_module.add("qkv_proj")
         if len(target_module) == 0:
             return
+        if (
+            "qkv_proj" in self._base_leaf_names
+            and "qkv_proj" not in target_module
+            and "v_proj" not in target_module
+        ):
+            raise ValueError(
+                f"LoRA adapter {self.uid} targets {sorted(target_module)} without "
+                "v_proj, but the base model fuses them into qkv_proj."
+            )
         # Standalone q_proj models (e.g. Mistral Large 4 MLA) have no k_proj/v_proj to fuse.
         if target_module == {"q_proj"}:
-            if "qkv_proj" in self._base_leaf_names:
-                raise ValueError(
-                    f"LoRA adapter {self.uid} targets q_proj without v_proj, "
-                    "but the base model fuses them into qkv_proj."
-                )
             return
 
         for weight_name in weight_names:
