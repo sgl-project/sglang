@@ -47,6 +47,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
 )
+from sglang.srt.disaggregation.encoder.receiver import release_epd_slots
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
@@ -931,6 +932,7 @@ class SchedulerDisaggregationPrefillMixin:
         """Release a retiring request's KV send and its metadata buffer.
         ``abort_sender`` aborts a live sender and clears its room; a failed one
         already concluded through ``failure_exception``."""
+        self.clear_pending_chunk_send(req)
         if abort_sender and req.disagg_kv_sender is not None:
             try:
                 req.disagg_kv_sender.abort()
@@ -1027,7 +1029,9 @@ class SchedulerDisaggregationPrefillMixin:
 
     def has_bootstrapped_waiting_req(self: Scheduler) -> bool:
         return any(
-            not req.pending_bootstrap and not is_aborted(req)
+            not req.pending_bootstrap
+            and getattr(req, "epd_mm_ready", True)
+            and not is_aborted(req)
             for req in self.waiting_queue
         )
 
@@ -1547,6 +1551,8 @@ class SchedulerDisaggregationPrefillMixin:
                     self._checkpoint_holding_frees(req)
                 else:
                     self.checkpoint_disagg_prefill(req)
+                if req.multimodal_inputs is not None:
+                    release_epd_slots(req.multimodal_inputs)
                 move(
                     [req],
                     self.disagg_prefill_transfer_queue,
@@ -1953,6 +1959,7 @@ class SchedulerDisaggregationPrefillMixin:
             logger.warning(error_message)
         req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
         prepare_abort(req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+        req.release_multimodal_inputs()
         self.release_prefill_sender(req, abort_sender=False)
         self.request_retirer.release(req, checkpoint=False)
         self.output_streamer.stream_output([req], req.return_logprob)

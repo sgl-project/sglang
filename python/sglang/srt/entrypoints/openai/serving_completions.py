@@ -20,6 +20,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     convert_json_schema_to_str,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+from sglang.srt.entrypoints.openai.sse_utils import maybe_raise_prestream_503
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
     cached_tokens_details_from_dict,
@@ -363,6 +364,13 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 if finish_reason_type == "abort" and isinstance(
                     finish_reason.get("status_code"), HTTPStatus
                 ):
+                    maybe_raise_prestream_503(
+                        content,
+                        stream_started=stream_started,
+                        tokenizer_manager=self.tokenizer_manager,
+                        rid=adapted_request.rid,
+                        abort_siblings=(request.n or 1) > 1,
+                    )
                     code = finish_reason["status_code"]
                     error = self.create_streaming_error_response(
                         finish_reason.get("message", "Generation aborted."),

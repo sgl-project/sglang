@@ -2,12 +2,15 @@ import asyncio
 import concurrent.futures
 import ctypes
 import hashlib
+import itertools
 import logging
 import os
 import pickle
+import threading
 import time
 import traceback
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -30,6 +33,7 @@ from sglang.srt.disaggregation.encoder.preprocessor import (
 )
 from sglang.srt.disaggregation.encoder.receiver import (
     EmbeddingData,
+    build_epd_mm_processor,
     is_epd_accelerator,
     video_meta_attrs_for,
 )
@@ -74,6 +78,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_model,
     get_parallel,
+    get_serving,
     publish,
 )
 from sglang.srt.server_args import ServerArgs
@@ -527,7 +532,47 @@ def _build_mm_aux_data(mm_inputs, model_type=None):
     return aux
 
 
+# Per-image aux_data entries sliced per request when a batch is staged.
+_PER_ITEM_AUX_KEYS = ("original_image_sizes", "item_hashes")
+
+
+def _build_identity_processor(server_args: ServerArgs, model_config: ModelConfig):
+    """The SGLang multimodal processor when it can identify images from their
+    headers (epd_image_identity); None otherwise."""
+    from sglang.srt.managers.multimodal_processor import (
+        get_mm_processor_cls,
+        import_processors,
+    )
+    from sglang.srt.multimodal.processors.base_processor import (
+        BaseMultimodalProcessor,
+    )
+
+    import_processors("sglang.srt.multimodal.processors")
+    cls = get_mm_processor_cls(model_config.hf_config, model_config)
+    if (
+        cls is None
+        or getattr(cls, "epd_image_identity", None)
+        is BaseMultimodalProcessor.epd_image_identity
+    ):
+        return None
+    return build_epd_mm_processor(
+        server_args,
+        model_config.hf_config,
+        tokenizer_path=get_serving().tokenizer_path or get_model().model_path,
+        model_config=model_config,
+    )
+
+
 class MMEncoder:
+    # Class defaults keep encoders built without __init__ (unit tests) on the
+    # generic path.
+    identity_processor = None
+    _mm_cache_namespace = "default"
+    # Request-count admission (see admit_request); None = unbounded.
+    _inflight_sem: Optional[asyncio.Semaphore] = None
+    _admitted: Optional[Set[str]] = None
+    use_pull_cache: bool = False
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -627,11 +672,29 @@ class MMEncoder:
             extra={"encoder_model_path": self.model_config.model_path},
         )
 
+        # Header-first image identity (see batch_encode). Single-GPU mooncake
+        # encoders only: the path issues no TP collectives.
+        if self.use_mooncake and get_parallel().tp_size == 1:
+            self.identity_processor = _build_identity_processor(
+                server_args, self.model_config
+            )
+            if self.identity_processor is not None:
+                logger.info(
+                    "Identity-first image encode enabled "
+                    f"({type(self.identity_processor).__name__})"
+                )
+        # Embedding-cache keys carry the model and weight version, see
+        # _mm_cache_key().
+        self._mm_cache_model_id = f"{get_model().model_path}@{get_model().revision}"
+        self.update_weight_version(get_serving().weight_version)
+
         self.context = zmq.asyncio.Context(2)
         self.sync_context = zmq.Context()  # Reuse sync context for thread pool
         self.scheduler_send_sockets = {}
         self.scheduler_send_locks = {}
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=10)
+        if self.use_mooncake and get_parallel().tp_size == 1:
+            self._init_cache_only_pipeline()
 
         embedding_cache_size = int(os.environ.get("SGLANG_VLM_CACHE_SIZE_MB", "4096"))
         self.mm_cache = MultiModalStaticCache(embedding_cache_size * 1024 * 1024)
@@ -662,21 +725,9 @@ class MMEncoder:
 
             if get_disagg().encoder_transfer_backend == "mooncake":
                 self.local_ip = get_local_ip_auto()
-
-                self.engine = get_mooncake_transfer_engine()
-                if self.engine is None:
-                    from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
-                        init_mooncake_transfer_engine,
-                    )
-
-                    self.engine = init_mooncake_transfer_engine(
-                        hostname=self.local_ip,
-                        gpu_id=self.gpu_id,
-                        ib_device=(
-                            get_disagg().disaggregation_ib_device
-                            or get_exec().moe.mooncake_ib_device
-                        ),
-                    )
+                self.engine = None
+                if not self.use_pull_cache:
+                    self._ensure_mooncake_engine()
 
             self.req_states: Dict[str, ReqState] = {}
             # A DP caller can disappear before its encode creates ReqState.
@@ -704,6 +755,13 @@ class MMEncoder:
         self.mm_global_cache_enabled = get_mm().enable_mm_global_cache
         self.mm_global_cache = None
         self.global_cache_tp_group = None
+        self.use_pull_cache = bool(
+            self.use_mooncake
+            and get_parallel().tp_size == 1
+            and envs.SGLANG_EPD_PULL_CACHE.get()
+            and self.identity_processor is not None
+            and self.mm_global_cache_enabled
+        )
         if not self.mm_global_cache_enabled:
             return
 
@@ -721,20 +779,33 @@ class MMEncoder:
         if self.rank != 0:
             return
 
-        from sglang.srt.mem_cache.embedding_cache_controller import (
-            EmbeddingCacheController,
-        )
         from sglang.srt.mem_cache.embedding_store import EmbeddingStoreFactory
 
         embedding_store = EmbeddingStoreFactory.create_backend(
             get_mm().mm_global_cache_backend,
         )
-        self.mm_global_cache = EmbeddingCacheController(
-            embedding_store=embedding_store,
-            hidden_dims=self._embedding_dims,
-            all_rank_get=False,
-            dtype=self._embedding_dtype,
-        )
+        if self.use_pull_cache:
+            from sglang.srt.disaggregation.encoder.gpu_embedding_cache import (
+                EncoderGpuEmbeddingCache,
+            )
+
+            self.mm_global_cache = EncoderGpuEmbeddingCache(
+                embedding_store=embedding_store,
+                embedding_dim=self._embedding_dims[Modality.IMAGE],
+                dtype=self._embedding_dtype,
+                device=self.device,
+            )
+        else:
+            from sglang.srt.mem_cache.embedding_cache_controller import (
+                EmbeddingCacheController,
+            )
+
+            self.mm_global_cache = EmbeddingCacheController(
+                embedding_store=embedding_store,
+                hidden_dims=self._embedding_dims,
+                all_rank_get=False,
+                dtype=self._embedding_dtype,
+            )
 
     def _background_task_done(self, task: asyncio.Task) -> None:
         self.background_tasks.discard(task)
@@ -754,8 +825,129 @@ class MMEncoder:
     def supports_modality(self, modality: Modality) -> bool:
         return self.preprocessor.supports_modality(modality)
 
+    def _ensure_mooncake_engine(self):
+        engine = getattr(self, "engine", None)
+        if engine is not None:
+            return engine
+        engine = get_mooncake_transfer_engine()
+        if engine is None:
+            from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+                init_mooncake_transfer_engine,
+            )
+
+            local_ip = getattr(self, "local_ip", None) or get_local_ip_auto()
+            self.local_ip = local_ip
+            engine = init_mooncake_transfer_engine(
+                hostname=local_ip,
+                gpu_id=self.gpu_id,
+                ib_device=(
+                    get_disagg().disaggregation_ib_device
+                    or get_exec().moe.mooncake_ib_device
+                ),
+            )
+        self.engine = engine
+        return engine
+
+    def enable_admission(self, max_inflight: int) -> None:
+        """Bound the requests this encoder holds, from /encode until their
+        result is released (all /send done, or the send sweep), mirroring the
+        DP worker's SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT."""
+        self._inflight_sem = asyncio.Semaphore(max(1, int(max_inflight)))
+        self._admitted = set()
+
+    async def admit_request(self, req_id: str, timeout: float) -> None:
+        """Wait for an admission slot; raises MMError(503) on timeout."""
+        if self._inflight_sem is None or req_id in self._admitted:
+            return
+        try:
+            await asyncio.wait_for(self._inflight_sem.acquire(), timeout=timeout)
+        except asyncio.TimeoutError:
+            raise MMError(
+                f"encoder busy: no admission slot within {timeout:.0f}s",
+                code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+        self._admitted.add(req_id)
+
+    def _release_admission(self, req_id: str) -> None:
+        if self._admitted is not None and req_id in self._admitted:
+            self._admitted.discard(req_id)
+            self._inflight_sem.release()
+
+    def _mm_cache_key(self, item_hash) -> str:
+        """Embedding-cache key of an image identity hash.
+
+        The embedding also depends on the vision weights, so the key carries a
+        model and weight-version namespace: after a weight update no stale
+        embedding is served and old entries age out of the LRU caches.
+        """
+        return f"{self._mm_cache_namespace}:{item_hash}"
+
+    def update_weight_version(self, weight_version) -> None:
+        self.weight_version = str(weight_version)
+        self._mm_cache_namespace = hashlib.sha1(
+            f"{self._mm_cache_model_id}|{self.weight_version}".encode()
+        ).hexdigest()[:16]
+        logger.info(
+            f"Embedding cache namespace {self._mm_cache_namespace} "
+            f"(weight_version={self.weight_version})"
+        )
+
+    def export_mooncake_store_config(self) -> Optional[dict]:
+        cache = getattr(self, "mm_global_cache", None)
+        store = getattr(cache, "embedding_store", None) if cache is not None else None
+        if store is not None and hasattr(store, "export_client_config"):
+            return store.export_client_config()
+        return None
+
     def has_pending_embeddings(self) -> bool:
         return bool(getattr(self, "req_states", None))
+
+    def close(self) -> None:
+        """Release RDMA-registered caches, background tasks, and thread pools on shutdown."""
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        vit_task = getattr(self, "_vit_worker_task", None)
+        if vit_task is not None and not vit_task.done():
+            vit_task.cancel()
+        for task in list(getattr(self, "_l2_put_tasks", ())):
+            if not task.done():
+                task.cancel()
+        for task in list(getattr(self, "background_tasks", ())):
+            if not task.done():
+                task.cancel()
+        for pool_attr in (
+            "_vit_gpu_executor",
+            "_l2_put_executor",
+            "_l2_lookup_executor",
+        ):
+            pool = getattr(self, pool_attr, None)
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+        cache = getattr(self, "mm_global_cache", None)
+        if cache is not None and hasattr(cache, "close"):
+            try:
+                cache.close()
+            except Exception:
+                logger.warning("Failed to close encoder mm_global_cache", exc_info=True)
+        self.mm_global_cache = None
+        mm_cache = getattr(self, "mm_cache", None)
+        if mm_cache is not None and hasattr(mm_cache, "clear"):
+            mm_cache.clear()
+        executor = getattr(self, "executor", None)
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        for sock in list(getattr(self, "scheduler_send_sockets", {}).values()):
+            try:
+                sock.close(linger=0)
+            except Exception:
+                pass
+        sched_sock = getattr(self, "schedule_socket", None)
+        if sched_sock is not None:
+            try:
+                sched_sock.close(linger=0)
+            except Exception:
+                pass
 
     def _require_active_encode_state(self, req_id: str) -> ReqState:
         """Return the state holding an encode ref; never resurrect a request."""
@@ -862,6 +1054,7 @@ class MMEncoder:
         """Release backend resources, then the embedding, through one path."""
         state = self.req_states.get(req_id)
         if state is None:
+            self._release_admission(req_id)
             if not preserve_metadata:
                 await meta_registry.discard(req_id)
             return
@@ -882,7 +1075,9 @@ class MMEncoder:
             if self.req_states.get(req_id) is not state:
                 return
             self.req_states.pop(req_id, None)
-        await self.delivery.release(state)
+        self._release_admission(req_id)
+        if self.delivery is not None:
+            await self.delivery.release(state)
         state.embedding_data = None
         if not state.preserve_metadata_on_release:
             await meta_registry.discard(req_id)
@@ -1929,9 +2124,10 @@ class MMEncoder:
             )
 
             # Fall back to a per-send registration only if the shared one failed.
+            engine = self._ensure_mooncake_engine()
             mr_already_registered = mm_data._mr_ptr == embedding.data_ptr()
             if not mr_already_registered:
-                self.engine.register(embedding.data_ptr(), embedding.nbytes)
+                engine.register(embedding.data_ptr(), embedding.nbytes)
             transfer_error = None
             try:
                 _t_xfer_start = time.monotonic()
@@ -1947,7 +2143,7 @@ class MMEncoder:
             finally:
                 if not mr_already_registered:
                     try:
-                        self.engine.deregister(embedding.data_ptr())
+                        engine.deregister(embedding.data_ptr())
                     except Exception:
                         if transfer_error is None:
                             raise
@@ -2109,7 +2305,9 @@ class MMEncoder:
     def _register_shared_mr(self, mm_data: EmbeddingData, embedding: torch.Tensor):
         """Register one MR shared by every rank's /send; _send re-registers on failure."""
         try:
-            self.engine.register(embedding.data_ptr(), embedding.nbytes)
+            self._ensure_mooncake_engine().register(
+                embedding.data_ptr(), embedding.nbytes
+            )
             mm_data._mr_ptr = embedding.data_ptr()
         except Exception as reg_err:
             logger.warning(
@@ -2162,10 +2360,9 @@ class MMEncoder:
                     # A view would pin the whole batch tensor until the last transfer.
                     embedding = embedding.clone()
                 req_aux_data = dict(ctx.aux_data)
-                if ctx.aux_data.get("original_image_sizes") is not None:
-                    req_aux_data["original_image_sizes"] = ctx.aux_data[
-                        "original_image_sizes"
-                    ][item_offset:item_end]
+                for key in _PER_ITEM_AUX_KEYS:
+                    if ctx.aux_data.get(key) is not None:
+                        req_aux_data[key] = ctx.aux_data[key][item_offset:item_end]
                 mm_data = EmbeddingData(
                     req["req_id"],
                     req["num_parts"],
@@ -2234,23 +2431,54 @@ class MMEncoder:
         Fuse-or-not is EncoderScheduler policy, not an API fork. Health probes
         bypass caches and stage on CPU so completion confirms a model forward.
         """
+        if requests and requests[0].get("cache_only"):
+            return await self._batch_encode_cache_only(requests, modality)
+        from sglang.srt.disaggregation.encoder.gpu_embedding_cache import (
+            EncoderGpuEmbeddingCache,
+        )
+
         states = [self._acquire_encode_ref(req["req_id"]) for req in requests]
         is_health_check = all(
             is_health_check_request(req["req_id"]) for req in requests
         )
         keep_on_gpu = self.use_mooncake and not is_health_check
-        use_global_cache = self.mm_global_cache_enabled and not is_health_check
+        use_global_cache = (
+            self.mm_global_cache_enabled
+            and not is_health_check
+            and not isinstance(self.mm_global_cache, EncoderGpuEmbeddingCache)
+        )
         try:
             if self.rank == 0:
                 async with encode_state_condition:
                     encode_state_condition.notify_all()
-            ctx = await self._prepare_encode_context_on_all_ranks(
-                requests,
-                modality,
-                use_global_cache=use_global_cache,
-                is_health_check=is_health_check,
-            )
-            mm_embedding = await self._compute_embedding(ctx, keep_on_gpu=keep_on_gpu)
+            ctx = None
+            identities = None
+            if (
+                self.identity_processor is not None
+                and modality == Modality.IMAGE
+                and get_parallel().tp_size == 1
+            ):
+                ctx, identities = await self._prepare_identity_context(
+                    requests,
+                    use_global_cache=use_global_cache,
+                    is_health_check=is_health_check,
+                )
+            if ctx is not None:
+                # Sizes are known from the headers: publish before decoding.
+                await self._publish_preprocess_metadata(ctx, requests)
+                mm_embedding = await self._compute_identity_embedding(
+                    ctx, identities, keep_on_gpu=keep_on_gpu
+                )
+            else:
+                ctx = await self._prepare_encode_context_on_all_ranks(
+                    requests,
+                    modality,
+                    use_global_cache=use_global_cache,
+                    is_health_check=is_health_check,
+                )
+                mm_embedding = await self._compute_embedding(
+                    ctx, keep_on_gpu=keep_on_gpu
+                )
 
             for _ in requests:
                 self.profiler.step()
@@ -2263,6 +2491,760 @@ class MMEncoder:
         finally:
             for state in states:
                 await self._release_encode_ref(state)
+
+    # ------------------------------------------------------------------
+    # Identity-first & stateless cache_only image path
+    # ------------------------------------------------------------------
+
+    def _image_identity(self, item):
+        """IO worker: (snapshot, config, grid, item_hash) or None."""
+        content_hash = item.get("content_hash") if isinstance(item, dict) else None
+        try:
+            return self.identity_processor.epd_image_identity(item, content_hash)
+        except ValueError as e:
+            raise BadRequestError(str(e)) from e
+
+    async def _prepare_identity_context(
+        self,
+        requests: List[dict],
+        *,
+        use_global_cache: bool = True,
+        is_health_check: bool = False,
+    ):
+        """Identify every image of the batch from its header.
+
+        Returns (ctx, identities), or (None, None) when some image can only be
+        sized by full preprocessing; the batch then takes the generic path.
+        """
+        leaves_per_req = [
+            EncoderPreprocessor._flatten_nested_items(req["mm_items"])
+            for req in requests
+        ]
+        items_per_req = [len(leaves) for leaves in leaves_per_req]
+        flat_items = list(itertools.chain.from_iterable(leaves_per_req))
+        if not flat_items or any(n <= 0 for n in items_per_req):
+            return None, None
+        loop = asyncio.get_running_loop()
+        identities = await asyncio.gather(
+            *(
+                loop.run_in_executor(
+                    self.preprocessor.io_executor, self._image_identity, item
+                )
+                for item in flat_items
+            )
+        )
+        if any(identity is None for identity in identities):
+            return None, None
+
+        merge = getattr(self.identity_processor, "spatial_merge_size", 2)
+        grid_thw = torch.tensor(
+            [list(grid) for _, _, grid, _ in identities], dtype=torch.long
+        ).reshape(-1, 3)
+        token_counts = [int(g.prod()) // (merge**2) for g in grid_thw]
+        item_hashes = [int(item_hash) for _, _, _, item_hash in identities]
+        target = self.model.thinker if hasattr(self.model, "thinker") else self.model
+        ctx = EncodeContext(
+            req_id=requests[0]["req_id"],
+            modality=Modality.IMAGE,
+            preprocess_result=EncoderPreprocessResult(
+                mm_inputs={}, grid_thw=grid_thw, token_counts=token_counts
+            ),
+            get_feature_fn=target.get_image_feature,
+            mm_feature=None,
+            num_items=len(identities),
+            items_per_req=items_per_req,
+            aux_data={"item_hashes": item_hashes},
+            str_mm_hashes=[self._mm_cache_key(h) for h in item_hashes],
+            use_global_cache=use_global_cache and self.mm_global_cache is not None,
+            is_health_check=is_health_check,
+        )
+        return ctx, identities
+
+    async def _preprocess_identities(self, identities, indices) -> List:
+        """Pixel preprocessing of the given images (cache misses only); each
+        grid must match the header prediction the sizes were published from."""
+        if not indices:
+            return []
+        loop = asyncio.get_running_loop()
+        outputs = await asyncio.gather(
+            *(
+                loop.run_in_executor(
+                    self.preprocessor.preproc_executor,
+                    self.identity_processor.epd_preprocess_image,
+                    identities[i][0],
+                    identities[i][1],
+                )
+                for i in indices
+            )
+        )
+        for i, (_, grid) in zip(indices, outputs):
+            if grid.reshape(-1).tolist() != list(identities[i][2]):
+                raise InternalError(
+                    f"Image grid {grid.reshape(-1).tolist()} differs from the "
+                    f"header prediction {list(identities[i][2])}"
+                )
+        return outputs
+
+    def _forward_preprocessed(
+        self, ctx: Optional[EncodeContext], outputs, token_counts
+    ):
+        """One ViT forward over preprocessed (pixel_values, grid) pairs."""
+        if not outputs:
+            return []
+        item = MultimodalDataItem.from_dict(
+            {
+                "modality": Modality.IMAGE,
+                "feature": _convert(torch.cat([f for f, _ in outputs], dim=0)),
+            }
+        )
+        item.set(
+            "image_grid_thw", torch.cat([g.reshape(-1, 3) for _, g in outputs], dim=0)
+        )
+        if ctx is not None:
+            get_feature_fn = ctx.get_feature_fn
+        else:
+            target = (
+                self.model.thinker if hasattr(self.model, "thinker") else self.model
+            )
+            get_feature_fn = target.get_image_feature
+        forward_start = time.perf_counter()
+        with torch.inference_mode():
+            embedding = get_feature_fn([item])
+            embedding = embedding.reshape(-1, embedding.shape[-1])
+        if encoder_metrics_collector is not None:
+            encoder_metrics_collector.observe_model_forward(
+                time.perf_counter() - forward_start, modality="image"
+            )
+        return self.slice_embedding(embedding, token_counts)
+
+    async def _compute_identity_embedding(
+        self, ctx: EncodeContext, identities, *, keep_on_gpu: bool = True
+    ) -> Optional[torch.Tensor]:
+        """Assemble the batch on GPU from identities.
+
+        Identical images in the batch are looked up, encoded and cached once.
+        Local cache hits are copied right away; L2 hits are fetched while the
+        misses are preprocessed; hits that fail to load fall back to the single
+        ViT forward over all misses.
+        """
+        cache = self.mm_global_cache if ctx.use_global_cache else None
+        keys = ctx.str_mm_hashes
+        counts = ctx.preprocess_result.token_counts
+        offsets = list(itertools.accumulate([0, *counts[:-1]]))
+        total = sum(counts)
+
+        first_index: Dict[str, int] = {}
+        dup_of: Dict[int, int] = {}
+        for i, key in enumerate(keys):
+            j = first_index.setdefault(key, i)
+            if j != i:
+                dup_of[i] = j
+        unique = list(first_index.values())
+
+        hit_indices = []
+        if cache is not None:
+            try:
+                exist = await cache.batch_is_exist([keys[i] for i in unique])
+            except Exception as e:
+                logger.warning(f"[{ctx.req_id}] cache lookup failed ({e!r})")
+                exist = [False] * len(unique)
+            hit_indices = [i for i, hit in zip(unique, exist) if hit]
+        hit_set = set(hit_indices)
+        missing = [i for i in unique if i not in hit_set]
+
+        mm_embedding = torch.empty(
+            (total, self._embedding_dims[Modality.IMAGE]),
+            dtype=self._embedding_dtype,
+            device=self.device,
+        )
+        copy_handles = []
+        prefetched = False
+
+        def _stage_local(indices):
+            """Start H2D copies of locally resident entries; return the rest."""
+            not_local = []
+            for i in indices:
+                handle = (
+                    cache.load_to_device_async(keys[i], mm_embedding, offsets[i])
+                    if cache.has_local_embedding(keys[i])
+                    else None
+                )
+                if handle is None:
+                    not_local.append(i)
+                else:
+                    copy_handles.append(handle)
+            return not_local
+
+        try:
+            remote = _stage_local(hit_indices) if hit_indices else []
+            if remote:
+                try:
+                    cache.prefetch(
+                        ctx.req_id,
+                        [keys[i] for i in remote],
+                        [counts[i] for i in remote],
+                        Modality.IMAGE,
+                    )
+                    prefetched = True
+                except Exception as e:
+                    logger.warning(f"[{ctx.req_id}] L2 prefetch failed ({e!r})")
+                    missing += remote
+                    remote = []
+
+            async def _fetch_remote():
+                if not remote:
+                    return []
+                try:
+
+                    async def _poll():
+                        while not cache.check_prefetch_progress(ctx.req_id):
+                            await asyncio.sleep(0.002)
+
+                    await asyncio.wait_for(_poll(), timeout=60.0)
+                except Exception as e:
+                    logger.warning(f"[{ctx.req_id}] L2 prefetch wait failed ({e!r})")
+                    return list(remote)
+                return _stage_local(remote)
+
+            preprocess_task = asyncio.ensure_future(
+                self._preprocess_identities(identities, missing)
+            )
+            fetch_task = asyncio.ensure_future(_fetch_remote())
+            try:
+                miss_outputs, fallback = await asyncio.gather(
+                    preprocess_task, fetch_task
+                )
+            except BaseException:
+                for task in (preprocess_task, fetch_task):
+                    task.cancel()
+                await asyncio.gather(
+                    preprocess_task, fetch_task, return_exceptions=True
+                )
+                raise
+            fallback_outputs = await self._preprocess_identities(identities, fallback)
+
+            vit_indices = missing + fallback
+            vit_slices = self._forward_preprocessed(
+                ctx, miss_outputs + fallback_outputs, [counts[i] for i in vit_indices]
+            )
+            for i, slc in zip(vit_indices, vit_slices):
+                mm_embedding[offsets[i] : offsets[i] + counts[i]].copy_(
+                    slc, non_blocking=True
+                )
+            if copy_handles:
+                cache.wait_load_to_device(copy_handles)
+                copy_handles = []
+            for i, j in dup_of.items():
+                mm_embedding[offsets[i] : offsets[i] + counts[i]].copy_(
+                    mm_embedding[offsets[j] : offsets[j] + counts[j]],
+                    non_blocking=True,
+                )
+            if encoder_metrics_collector is not None and not ctx.is_health_check:
+                encoder_metrics_collector.record_cache_files(
+                    len(keys) - len(vit_indices), len(keys), modality="image"
+                )
+
+            if cache is not None and vit_slices:
+                new_keys = [keys[i] for i in vit_indices]
+                try:
+                    d2h_handles = cache.store_to_pool_async(
+                        new_keys, vit_slices, Modality.IMAGE
+                    )
+                except Exception as e:
+                    logger.warning(f"[{ctx.req_id}] cache store failed ({e!r})")
+                    d2h_handles = []
+                if d2h_handles:
+                    self._launch_global_cache_insert(ctx, new_keys, d2h_handles)
+            if not keep_on_gpu:
+                mm_embedding = mm_embedding.cpu()
+            return mm_embedding
+        finally:
+            if prefetched:
+                cache.discard_prefetch(ctx.req_id)
+            if copy_handles:
+                cache.wait_load_to_device(copy_handles)
+
+    async def _batch_encode_cache_only(
+        self, requests: List[dict], modality: Modality
+    ) -> List[Tuple[int, int, int, Optional[str], Optional[int]]]:
+        """Request-stateless batched cache_only encode delegated to the pipelined path."""
+        return list(
+            await asyncio.gather(
+                *(self.encode_cache_only_pipelined(req, modality) for req in requests)
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Lock-free pipelined cache_only path (TP=1 Mooncake pull-cache)
+    # ------------------------------------------------------------------
+
+    def _init_cache_only_pipeline(self) -> None:
+        if getattr(self, "_cache_only_pipeline_ready", False):
+            return
+        self._l2_lookup_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=int(os.environ.get("SGLANG_ENCODER_L2_LOOKUP_WORKERS", "16")),
+            thread_name_prefix="enc-l2-exist",
+        )
+        self._l2_put_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=int(os.environ.get("SGLANG_ENCODER_L2_PUT_WORKERS", "8")),
+            thread_name_prefix="enc-l2-put",
+        )
+        self._vit_gpu_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="enc-vit-gpu",
+        )
+        self._data_uri_id_cache: OrderedDict[bytes, Tuple[Tuple[int, ...], int]] = (
+            OrderedDict()
+        )
+        self._data_uri_id_lock = threading.Lock()
+        self._data_uri_id_cache_cap = int(
+            os.environ.get("SGLANG_ENCODER_DATA_URI_ID_CACHE_SIZE", "32768")
+        )
+        self._max_vit_batch_images = max(
+            1, int(os.environ.get("SGLANG_ENCODER_VIT_MAX_BATCH_IMAGES", "16"))
+        )
+        self._max_vit_batch_tokens = max(
+            4096, int(os.environ.get("SGLANG_ENCODER_VIT_MAX_BATCH_TOKENS", "36864"))
+        )
+        self._max_cache_only_inflight = max(
+            32, int(os.environ.get("SGLANG_ENCODER_CACHE_ONLY_MAX_INFLIGHT", "256"))
+        )
+        self._max_decoded_misses = max(
+            self._max_vit_batch_images,
+            int(os.environ.get("SGLANG_ENCODER_VIT_MAX_DECODED_MISSES", "32")),
+        )
+        self._inflight_miss_futs: Dict[str, asyncio.Future] = {}
+        self._vit_miss_queue: Optional[asyncio.Queue] = None
+        self._vit_miss_queue_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._cache_only_http_sem: Optional[asyncio.Semaphore] = None
+        self._miss_decode_sem: Optional[asyncio.Semaphore] = None
+        self._vit_worker_task: Optional[asyncio.Task] = None
+        self._peeked_vit_item: Optional[Tuple] = None
+        self._l2_put_tasks: Set[asyncio.Task] = set()
+        self._cache_only_pipeline_ready = True
+
+    def _ensure_vit_batch_worker(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._init_cache_only_pipeline()
+        if (
+            self._vit_miss_queue is None
+            or self._vit_miss_queue_loop is not loop
+            or self._vit_worker_task is None
+            or self._vit_worker_task.done()
+        ):
+            self._vit_miss_queue = asyncio.Queue()
+            self._vit_miss_queue_loop = loop
+            self._cache_only_http_sem = asyncio.Semaphore(self._max_cache_only_inflight)
+            self._miss_decode_sem = asyncio.Semaphore(self._max_decoded_misses)
+            self._peeked_vit_item = None
+            self._vit_worker_task = loop.create_task(self._vit_batch_worker_loop())
+
+    def _identify_one_fast_sync(self, item: Any):
+        digest: Optional[bytes] = None
+        if (
+            isinstance(item, str)
+            and item.startswith("data:")
+            and self._data_uri_id_cache_cap > 0
+        ):
+            digest = hashlib.blake2b(
+                item.encode("ascii", errors="ignore"), digest_size=20
+            ).digest()
+            with self._data_uri_id_lock:
+                hit = self._data_uri_id_cache.get(digest)
+                if hit is not None:
+                    self._data_uri_id_cache.move_to_end(digest)
+                    return hit
+
+        ident = self._image_identity(item)
+        if ident is None:
+            return None
+        _, _, grid, item_hash = ident
+        res = (tuple(int(x) for x in grid), int(item_hash))
+        if digest is not None:
+            with self._data_uri_id_lock:
+                self._data_uri_id_cache[digest] = res
+                self._data_uri_id_cache.move_to_end(digest)
+                while len(self._data_uri_id_cache) > self._data_uri_id_cache_cap:
+                    self._data_uri_id_cache.popitem(last=False)
+        return res
+
+    def _identify_chunk_fast_sync(self, items: List[Any]) -> List[Any]:
+        return [self._identify_one_fast_sync(it) for it in items]
+
+    def _preproc_miss_item_sync(self, raw_leaf: Any, expected_grid: Tuple[int, ...]):
+        re_ident = self._image_identity(raw_leaf)
+        if re_ident is None:
+            raise BadRequestError(
+                "cache_only EPD encode failed to reload image media on L2 miss"
+            )
+        snap, cfg, grid_re, _ = re_ident
+        if tuple(int(x) for x in grid_re) != tuple(expected_grid):
+            raise InternalError(
+                f"Reloaded image grid {list(grid_re)} differs from header grid {list(expected_grid)}"
+            )
+        pixel_values, grid = self.identity_processor.epd_preprocess_image(snap, cfg)
+        actual_grid = tuple(int(x) for x in grid.reshape(-1).tolist())
+        if actual_grid != tuple(expected_grid):
+            raise InternalError(
+                f"Image grid {list(actual_grid)} differs from the header prediction {list(expected_grid)}"
+            )
+        return pixel_values, grid
+
+    async def _produce_missing_l2_key(
+        self,
+        key: str,
+        raw_leaf: Any,
+        expected_grid: Tuple[int, ...],
+        token_count: int,
+        fut: asyncio.Future,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        self._ensure_vit_batch_worker(loop)
+        assert self._miss_decode_sem is not None
+        sem = self._miss_decode_sem
+        acquired = False
+        enqueued = False
+        try:
+            await sem.acquire()
+            acquired = True
+            pixel_values, grid = await loop.run_in_executor(
+                self.preprocessor.preproc_executor,
+                self._preproc_miss_item_sync,
+                raw_leaf,
+                expected_grid,
+            )
+            del raw_leaf
+            assert self._vit_miss_queue is not None
+            self._vit_miss_queue.put_nowait(
+                (key, pixel_values, grid, token_count, fut, sem)
+            )
+            enqueued = True
+        except BaseException as exc:
+            if acquired and not enqueued:
+                sem.release()
+            self._inflight_miss_futs.pop(key, None)
+            err = (
+                exc
+                if isinstance(exc, (MMError, BadRequestError, InternalError))
+                else MMError(
+                    f"Preprocess failed for {key}: {exc}",
+                    code=getattr(exc, "code", HTTPStatus.INTERNAL_SERVER_ERROR),
+                )
+            )
+            if not fut.done():
+                fut.set_exception(err)
+
+    def _run_vit_and_stage_sync(self, batch: List[Tuple]):
+        dev = getattr(self, "device", None)
+        if isinstance(dev, torch.device) and dev.type == "cuda":
+            torch.cuda.set_device(dev)
+        keys = [b[0] for b in batch]
+        outputs = [(b[1], b[2]) for b in batch]
+        token_counts = [b[3] for b in batch]
+
+        vit_slices = self._forward_preprocessed(None, outputs, token_counts)
+        cache = self.mm_global_cache
+        if cache is None:
+            raise MMError(
+                "Encoder mm_global_cache closed during ViT stage",
+                code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+        staged = cache.stage_and_prepare_l2_put(keys, vit_slices)
+        del vit_slices, outputs
+        return staged
+
+    async def _complete_l2_put_batch(
+        self, staged, batch_key_futs: List[Tuple[str, asyncio.Future]]
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        cache = self.mm_global_cache
+        try:
+            if cache is None:
+                stage_ok = False
+            else:
+                stage_ok = await loop.run_in_executor(
+                    self._l2_put_executor,
+                    lambda: cache.finish_staged_l2_put(staged, skip_exist_check=True),
+                )
+            if not stage_ok:
+                raise MMError(
+                    "Failed to populate missing image embeddings into Mooncake L2 store",
+                    code=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+        except BaseException as exc:
+            err = (
+                exc
+                if isinstance(exc, MMError)
+                else MMError(
+                    f"Mooncake L2 put failed: {exc}",
+                    code=getattr(exc, "code", HTTPStatus.SERVICE_UNAVAILABLE),
+                )
+            )
+            for key, fut in batch_key_futs:
+                self._inflight_miss_futs.pop(key, None)
+                if not fut.done():
+                    fut.set_exception(err)
+            return
+
+        for key, fut in batch_key_futs:
+            self._inflight_miss_futs.pop(key, None)
+            if not fut.done():
+                fut.set_result(True)
+
+    async def _vit_batch_worker_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        assert self._vit_miss_queue is not None
+        q = self._vit_miss_queue
+        while not getattr(self, "_closed", False):
+            try:
+                if self._peeked_vit_item is not None:
+                    first = self._peeked_vit_item
+                    self._peeked_vit_item = None
+                else:
+                    first = await q.get()
+                if first is None:
+                    break
+                batch = [first]
+                cur_tokens = int(first[3])
+                await asyncio.sleep(0)
+                while len(batch) < self._max_vit_batch_images and not q.empty():
+                    nxt = q.get_nowait()
+                    if nxt is None:
+                        q.put_nowait(None)
+                        break
+                    nxt_tokens = int(nxt[3])
+                    if batch and (cur_tokens + nxt_tokens > self._max_vit_batch_tokens):
+                        self._peeked_vit_item = nxt
+                        break
+                    batch.append(nxt)
+                    cur_tokens += nxt_tokens
+
+                batch_key_futs = [(b[0], b[4]) for b in batch]
+                batch_sems = [b[5] for b in batch]
+                try:
+                    staged = await loop.run_in_executor(
+                        self._vit_gpu_executor, self._run_vit_and_stage_sync, batch
+                    )
+                except BaseException as exc:
+                    err = (
+                        exc
+                        if isinstance(exc, MMError)
+                        else MMError(
+                            f"ViT forward/stage failed: {exc}",
+                            code=getattr(exc, "code", HTTPStatus.INTERNAL_SERVER_ERROR),
+                        )
+                    )
+                    for key, fut in batch_key_futs:
+                        self._inflight_miss_futs.pop(key, None)
+                        if not fut.done():
+                            fut.set_exception(err)
+                    continue
+                finally:
+                    # Drop pixel_values references and release decode permits immediately
+                    # after the GPU ViT forward finishes, before async L2 PUT runs.
+                    batch.clear()
+                    for s in batch_sems:
+                        s.release()
+
+                put_task = loop.create_task(
+                    self._complete_l2_put_batch(staged, batch_key_futs)
+                )
+                self._l2_put_tasks.add(put_task)
+                put_task.add_done_callback(self._l2_put_tasks.discard)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.error(
+                    f"Unexpected error in _vit_batch_worker_loop: {exc}", exc_info=True
+                )
+
+    async def encode_cache_only_pipelined(
+        self, request: dict, modality: Modality
+    ) -> Tuple[int, int, int, Optional[str], Optional[int]]:
+        """Lock-free pipelined cache_only encode for TP=1 Mooncake pull-cache.
+
+        L2 cache-hit requests return immediately after header identification and
+        batch_is_exist without entering any ViT queue; cache-miss images run
+        single-flight CPU pixel preprocessing in parallel, micro-batch on a
+        dedicated GPU ViT thread (never blocking the asyncio event loop), and
+        overlap Mooncake L2 PUTs asynchronously across batches.
+        """
+        self._init_cache_only_pipeline()
+        loop = asyncio.get_running_loop()
+        self._ensure_vit_batch_worker(loop)
+        assert self._cache_only_http_sem is not None
+        http_sem = self._cache_only_http_sem
+        req_id = request.get("req_id", "?")
+        await http_sem.acquire()
+        try:
+            if modality != Modality.IMAGE or self.identity_processor is None:
+                raise BadRequestError(
+                    f"cache_only encode requires an image processor with epd_image_identity, got {modality}"
+                )
+            cache = self.mm_global_cache
+            if cache is None or getattr(cache, "embedding_store", None) is None:
+                raise BadRequestError(
+                    "cache_only EPD encode requires --enable-mm-global-cache with a backing embedding store"
+                )
+            leaves = EncoderPreprocessor._flatten_nested_items(
+                request.get("mm_items") or []
+            )
+            # Release raw mm_items reference from request dict early so hit items
+            # can be garbage-collected before awaiting any L2 miss completion.
+            request["mm_items"] = None
+            if not leaves:
+                raise BadRequestError("missing or empty mm_items")
+
+            if len(leaves) <= 4:
+                identities = await loop.run_in_executor(
+                    self.preprocessor.io_executor,
+                    self._identify_chunk_fast_sync,
+                    leaves,
+                )
+            else:
+                chunks = [leaves[i : i + 4] for i in range(0, len(leaves), 4)]
+                chunk_outs = await asyncio.gather(
+                    *(
+                        loop.run_in_executor(
+                            self.preprocessor.io_executor,
+                            self._identify_chunk_fast_sync,
+                            ch,
+                        )
+                        for ch in chunks
+                    )
+                )
+                identities = list(itertools.chain.from_iterable(chunk_outs))
+
+            if any(ident is None for ident in identities):
+                raise BadRequestError(
+                    "cache_only EPD encode could not identify all images from headers"
+                )
+
+            merge = int(getattr(self.identity_processor, "spatial_merge_size", 2))
+            merge_sq = merge * merge
+            grid_list = [list(g) for g, _ in identities]
+            grid_tuples = [g for g, _ in identities]
+            token_counts = [
+                (int(g[0]) * int(g[1]) * int(g[2])) // merge_sq for g in grid_list
+            ]
+            item_hashes = [int(ih) for _, ih in identities]
+            del identities
+            keys = [self._mm_cache_key(h) for h in item_hashes]
+
+            first_index: Dict[str, int] = {}
+            for i, key in enumerate(keys):
+                if key not in first_index:
+                    first_index[key] = i
+            unique_keys = list(first_index.keys())
+
+            try:
+                l2_mask = await loop.run_in_executor(
+                    self._l2_lookup_executor,
+                    cache.embedding_store.batch_is_exist,
+                    unique_keys,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[{req_id}] L2 batch_is_exist failed ({e!r}); treating all as misses"
+                )
+                l2_mask = [False] * len(unique_keys)
+
+            l2_hits = [k for k, ok in zip(unique_keys, l2_mask) if ok]
+            if l2_hits and hasattr(cache, "touch_keys"):
+                cache.touch_keys(l2_hits)
+
+            l2_misses = [k for k, ok in zip(unique_keys, l2_mask) if not ok]
+            has_local_probe = hasattr(cache, "has_any_local_key")
+            if not l2_misses:
+                still_missing, repush_ok = [], True
+            elif has_local_probe and not cache.has_any_local_key(
+                l2_misses, record_misses=True
+            ):
+                still_missing, repush_ok = l2_misses, True
+            else:
+                still_missing, repush_ok = await loop.run_in_executor(
+                    self._l2_put_executor,
+                    lambda: cache.repush_hits_to_l2(l2_misses, skip_exist_check=True),
+                )
+            if not repush_ok:
+                raise MMError(
+                    f"[{req_id}] Failed to repush local L1 hits into Mooncake L2 store",
+                    code=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+
+            if encoder_metrics_collector is not None and not is_health_check_request(
+                req_id
+            ):
+                encoder_metrics_collector.record_cache_files(
+                    max(len(keys) - len(still_missing), 0),
+                    len(keys),
+                    modality="image",
+                )
+
+            if still_missing:
+                wait_futs: List[asyncio.Future] = []
+                late_l1_hits: List[str] = []
+                for k in still_missing:
+                    existing_fut = self._inflight_miss_futs.get(k)
+                    if existing_fut is not None and not existing_fut.done():
+                        wait_futs.append(asyncio.shield(existing_fut))
+                    elif has_local_probe and cache.has_any_local_key((k,)):
+                        late_l1_hits.append(k)
+                    else:
+                        fut = loop.create_future()
+                        fut.add_done_callback(
+                            lambda f: f.exception() if not f.cancelled() else None
+                        )
+                        self._inflight_miss_futs[k] = fut
+                        idx = first_index[k]
+                        loop.create_task(
+                            self._produce_missing_l2_key(
+                                k,
+                                leaves[idx],
+                                grid_tuples[idx],
+                                token_counts[idx],
+                                fut,
+                            )
+                        )
+                        wait_futs.append(asyncio.shield(fut))
+                del leaves
+                if late_l1_hits:
+                    late_missing, late_ok = await loop.run_in_executor(
+                        self._l2_put_executor,
+                        lambda: cache.repush_hits_to_l2(
+                            late_l1_hits, skip_exist_check=False
+                        ),
+                    )
+                    if not late_ok or late_missing:
+                        raise MMError(
+                            f"[{req_id}] Failed to confirm late local L1 hits in Mooncake L2 store",
+                            code=HTTPStatus.SERVICE_UNAVAILABLE,
+                        )
+                if wait_futs:
+                    await asyncio.gather(*wait_futs)
+            else:
+                del leaves
+
+            if self.profiler is not None:
+                self.profiler.step()
+
+            num_tokens = sum(token_counts)
+            embedding_dim = self._embedding_dims[Modality.IMAGE]
+            nbytes = num_tokens * embedding_dim * self._element_size
+            request["grid_dim"] = grid_list
+            request["item_hashes_hex"] = [f"{int(h):x}" for h in item_hashes]
+            request["cache_namespace"] = self._mm_cache_namespace
+            request["mooncake_store_config"] = self.export_mooncake_store_config()
+            return (nbytes, num_tokens, embedding_dim, None, None)
+        except Exception as e:
+            error_code = int(getattr(e, "code", HTTPStatus.INTERNAL_SERVER_ERROR))
+            logger.error(
+                f"encode_cache_only_pipelined failed for {req_id}: {e}", exc_info=True
+            )
+            return (0, 0, 0, str(e), error_code)
+        finally:
+            http_sem.release()
+            if req_id is not None:
+                self._release_admission(req_id)
 
     async def encode(
         self, mm_items, modality: Modality, req_id, num_parts, part_idx, hashes=None

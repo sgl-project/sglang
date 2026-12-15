@@ -269,6 +269,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # process shares its GPU with the scheduler); the other outcome is a 500.
     retry_on_cpu_after_gpu_oom = True
     prefer_tokenized_input = False
+    epd_prefer_tokenized_input = False
+    decode_mm_metadata_by_default = False
+    precompute_hash_before_cpu_transfer = False
     # Set by processors that already build input_ids from the request's own
     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
     preserve_processor_input_ids = False
@@ -667,6 +670,33 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             im_token_id=self.IM_TOKEN_ID,
             video_token_id=getattr(self, "VIDEO_TOKEN_ID", None),
         )
+
+    def epd_image_identity(self, source, content_hash=None):
+        """EPD encoder capability: identify one image from its header, before
+        any pixel decoding.
+
+        Returns (snapshot, config, grid_thw, item_hash), where grid_thw is the
+        patch grid full preprocessing will produce and equal item_hash values
+        imply identical preprocessed pixels; or None when only full
+        preprocessing can tell.
+        """
+        return None
+
+    def epd_preprocess_image(self, snapshot, config):
+        """Full preprocessing of one image identified by epd_image_identity:
+        returns (pixel_values, grid_thw)."""
+        raise NotImplementedError
+
+    async def process_mm_metadata_async(
+        self,
+        image_data: Optional[list],
+        audio_data: Optional[list],
+        input_text: str | list[int],
+        request_obj,
+        **kwargs,
+    ) -> Optional[MultimodalProcessorOutput]:
+        """Build header-only multimodal metadata on PD decode workers when supported."""
+        return None
 
     def get_validated_mm_data(
         self,

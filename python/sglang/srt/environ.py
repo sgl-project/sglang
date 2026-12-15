@@ -2256,7 +2256,13 @@ class Envs:
     # Persistent receiver-side GPU embedding pool size for mooncake EPD transport.
     # 0 disables (per-request register/deregister). 4096 = 4GB default per TP
     SGLANG_EMBEDDING_POOL_SIZE_MB = EnvInt(4096)
+    # Encoder L1 embedding cache pool size (GB) for --enable-mm-global-cache.
+    SGLANG_MM_GLOBAL_CACHE_POOL_SIZE_GB = EnvFloat(4.0)
     SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT = EnvInt(64)
+    # Host-side pinned CPU embedding pool size (GB) per prefill rank for EPD pull-cache.
+    SGLANG_EPD_CPU_CACHE_POOL_SIZE_GB = EnvFloat(8.0)
+    # Enable stateless Mooncake pull-cache EPD when supported (set 0 to fall back to push delivery).
+    SGLANG_EPD_PULL_CACHE = EnvBool(True)
 
     # ===================================================================
     # Native gRPC server

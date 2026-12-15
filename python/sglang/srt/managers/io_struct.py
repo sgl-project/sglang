@@ -1407,6 +1407,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     external_cache_store_start: Optional[int] = None
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
+    epd_pull_pending: bool = False
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -3248,3 +3249,9 @@ async def async_sock_recv(socket: zmq.asyncio.Socket, flags: int = 0) -> Any:
 
     data = await socket.recv(flags=flags)
     return msgpack_decode(data)
+
+
+@dataclass
+class EPDPullStatusReq:
+    ready_rids: List[str]
+    abort_items: List[Tuple[str, str, int]]

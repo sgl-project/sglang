@@ -21,6 +21,7 @@ from sglang.srt.multimodal.processors.minimax_m3_vl import (
 )
 from sglang.srt.multimodal.processors.minimax_m31_media import (
     MiniMaxM31ImageProcessor,
+    MiniMaxM31VideoProcessor,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -357,6 +358,350 @@ class TestMiniMaxM31Placeholders(CustomTestCase):
             processor.mm_tokens.get_combined_regex().findall(prompt),
             ["]<]image[>[", "]<]video[>["],
         )
+
+
+class TestVisionTokenBlocks(CustomTestCase):
+    def test_blocked_grouped_fn_equals_whole(self):
+        """Blocking the ViT MLP and projector must not change the output (up to GEMM rounding)."""
+        from sglang.srt.models.minimax_vl_common import _run_in_token_blocks
+
+        torch.manual_seed(0)
+        x = torch.randn(1, 1000, 16)
+        linear = torch.nn.Linear(16, 8)
+
+        def merge(t):  # folds each run of 4 consecutive tokens, like the patch merger
+            return linear(t).unflatten(-2, (-1, 4)).mean(-2)
+
+        # 1000 tokens in blocks of 64 leave an uneven last block of 40.
+        torch.testing.assert_close(_run_in_token_blocks(merge, x, 64), merge(x))
+
+
+class TestMiniMaxM31EpdPullCacheAndDecodeMetadata(_ProcessorCase):
+    def _build_m31_processor(self, image_config=None, video_config=None):
+        import base64
+        import io
+
+        self.setUp()
+        image_processor = self.image_processor
+        processor = self.processor
+        processor.IM_TOKEN_ID = 10
+        processor.VIDEO_TOKEN_ID = 11
+        processor.IM_START_TOKEN_ID = 12
+        processor.IM_END_TOKEN_ID = 13
+        processor.image_config = dict(image_config or {})
+        processor.video_config = dict(video_config or {})
+        processor.video_fps = 1.0
+        processor.video_frame_max_size = None
+        processor.video_max_frames = None
+        processor.feature_dtype = torch.bfloat16
+        processor.processor_fingerprint = None
+        processor.io_executor = None
+
+        tok_map = {
+            MiniMaxM3VLProcessor.IMAGE_TOKEN: 10,
+            MiniMaxM3VLProcessor.VIDEO_TOKEN: 11,
+            MiniMaxM3VLProcessor.IMAGE_START_TOKEN: 12,
+            MiniMaxM3VLProcessor.IMAGE_END_TOKEN: 13,
+        }
+
+        def _encode(text, add_special_tokens=False):
+            tokens = []
+            idx = 0
+            while idx < len(text):
+                matched = False
+                for tok_str, tok_id in sorted(
+                    tok_map.items(), key=lambda kv: -len(kv[0])
+                ):
+                    if text.startswith(tok_str, idx):
+                        tokens.append(tok_id)
+                        idx += len(tok_str)
+                        matched = True
+                        break
+                if not matched:
+                    tokens.append(200 + (ord(text[idx]) % 50))
+                    idx += 1
+            return tokens
+
+        tokenizer = SimpleNamespace(
+            encode=_encode,
+            convert_tokens_to_ids=lambda t: tok_map.get(t, 999),
+        )
+        processor._tokenizer = tokenizer
+        processor._processor = SimpleNamespace(
+            tokenizer=tokenizer,
+            image_processor=image_processor,
+            video_processor=MiniMaxM31VideoProcessor(max_size=(672, 672)),
+        )
+        processor.mm_tokens = SimpleNamespace(
+            image_token=MiniMaxM3VLProcessor.IMAGE_TOKEN,
+            image_token_id=10,
+            video_token=MiniMaxM3VLProcessor.VIDEO_TOKEN,
+            video_token_id=11,
+        )
+
+        def _load_single(src, modality):
+            if isinstance(src, Image.Image):
+                return src
+            if isinstance(src, ImageData):
+                src = src.url
+            if isinstance(src, bytes):
+                return Image.open(io.BytesIO(src)).convert("RGB")
+            if isinstance(src, str) and src.startswith("data:image/"):
+                raw = base64.b64decode(src.split(",", 1)[1])
+                return Image.open(io.BytesIO(raw)).convert("RGB")
+            raise ValueError(f"Unsupported test media source: {type(src)}")
+
+        processor._load_single_item = _load_single
+
+        async def _load_mm_data(prompt, image_data=None, video_data=None, **kw):
+            imgs = [_load_single(item, Modality.IMAGE) for item in (image_data or [])]
+            return SimpleNamespace(images=imgs, videos=[])
+
+        async def _combine(base_output, mm_tokens=None, video_metadata=None, **kw):
+            prompt_ids = kw.get("input_ids") or _encode(
+                "hi ]<]image[>[ ]<]image[>[ bye"
+            )
+            res = processor.process_mm_data(
+                None,
+                images=base_output.images,
+                input_ids=prompt_ids,
+                images_resized=kw.get("images_resized", False),
+            )
+            out_ids = res["input_ids"][0].tolist()
+            grids = res["image_grid_thw"]
+            pix = res["pixel_values"].to(processor.feature_dtype)
+            from sglang.srt.managers.req_types import MultimodalDataItem
+            from sglang.srt.multimodal.processors.minimax_m3_vl import _media_token_runs
+
+            runs = _media_token_runs(out_ids, processor.IM_TOKEN_ID)
+            items = []
+            offset = 0
+            for idx, run in enumerate(runs):
+                patch_cnt = int(grids[idx].prod().item())
+                items.append(
+                    MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        feature=pix[offset : offset + patch_cnt],
+                        offsets=[run],
+                        model_specific_data={"image_grid_thw": grids[idx : idx + 1]},
+                    )
+                )
+                offset += patch_cnt
+            return items, res["input_ids"][0], res
+
+        processor.load_mm_data = _load_mm_data
+        processor.process_and_combine_mm_data_async = _combine
+        return processor
+
+    @staticmethod
+    def _png_data_url(width: int, height: int, seed: int = 0) -> str:
+        import base64
+        import io
+
+        img = _image(width, height, seed=seed)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+    def test_colocated_decode_metadata_and_epd_share_exact_hash_and_tokens(self):
+        from sglang.srt.multimodal.cache import snapshot_media
+
+        colocated = self._build_m31_processor()
+        decode_meta = self._build_m31_processor(
+            video_config={"fps": 2.0, "max_frames": 64}
+        )
+        epd_enc = self._build_m31_processor()
+
+        img_a = self._png_data_url(500, 900, seed=7)
+        img_b = ImageData(
+            url=self._png_data_url(1500, 1000, seed=11), max_long_side_pixel=252
+        )
+        sources = [img_a, img_b]
+        digests = [snapshot_media(s).content_digest for s in sources]
+        prompt_ids = [101, 10, 102, 10, 103]
+
+        full_out = asyncio.run(
+            colocated.process_mm_data_async(
+                image_data=sources,
+                audio_data=None,
+                input_text=list(prompt_ids),
+                request_obj=SimpleNamespace(mm_content_hashes=digests, video_data=None),
+            )
+        )
+
+        # Decode metadata path must NEVER decode pixels or touch image_processor.__call__
+        decode_meta.load_mm_data = AsyncMock(
+            side_effect=AssertionError("decode metadata must not load pixels")
+        )
+        meta_out = asyncio.run(
+            decode_meta.process_mm_metadata_async(
+                image_data=sources,
+                audio_data=None,
+                input_text=list(prompt_ids),
+                request_obj=SimpleNamespace(mm_content_hashes=digests, video_data=None),
+            )
+        )
+        self.assertIsNotNone(meta_out)
+        self.assertEqual(
+            colocated._ensure_processor_fingerprint(),
+            decode_meta._ensure_processor_fingerprint(),
+        )
+        self.assertEqual(meta_out.input_ids, full_out.input_ids)
+        self.assertEqual(meta_out.padded_input_ids, full_out.padded_input_ids)
+
+        # EPD identity + preprocess + build_epd_image_output must match bit-for-bit
+        epd_grids = []
+        epd_hashes = []
+        for idx, (src, dig) in enumerate(zip(sources, digests)):
+            snap, plan, grid, item_hash = epd_enc.epd_image_identity(src, dig)
+            epd_grids.append(grid)
+            epd_hashes.append(item_hash)
+            pix, grid_thw = epd_enc.epd_preprocess_image(snap, plan)
+            self.assertEqual(grid_thw.tolist(), [grid])
+            torch.testing.assert_close(pix, full_out.mm_items[idx].feature)
+
+        epd_out = epd_enc.build_epd_image_output(
+            prompt_ids,
+            torch.tensor(epd_grids, dtype=torch.long),
+            epd_hashes,
+            owners=[0, 1],
+            hidden_size=64,
+            dtype=torch.bfloat16,
+            cache_keys=[f"ns:{h:x}" for h in epd_hashes],
+        )
+        self.assertEqual(epd_out.input_ids, full_out.input_ids)
+        self.assertEqual(epd_out.padded_input_ids, full_out.padded_input_ids)
+        for full_it, meta_it, epd_it in zip(
+            full_out.mm_items, meta_out.mm_items, epd_out.mm_items
+        ):
+            self.assertEqual(full_it.hash, meta_it.hash)
+            self.assertEqual(full_it.hash, epd_it.hash)
+            self.assertEqual(full_it.pad_value, meta_it.pad_value)
+            self.assertEqual(full_it.pad_value, epd_it.pad_value)
+            self.assertEqual(full_it.offsets, meta_it.offsets)
+            self.assertEqual(full_it.offsets, epd_it.offsets)
+            self.assertIsNone(meta_it.feature)
+
+        # Mismatched content hash is rejected cleanly on both metadata and EPD identity
+        with self.assertRaisesRegex(ValueError, "content hash"):
+            epd_enc.epd_image_identity(img_a, digests[1])
+
+    def test_language_only_skips_vision_tower_unless_adaptive_dispatch(self):
+        from sglang.srt.models import minimax_m3_vl as m3_model_mod
+
+        fake_cfg = SimpleNamespace(
+            vision_config={"hidden_size": 64, "image_size": 56, "patch_size": 14},
+            text_config=SimpleNamespace(hidden_size=128, vocab_size=256),
+            projector_hidden_size=128,
+            encoder_only=False,
+            language_only=True,
+            language_model_only=False,
+        )
+        for model_cls in (m3_model_mod.MiniMaxM3SparseForConditionalGeneration,):
+            with (
+                patch.object(
+                    m3_model_mod,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        pp_group=SimpleNamespace(is_last_rank=False),
+                        enable_dp_lm_head=False,
+                    ),
+                ),
+                patch.object(
+                    m3_model_mod,
+                    "get_mm",
+                    return_value=SimpleNamespace(mm_enable_dp_encoder=False),
+                ),
+                patch.object(
+                    m3_model_mod, "get_num_fused_shared_experts", return_value=0
+                ),
+                patch.object(
+                    m3_model_mod.CLIPVisionConfig,
+                    "from_dict",
+                    return_value=SimpleNamespace(hidden_size=64),
+                ),
+                patch.object(
+                    m3_model_mod, "MiniMaxM3Model", return_value=torch.nn.Identity()
+                ),
+                patch.object(
+                    m3_model_mod,
+                    "MiniMaxVLVisionModel",
+                    side_effect=lambda *a, **kw: torch.nn.Linear(4, 4),
+                ),
+                patch.object(
+                    m3_model_mod, "LogitsProcessor", return_value=torch.nn.Identity()
+                ),
+            ):
+                with patch.object(
+                    m3_model_mod,
+                    "get_disagg",
+                    return_value=SimpleNamespace(
+                        enable_adaptive_dispatch_to_encoder=False
+                    ),
+                ):
+                    lang_only_model = model_cls(fake_cfg, quant_config=None)
+                    self.assertIsNone(lang_only_model.vision_tower)
+                    with self.assertRaisesRegex(RuntimeError, "--language-only"):
+                        lang_only_model._require_vision_tower()
+
+                with patch.object(
+                    m3_model_mod,
+                    "get_disagg",
+                    return_value=SimpleNamespace(
+                        enable_adaptive_dispatch_to_encoder=True
+                    ),
+                ):
+                    adaptive_model = model_cls(fake_cfg, quant_config=None)
+                    self.assertIsNotNone(adaptive_model.vision_tower)
+
+    def test_get_processor_preserves_m31_image_processor_under_pil_backend(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from sglang.srt.hf_transformers import processor as proc_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "preprocessor_config.json").write_text(
+                json.dumps(
+                    {
+                        "processor_class": "AbabProcessor",
+                        "auto_map": {
+                            "AutoImageProcessor": "image_processor.ImageProcessor",
+                            "AutoProcessor": "processing_abab.LlavaProcessor",
+                        },
+                        "size": [672, 672],
+                        "patch_size": 14,
+                        "img_token_compression_config": {
+                            "spatial_merge_size": 2,
+                            "temporal_patch_size": 2,
+                        },
+                    }
+                )
+            )
+            from transformers import PreTrainedTokenizerFast
+
+            fake_cfg = SimpleNamespace(model_type="minimax_m3_vl")
+            fake_tok = Mock(spec=PreTrainedTokenizerFast)
+            fake_tok.chat_template = None
+            fake_tok.get_added_vocab.return_value = {}
+            with (
+                patch.object(
+                    proc_mod.AutoConfig, "from_pretrained", return_value=fake_cfg
+                ),
+                patch.object(proc_mod, "get_tokenizer", return_value=fake_tok),
+                patch.object(
+                    proc_mod.AutoImageProcessor, "from_pretrained"
+                ) as auto_img_mock,
+            ):
+                loaded = proc_mod.get_processor(
+                    tmpdir,
+                    trust_remote_code=True,
+                    image_processor_backend="pil",
+                )
+            auto_img_mock.assert_not_called()
+            self.assertIsInstance(loaded.image_processor, MiniMaxM31ImageProcessor)
+            self.assertEqual(loaded.image_processor.merge_size, 2)
 
 
 if __name__ == "__main__":

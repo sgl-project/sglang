@@ -872,7 +872,10 @@ def get_image_feature(
     pixel_values = _stack_pixel_values(vision_tower, items)
     image_grid_thw: list[list[int]] = []
     for item in items:
-        image_grid_thw.extend(item.image_grid_thw.tolist())
+        grid = item.image_grid_thw
+        image_grid_thw.extend(
+            grid.tolist() if hasattr(grid, "tolist") else [list(row) for row in grid]
+        )
     return _run_vision_tower(
         vision_tower, pixel_values, image_grid_thw, use_data_parallel
     )

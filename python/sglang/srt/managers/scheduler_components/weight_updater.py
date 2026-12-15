@@ -25,6 +25,7 @@ from sglang.srt.constants import (
     GPU_MEMORY_TYPE_CUDA_GRAPH,
     GPU_MEMORY_TYPE_KV_CACHE,
     GPU_MEMORY_TYPE_WEIGHTS,
+    MEMORY_TYPE_MM_CACHE,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.distributed.communication_op import (
@@ -522,13 +523,30 @@ class SchedulerWeightUpdaterManager:
                 "mode, then retry.",
             )
 
-        tags = recv_req.tags
-
-        if tags is None or len(tags) == 0:
-            tags = GPU_MEMORY_ALL_TYPES
+        raw_tags = recv_req.tags
+        tags = (
+            GPU_MEMORY_ALL_TYPES
+            if (raw_tags is None or len(raw_tags) == 0)
+            else raw_tags
+        )
 
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
+
+        if GPU_MEMORY_TYPE_KV_CACHE in tags or MEMORY_TYPE_MM_CACHE in tags:
+            pull_mgr = getattr(
+                getattr(scheduler, "mm_receiver", None),
+                "_pull_cache_manager",
+                None,
+            )
+            if pull_mgr is not None:
+                if not pull_mgr.release_memory_occupation():
+                    raise RuntimeError(
+                        "Failed to release EPD pull-cache memory while entries are active"
+                    )
+                self.offload_tags.add(MEMORY_TYPE_MM_CACHE)
+            elif MEMORY_TYPE_MM_CACHE in tags:
+                self.offload_tags.add(MEMORY_TYPE_MM_CACHE)
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
@@ -567,13 +585,30 @@ class SchedulerWeightUpdaterManager:
         return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
-        tags = recv_req.tags
+        raw_tags = recv_req.tags
+        tags = (
+            GPU_MEMORY_ALL_TYPES
+            if (raw_tags is None or len(raw_tags) == 0)
+            else raw_tags
+        )
 
-        if tags is None or len(tags) == 0:
-            tags = GPU_MEMORY_ALL_TYPES
-
+        want_mm_resume = MEMORY_TYPE_MM_CACHE in self.offload_tags and (
+            GPU_MEMORY_TYPE_KV_CACHE in tags
+            or MEMORY_TYPE_MM_CACHE in tags
+            or not raw_tags
+        )
         # Only released tags; each is cleared once its own resume succeeds.
         tags = self.offload_tags.intersection(tags)
+
+        if want_mm_resume:
+            pull_mgr = getattr(
+                getattr(self.scheduler, "mm_receiver", None),
+                "_pull_cache_manager",
+                None,
+            )
+            if pull_mgr is not None:
+                pull_mgr.resume_memory_occupation()
+            self.offload_tags.discard(MEMORY_TYPE_MM_CACHE)
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)

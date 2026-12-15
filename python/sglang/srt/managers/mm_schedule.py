@@ -154,6 +154,143 @@ def _get_precomputed_embedding(
     return None
 
 
+# --- EPD segmented pull-cache H2D & all-gather ----------------------------
+EPD_SEG_OWNER_KEY = "epd_seg_owner"
+EPD_SEG_HIDDEN_KEY = "epd_seg_hidden"
+EPD_SEG_DTYPE_KEY = "epd_seg_dtype"
+EPD_SEG_CACHE_KEY = "epd_cache_key"
+EPD_SEG_CACHE_REF_KEY = "epd_seg_cache_ref"
+EPD_SEG_MC_CFG_KEY = "epd_mc_cfg"
+EPD_SEG_RELEASED_KEY = "_epd_seg_released"
+
+
+def is_epd_segmented_item(item: MultimodalDataItem) -> bool:
+    msd = getattr(item, "model_specific_data", None)
+    return isinstance(msd, dict) and EPD_SEG_OWNER_KEY in msd
+
+
+def _epd_seg_dtype(name: str) -> torch.dtype:
+    dtype = getattr(torch, str(name).rsplit(".", 1)[-1], None)
+    if not isinstance(dtype, torch.dtype):
+        raise ValueError(f"Invalid EPD segment dtype {name!r}")
+    return dtype
+
+
+def _get_segmented_precomputed_embedding(
+    items: List[MultimodalDataItem],
+    items_size: List[int],
+    prefix_length: List[int],
+    extend_length: List[int],
+    *,
+    tp_group_override=None,
+    device_override: Optional[torch.device] = None,
+) -> Optional[torch.Tensor]:
+    """Rebuild the extend-range embedding rows of a segmented EPD batch."""
+    seg_item = next((it for it in items if is_epd_segmented_item(it)), None)
+    if seg_item is None:
+        return None
+
+    if tp_group_override is not None:
+        group = tp_group_override
+    else:
+        from sglang.srt.layers.dp_attention import get_dp_tp_group
+
+        group = get_dp_tp_group()
+    my_rank = group.rank_in_group
+    world = group.world_size
+    hidden = int(seg_item.model_specific_data[EPD_SEG_HIDDEN_KEY])
+    dtype = _epd_seg_dtype(seg_item.model_specific_data[EPD_SEG_DTYPE_KEY])
+    device = (
+        device_override
+        if device_override is not None
+        else torch.device("cuda", torch.cuda.current_device())
+    )
+
+    pieces = []
+    rows_per_rank = [0] * world
+    max_iterations = min(len(items_size) - 1, len(prefix_length))
+    for i in range(max_iterations):
+        if items_size[i] == items_size[i + 1]:
+            continue
+        ext_lo = prefix_length[i]
+        ext_hi = ext_lo + (extend_length[i] if i < len(extend_length) else 0) - 1
+        for item in items[items_size[i] : items_size[i + 1]]:
+            owner = (
+                int(item.model_specific_data[EPD_SEG_OWNER_KEY])
+                if is_epd_segmented_item(item)
+                else None
+            )
+            base = 0
+            for start, end in item.offsets:
+                lo, hi = max(start, ext_lo), min(end, ext_hi)
+                if lo <= hi:
+                    if owner is not None and item.model_specific_data.get(
+                        EPD_SEG_RELEASED_KEY
+                    ):
+                        raise RuntimeError(
+                            "EPD segmented item embeddings were already released; cannot re-prefill"
+                        )
+                    if owner is None and item.precomputed_embeddings is None:
+                        raise NotImplementedError(
+                            "EPD segmented batch mixed with non-precomputed MM items."
+                        )
+                    n = hi - lo + 1
+                    row_lo = base + lo - start
+                    pos = None
+                    if owner is not None:
+                        pos = rows_per_rank[owner]
+                        rows_per_rank[owner] += n
+                    pieces.append((item, row_lo, row_lo + n, owner, pos))
+                base += end - start + 1
+
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
+
+    max_rows = max(rows_per_rank)
+    non_zero_owners = [r for r, cnt in enumerate(rows_per_rank) if cnt > 0]
+    use_sole_broadcast = (
+        world > 1 and len(non_zero_owners) == 1 and isinstance(group, GroupCoordinator)
+    )
+    gathered = None
+    if max_rows > 0:
+        local = torch.empty((max_rows, hidden), dtype=dtype, device=device)
+        for item, row_lo, row_hi, owner, pos in pieces:
+            if owner != my_rank:
+                continue
+            cache_ref = item.model_specific_data.get(EPD_SEG_CACHE_REF_KEY)
+            if cache_ref is not None:
+                cache_ref.copy_rows_to_gpu(row_lo, row_hi, local, pos)
+            else:
+                src = item.precomputed_embeddings
+                if src is None:
+                    raise RuntimeError(
+                        "EPD segment owner rank is missing its cached embedding"
+                    )
+                src = src.reshape(-1, src.shape[-1])
+                local[pos : pos + row_hi - row_lo].copy_(
+                    src[row_lo:row_hi], non_blocking=True
+                )
+
+        if use_sole_broadcast:
+            gathered = group.broadcast(local, src=non_zero_owners[0])
+        elif world > 1:
+            gathered = group.all_gather(local, dim=0)
+        else:
+            gathered = local
+
+    out = []
+    for item, row_lo, row_hi, owner, pos in pieces:
+        if owner is None:
+            src = item.precomputed_embeddings
+            src = src.reshape(-1, src.shape[-1])
+            out.append(src[row_lo:row_hi].to(device, non_blocking=True))
+        else:
+            base = pos if use_sole_broadcast else owner * max_rows + pos
+            out.append(gathered[base : base + row_hi - row_lo])
+    if not out:
+        return torch.empty((0, hidden), dtype=dtype, device=device)
+    return torch.cat(out) if len(out) > 1 else out[0]
+
+
 # A modality's embedding function. May return the combined [tokens, hidden]
 # tensor, an EVSEmbeddingResult, or one tensor per input item. The per-item
 # form lets encoders that naturally produce per-item outputs (e.g. a wav
@@ -712,12 +849,15 @@ def _get_chunked_prefill_embedding(
 def _get_multimodal_mask(
     input_ids: torch.Tensor, placeholder_tensor: torch.Tensor
 ) -> torch.Tensor:
+    if input_ids.numel() == 0 or placeholder_tensor.numel() == 0:
+        return torch.zeros(
+            (*input_ids.shape, 1), dtype=torch.bool, device=input_ids.device
+        )
     # placeholder_tensor arrives sorted from embed_mm_inputs. torch.isin
     # brute-forces only while P < 10 * N**0.145 (P placeholders, N ids); past
     # that it sorts with unique(), whose count syncs the host. The sorted
     # lookup never syncs.
-    assert placeholder_tensor.numel() > 0
-    placeholders = placeholder_tensor.to(input_ids.dtype)
+    placeholders = placeholder_tensor.to(device=input_ids.device, dtype=input_ids.dtype)
     idx = torch.searchsorted(placeholders, input_ids)
     idx.clamp_(max=placeholders.numel() - 1)
     return (placeholders[idx] == input_ids).unsqueeze(-1)
@@ -810,9 +950,13 @@ def get_embedding_and_mask(
     )
 
     # 1. Get embedding
-    embedding = _get_precomputed_embedding(
-        embedding_items, items_size, prefix_length, extend_length, items_offset_list
+    embedding = _get_segmented_precomputed_embedding(
+        embedding_items, items_size, prefix_length, extend_length
     )
+    if embedding is None:
+        embedding = _get_precomputed_embedding(
+            embedding_items, items_size, prefix_length, extend_length, items_offset_list
+        )
     if embedding is None:
         embedding, input_ids = _get_chunked_prefill_embedding(
             data_embedding_func,
