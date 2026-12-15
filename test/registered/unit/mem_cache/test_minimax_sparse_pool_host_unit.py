@@ -482,9 +482,9 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
         self._run_device_to_host_copy(io_backend="direct", layout="page_first_direct")
 
     @staticmethod
-    def _make_hisparse_mha_device_pool(page_size=1):
+    def _make_hisparse_mha_device_pool(page_size=1, size=512):
         return HiSparseMHAMainPool(
-            size=512,
+            size=size,
             page_size=page_size,
             dtype=torch.bfloat16,
             head_num=1,
@@ -496,8 +496,8 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
             end_layer=7,
         )
 
-    def _make_hisparse_mha_pools(self, page_size=1):
-        device_pool = self._make_hisparse_mha_device_pool(page_size)
+    def _make_hisparse_mha_pools(self, page_size=1, size=512):
+        device_pool = self._make_hisparse_mha_device_pool(page_size, size)
         host_pool = HiSparseMHATokenToKVPoolHost(
             buffer_info=device_pool.get_device_pool_infos()[0].buffer_info,
             host_to_device_ratio=2.0,
@@ -528,9 +528,11 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
 
     def test_hisparse_mha_all_layer_backup_scattered_and_nonzero_start_layer(self):
         """Check both copied and untouched slots with nonzero start_layer."""
-        for page_size, n_tokens in ((1, 8), (64, 64)):
+        for page_size, n_tokens in ((1, 8), (64, 64), (1, 8192)):
             with self.subTest(page_size=page_size, n_tokens=n_tokens):
-                device_pool, host_pool = self._make_hisparse_mha_pools(page_size)
+                device_pool, host_pool = self._make_hisparse_mha_pools(
+                    page_size, size=max(512, 2 * n_tokens)
+                )
                 for key, value in self._hisparse_mha_layers(device_pool):
                     key.normal_()
                     value.normal_()
@@ -559,6 +561,12 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
                     )
                 batched.assert_called_once()
                 per_layer.assert_not_called()
+                _, _, dst, src, _ = batched.call_args.args
+                if n_tokens == 8192 and is_cuda():
+                    self.assertTrue(torch.equal(dst, host_idx.sort().values))
+                else:
+                    self.assertIs(dst, host_idx)
+                    self.assertIs(src, dev_idx)
                 self._assert_hisparse_backup(device_pool, host_pool, dev_idx, host_idx)
                 unselected = torch.ones(host_pool.size, dtype=torch.bool)
                 unselected[host_idx.cpu()] = False
