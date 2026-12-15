@@ -1,14 +1,15 @@
-// Single-export interactive directory for /cookbook/browse/by-modality and
-// /cookbook/browse/by-use-case. Mintlify isolates each snippet export at
-// hydration and forbids cross-snippet imports, so helpers live inside this
-// component and cookbookModelIndex arrives via the `index` prop.
+// Shared by the cookbook browse pages and section overviews.
+// Mintlify isolates exports at hydration, so helpers live here and the
+// generated cookbookModelIndex arrives via the `index` prop.
 
-export const ModelDirectory = ({ index, mode = "modalities" }) => {
-  const models = (index && index.models) || [];
+export const ModelDirectory = ({ index, mode = "modalities", section }) => {
+  const allModels = index?.models || [];
+  const models = section ? allModels.filter((m) => m.section === section) : allModels;
   const vocab = (index && index.vocabulary) || {};
   const modLabels = vocab.modalities || {};
   const useCaseLabels = vocab.use_cases || {};
   const isUseCases = mode === "use-cases";
+  const tagPage = section ? "" : "/cookbook/browse/by-modality";
 
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
   const textPreviewLimit = 24;
@@ -16,7 +17,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   const modKeys = [
     ...modOrderBase.filter((k) => hasOwn(modLabels, k)),
     ...Object.keys(modLabels).filter((k) => !modOrderBase.includes(k)),
-  ];
+  ].filter((k) => !section || models.some((m) => m.modalities.includes(k)));
   const useCaseKeys = Object.keys(useCaseLabels);
 
   const [hash, setHash] = useState("");
@@ -39,7 +40,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       if (hasOwn(useCaseLabels, slug)) return { selected: slug, roleModality: null };
       return { selected: null, roleModality: null };
     }
-    if (hasOwn(modLabels, slug)) return { selected: slug, roleModality: null };
+    if (modKeys.includes(slug)) return { selected: slug, roleModality: null };
     return { selected: null, roleModality: null };
   };
 
@@ -113,7 +114,14 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   // Card tags link to all matches. A fragment-only or same-URL navigation
   // can leave the current component mounted with the old search still active.
   const onTagClick = (event) => {
-    if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) clearSearch();
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    clearSearch();
+    if (section) {
+      event.preventDefault();
+      const { hash, searchParams } = new URL(event.currentTarget.href);
+      const id = searchParams.get("tag");
+      navigate(hash, hash ? [] : tags.filter((tag) => tag.id === id));
+    }
   };
 
   const hasTag = (m, tag) => (m[tag.field] || []).includes(tag.id);
@@ -249,13 +257,13 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
                 </a>
                 <div className="sgc-model-card-tags">
                   {m.modalities.map((id) => (
-                    <a key={id} className="sgc-model-tag" href={`/cookbook/browse/by-modality#${id}`} onClick={onTagClick}
+                    <a key={id} className="sgc-model-tag" href={`${tagPage}#${id}`} onClick={onTagClick}
                       data-current={id === highlightTag ? "true" : undefined}>
                       {modLabels[id]}
                     </a>
                   ))}
                   {[...(m.capabilities || []), ...m.use_cases.filter((id) => vocab.tasks?.includes(id))].map((id) => (
-                    <a key={id} className="sgc-model-tag" href={`/cookbook/browse/by-modality?tag=${id}`} onClick={onTagClick}
+                    <a key={id} className="sgc-model-tag" href={`${tagPage}?tag=${id}`} onClick={onTagClick}
                       data-current={filters.some((f) => f.id === id) ? "true" : undefined}>
                       {capabilities[id]?.[0] || useCaseLabels[id]}
                     </a>
