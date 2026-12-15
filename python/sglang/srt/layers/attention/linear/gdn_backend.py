@@ -1420,11 +1420,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
         launch compiles twice. Only a ragged prefill uses the table, and the first
         one may arrive long after startup, where its compile stalls the whole
         forward on every rank. Launching both here, from the first eager prefill
-        (the startup warmup or a prefill CUDA-graph capture break), moves both
-        compiles to startup. The launches take the real call's strides and dtypes
-        so they compile the same specializations, and write only scratch state rows.
+        (a warmup forward before a prefill CUDA graph is captured, or else the
+        server warmup request), moves both compiles to startup. The real mixed_qkv
+        strides are known only here, so this is not done in
+        prewarm_gdn_prefill_kernels. The launches take the real call's strides and
+        dtypes so they compile the same specializations, and write only scratch.
         """
         device = mixed_qkv.device
+        # One scratch state row for every sequence: num_cache_lines is not
+        # specialized, and a pool slot's stride can span every layer's state.
+        scratch_states = torch.empty_strided(
+            (1, *conv_states.shape[1:]),
+            conv_states.stride(),
+            dtype=conv_states.dtype,
+            device=device,
+        ).zero_()
         # Totals 16 and 15: one 12- or 11-token sequence beside four one-token rows.
         for long_tokens in (12, 11):
             seq_lens = [long_tokens, 1, 1, 1, 1]
@@ -1433,12 +1443,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 (token_count, mixed_qkv.shape[1]),
                 mixed_qkv.stride(),
                 dtype=mixed_qkv.dtype,
-                device=device,
-            ).zero_()
-            scratch_states = torch.empty_strided(
-                (len(seq_lens), *conv_states.shape[1:]),
-                conv_states.stride(),
-                dtype=conv_states.dtype,
                 device=device,
             ).zero_()
             block_counts = [
@@ -1471,7 +1475,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 has_initial_state=torch.zeros(
                     len(seq_lens), dtype=torch.bool, device=device
                 ),
-                cache_indices=torch.arange(
+                cache_indices=torch.zeros(
                     len(seq_lens), dtype=cache_indices.dtype, device=device
                 ),
                 query_start_loc=query_start_loc,
@@ -1502,7 +1506,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ):
             self.conv_block_table_compiled = True
             self.compile_conv_block_table(
-                conv_fn, layer, mixed_qkv, conv_states, cache_indices
+                conv_fn=conv_fn,
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                conv_states=conv_states,
+                cache_indices=cache_indices,
             )
         else:
             pass

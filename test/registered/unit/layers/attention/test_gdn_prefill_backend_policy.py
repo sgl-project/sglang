@@ -85,6 +85,21 @@ def make_runner(
     )
 
 
+def make_prefill_conv_backend(
+    query_start_loc, *, mis_metadata=None, conv_block_table=None
+):
+    """A GDN backend holding just what the prefill conv paths read."""
+    backend = object.__new__(GDNAttnBackend)
+    backend.device = "cpu"
+    backend.mis_metadata = mis_metadata
+    backend.forward_metadata = ForwardMetadata(
+        query_start_loc=query_start_loc,
+        mamba_cache_indices=torch.arange(len(query_start_loc) - 1),
+        conv_block_table=conv_block_table,
+    )
+    return backend
+
+
 def configured_backends():
     """The published flags' kernels, without a model's auto-default."""
     return select_linear_attn_backends(
@@ -96,16 +111,10 @@ def configured_backends():
 
 class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
     def test_prefill_conv_table_covers_only_nonempty_chunks(self):
-        backend = object.__new__(GDNAttnBackend)
-        backend.device = "cpu"
-        backend.mis_metadata = None
         # Nine blocks for the long request, one for each short one.
         long_len = 8 * gdn_backend.CAUSAL_CONV1D_FWD_BLOCK_M + 1
         seq_lens = [long_len, 1, 0, 1, 1, 1, 1, 1]
-        backend.forward_metadata = ForwardMetadata(
-            query_start_loc=torch.tensor([0] + seq_lens).cumsum(0),
-            mamba_cache_indices=torch.arange(8),
-        )
+        backend = make_prefill_conv_backend(torch.tensor([0] + seq_lens).cumsum(0))
         batch = SimpleNamespace(
             forward_mode=ForwardMode.MIXED,
             tbo_parent_token_range=None,
@@ -138,12 +147,9 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         )
         for name, batch_fields, options in cases:
             with self.subTest(name=name):
-                backend = object.__new__(GDNAttnBackend)
-                backend.device = "cpu"
-                backend.mis_metadata = options.get("mis_metadata")
-                backend.forward_metadata = ForwardMetadata(
-                    query_start_loc=torch.tensor([0, 17, 18]),
-                    mamba_cache_indices=torch.arange(2),
+                backend = make_prefill_conv_backend(
+                    torch.tensor([0, 17, 18]),
+                    mis_metadata=options.get("mis_metadata"),
                     conv_block_table=sentinel.previous_batch,
                 )
                 fields = dict(
@@ -159,12 +165,8 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                 self.assertIsNone(backend.forward_metadata.conv_block_table)
 
     def test_first_prefill_conv_compiles_both_block_table_specializations(self):
-        backend = object.__new__(GDNAttnBackend)
-        backend.device = "cpu"
-        backend.mis_metadata = None
-        backend.forward_metadata = ForwardMetadata(
-            query_start_loc=torch.tensor([0, 17, 18], dtype=torch.int32),
-            mamba_cache_indices=torch.arange(2),
+        backend = make_prefill_conv_backend(
+            torch.tensor([0, 17, 18], dtype=torch.int32)
         )
         layer = SimpleNamespace(
             conv_weights=torch.zeros(8, 4), bias=None, activation="silu"
@@ -173,8 +175,10 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             extend_prefix_lens=torch.zeros(2, dtype=torch.int32),
             extend_seq_lens_cpu=[17, 1],
         )
-        mixed_qkv = torch.zeros(18, 8)
-        conv_states = torch.zeros(4, 8, 3)
+        # Real inputs are views: mixed_qkv is a column slice of the projection, and
+        # a pool slot can hold every layer's state.
+        mixed_qkv = torch.zeros(18, 12)[:, :8]
+        conv_states = torch.zeros(4, 2, 8, 3)[:, 0]
         cache_indices = torch.arange(2, dtype=torch.int32)
         conv = MagicMock(side_effect=lambda x, *args, **kwargs: x)
         # The first prefill runs inside a CUDA-graph capture, so the compile waits
@@ -183,6 +187,7 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         with (
             patch.object(gdn_backend, "is_cuda", return_value=True),
             patch.object(gdn_backend, "causal_conv1d_fn", conv),
+            patch.object(gdn_backend, "causal_conv1d_fn_triton", conv),
             patch.object(torch.cuda, "is_current_stream_capturing", capturing),
         ):
             for _ in range(3):
@@ -202,9 +207,14 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             self.assertEqual(call.kwargs["query_start_loc"].dtype, torch.int32)
             self.assertEqual(call.kwargs["cache_indices"].dtype, cache_indices.dtype)
             self.assertEqual(call.kwargs["has_initial_state"].dtype, torch.bool)
-            # The launches write scratch rows, never the live state pool.
-            self.assertIsNot(call.kwargs["conv_states"], conv_states)
-            self.assertEqual(call.kwargs["conv_states"].stride(), conv_states.stride())
+            # The launches write scratch, never the live state pool, and stay
+            # inside the scratch rows.
+            scratch_states = call.kwargs["conv_states"]
+            self.assertIsNot(scratch_states, conv_states)
+            self.assertEqual(scratch_states.stride(), conv_states.stride())
+            self.assertLess(
+                int(call.kwargs["cache_indices"].max()), scratch_states.shape[0]
+            )
 
     @staticmethod
     def make_target_verify_routing_backend():
