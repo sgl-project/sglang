@@ -48,6 +48,10 @@ pub struct BucketSpec {
     pub min_input_tokens: Option<u64>,
     pub max_input_tokens: Option<u64>,
     pub max_context_tokens: Option<u64>,
+    /// Admit only requests whose input left uncached on this bucket's first-stage engines
+    /// (after the deepest prefix one of them holds) is at most this. Combines with the input
+    /// limits; the first-stage group must use the cache_aware policy.
+    pub max_uncached_tokens: Option<u64>,
     pub ttft_ms: Option<u64>,
     pub tokens_per_second: Option<f64>,
     pub plain: Option<GroupSpec>,
@@ -251,6 +255,16 @@ pub fn build_resolver(
             max: spec.max_input_tokens,
         };
         bucket.max_context_tokens = spec.max_context_tokens;
+        ensure!(
+            spec.max_uncached_tokens != Some(0),
+            "bucket {id:?} max_uncached_tokens must be positive"
+        );
+        ensure!(
+            spec.max_uncached_tokens.is_none()
+                || bucket.first_stage().0.policy.cache_source().is_some(),
+            "bucket {id:?} max_uncached_tokens needs a cache_aware first-stage (plain or prefill) policy"
+        );
+        bucket.max_uncached_tokens = spec.max_uncached_tokens;
         bucket.ttft_ms = spec.ttft_ms;
         bucket.tokens_per_second = spec.tokens_per_second;
         buckets.push(bucket);

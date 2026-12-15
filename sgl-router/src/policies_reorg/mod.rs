@@ -112,6 +112,12 @@ pub trait Policy: Send + Sync + Debug {
         false
     }
 
+    /// The prefix source this policy reads, so a caller can share its lookup
+    /// through the request's [`cache_aware::PrefixMemo`].
+    fn cache_source(&self) -> Option<&Arc<cache_aware::CacheSource>> {
+        None
+    }
+
     /// Runs on a miss, rejected affinity, or a balanced-mode comparison.
     fn fallback(&self) -> Option<&dyn Policy> {
         None

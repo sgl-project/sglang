@@ -117,7 +117,7 @@ Settings fall into these categories:
 | **Policy** | How the router scores engines within a group | `--policy` | `policy` |
 | **Affinity** | When the preferred engine (prefix owner or session binding) wins over a normal engine | `--affinity-*`, `--cache-affinity-*`, `--session-id-header` | `affinity` |
 | **Admission** | Limits that make an engine reject a request | `--max-*` | `admission` |
-| **Buckets** | Which buckets a request fits and the order they are tried | `--bucket-config` | `max_input_tokens`, `max_context_tokens`, `rank`, ... |
+| **Buckets** | Which buckets a request fits and the order they are tried | `--bucket-config` | `max_input_tokens`, `max_context_tokens`, `max_uncached_tokens`, `rank`, ... |
 
 How policies apply to each group:
 
@@ -235,3 +235,57 @@ sgl-router --model-id qwen3 \
     are waiting.
   - `short` decode engines reject requests at 90% KV usage.
   - `long` engines set no limits.
+
+### Example D: a bucket for turns whose history is already cached
+
+In multi-turn traffic most turns are long, but almost all of each turn is
+history that one engine already holds. `max_uncached_tokens` lets a bucket
+take such turns by the input its engines would still have to prefill, instead
+of by the whole input length. With `--policy cache_aware` (so that both
+prefill groups below use it):
+
+```json
+{
+  "buckets": [
+    {
+      "id": "warm",
+      "max_uncached_tokens": 4096,
+      "max_context_tokens": 131072,
+      "prefill": {"worker_services": ["inference/prefill-warm"]},
+      "decode": {"worker_services": ["inference/decode-warm"]}
+    },
+    {
+      "id": "long",
+      "rank": 1,
+      "max_context_tokens": 131072,
+      "prefill": {"worker_services": ["inference/prefill-long"]},
+      "decode": {"worker_services": ["inference/decode-long"]}
+    }
+  ]
+}
+```
+
+- **Buckets:**
+  - When the router tries `warm`, it first counts the input its prefill
+    engines would still have to prefill: the request's prompts minus the
+    deepest prefix that one of them holds. Only prefills the pick may choose
+    count (not excluded, with a decode in their version group). Above 4k,
+    `warm` is skipped, so a cold first turn of the same length goes to
+    `long`.
+  - The bound selects the bucket, not the engine: the prefill group's policy
+    still makes the pick, and it may choose an engine that holds less, for
+    example when the holder fails admission or is below the affinity
+    thresholds.
+  - The input limits and `max_context_tokens` still see the whole request,
+    because a cached prefix still occupies the sequence. This keeps the decode
+    group, which follows the bucket, within its capacity.
+  - Buckets are still ordered by length capacity, then `rank`. Give the warm
+    bucket a capacity no larger than its fallback (here both set
+    `max_context_tokens: 131072` and `warm` has the lower rank); a warm bucket
+    without length limits sorts after `long` and never receives a request.
+- **Policy:** the bucket's first stage (the plain group, or the prefill group
+  of a P/D bucket) must use `cache_aware`; the field is rejected at startup
+  otherwise. The prefix lookup runs only when the bucket is tried and is
+  shared with that group's pick, so the index is queried once. Without a
+  usable signal (no tokens, or the index is unavailable) the whole input
+  counts as uncached.
