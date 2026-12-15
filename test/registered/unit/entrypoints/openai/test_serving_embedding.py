@@ -275,6 +275,46 @@ class ServingEmbeddingTestCase(unittest.TestCase):
         self.assertEqual(adapted[0].embed_overrides[0].tolist(), [1.0, 0.0])
         self.assertIsNone(adapted[1].embed_overrides)
 
+    def _batch_override_rows(self, prompt, overrides):
+        request = EmbeddingRequest(
+            model="test-model",
+            input=prompt,
+            embed_override_token_id=1,
+            embed_overrides=overrides,
+        )
+        adapted, _ = self.serving_embedding._convert_to_internal_request(request)
+        adapted.normalize_batch_and_arguments()
+        self.assertFalse(adapted.is_single)
+        rows = []
+        for i in range(adapted.batch_size):
+            row = adapted[i].embed_overrides
+            for vector in row or []:
+                self.assertIsInstance(vector, torch.Tensor)
+                self.assertEqual(vector.ndim, 1)
+            rows.append(None if row is None else [v.tolist() for v in row])
+        return rows
+
+    def test_one_item_embedding_batch_empty_override_row_means_no_overrides(self):
+        """A one-item batch's empty row [[]] carries zero overrides, not one empty vector."""
+        for prompt in ([[5, 6]], ["no placeholder"]):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self._batch_override_rows(prompt, [[]]), [None])
+
+    def test_embedding_batch_empty_later_row_means_no_overrides(self):
+        """An empty row after a non-empty one gives that input no overrides."""
+        rows = self._batch_override_rows([[1], [6]], [[[1.0, 0.0]], []])
+        self.assertEqual(rows, [[[1.0, 0.0]], None])
+
+    def test_embedding_batch_empty_first_row_keeps_one_row_per_input(self):
+        """An empty first row must not make the batch's rows read as one input's vectors."""
+        for overrides, expected in (
+            ([[], [[1.0, 0.0]]], [None, [[1.0, 0.0]]]),
+            ([[], []], [None, None]),
+        ):
+            with self.subTest(overrides=overrides):
+                rows = self._batch_override_rows([[6], [1]], overrides)
+                self.assertEqual(rows, expected)
+
     def test_convert_multimodal_request(self):
         """Test converting multimodal request to internal format."""
         adapted_request, processed_request = (
