@@ -487,7 +487,7 @@ def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists(prefill
         scheduler.running_batch = MagicMock(is_empty=MagicMock(return_value=True))
         scheduler.last_batch = None
         scheduler.enable_overlap = False
-        scheduler.result_queue = []
+        scheduler.inflight_steps = []
         scheduler._pp_microbatches_drained = MagicMock(return_value=True)
         scheduler.request_receiver = MagicMock(
             has_pending=MagicMock(return_value=False)
