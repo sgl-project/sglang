@@ -16,6 +16,7 @@ import numpy as np
 from PIL import Image
 
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
+from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
@@ -32,6 +33,10 @@ from sglang.srt.multimodal.media_budget import (
     check_decoded_bytes,
     ensure_media_budget,
 )
+
+
+class ActionDeadlineExpiredError(RuntimeError):
+    """The scheduler dropped the request because its deadline passed."""
 
 
 def pack_numpy_payload(obj):
@@ -458,9 +463,16 @@ def _build_action_model_sampling_params(
         "allow_dynamic_batching": runtime.get("allow_dynamic_batching"),
         "enable_prefix_cache": _runtime_bool(prefix_cache, True),
         "enable_cuda_graph": _runtime_bool(cuda_graph, True),
+        "deadline_ms": runtime.get("deadline_ms"),
     }
     # Optional per-request overrides; absent keys keep the model defaults.
-    for name in ("seed", "guidance_scale", "guidance_scale_action", "rtc_guidance"):
+    for name in (
+        "seed",
+        "guidance_scale",
+        "guidance_scale_action",
+        "rtc_guidance",
+        "quality",
+    ):
         value = parameters.get(name, observation.get(name))
         if value is not None:
             sampling_kwargs[name] = value
@@ -479,11 +491,22 @@ def _build_action_model_sampling_params(
     return sp
 
 
+def _check_deadline_supported(payload: dict[str, Any], server_args: ServerArgs) -> None:
+    if (payload.get("runtime") or {}).get("deadline_ms") is None:
+        return
+    config = server_args.pipeline_config
+    if not (isinstance(config, Pi05PipelineConfig) and config.enable_segmented_actions):
+        raise ValueError(
+            "runtime.deadline_ms requires a Pi0.5 server with segmented actions enabled"
+        )
+
+
 def build_action_sampling_params(
     payload: dict[str, Any],
     server_args: ServerArgs,
 ) -> SamplingParams | ActionSamplingParams:
     sampling_params_cls = _resolve_action_sampling_params_cls(server_args)
+    _check_deadline_supported(payload, server_args)
     if issubclass(sampling_params_cls, ActionSamplingParams):
         return _build_action_model_sampling_params(
             payload,
@@ -514,6 +537,8 @@ async def infer_action(
     sp = build_action_sampling_params(payload, server_args)
     req = prepare_request(server_args, sp)
     response = await async_scheduler_client.forward(req)
+    if response.deadline_expired:
+        raise ActionDeadlineExpiredError(response.error)
     if getattr(response, "error", None):
         raise RuntimeError(response.error)
     if response.output is None:
