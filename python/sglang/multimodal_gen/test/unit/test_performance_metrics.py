@@ -917,7 +917,7 @@ def test_stage_call_records_warmup_steps_and_iterations(
     is_warmup, suppressed, explicit_iterations, monkeypatch
 ):
     req = Req(
-        sampling_params=SamplingParams(num_inference_steps=2),
+        sampling_params=SamplingParams(num_inference_steps=2, perf_dump_path="metrics"),
         is_warmup=is_warmup,
         extra={"warmup_target_num_inference_steps": 8},
     )
@@ -953,7 +953,8 @@ def test_stage_call_records_warmup_steps_and_iterations(
         assert metrics.steps_by_stage == {}
         assert metrics.stage_iterations == {}
         return
-    assert metrics.steps_by_stage == {"denoise": [1.0, 1.0]}
+    assert "custom_denoise" in metrics.stages
+    assert metrics.steps_by_stage == {"custom_denoise": [1.0, 1.0]}
     assert metrics.stage_iterations == {
-        "denoise": (3, 12) if explicit_iterations else (2, 8)
+        "custom_denoise": (3, 12) if explicit_iterations else (2, 8)
     }
