@@ -1132,7 +1132,6 @@ class DFlashDraftModel(nn.Module):
     token_shards_context_fc = False
     _embed_cast_dtype: Optional[torch.dtype] = None
     _checkpoint_loaded = False
-    use_hc = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()

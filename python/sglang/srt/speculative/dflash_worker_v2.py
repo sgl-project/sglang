@@ -755,6 +755,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             < self.domino_candidate_pool_size
             < int(self.model_runner.model_config.vocab_size)
         )
+        if get_exec().features.enable_watermark and not (
+            (self.selector is not None and self._selector_sampling_enabled)
+            or self._corrector_sampling_enabled
+            or self._lilicorr_sampling_enabled
+            or is_dflash_sampling_verify_available()
+        ):
+            raise ValueError("DFLASH watermarking requires sampled target verification")
         if self._is_domino:
             if self.domino_candidate_pool_size < 0:
                 raise ValueError(
@@ -3587,7 +3594,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 new_seq_lens=next_draft_input.new_seq_lens,
             )
 
-        if self._megakernel_dflash_runtime is not None:
+        if (
+            self._megakernel_dflash_runtime is not None
+            and not batch.sampling_info.facts.watermark
+        ):
             # The bound runtime runs the whole round, or returns None for the stock one.
             result = self._megakernel_dflash_runtime.decode_round(
                 batch, on_publish=on_publish
@@ -3995,7 +4005,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 1:].copy_(draft_next)
 
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
-            batch, VerifyRows.block(draft_tokens)
+            batch, VerifyRows.block(draft_tokens, positions=positions_2d)
         )
         # Must stay ahead of the target verify launch below.
         host_tree = (
@@ -4019,7 +4029,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         batch.out_cache_loc = verify_out_cache_loc
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.prepare_spec_verify(batch)
-        sampling_info = batch.sampling_info
 
         seq_lens_pre_verify = (
             batch.seq_lens.clone() if self._need_mamba_verify_commit else None
@@ -4158,8 +4167,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
-            sampling_info,
-            next_token_logits=logits_output.next_token_logits,
+            info,
+            next_token_logits=logits,
             draft_input=draft_input,
             draft_token_num=int(self.block_size),
             bs=bs,
