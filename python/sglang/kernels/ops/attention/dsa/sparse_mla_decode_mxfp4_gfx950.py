@@ -75,6 +75,15 @@ def supports_sparse_mla_decode_mxfp4_gfx950(
     )
 
 
+def _num_splits_for(rows: int, heads: int, expected_topk: int) -> int:
+    # Measured on MI355X (H=96, expected_topk=256): S=4 beats FP8's S=8 across
+    # every active key count for 4 <= R <= 16; R >= 32 stays on S=1 to avoid
+    # short-row combine regressions.
+    if heads == 96 and expected_topk == 256 and 4 <= rows <= 16:
+        return 4
+    return num_splits_for(rows, expected_topk)
+
+
 def sparse_mla_decode_mxfp4_gfx950(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
@@ -121,7 +130,7 @@ def sparse_mla_decode_mxfp4_gfx950(
     topk_length = topk_length.contiguous()
     topk = idx.shape[1]
     if num_splits is None:
-        num_splits = num_splits_for(R, min(expected_topk or topk, topk))
+        num_splits = _num_splits_for(R, H, min(expected_topk or topk, topk))
     if not 1 <= num_splits <= 65535:
         raise ValueError(f"num_splits must be in [1, 65535], got {num_splits}")
 

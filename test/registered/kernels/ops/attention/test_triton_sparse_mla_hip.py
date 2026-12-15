@@ -747,20 +747,27 @@ def test_sparse_mla_decode_mxfp4_gfx950_reads_counted_slots(num_splits):
     torch.testing.assert_close(o[0].float(), o_ref, rtol=0, atol=3e-2)
 
     # Non-multiple-of-16 heads (H=24, S=8) and full 8-wave occupancy (H=128, S=1).
-    q_e = torch.randn(
-        3,
-        24 if num_splits == 8 else 128,
-        _DV + _DR,
-        device=_DEVICE,
-        dtype=torch.bfloat16,
-    )
-    qn_e, qr_e = q_e[..., :_DV], q_e[..., _DV:]
-    o_e, lse_e = mla_mxfp4_gfx950.sparse_mla_decode_mxfp4_gfx950(
-        qn_e, qr_e, kv, idx[4:7].unsqueeze(1), sm, lengths[4:7], num_splits=num_splits
-    )
-    o_eref, lse_eref = _decode_reference(qn_e, qr_e, idx_ref[4:7], kd, sm)
-    torch.testing.assert_close(lse_e, lse_eref, rtol=0, atol=1e-3)
-    torch.testing.assert_close(o_e[0].float(), o_eref, rtol=0, atol=3e-2)
+    for h_edge in (1, 24 if num_splits == 8 else 128):
+        q_e = torch.randn(
+            3,
+            h_edge,
+            _DV + _DR,
+            device=_DEVICE,
+            dtype=torch.bfloat16,
+        )
+        qn_e, qr_e = q_e[..., :_DV], q_e[..., _DV:]
+        o_e, lse_e = mla_mxfp4_gfx950.sparse_mla_decode_mxfp4_gfx950(
+            qn_e,
+            qr_e,
+            kv,
+            idx[4:7].unsqueeze(1),
+            sm,
+            lengths[4:7],
+            num_splits=num_splits,
+        )
+        o_eref, lse_eref = _decode_reference(qn_e, qr_e, idx_ref[4:7], kd, sm)
+        torch.testing.assert_close(lse_e, lse_eref, rtol=0, atol=1e-3)
+        torch.testing.assert_close(o_e[0].float(), o_eref, rtol=0, atol=3e-2)
 
     # Empty R, empty topk, and empty KV pool.
     o0, l0 = mla_mxfp4_gfx950.sparse_mla_decode_mxfp4_gfx950(
@@ -811,6 +818,42 @@ def test_sparse_mla_decode_mxfp4_gfx950_graph_replay():
     assert torch.isneginf(lse[~finite]).all() and torch.all(o[0, ~finite] == 0)
     torch.testing.assert_close(lse[finite], lse_ref[finite], rtol=0, atol=1e-3)
     torch.testing.assert_close(o[0].float(), o_ref, rtol=0, atol=3e-2)
+
+    # Auto-scheduled H=96 DCP8 replay (expected_topk=256, physical topk=2048)
+    # with valid-looking slots past each row's length.
+    assert mla_mxfp4_gfx950._num_splits_for(4, 96, 256) == 4
+    assert mla_mxfp4_gfx950._num_splits_for(8, 96, 256) == 4
+    assert mla_mxfp4_gfx950._num_splits_for(32, 96, 256) == 1
+    assert mla_mxfp4_gfx950.num_splits_for(8, 256) == 8
+    q_dcp = torch.randn(8, 96, _DV + _DR, device=_DEVICE, dtype=torch.bfloat16)
+    qn_d, qr_d = q_dcp[..., :_DV], q_dcp[..., _DV:]
+    idx_d = torch.randint(0, n, (8, 2048), dtype=torch.int32, device=_DEVICE)
+    lens_d = torch.tensor(
+        [256, 64, 32, 1, 0, 128, 255, 257], dtype=torch.int32, device=_DEVICE
+    )
+    mla_mxfp4_gfx950.sparse_mla_decode_mxfp4_gfx950(
+        qn_d, qr_d, kv, idx_d.unsqueeze(1), sm, lens_d, expected_topk=256
+    )
+    graph_d = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_d):
+        o_d, lse_d = mla_mxfp4_gfx950.sparse_mla_decode_mxfp4_gfx950(
+            qn_d, qr_d, kv, idx_d.unsqueeze(1), sm, lens_d, expected_topk=256
+        )
+    lens_d.copy_(
+        torch.tensor(
+            [0, 1, 31, 32, 33, 255, 256, 257], dtype=torch.int32, device=_DEVICE
+        )
+    )
+    graph_d.replay()
+    idx_dref = idx_d.masked_fill(
+        torch.arange(2048, device=_DEVICE) >= lens_d[:, None], -1
+    )
+    o_dref, lse_dref = _decode_reference(qn_d, qr_d, idx_dref, kd, sm)
+    finite_d = torch.isfinite(lse_dref)
+    assert torch.equal(torch.isfinite(lse_d), finite_d)
+    assert torch.isneginf(lse_d[~finite_d]).all() and torch.all(o_d[0, ~finite_d] == 0)
+    torch.testing.assert_close(lse_d[finite_d], lse_dref[finite_d], rtol=0, atol=1e-3)
+    torch.testing.assert_close(o_d[0].float(), o_dref, rtol=0, atol=3e-2)
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
@@ -936,12 +979,13 @@ def test_sparse_mla_prefill_mxfp4_gfx950(stride):
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 only")
 @pytest.mark.parametrize("splits", [None, 8])
 def test_sparse_mla_mxfp4_gfx950_reads_rows_past_2gib(splits):
-    """Padded rows at byte offsets beyond 2 GiB match the same rows in a small pool."""
+    """Padded rows past 2 GiB (single-pass) and 4 GiB (split) match a small pool bitwise."""
     t, h, topk, pool, stride = 24, 12, 129, 512, 416
     small, _ = _mxfp4_rows_case(
         7, _DEVICE, row_stride=stride, n=pool, exp_range=(-4, -1)
     )
-    base = ((1 << 31) + stride - 1) // stride
+    min_byte = (1 << 32) if splits is not None else (1 << 31)
+    base = (min_byte + stride - 1) // stride
     big = torch.empty((base + pool, 1, stride), dtype=torch.uint8, device=_DEVICE)[
         ..., :400
     ]
@@ -1042,6 +1086,158 @@ def test_triton_sparse_mla_fwd_mxfp4_hip_dispatch(monkeypatch):
     )
     assert seen == ["triton_splitk"]
     assert torch.all(empty_out == 0) and torch.isneginf(empty_lse).all()
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 only")
+def test_mxfp4_decode_uses_gfx950_forward(monkeypatch):
+    """Ordinary MXFP4 DCP1 decode (H=12, topk=2048, 1..64 rows) routes through
+    triton_sparse_mla_fwd; negative controls and explicit overrides stay on decode."""
+    seen = []
+    _spy(
+        monkeypatch,
+        sparse_mla_prefill_mxfp4_gfx950,
+        "sparse_mla_split_mxfp4_gfx950",
+        "hip_split",
+        seen,
+    )
+    _spy(monkeypatch, tsm, "_triton_sparse_mla_fwd_splitk", "unified_triton", seen)
+
+    pool, topk = 256, 2048
+    kv, keys = _mxfp4_rows_case(17, _DEVICE, row_stride=416, n=pool, exp_range=(-4, -1))
+    sm_scale = (_DV + _DR) ** -0.5
+
+    for t, want in ((8, "unified_triton"), (16, "hip_split"), (32, "hip_split")):
+        seen.clear()
+        q = torch.randn(t, 12, _DV + _DR, dtype=torch.bfloat16, device=_DEVICE)
+        idx = torch.randint(pool, (t, topk), dtype=torch.int32, device=_DEVICE)
+        idx[0] = -1
+        idx[1, :-1] = -1
+        idx[2, 1::2] = -1
+        out = triton_sparse_mla_decode.triton_sparse_mla_decode_splitk(
+            q[..., :_DV],
+            q[..., _DV:],
+            kv,
+            idx.unsqueeze(1),
+            sm_scale,
+            kv_format="mxfp4",
+        )
+        assert seen == [want]
+        assert out.shape == (1, t, 12, _DV) and torch.all(out[0, 0] == 0)
+        ref, _ = _keys_reference(q.float(), keys, idx, sm_scale)
+        assert _rel_err(out[0, 1:], ref[1:]) < 4e-3
+
+    # Negative controls: outside row/head/dtype/alignment/override contracts.
+    q16 = torch.randn(16, 12, _DV + _DR, dtype=torch.bfloat16, device=_DEVICE)
+    idx16 = torch.randint(pool, (16, topk), dtype=torch.int32, device=_DEVICE)
+    q_mis = torch.randn(16, 12, _DV + _DR + 2, dtype=torch.bfloat16, device=_DEVICE)
+    kv_402, _ = _mxfp4_rows_case(
+        18, _DEVICE, row_stride=402, n=pool, exp_range=(-4, -1)
+    )
+    q65 = torch.randn(65, 12, _DV + _DR, dtype=torch.bfloat16, device=_DEVICE)
+    idx65 = torch.randint(pool, (65, topk), dtype=torch.int32, device=_DEVICE)
+    q24 = torch.randn(16, 24, _DV + _DR, dtype=torch.bfloat16, device=_DEVICE)
+    lens16 = torch.full((16,), 256, dtype=torch.int32, device=_DEVICE)
+    for kwargs in (
+        dict(
+            q_nope=q65[..., :_DV],
+            q_rope=q65[..., _DV:],
+            kv=kv,
+            indices=idx65.unsqueeze(1),
+        ),
+        dict(
+            q_nope=q24[..., :_DV],
+            q_rope=q24[..., _DV:],
+            kv=kv,
+            indices=idx16.unsqueeze(1),
+        ),
+        dict(
+            q_nope=q_mis[..., 1 : 1 + _DV],
+            q_rope=q_mis[..., 1 + _DV : 1 + _DV + _DR],
+            kv=kv,
+            indices=idx16.unsqueeze(1),
+        ),
+        dict(
+            q_nope=q16[..., :_DV],
+            q_rope=q16[..., _DV:],
+            kv=kv_402,
+            indices=idx16.unsqueeze(1),
+        ),
+        dict(
+            q_nope=q16[..., :_DV],
+            q_rope=q16[..., _DV:],
+            kv=kv,
+            indices=idx16.unsqueeze(1),
+            kv_splits=4,
+        ),
+        dict(
+            q_nope=q16[..., :_DV],
+            q_rope=q16[..., _DV:],
+            kv=kv,
+            indices=idx16.unsqueeze(1),
+            lengths=lens16,
+        ),
+        dict(
+            q_nope=q16[..., :_DV],
+            q_rope=q16[..., _DV:],
+            kv=kv,
+            indices=idx16.unsqueeze(1),
+            return_lse=True,
+        ),
+        dict(
+            q_nope=q16[..., :_DV],
+            q_rope=q16[..., _DV:],
+            kv=kv,
+            indices=idx16.to(torch.int64).unsqueeze(1),
+        ),
+    ):
+        seen.clear()
+        triton_sparse_mla_decode.triton_sparse_mla_decode_splitk(
+            sm_scale=sm_scale, kv_format="mxfp4", **kwargs
+        )
+        assert seen == []
+
+    # HIP-graph capture + in-place mutation replay on both T=1 (unified Triton) and T=16 (HIP).
+    for t, want in ((1, "unified_triton"), (16, "hip_split")):
+        q = torch.randn(t, 12, _DV + _DR, dtype=torch.bfloat16, device=_DEVICE)
+        idx = torch.randint(pool, (t, topk), dtype=torch.int32, device=_DEVICE)
+        seen.clear()
+        triton_sparse_mla_decode.triton_sparse_mla_decode_splitk(
+            q[..., :_DV],
+            q[..., _DV:],
+            kv,
+            idx.unsqueeze(1),
+            sm_scale,
+            kv_format="mxfp4",
+        )
+        assert seen == [want]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_out = triton_sparse_mla_decode.triton_sparse_mla_decode_splitk(
+                q[..., :_DV],
+                q[..., _DV:],
+                kv,
+                idx.unsqueeze(1),
+                sm_scale,
+                kv_format="mxfp4",
+            )
+        idx.fill_(-1)
+        graph.replay()
+        assert torch.all(g_out == 0)
+        q.copy_(torch.randn_like(q))
+        idx.copy_(torch.randint(pool, (t, topk), dtype=torch.int32, device=_DEVICE))
+        idx[0, ::2] = -1
+        graph.replay()
+        eager_out = triton_sparse_mla_decode.triton_sparse_mla_decode_splitk(
+            q[..., :_DV],
+            q[..., _DV:],
+            kv,
+            idx.unsqueeze(1),
+            sm_scale,
+            kv_format="mxfp4",
+        )
+        assert torch.equal(g_out, eager_out)
+        ref, _ = _keys_reference(q.float(), keys, idx, sm_scale)
+        assert _rel_err(g_out[0], ref) < 4e-3
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 only")
