@@ -147,6 +147,7 @@ class _AscendKDAExtendKernel:
         query_start_loc: torch.Tensor,
         return_intermediate_states: bool = False,
         prefill_plan=None,
+        track_ssm_h_src: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         chunk_size = 64
@@ -171,6 +172,9 @@ class _AscendKDAExtendKernel:
             .contiguous()
         )
         scale = k.shape[-1] ** -0.5
+        output_h = return_intermediate_states and (
+            track_ssm_h_src is None or track_ssm_h_src.numel() > 0
+        )
         if prefill_plan is not None:
             out, final_state, chunk_states = torch.ops.npu.chunk_kda_fwd_prepared(
                 q,
@@ -181,7 +185,7 @@ class _AscendKDAExtendKernel:
                 initial_state,
                 prefill_plan,
                 scale,
-                return_intermediate_states,
+                output_h,
             )
         else:
             # Single-sequence extend avoids cu_seqlens->cpu() D2H syncs inside chunk_kda_fwd.
@@ -206,7 +210,7 @@ class _AscendKDAExtendKernel:
                 safe_gate=False,
                 use_gate_in_kernel=False,
                 state_v_first=True,
-                output_h=return_intermediate_states,
+                output_h=output_h,
             )
             out, final_state, chunk_states = outputs[0], outputs[1], outputs[10]
         scatter_final_ssm_state(ssm_states, final_state, source_indices)
@@ -429,6 +433,10 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             layer, a, b
         )
         track_ssm = self.forward_metadata.has_mamba_track_mask
+        track_ssm_h_src = self.forward_metadata.track_ssm_h_src if track_ssm else None
+        need_intermediate_states = track_ssm and (
+            track_ssm_h_src is None or track_ssm_h_src.numel() > 0
+        )
 
         core_attn_out = self.kernel_dispatcher.extend(
             q=q,
@@ -444,15 +452,16 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             lower_bound=layer.lower_bound,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             is_spec_decode=forward_batch.forward_mode.is_draft_extend_v2(),
-            return_intermediate_states=track_ssm,
+            return_intermediate_states=need_intermediate_states,
             prefill_plan=getattr(self.forward_metadata, "kda_prefill_plan", None),
-            track_ssm_h_src=(
-                self.forward_metadata.track_ssm_h_src if track_ssm else None
-            ),
+            track_ssm_h_src=track_ssm_h_src,
         )
 
         if track_ssm:
-            core_attn_out, h = core_attn_out
+            if need_intermediate_states:
+                core_attn_out, h = core_attn_out
+            else:
+                h = None
             self._track_mamba_state_extend(
                 forward_batch, h, ssm_states, self.forward_metadata
             )
