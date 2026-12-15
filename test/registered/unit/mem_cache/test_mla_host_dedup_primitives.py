@@ -1,5 +1,5 @@
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
 import torch
@@ -139,9 +139,8 @@ class TestMLAHostDedupPrimitives(unittest.TestCase):
         torch.testing.assert_close(page_indices, torch.tensor([2, 0]))
 
     def test_layer_broadcast_skips_zero_row_elided_buffers(self):
-        broadcaster = MLAHostDedupBroadcaster.__new__(MLAHostDedupBroadcaster)
-        broadcaster.src_global_rank = 0
-        broadcaster.group = object()
+        broadcaster = SimpleNamespace(src_global_rank=0, group=object())
+        bcast_layer = MethodType(MLAHostDedupBroadcaster._bcast_layer, broadcaster)
 
         kv_buffers = [
             torch.arange(24, dtype=torch.float32).reshape(6, 1, 4),
@@ -159,10 +158,8 @@ class TestMLAHostDedupPrimitives(unittest.TestCase):
         for is_src in (True, False):
             broadcaster.is_src = is_src
             with mock.patch.object(torch.distributed, "broadcast") as broadcast:
-                broadcaster._bcast_layer(kv_buffers, kv_staging, target, 4, layer_id=1)
-                broadcaster._bcast_layer(
-                    idx_buffers, idx_staging, page_target, 16, layer_id=0
-                )
+                bcast_layer(kv_buffers, kv_staging, target, 4, layer_id=1)
+                bcast_layer(idx_buffers, idx_staging, page_target, 16, layer_id=0)
             broadcast.assert_not_called()
 
 

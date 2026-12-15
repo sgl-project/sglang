@@ -36,13 +36,12 @@ from sglang.srt.disaggregation.nixl.peer_info import KVArgsRegisterInfo, Transfe
 from sglang.srt.disaggregation.nixl.transport import (
     NixlHandle,
     NixlTransport,
-    Registration,
     StridedRun,
 )
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
 from sglang.srt.disaggregation.transport.base import Result, Status
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
@@ -1677,6 +1676,58 @@ class TestNixlLegacyControlMessages(CustomTestCase):
         self.assertEqual(handled, [AbortNotification(room=7)])
 
 
+def _construct_prefill_nixl_manager(test_case, kv_args, agent):
+    """A prefill NixlKVManager built by its constructor over a fake NIXL agent,
+    with no transfer workers or bootstrap thread."""
+    with (
+        get_context().override_server_args(
+            host="127.0.0.1",
+            disaggregation_bootstrap_port=8998,
+            disaggregation_transfer_backend="nixl",
+            disaggregation_decode_allocation_policy="early",
+            speculative_algorithm=None,
+            enable_kv_cache_sharding=False,
+        ),
+        get_parallel().override(
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+            attn_dcp_size=1,
+            attn_dcp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            dp_size=1,
+            pp_size=1,
+            pp_group=None,
+            dist_init_addr=None,
+            enable_kv_cache_sharding=False,
+            enable_cp_tp_group_sharing=False,
+        ),
+        patch(
+            "sglang.srt.disaggregation.common.conn.get_local_ip_auto",
+            return_value="127.0.0.1",
+        ),
+        patch(
+            "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+            return_value=(1000, MagicMock()),
+        ),
+        patch.object(CommonKVManager, "register_to_bootstrap"),
+        patch.object(
+            NixlKVManager,
+            "init_engine",
+            lambda mgr: setattr(mgr, "transport", NixlTransport(agent=agent)),
+        ),
+        patch.object(NixlKVManager, "_start_bootstrap_thread"),
+        patch("sglang.srt.disaggregation.nixl.conn.run_on_device"),
+    ):
+        mgr = NixlKVManager(
+            kv_args, DisaggregationMode.PREFILL, SimpleNamespace(), is_mla_backend=True
+        )
+    test_case.addCleanup(mgr._zmq_ctx.destroy, linger=0)
+    return mgr
+
+
 class TestNixlElidedSharedKV(CustomTestCase):
     def test_num_kv_slots_skips_elided_zero_entries(self):
         self.assertEqual(num_kv_slots([128, 0, 512], [32, 0, 128]), 4)
@@ -1690,33 +1741,11 @@ class TestNixlElidedSharedKV(CustomTestCase):
         src_mem_kinds=None,
         dst_mem_kinds=None,
     ):
-        mgr = object.__new__(NixlKVManager)
-        mgr.disaggregation_mode = DisaggregationMode.PREFILL
-        mgr.is_mla_backend = True
-        mgr.enable_unified_memory = False
-        mgr.attn_tp_size = 4
-        mgr.pp_size = 1
-        mgr.src_mem_kind = "VRAM"
         n = len(src_item_lens)
         src_mem_kinds = src_mem_kinds or ["VRAM"] * n
         dst_mem_kinds = dst_mem_kinds or ["VRAM"] * n
         src_ptrs = [0x1000 * (i + 1) for i in range(n)]
         dst_ptrs = [0x5000 + 0x1000 * i for i in range(n)]
-        src_data_lens = [item_len * 4 for item_len in src_item_lens]
-        mgr._num_slots_src = num_kv_slots(src_data_lens, src_item_lens)
-        mgr._prepared_kv_num_entries = 0
-        mgr.kv_args = SimpleNamespace(
-            gpu_id=0,
-            engine_rank=0,
-            prefill_start_layer=0,
-            num_draft_entries=1,
-            kv_layer_ids=[],
-            kv_data_ptrs=src_ptrs,
-            kv_data_lens=src_data_lens,
-            kv_item_lens=src_item_lens,
-            kv_data_mem_kinds=src_mem_kinds,
-            mla_compression_ratios=None,
-        )
         agent = ReloadFakeAgent()
         agent.prepped_calls = []
         orig_make_prepped = agent.make_prepped_xfer
@@ -1731,19 +1760,32 @@ class TestNixlElidedSharedKV(CustomTestCase):
             agent.get_xfer_descs_calls.append((reqs.copy(), mem_type)) or mem_type
         )
         agent.initialize_xfer = lambda *args: ("decode", agent.sections["decode"])
-        transport = NixlTransport(agent=agent)
-        local_keys = BufferKeys.for_buffers(src_ptrs, [], [])
-        transport.register_all(
-            [
-                Registration(key=key, ptr=ptr, length=length, device=0)
-                for (key, ptr), length in zip(
-                    local_keys.pair(src_ptrs, [], []), src_data_lens
-                )
-            ]
+        kv_args = SimpleNamespace(
+            gpu_id=0,
+            engine_rank=0,
+            system_dp_rank=0,
+            pp_rank=0,
+            ib_device=None,
+            kv_cache_dtype_str="bfloat16",
+            kv_layout=None,
+            kv_packable=False,
+            prefill_start_layer=0,
+            num_draft_entries=1,
+            kv_layer_ids=[],
+            kv_data_ptrs=src_ptrs,
+            kv_data_lens=[item_len * 4 for item_len in src_item_lens],
+            kv_item_lens=src_item_lens,
+            kv_data_mem_kinds=src_mem_kinds,
+            mla_compression_ratios=None,
+            aux_data_ptrs=[],
+            aux_data_lens=[],
+            aux_item_lens=[],
+            state_data_ptrs=[],
+            state_data_lens=[],
+            state_item_lens=[],
+            state_types=[],
         )
-        mgr.transport = transport
-        mgr._staging_keys = {}
-        mgr._local_keys = local_keys
+        mgr = _construct_prefill_nixl_manager(self, kv_args, agent)
         info = KVArgsRegisterInfo(
             room="None",
             endpoint="127.0.0.1",
@@ -1762,8 +1804,8 @@ class TestNixlElidedSharedKV(CustomTestCase):
             dst_kv_item_lens=dst_item_lens,
             dst_num_slots=4,
         )
-        mgr.decode_kv_args_table = {"decode": info}
-        mgr._peers = {"decode": mgr._import_peer(info)}
+        mgr.decode_kv_args_table["decode"] = info
+        mgr._peers["decode"] = mgr._import_peer(info)
         mgr._prepare_payload_xfer(info)
         return mgr, agent
 

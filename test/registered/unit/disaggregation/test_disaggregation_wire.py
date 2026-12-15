@@ -1962,9 +1962,10 @@ class TestQwen4StateWire(unittest.TestCase):
             ([64, 64, 128], [64, 32, 128], False),
         ):
             with self.subTest(src_lens=src_lens, dst_lens=dst_lens):
-                manager = object.__new__(MooncakeKVManager)
+                manager = _construct_common_kv_manager(
+                    self, manager_cls=MooncakeKVManager, mode=DisaggregationMode.PREFILL
+                )
                 manager.is_mla_backend = True
-                manager.pp_size = 1
                 manager.state_strides_validated = set()
                 manager.kv_args = SimpleNamespace(
                     mla_compression_ratios=None,
@@ -2018,23 +2019,23 @@ class TestQwen4StateWire(unittest.TestCase):
                 )
 
     def test_mooncake_dcp_skips_elided_shared_kv_layers(self):
-        manager = object.__new__(MooncakeKVManager)
-        manager.is_mla_backend = True
-        manager.pp_size = 1
-        manager.kv_args = SimpleNamespace(
-            page_size=64,
-            kv_item_lens=[64 * 16, 0, 64 * 16, 64 * 32],
-            num_draft_entries=1,
+        manager = SimpleNamespace(
+            kv_args=SimpleNamespace(
+                page_size=64,
+                kv_item_lens=[64 * 16, 0, 64 * 16, 64 * 32],
+                num_draft_entries=1,
+            )
         )
-        token_lens = manager.prepare_dcp_token_item_lens(
-            [64 * 16, 64 * 16, 0, 64 * 32 * 2], dst_dcp_size=2
+        token_lens = MooncakeKVManager.prepare_dcp_token_item_lens(
+            manager, [64 * 16, 64 * 16, 0, 64 * 32 * 2], dst_dcp_size=2
         )
         self.assertEqual(token_lens, [16, 0, 0, 32])
         plan = SimpleNamespace(
             target_src_token_indices=np.array([0, 1], dtype=np.int64),
             target_dst_token_indices=np.array([2, 3], dtype=np.int64),
         )
-        copies = manager._dcp_target_copies(
+        copies = MooncakeKVManager._dcp_target_copies(
+            manager,
             plan=plan,
             pack_buffer=None,
             src_ptrs=[0x1000, 0x2000, 0x3000],

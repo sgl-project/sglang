@@ -4,7 +4,7 @@ MoE/MLP paths, and KV-sharing-aware pipeline stages."""
 import contextlib
 import os
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -778,13 +778,17 @@ class TestMistralLarge4IndexerSSMax(CustomTestCase):
     def test_sampled_prefill_topk_defaults_on_for_ml4_with_sgl_kernel_topk(self):
         """An unset SGLANG_OPT_USE_PREFILL_LITE_TOPK enables LITE_TOPK for ML4 only on
         the sgl-kernel DSA top-k; an explicit value wins on every backend."""
-        indexer = object.__new__(Indexer)
-        indexer._INDEX_K_DTYPE = "fp8"
-        indexer.n_heads = 64
-        indexer.index_topk = 2048
-        indexer.num_init_tokens = 0
-        indexer.num_local_tokens = 0
-        indexer.linear_gate = None
+        choose = MethodType(
+            Indexer._choose_sampled_prefill_topk,
+            SimpleNamespace(
+                _INDEX_K_DTYPE="fp8",
+                n_heads=64,
+                index_topk=2048,
+                num_init_tokens=0,
+                num_local_tokens=0,
+                linear_gate=None,
+            ),
+        )
 
         lite = dsa_indexer_mod.SampledPrefillTopk.LITE_TOPK
         ml4_cfg = SimpleNamespace(architectures=["MistralLarge4ForCausalLM"])
@@ -802,17 +806,15 @@ class TestMistralLarge4IndexerSSMax(CustomTestCase):
             patch.dict(os.environ, clean_env, clear=True),
         ):
             with get_context().override_server_args(dsa_topk_backend="sgl-kernel"):
-                self.assertEqual(indexer._choose_sampled_prefill_topk(ml4_cfg), lite)
-                self.assertIsNone(indexer._choose_sampled_prefill_topk(other_cfg))
+                self.assertEqual(choose(ml4_cfg), lite)
+                self.assertIsNone(choose(other_cfg))
                 with envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(False):
-                    self.assertIsNone(indexer._choose_sampled_prefill_topk(ml4_cfg))
+                    self.assertIsNone(choose(ml4_cfg))
             for backend in ("flashinfer", "torch"):
                 with get_context().override_server_args(dsa_topk_backend=backend):
-                    self.assertIsNone(indexer._choose_sampled_prefill_topk(ml4_cfg))
+                    self.assertIsNone(choose(ml4_cfg))
                     with envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(True):
-                        self.assertEqual(
-                            indexer._choose_sampled_prefill_topk(ml4_cfg), lite
-                        )
+                        self.assertEqual(choose(ml4_cfg), lite)
 
 
 if __name__ == "__main__":

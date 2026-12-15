@@ -453,7 +453,7 @@ def test_k_nope_store_matches_identity_rope(hadamard, neox, tokens):
 
 def test_k_nope_store_dispatch_skips_hadamard_for_non_neox():
     """ML4's NoPE index-K fused store (non-neox, apply_hadamard=True) must not Hadamard-rotate K."""
-    from types import SimpleNamespace
+    from types import MethodType, SimpleNamespace
     from unittest.mock import patch
 
     from sglang.srt.layers.attention.dsa import dsa_indexer as dsa_indexer_mod
@@ -478,15 +478,17 @@ def test_k_nope_store_dispatch_skips_hadamard_for_non_neox():
     positions = torch.arange(tokens, dtype=torch.int64, device=dev)
 
     # ML4 shape: NoPE (skip_rope) with fusion, not neox (fused_indexer_hadamard=False).
-    indexer = object.__new__(Indexer)
-    torch.nn.Module.__init__(indexer)
-    indexer.skip_rope = True
-    indexer.use_dsa_indexer_fusion = True
-    indexer.is_neox_style = False
-    indexer.apply_hadamard = True
-    indexer.fused_indexer_hadamard = False
-    indexer.fp4_index_k = False
-    indexer.k_norm = LayerNorm(HEAD_DIM, eps=EPS, dtype=torch.float32).to(dev)
+    indexer = SimpleNamespace(
+        skip_rope=True,
+        use_dsa_indexer_fusion=True,
+        is_neox_style=False,
+        apply_hadamard=True,
+        fused_indexer_hadamard=False,
+        fp4_index_k=False,
+        k_norm=LayerNorm(HEAD_DIM, eps=EPS, dtype=torch.float32).to(dev),
+    )
+    for name in ("_store_index_k_cache", "_write_index_k_cache"):
+        setattr(indexer, name, MethodType(getattr(Indexer, name), indexer))
     with torch.no_grad():
         indexer.k_norm.weight.copy_(
             1.0 + 0.1 * torch.randn(HEAD_DIM, device=dev, generator=g)
@@ -507,8 +509,8 @@ def test_k_nope_store_dispatch_skips_hadamard_for_non_neox():
         patch.object(dsa_indexer_mod, "get_token_to_kv_pool", return_value=pool),
         patch.object(dsa_indexer_mod, "dsa_shards_index_k", return_value=False),
     ):
-        indexer._fused_k_prepare_and_store(
-            key, positions, fb, layer_id=0, act_quant=None, out_cache_loc=loc
+        Indexer._fused_k_prepare_and_store(
+            indexer, key, positions, fb, layer_id=0, act_quant=None, out_cache_loc=loc
         )
         active_buf[0] = buf_unfused
         indexer._store_index_k_cache(
