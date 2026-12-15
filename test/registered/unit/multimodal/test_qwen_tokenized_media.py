@@ -31,6 +31,9 @@ One row per test: what it pins, then the test.
             -> test_qwen2_video_reader_keeps_legacy_resize
             the legacy processor samples a request's videos in one job, off the event loop
             -> test_legacy_videos_preprocess_one_request_at_a_time_off_the_event_loop
+            with two decode slots, a third request decodes only after the first
+            request's processor call returns and drops its frames
+            -> test_decode_slots_hold_back_a_third_video_until_the_first_is_processed
             Omni seconds per grid follow each video's own fps
             -> test_omni_seconds_per_grid_follow_the_item_fps
     audio   use_audio_in_video is rejected
@@ -690,6 +693,96 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.assertEqual(len(set(threads)), 1)
         self.assertIsNot(threads[0], threading.main_thread())
         self.assertTrue(threads[0].name.startswith("sglang-mm-video"))
+
+    def test_decode_slots_hold_back_a_third_video_until_the_first_is_processed(
+        self,
+    ):
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_decode_slots=2,
+        )
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _qwen3_vl_config(), server_args, hf_processor, None
+        )
+        self.addCleanup(processor.shutdown)
+        events, held, peak, outputs = [], [0], [0], {}
+        lock = threading.Lock()
+
+        class Released(Exception):
+            pass
+
+        def preprocess_video_sync(video, video_config, retry_on_cpu_after_gpu_oom):
+            with lock:
+                events.append(("decode", video))
+                held[0] += 1
+                peak[0] = max(peak[0], held[0])
+            time.sleep(0.05)
+            return video, {"source": video}
+
+        async def load_mm_data(*, video_data, **kwargs):
+            outputs[video_data[0]] = SimpleNamespace(
+                videos=list(video_data), input_ids=None
+            )
+            return outputs[video_data[0]]
+
+        async def process_and_combine(base_output, mm_tokens, **kwargs):
+            await asyncio.sleep(0.15)
+            events.append(("processed", base_output.videos[0]))
+            return [], torch.tensor([1]), {}
+
+        def after_release(mm_items):
+            with lock:
+                held[0] -= 1
+            raise Released
+
+        async def three_requests():
+            return await asyncio.gather(
+                *(
+                    processor._process_mm_data_uncached(
+                        [],
+                        "",
+                        SimpleNamespace(video_data=[video], audio_data=None, rid=video),
+                    )
+                    for video in ("a", "b", "c")
+                ),
+                return_exceptions=True,
+            )
+
+        with (
+            patch(
+                "sglang.srt.multimodal.processors.qwen_vl.preprocess_video_sync",
+                preprocess_video_sync,
+            ),
+            patch.object(processor, "load_mm_data", load_mm_data),
+            patch.object(
+                processor, "process_and_combine_mm_data_async", process_and_combine
+            ),
+            patch.object(
+                processor,
+                "_mark_cuda_ipc_features_for_deferred_reconstruction",
+                after_release,
+            ),
+        ):
+            results = asyncio.run(three_requests())
+
+        self.assertTrue(all(isinstance(r, Released) for r in results), results)
+        self.assertEqual(peak[0], 2)
+        # the second decode overlaps the first processor call; the third waits for it
+        self.assertLess(events.index(("decode", "b")), events.index(("processed", "a")))
+        self.assertGreater(
+            events.index(("decode", "c")), events.index(("processed", "a"))
+        )
+        # a request drops its decoded frames before it gives up its slot
+        self.assertTrue(all(o.videos is None for o in outputs.values()))
 
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))

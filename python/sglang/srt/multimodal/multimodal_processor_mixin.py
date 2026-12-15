@@ -1,3 +1,4 @@
+import asyncio
 import concurrent.futures
 import threading
 import time
@@ -234,6 +235,8 @@ class MultimodalProcessorMixin:
             initializer=self._worker_thread_initializer(),
             prepare_task=self._worker_task_setup(),
         )
+        # 0 selects `_auto_mm_decode_slots`
+        self.requested_mm_decode_slots = processor_config.mm_decode_slots
         requested_mm_processor_worker_num = processor_config.mm_processor_worker_num
         self.mm_processor_worker_num = (
             requested_mm_processor_worker_num
@@ -287,6 +290,40 @@ class MultimodalProcessorMixin:
         """Worker count when none is requested; serving overrides this."""
         return 1
 
+    def _init_media_decode_slots(self) -> None:
+        """Bound the requests whose decoded media are held at once, decoding or
+        waiting for the processor. A holder drops its decoded media before releasing.
+
+        For processors that decode media off the event loop, once the processor
+        workers and the feature transport are settled.
+        """
+        slots = self.requested_mm_decode_slots or self._auto_mm_decode_slots()
+        logger.info(
+            "Multimodal decode slots: %d (%s).",
+            slots,
+            "--mm-decode-slots" if self.requested_mm_decode_slots else "auto",
+        )
+        self.media_decode_slots = asyncio.Semaphore(slots)
+
+    def _auto_mm_decode_slots(self) -> int:
+        # One per processor worker. While a worker's GPU temporaries sit in a
+        # pool of their own, one more request can decode beside them.
+        return self.mm_processor_worker_num + int(
+            self._releases_fast_processor_cuda_pool(self._video_processor_device())
+        )
+
+    def _video_processor_device(self) -> Optional[str]:
+        """The device a video request's processor call runs on; serving overrides this."""
+        return None
+
+    def _releases_fast_processor_cuda_pool(self, device: Optional[str]) -> bool:
+        return (
+            device is not None
+            and torch.device(device).type == "cuda"
+            and not self.keep_mm_features_on_device
+            and not self.precompute_hash_before_cpu_transfer
+        )
+
     async def _run_mm_processor(self, function, **kwargs):
         # The function always gets a processor: a worker's clone, or the original inline.
         if self.mm_processor_executor is None:
@@ -296,13 +333,7 @@ class MultimodalProcessorMixin:
     @contextmanager
     def _temporary_fast_processor_cuda_pool(self, device: Optional[str]):
         """Keep fast-processor CUDA temporaries in a pool that is freed when idle."""
-        can_release = (
-            device is not None
-            and torch.device(device).type == "cuda"
-            and not self.keep_mm_features_on_device
-            and not self.precompute_hash_before_cpu_transfer
-        )
-        if not can_release:
+        if not self._releases_fast_processor_cuda_pool(device):
             yield
             return
 

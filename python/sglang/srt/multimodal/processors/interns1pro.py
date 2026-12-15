@@ -1,5 +1,6 @@
 import logging
 import time
+from contextlib import nullcontext
 from typing import List, Union
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
@@ -56,18 +57,24 @@ class InternS1_1ImageProcessor(QwenVLImageProcessor):
         rid = getattr(request_obj, "rid", "anonymous_rid")
 
         video_metadata = None
-        if base_output.videos:
-            videos_processed = await self._preprocess_videos(base_output.videos)
-            base_output.videos, video_metadata = map(list, zip(*videos_processed))
+        decodes_videos = bool(base_output.videos)
+        async with self.media_decode_slots if decodes_videos else nullcontext():
+            if decodes_videos:
+                videos_processed = await self._preprocess_videos(base_output.videos)
+                base_output.videos, video_metadata = map(list, zip(*videos_processed))
+                del videos_processed
 
-        preprocess_time = time.perf_counter()
+            preprocess_time = time.perf_counter()
 
-        mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
-            base_output,
-            self.mm_tokens,
-            video_metadata=video_metadata,
-            do_sample_frames=False,
-        )
+            mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
+                base_output,
+                self.mm_tokens,
+                video_metadata=video_metadata,
+                do_sample_frames=False,
+            )
+            if decodes_videos:
+                # the slot bounds the decoded frames, so they go before it is released
+                base_output.videos = None
 
         process_time = time.perf_counter()
 
