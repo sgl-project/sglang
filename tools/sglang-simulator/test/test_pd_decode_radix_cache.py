@@ -548,6 +548,7 @@ def test_plan_kv_transfers_full_partial_and_miss_with_zero_wave_stats():
         routes,
         [LAYOUT_256],
         cfg,
+        rooms={"miss": 0, "partial": 1, "full": 2},
         decode_prefix_lens={"miss": 0, "partial": 512, "full": 768},
     )
 
@@ -615,6 +616,7 @@ def test_full_prefix_hit_does_not_contend_on_transfer_queue():
         routes,
         [LAYOUT_256],
         {"alpha_us": 100.0, "bandwidth_gbps": 1.0},
+        rooms={"r0": 0, "r1": 1},
         decode_prefix_lens={"r0": 512, "r1": 512},
     )
     assert plan.num_queues == 0
@@ -689,10 +691,19 @@ def test_compat_gating_preserves_backend_only_when_decode_radix_enabled(
     )
     assert backend_enabled == "mooncake"
 
-    # Enabled decode radix cache still requires OFFLINE mode.
+    # BLOCKING supports normal PD workers, but not the two-pass cache model.
     monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+    target_blocking = dict(disabled) if as_dict else SimpleNamespace(**disabled)
+    apply_simulator_server_args(target_blocking)
+    assert (
+        target_blocking["disaggregation_transfer_backend"]
+        if as_dict
+        else target_blocking.disaggregation_transfer_backend
+    ) == "fake"
     target_blocking = dict(enabled) if as_dict else SimpleNamespace(**enabled)
-    with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
+    with pytest.raises(
+        ValueError, match="Decode radix cache simulation requires OFFLINE"
+    ):
         apply_simulator_server_args(target_blocking)
 
 
@@ -758,14 +769,14 @@ def test_disabled_gating_produces_bit_identical_baseline(monkeypatch):
             input_length=768,
             output_length=2,
             custom_params={"created_time": 0.0},
-            extra_args={"rid": "r0"},
+            extra_args={"rid": "r0", "bootstrap_room": 0},
         ),
         GenericRequest(
             token_ids=_page(10) + _page(20) + _page(30),
             input_length=768,
             output_length=2,
             custom_params={"created_time": 0.1},
-            extra_args={"rid": "r1"},
+            extra_args={"rid": "r1", "bootstrap_room": 1},
         ),
     ]
     dataset = SimpleDataset(reqs=reqs)
@@ -794,6 +805,7 @@ def test_disabled_gating_produces_bit_identical_baseline(monkeypatch):
         runner.routes,
         [LAYOUT_256],
         {"alpha_us": 100.0, "bandwidth_gbps": 1.0, "bootstrap_alpha_s": 0.0},
+        rooms={"r0": 0, "r1": 1},
     )
     assert runner.transfers == baseline_plan.transfers
     assert stats["r1"]["kv_xfer_send_s"] == pytest.approx(stats["r0"]["kv_xfer_send_s"])
