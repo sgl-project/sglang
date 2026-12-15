@@ -186,6 +186,7 @@ class Sm90FlashInferMegaMoeLayer:
         fast_math: bool = True,
         num_nodes: int = 1,
         num_logical_experts: Optional[int] = None,
+        num_fused_shared_experts: int = 0,
         enable_in_kernel_eplb: bool = False,
         initial_physical_to_logical: Optional[torch.Tensor] = None,
     ) -> None:
@@ -204,12 +205,22 @@ class Sm90FlashInferMegaMoeLayer:
         self.activation_clamp = activation_clamp
         self.fast_math = fast_math
         self.num_nodes = num_nodes
+        self.num_fused_shared_experts = num_fused_shared_experts
+        self.num_local_experts = num_experts // self.ep_size
+        self.num_local_routed = self.num_local_experts - num_fused_shared_experts
+        self.num_routed_physical_experts = self.num_local_routed * self.ep_size
         self.num_logical_experts = (
-            num_logical_experts if num_logical_experts is not None else num_experts
+            num_logical_experts
+            if num_logical_experts is not None
+            else self.num_routed_physical_experts
         )
-        self.num_redundant_experts = self.num_experts - self.num_logical_experts
+        self.num_resident_experts = self.num_logical_experts // self.ep_size
+        self.num_redundant_routed_slots = (
+            self.num_local_routed - self.num_resident_experts
+        )
+        self.num_redundant_experts = self.num_redundant_routed_slots * self.ep_size
 
-        use_slots = enable_in_kernel_eplb and self.num_redundant_experts > 0
+        use_slots = enable_in_kernel_eplb and self.num_redundant_routed_slots > 0
         self.buf = _get_sm90_symm_buffer(
             ep_group,
             num_experts=num_experts,
@@ -223,16 +234,17 @@ class Sm90FlashInferMegaMoeLayer:
             has_eplb=use_slots,
         )
         self.expert_slots = None
+        self._slot_placement_buf: Optional[torch.Tensor] = None
         if use_slots:
             from flashinfer.megamoe import MegaMoEExpertSlots
 
-            num_resident = self.num_logical_experts // self.ep_size
-            num_slots = (self.num_experts // self.ep_size) - num_resident
-            assert num_slots > 0
+            num_resident = self.num_resident_experts
+            arena_slots = self.num_redundant_routed_slots + num_fused_shared_experts
+            assert arena_slots > 0
             self.expert_slots = MegaMoEExpertSlots(
                 self.buf,
                 num_experts=self.num_logical_experts,
-                num_redundant_slots=num_slots,
+                num_redundant_slots=arena_slots,
                 weight_tile_bytes=int(w1_tiles.shape[-1]),
             )
             self.expert_slots.set_resident_weights(
@@ -241,8 +253,35 @@ class Sm90FlashInferMegaMoeLayer:
                 l1_global_scales[:num_resident],
                 l2_global_scales[:num_resident],
             )
+            if num_fused_shared_experts > 0:
+                # Copy fixed per-rank fused shared expert weights into the trailing
+                # local arena slots [H + R, H + R + S_shared); update_slot_placement
+                # leaves those trailing columns at -1 so in-kernel EPLB never copies
+                # over or waits on them.
+                shared_start = self.num_local_routed
+                self.expert_slots.l1_weights[shared_start:].copy_(
+                    w1_tiles[shared_start:]
+                )
+                self.expert_slots.l2_weights[shared_start:].copy_(
+                    w2_tiles[shared_start:]
+                )
+                self.expert_slots.l1_global_scales[shared_start:].copy_(
+                    l1_global_scales[shared_start:]
+                )
+                self.expert_slots.l2_global_scales[shared_start:].copy_(
+                    l2_global_scales[shared_start:]
+                )
+                if w1_tiles.is_cuda:
+                    torch.cuda.synchronize()
+                dist.barrier(ep_group)
+            self._slot_placement_buf = torch.full(
+                (self.ep_size, arena_slots),
+                -1,
+                dtype=torch.int32,
+                device=w1_tiles.device,
+            )
             if initial_physical_to_logical is not None:
-                self.expert_slots.update_slot_placement(initial_physical_to_logical)
+                self.update_slot_placement(initial_physical_to_logical)
 
         # Pre-allocated scratch for zero-allocation CUDA Graph replay.
         dev = w1_tiles.device
@@ -256,12 +295,35 @@ class Sm90FlashInferMegaMoeLayer:
         self._idle_w = torch.zeros((1, num_topk), dtype=torch.float32, device=dev)
 
     def update_slot_placement(self, physical_to_logical_layer: torch.Tensor) -> None:
-        """Zero-host-sync GPU placement update for EvenMoE LayerPlacementRefresher."""
-        if self.expert_slots is None:
+        """Zero-host-sync GPU placement update for EvenMoE LayerPlacementRefresher.
+
+        Accepts routed ``physical_to_logical_map`` in any of:
+        - ``[ep_size * (H + R)]`` (flat SGLang/EvenMoE routed map, excluding fused shared)
+        - ``[ep_size, H + R]``
+        - ``[ep_size, R]``
+        """
+        if self.expert_slots is None or self._slot_placement_buf is None:
             raise RuntimeError(
                 "update_slot_placement requires enable_in_kernel_eplb=True with redundant slots."
             )
-        self.expert_slots.update_slot_placement(physical_to_logical_layer)
+        ep = self.ep_size
+        h = self.num_resident_experts
+        r = self.num_redundant_routed_slots
+        routed_per_rank = self.num_local_routed
+        p2l = physical_to_logical_layer
+        if p2l.ndim == 2 and tuple(p2l.shape) == (ep, r):
+            redundant = p2l
+        elif p2l.ndim == 2 and tuple(p2l.shape) == (ep, routed_per_rank):
+            redundant = p2l[:, h:]
+        elif p2l.ndim == 1 and p2l.numel() == ep * routed_per_rank:
+            redundant = p2l.view(ep, routed_per_rank)[:, h:]
+        else:
+            raise ValueError(
+                f"physical_to_logical_layer shape {tuple(p2l.shape)} must be "
+                f"({ep}, {r}), ({ep}, {routed_per_rank}), or ({ep * routed_per_rank},)"
+            )
+        self._slot_placement_buf[:, :r].copy_(redundant.to(dtype=torch.int32))
+        self.expert_slots.update_slot_placement(self._slot_placement_buf)
 
     def forward(self, t: Any) -> torch.Tensor:
         from flashinfer.megamoe import mxfp4_mega_moe
@@ -381,18 +443,28 @@ def ensure_sm90_moe_layer_for_flashinfer_megamoe(layer: Any) -> Sm90FlashInferMe
     ep_size = dist.get_world_size(ep_group)
     num_local_e = layer._sm90_fi_megamoe_w1.shape[0]
     num_experts = num_local_e * ep_size
+    num_fused_shared = getattr(layer, "num_fused_shared_experts", 0)
+    num_local_routed = num_local_e - num_fused_shared
+    num_routed_physical = num_local_routed * ep_size
 
     meta = get_global_expert_location_metadata()
-    num_logical = getattr(meta, "num_logical_experts", num_experts) if meta is not None else num_experts
+    num_logical = (
+        getattr(meta, "num_logical_experts", num_routed_physical)
+        if meta is not None
+        else num_routed_physical
+    )
     layer_id = getattr(layer, "layer_id", None)
     init_p2l = None
-    if meta is not None and layer_id is not None and getattr(meta, "physical_to_logical_map", None) is not None:
-        if meta.physical_to_logical_map.shape[1] == num_experts:
+    if (
+        meta is not None
+        and layer_id is not None
+        and getattr(meta, "physical_to_logical_map", None) is not None
+    ):
+        if meta.physical_to_logical_map.shape[1] == num_routed_physical:
             init_p2l = meta.physical_to_logical_map[layer_id]
 
+    # layer.top_k / moe_runner_config.top_k already includes fused shared experts.
     num_topk = getattr(layer.moe_runner_config, "top_k", None) or getattr(layer, "top_k")
-    if getattr(layer, "num_fused_shared_experts", 0) > 0:
-        num_topk = num_topk + layer.num_fused_shared_experts
 
     enable_eplb = os.environ.get("SGLANG_FLASHINFER_MEGAMOE_SM90_IN_KERNEL_EPLB", "1") == "1"
     mega = Sm90FlashInferMegaMoeLayer(
@@ -410,7 +482,8 @@ def ensure_sm90_moe_layer_for_flashinfer_megamoe(layer: Any) -> Sm90FlashInferMe
         fast_math=True,
         num_nodes=getattr(parallel, "nnodes", 1),
         num_logical_experts=num_logical,
-        enable_in_kernel_eplb=enable_eplb and (num_experts > num_logical),
+        num_fused_shared_experts=num_fused_shared,
+        enable_in_kernel_eplb=enable_eplb and (num_routed_physical > num_logical),
         initial_physical_to_logical=init_p2l,
     )
     layer._flashinfer_megamoe_layer = mega
