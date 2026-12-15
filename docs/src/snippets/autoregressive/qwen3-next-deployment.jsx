@@ -93,7 +93,7 @@ export const Qwen3NextDeployment = () => {
       mi325x: { tp: 2, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 2, ep: 0, bf16: true, fp8: true },
       a3: { tp: 2, ep: 0, w8a8: true },
-      xeon: { tp: 3, ep: 0, bf16: true, fp8: true }
+      xeon: { tp: 6, ep: 0, bf16: true, fp8: true }
     }
   };
 
