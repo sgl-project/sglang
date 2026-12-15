@@ -25,6 +25,26 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestPrefillCudaGraphPadding(CustomTestCase):
+    def test_exact_request_count_variants(self):
+        runner = self._make_runner()
+        one = self._make_forward_batch(4)
+        two = self._make_forward_batch(4)
+        two.batch_size = 2
+        self.assertEqual(runner._shape_key(4, one), runner._shape_key(4, two))
+        runner._exact_prefill_max_bs = 4
+        self.assertNotEqual(runner._shape_key(4, one), runner._shape_key(4, two))
+        self.assertIsNone(runner._shape_key(4, two).variant_label)
+        runner.capture_one_shape = mock.Mock()
+        with get_flags().dp.override(prefill_graph_shape_has_rank_barrier=False):
+            runner._capture_shape(2)
+        self.assertEqual(
+            runner.capture_one_shape.call_args_list,
+            [
+                mock.call(2),
+                mock.call(2, request_count=2),
+            ],
+        )
+
     def _make_runner(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._is_full_backend = False

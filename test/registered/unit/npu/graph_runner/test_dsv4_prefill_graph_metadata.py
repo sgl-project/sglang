@@ -33,7 +33,9 @@ def _state_table(
 ):
     history = (2 if ratio == 4 else 1) * ratio
     table = torch.full(
-        (1, history + max_input_capacity), _DUMMY_STATE, dtype=torch.int32
+        (len(req_pool_indices), history + max_input_capacity),
+        _DUMMY_STATE,
+        dtype=torch.int32,
     )
     table[:, :history] = ratio
     return table
@@ -161,6 +163,38 @@ class TestDsv4PrefillGraphMetadata(CustomTestCase):
         # Live columns carry the rebuilt table; the tail stays on the dummy.
         self.assertTrue((state.state_tables[4][0, :8] == 4).all().item())
         self.assertTrue((state.state_tables[4][0, 8:] == _DUMMY_STATE).all().item())
+
+    def test_two_request_replay_moves_the_boundary(self):
+        def batch(first):
+            m = _seed(256)
+            m.actual_seq_lengths_q = torch.tensor([first, 256], dtype=torch.int32)
+            m.actual_seq_lengths_q_pa = torch.tensor([0, first, 256], dtype=torch.int32)
+            m.seqused = torch.tensor([first, 256 - first], dtype=torch.int32)
+            m.start_pos = torch.tensor([0, 128], dtype=torch.int32)
+            m.actual_seq_lengths_kv = m.seqused + m.start_pos
+            m.swa_page_table = torch.tensor([[7, 8], [11, 12]])
+            return m
+
+        seed = batch(128)
+        state = Dsv4PrefillGraphMetadata.allocate(
+            backend=_backend(), seed=seed, num_tokens=256
+        )
+        cu = seed.actual_seq_lengths_q_pa
+        with self.assertRaisesRegex(RuntimeError, "captured 2 requests"):
+            state.refresh(
+                backend=_backend(), live=_seed(256), forward_batch=_live_batch(1, 256)
+            )
+        for first in (1, 129, 255):
+            state.refresh(
+                backend=_backend(), live=batch(first), forward_batch=_live_batch(2, 256)
+            )
+            self.assertIs(cu, seed.actual_seq_lengths_q_pa)
+            self.assertEqual(cu.tolist(), [0, first, 256])
+            self.assertEqual(seed.actual_seq_lengths_kv.tolist(), [first, 384 - first])
+            self.assertEqual(seed.swa_page_table[1, :2].tolist(), [11, 12])
+            self.assertEqual(state.state_tables[4].shape, (2, 264))
+            self.assertEqual(state.state_tables[128].shape, (2, 384))
+            self.assertEqual(seed.c128_loc.numel(), compress_capacity(256, 128, 2))
 
     def test_idle_replay_stays_legal(self):
         seed = _seed(128)

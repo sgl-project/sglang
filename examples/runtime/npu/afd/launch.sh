@@ -128,9 +128,9 @@ else
     args+=(--disable-decode-cuda-graph)
 fi
 if [[ ${AFD_FULL_GRAPH:-0} == 1 && $role != decode ]]; then
-    # The NPU V4 graph metadata holds one request per prefill replay.
+    # NPU V4 captures the exact request count for each token bucket.
     args+=(--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 128 256 512 1024
-           --prefill-max-requests 1)
+           --prefill-max-requests "${AFD_PREFILL_MAX_REQUESTS:-1}")
 else
     args+=(--disable-prefill-cuda-graph)
 fi

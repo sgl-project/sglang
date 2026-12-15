@@ -100,7 +100,8 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
             )
         self._afd_packets[shape_key] = packets
         print(
-            f"CAMP2P prefill captured rows={shape_key.size} segments=1 breaks=0",
+            f"CAMP2P prefill captured rows={shape_key.size} segments=1 breaks=0 "
+            f"variant={shape_key.attention_variant or 'requests_1'}",
             flush=True,
         )
 

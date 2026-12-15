@@ -18,10 +18,8 @@ by tensor address.  Capture therefore allocates one capacity-sized metadata
 object per token bucket and replay refreshes its contents in place.  Nothing
 in this module may replace a tensor object after capture.
 
-Only one request per replay is admitted for now (``MAX_PREFILL_GRAPH_REQS``).
-Multi-request replay needs the fused indexer and sparse-attention metadata
-operators to accept zero-length request slots; that is not verified yet, so
-the runner's admission sends those batches to the eager path.
+The default admits one request. CAMP2P can capture a separate attention
+variant for each request count, without padding the request axis.
 """
 
 from __future__ import annotations
@@ -36,9 +34,10 @@ if TYPE_CHECKING:
     )
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
-# One request.  Raising this requires the fused indexer / sparse-attention
-# metadata operators to accept zero-length request slots (unverified).
+# Default for a backend capturing only one graph per token bucket.
 MAX_PREFILL_GRAPH_REQS = 1
+# Each additional request count captures another graph per token bucket.
+MAX_CAMP2P_PREFILL_GRAPH_REQS = 8
 
 
 def compress_capacity(num_tokens: int, ratio: int, max_reqs: int) -> int:
@@ -106,7 +105,7 @@ class Dsv4PrefillGraphMetadata:
         state = cls()
         state.metadata = seed
         state.num_tokens = num_tokens
-        state.max_reqs = MAX_PREFILL_GRAPH_REQS
+        state.max_reqs = seed.actual_seq_lengths_q.numel()
         state.ratios = [
             ratio for ratio in backend._dsv4_unique_compress_ratios if ratio in (4, 128)
         ]
@@ -212,6 +211,11 @@ class Dsv4PrefillGraphMetadata:
             self._fill_idle(backend)
             return
 
+        if not capture and forward_batch.batch_size != self.max_reqs:
+            raise RuntimeError(
+                f"DSV4 prefill graph captured {self.max_reqs} requests, "
+                f"got {forward_batch.batch_size}"
+            )
         _copy_cu(self.actual_q_pa, live.actual_seq_lengths_q_pa)
         _copy_cu(self.actual_q, live.actual_seq_lengths_q)
         _copy_1d(self.actual_kv, live.actual_seq_lengths_kv)
@@ -266,11 +270,6 @@ class Dsv4PrefillGraphMetadata:
 
     def _refresh_state_tables(self, backend, forward_batch: ForwardBatch) -> None:
         batch_size = forward_batch.batch_size
-        if batch_size > self.max_reqs:
-            raise RuntimeError(
-                "DSV4 prefill graph state table got "
-                f"{batch_size} requests, captured capacity is {self.max_reqs}"
-            )
         for ratio, dst in self.state_tables.items():
             table = backend._build_dsv4_prefill_graph_state_table(
                 ratio=ratio,
@@ -325,7 +324,7 @@ class Dsv4PrefillGraphMetadata:
         # stage_topk binds the captured indexer output for every c4 layer.
         metadata.c4_topk_indices = None
         metadata.dsv4_explicit_state_block_tables = self.state_tables
-        # The eager builder reads this as the largest per-request chunk; with
-        # one request per graph it equals the bucket size.
+        # Even an uneven multi-request replay can put almost the entire
+        # token bucket in a single request.
         metadata.dsv4_max_input_capacity = self.num_tokens
         metadata.dsv4_prefill_graph_state = self

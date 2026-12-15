@@ -105,6 +105,7 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_FUSED_ACTIVATION` | 0 | Opt in to the A3 Triton clipped SwiGLU and per-token requantization for W8A8. |
 | `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. |
 | `AFD_FULL_GRAPH` | 0 | V4 TP1 CAMP2P preset for single-segment prefill, decode and FFN graph replay. |
+| `AFD_PREFILL_MAX_REQUESTS` | 1 | Prefill requests per batch with `AFD_FULL_GRAPH=1`. Up to eight requests can replay together. |
 | `AFD_V41` | 0 | Use the text-only V4.1 Flash W4A8 configuration below. |
 | `AFD_DBO` | 0 | TP1 two-batch overlap without speculation. V4 Async CAM and BF16 V2 also support decode graphs. |
 
@@ -179,11 +180,17 @@ applies the routed scale once. Set `AFD_V4_ROUTE_ON_FFN=0` to keep routing on A.
 
 The preset enables CAMP2P, decode and FFN graphs, defaults to 1024 prefill
 tokens per chunk and 512 rows per CAM transaction, and passes
-`--prefill-max-requests 1`. This limits each prefill batch, not decode
-concurrency. The NPU DSV4 prefill runner uses the `breakable` backend to
-refresh compressor and indexer metadata. Each bucket (128/256/512/1024)
-must capture as one segment with zero eager breaks. Multiple requests per
-prefill batch or sizes above the largest bucket use eager execution.
+`--prefill-max-requests 1` by default. Decode concurrency is independent.
+For short prompts, try `AFD_PREFILL_MAX_REQUESTS=4` on prefill. Each token
+bucket (128/256/512/1024) then captures one graph per request count from
+one to four. To try eight, also raise `--max-running-requests` on P and D
+above the example's default of four. Each variant increases startup time
+and graph memory. The NPU DSV4
+`breakable` backend refreshes compressor and indexer metadata without
+padding the request axis. Check for one segment and zero eager breaks per
+variant. Batches above eight requests or the largest token bucket run eagerly.
+Compare throughput and generated answers with the default on your workload.
+
 Use TP1, static EP, no DBO or speculation and `AFD_SUBMIT_BATCH_SIZE=1`.
 For eager prefill with graph decode and graph FFN, use
 `AFD_TRANSPORT=camp2p AFD_DECODE_GRAPH=1 AFD_FFN_GRAPH=1` without the preset.
