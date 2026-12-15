@@ -3,7 +3,10 @@ title: Step-3.5-Flash
 metatags:
     description: "Deploy Step-3.5 reasoning engine with SGLang. "
 modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 import { Step35Deployment } from '/src/snippets/autoregressive/step-35-deployment.jsx';
 
