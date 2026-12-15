@@ -29,7 +29,7 @@ on:
         required: false
         default: "https://github.com/sgl-project/sgl-nvidia-mega.git"
       mega_ref:
-        description: "sgl-nvidia-mega commit to build from (40 hex). Empty resolves main of mega_repo."
+        description: "sgl-nvidia-mega branch to build from. Empty builds main of mega_repo."
         required: false
         default: ""
   schedule:
@@ -111,11 +111,19 @@ jobs:
           MEGA_REF: ${{ inputs.mega_ref }}
         run: |
           set -euo pipefail
-          MEGA_COMMIT="${MEGA_REF:-$(git ls-remote --exit-code "$MEGA_REPO" refs/heads/main | cut -f1)}"
+          if [ -n "$MEGA_REF" ]; then
+            # A branch: the build fetches it by name; a bare SHA off the default
+            # branch is not fetchable.
+            MEGA_BUILD_REF="$MEGA_REF"
+            MEGA_COMMIT="$(git ls-remote --exit-code "$MEGA_REPO" "refs/heads/$MEGA_REF" | cut -f1)"
+          else
+            MEGA_COMMIT="$(git ls-remote --exit-code "$MEGA_REPO" refs/heads/main | cut -f1)"
+            MEGA_BUILD_REF="$MEGA_COMMIT"
+          fi
           [[ "$MEGA_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           echo "repo=$MEGA_REPO" >> "$GITHUB_OUTPUT"
-          echo "commit=$MEGA_COMMIT" >> "$GITHUB_OUTPUT"
-          echo "Mega: $MEGA_REPO $MEGA_COMMIT" >> "$GITHUB_STEP_SUMMARY"
+          echo "commit=$MEGA_BUILD_REF" >> "$GITHUB_OUTPUT"
+          echo "Mega: $MEGA_REPO $MEGA_BUILD_REF ($MEGA_COMMIT)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build image
         run: |
