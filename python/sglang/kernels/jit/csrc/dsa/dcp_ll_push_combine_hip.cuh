@@ -87,10 +87,12 @@ struct Params {
   int64_t gate_stride_b;             // bytes
   int64_t gate_stride_h;             // bytes
   uint8_t* __restrict__ out;         // [B, H / N, 128] bf16, contiguous
-  // Every rank's scratch base. Index it with constants only: a runtime index turns the
-  // kernarg read into a vector load, whose wait then also waits for in-flight remote stores.
-  uint4* scratch[kWorld];
-  const uint4* self_scratch;     // scratch[rank]
+  // Every remote peer's scratch base and rank in ring-rotated order
+  // ((rank + 1 + s) % kWorld) so push_row has zero per-peer branches and zero
+  // 7-to-1 xGMI incast. Index peer_scratch with compile-time constants only.
+  uint4* peer_scratch[kWorld - 1];
+  int32_t peer_rank[kWorld - 1];
+  uint4* self_scratch;           // scratch[rank]
   int32_t* __restrict__ epochs;  // [max_rows], rank-local
   int32_t* __restrict__ status;  // [1], rank-local, sticky
   int64_t deadline;              // realtime clock ticks a wait may take
@@ -192,31 +194,62 @@ SGL_DEVICE Piece row_piece(const uint8_t* row_v, const float* lse, int line) {
 // Wave 0: this rank's partials of every peer's heads, into the peer's scratch.
 template <int kWorld>
 SGL_DEVICE void push_row(const Params<kWorld>& p, uint32_t flag, int row, int line) {
+  constexpr int kPeers = kWorld - 1;
   const int b = row / p.heads_per_rank;
   const int j = row - b * p.heads_per_rank;
-  // Every load before the first store: a load issued after a remote store waits for its ack.
-  Piece x[kWorld];
+  const uint8_t* const v_b = p.v + b * p.v_stride_b + j * p.v_stride_h;
+  const float* const lse_b = p.lse + b * p.lse_stride_b + j * p.lse_stride_h;
+  // Every load before the first store; hoist line < kFullLines out of the peer loop so all
+  // kPeers local loads issue back-to-back without per-peer branch divergence / vmcnt waits.
+  Piece x[kPeers];
+  if (line < kFullLines) {
+    const uint8_t* const v_line = v_b + line * kLineBytes;
 #pragma unroll
-  for (int peer = 0; peer < kWorld; ++peer) {
-    if (peer == p.rank) continue;
-    const int64_t h = static_cast<int64_t>(peer) * p.heads_per_rank + j;
-    x[peer] =
-        row_piece(p.v + b * p.v_stride_b + h * p.v_stride_h, p.lse + b * p.lse_stride_b + h * p.lse_stride_h, line);
-  }
+    for (int s = 0; s < kPeers; ++s) {
+      const int64_t h_off = static_cast<int64_t>(p.peer_rank[s]) * p.heads_per_rank;
+      x[s] = load_piece(v_line + h_off * p.v_stride_h);
+    }
+  } else {
+    const uint8_t* const v_tail = v_b + kFullLines * kLineBytes;
 #pragma unroll
-  for (int peer = 0; peer < kWorld; ++peer) {
-    if (peer == p.rank) continue;
-    push_line(p.scratch[peer] + row_line(p, flag, p.rank, row) + line, x[peer], flag);
+    for (int s = 0; s < kPeers; ++s) {
+      const int64_t h_off = static_cast<int64_t>(p.peer_rank[s]) * p.heads_per_rank;
+      uint32_t tail;
+      __builtin_memcpy(&tail, v_tail + h_off * p.v_stride_h, sizeof(tail));
+      const float lse_v = lse_b[h_off * p.lse_stride_h];
+      x[s] = Piece{{tail, __float_as_uint(lse_v), 0u, 0u}};
+    }
   }
+  // Pre-pack all kPeers LL lines, then issue all kPeers remote NT stores back-to-back in
+  // ring-rotated peer order with zero per-peer branches or barriers (avoids serializing on
+  // 7x vmcnt(0) remote-store acks and eliminates 7-to-1 xGMI incast).
+  const uint32_t t = flag << 24;
+  llx_v4u pkt[kPeers];
+#pragma unroll
+  for (int s = 0; s < kPeers; ++s) {
+    pkt[s] = {
+        x[s].w[0],
+        (x[s].w[1] & 0x00ffffffu) | t,
+        (x[s].w[1] >> 24) | (x[s].w[2] << 8),
+        (x[s].w[2] >> 24) | ((x[s].w[3] & 0xffffu) << 8) | t,
+    };
+  }
+  const int64_t dst_off = row_line(p, flag, p.rank, row) + line;
+#pragma unroll
+  for (int s = 0; s < kPeers; ++s) {
+    __builtin_nontemporal_store(pkt[s], reinterpret_cast<llx_v4u*>(p.peer_scratch[s] + dst_off));
+  }
+  asm volatile("" ::: "memory");
 }
 
 // A wait passed its deadline: set the status word, flag every rank, and stop the launch.
 template <int kWorld, bool kStop>
 __attribute__((cold)) SGL_DEVICE void fail_wait(const Params<kWorld>& p) {
   if (p.status[0] == 0) p.status[0] = kErrDeadline;
+  reinterpret_cast<volatile uint32_t*>(p.self_scratch)[p.rank] = 1u;
 #pragma unroll
-  for (int peer = 0; peer < kWorld; ++peer) {
-    reinterpret_cast<volatile uint32_t*>(p.scratch[peer])[p.rank] = 1u;
+  for (int s = 0; s < kWorld - 1; ++s) {
+    reinterpret_cast<volatile uint32_t*>(p.peer_scratch[s])[p.rank] = 1u;
   }
   if constexpr (kStop) {
     __builtin_amdgcn_s_waitcnt(0x0f70);  // vmcnt(0): the flags have landed
@@ -346,11 +379,8 @@ SGL_DEVICE void combine_row(const Params<kWorld>& p, uint32_t flag, int row, int
   const int j = row - b * p.heads_per_rank;
   const int64_t h = static_cast<int64_t>(p.rank) * p.heads_per_rank + j;
 
-  // Keep self_x out of x[p.rank] so every index into x[kWorld] is a compile-time constant
-  // and LLVM promotes x[kWorld] into VGPRs instead of 144 B/lane HBM scratch.
   const Piece self_x =
       row_piece(p.v + b * p.v_stride_b + h * p.v_stride_h, p.lse + b * p.lse_stride_b + h * p.lse_stride_h, line);
-  Piece x[kWorld];
   uint4 a[kWorld];
 
   uint32_t pending = ((1u << kWorld) - 1u) & ~(1u << p.rank);
@@ -365,30 +395,33 @@ SGL_DEVICE void combine_row(const Params<kWorld>& p, uint32_t flag, int row, int
     for (int src = 0; src < kWorld; ++src) {
       if ((pending & (1u << src)) && line_ready(a[src], flag)) pending &= ~(1u << src);
     }
-    if (pending != 0 && (++polls % kCheckPolls) == 0) {
-      const uint64_t now = __builtin_amdgcn_s_memrealtime();
-      if (polls == kCheckPolls) t0 = now;
-      if (static_cast<int64_t>(now - t0) > p.deadline) {
-        fail_wait<kWorld, kStop>(p);
-        break;
+    if (pending != 0) {
+      if ((++polls % kCheckPolls) == 0) {
+        const uint64_t now = __builtin_amdgcn_s_memrealtime();
+        if (polls == kCheckPolls) t0 = now;
+        if (static_cast<int64_t>(now - t0) > p.deadline) {
+          fail_wait<kWorld, kStop>(p);
+          break;
+        }
+        if (const uint32_t failed = failure_flags(p)) {
+          note_failure<kWorld, kStop>(p, failed);
+          break;
+        }
       }
-      if (const uint32_t failed = failure_flags(p)) {
-        note_failure<kWorld, kStop>(p, failed);
-        break;
-      }
+      __builtin_amdgcn_s_sleep(2);
     }
-  }
-#pragma unroll
-  for (int src = 0; src < kWorld; ++src) {
-    x[src] = (src == p.rank) ? self_x : line_piece(a[src]);
   }
 
   // The row's last lane holds every source's LSE: it runs the weights, in the combine's order,
-  // and hands them to the row's lanes.
+  // and hands them to the row's lanes. Unpack a[src] on the fly to avoid keeping both a[kWorld]
+  // and x[kWorld] live simultaneously (~32 VGPRs saved).
   float lse[kWorld];
 #pragma unroll
   for (int src = 0; src < kWorld; ++src) {
-    lse[src] = sanitize_lse(__uint_as_float(x[src].w[1]));
+    const uint32_t lse_bits = (src == p.rank)
+                                  ? self_x.w[1]
+                                  : ((a[src].y & 0x00ffffffu) | (a[src].z << 24));
+    lse[src] = sanitize_lse(__uint_as_float(lse_bits));
   }
   float lse_max = lse[0];
 #pragma unroll
@@ -405,14 +438,15 @@ SGL_DEVICE void combine_row(const Params<kWorld>& p, uint32_t flag, int row, int
                                                  : lse_weight_fused(lse[src] - lse_max, p.lse_base_e);
     const float wi = __shfl(w, tail, kWave);
     weight_sum += wi;
+    const Piece px = (src == p.rank) ? self_x : line_piece(a[src]);
     const float f[kLineVals] = {
-        bf16_lo(x[src].w[0]),
-        bf16_hi(x[src].w[0]),
-        bf16_lo(x[src].w[1]),
-        bf16_hi(x[src].w[1]),
-        bf16_lo(x[src].w[2]),
-        bf16_hi(x[src].w[2]),
-        bf16_lo(x[src].w[3]),
+        bf16_lo(px.w[0]),
+        bf16_hi(px.w[0]),
+        bf16_lo(px.w[1]),
+        bf16_hi(px.w[1]),
+        bf16_lo(px.w[2]),
+        bf16_hi(px.w[2]),
+        bf16_lo(px.w[3]),
     };
 #pragma unroll
     for (int e = 0; e < kLineVals; ++e) {
@@ -548,11 +582,14 @@ struct DcpLLPushCombineKernel {
     p.gate_stride_h = gate_stride_h;
     p.out = static_cast<uint8_t*>(out.data_ptr());
     RuntimeCheck((reinterpret_cast<uintptr_t>(p.out) & 15) == 0, "DCP LL push-combine requires 16-byte aligned out");
-    for (int i = 0; i < kWorld; ++i) {
-      p.scratch[i] =
-          reinterpret_cast<uint4*>(reinterpret_cast<char*>(communicator->sg_.signals[i]) + sizeof(aiter::Signal));
+    for (int s = 0; s < kWorld - 1; ++s) {
+      const int peer = (communicator->rank_ + 1 + s) % kWorld;
+      p.peer_rank[s] = peer;
+      p.peer_scratch[s] =
+          reinterpret_cast<uint4*>(reinterpret_cast<char*>(communicator->sg_.signals[peer]) + sizeof(aiter::Signal));
     }
-    p.self_scratch = p.scratch[communicator->rank_];
+    p.self_scratch = reinterpret_cast<uint4*>(
+        reinterpret_cast<char*>(communicator->sg_.signals[communicator->rank_]) + sizeof(aiter::Signal));
     p.epochs = static_cast<int32_t*>(epochs.data_ptr());
     p.status = static_cast<int32_t*>(status.data_ptr());
     p.deadline = deadline;

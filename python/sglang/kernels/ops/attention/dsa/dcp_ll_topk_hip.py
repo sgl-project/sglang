@@ -25,7 +25,10 @@ if TYPE_CHECKING:
 
 TOPK = 2048
 _SINGLE_PER_THREAD = 32
-_SINGLE_MAX_LOCAL = _SINGLE_PER_THREAD * 512 * 2  # 32,768 local (262k global @ world=8)
+# 32,768 local (262k global @ world=8) + 64-col alignment headroom so static
+# 16-col padded graph buffers (e.g. width=32,784 on K3.1 262k) stay on the
+# single-launch path instead of triggering 2-launch chunked reduction.
+_SINGLE_MAX_LOCAL = _SINGLE_PER_THREAD * 512 * 2 + 64
 _LOCAL_PER_THREAD = 20
 _LOCAL_MIN_CHUNKS = 2
 _FLAG_LINES = 16

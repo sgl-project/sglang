@@ -663,8 +663,8 @@ SGL_DEVICE void ll_exchange_lines(
       for (int line = l; line < kRowLines; line += kGroupThreads) {
         const Piece x = (line < payload_lines) ? load_piece(src_bytes + line * kLineBytes) : Piece{{0u, 0u, 0u, 0u}};
 #pragma nounroll
-        for (int peer = 0; peer < kWorld; ++peer) {
-          if (peer == p.rank) continue;
+        for (int s = 1; s < kWorld; ++s) {
+          const int peer = (p.rank + s) & (kWorld - 1);
           push_line(p.scratch[peer] + base_line + line, x, flag);
         }
       }
