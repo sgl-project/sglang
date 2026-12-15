@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -36,6 +37,42 @@ _FLASHINFER_WEIGHT_UPDATE_ERROR = (
     "its expert weights are reordered and interleaved after loading. "
     "Restart the server with the new checkpoint instead."
 )
+
+
+@functools.lru_cache(maxsize=1)
+def _check_flashinfer_w4afp8_api() -> None:
+    """Fail fast when FlashInfer lacks the SM90 mixed-GEMM W4AFP8 API."""
+    import inspect
+
+    from packaging.version import Version
+
+    from sglang.srt.utils import is_flashinfer_available
+
+    if not is_flashinfer_available():
+        raise RuntimeError("FlashInfer W4AFP8 requires flashinfer-python >= 0.6.18.")
+    import flashinfer
+    from flashinfer import fused_moe
+
+    if Version(flashinfer.__version__) < Version("0.6.18") or not all(
+        callable(getattr(fused_moe, name, None))
+        for name in (
+            "cutlass_fused_moe",
+            "interleave_moe_weights_for_sm90_mixed_gemm",
+            "interleave_moe_scales_for_sm90_mixed_gemm",
+        )
+    ):
+        raise RuntimeError(
+            "FlashInfer W4AFP8 requires the mixed-GEMM APIs from flashinfer-python >= 0.6.18."
+        )
+    required_kwargs = {
+        "use_w4_group_scaling",
+        "use_packed_weights",
+        "use_fused_finalize",
+    }
+    if not required_kwargs.issubset(
+        inspect.signature(fused_moe.cutlass_fused_moe).parameters
+    ):
+        raise RuntimeError("FlashInfer cutlass_fused_moe lacks the packed W4AFP8 API.")
 
 
 class W4AFp8Config(QuantizationConfig):
@@ -172,6 +209,7 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
         self.load_up_proj_weight_first = self.use_flashinfer
         if self.use_flashinfer:
             self._validate_flashinfer_config()
+            layer._flashinfer_w4afp8_prepared = False
             if params_dtype != torch.bfloat16:
                 raise ValueError("FlashInfer W4AFP8 requires BF16 model activations.")
             if hidden_size % 128 or intermediate_size_per_partition % 128:
@@ -373,13 +411,8 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
             )
 
     def _validate_flashinfer_config(self) -> None:
-        import inspect
-
-        from packaging.version import Version
-
         from sglang.srt.layers.moe.utils import get_moe_a2a_backend
-        from sglang.srt.runtime_context import get_exec
-        from sglang.srt.utils import is_flashinfer_available
+        from sglang.srt.runtime_context import get_exec, get_parallel
 
         a2a = get_moe_a2a_backend()
         if not a2a.is_none():
@@ -387,10 +420,24 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
                 "FlashInfer W4AFP8 supports only --moe-a2a-backend none. "
                 "For DeepEP, use --moe-runner-backend cutlass."
             )
-        # KTransformers scales the combined CPU + GPU output itself.
+        # The model code scales the combined CPU + GPU output for KTransformers.
         if get_exec().moe.kt_weight_path is not None:
             raise ValueError(
                 "FlashInfer W4AFP8 does not support KTransformers CPU experts."
+            )
+        # DWDP gathers per-expert alphas from peers but keeps this rank's
+        # activation scales, so peer experts would run with mismatched scales.
+        if get_parallel().dwdp_size > 1:
+            raise ValueError(
+                "FlashInfer W4AFP8 does not support DWDP. "
+                "Use --moe-runner-backend cutlass."
+            )
+        # OffloaderV2 tracks the expert weight tensors built at init, which
+        # post-loading replaces with interleaved copies.
+        if get_exec().offload.offload_group_size > 0:
+            raise ValueError(
+                "FlashInfer W4AFP8 does not support --offload-group-size. "
+                "Use --cpu-offload-gb or --moe-runner-backend cutlass."
             )
         if self.quant_config.moe_activation_scheme != "static":
             raise ValueError("FlashInfer W4AFP8 requires static activation scales.")
@@ -399,40 +446,29 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
             0,
         ):
             raise ValueError("FlashInfer W4AFP8 requires an SM90 GPU.")
-        if not is_flashinfer_available():
-            raise RuntimeError(
-                "FlashInfer W4AFP8 requires flashinfer-python >= 0.6.18."
-            )
-        import flashinfer
-        from flashinfer import fused_moe
-
-        if Version(flashinfer.__version__) < Version("0.6.18") or not all(
-            callable(getattr(fused_moe, name, None))
-            for name in (
-                "cutlass_fused_moe",
-                "interleave_moe_weights_for_sm90_mixed_gemm",
-                "interleave_moe_scales_for_sm90_mixed_gemm",
-            )
-        ):
-            raise RuntimeError(
-                "FlashInfer W4AFP8 requires the mixed-GEMM APIs from flashinfer-python >= 0.6.18."
-            )
-
-        required_kwargs = {
-            "use_w4_group_scaling",
-            "use_packed_weights",
-            "use_fused_finalize",
-        }
-        if not required_kwargs.issubset(
-            inspect.signature(fused_moe.cutlass_fused_moe).parameters
-        ):
-            raise RuntimeError(
-                "FlashInfer cutlass_fused_moe lacks the packed W4AFP8 API."
-            )
+        _check_flashinfer_w4afp8_api()
 
     def _process_flashinfer_weights(self, layer: Module) -> None:
-        if getattr(layer, "_flashinfer_w4afp8_prepared", False):
+        if layer._flashinfer_w4afp8_prepared:
             return
+
+        # Match the native path: one static scale per GEMM over loaded experts.
+        # Check both before replacing any weight.
+        input_scales = {}
+        for name in ("w13_input_scale", "w2_input_scale"):
+            scale = getattr(layer, name).max().float().reshape(1)
+            # A subnormal scale is positive but its BF16 reciprocal is inf.
+            scale_inv = scale.reciprocal().to(torch.bfloat16)
+            if not bool(
+                torch.isfinite(scale).all()
+                & (scale > 0).all()
+                & torch.isfinite(scale_inv).all()
+            ):
+                raise ValueError(
+                    "FlashInfer W4AFP8 activation scales must be finite and "
+                    "positive, with a finite BF16 reciprocal."
+                )
+            input_scales[name] = scale
 
         from flashinfer.fused_moe import (
             interleave_moe_scales_for_sm90_mixed_gemm,
@@ -463,13 +499,7 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
                     requires_grad=False,
                 ),
             )
-        # Match the native path: one static scale per GEMM over loaded experts.
-        for name in ("w13_input_scale", "w2_input_scale"):
-            scale = getattr(layer, name).max().float().reshape(1)
-            if not bool(torch.isfinite(scale).all() & (scale > 0).all()):
-                raise ValueError(
-                    "FlashInfer W4AFP8 activation scales must be finite and positive."
-                )
+        for name, scale in input_scales.items():
             # Rank-wide: with one local expert its shape still matches EPLB's
             # per-expert filter, so keep it out of expert migration.
             param = Parameter(scale, requires_grad=False)
@@ -520,9 +550,7 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
                 layer.w13_alpha,
                 layer.w2_alpha,
             ],
-            apply_routed_scaling_factor=not getattr(
-                layer, "should_fuse_routed_scaling_factor_in_topk", False
-            ),
+            apply_routed_scaling_factor=not layer.should_fuse_routed_scaling_factor_in_topk,
         )
 
     def apply(

@@ -2100,7 +2100,9 @@ def initialize_dummy_weights(
             continue
         if torch.is_floating_point(param):
             # Neutral FP4 global scales keep fused gate/up projections compatible.
-            if name.endswith(("weight_scale_inv", "weight_scale_2")):
+            # Static activation scales must be positive: random ones can be
+            # negative or give ~1000x reciprocals.
+            if name.endswith(("weight_scale_inv", "weight_scale_2", "input_scale")):
                 param.fill_(1.0)
                 continue
             # A unit SSMax factor (s = 0, b = 1); the DSA indexer rejects non-positive ones.
