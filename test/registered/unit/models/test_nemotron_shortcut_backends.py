@@ -193,6 +193,8 @@ class TestSdsaIndexKeySidecar(CustomTestCase):
         self.assertIs(info.pool_name, PoolName.INDEXER)
         self.assertIs(info.indices_from_pool, PoolName.KV)
         self.assertEqual(info.layer_ids, (0, 3, 7))
+        # A dense MTP draft has no index keys of its own.
+        self.assertTrue(info.draft_may_omit)
         buffer_info = info.buffer_info
         self.assertIsInstance(buffer_info, IndexKeyBufferInfo)
         self.assertIs(buffer_info.key_layout, IndexKeyLayout.KEY_ROWS)

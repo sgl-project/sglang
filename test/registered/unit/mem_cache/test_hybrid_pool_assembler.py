@@ -411,6 +411,44 @@ class TestPackedDraftPairing(CustomTestCase):
                 packed_draft_device_pools=(partial,),
             )
 
+    def _target_with_optional_indexer(self, layer_num=2):
+        # The target allows a draft to omit its index keys, as SDSA's pool does.
+        target = _dsa_pool_stub(layer_num=layer_num)
+        infos = DSATokenToKVPool.get_device_pool_infos(target)
+        target.get_device_pool_infos = lambda: tuple(
+            msgspec.structs.replace(
+                info, draft_may_omit=info.pool_name is PoolName.INDEXER
+            )
+            for info in infos
+        )
+        return target
+
+    def _prepare(self, target, drafts):
+        return prepare_host_pool_config(
+            root=target,
+            full_layer_mapping={i: i for i in range(target.layer_num)},
+            transfer_layer_id_max=target.layer_num,
+            transfer_page_size=64,
+            packed_draft_device_pools=drafts,
+        )
+
+    def test_draft_may_omit_a_sidecar_the_target_allows(self):
+        target = self._target_with_optional_indexer()
+        no_index = _dsa_pool_stub(layer_num=1)
+        no_index.index_key_cache = SimpleNamespace(buffer=[])
+        config = self._prepare(target, (no_index,))
+        self.assertEqual([s.pool_name for s in config.sidecars], [PoolName.INDEXER])
+
+    def test_drafts_must_agree_on_an_optional_sidecar(self):
+        # Sidecar layers are numbered by position among the drafts that carry
+        # them, so a mixed set would map keys to the wrong draft layer.
+        target = self._target_with_optional_indexer()
+        with_index = _dsa_pool_stub(layer_num=1)
+        no_index = _dsa_pool_stub(layer_num=1)
+        no_index.index_key_cache = SimpleNamespace(buffer=[])
+        with self.assertRaisesRegex(ValueError, "some packed drafts"):
+            self._prepare(target, (with_index, no_index))
+
     def test_index_key_layout_mismatch_is_rejected(self):
         target = _dsa_pool_stub(layer_num=2)
         wide = _dsa_pool_stub(layer_num=1)

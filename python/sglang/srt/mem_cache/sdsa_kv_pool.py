@@ -121,11 +121,14 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
                 pool_name=PoolName.INDEXER,
                 indices_from_pool=PoolName.KV,
                 layer_ids=tuple(self.full_attention_layer_id_mapping),
+                draft_may_omit=True,
                 buffer_info=IndexKeyBufferInfo(
                     page_size=self.page_size,
                     compress_ratio=1,
                     key_layout=IndexKeyLayout.KEY_ROWS,
-                    buffers=tuple(b.unsqueeze(1) for b in self.sdsa_index_k_buffer_pool),
+                    buffers=tuple(
+                        b.unsqueeze(1) for b in self.sdsa_index_k_buffer_pool
+                    ),
                 ),
             ),
         )
