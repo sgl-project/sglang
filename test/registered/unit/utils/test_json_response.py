@@ -1,10 +1,12 @@
+import collections
 import dataclasses
 import datetime
 import json
 import sys
 import types
 import unittest
-from enum import Enum
+import uuid
+from enum import Enum, IntEnum
 from unittest import mock
 
 import meteorjson
@@ -118,6 +120,8 @@ class TestJSONResponseUtils(unittest.TestCase):
                         self.assertEqual(parsed["float"], 1e20)
 
     def test_loads_strict_and_fast_json_reject_nonfinite_and_invalid_inputs(self):
+        deep_unclosed = '{"a": ' + "[" * 200_000
+        deep_closed = "[" * 200_000 + "]" * 200_000
         invalid_payloads = [
             b"NaN",
             b"Infinity",
@@ -127,12 +131,25 @@ class TestJSONResponseUtils(unittest.TestCase):
             b'{"x": ' + b"9" * 4301 + b"}",
             b"\xff",
             b"{bad",
+            deep_unclosed,
+            deep_unclosed.encode("utf-8"),
+            deep_closed,
+            deep_closed.encode("utf-8"),
         ]
         for loader in (loads_strict_json, loads_fast_json):
             for raw in invalid_payloads:
                 with self.subTest(loader=loader.__name__, raw=raw[:32]):
                     with self.assertRaises(json.JSONDecodeError):
                         loader(raw)
+
+    def test_loads_strict_json_converts_recursion_error_to_json_decode_error(self):
+        with mock.patch.object(
+            json_response.json,
+            "loads",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            with self.assertRaises(json.JSONDecodeError):
+                loads_strict_json('{"a": [[[]]]}')
 
     def test_dumps_json_preserves_integers_beyond_64_bits(self):
         class _Mode(Enum):
@@ -167,6 +184,85 @@ class TestJSONResponseUtils(unittest.TestCase):
         self.assertEqual(parsed["mode"], "fast")
         self.assertEqual(parsed["box"], {"big": 10**30})
         self.assertEqual(parsed["ts"], "2026-01-02")
+
+    def test_dumps_json_bigint_fallback_non_string_key_parity(self):
+        class _Mode(Enum):
+            FAST = "fast"
+
+        class _BoolEnum(Enum):
+            TRUE = True
+            FALSE = False
+
+        class _NoneEnum(Enum):
+            EMPTY = None
+
+        class _NumEnum(IntEnum):
+            SEVEN = 7
+
+        class _BigEnum(Enum):
+            BIG = 1 << 64
+
+        class _IntSub(int):
+            pass
+
+        big = 1 << 64
+        # Every key type supported by meteorjson's OPT_NON_STR_KEYS must spell
+        # identically whether a sibling value stays in 64-bit range or crosses it.
+        parity_cases = [
+            (
+                "scalars_and_stdlib_types",
+                {
+                    True: "bool_true",
+                    False: "bool_false",
+                    None: "none_val",
+                    2: "pos_int",
+                    -7: "neg_int",
+                    1.5: "float_val",
+                    1e-5: "small_float",
+                    _Mode.FAST: "enum_str",
+                    datetime.date(2026, 1, 2): "date_val",
+                    datetime.datetime(2026, 1, 2, 3, 4, 5): "datetime_val",
+                    datetime.time(3, 4, 5): "time_val",
+                    uuid.UUID("12345678-1234-5678-1234-567812345678"): "uuid_val",
+                },
+            ),
+            ("nan_key", {float("nan"): "nan_key"}),
+            ("inf_key", {float("inf"): "inf_key"}),
+            ("bool_enum_keys", {_BoolEnum.TRUE: "t", _BoolEnum.FALSE: "f"}),
+            ("none_enum_key", {_NoneEnum.EMPTY: "empty"}),
+            ("int_enum_and_sub", {_NumEnum.SEVEN: "seven", _IntSub(9): "nine"}),
+            (
+                "dict_subclass",
+                collections.OrderedDict([(True, "t"), (False, "f"), (None, "n")]),
+            ),
+        ]
+        for name, base in parity_cases:
+            with self.subTest(case=name):
+                in_range = type(base)(base)
+                in_range["n"] = 1
+                out_of_range = type(base)(base)
+                out_of_range["n"] = big
+
+                expected = loads_strict_json(dumps_json(in_range))
+                actual = loads_strict_json(dumps_json(out_of_range))
+                expected["n"] = big
+                self.assertEqual(actual, expected)
+                self.assertEqual(list(actual.keys()), list(expected.keys()))
+
+        # Big-int dict keys (plain int, int subclass, and Enum) also serialize cleanly.
+        for key, expected_key in (
+            (big, str(big)),
+            (-(1 << 63) - 1, str(-(1 << 63) - 1)),
+            (_IntSub(big), str(big)),
+            (_BigEnum.BIG, str(big)),
+        ):
+            with self.subTest(bigint_key=repr(key)):
+                parsed = loads_strict_json(dumps_json({key: "ok", True: "t"}))
+                self.assertEqual(parsed, {expected_key: "ok", "true": "t"})
+
+        # Unsupported non-string keys still raise JSONEncodeError on fallback.
+        with self.assertRaises(meteorjson.JSONEncodeError):
+            dumps_json({"big": big, (1, 2): "bad"})
 
     def test_orjson_route_preserves_bigints_and_400s_on_nonfinite_numbers(self):
         from sglang.srt.entrypoints import http_server

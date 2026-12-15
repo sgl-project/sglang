@@ -89,7 +89,7 @@ def loads_strict_json(raw: Union[str, bytes, bytearray]) -> Any:
         )
     except json.JSONDecodeError:
         raise
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         doc = raw if isinstance(raw, str) else ""
         raise json.JSONDecodeError(str(exc), doc, 0) from exc
 
@@ -122,11 +122,33 @@ def _stdlib_json_default(obj: Any) -> Any:
         raise
 
 
+def _normalize_json_key(key: Any) -> str:
+    """Serialize a dict key identically to ``meteorjson`` with ``OPT_NON_STR_KEYS``."""
+    key_type = type(key)
+    if key_type is str:
+        return key
+    if key_type is int:
+        return str(key)
+    if key_type is bool:
+        return "true" if key else "false"
+    if key is None:
+        return "null"
+    if isinstance(key, Enum):
+        return _normalize_json_key(key.value)
+    try:
+        encoded = meteorjson.dumps({key: 0}, option=ORJSON_RESPONSE_OPTIONS)
+    except meteorjson.JSONEncodeError as exc:
+        if "64-bit range" in str(exc) and isinstance(key, int):
+            return str(int(key))
+        raise
+    return next(iter(loads_strict_json(encoded)))
+
+
 def _normalize_for_stdlib_json(value: Any) -> Any:
     value_type = type(value)
     if value_type is dict:
         return {
-            (k if type(k) is str else str(k)): _normalize_for_stdlib_json(v)
+            _normalize_json_key(k): _normalize_for_stdlib_json(v)
             for k, v in value.items()
         }
     if value_type is list or value_type is tuple:
@@ -146,7 +168,7 @@ def _normalize_for_stdlib_json(value: Any) -> Any:
         return _normalize_for_stdlib_json(value.item())
     if isinstance(value, dict):
         return {
-            (k if isinstance(k, str) else str(k)): _normalize_for_stdlib_json(v)
+            _normalize_json_key(k): _normalize_for_stdlib_json(v)
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
@@ -161,7 +183,7 @@ def dumps_json(content: Any) -> bytes:
     try:
         return meteorjson.dumps(content, option=ORJSON_RESPONSE_OPTIONS)
     except meteorjson.JSONEncodeError as exc:
-        if "Integer exceeds 64-bit range" not in str(exc):
+        if "64-bit range" not in str(exc):
             raise
         normalized = _normalize_for_stdlib_json(content)
         return json.dumps(

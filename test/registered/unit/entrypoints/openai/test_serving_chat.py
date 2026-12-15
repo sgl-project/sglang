@@ -5780,8 +5780,15 @@ class BigIntToolArgumentsTestCase(CustomTestCase):
         self.assertIs(type(parsed["sci_float"]), float)
         self.assertEqual(parsed["sci_float"], 1e20)
 
-        for bad in ('{"x": NaN}', '{"x": Infinity}', '{"x": 1e400}', "[1]", "{bad"):
-            with self.subTest(bad=bad):
+        for bad in (
+            '{"x": NaN}',
+            '{"x": Infinity}',
+            '{"x": 1e400}',
+            "[1]",
+            "{bad",
+            '{"a": ' + "[" * 200_000,
+        ):
+            with self.subTest(bad=bad[:32]):
                 with self.assertRaises(ValueError):
                     parse_tool_call_arguments(bad)
 
