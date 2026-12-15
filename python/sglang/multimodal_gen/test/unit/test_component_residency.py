@@ -1,5 +1,6 @@
 import sys
 import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -609,6 +610,106 @@ def test_component_offload_warmup_preload_partial_oom_moves_module_to_cpu(
     torch.testing.assert_close(module(x.cuda()).cpu(), expected_output)
     strategy.finish_request(module, use, state, preferred=False)
     assert all(tensor.device.type == "cpu" for tensor in module.state_dict().values())
+
+
+def _accelerator() -> torch.device | None:
+    # indexed like get_local_torch_device(), so a half-moved module looks ready
+    if torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    if torch.backends.mps.is_available():
+        return torch.device("mps", 0)
+    return None
+
+
+@pytest.mark.skipif(_accelerator() is None, reason="requires an accelerator")
+@pytest.mark.parametrize(
+    "strategy_cls", [ComponentOffloadStrategy, SnapshotOffloadStrategy]
+)
+def test_component_offload_retries_cleanly_after_partial_device_oom(
+    monkeypatch, strategy_cls
+):
+    device = _accelerator()
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    module_to_device = residency_strategies._module_to_local_device
+    failed = []
+
+    def oom_after_first_child(module, *, dtype=None):
+        if failed:
+            return module_to_device(module, dtype=dtype)
+        failed.append(True)
+        module[0].to(device)
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(
+        residency_strategies, "_module_to_local_device", oom_after_first_child
+    )
+    strategy = strategy_cls()
+    module = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    host_storage = {name: p.data_ptr() for name, p in module.named_parameters()}
+    x = torch.randn(2, 4)
+    expected = module(x)
+    use = ComponentUse("TextEncodingStage", "text_encoder")
+
+    with pytest.raises(torch.OutOfMemoryError):
+        strategy.prepare_for_use(module, use, ResidencyState())
+
+    assert {p.device.type for p in module.parameters()} == {"cpu"}
+    if strategy_cls is SnapshotOffloadStrategy:
+        # the snapshot's host storage comes back instead of a fresh D2H copy
+        assert {
+            name: p.data_ptr() for name, p in module.named_parameters()
+        } == host_storage
+
+    strategy.prepare_for_use(module, use, ResidencyState())
+    assert {p.device.type for p in module.parameters()} == {device.type}
+    torch.testing.assert_close(module(x.to(device)).cpu(), expected)
+    strategy.finish_use(module, use, ResidencyState())
+
+
+@pytest.mark.parametrize(
+    "prefetch, snapshot", [(False, False), (True, False), (False, True)]
+)
+def test_component_offload_restores_cpu_after_failed_device_transfer(
+    monkeypatch, prefetch, snapshot
+):
+    stream = Mock()
+    device_module = SimpleNamespace(
+        Stream=lambda device: stream,
+        stream=lambda _: nullcontext(),
+        synchronize=Mock(),
+        empty_cache=Mock(),
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: prefetch)
+    monkeypatch.setattr(
+        residency_strategies, "get_local_torch_device", lambda: torch.device("cpu")
+    )
+    monkeypatch.setattr(
+        residency_strategies, "_module_ready_on_local_device", lambda *a, **k: False
+    )
+    module = torch.nn.Linear(2, 2)
+    host_weights = {name: p.detach().clone() for name, p in module.named_parameters()}
+    if snapshot:
+        module.__dict__["_offload_weight_snapshot"] = host_weights
+    monkeypatch.setattr(module, "to", Mock(wraps=module.to))
+    strategy = ComponentOffloadStrategy()
+    error = torch.OutOfMemoryError("CUDA out of memory")
+    monkeypatch.setattr(strategy, "_load_component", Mock(side_effect=error))
+    load = strategy.prefetch_for_use if prefetch else strategy.prepare_for_use
+
+    with pytest.raises(torch.OutOfMemoryError):
+        load(module, ComponentUse("DenoiseStage", "transformer"), ResidencyState())
+
+    if snapshot:
+        # weights come back from the host snapshot; only buffers are moved
+        module.to.assert_called_once_with("cpu")
+        assert weight_snapshot(module) is None
+        assert module.weight.data_ptr() == host_weights["weight"].data_ptr()
+    else:
+        module.to.assert_called_once_with("cpu", non_blocking=False)
+    assert stream.synchronize.call_count == int(prefetch)
+    device_module.empty_cache.assert_called_once_with()
+    assert strategy._ready_events == {}
 
 
 def test_request_tail_uses_dynamic_component_instance():
