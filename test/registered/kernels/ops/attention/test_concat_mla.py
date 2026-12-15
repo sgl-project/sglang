@@ -286,8 +286,7 @@ def test_concat_mla_absorb_q_jit_into_padded_heads(dim_0: int) -> None:
 
 FP8 = torch.float8_e4m3fn
 requires_fp8_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() < (8, 9),
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
     reason="float8_e4m3fn concat_and_cast_q_fp8_heads requires CUDA SM89+",
 )
 
