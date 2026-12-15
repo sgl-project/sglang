@@ -47,6 +47,7 @@ from huggingface_hub.errors import HfHubHTTPError
 from pydantic import BaseModel, ConfigDict, ValidationInfo, model_validator
 from tqdm.auto import tqdm
 
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import (
     _DEFAULT_LOAD_GROUP,
     LoadConfig,
@@ -770,8 +771,10 @@ def _find_local_hf_snapshot_dir_unlocked(
         for pattern in allow_patterns:
             matched_files = glob.glob(os.path.join(found_local_snapshot_dir, pattern))
             for f in matched_files:
-                # os.path.exists returns False for broken symlinks.
-                if not os.path.exists(f):
+                # Skip trie metadata and broken symlinks.
+                if os.path.basename(
+                    f
+                ) == TRIE_OUTPUT_HEAD_FILENAME or not os.path.exists(f):
                     continue
                 local_weight_files.append(f)
     except Exception as e:
@@ -886,6 +889,11 @@ def download_weights_from_hf(
                 local_dir = find_local_repo_dir(model_name_or_path, revision)
                 file_list = os.listdir(local_dir) if local_dir else []
 
+            file_list = [
+                path
+                for path in file_list
+                if os.path.basename(path) != TRIE_OUTPUT_HEAD_FILENAME
+            ]
             # depending on what is available we download different things
             for pattern in allow_patterns:
                 matching = fnmatch.filter(file_list, pattern)
