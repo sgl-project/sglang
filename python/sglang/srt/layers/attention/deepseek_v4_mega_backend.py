@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
@@ -23,12 +25,56 @@ def interleave_query_rows(x: torch.Tensor, num_heads: int) -> torch.Tensor:
     return x.view(num_heads, 32, 16, -1).transpose(0, 1).reshape(x.shape)
 
 
+@triton.jit
+def _pack_query_triton_kernel(
+    q_ptr,
+    out_ptr,
+    HEADS: tl.constexpr,
+    PADDED_HEADS: tl.constexpr,
+    G_TILE: tl.constexpr,
+):
+    pid_t = tl.program_id(0)
+    pid_g = tl.program_id(1)
+    g_off = pid_g * G_TILE + tl.arange(0, G_TILE)
+    h_off = tl.arange(0, HEADS)
+    e_off = tl.arange(0, 16)
+    q_idx = (
+        pid_t * (HEADS * 512)
+        + h_off[:, None, None] * 512
+        + g_off[None, :, None] * 16
+        + e_off[None, None, :]
+    )
+    val = tl.load(q_ptr + q_idx)
+    val_t = tl.trans(val, (1, 0, 2))
+    o_idx = (
+        pid_t * (PADDED_HEADS * 512)
+        + g_off[:, None, None] * (PADDED_HEADS * 16)
+        + h_off[None, :, None] * 16
+        + e_off[None, None, :]
+    )
+    tl.store(out_ptr + o_idx, val_t)
+
+
 def pack_query(
     q: torch.Tensor, padded_heads: int, out: Optional[torch.Tensor] = None
 ) -> torch.Tensor:
     tokens, heads, _ = q.shape
     if out is None:
         out = q.new_zeros(tokens, padded_heads, HEAD_DIM)
+    if (
+        tokens >= 128
+        and q.shape[2] == HEAD_DIM
+        and q.is_cuda
+        and q.is_contiguous()
+        and out.is_contiguous()
+        and heads in (16, 32, 64)
+        and padded_heads >= heads
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        _pack_query_triton_kernel[(tokens, 2)](
+            q, out, HEADS=heads, PADDED_HEADS=padded_heads, G_TILE=16, num_warps=8
+        )
+        return out
     out.view(tokens, 32, padded_heads, 16)[:, :, :heads] = q.view(
         tokens, heads, 32, 16
     ).transpose(1, 2)
