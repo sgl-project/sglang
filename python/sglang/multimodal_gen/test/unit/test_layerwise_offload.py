@@ -1789,6 +1789,42 @@ def test_layerwise_mixed_dtype_uses_run_each_use_in_its_dtype(monkeypatch):
         strategy.finish_use(comp, use, SimpleNamespace())
 
 
+class _TwoGroupLinearStack(torch.nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["first", "second"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = torch.nn.ModuleList([torch.nn.Linear(4, 4) for _ in range(2)])
+        self.second = torch.nn.ModuleList([torch.nn.Linear(4, 4) for _ in range(3)])
+
+    def forward(self, x):
+        for block in [*self.first, *self.second]:
+            x = block(x)
+        return x
+
+
+@pytest.mark.parametrize("failing_group", [0, 1])
+def test_failed_disable_offload_keeps_the_module_streaming(monkeypatch, failing_group):
+    """A layer load that fails while disabling offload (e.g. a CUDA OOM) must
+    leave every layer group streaming, so later forwards still produce outputs."""
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[failing_group]
+
+    def _oom():
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(manager, "load_all_layers", _oom)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        model.disable_offload()
+
+    assert torch.equal(model(x), expected)
+    assert all(manager.enabled for manager in model.layerwise_offload_managers)
+
+
 def test_enable_offload_rearms_after_disable(monkeypatch):
     model = _configure_mixin_model(monkeypatch)
     # blocks[2] holds a placeholder right after configure; the real values are
