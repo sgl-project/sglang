@@ -344,6 +344,66 @@ def test_selector_gathers_global_candidates_across_vocab_shards(monkeypatch):
     torch.testing.assert_close(unary_logits, expected_logits.float())
 
 
+@pytest.mark.parametrize("has_own_lm_head,expected_token", [(False, 0), (True, 2)])
+def test_sampling_head_selects_the_checkpoint_vocabulary(
+    has_own_lm_head, expected_token
+):
+    from sglang.srt.lora.layers import BaseLayerWithLoRA
+    from sglang.srt.speculative.dflash_worker_v2 import _resolve_dflash_sampling_head
+
+    target_head = torch.nn.Linear(2, 3, bias=False)
+    draft_head = torch.nn.Linear(2, 3, bias=False)
+    with torch.no_grad():
+        target_head.weight.copy_(torch.tensor([[3.0, 0.0], [0.0, 0.0], [-3.0, 0.0]]))
+        draft_head.weight.copy_(torch.tensor([[-3.0, 0.0], [0.0, 0.0], [3.0, 0.0]]))
+    head = _resolve_dflash_sampling_head(
+        SimpleNamespace(own_lm_head=draft_head),
+        SimpleNamespace(lm_head=BaseLayerWithLoRA(target_head, lora_backend=None)),
+        has_own_lm_head=has_own_lm_head,
+        draft_tp_size=2,
+    )
+    if not has_own_lm_head:
+        assert head is target_head
+    tokens = torch.argmax(
+        torch.nn.functional.linear(torch.tensor([[1.0, 0.0]]), head.weight), dim=-1
+    )
+    assert tokens.tolist() == [expected_token]
+
+
+@pytest.mark.parametrize("weight_name", ["weight", "qweight"])
+def test_quantized_draft_head_is_rejected_before_tp_sampling(weight_name):
+    from sglang.srt.speculative.dflash_worker_v2 import _resolve_dflash_sampling_head
+
+    head = torch.nn.Module()
+    head.register_parameter(
+        weight_name,
+        torch.nn.Parameter(torch.zeros(3, 2, dtype=torch.uint8), requires_grad=False),
+    )
+    draft = SimpleNamespace(own_lm_head=head)
+    target = SimpleNamespace(lm_head=torch.nn.Linear(2, 3, bias=False))
+    assert (
+        _resolve_dflash_sampling_head(
+            draft, target, has_own_lm_head=True, draft_tp_size=1
+        )
+        is head
+    )
+    with pytest.raises(
+        ValueError, match="quantized draft lm_head.*draft_tp_size=1.*draft_tp_size=2"
+    ):
+        _resolve_dflash_sampling_head(
+            draft, target, has_own_lm_head=True, draft_tp_size=2
+        )
+
+
+def test_sampling_head_requires_the_target_interface_when_borrowed():
+    from sglang.srt.speculative.dflash_worker_v2 import _resolve_dflash_sampling_head
+
+    with pytest.raises(AttributeError, match="lm_head"):
+        _resolve_dflash_sampling_head(
+            SimpleNamespace(), SimpleNamespace(), has_own_lm_head=False, draft_tp_size=1
+        )
+
+
 def _sharded_head(weight, rank):
     """Seven tokens over two ranks; the last rank holds one padded row."""
     start = 4 * rank
@@ -562,7 +622,9 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
             graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
         ),
     )
+    head = torch.nn.Linear(4, 8, bias=False)
     worker = SimpleNamespace(
+        _sampling_lm_head=head,
         block_size=4,
         _target_tp_rank=1,
         selector=None,
@@ -575,9 +637,7 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
         _build_corrector_sampler=lambda max_bs: ("corrector sampler", max_bs),
         _megakernel_dflash_runtime=None,
         _target_worker=SimpleNamespace(
-            model_runner=SimpleNamespace(
-                model=SimpleNamespace(lm_head=torch.nn.Linear(4, 8, bias=False))
-            )
+            model_runner=SimpleNamespace(model=SimpleNamespace(lm_head=head))
         ),
     )
     sampler = worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker)
@@ -1009,6 +1069,8 @@ class _SparseHead(VocabParallelEmbedding):
         (dict(block_verification=True), False),
         # 1000 splits evenly over TP 4, but the LM head pads each shard to 256.
         (dict(vocab_size=1000), False),
+        # Processor padded vocab_size to match LM head, with fewer valid columns.
+        (dict(valid_vocab_limit=1000), False),
         # No vocab-parallel head, so verify never gets a vocab shard.
         (dict(lm_head=None), False),
     ],
@@ -1031,13 +1093,21 @@ def test_sparse_verify_is_built_only_where_it_can_run(case, expected, monkeypatc
         has_selector=True,
         block_verification=False,
         vocab_size=_SPARSE_WORLD * _SPARSE_SHARD,
+        valid_vocab_limit=None,
         lm_head=_SparseHead(),
     )
     args.update(case)
+    valid_vocab_limit = (
+        args["vocab_size"]
+        if args["valid_vocab_limit"] is None
+        else args["valid_vocab_limit"]
+    )
     with envs.SGLANG_OPT_DFLASH_SPARSE_VERIFY.override(args["enabled"]):
         built = sparse_mod.DFlashSparseVerify.create(
             logits_processor=SimpleNamespace(
-                final_logit_softcapping=args["softcap"], vocab_size=args["vocab_size"]
+                final_logit_softcapping=args["softcap"],
+                vocab_size=args["vocab_size"],
+                valid_vocab_limit=valid_vocab_limit,
             ),
             tp_size=args["tp_size"],
             has_selector=args["has_selector"],
