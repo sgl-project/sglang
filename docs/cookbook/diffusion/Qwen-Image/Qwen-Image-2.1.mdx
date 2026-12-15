@@ -2,13 +2,15 @@
 title: Qwen-Image 2.1 and Turbo
 description: "Run Qwen-Image 2.1 and its eight-step Turbo variant with SGLang Diffusion: text-to-image, reference-image editing, and transparent RGBA output."
 modalities: [image]
+use_cases: [image-generation]
+capabilities: [t2i, image-editing]
+highlights: ["RGBA image", "multi-image references", "block-causal attention"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><a href="/cookbook/browse/by-modality?tag=i2i">I2I</a><a href="/cookbook/browse/by-modality?tag=image-editing">Image Editing</a><span>RGBA image</span><span>multi-image references</span><span>block-causal attention</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Qwen/qwen-image-2.1.jsx';
-
-<DiffusionModelTags tags={["RGBA image", "text-to-image", "image editing", "multi-image references", "block-causal attention"]} />
 
 ## 1. Quick start
 
@@ -17,7 +19,7 @@ following the [SGLang Diffusion installation guide](/docs/sglang-diffusion/insta
 Run the commands below inside that environment. Select **Checkpoint weights** for
 `Qwen/Qwen-Image-2.1` or `Qwen/Qwen-Image-2.1-Turbo`; you can also set a local
 checkpoint directory under **Variables**. The recipes
-target NVIDIA CUDA on Linux; the picker marks which workloads have
+target NVIDIA CUDA and Intel Xeon CPUs on Linux; the picker marks which workloads have
 been verified with the full checkpoint.
 
 <Deployment config={config} />
