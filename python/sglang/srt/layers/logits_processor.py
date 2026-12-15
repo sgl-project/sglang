@@ -790,6 +790,9 @@ class LogitsProcessor(nn.Module):
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
+            # An LM head split over a vocab-parallel group (--lm-head-vp-size)
+            # holds a VP-relative shard; the sampler reduces over the TP group.
+            and self._lm_head_vp_group is None
             and not self.return_full_logits
             and self.final_logit_softcapping is None
             and self.rl_on_policy_target is None

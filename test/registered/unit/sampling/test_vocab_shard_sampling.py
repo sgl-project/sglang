@@ -275,6 +275,7 @@ class TestEnableGate(CustomTestCase):
             use_attn_tp_group=False,
             do_tensor_parallel_all_gather_dp_attn=False,
             use_tp_lm_head_all_to_all=False,
+            _lm_head_vp_group=None,
             return_full_logits=False,
             final_logit_softcapping=None,
             rl_on_policy_target=None,
@@ -283,12 +284,15 @@ class TestEnableGate(CustomTestCase):
         )
         # A padded vocabulary is masked only when the shards are gathered.
         padded = dict(eligible, valid_vocab_size=100)
-        for cls, attrs, expected in (
-            (_Stock, eligible, True),
-            (_PostProcessed, eligible, False),
-            (_Stock, padded, False),
+        # An LM head split over a vocab-parallel group holds a VP-relative shard.
+        vocab_parallel = dict(eligible, _lm_head_vp_group=object())
+        for case, cls, attrs, expected in (
+            ("stock", _Stock, eligible, True),
+            ("_get_logits override", _PostProcessed, eligible, False),
+            ("padded vocabulary", _Stock, padded, False),
+            ("LM-head VP group", _Stock, vocab_parallel, False),
         ):
-            with self.subTest(cls=cls.__name__, padded=attrs is padded):
+            with self.subTest(case=case):
                 head = cls()
                 for name, value in attrs.items():
                     setattr(head, name, value)
