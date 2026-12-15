@@ -68,9 +68,15 @@ def qsa_prefill_topk(
     splits: int = 0,
     scores: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """int32 [rows, 512] indices, relative to ``row_starts``, of each row's 512 best keys,
-    ties to the lower index; shorter rows get 0..len-1, then -1. ``scores`` (fp32)
-    receives the raw sums of the longer rows."""
+    """Each row's 512 best keys as int32 [rows, 512] indices relative to ``row_starts``,
+    unordered, ties to the lower index; rows of at most 512 keys get 0..len-1, then -1.
+    SM100/SM103 only.
+
+    ``q``: fp8 e4m3 [rows, >= 4 heads, 128], 16-byte-aligned rows; heads 0-3 are scored.
+    ``k``: contiguous, 16-byte-aligned fp8 e4m3, 128 values per key.
+    ``scores``: optional fp32 [rows, width]; for rows over 512 keys, column j < width
+    receives the sum over heads 0-3 of relu(q . k) for key ``row_starts + j``.
+    """
     out = torch.empty((q.shape[0], _TOPK), dtype=torch.int32, device=q.device)
     _select(
         q,
