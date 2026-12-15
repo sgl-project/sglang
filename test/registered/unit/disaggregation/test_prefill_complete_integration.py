@@ -2172,13 +2172,18 @@ class TestDecodeReadinessPacer(CustomTestCase):
         self.assertEqual(chunk * (PACED_CHUNK // 2), 9.5 * PACED_CHUNK)
 
 
+class _PacedPrefillScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
+    """The prefill loops' batch selection, without a model or the rest of the
+    scheduler."""
+
+
 class TestDecodeReadinessWiring(CustomTestCase):
     """Both prefill loops hand each scheduled batch to the pacer before it
     launches, and finalized bootstraps feed the handshake estimate; without
     either, just_in_time silently degrades to another policy's timing."""
 
     def scheduler_with_cold_pacer(self, req):
-        s = Scheduler.__new__(Scheduler)
+        s = _PacedPrefillScheduler()
         s.enable_hicache_storage = False
         s.disagg_prefill_bootstrap_queue = SimpleNamespace(
             readiness_pacer=DecodeReadinessPacer(chunk_tokens=PACED_CHUNK)
@@ -2211,6 +2216,7 @@ class TestDecodeReadinessWiring(CustomTestCase):
         s = self.scheduler_with_cold_pacer(req)
         enter_scope(self, published_topology(pp_size=2))
         s.init_pp_loop_state = Mock()
+        s.increment_scheduler_iterations = Mock()
         s.pp_loop_size = 1
         s.pause_state = PauseState()
         s.pp_group = SimpleNamespace(is_last_rank=True, cpu_group=object())
@@ -2244,19 +2250,17 @@ class TestDecodeReadinessWiring(CustomTestCase):
 
     def test_finalized_bootstrap_feeds_handshake_estimate(self):
         clock = _Clock()
-        queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
-        queue.readiness_pacer = DecodeReadinessPacer(
-            chunk_tokens=PACED_CHUNK, clock=clock
-        )
-        queue.scheduler = SimpleNamespace(
-            token_to_kv_pool_allocator=SimpleNamespace(page_size=1)
+        # The request already holds a metadata buffer; sizing its sender is not
+        # under test.
+        queue = SimpleNamespace(
+            readiness_pacer=DecodeReadinessPacer(chunk_tokens=PACED_CHUNK, clock=clock),
+            ensure_metadata_buffer=lambda req: True,
+            init_sender=Mock(),
         )
         for _ in range(2):
             req = _paced_req("r", input_len=PACED_CHUNK, handshake=0.5)
-            req.metadata_buffer_index = 0
             req.time_stats = Mock()
-            req.disagg_kv_sender.pop_decode_prefix_len.return_value = 0
-            self.assertTrue(queue.finalize_bootstrap(req))
+            self.assertTrue(PrefillBootstrapQueue.finalize_bootstrap(queue, req))
         # The only other estimates: a 1 s round and a 1 s lead.
         pacer = queue.readiness_pacer
         warm = _paced_req("warm", input_len=PACED_CHUNK)
