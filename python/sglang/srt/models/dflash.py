@@ -1135,6 +1135,7 @@ class DFlashDraftModel(nn.Module):
     supports_fc_tp_split = True
     _embed_cast_dtype: Optional[torch.dtype] = None
     _checkpoint_loaded = False
+    use_hc = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -1532,7 +1533,7 @@ class DFlashDraftModel(nn.Module):
         hidden_states = self.input_adapter(
             input_embeds if dt is None else input_embeds.to(dt)
         )
-        if self.hc_mixer is not None:
+        if self.use_hc:
             hidden_states = hidden_states.repeat(1, self.hc_count)
         residual: Optional[torch.Tensor] = None
         attn_kwargs = {}
@@ -1556,7 +1557,7 @@ class DFlashDraftModel(nn.Module):
             )
 
         if hidden_states.numel() != 0:
-            if self.hc_mixer is not None:
+            if self.use_hc:
                 hidden_states, _ = self.hc_mixer.mix(hidden_states)
             elif residual is None:
                 hidden_states = self.norm(hidden_states)
