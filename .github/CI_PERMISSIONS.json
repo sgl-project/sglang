@@ -272,7 +272,7 @@
     "htyu": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
-        "cooldown_interval_minutes": 0,
+        "cooldown_interval_minutes": 15,
         "reason": "TLX kernels (Meta)"
     },
     "htzo": {
@@ -386,7 +386,7 @@
     "plotfi": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
-        "cooldown_interval_minutes": 0,
+        "cooldown_interval_minutes": 15,
         "reason": "TLX kernels (Meta)"
     },
     "polisettyvarma": {
@@ -488,7 +488,7 @@
     "wlei-llvm": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
-        "cooldown_interval_minutes": 0,
+        "cooldown_interval_minutes": 15,
         "reason": "TLX kernels (Meta)"
     },
     "xinguozhu-2026": {
@@ -548,7 +548,7 @@
     "zztbit": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
-        "cooldown_interval_minutes": 0,
+        "cooldown_interval_minutes": 15,
         "reason": "TLX kernels (Meta)"
     }
 }
