@@ -75,10 +75,10 @@ class _PPStage:
         self.scheduler = s
         self.done = {}
 
-    def run(self):
+    def run(self, *, pp_size=2, async_depth=0):
         # Communication is mocked: no dedicated communication stream.
         with (
-            get_parallel().override(pp_size=2, pp_async_batch_depth=0),
+            get_parallel().override(pp_size=pp_size, pp_async_batch_depth=async_depth),
             envs.SGLANG_PP_COMM_OVERLAP.override(False),
         ):
             try:
@@ -104,7 +104,7 @@ class _PPStage:
         read_done, self.done[batch] = self._launch_forward(batch)
         runner = self.scheduler.model_worker.last_shared_read_runner
         runner.shared_read_done_event = read_done if self.reads_end_early else None
-        return SimpleNamespace(), None
+        return SimpleNamespace(), self.done[batch]
 
     def _take_output(self, next_first_rank_mb_id, next_mb_id):
         batch = self.scheduler.mbs[next_mb_id]
@@ -148,6 +148,56 @@ class TestPPLoopBarrierPlacement(CustomTestCase):
             log=log,
         )
         stage.run()
+        return log
+
+    def test_last_stage_orders_next_recv_after_forward(self):
+        """The next TP gather can race graph collectives after shared reads end."""
+        for enabled, last, dedicated, expected in (
+            (True, True, False, "schedule"),
+            (True, True, True, "comm"),
+            (False, True, False, None),
+            (False, True, True, None),
+            (True, False, False, None),
+            (True, False, True, None),
+        ):
+            with (
+                self.subTest(enabled=enabled, last=last, dedicated=dedicated),
+                envs.SGLANG_PP_LAST_STAGE_STREAM_ORDERING.override(enabled),
+            ):
+                log = self._run_ordering(last, dedicated)
+                launched = log.index(("forward", "launch", "A, chunk 1"))
+                recv = log.index(("recv",), launched)
+                waits = [e for e in log if e[1:] == ("wait", "done A, chunk 1")]
+                if expected is None:
+                    self.assertEqual(waits, [])
+                else:
+                    self.assertEqual(waits, [(expected, "wait", "done A, chunk 1")])
+                    self.assertIn(waits[0], log[launched + 1 : recv])
+
+    def _run_ordering(self, last, dedicated):
+        log = []
+        stage = _PPStage(
+            schedule_stream=_LoggingStream("schedule", log),
+            forward_stream=_LoggingStream("forward", log),
+            launch_forward=lambda batch: ("reads", f"done {batch}"),
+            write_row=lambda owner: None,
+            reads_end_early=True,
+            log=log,
+        )
+        s = stage.scheduler
+        s.pp_group.is_last_rank = last
+        s._pp_send_reqs_to_next_stage = mock.Mock(return_value=[])
+        s._pp_send_proxy_to_next_stage = mock.Mock()
+        s._pp_recv_proxy_tensors.side_effect = lambda: log.append(("recv",))
+        if dedicated:
+            init = s.init_pp_loop_state
+
+            def init_with_comm_stream():
+                init()
+                s.pp_comm_stream = _LoggingStream("comm", log)
+
+            s.init_pp_loop_state = init_with_comm_stream
+        stage.run(pp_size=4, async_depth=1)
         return log
 
     def test_row_reuse_waits_for_the_running_chunk(self):
