@@ -261,7 +261,7 @@ def _inspect_expert_storage(
     # differ from it in shape or dtype.
     backing = torch_npu._C._tensor_construct_from_storage(weight.untyped_storage())
     physical_elements = torch_npu.get_storage_size(backing)
-    npu_format = torch_npu.get_npu_format(backing)
+    npu_format = torch.ops.npu.get_npu_format(backing)
     is_base_format = npu_format in _BASE_FORMATS
     # Check the actual storage format: requesting NZ (29) can produce a C0
     # variant, such as 50 for packed FP4. Expert-block checks below still apply.
@@ -329,12 +329,13 @@ def _validate_nz_expert_blocks(
     """Validate NZ expert boundaries and return the full storage's expert count."""
     if backing.ndim != _NZ_EXPERT_WEIGHT_NDIM or weight.ndim != _NZ_EXPERT_WEIGHT_NDIM:
         raise ValueError("NPU EPLB requires 3D batched NZ expert weights.")
-    elements_per_expert = weight.stride(0)
+    # ModelSlim exposes INT8 NZ allocations through INT32 views.
+    # Compare logical row boundaries in bytes, before NZ padding.
+    row_bytes = weight.stride(0) * weight.element_size()
     total_experts = backing.shape[0]
     if (
-        weight.element_size() != backing.element_size()
-        or elements_per_expert != backing.stride(0)
-        or backing.numel() != total_experts * elements_per_expert
+        row_bytes != backing.stride(0) * backing.element_size()
+        or backing.numel() * backing.element_size() != total_experts * row_bytes
     ):
         raise ValueError("NPU EPLB requires the original NZ expert blocks.")
     if total_experts <= 0 or physical_elements % total_experts:
