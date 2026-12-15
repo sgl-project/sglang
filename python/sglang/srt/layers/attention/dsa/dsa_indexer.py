@@ -55,7 +55,10 @@ from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
     bcg_dsa_indexer_prefill_split,
     pcg_dsa_indexer_prefill_split,
 )
-from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+    DSATopKBackend,
+    TopkTransformMethod,
+)
 from sglang.srt.layers.attention.dsa.halops_prefill_topk import (
     halops_prefill_topk_pays_off,
     warmup_halops_prefill_topk,
@@ -697,8 +700,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.is_set():
             use_prefill_lite_topk = envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get()
         else:
-            use_prefill_lite_topk = envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get() or (
-                config is not None and is_mistral_large_4(config)
+            # FlashInfer and torch top-k keep their determinism and tie-break settings.
+            use_prefill_lite_topk = (
+                config is not None
+                and is_mistral_large_4(config)
+                and DSATopKBackend(get_exec().kernel.dsa_topk_backend).is_sgl_kernel()
             )
         if not (
             use_prefill_lite_topk

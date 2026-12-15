@@ -775,9 +775,9 @@ class TestMistralLarge4IndexerSSMax(CustomTestCase):
         factor = log1p_pos[:4, None] * s + b
         self.assertTrue(torch.equal(out, (weights.float() * factor).to(weights.dtype)))
 
-    def test_sampled_prefill_topk_defaults_on_for_ml4_and_respects_opt_out(self):
-        """ML4 enables LITE_TOPK by default when SGLANG_OPT_USE_PREFILL_LITE_TOPK
-        is unset, respects explicit =0 opt-out, and leaves other models off."""
+    def test_sampled_prefill_topk_defaults_on_for_ml4_with_sgl_kernel_topk(self):
+        """An unset SGLANG_OPT_USE_PREFILL_LITE_TOPK enables LITE_TOPK for ML4 only on
+        the sgl-kernel DSA top-k; an explicit value wins on every backend."""
         indexer = object.__new__(Indexer)
         indexer._INDEX_K_DTYPE = "fp8"
         indexer.n_heads = 64
@@ -786,6 +786,7 @@ class TestMistralLarge4IndexerSSMax(CustomTestCase):
         indexer.num_local_tokens = 0
         indexer.linear_gate = None
 
+        lite = dsa_indexer_mod.SampledPrefillTopk.LITE_TOPK
         ml4_cfg = SimpleNamespace(architectures=["MistralLarge4ForCausalLM"])
         other_cfg = SimpleNamespace(architectures=["DeepseekV32ForCausalLM"])
         clean_env = {
@@ -795,16 +796,25 @@ class TestMistralLarge4IndexerSSMax(CustomTestCase):
         }
 
         with (
-            patch.object(dsa_indexer_mod, "is_fp8_indexer_supported", return_value=True),
+            patch.object(
+                dsa_indexer_mod, "is_fp8_indexer_supported", return_value=True
+            ),
             patch.dict(os.environ, clean_env, clear=True),
         ):
-            self.assertEqual(
-                indexer._choose_sampled_prefill_topk(ml4_cfg),
-                dsa_indexer_mod.SampledPrefillTopk.LITE_TOPK,
-            )
-            self.assertIsNone(indexer._choose_sampled_prefill_topk(other_cfg))
-            with patch.dict(os.environ, {"SGLANG_OPT_USE_PREFILL_LITE_TOPK": "0"}):
-                self.assertIsNone(indexer._choose_sampled_prefill_topk(ml4_cfg))
+            with get_context().override_server_args(dsa_topk_backend="sgl-kernel"):
+                self.assertEqual(indexer._choose_sampled_prefill_topk(ml4_cfg), lite)
+                self.assertIsNone(indexer._choose_sampled_prefill_topk(other_cfg))
+                with patch.dict(os.environ, {"SGLANG_OPT_USE_PREFILL_LITE_TOPK": "0"}):
+                    self.assertIsNone(indexer._choose_sampled_prefill_topk(ml4_cfg))
+            for backend in ("flashinfer", "torch"):
+                with get_context().override_server_args(dsa_topk_backend=backend):
+                    self.assertIsNone(indexer._choose_sampled_prefill_topk(ml4_cfg))
+                    with patch.dict(
+                        os.environ, {"SGLANG_OPT_USE_PREFILL_LITE_TOPK": "1"}
+                    ):
+                        self.assertEqual(
+                            indexer._choose_sampled_prefill_topk(ml4_cfg), lite
+                        )
 
 
 if __name__ == "__main__":
