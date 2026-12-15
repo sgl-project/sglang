@@ -89,29 +89,27 @@ class CommandTest(CustomTestCase):
             "0",
         )
 
-    def test_the_defaults_the_sweep_turns_off_are_passed_on_and_nothing_is_passed_otherwise(
-        self,
-    ):
-        plain = round_._benchmark_command(self.parse(), 0, "eager", "pkg.Comm", 4)
-        self.assertNotIn("--no-default-skips", plain)
-        turned_off = round_._benchmark_command(
-            self.parse("--no-default-skips"), 0, "eager", "pkg.Comm", 4
+    def test_only_the_trees_the_sweep_named_are_passed_on(self):
+        command = round_._benchmark_command(
+            self.parse("--sglang-dir", "s"), 0, "eager", "pkg.Comm", 4
         )
-        self.assertIn("--no-default-skips", turned_off)
+        self.assertEqual(self.value(command, "--sglang-dir"), "s")
+        self.assertNotIn("--aiter-dir", command)
 
     def test_the_command_is_accepted_by_the_all_reduce_backend_parser(self):
-        for extra in ([], ["--no-default-skips"]):
-            args = self.parse("--skip", "x", "--n-iter", "4", "--burst", "2", *extra)
-            command = round_._benchmark_command(args, 1, "eager", "pkg.Comm", 4)
-            parsed = all_reduce_worker.parse_args(
-                command[command.index("sglang.auto_tune.all_reduce_worker") + 1 :]
-            )
-            self.assertEqual(parsed.reduce_backend, "pkg.Comm")
-            self.assertEqual(parsed.mode, "eager")
-            self.assertEqual(parsed.sizes, [1024, 4096])
-            self.assertEqual((parsed.round, parsed.n_iter, parsed.burst), (1, 4, 2))
-            self.assertEqual(parsed.spin_time, 500.0)
-            self.assertEqual(parsed.default_skips, not extra)
+        args = self.parse(
+            "--skip", "x", "--n-iter", "4", "--burst", "2", "--sglang-dir", "s"
+        )
+        command = round_._benchmark_command(args, 1, "eager", "pkg.Comm", 4)
+        parsed = all_reduce_worker.parse_args(
+            command[command.index("sglang.auto_tune.all_reduce_worker") + 1 :]
+        )
+        self.assertEqual(parsed.reduce_backend, "pkg.Comm")
+        self.assertEqual(parsed.mode, "eager")
+        self.assertEqual(parsed.sizes, [1024, 4096])
+        self.assertEqual((parsed.round, parsed.n_iter, parsed.burst), (1, 4, 2))
+        self.assertEqual(parsed.spin_time, 500.0)
+        self.assertEqual(parsed.skip, [["x"]])
 
 
 class DevicesTest(CustomTestCase):
@@ -127,7 +125,7 @@ class DevicesTest(CustomTestCase):
 
 class RoundMainTest(CustomTestCase):
     ARGV = ["--devices", "0,1", "--sizes", "1024", "--n-iter", "6", "--modes", "eager", "graph", "--seed", "1",
-            "--round", "3", "--raw-results-dir", "out"]  # fmt: skip
+            "--round", "3", "--sglang-dir", "s", "--raw-results-dir", "out"]  # fmt: skip
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -187,6 +185,12 @@ class RoundMainTest(CustomTestCase):
             started, code = self.run_main([*self.ARGV, *extra])
             self.assertEqual(started, [])
             self.assertNotIn(code, (0, None))
+        # Neither tree named: there is nothing to scan, so there is nothing to time.
+        started, code = self.run_main(
+            [w for w in self.ARGV if w not in ("--sglang-dir", "s")]
+        )
+        self.assertEqual(started, [])
+        self.assertNotIn(code, (0, None))
         started, code = self.run_main(self.ARGV, names=())
         self.assertEqual(started, [])
         self.assertNotIn(code, (0, None))
@@ -207,7 +211,7 @@ class PlanNotesTest(CustomTestCase):
     """The classes the plan leaves out are written to the notes, with the reason, when a raw dir is given."""
 
     ARGS = dict(
-        aiter_dir="a", sglang_dir="s", scandirs=(), qr_quant="FP",
+        aiter_dir="a", sglang_dir="s", qr_quant="FP",
         ignore_acr_max_size=False, ignore_scr_max_size=False, qr_cast_bf16_to_fp16=True, skip=(),
     )  # fmt: skip
 
