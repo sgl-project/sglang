@@ -492,6 +492,9 @@ class HybridCacheController(BaseHiCacheController):
         self._register_thread_trace_info("Prefetch")
         super().prefetch_io_aux_func()
 
+    def _init_prefetch_read_thread(self) -> None:
+        self._register_thread_trace_info("Prefetch")
+
     def _prefetch_producers_alive(self) -> bool:
         thread = self.pp_prefetch_command_thread
         return thread is not None and thread.is_alive()
@@ -2002,6 +2005,8 @@ class HybridCacheController(BaseHiCacheController):
         batch_host_indices: torch.Tensor,
         extra_info: HiCacheStorageExtraInfo,
         kv_derived_transfers: List[PoolTransfer],
+        *,
+        read_sidecars: Optional[Callable[[], bool]] = None,
     ) -> int:
         """Add hybrid request/caller metadata before the inherited KV read."""
         extra_info = HiCacheStorageExtraInfo(
@@ -2014,6 +2019,7 @@ class HybridCacheController(BaseHiCacheController):
             batch_host_indices,
             extra_info,
             kv_derived_transfers,
+            read_sidecars=read_sidecars,
         )
 
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
