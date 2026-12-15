@@ -155,6 +155,12 @@
         "cooldown_interval_minutes": 60,
         "reason": "custom override"
     },
+    "amd-pedghazi": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 60,
+        "reason": "custom override"
+    },
     "aurickq": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
@@ -525,12 +531,6 @@
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
         "cooldown_interval_minutes": 0,
-        "reason": "custom override"
-    },
-    "amd-pedghazi": {
-        "can_tag_run_ci_label": true,
-        "can_rerun_failed_ci": true,
-        "cooldown_interval_minutes": 60,
         "reason": "custom override"
     }
 }
