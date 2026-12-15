@@ -663,6 +663,7 @@ class TestAllocationIntegration(CustomTestCase):
             return msg
 
         mgr.server_socket = SimpleNamespace(recv_multipart=recv_multipart)
+        mgr.server_args = SimpleNamespace(enable_pd_role_switch=False)
         mgr._stopped = False
         mgr._worker_threads = []
         mgr.is_mla_backend = False
