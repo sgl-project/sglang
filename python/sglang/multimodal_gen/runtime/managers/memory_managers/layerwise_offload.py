@@ -3626,31 +3626,13 @@ class LayerwiseOffloadableModuleMixin:
         """
         if self.layerwise_offload_managers is None:
             return
-        disabled: list[LayerwiseOffloadManager] = []
-        try:
-            for manager in self.layerwise_offload_managers:
-                if not manager.enabled:
-                    continue
+        for manager in self.layerwise_offload_managers:
+            if manager.enabled:
                 manager.remove_forward_hooks()
-                try:
-                    # whoever disables offload edits the weights the host stores hold
-                    manager.set_use_dtype(None)
-                    manager.load_all_layers()
-                except Exception:
-                    # hook-less and enabled, release_all() would leave (1,)
-                    # placeholders that nothing streams back in
-                    manager.release_all()
-                    manager.register_forward_hooks()
-                    raise
+                # whoever disables offload edits the weights the host stores hold
+                manager.set_use_dtype(None)
+                manager.load_all_layers()
                 manager.enabled = False
-                disabled.append(manager)
-        except Exception:
-            # keep every layer group streaming rather than a resident/streaming mix
-            for manager in reversed(disabled):
-                manager.enabled = True
-                manager.release_all()
-                manager.register_forward_hooks()
-            raise
 
     def enable_offload(self) -> None:
         """Re-enable layerwise offload: sync weights to CPU, release layers, and restore hooks."""

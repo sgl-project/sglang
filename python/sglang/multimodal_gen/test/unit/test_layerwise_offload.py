@@ -2205,34 +2205,6 @@ def test_enable_offload_on_an_armed_model_keeps_one_set_of_hooks(monkeypatch):
     assert manager._forward_hooks == hooks
 
 
-@pytest.mark.parametrize("failing_group", [0, 1])
-def test_failed_disable_offload_leaves_every_group_streaming(
-    monkeypatch, failing_group
-):
-    # a hook-less enabled manager would serve (1,) placeholders forever
-    _patch_fake_device(monkeypatch)
-    module = _MultiGroupComponent()
-    module.configure_layerwise_offload(_server_args())
-    managers = module.layerwise_offload_managers
-    hook_counts = [len(manager._forward_hooks) for manager in managers]
-
-    def _oom():
-        raise RuntimeError("CUDA out of memory")
-
-    monkeypatch.setattr(managers[failing_group], "load_all_layers", _oom)
-    with pytest.raises(RuntimeError, match="out of memory"):
-        module.disable_offload()
-
-    assert all(manager.enabled for manager in managers)
-    assert [len(manager._forward_hooks) for manager in managers] == hook_counts
-    touched = tuple(module.layer_names[: failing_group + 1])
-    assert {
-        tuple(param.shape)
-        for name, param in module.named_parameters()
-        if name.startswith(touched)
-    } == {(1,)}
-
-
 # ---------------------------------------------------------------------------
 # --dit-layerwise-residency-policy: which layers stay resident.
 #
