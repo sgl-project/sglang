@@ -102,14 +102,14 @@ class EnvField:
             return value
 
     def _read(self) -> Any:
-        value = os.getenv(self.name)
+        value = os.environ.get(self.name)
 
         # Explicitly set to None
         if self._set_to_none:
             assert value == str(None)
             return None
 
-        if not self.is_set():
+        if value is None or (value == "" and self._empty_is_unset):
             return self._resolve_default()
 
         try:
@@ -128,14 +128,13 @@ class EnvField:
 
     @contextmanager
     def override(self, value: Any):
-        backup_present = self.name in os.environ
         backup_value = os.environ.get(self.name)
         backup_set_to_none = self._set_to_none
         self.set(value)
         try:
             yield
         finally:
-            if backup_present:
+            if backup_value is not None:
                 os.environ[self.name] = backup_value
             else:
                 os.environ.pop(self.name, None)
@@ -357,6 +356,7 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
@@ -2712,6 +2712,11 @@ class Envs:
     # one Triton pass; the Ulysses gathered projections are then kept in FP8 only. Needs SGLANG_ROCM_MUSE_DENSE_FP8;
     # =0 keeps BF16 hipBLASLt.
     SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8 = EnvBool(True)
+    # The full-width QKV / O projections of a prefill (the gathered Ulysses ones, and a pipeline stage's) and a
+    # pipeline stage's pooler / unpooler on aiter's FlyDSL preshuffle a8w8 GEMM with a launch tuned per weight
+    # shape (aiter's CK kernel has no tuned config for them); their FP8 copies are then kept in its preshuffle
+    # layout. Same FP8 operands, not the CK kernel's bits.
+    SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE = EnvBool(False)
     # Greedy / simulated target verify keeps the logits vocab-sharded: each rank all-gathers its per-row
     # softcapped argmax ([rows, 2]), not the full logits.
     SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS = EnvBool(True)
@@ -2744,6 +2749,11 @@ class Envs:
     # TP4 / TP8 compact A4 verify: one kernel runs the MoE finalize and pushes the all-reduce over xGMI (bitwise the
     # FlyDSL finalize + aiter two-stage all-reduce).
     SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH = EnvBool(True)
+    # gfx950, TP = EP: re-place the MXFP4 experts across the EP ranks, per layer, from the counted load
+    # (rocm_muse_spark/expert_placement). Off by default: it changes the summation order of the MoE output.
+    SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT = EnvBool(False)
+    # Target-verify rows counted before the re-placement on the verify load.
+    SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT_VERIFY_ROWS = EnvInt(262144)
     SGLANG_ROCM_MUSE_DENSE_TUNED = EnvBool(True)
     SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER = EnvBool(True)
     SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER = EnvBool(True)
@@ -2960,11 +2970,12 @@ def _registered_fields() -> Iterator[EnvField]:
 
 
 def exportable_env_vars() -> dict[str, str]:
-    return {
-        field.name: _exportable_value(os.environ[field.name])
-        for field in sorted(_registered_fields(), key=lambda field: field.name)
+    names = (
+        field.name
+        for field in _registered_fields()
         if not field.secret and field.name in os.environ
-    }
+    )
+    return {name: _exportable_value(os.environ[name]) for name in sorted(names)}
 
 
 def validate_env_values() -> None:
@@ -3022,46 +3033,23 @@ class _DeprecatedEnv:
 # descriptor, use EnvBoolWithAlias / EnvIntWithAlias instead. Once the
 # deprecation period ends, move the entry to REMOVED_ENVS.
 _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
-    "SGLANG_DSPARK_FUSED_ACCEPT_TAIL": _DeprecatedEnv(
+    name: _DeprecatedEnv(
         note="Only the NVIDIA megakernel plugin runs this path now; the "
         "variable has no effect."
-    ),
-    "SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS": _DeprecatedEnv(
-        note="Only the NVIDIA megakernel plugin runs this path now; the "
-        "variable has no effect."
-    ),
-    "SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS": _DeprecatedEnv(
-        note="Only the NVIDIA megakernel plugin runs this path now; the "
-        "variable has no effect."
-    ),
-    "SGLANG_DSPARK_DEFER_CONTEXT_KV": _DeprecatedEnv(
-        note="Only the NVIDIA megakernel plugin runs this path now; the "
-        "variable has no effect."
-    ),
-    "SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK": _DeprecatedEnv(
-        note="Only the NVIDIA megakernel plugin runs this path now; the "
-        "variable has no effect."
-    ),
-    "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD": _DeprecatedEnv(
-        note="Only the NVIDIA megakernel plugin runs this path now; the "
-        "variable has no effect."
-    ),
-    "SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE": _DeprecatedEnv(
-        note="Only the NVIDIA megakernel plugin runs this path now; the "
-        "variable has no effect."
-    ),
-    "SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE": _DeprecatedEnv(
-        note="Only the NVIDIA megakernel plugin runs this path now; the "
-        "variable has no effect."
-    ),
-    "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY": _DeprecatedEnv(
-        note="Only the NVIDIA megakernel plugin runs this path now; the "
-        "variable has no effect."
-    ),
-    "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH": _DeprecatedEnv(
-        note="Only the NVIDIA megakernel plugin runs this path now; the "
-        "variable has no effect."
-    ),
+    )
+    for name in (
+        "SGLANG_DSPARK_FUSED_ACCEPT_TAIL",
+        "SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS",
+        "SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS",
+        "SGLANG_DSPARK_DEFER_CONTEXT_KV",
+        "SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK",
+        "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD",
+        "SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE",
+        "SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE",
+        "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY",
+        "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
+    )
+} | {
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
         "thread pools."
