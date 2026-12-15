@@ -280,6 +280,20 @@ class GigaChat35AttentionMLA(deepseek_v2.DeepseekV2AttentionMLA):
         # calls the norm module itself. Mirrors the Kimi-K3 opt-out.
         self._disable_npu_fused_split_qk_norm = True
 
+        if is_npu():
+            # MLAPO fuses the q/kv norm into the MLA preprocess and would drop
+            # the low-rank gate, so reject it at load time instead of on the
+            # first forward. Needs SGLANG_NPU_USE_MLAPO=0.
+            from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
+                is_mla_preprocess_enabled,
+            )
+
+            if is_mla_preprocess_enabled():
+                raise NotImplementedError(
+                    "GigaChat gated q/kv norms are not supported by the fused "
+                    "Ascend MLA preprocess; unset SGLANG_NPU_USE_MLAPO."
+                )
+
         self.gated_attention = bool(getattr(config, "gated_attention", False))
         self._gate_input: Optional[torch.Tensor] = None
         if self.gated_attention:
@@ -313,17 +327,9 @@ class GigaChat35AttentionMLA(deepseek_v2.DeepseekV2AttentionMLA):
         if method in (AF.MHA_NPU, AF.MLA_NPU):
             # The Ascend MHA-prefill / MLA-decode paths call the norm modules
             # directly once the fused variants are disabled, so they apply the
-            # gated norms. The remaining fused variants read raw norm weights,
-            # so reject them explicitly instead of producing wrong output.
-            from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
-                is_mla_preprocess_enabled,
-            )
-
-            if is_mla_preprocess_enabled():
-                raise NotImplementedError(
-                    "GigaChat gated q/kv norms are not supported by the fused "
-                    "Ascend MLA preprocess; unset SGLANG_NPU_USE_MLAPO."
-                )
+            # gated norms. MLAPO is rejected at load time (see __init__); the
+            # remaining fused variants read raw norm weights, so reject them
+            # explicitly instead of producing wrong output.
             return method
         if method in (
             AF.MLA_ROCM,
