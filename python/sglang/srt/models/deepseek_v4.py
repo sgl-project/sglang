@@ -83,6 +83,10 @@ from sglang.srt.layers.attention.graph_utils import (
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+from sglang.srt.layers.cp.interleave import (
+    attn_cp_interleave_gather,
+    interleave_global_order,
+)
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
@@ -844,8 +848,48 @@ bcg_deepseek_v4_attention_with_output = eager_on_graph(True)(
 )
 
 
-def deepseek_v4_mega_attention_with_output(layer, query, output, attn_sink) -> None:
+class _DeferredMegaBcgInputs(NamedTuple):
+    tail_gathered_kv: Optional[torch.Tensor]
+    low_ratio_inputs: Optional[Tuple[Optional[torch.Tensor], ...]]
+
+
+def _run_deferred_mega_break_inputs(
+    layer,
+    forward_batch: ForwardBatch,
+    tail_gathered_kv: Optional[torch.Tensor],
+    low_ratio_inputs: Optional[Tuple[Optional[torch.Tensor], ...]],
+) -> None:
+    if tail_gathered_kv is not None:
+        num_rows = forward_batch.global_num_token_non_padded_cpu
+        if num_rows > 0:
+            cp_size = get_parallel().attn_cp_size
+            bucket_rows = tail_gathered_kv.shape[0] // cp_size
+            kv = interleave_global_order(
+                tail_gathered_kv,
+                forward_batch.attn_cp_metadata,
+                cp_size=cp_size,
+                physical_rank_len=num_rows,
+                bucket_rows=bucket_rows,
+                reuse_scratch=True,
+            )
+            layer._write_gathered_cp_swa_kv(kv, forward_batch, get_attn_backend())
+    if low_ratio_inputs is not None:
+        x, q_lora, positions = low_ratio_inputs
+        deepseek_v4_low_ratio_sources(layer, x, q_lora, positions)
+
+
+def deepseek_v4_mega_attention_with_output(
+    layer,
+    query,
+    output,
+    attn_sink,
+    tail_gathered_kv=None,
+    low_ratio_inputs=None,
+) -> None:
     forward_batch = get_tc_piecewise_forward_context().forward_batch
+    _run_deferred_mega_break_inputs(
+        layer, forward_batch, tail_gathered_kv, low_ratio_inputs
+    )
     real_num_tokens = forward_batch.global_num_token_non_padded_cpu
     if real_num_tokens:
         layer._mega_core(
@@ -864,9 +908,18 @@ bcg_deepseek_v4_mega_attention_with_output = eager_on_graph(True)(
 
 
 def deepseek_v4_mega_attention_with_mxfp8_output(
-    layer, query, data, scale, attn_sink
+    layer,
+    query,
+    data,
+    scale,
+    attn_sink,
+    tail_gathered_kv=None,
+    low_ratio_inputs=None,
 ) -> None:
     forward_batch = get_tc_piecewise_forward_context().forward_batch
+    _run_deferred_mega_break_inputs(
+        layer, forward_batch, tail_gathered_kv, low_ratio_inputs
+    )
     real_num_tokens = forward_batch.global_num_token_non_padded_cpu
     if real_num_tokens:
         # DeepGEMM writes packed scales at the TMA-aligned stride of the live rows,
@@ -905,6 +958,15 @@ def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
     forward_batch = get_tc_piecewise_forward_context().forward_batch
     real_num_tokens = forward_batch.global_num_token_non_padded_cpu
     if real_num_tokens == 0:
+        return
+    if is_cp_active(forward_batch):
+        get_attn_backend().forward_low_ratio_sources(
+            layer=layer,
+            x=x,
+            q_lora=q_lora,
+            positions=positions,
+            forward_batch=forward_batch,
+        )
         return
     get_attn_backend().forward_low_ratio_sources(
         layer=layer,
@@ -1709,6 +1771,8 @@ class MQALayer(MqaAttentionBase):
         attn_sink: torch.Tensor,
         forward_batch: ForwardBatch,
         attn_backend,
+        tail_gathered_kv: Optional[torch.Tensor] = None,
+        low_ratio_inputs: Optional[Tuple[Optional[torch.Tensor], ...]] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.deepseek_v4_mega_backend import pack_query
 
@@ -1729,11 +1793,24 @@ class MQALayer(MqaAttentionBase):
                     flashinfer=deepgemm_pair_takes_flashinfer(),
                 )
                 bcg_deepseek_v4_mega_attention_with_mxfp8_output(
-                    self, q, y, y_sf, attn_sink
+                    self,
+                    q,
+                    y,
+                    y_sf,
+                    attn_sink,
+                    tail_gathered_kv,
+                    low_ratio_inputs,
                 )
                 return deepgemm_mxfp8_linear_input(y, y_sf)
             o = q.new_empty((rows, self.n_local_groups, self.o_lora_rank))
-            bcg_deepseek_v4_mega_attention_with_output(self, q, o, attn_sink)
+            bcg_deepseek_v4_mega_attention_with_output(
+                self,
+                q,
+                o,
+                attn_sink,
+                tail_gathered_kv,
+                low_ratio_inputs,
+            )
             return o
         return self._mega_core(
             q, attn_sink, forward_batch, attn_backend, allow_mxfp8_output=True
@@ -2337,6 +2414,50 @@ class MQALayer(MqaAttentionBase):
 
         return q
 
+    def _cp_local_kv(
+        self, x_linear: torch.Tensor, qkv_a: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        if qkv_a is not None:
+            return qkv_a[..., self.q_lora_rank :]
+        kv, _ = self.wkv(x_linear)
+        return kv
+
+    def _write_gathered_cp_swa_kv(
+        self,
+        kv: torch.Tensor,
+        forward_batch: ForwardBatch,
+        attn_backend,
+    ) -> None:
+        tail = attn_backend.forward_metadata.late_layer_tail
+        global_positions = (
+            tail.pos_global
+            if tail is not None
+            else forward_batch.positions[: kv.shape[0]]
+        )
+        get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
+            layer_id=self.layer_id,
+            swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+            kv=kv,
+            kv_weight=self.kv_norm.weight.data,
+            eps=self.eps,
+            freqs_cis=self.freqs_cis,
+            positions=global_positions,
+        )
+
+    def _store_cp_swa_kv(
+        self,
+        x_linear: Optional[torch.Tensor],
+        qkv_a: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        attn_backend,
+    ) -> None:
+        kv = cp_materialize_global_token_order(
+            self._cp_local_kv(x_linear, qkv_a).contiguous(),
+            forward_batch,
+            torch.cuda.current_stream(),
+        )
+        self._write_gathered_cp_swa_kv(kv, forward_batch, attn_backend)
+
     def _forward_prepare(
         self,
         x: torch.Tensor,
@@ -2348,7 +2469,8 @@ class MQALayer(MqaAttentionBase):
         q_rope_out: Optional[torch.Tensor] = None,
         k_nope_out: Optional[torch.Tensor] = None,
         k_rope_out: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        defer_mega_bcg_break: bool = False,
+    ) -> Tuple[torch.Tensor, Any]:
         x_linear = x_quant if x_quant is not None else x
         if self.fuse_wqa_wkv:
             qkv_a, _ = self.wqkv_a(x_linear)
@@ -2359,6 +2481,8 @@ class MQALayer(MqaAttentionBase):
 
         use_cp = is_cp_active(forward_batch)
         kv: Optional[torch.Tensor]
+        tail_gathered_kv: Optional[torch.Tensor] = None
+        low_ratio_inputs: Optional[Tuple[Optional[torch.Tensor], ...]] = None
 
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_fp8,
@@ -2625,31 +2749,25 @@ class MQALayer(MqaAttentionBase):
                     forward_batch=forward_batch,
                 )
             elif use_cp:
-                # every rank writes the whole chunk's window KV with the fused fp32 store
-                if qkv_a is not None:
-                    kv = qkv_a[..., self.q_lora_rank :]
+                if in_replay_tail_graph() and not _is_hip:
+                    if defer_mega_bcg_break:
+                        tail_gathered_kv = attn_cp_interleave_gather(
+                            self._cp_local_kv(x_linear, qkv_a).contiguous()
+                        )
+                    else:
+                        bcg_tail_kv_store(
+                            self,
+                            None if qkv_a is not None else x_linear,
+                            positions,
+                            qkv_a,
+                        )
                 else:
-                    kv, _ = self.wkv(x_linear)
-                kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
-                )
-                tail = attn_backend.forward_metadata.late_layer_tail
-                global_positions = (
-                    tail.pos_global
-                    if tail is not None
-                    else forward_batch.positions[: kv.shape[0]]
-                )
-                get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
-                    layer_id=self.layer_id,
-                    swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
-                    kv=kv,
-                    kv_weight=self.kv_norm.weight.data,
-                    eps=self.eps,
-                    freqs_cis=self.freqs_cis,
-                    positions=global_positions,
-                )
+                    self._store_cp_swa_kv(
+                        x_linear,
+                        qkv_a,
+                        forward_batch,
+                        attn_backend,
+                    )
                 kv = None
             elif in_replay_tail_graph() and not _is_hip:
                 # HIP's store target in the tail layers is the backend's pinned tail
@@ -2674,7 +2792,10 @@ class MQALayer(MqaAttentionBase):
             self.compressor is not None or self.indexer is not None
         ):
             if _low_ratio_sources_break(attn_backend, forward_batch):
-                bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
+                if defer_mega_bcg_break:
+                    low_ratio_inputs = (x, q_lora, positions)
+                else:
+                    bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
             else:
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
@@ -2726,6 +2847,8 @@ class MQALayer(MqaAttentionBase):
                         self.compressor,
                     )
 
+        if defer_mega_bcg_break:
+            return q, _DeferredMegaBcgInputs(tail_gathered_kv, low_ratio_inputs)
         return q, kv
 
     def _forward_real_rows(
@@ -2965,6 +3088,14 @@ class MQALayer(MqaAttentionBase):
             )
             kv = None
         else:
+            defer_mega_bcg_break = (
+                self.use_mega_attention
+                and not unified
+                and forward_batch.forward_mode.is_extend()
+                and is_in_breakable_cuda_graph()
+                and in_replay_tail_graph()
+                and envs.SGLANG_OPT_DSV41_CP_TAIL_GRAPH_KV_GATHER.get()
+            )
             self._hip_q_rope_freqs = None
             q, kv = self._forward_prepare(
                 x,
@@ -2976,6 +3107,7 @@ class MQALayer(MqaAttentionBase):
                 q_rope_out=q_rope,
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
+                defer_mega_bcg_break=defer_mega_bcg_break,
             )
             # set by _forward_prepare when q comes back unroped for the attention to rope
             q_rope_freqs, self._hip_q_rope_freqs = self._hip_q_rope_freqs, None
@@ -2987,8 +3119,19 @@ class MQALayer(MqaAttentionBase):
             )
 
         if self.use_mega_attention:
+            deferred = kv if isinstance(kv, _DeferredMegaBcgInputs) else None
             o = self._forward_mega(
-                q, kernel_num_heads, attn_sink, forward_batch, attn_backend
+                q,
+                kernel_num_heads,
+                attn_sink,
+                forward_batch,
+                attn_backend,
+                tail_gathered_kv=(
+                    None if deferred is None else deferred.tail_gathered_kv
+                ),
+                low_ratio_inputs=(
+                    None if deferred is None else deferred.low_ratio_inputs
+                ),
             )
             return self._project_wo_b(o, defer_all_reduce)
 
@@ -4406,7 +4549,11 @@ class DeepseekV4Model(nn.Module):
             use_tail_graph, tail_graph_dp_rows = self.decoder_replay_tail.plan(
                 tail,
                 forward_batch=forward_batch,
-                num_tokens=input_ids.shape[0],
+                num_tokens=(
+                    int(forward_batch.attn_cp_metadata.total_seq_lens)
+                    if cp_extend
+                    else input_ids.shape[0]
+                ),
                 tail_in_graph=tail_in_graph,
             )
         saved_full = None
