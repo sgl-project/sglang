@@ -496,6 +496,43 @@ def test_tilelang_mqa_decode_grid_covers_every_group(rows):
     torch.testing.assert_close(out[finite], ref[finite], rtol=2e-3, atol=2e-3)
 
 
+@pytest.mark.parametrize("requests", [1, 5, 16])
+@pytest.mark.parametrize("split_pages", [False, True])
+def test_tilelang_mqa_decode_verify_rows_of_a_request(requests, split_pages):
+    """Four verify rows per request. Rows that share a page-table row take the
+    grouped gfx950 kernel; with ``split_pages`` one row of each request maps other
+    pages, which sends the group to row-by-row scoring. Both match the torch
+    reference."""
+    from sglang.srt.layers.attention.qsa.mqa import (
+        HAS_TILELANG,
+        tilelang_qsa_mqa_decode,
+        torch_qsa_mqa_decode,
+    )
+
+    if not HAS_TILELANG:
+        pytest.skip("tilelang unavailable")
+    device = torch.device("cuda")
+    torch.manual_seed(requests)
+    max_pages, page_size = 128, 16
+    max_model_len = max_pages * page_size
+    rows = 4 * requests
+    lens = torch.randint(1, max_model_len + 1, (requests,)).repeat_interleave(4)
+    lens[0] = max_model_len
+    q, cache, page_table, lens = _decode_operands(
+        rows, max_pages, page_size, lens, device
+    )
+    page_table = page_table[::4].repeat_interleave(4, dim=0).contiguous()
+    if split_pages:
+        page_table[1::4] = (page_table[1::4] + 1) % cache.shape[0]
+    ref = torch_qsa_mqa_decode(q, cache, page_table, lens, max_model_len)
+    out = tilelang_qsa_mqa_decode(
+        q, cache, page_table, lens, max_model_len, rows_per_request=4
+    )
+    finite = torch.isfinite(ref)
+    assert torch.equal(finite, torch.isfinite(out))
+    torch.testing.assert_close(out[finite], ref[finite], rtol=2e-3, atol=2e-3)
+
+
 def test_tilelang_mqa_decode_skips_rows_that_fit_topk():
     """With min_scored_len = k the kernel leaves rows that fit k unscored and
     nothing past a row's length is set; fast_topk(k) must still select exactly
