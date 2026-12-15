@@ -265,6 +265,23 @@ class TestInterleavedRope(CustomTestCase):
 
 
 class TestPrepareDcpExtendMetadata(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            patch.object(
+                mod.forward_context,
+                "get_attn_backend",
+                return_value=SimpleNamespace(page_size=16),
+            )
+        )
+        self.enterContext(
+            patch.object(
+                mod,
+                "get_mla_dcp_backend",
+                return_value=SimpleNamespace(is_draft_worker=False),
+            )
+        )
+
     def _m(self, use_dsa=True):
         return SimpleNamespace(
             use_dsa=use_dsa,
