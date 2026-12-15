@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule
+from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.loader.utils import MappedRegions
@@ -43,6 +44,10 @@ _PREFETCH_MARGIN_BYTES = 1 * 1024**3
 
 logger = init_logger(__name__)
 
+# (owner, name, parameter, parameter.data) and (owner, name, buffer)
+_ParameterRef = tuple[nn.Module, str, nn.Parameter, torch.Tensor]
+_BufferRef = tuple[nn.Module, str, torch.Tensor]
+
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
         ComponentUse,
@@ -58,10 +63,73 @@ def _module_to_local_device(
     if tensor is not None and tensor.device == device:
         if dtype is None or tensor.dtype == dtype:
             return
-    if dtype is None:
-        module.to(device, non_blocking=True)
-    else:
-        module.to(device, dtype=dtype, non_blocking=True)
+    # the checks above read one tensor, so a failed move must not leave a split module
+    original_tensors = _original_tensors(module, device)
+    try:
+        if dtype is None:
+            module.to(device, non_blocking=True)
+        else:
+            module.to(device, dtype=dtype, non_blocking=True)
+    except BaseException:
+        _restore_original_tensors(module, original_tensors)
+        raise
+
+
+def _original_tensors(
+    module: nn.Module, device: torch.device
+) -> tuple[list[_ParameterRef], list[_BufferRef]]:
+    # tensors already on the device are cast in place; holding them would double the peak
+    parameters = [
+        (owner, name, parameter, parameter.data)
+        for owner in module.modules()
+        for name, parameter in owner._parameters.items()
+        if parameter is not None and parameter.device != device
+    ]
+    buffers = [
+        (owner, name, buffer)
+        for owner in module.modules()
+        for name, buffer in owner._buffers.items()
+        if buffer is not None and buffer.device != device
+    ]
+    return parameters, buffers
+
+
+def _restore_original_tensors(
+    module: nn.Module,
+    original_tensors: tuple[list[_ParameterRef], list[_BufferRef]],
+) -> None:
+    """Point a partially moved module back at its tensors from before the move, without copies."""
+    if current_platform.is_cuda():
+        # copies already queued on this stream still write the device tensors dropped below
+        torch.get_device_module().current_stream().synchronize()
+    if not _point_at_original_tensors(*original_tensors):
+        logger.warning(
+            "Could not point %s back at its original tensors after a failed device "
+            "move; copying it to the host instead.",
+            type(module).__name__,
+        )
+        module.to("cpu", non_blocking=False)
+    _empty_device_cache()
+
+
+def _point_at_original_tensors(
+    parameters: list[_ParameterRef], buffers: list[_BufferRef]
+) -> bool:
+    # Module._apply swaps these in place; setting .data back can leave a subclass's
+    # inner tensors on the device without raising
+    if torch.__future__.get_swap_module_params_on_conversion() or any(
+        is_traceable_wrapper_subclass(data) for *_, data in parameters
+    ):
+        return False
+    try:
+        for owner, name, parameter, data in parameters:
+            owner._parameters[name] = parameter
+            parameter.data = data
+    except RuntimeError:
+        return False
+    for owner, name, buffer in buffers:
+        owner._buffers[name] = buffer
+    return True
 
 
 def _module_reference_tensor(module: nn.Module) -> torch.Tensor | None:
@@ -312,21 +380,7 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
         use: ComponentUse,
         state: ResidencyState,
     ) -> None:
-        try:
-            self._load_component(module, use)
-        except BaseException:
-            self._restore_cpu_after_failed_transfer(module)
-            raise
-
-    def _restore_cpu_after_failed_transfer(
-        self, module: nn.Module, *, stream: object | None = None
-    ) -> None:
-        """Undo a partial ``Module.to(device)``; a weight snapshot avoids the D2H."""
-        if stream is not None:
-            stream.synchronize()
-        if not restore_weight_snapshot(module):
-            module.to("cpu", non_blocking=False)
-        _empty_device_cache()
+        self._load_component(module, use)
 
     def wait_for_use(
         self,
@@ -363,9 +417,6 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
                 event.record(self._prefetch_stream)
         except BaseException:
             self._ready_events.pop(use.component_name, None)
-            self._restore_cpu_after_failed_transfer(
-                module, stream=self._prefetch_stream
-            )
             raise
         self._ready_events[use.component_name] = event
         return True
