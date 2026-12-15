@@ -2576,9 +2576,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         num_kv_rows: int,
     ) -> bool:
         if self.sampled_prefill_topk is SampledPrefillTopk.LITE_TOPK:
-            # Short contexts keep the dense path: with fewer than ~8 x topk keys the sampled filter keeps most keys
-            # and loses to DeepGEMM logits + top-k (measured on B200 / B300).
-            return max_seq_len >= 8 * self.index_topk
+            # Short contexts keep the dense path: the sampled filter keeps most keys there and loses to
+            # DeepGEMM logits + top-k. Measured on B200 / B300: ~8 x topk keys at 64 heads, 16 x at 32.
+            return max_seq_len >= (8 if num_heads >= 64 else 16) * self.index_topk
         seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
         extend_lens_cpu = metadata.get_dsa_extend_len_cpu()
         cp_size, cp_rank = 1, 0

@@ -75,6 +75,31 @@ class TestChooseSampledPrefillTopk(CustomTestCase):
                     self.assertEqual(halops.call_args.kwargs, asked)
 
 
+class TestLiteTopkContextCutoff(CustomTestCase):
+    def test_32_head_indexers_need_twice_the_keys(self):
+        """Lite top-k only pays off past the measured crossover: 8 x topk keys with 64
+        index heads, 16 x with 32 (half the dense logits work; ML4 at 16k keys is slower)."""
+        for n_heads, max_seq_len, want in (
+            (64, 16384, True),
+            (64, 16383, False),
+            (32, 16384, False),
+            (32, 32768, True),
+        ):
+            indexer = _indexer(n_heads=n_heads)
+            indexer.sampled_prefill_topk = LITE_TOPK
+            got = indexer._sampled_prefill_topk_pays_off(
+                None,
+                None,
+                num_heads=n_heads,
+                max_seq_len=max_seq_len,
+                num_rows=512,
+                row_lo=0,
+                row_hi=512,
+                num_kv_rows=max_seq_len,
+            )
+            self.assertEqual(got, want, (n_heads, max_seq_len))
+
+
 class TestLiteTopkRowChunks(CustomTestCase):
     def test_candidate_slabs_fit_the_logits_budget(self):
         """Each lite top-k launch keeps its candidate slabs within the MQA-logits budget,
