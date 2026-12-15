@@ -162,7 +162,6 @@ def fused_dsa_decode_metadata(
     dsa_index_topk: int,
     physical_page_size: int,
     v2p: Optional[torch.Tensor] = None,
-    bounded_grid: bool = True,
 ) -> None:
     """Fill decode-graph DSA metadata (seqlens + page tables) from req_to_token.
 
@@ -216,7 +215,7 @@ def fused_dsa_decode_metadata(
     block_bs = triton.next_power_of_2(bs)
     block_n = 128
     num_col_blocks = triton.cdiv(max_len, block_n)
-    max_splits = _bounded_splits(bs) if bounded_grid else num_col_blocks
+    max_splits = _bounded_splits(bs)
     grid = (1 + bs * min(num_col_blocks, max_splits),)
 
     _fused_dsa_decode_metadata_kernel[grid](
@@ -720,7 +719,6 @@ def fused_dsa_draft_extend_metadata(
     max_total_len: int,
     static_extend_len: bool = False,
     v2p: Optional[torch.Tensor] = None,
-    bounded_grid: bool = True,
 ) -> None:
     assert seq_lens.is_cuda
     assert extend_seq_lens.is_cuda
@@ -773,7 +771,7 @@ def fused_dsa_draft_extend_metadata(
     block_rows = triton.next_power_of_2(max_extend_len)
     block_n = 128
     num_col_blocks = triton.cdiv(max_seqlen_k, block_n)
-    max_splits = _bounded_splits(bs) if bounded_grid else num_col_blocks
+    max_splits = _bounded_splits(bs)
     grid = (1 + bs * min(num_col_blocks, max_splits),)
 
     _fused_dsa_draft_extend_metadata_kernel[grid](
