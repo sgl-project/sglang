@@ -6,6 +6,7 @@ import torch
 
 from sglang.srt.beam_search.batch_tail import BeamTail, BeamTailEntry
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
+from sglang.srt.layers.logits_layout import LogitsLayout
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.sharded_verify import VocabShard
@@ -60,19 +61,20 @@ class TestLogitsCapture(CustomTestCase):
 
         output = LogitsProcessorOutput(
             next_token_logits=full[:, :width].clone(),
-            next_token_logits_vocab_shard=VocabShard(
-                start=0, valid=width, vocab_size=vocab
+            next_token_logits_layout=LogitsLayout(
+                kind="vocab",
+                vocab=VocabShard(start=0, valid=width, vocab_size=vocab),
             ),
         )
         forward_batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE, positions=torch.zeros(rows)
         )
         with patch(
-            "sglang.srt.layers.logits_processor.get_parallel",
+            "sglang.srt.layers.logits_layout.get_parallel",
             return_value=SimpleNamespace(tp_group=_Group()),
         ):
             capture_pre_sample_logits(batch, forward_batch, output)
-        self.assertIsNone(output.next_token_logits_vocab_shard)
+        self.assertIsNone(output.next_token_logits_layout)
         self.assertTrue(torch.equal(output.next_token_logits, full[:2]))
         self.assertTrue(torch.equal(output.beam.leader_logits[0], full[1]))
         self.assertTrue(torch.equal(output.beam.tail_logits, full[2:]))

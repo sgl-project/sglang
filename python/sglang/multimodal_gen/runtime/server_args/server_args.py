@@ -54,8 +54,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
     LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
     LAYERWISE_OFFLOAD_VAE_GROUP,
-    RESIDENCY_LIFETIME_FORWARD,
+    RESIDENCY_LIFETIME_ALIASES,
     RESIDENCY_LIFETIME_PERMANENT,
+    RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_LIFETIMES,
     RESIDENCY_POLICIES,
     RESIDENCY_POLICY_LEADING,
@@ -262,6 +263,8 @@ class ServerArgs(DisaggServerArgsMixin):
     # served model name exposed via /v1/models and generation responses
     served_model_name: str | None = None
 
+    action_session_gpu_budget_mib: int | None = None
+
     # Model backend (sglang native or diffusers)
     backend: Backend = Backend.AUTO
 
@@ -430,7 +433,7 @@ class ServerArgs(DisaggServerArgsMixin):
     dit_layerwise_residency_policy: str = RESIDENCY_POLICY_LEADING
     # How long they stay: while the DiT runs for a request, or for the life of
     # the server.
-    dit_layerwise_residency_lifetime: str = RESIDENCY_LIFETIME_FORWARD
+    dit_layerwise_residency_lifetime: str = RESIDENCY_LIFETIME_STAGE
     # Per-component overrides of the four knobs above; an entry wins for that
     # component.
     layerwise_prefetch_size: dict[str, float] | str | None = field(default_factory=dict)
@@ -564,6 +567,8 @@ class ServerArgs(DisaggServerArgsMixin):
 
     # Client-supplied media URL policy, as in the LLM server; the default size
     # limit is larger because requests carry videos.
+    allowed_local_media_paths: list[str] | None = None
+    allow_local_media_files: bool = True
     allowed_media_domains: list[str] = field(default_factory=list)
     allow_private_media_hosts: bool = False
     media_url_max_file_size_mb: int = 512
@@ -700,6 +705,11 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _validate_parameters(self):
         """check consistency and raise errors for invalid configs"""
+        if self.action_session_gpu_budget_mib is not None and (
+            type(self.action_session_gpu_budget_mib) is not int
+            or self.action_session_gpu_budget_mib < 1
+        ):
+            raise ValueError("action_session_gpu_budget_mib must be positive")
         validate_env_values()
         self._validate_scheduler_rpc_timeout()
         timeout = self.http_graceful_shutdown_timeout
@@ -1455,9 +1465,16 @@ class ServerArgs(DisaggServerArgsMixin):
             _pick(
                 lifetime_map,
                 self.dit_layerwise_residency_lifetime,
-                RESIDENCY_LIFETIME_FORWARD,
+                RESIDENCY_LIFETIME_STAGE,
             )
         )
+        if lifetime in RESIDENCY_LIFETIME_ALIASES:
+            logger.warning_once(
+                "Residency lifetime %r is now called %r; the old name still works.",
+                lifetime,
+                RESIDENCY_LIFETIME_ALIASES[lifetime],
+            )
+            lifetime = RESIDENCY_LIFETIME_ALIASES[lifetime]
         if lifetime not in RESIDENCY_LIFETIMES:
             raise ValueError(
                 f"unknown residency lifetime {lifetime!r} for component "
@@ -1888,7 +1905,9 @@ class ServerArgs(DisaggServerArgsMixin):
         """
         from sglang.multimodal_gen.registry import get_model_info
 
-        model_info = get_model_info(self.model_path, self.backend, self.model_id)
+        model_info = get_model_info(
+            self.model_path, self.backend, self.model_id, revision=self.revision
+        )
         if model_info is None:
             return False
         default_params = model_info.sampling_param_cls()
@@ -2355,6 +2374,12 @@ class ServerArgs(DisaggServerArgsMixin):
 
     @staticmethod
     def add_cli_args(parser: FlexibleArgumentParser) -> FlexibleArgumentParser:
+        parser.add_argument(
+            "--action-session-gpu-budget-mib",
+            type=int,
+            default=None,
+            help="Per-worker budget in MiB for retained action session tensors.",
+        )
         # Model and path configuration
         parser.add_argument(
             "--model-path",
@@ -2978,7 +3003,7 @@ class ServerArgs(DisaggServerArgsMixin):
             "once per request rather than once per step, so this trades VRAM for "
             "lower denoise latency when memory is available. How long they stay on "
             "the GPU is --dit-layerwise-residency-lifetime: released when the "
-            "request finishes by default, or kept for the life of the server.",
+            "denoise stage finishes by default, or kept for the life of the server.",
         )
         parser.add_argument(
             "--layerwise-prefetch-size",
@@ -3020,8 +3045,8 @@ class ServerArgs(DisaggServerArgsMixin):
             default=None,
             help="Per-component override of --dit-layerwise-residency-lifetime, as "
             "component=value entries, e.g. --layerwise-residency-lifetime "
-            "transformer=permanent,video_vae=forward. 'forward' releases a "
-            "component's resident layers when it finishes running for a request; "
+            "transformer=permanent,video_vae=stage. 'stage' releases a "
+            "component's resident layers when its stage finishes for a request; "
             "'permanent' places them on the GPU at load time and never releases "
             "them.",
         )
@@ -3042,16 +3067,17 @@ class ServerArgs(DisaggServerArgsMixin):
         parser.add_argument(
             "--dit-layerwise-residency-lifetime",
             type=str,
-            choices=RESIDENCY_LIFETIMES,
+            choices=(*RESIDENCY_LIFETIMES, *RESIDENCY_LIFETIME_ALIASES),
+            metavar="{" + ",".join(RESIDENCY_LIFETIMES) + "}",
             default=ServerArgs.dit_layerwise_residency_lifetime,
             help="How long the DiT layers kept by --dit-layerwise-resident-layers "
-            "stay on the GPU. 'forward' (default): placed when the DiT starts its "
+            "stay on the GPU. 'stage' (default): placed when the DiT starts its "
             "denoise steps for a request and released when they finish, so they "
             "are transferred once per request and keep a copy in host memory. "
             "'permanent': placed at load time, no host copy, never released -- "
             "one transfer for the life of the server. Choose 'permanent' when the "
             "resident layers of every component fit on the GPU together; with "
-            "'forward' only the running component holds its set, so the peak is "
+            "'stage' only the running component holds its set, so the peak is "
             "the largest set rather than their sum.",
         )
 
@@ -3175,7 +3201,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 "auto-detected from the checkpoint config or safetensors metadata when "
                 "possible. Use this flag to override auto-detection. "
                 "Online (post-load) quantization from a BF16/FP16 checkpoint "
-                "is supported for 'fp8', 'mxfp4', 'convrot_int8' (ConvRot INT8 "
+                "is supported for 'fp8', 'mxfp4', 'mxfp6', 'a6w4', 'convrot_int8' "
+                "(ConvRot INT8 "
                 "W8A8; runs on SGLang's JIT-compiled fused ops on CC 9.0, 10.0, "
                 "12.0 and 12.1, else on comfy_kitchen; see "
                 "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND) and 'nvfp4' (NVFP4 W4A4, "
@@ -3184,7 +3211,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 "Other methods "
                 "('modelopt', 'modelopt_fp8', 'modelopt_fp4', 'mxfp8', "
                 "'mxfp4_npu', 'modelslim') require a pre-quantized checkpoint. "
-                "Note: 'mxfp4' targets ROCm + MI350+ (gfx95x); "
+                "Note: 'mxfp4', 'mxfp6' and 'a6w4' (MXFP6 activations by MXFP4 "
+                "weights) target ROCm + MI350+ (gfx95x); "
                 "'mxfp4_npu' / 'mxfp8' target Ascend NPU (Ascend 950 series for mxfp4_npu)."
             ),
         )
@@ -3195,8 +3223,8 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.quantization_ignored_layers,
             help=(
                 "Layer name patterns to keep unquantized during online quantization "
-                "(fp8/mxfp4/convrot_int8/nvfp4). Each pattern is matched against the "
-                "layer prefix. "
+                "(fp8/mxfp4/mxfp6/a6w4/convrot_int8/nvfp4). Each pattern is matched "
+                "against the layer prefix. "
                 "Example: --quantization-ignored-layers img_mod txt_mod to_out"
             ),
         )
@@ -3374,6 +3402,17 @@ class ServerArgs(DisaggServerArgsMixin):
             type=str,
             default=ServerArgs.input_save_path,
             help='Directory path to save uploaded input images/videos. Set to "" to disable persistent saving.',
+        )
+        parser.add_argument(
+            "--allowed-local-media-paths",
+            nargs="*",
+            help="Allow client media files only under these directories or at these exact paths. An empty list denies all client files.",
+        )
+        parser.add_argument(
+            "--allow-local-media-files",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help="Allow local media named by clients, subject to the local path allowlist.",
         )
         parser.add_argument(
             "--allowed-media-domains",
@@ -4314,6 +4353,15 @@ class ServerArgs(DisaggServerArgsMixin):
                     "so there is no resident set to place."
                 )
 
+        if self.dit_layerwise_residency_lifetime in RESIDENCY_LIFETIME_ALIASES:
+            renamed = RESIDENCY_LIFETIME_ALIASES[self.dit_layerwise_residency_lifetime]
+            logger.warning(
+                "--dit-layerwise-residency-lifetime %r is now called %r; the old "
+                "name still works.",
+                self.dit_layerwise_residency_lifetime,
+                renamed,
+            )
+            self.dit_layerwise_residency_lifetime = renamed
         if self.dit_layerwise_residency_lifetime not in RESIDENCY_LIFETIMES:
             raise ValueError(
                 f"Invalid --dit-layerwise-residency-lifetime "
@@ -4380,8 +4428,8 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _validate_direct_gpu_weight_loading(self) -> None:
         if self.direct_gpu_weight_loading:
-            if not current_platform.is_cuda():
-                raise ValueError("--direct-gpu-weight-loading requires CUDA")
+            if not (current_platform.is_cuda() or current_platform.is_rocm()):
+                raise ValueError("--direct-gpu-weight-loading requires CUDA or ROCm")
             if (
                 self.should_cpu_offload_component("transformer")
                 or self.residency_mode("transformer") == LAYERWISE_OFFLOAD
@@ -4400,8 +4448,10 @@ class ServerArgs(DisaggServerArgsMixin):
         for component_name, enabled in self.component_direct_gpu_weight_loading.items():
             if not enabled:
                 continue
-            if not current_platform.is_cuda():
-                raise ValueError("--component-direct-gpu-weight-loading requires CUDA")
+            if not (current_platform.is_cuda() or current_platform.is_rocm()):
+                raise ValueError(
+                    "--component-direct-gpu-weight-loading requires CUDA or ROCm"
+                )
             if self.should_start_component_on_cpu(component_name):
                 raise ValueError(
                     "--component-direct-gpu-weight-loading requires "
@@ -4580,10 +4630,19 @@ def set_global_server_args(server_args: ServerArgs):
 
 def configure_media_url_policy(server_args: ServerArgs) -> None:
     """Apply the client media URL policy to this process's media loaders."""
+    if not isinstance(server_args.allow_local_media_files, bool):
+        raise ValueError("allow_local_media_files must be a boolean")
+    paths = server_args.allowed_local_media_paths
+    if paths is not None and (
+        not isinstance(paths, list) or not all(isinstance(path, str) for path in paths)
+    ):
+        raise ValueError("allowed_local_media_paths must be a list of paths")
     configure_media_url_security(
         server_args.allowed_media_domains,
         server_args.media_url_max_file_size_mb,
         server_args.media_url_timeout,
+        allow_local_files=server_args.allow_local_media_files,
+        allowed_local_media_paths=server_args.allowed_local_media_paths,
         allow_private_media_hosts=server_args.allow_private_media_hosts,
     )
 

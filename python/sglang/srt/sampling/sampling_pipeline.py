@@ -98,7 +98,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
             observer = None
-        if logits_output.next_token_logits_vocab_shard is not None:
+        if _vocab_shard(logits_output) is not None:
             next_token_ids = self._sample_vocab_shards(
                 logits_output,
                 forward_batch,
@@ -185,10 +185,9 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             sample_from_vocab_shards,
             vocab_shard_top_k,
         )
-        from sglang.srt.speculative.sharded_verify import gather_full_logits
 
         logits = logits_output.next_token_logits
-        shard = logits_output.next_token_logits_vocab_shard
+        shard = _vocab_shard(logits_output)
         tp_group = get_parallel().tp_group
         sampling_info = forward_batch.sampling_info
         k = None
@@ -202,10 +201,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                 allow_random=self.sampler.vocab_shard_random_sampling,
             )
         if k is None:
-            logits_output.next_token_logits = gather_full_logits(
-                logits, shard, tp_group
-            )
-            logits_output.next_token_logits_vocab_shard = None
+            logits_output.materialize_logits()
             return None
         next_token_ids = sample_from_vocab_shards(
             logits, shard, sampling_info, k, tp_group
@@ -219,7 +215,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         """The requested tokens' logprobs, without sampling or the watermark."""
         if not forward_batch.token_ids_logprobs:
             return
-        if logits_output.next_token_logits_vocab_shard is not None:
+        if _vocab_shard(logits_output) is not None:
             self._sample_vocab_shards(logits_output, forward_batch, gather=True)
         sampling_info = forward_batch.sampling_info
         _adjust_before_watermark(
@@ -361,6 +357,15 @@ class VerifyStep(msgspec.Struct, frozen=True):
             uncommitted_output_ids=uncommitted_output_ids,
         )
         return verify_logits, sampling_info
+
+
+def _vocab_shard(logits_output: LogitsProcessorOutput):
+    """The vocabulary slice a decode step's logits hold on this rank, or None
+    when they are the full vocabulary."""
+    layout = logits_output.next_token_logits_layout
+    if layout is None or layout.kind != "vocab":
+        return None
+    return layout.vocab
 
 
 def _adjust_before_watermark(

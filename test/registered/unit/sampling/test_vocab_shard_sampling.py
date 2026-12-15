@@ -272,12 +272,19 @@ class TestEnableGate(CustomTestCase):
             final_logit_softcapping=None,
             rl_on_policy_target=None,
             beam_trie_output_head=None,
+            valid_vocab_size=None,
         )
-        for cls, expected in ((LogitsProcessor, True), (_PostProcessed, False)):
-            with self.subTest(cls=cls.__name__):
+        # A padded vocabulary is masked only when the shards are gathered.
+        padded = dict(eligible, valid_vocab_size=100)
+        for cls, attrs, expected in (
+            (LogitsProcessor, eligible, True),
+            (_PostProcessed, eligible, False),
+            (LogitsProcessor, padded, False),
+        ):
+            with self.subTest(cls=cls.__name__, padded=attrs is padded):
                 head = cls.__new__(cls)
                 nn.Module.__init__(head)
-                for name, value in eligible.items():
+                for name, value in attrs.items():
                     setattr(head, name, value)
                 self.assertIs(head.enable_decode_vocab_shards(), expected)
 
