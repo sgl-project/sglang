@@ -583,31 +583,11 @@ def _infer_diffusers_task_type(
         class_name = str(model_index.get("_class_name", ""))
     except Exception:
         return None
-    return _diffusers_class_name_to_task_type(class_name)
+    from sglang.multimodal_gen.configs.task_type import (
+        infer_task_type_from_diffusers_class_name,
+    )
 
-
-# Image-conditioned video pipelines (SVD has no "ImageToVideo" in its name).
-_DIFFUSERS_I2V_INDICATORS = (
-    "imagetovideo",
-    "image2video",
-    "i2v",
-    "stablevideodiffusion",
-)
-# No bare "hunyuan": HunyuanDiT / HunyuanImage are image pipelines.
-_DIFFUSERS_T2V_INDICATORS = ("video", "animat", "wan")
-
-
-def _diffusers_class_name_to_task_type(class_name: str) -> Optional["ModelTaskType"]:
-    from sglang.multimodal_gen.configs.task_type import ModelTaskType
-
-    name = class_name.lower()
-    if any(ind in name for ind in _DIFFUSERS_I2V_INDICATORS):
-        return ModelTaskType.I2V
-    if any(ind in name for ind in _DIFFUSERS_T2V_INDICATORS):
-        return ModelTaskType.T2V
-    if "img2img" in name or "imagetoimage" in name:
-        return ModelTaskType.I2I
-    return None
+    return infer_task_type_from_diffusers_class_name(class_name)
 
 
 def _get_diffusers_model_info(

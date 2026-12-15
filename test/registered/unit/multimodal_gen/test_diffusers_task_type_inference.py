@@ -4,8 +4,10 @@ import sys
 
 import pytest
 
-from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.registry import _diffusers_class_name_to_task_type
+from sglang.multimodal_gen.configs.task_type import (
+    ModelTaskType,
+    infer_task_type_from_diffusers_class_name,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -31,7 +33,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
     ],
 )
 def test_diffusers_class_name_to_task_type(class_name, expected):
-    assert _diffusers_class_name_to_task_type(class_name) == expected
+    assert infer_task_type_from_diffusers_class_name(class_name) == expected
 
 
 if __name__ == "__main__":
