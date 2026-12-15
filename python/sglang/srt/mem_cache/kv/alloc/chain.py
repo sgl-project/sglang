@@ -1057,10 +1057,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         snapshot = reclaimed_snapshot(snapshot, reclaim, empty_pool=empty_pool)
         return feasible(snapshot, {n: d for n, d in demands.items() if d > 0})
 
-    def prealloc_ceiling_fits(self, demand: KVDemand) -> bool | None:
-        demand = demand.checked(self.window_pool_names())
-        return self.admits(demand, empty_pool=True)
-
     def window_capacity_and_available(self, sub_pool: str) -> Tuple[int, int]:
         """Window ``sub_pool``'s tokens held plus its estimated availability, and that
         estimate. Observers only."""
@@ -1073,33 +1069,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             if window.sub_pool_name == sub_pool:
                 return window
         raise KeyError(f"no window sub-pool {sub_pool!r}")
-
-    def prealloc_fits(
-        self,
-        demand: KVDemand,
-        *,
-        evictable: Dict[str, int],
-        full_budget_tokens: int,
-        window_budget_tokens: Optional[Dict[str, int]] = None,
-    ) -> bool:
-        """A decode-node preallocation on the admission rule: its tokens, window
-        tails and state slots priced together. The scheduler's budgets count from
-        zero (`capacity.shares_memory`): each is minus what it holds back for pending
-        work, charged as pending demand, never as a per-side cap, since the sides
-        share bytes."""
-        demand = demand.checked(self.window_pool_names())
-        windows = dict(demand.window_tokens)
-        for name, budget in (window_budget_tokens or {}).items():
-            windows[name] += max(0, -budget)
-        return self.admits(
-            KVDemand(
-                demand.full_tokens + max(0, -full_budget_tokens),
-                windows,
-                demand.state_slots,
-                demand.request_rows,
-            ),
-            evictable=evictable,
-        )
 
     def prealloc_shortfall(self, demand: KVDemand) -> str | None:
         """None when a preallocation of ``demand`` fits now, else the shortfall;

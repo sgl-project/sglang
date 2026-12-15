@@ -244,6 +244,7 @@ class TestMambaCapacity(unittest.TestCase):
         queue._update_handshake_waiters = MagicMock()
         queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
         queue._uses_swa_reservation = MagicMock(return_value=False)
+        queue._admits_on_prefill_budget = MagicMock(return_value=False)
         queue._allocatable_token_budgets = MagicMock(return_value=4096)
         queue._hicache_pending_restore_tokens = MagicMock(return_value=0)
         queue._match_prefix_and_lock = MagicMock()

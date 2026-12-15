@@ -436,6 +436,7 @@ def _deferring_queue(decode_reqs):
     queue._update_handshake_waiters = MagicMock()
     queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
     queue._uses_swa_reservation = MagicMock(return_value=False)
+    queue._admits_on_prefill_budget = MagicMock(return_value=False)
     queue._allocatable_token_budgets = MagicMock(return_value=1000)
     queue._prealloc_reservation_fits = MagicMock(return_value=True)
     queue.req_to_token_pool = MagicMock()

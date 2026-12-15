@@ -117,9 +117,16 @@ def _draft_window(window):
 
 
 def _storage(
-    *, windows=(), state=False, full_tokens=64, window_tokens=64, fused_draft=None
+    *,
+    windows=(),
+    state=False,
+    full_tokens=64,
+    window_tokens=64,
+    fused_draft=None,
+    page_size=4,
+    max_reqs=3,
 ):
-    """A storage of page 4: one FULL layer, a layer per window length (None
+    """A storage of ``page_size`` (4): one FULL layer, a layer per window length (None
     for one the model does not state), with ``state`` two state layers, and
     a ``fused_draft``'s bands."""
     setup_allocator_context()
@@ -137,14 +144,14 @@ def _storage(
         state_geometry=_STATE if state else None,
         checkpoint_interval=4 if state else None,
     )
-    plan = plan_kv_storage(decls, page_size=4, fused_draft=fused_draft)
+    plan = plan_kv_storage(decls, page_size=page_size, fused_draft=fused_draft)
     sized = size_plan(
         plan,
         KVSizingInputs(
             full_tokens=full_tokens,
             window_tokens=window_tokens,
             state_slots=4 if state else 0,
-            max_running_requests=3,
+            max_running_requests=max_reqs,
             context_len=256,
             req_to_token_row_width=256,
             alignment=1,
@@ -159,7 +166,7 @@ def _storage(
             end_layer=layer + (2 if state else 0),
             enable_memory_saver=False,
             need_sort=False,
-            max_num_reqs=3,
+            max_num_reqs=max_reqs,
             lazy_compaction=True,
             state_cache_params=SimpleNamespace(layers=state_layers),
         ),
@@ -404,7 +411,7 @@ class TestMemoryClip(_AdderCase):
                         eviction_interval=interval,
                     )
                     adder = self._adder(allocator)
-                    admitted_whole = adder.memory_budget._admits(
+                    admitted_whole = adder.memory_budget.admits(
                         adder.memory_budget.request_demand(
                             prompt,
                             0,
@@ -576,20 +583,31 @@ class TestHostHitChargedAlike(CustomTestCase):
         self.assertEqual(verdicts, {True, False})
 
 
+def _decode_queue(storage, *, tail_prealloc, **attrs):
+    """A decode queue over ``storage``'s pools without its transfer machinery,
+    which its pricing never reads."""
+    queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+    queue.token_to_kv_pool_allocator = storage.allocator
+    queue.req_to_token_pool = storage.requests
+    queue.max_total_num_tokens = 10**6
+    queue.request_retirer = MagicMock()
+    queue._uses_swa_tail_prealloc = lambda: tail_prealloc
+    queue.__dict__.update(attrs)
+    return queue
+
+
 class TestDecodeCeiling(CustomTestCase):
     def _queue(self, storage):
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue.token_to_kv_pool_allocator = storage.allocator
-        queue.req_to_token_pool = storage.requests
-        queue.num_reserved_decode_tokens = 0
-        queue.max_total_num_tokens = 10**6
-        queue._uses_swa_tail_prealloc = lambda: False
-        queue.scheduler = SimpleNamespace(
-            enable_hisparse=False,
-            output_streamer=MagicMock(),
+        return _decode_queue(
+            storage,
+            tail_prealloc=False,
+            tree_cache=_tree_cache(),
+            num_reserved_decode_tokens=0,
+            scheduler=SimpleNamespace(
+                enable_hisparse=False,
+                output_streamer=MagicMock(),
+            ),
         )
-        queue.request_retirer = MagicMock()
-        return queue
 
     def test_ceiling_prices_the_state_slots_a_request_takes(self):
         """BUG REGRESSION. The decode ceiling prices a fresh request's state slots,
@@ -604,8 +622,8 @@ class TestDecodeCeiling(CustomTestCase):
             (
                 tokens
                 for tokens in range(4, owner_pages * 4 + 4, 4)
-                if allocator.prealloc_ceiling_fits(KVDemand(tokens, {}, 0))
-                and not allocator.prealloc_ceiling_fits(KVDemand(tokens, {}, fresh))
+                if allocator.admits(KVDemand(tokens, {}, 0), empty_pool=True)
+                and not allocator.admits(KVDemand(tokens, {}, fresh), empty_pool=True)
             ),
             None,
         )

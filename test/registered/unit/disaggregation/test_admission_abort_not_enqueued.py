@@ -250,6 +250,7 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
         q._prealloc_demand = MagicMock()
         q._state_slots = MagicMock(return_value=0)
         q._uses_swa_tail_prealloc = MagicMock(return_value=False)
+        q._admits_on_prefill_budget = MagicMock(return_value=False)
         q._check_if_req_exceed_kv_capacity = MethodType(
             DecodePreallocQueue._check_if_req_exceed_kv_capacity, q
         )

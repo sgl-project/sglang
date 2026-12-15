@@ -204,7 +204,8 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         left once decode headroom and retraction are reserved. Separate buffers
         check each side against its own budget, which already holds what
         ``evictable`` could free; state slots live in a pool of their own. A
-        pool cutting every side from one buffer overrides this.
+        pool cutting every side from one buffer admits on its prefill budget
+        instead (`ChainPrefillBudget.admits`).
         """
         demand = demand.checked(self.window_pool_names())
         budgets = window_budget_tokens or {}

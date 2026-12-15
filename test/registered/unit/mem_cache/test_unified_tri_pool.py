@@ -29,7 +29,7 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_mamba_slots,
 )
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
-from sglang.srt.mem_cache.capacity import check_decode_capacity
+from sglang.srt.mem_cache.capacity import check_decode_capacity, create_prefill_budget
 from sglang.srt.mem_cache.kv.alloc.band import FloatBand
 from sglang.srt.mem_cache.kv.alloc.chain import (
     ChainAllocator,
@@ -1540,7 +1540,19 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
             mamba_evictable_size=lambda: 0,
             supports_mamba=lambda: True,
             window_retain_size=lambda component: 1 << 20,
+            supports_prefix_sharing=lambda: False,
+            window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda: 0,
         )
+
+    def _fits_beside(self, allocator, demand, full_held=0, window_held=0):
+        """Whether ``demand`` is admitted on a budget holding back
+        ``full_held`` and ``window_held`` tokens for other work."""
+        budget = create_prefill_budget(allocator, self._empty_tree())
+        budget.commit(
+            KVDemand(full_held, {allocator.target_window_pool(): window_held})
+        )
+        return budget.admits(demand)
 
     def test_a_pair_each_side_can_host_alone_is_still_refused(self):
         # page_size 1 leaves no slack between the per-side and joint views;
@@ -1554,22 +1566,19 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
         self.assertTrue(allocator.units_fit({owner: full_demand // 4}))
         self.assertTrue(allocator.units_fit({window: swa_demand // 4}))
         # ... yet the two draw on the same bytes, so the grid refuses the pair,
-        # with budgets holding nothing back (counted from zero).
+        # with a budget holding nothing back.
         self.assertFalse(
             allocator.ensure_capacity(token_demand(allocator, full_demand, swa_demand))
         )
         self.assertFalse(
-            allocator.prealloc_fits(
-                token_demand(allocator, full_demand, swa_demand),
-                evictable=evictable_by_sub_pool(self._empty_tree(), allocator),
-                full_budget_tokens=0,
-                window_budget_tokens={allocator.target_window_pool(): 0},
+            self._fits_beside(
+                allocator, token_demand(allocator, full_demand, swa_demand)
             )
         )
 
     def test_the_scheduler_budget_still_binds(self):
-        # Over a shared memory decode budgets count from zero: minus the tokens held
-        # back for running requests, charged beside the request on both sides at once.
+        # What a budget holds back for running requests is charged beside the
+        # request on both sides at once.
         _, allocator, _, _ = self._build()
         page_size = allocator.page_size
         owner, (window,), _ = allocator.sub_pool_roles()
@@ -1577,12 +1586,7 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
         request = token_demand(allocator, page_size, page_size)
 
         def fits(full_held, window_held):
-            return allocator.prealloc_fits(
-                request,
-                evictable=evictable,
-                full_budget_tokens=-full_held,
-                window_budget_tokens={allocator.target_window_pool(): -window_held},
-            )
+            return self._fits_beside(allocator, request, full_held, window_held)
 
         held = 2 * page_size
         self.assertTrue(fits(held, held))

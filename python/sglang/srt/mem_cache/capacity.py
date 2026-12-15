@@ -168,8 +168,7 @@ class _SharedMemory:
         return allocator.prealloc_shortfall(demand)
 
     def admit_preallocation(self, tree_cache, allocator, admission, take, **budgets):
-        if not allocator.prealloc_fits(admission, **budgets):
-            return False
+        # The caller's prefill budget admitted it (`ChainPrefillBudget.admits`).
         return self.reclaim_for_prealloc(tree_cache, allocator, take) is None
 
     def reclaim_for_load_back(self, tree_cache, allocator, demand):

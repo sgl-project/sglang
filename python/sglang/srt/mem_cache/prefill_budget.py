@@ -982,7 +982,7 @@ class ChainPrefillBudget(PrefillBudget):
             self._one_state = False
             self._held_evictable = None
 
-    def _admits(self, demand: KVDemand, **kwargs) -> bool:
+    def admits(self, demand: KVDemand, **kwargs) -> bool:
         return self._fits(
             demand.full_tokens,
             demand.window_tokens,
@@ -1028,7 +1028,7 @@ class ChainPrefillBudget(PrefillBudget):
         def fits(tokens):
             pages_end = -(-(prefix_tokens + tokens) // page) * page
             rows = pages_end - -(-prefix_tokens // page) * page + extra_tokens
-            return self._admits(KVDemand.same_tokens(self.allocator, rows), now=now)
+            return self.admits(KVDemand.same_tokens(self.allocator, rows), now=now)
 
         return largest_fitting_chunk(fits, max_tokens, granule)
 
@@ -1165,19 +1165,19 @@ class ChainPrefillBudget(PrefillBudget):
             )
 
         demand = demand_at(chunk_limit)
-        if self._admits(demand):
+        if self.admits(demand):
             return admit(chunk_limit)
         if chunk_limit is None:
             return self._refuse()
         ceiling = (
             chunk_limit
-            if self._admits(whole_request_at(chunk_limit), empty_pool=True)
+            if self.admits(whole_request_at(chunk_limit), empty_pool=True)
             else self._whole_request_chunk_limit(
                 whole_request_at, chunk_limit, empty_pool=True, granule=granule
             )
         )
         if ceiling:
-            if ceiling < chunk_limit and self._admits(demand_at(ceiling)):
+            if ceiling < chunk_limit and self.admits(demand_at(ceiling)):
                 return admit(ceiling)
             # Transient pressure waits while something will give memory back;
             # otherwise take the largest limit at which all of it fits now.
@@ -1205,7 +1205,7 @@ class ChainPrefillBudget(PrefillBudget):
         most ``chunk_limit``, at which the whole request
         (``demand_at(limit)``) is admitted now (or in an empty pool)."""
         return largest_fitting_chunk(
-            lambda limit: self._admits(demand_at(limit), empty_pool=empty_pool),
+            lambda limit: self.admits(demand_at(limit), empty_pool=empty_pool),
             chunk_limit,
             granule or self.page_size,
         )
@@ -1225,7 +1225,7 @@ class ChainPrefillBudget(PrefillBudget):
     ):
         # A chunk alone: it spans no more than its chunk, so it keeps no
         # window beside the next one.
-        return self._admits(
+        return self.admits(
             self.request_demand(
                 tokens,
                 headroom,
@@ -1324,7 +1324,7 @@ class ChainPrefillBudget(PrefillBudget):
     ) -> bool:
         """Whether the selected shape fits, priced at ``admitted_chunk_limit`` as
         admission priced it, with ``paged_input`` as the token sub-pool's charge."""
-        return self._admits(
+        return self.admits(
             self.request_demand(
                 extend_input_len,
                 max_new_tokens,
@@ -1397,6 +1397,22 @@ class ChainPrefillBudget(PrefillBudget):
         for name, _ in self.windows:
             self.window_offsets[name] += committed.window_tokens[name]
             self.window_current_offsets[name] += now.window_tokens[name]
+
+    def commit(self, demand: KVDemand) -> None:
+        """Hold ``demand`` for work admitted outside this pass's forward."""
+        self.total_offset += demand.full_tokens
+        self.pending_state_slots += demand.state_slots
+        self.pending_request_rows += demand.request_rows if self.has_request_rows else 0
+        for name, _ in self.windows:
+            self.window_offsets[name] += demand.window_tokens.get(name, 0)
+
+    def hold_at_least(self, full_tokens: int, window_tokens: Mapping[str, int]) -> None:
+        """Hold no less than ``full_tokens`` and ``window_tokens`` in all."""
+        self.total_offset = max(self.total_offset, full_tokens)
+        for name, _ in self.windows:
+            self.window_offsets[name] = max(
+                self.window_offsets[name], window_tokens.get(name, 0)
+            )
 
     def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
         """Commit to each window what the running requests ``reqs`` may still
