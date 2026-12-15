@@ -138,6 +138,19 @@ def inkling_host(**server_args):
     )
 
 
+def inkling2_host(**server_args):
+    return _host(
+        model_path="thinkingmachines/Inkling-2-Mini",
+        hf_config=SimpleNamespace(
+            architectures=["Inkling2LoopForConditionalGeneration"],
+            model_type="inkling2_loop",
+            vision_config={"model_type": "inkling2_vision"},
+        ),
+        processor=SimpleNamespace(),
+        **server_args,
+    )
+
+
 def muse_spark_host(**server_args):
     # The checkpoint's ids; SGLang loads only this tokenizer, with no image processor.
     vocab = {
@@ -288,6 +301,9 @@ class TestRustMmGate(CustomTestCase):
             (nemotron_host, override, '{"video_pruning_rate": 0.0}', False),
             (inkling_host, override, '{"vision_config": {"patch_size": 16}}', True),
             (inkling_host, override, '{"image_token_id": 5}', True),
+            (inkling2_host, override, '{"vision_config": null}', True),
+            # Neither side expands config.json's image_token_id: both take -101.
+            (inkling2_host, override, '{"image_token_id": 5}', False),
             (muse_spark_host, override, '{"vision_config": {"merge_size": 1}}', True),
             # Neither side reads config.json's image_token_id: both take <|patch|>.
             (muse_spark_host, override, '{"image_token_id": 5}', False),
@@ -531,6 +547,25 @@ class TestRustMmGate(CustomTestCase):
         host = inkling_host()
         host.model_config.hf_config.audio_config.decoder_dmodel = 4096
         self.assertEqual(host.resolve_spec(), inkling_host().resolve_spec())
+
+    def test_inkling2_spec_takes_the_renderer_placeholder(self):
+        """Inkling2MultimodalProcessor expands the renderer's -101 whatever
+        config.json says, and refuses to build without vision_config, where
+        dynamo-multimodal would build a default tower."""
+        self.assertEqual(
+            inkling2_host().resolve_spec(),
+            RustMmModelDirSpec(
+                family="inkling2",
+                feature_shm=False,
+                model_path="thinkingmachines/Inkling-2-Mini",
+                revision="r1",
+                resample="pil",
+                image_token_id=-101,
+            ),
+        )
+        host = inkling2_host()
+        host.model_config.hf_config.vision_config = None
+        self.assertIsNone(host.resolve_spec())
 
     def test_muse_spark_spec_takes_the_tokenizer_ids(self):
         """SGLang holds only the tokenizer for Muse Spark (Transformers has no
