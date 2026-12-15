@@ -1,8 +1,8 @@
-//! Kimi K3 prompts as SGLang's `serving_chat.py` builds them, on Dynamo's K3 formatter.
+//! Kimi K3 prompts as SGLang's `serving_kimi_k3.py` builds them, on Dynamo's K3 formatter.
 
 use std::collections::HashMap;
 
-use dynamo_renderer::kimi_k3::KimiK3Formatter;
+use dynamo_renderer::kimi_k3::KimiVersion;
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, RenderedPrompt};
 use serde_json::{Map, Value, json};
 
@@ -12,12 +12,27 @@ use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
 const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
+/// The checkpoint encoder's `_VALID_THINKING_EFFORTS`.
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
-const TOKENIZER_ARGS: [&str; 8] = [
-    "conversation",
+
+/// `_KIMI_K3_LEVEL_BY_TIER`: OpenAI effort tiers mapped onto the nearest
+/// rendered level; K3.1 adds "medium", which its checkpoint then rejects.
+fn level_by_tier(version: KimiVersion, tier: &str) -> Option<&'static str> {
+    match tier {
+        "minimal" | "low" => Some("low"),
+        "medium" => Some(if version == KimiVersion::K31 {
+            "medium"
+        } else {
+            "high"
+        }),
+        "high" => Some("high"),
+        "xhigh" | "ultra" | "max" => Some("max"),
+        _ => None,
+    }
+}
+
+const TOKENIZER_ARGS: [&str; 5] = [
     "messages",
-    "tools",
-    "add_generation_prompt",
     "padding",
     "truncation",
     "max_length",
@@ -30,6 +45,7 @@ const TOKENIZER_ARGS: [&str; 8] = [
 pub(crate) fn render(
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    version: KimiVersion,
 ) -> Result<(RenderedPrompt, String), RenderError> {
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
@@ -64,8 +80,25 @@ pub(crate) fn render(
     for (key, value) in defaults {
         kwargs.entry(key).or_insert_with(|| value.clone());
     }
-    // Kimi's `apply_chat_template` and `build_chat_segments` take these as their
-    // own arguments: SGLang truncates or pads the ids, or fails on a duplicate argument.
+    // The adapter drops the kwargs it passes the encoder itself; `conversation`
+    // and `tools` it rejects. The rest reach `build_chat_segments` and fail as
+    // a duplicate or unexpected argument, which Dynamo cannot reproduce.
+    for arg in [
+        "tokenize",
+        "return_dict",
+        "image_prompts",
+        "add_generation_prompt",
+    ] {
+        kwargs.remove(arg);
+    }
+    for arg in ["conversation", "tools"] {
+        if kwargs.contains_key(arg) {
+            return Err(format!(
+                "chat_template_kwargs cannot set {arg:?}; use the request fields instead"
+            )
+            .into());
+        }
+    }
     if TOKENIZER_ARGS.iter().any(|arg| kwargs.contains_key(*arg)) {
         return Err(RenderError::Declined(
             "Kimi K3 tokenizer arguments in chat_template_kwargs".into(),
@@ -74,25 +107,50 @@ pub(crate) fn render(
     let thinking = kwargs
         .get("thinking")
         .is_none_or(|thinking| minijinja::Value::from_serialize(thinking).is_true());
-    let supported = |effort: &Value| {
-        effort
-            .as_str()
-            .is_some_and(|effort| THINKING_EFFORTS.contains(&effort))
-    };
+    // Dynamo validates active efforts. SGLang also checks explicit levels
+    // with thinking disabled, when the renderer ignores them.
+    if !thinking
+        && let Some(level) = kwargs.get("thinking_effort").filter(|v| !v.is_null())
+        && !level.as_str().is_some_and(|s| {
+            THINKING_EFFORTS.contains(&s) || (version == KimiVersion::K31 && s == "medium")
+        })
+    {
+        return Err(format!("unsupported thinking_effort {level}").into());
+    }
+    // `_prepare_reasoning_effort`: the kwargs effort replaces the request
+    // effort; the server default fills what both left unset.
     let effort = kwargs_effort
         .as_ref()
         .or_else(|| requested_effort(request))
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
-    // The tokenizer's default is `max`.
+    // The tokenizer's default is `max`; "none" disables thinking instead. The
+    // adapter maps the tier only when the explicit kwargs (the request's, then
+    // the server defaults') `thinking` is not false — not the resolved toggle.
+    let kwargs_thinking = request["chat_template_kwargs"]
+        .get("thinking")
+        .filter(|thinking| !thinking.is_null())
+        .or_else(|| defaults.get("thinking"));
     let thinking_effort = match kwargs.get("thinking_effort") {
         Some(thinking_effort) => thinking_effort.clone(),
-        None => effort
-            .filter(|effort| supported(effort))
-            .cloned()
-            .unwrap_or_else(|| "max".into()),
+        None if kwargs_thinking == Some(&Value::Bool(false)) => "max".into(),
+        None => match effort {
+            Some(effort) if effort.is_null() || *effort == "none" => "max".into(),
+            Some(effort) => match effort
+                .as_str()
+                .and_then(|tier| level_by_tier(version, tier))
+            {
+                Some(level) => level.into(),
+                None => {
+                    return Err(
+                        format!("Kimi K3 does not support reasoning_effort {effort}").into(),
+                    );
+                }
+            },
+            None => "max".into(),
+        },
     };
-    // `build_chat_segments` rejects other efforts; Dynamo cannot leave out a null one.
-    if thinking && !supported(&thinking_effort) {
+    // A null effort would silently select Dynamo's default.
+    if thinking && !thinking_effort.is_string() {
         return Err(format!("unsupported thinking_effort {thinking_effort}").into());
     }
     let tools = match request["tools"].as_array() {
@@ -169,14 +227,14 @@ pub(crate) fn render(
         ));
     }
     // SGLang renders every declared tool, whatever the tool_choice.
-    let prompt = KimiK3Formatter::new(false)
+    let prompt = version
+        .formatter(false)
         .render_prompt(&encoder_input)
         .map_err(|error| error.to_string())?;
     Ok((prompt, prefix))
 }
 
-/// `_prepare_kimi_k3_messages` on one dumped message, after
-/// `normalize_assistant_tool_call_arguments(strict=False)`.
+/// Prepare one dumped message, retaining the checkpoint's history argument semantics.
 fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
     if let Some(parts) = message["content"].as_array_mut() {
         // Media expands into image tokens only on the engine.
@@ -195,12 +253,26 @@ fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
         neutralize(reasoning);
     }
     for arguments in tool_arguments(&mut message) {
-        if let Some(object) = arguments
-            .as_str()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            .filter(Value::is_object)
+        if let Some(raw) = arguments.as_str()
+            && let Ok(Value::Object(object)) = serde_json::from_str::<Value>(raw)
         {
-            *arguments = object;
+            // The checkpoint preserves non-string JSON literals as sent. Dynamo
+            // reprints nested containers with spaces and canonicalizes floats.
+            // Compact arrays without separators can pass through unchanged.
+            if object.values().any(|v| v.is_f64() || v.is_object())
+                || (object.values().any(Value::is_array)
+                    && (object.values().filter_map(Value::as_array).any(|items| {
+                        items.len() > 1
+                            || items
+                                .iter()
+                                .any(|v| v.is_f64() || v.is_object() || v.is_array())
+                    }) || serde_json::to_string(&object).as_deref().ok() != Some(raw)))
+            {
+                return Err(RenderError::Declined(
+                    "Kimi K3 verbatim tool arguments".into(),
+                ));
+            }
+            *arguments = Value::Object(object);
         }
         // SGLang's encoder and Dynamo parse other text differently.
         if arguments.as_str().is_some_and(|text| !text.is_empty()) {
@@ -211,12 +283,33 @@ fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
     if message["role"] == "developer" {
         message["role"] = "system".into();
     }
-    // A system turn with tools renders only its declaration; Dynamo rejects
-    // tools on other turns, which SGLang ignores.
+    // `_validate_kimi_k3_message_tools`: a message declares tools only as a
+    // contentless system or developer turn, each an explicit `function` with
+    // a valid name. A system turn with tools renders only its declaration.
     let tools = message.as_object_mut().and_then(|m| m.remove("tools"));
-    if let Some(Value::Array(tools)) = tools.filter(|_| message["role"] == "system")
+    if let Some(Value::Array(tools)) = tools
         && !tools.is_empty()
     {
+        if message["role"] != "system" {
+            return Err(format!(
+                "only a system or developer message can declare tools, got role {}",
+                message["role"]
+            )
+            .into());
+        }
+        let contentless = match &message["content"] {
+            Value::Null => true,
+            Value::String(text) => text.is_empty(),
+            Value::Array(parts) => parts.is_empty(),
+            _ => false,
+        };
+        if !contentless {
+            return Err("a message that declares tools must have no content".into());
+        }
+        // Dynamo validates the tool names after the pydantic dump.
+        if tools.iter().any(|tool| tool["type"] != "function") {
+            return Err("message tool 'type' must be 'function'".into());
+        }
         message["tools"] = tools.iter().map(tool_dump).collect::<Result<_, _>>()?;
         message["content"] = "".into();
     }
@@ -357,5 +450,21 @@ impl OAIChatLikeRequest for KimiRequest {
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
         Some(&self.args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decline_history_when_rendering_would_change_argument_bytes() {
+        for raw in [r#"{"a":{"b":[1,2]}}"#, r#"{"a":1e15}"#, r#"{"a":[ "x" ]}"#] {
+            let message = json!({"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":raw}}]});
+            assert!(matches!(
+                prepare_message(message),
+                Err(RenderError::Declined(_))
+            ));
+        }
     }
 }

@@ -137,7 +137,7 @@ impl ChatModel {
                 .map(|tokenizer| DeepSeekOutput::new(v41, tokenizer))
         };
         let (chat_encoding_spec, deepseek) = match formatter {
-            ChatFormatter::KimiK3 => (Some("kimi_k3"), None),
+            ChatFormatter::KimiK3(_) => (Some("kimi_k3"), None),
             ChatFormatter::DeepSeekV4(tokenizer) => (Some("dsv4"), deepseek(false, tokenizer)),
             ChatFormatter::DeepSeekV41(tokenizer) => (Some("dsv41"), deepseek(true, tokenizer)),
             _ => (None, None),
@@ -449,8 +449,10 @@ pub fn lower_chat(
             .get("messages")
             .and_then(Value::as_array)
             .is_some_and(|m| {
-                m.iter()
-                    .any(|m| has_tools_or_media(m) || has_reasoning_alias(m))
+                // Kimi's engine_message folds the assistant alias into reasoning_content.
+                m.iter().any(|m| {
+                    has_tools_or_media(m) || (!model.is_kimi_k3() && has_reasoning_alias(m))
+                })
             })
     {
         return Err(Unsupported("unsupported_chat_feature"));
@@ -768,8 +770,7 @@ fn has_tools_or_media(message: &Value) -> bool {
 }
 
 /// An assistant `reasoning` string, which `ChatCompletionMessageGenericParam`
-/// reads as `reasoning_content` when that is unset. The renderers read only
-/// `reasoning_content`.
+/// reads as `reasoning_content` when that is unset.
 pub fn has_reasoning_alias(message: &Value) -> bool {
     message["role"]
         .as_str()
@@ -1692,6 +1693,33 @@ mod tests {
                 "{messages}"
             );
         }
+    }
+
+    #[test]
+    fn kimi_lowers_reasoning_alias() {
+        let model = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let body = json!({"model":"m","messages":[
+            {"role":"user","content":"hi"},
+            {"role":"assistant","reasoning":"think","content":[
+                {"type":"text","text":"hel"},{"type":"text","text":"lo"}
+            ]},
+            {"role":"user","content":"again"}
+        ]});
+        let result = lower_chat(
+            &serde_json::to_vec(&body).unwrap(),
+            &OpenAiHeaders::default(),
+            &OpenAiSettings::default(),
+            &model,
+            |request| {
+                assert_eq!(request, &body);
+                Some(vec![1])
+            },
+            None,
+        );
+        assert!(result.is_ok());
     }
 
     #[test]
