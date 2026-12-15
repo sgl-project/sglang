@@ -11,19 +11,10 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import _register_op, register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import CUDA_ONLY, KernelBackend, KernelSpec
+from sglang.kernels.spec import KernelBackend, KernelSpec
 
 if TYPE_CHECKING:
     import torch
-
-register_kernel(
-    KernelSpec(
-        op="kvcache.copy_kv_head_outer",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.kvcache.head_outer:copy_kv_head_outer",
-        capabilities=CUDA_ONLY,
-    )
-)
 
 register_kernel(
     KernelSpec(
