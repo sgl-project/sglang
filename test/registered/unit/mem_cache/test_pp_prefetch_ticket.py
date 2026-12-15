@@ -761,7 +761,14 @@ class TestPPPrefetchTicket(CustomTestCase):
                 self.assertEqual(c.pp_prefetch_command_queue.unfinished_tasks, 0)
 
     def test_downstream_request_and_ticket_order_preserves_pp0_admission(self):
+        self._assert_downstream_ticket_completion(allow_anchor_pin=True)
+
+    def test_guarded_ticket_still_completes_without_pinning(self):
+        self._assert_downstream_ticket_completion(allow_anchor_pin=False)
+
+    def _assert_downstream_ticket_completion(self, *, allow_anchor_pin):
         c, cache = self.c, self.cache
+        poll_kwargs = {} if allow_anchor_pin else {"allow_anchor_pin": False}
         self.submit(attempt_id=3)
         handle = CacheRequestHandle("hit", 3)
         ticket = pickle.loads(pickle.dumps(c.pp_prefetch_states["hit"].ticket))
@@ -783,11 +790,19 @@ class TestPPPrefetchTicket(CustomTestCase):
         self.sync_acks(PrefetchAck("hit", operation, completed_tokens=8))
         self.assertFalse(c.is_pp_prefetch_ready("hit"))
         self.sync_acks(PrefetchAck("hit", operation, completed_req=True))
-        self.assertFalse(cache.check_prefetch_progress(handle))  # PP0 has not admitted.
+        self.assertFalse(cache.check_prefetch_progress(handle, **poll_kwargs))
+        cache.buffer_pipeline.record_admission_anchor_skip.assert_not_called()
+        cache._all_reduce.reset_mock()
         cache._all_reduce.side_effect = lambda tensor, _: tensor.fill_(1)
-        self.assertTrue(cache.check_prefetch_progress(handle))
+        self.assertTrue(cache.check_prefetch_progress(handle, **poll_kwargs))
+        cache._all_reduce.assert_called_once()
         cache._handle_prefetch_result.assert_called_once_with(operation)
-        cache.buffer_pipeline.try_lock_anchor.assert_called_once_with(handle, 8)
+        if allow_anchor_pin:
+            cache.buffer_pipeline.try_lock_anchor.assert_called_once_with(handle, 8)
+            cache.buffer_pipeline.record_admission_anchor_skip.assert_not_called()
+        else:
+            cache.buffer_pipeline.try_lock_anchor.assert_not_called()
+            cache.buffer_pipeline.record_admission_anchor_skip.assert_called_once_with()
         key = cache.ongoing_prefetch[handle].prefetch_key
         self.assertEqual((key.extra_key, key.cache_salt), ("adapter", "tenant"))
         self.assertTrue(key.is_bigram)
