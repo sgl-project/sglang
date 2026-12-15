@@ -2,6 +2,7 @@
 """Check SM90 MegaMoE workspace limits and per-peer tile order without a GPU."""
 
 import sys
+import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -160,3 +161,7 @@ class TestSm90Workspace(CustomTestCase):
                 with self.assertRaises(ValueError):
                     submit(bad)
             self.assertEqual(allocate.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
