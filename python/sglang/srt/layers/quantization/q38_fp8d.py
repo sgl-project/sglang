@@ -10,6 +10,7 @@ The BF16 weights stay for decode, verify and the MTP draft (their fused kernels 
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Optional, Tuple
 
@@ -27,6 +28,24 @@ INPROJ = os.environ.get("SGLANG_Q38_FP8D_INPROJ", "split")
 
 _FP8 = torch.float8_e4m3fn
 _FP8_MAX = 448.0
+logger = logging.getLogger(__name__)
+# Graph-capture states (True / False) whose first FP8 GEMM in a forward was logged.
+_LOGGED = set()
+
+
+def _log_first_forward(path: str, rows: int) -> None:
+    """One line per state, so a server log shows FP8D engaged (captured, or run eagerly)."""
+    if len(_LOGGED) == 2:
+        return
+    capturing = torch.cuda.is_current_stream_capturing()
+    if capturing not in _LOGGED:
+        _LOGGED.add(capturing)
+        logger.info(
+            "Q38_FP8D first FP8 GEMM in a forward (%s): %s, %d rows",
+            "captured into a CUDA graph" if capturing else "eager",
+            path,
+            rows,
+        )
 
 
 def quantize_weight_amd_exact(w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -88,6 +107,7 @@ class Fp8dLinearMethod(UnquantizedLinearMethod):
     def apply(self, layer, x, bias=None):
         fp8d = layer.__dict__.get("_q38_fp8d")
         if fp8d is not None and bias is None and rows_ok(x):
+            _log_first_forward("linear", x.shape[0])
             return gemm(x, *fp8d)
         return super().apply(layer, x, bias)
 
@@ -142,6 +162,7 @@ def gdn_in_proj(gdn, hidden_states: torch.Tensor):
     """GDN (qkvz, ba) for a prefill-sized input: one activation quant, FP8 GEMM(s)."""
     wq, ws = gdn._q38_fp8d_inproj
     w = gdn._q38_fp8d_qkvz_width
+    _log_first_forward("GDN in_proj", hidden_states.shape[0])
     xq, xs = quant_act(hidden_states)
     if INPROJ == "fused":
         out = gemm_q(xq, xs, wq, ws)
