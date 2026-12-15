@@ -5,7 +5,6 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention import graph_utils
-from sglang.srt.layers.attention.dsa.dsa_dcp import DcpPageTableCache
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
@@ -247,11 +246,10 @@ class TestDSABackendDPPadding(CustomTestCase):
         bs=1,
         extend_len=4,
         kernel_heads=None,
-        dcp=False,
     ):
         """Run _forward_trtllm with forward_batch._attn_output set; the fake trtllm-gen
-        writes into out= when given, as the kernel does. Returns the result, the out= it got
-        and whether the DCP route ran."""
+        writes into out= when given, as the kernel does. Returns the result and the out= it
+        got."""
         real_rows = bs * extend_len
         metadata = SimpleNamespace(
             cache_seqlens_int32=torch.full((bs,), 12, dtype=torch.int32),
@@ -264,10 +262,6 @@ class TestDSABackendDPPadding(CustomTestCase):
             metadata,
             dsa_index_topk=2,
             _attn_out_in_place=in_place,
-            attn_dcp_size=2 if dcp else 1,
-            attn_dcp_rank=0,
-            _dcp_page_table_cache=DcpPageTableCache(),
-            get_device_int32_arange=lambda n: torch.arange(n, dtype=torch.int32),
         )
         layer = SimpleNamespace(
             layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
@@ -284,15 +278,6 @@ class TestDSABackendDPPadding(CustomTestCase):
                 )
             out.fill_(1)
             return out
-
-        def fake_dcp(*, query, **kwargs):
-            captured["out"] = kwargs.get("out")
-            captured["dcp_ran"] = True
-            rows, _, heads, _ = query.shape
-            return (
-                torch.ones((rows, 1, heads, 2), dtype=torch.bfloat16),
-                torch.zeros((rows, heads)),
-            )
 
         flashinfer = ModuleType("flashinfer")
         flashinfer_decode = ModuleType("flashinfer.decode")
@@ -314,14 +299,6 @@ class TestDSABackendDPPadding(CustomTestCase):
                 f"{backend_module}.transform_index_page_table_decode",
                 side_effect=lambda *, topk_indices, **_: torch.zeros(
                     (topk_indices.shape[0], 2), dtype=torch.int32
-                ),
-            ),
-            patch(f"{backend_module}.dcp_trtllm_sparse_attention", fake_dcp),
-            patch(
-                f"{backend_module}.localize_dcp_page_table",
-                side_effect=lambda _cache, *, page_table, **_: (
-                    page_table,
-                    torch.full((page_table.shape[0],), 2, dtype=torch.int32),
                 ),
             ),
             patch(f"{backend_module}.dsa_use_prefill_cp", return_value=False),
@@ -351,11 +328,7 @@ class TestDSABackendDPPadding(CustomTestCase):
                 topk_indices=torch.zeros((real_rows, 2), dtype=torch.int32),
                 is_prefill=is_prefill,
             )
-        return SimpleNamespace(
-            output=output,
-            out=captured["out"],
-            dcp_ran=captured.get("dcp_ran", False),
-        )
+        return SimpleNamespace(output=output, out=captured["out"])
 
     def test_trtllm_prefill_writes_into_the_attention_output(self):
         """SGLANG_OPT_DSA_ATTN_OUT_IN_PLACE: an exactly matching bf16 output buffer is
@@ -386,7 +359,6 @@ class TestDSABackendDPPadding(CustomTestCase):
                 torch.zeros((4, 4), **bf16),
                 dict(mode=ForwardMode.DECODE, is_prefill=False, bs=4, extend_len=1),
             ),
-            "dcp": (torch.zeros((4, 4), **bf16), dict(dcp=True)),
         }
         for name, (buf, kwargs) in cases.items():
             with self.subTest(name):
@@ -394,7 +366,6 @@ class TestDSABackendDPPadding(CustomTestCase):
                 self.assertIsNone(run.out)
                 if buf is not None:
                     self.assertTrue(torch.all(buf == 0))
-                self.assertEqual(run.dcp_ran, name == "dcp")
 
     def _check_trtllm_padding(self, *, is_prefill, per_token_seq_lens=False):
         metadata = SimpleNamespace(

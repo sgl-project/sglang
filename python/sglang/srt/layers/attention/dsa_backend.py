@@ -5279,20 +5279,6 @@ class DeepseekSparseAttnBackend(
             sparse_mla_top_k_lens=sparse_mla_top_k_lens,
             multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
         )
-        out_target = None
-        if (
-            self._attn_out_in_place
-            and is_prefill
-            and kernel_heads == layer.tp_q_head_num
-            and not (row_plan.q_pad_rows or row_plan.meta_pad_rows)
-            and not (dcp_partial or replicated_dcp)
-        ):
-            out_target = _in_place_attn_out(
-                forward_batch._attn_output,
-                rows=batch_size,
-                heads=kernel_heads,
-                head_dim=self.kv_lora_rank,
-            )
 
         if (self.attn_dcp_size > 1 and not self.dsa_shards_index_k) or dcp_partial:
             out, lse = dcp_trtllm_sparse_attention(
@@ -5321,6 +5307,19 @@ class DeepseekSparseAttnBackend(
                 )
             return _restore_live_rows(out, row_plan), lse
 
+        out_target = None
+        if (
+            self._attn_out_in_place
+            and is_prefill
+            and kernel_heads == layer.tp_q_head_num
+            and not (row_plan.q_pad_rows or row_plan.meta_pad_rows)
+        ):
+            out_target = _in_place_attn_out(
+                forward_batch._attn_output,
+                rows=batch_size,
+                heads=kernel_heads,
+                head_dim=self.kv_lora_rank,
+            )
         out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
             query=q,
             block_tables=block_tables,
