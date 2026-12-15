@@ -2253,6 +2253,68 @@ def test_weights_are_copied_when_they_fit(tmp_path, monkeypatch):
     assert manager._consolidated_cpu_weights[0]
 
 
+class _SplitQKVBlock(torch.nn.Module):
+    """q/k/v as views of one fused tensor, as the single-file FLUX loader assigns them."""
+
+    def __init__(self, fused: torch.Tensor) -> None:
+        super().__init__()
+        size = fused.shape[0] // 3
+        self.to_q = torch.nn.Parameter(fused[:size], requires_grad=False)
+        self.to_k = torch.nn.Parameter(fused[size : 2 * size], requires_grad=False)
+        self.to_v = torch.nn.Parameter(fused[2 * size :], requires_grad=False)
+
+
+def test_views_of_one_mapped_tensor_are_counted_once(monkeypatch):
+    """A fused checkpoint tensor split into per-projection views is charged once,
+    not once per view; overcounting made a host that fits the copies keep fewer pins."""
+    _patch_fake_device(monkeypatch)
+    num_layers = 4
+    fused = [torch.zeros(24, 8) for _ in range(num_layers)]
+    layer_bytes = fused[0].numel() * fused[0].element_size()
+    model = torch.nn.Module()
+    model.blocks = torch.nn.ModuleList(_SplitQKVBlock(tensor) for tensor in fused)
+    manager = LayerwiseOffloadManager(
+        model=model,
+        layers_attr_str="blocks",
+        num_layers=num_layers,
+        enabled=True,
+        pin_cpu_memory=True,
+        pin_budget=host_memory_budget.HostPinBudget(
+            available_bytes=2 * layer_bytes, reserve_bytes=0
+        ),
+        initialize=False,
+    )
+    mapped_storages = {tensor.untyped_storage().data_ptr() for tensor in fused}
+    manager._mapped_regions = SimpleNamespace(
+        holds=lambda tensor: tensor.untyped_storage().data_ptr() in mapped_storages
+    )
+    monkeypatch.setattr(
+        layerwise_offload_mod, "host_copies_are_redundant", lambda: False
+    )
+    # the host has room to copy every layer once, and no more
+    monkeypatch.setattr(
+        layerwise_offload_mod,
+        "host_copies_would_not_fit",
+        lambda weight_bytes: weight_bytes > num_layers * layer_bytes,
+    )
+    layer_groups = {
+        layer_idx: {
+            torch.float32: [
+                (f"blocks.{layer_idx}.{name}", param)
+                for name, param in block.named_parameters()
+            ]
+        }
+        for layer_idx, block in enumerate(model.blocks)
+    }
+
+    totals, mapped = manager._layer_byte_totals(layer_groups)
+    assert totals == mapped == {idx: layer_bytes for idx in range(num_layers)}
+
+    hosting, pinned_bytes = manager._plan_layer_hosting(layer_groups)
+    assert hosting == {0: "pinned", 1: "pinned", 2: "pageable", 3: "pageable"}
+    assert pinned_bytes == 2 * layer_bytes
+
+
 def test_a_mapped_weight_is_not_written_back(tmp_path, monkeypatch):
     if not pathlib.Path("/proc/self/maps").exists():
         pytest.skip("needs /proc to tell a mapping from anonymous memory")
