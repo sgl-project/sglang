@@ -43,6 +43,9 @@ pub enum MmDirFamily {
     /// Kimi-K2.5 (`kimi_k25`) images, which `KimiK2_5VLImageProcessor` serves on
     /// its CPU path with the checkpoint's `KimiK25Processor`.
     KimiK25,
+    /// Kimi-K3 and K3.1 (`kimi_k3`, `kimi_k31`) images, which `KimiK3ImageProcessor`
+    /// serves on its CPU path with the checkpoint's `KimiK3Processor`.
+    KimiK3,
     /// Gemma 4 (`gemma4`) images, which `Gemma4SGLangProcessor` serves.
     Gemma4,
     /// Llama 4 (`llama4`) images, which `Mllama4ImageProcessor` serves.
@@ -94,6 +97,7 @@ pub fn spec_from_model_dir(
         MmDirFamily::Inkling
         | MmDirFamily::MuseSpark
         | MmDirFamily::KimiK25
+        | MmDirFamily::KimiK3
         | MmDirFamily::Llama4 => json!({}),
     };
     // A video spec the family refuses turns video off; images still serve.
@@ -141,6 +145,7 @@ pub fn spec_from_model_dir(
         | (MmDirFamily::Inkling2, ProcessorSpec::Inkling2(_))
         | (MmDirFamily::MuseSpark, ProcessorSpec::MuseSpark(_))
         | (MmDirFamily::KimiK25, ProcessorSpec::KimiK25(_))
+        | (MmDirFamily::KimiK3, ProcessorSpec::KimiK3(_))
         | (MmDirFamily::Llama4, ProcessorSpec::Llama4(_)) => None,
         _ => return Err(format!("{} does not hold a {family:?} checkpoint", dir.display()).into()),
     };
@@ -200,7 +205,7 @@ pub(super) fn binding(spec: &ProcessorSpec) -> Binding {
             ("patches", &["patches"]),
             ("vit_grid", &["n_vit_h", "n_vit_w"]),
         ]),
-        ProcessorSpec::KimiK25(_) => Some(&[
+        ProcessorSpec::KimiK25(_) | ProcessorSpec::KimiK3(_) => Some(&[
             ("grid_thws", &["image_grid_thw"]),
             ("pixel_values", &["pixel_values"]),
         ]),

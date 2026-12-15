@@ -21,8 +21,8 @@ use sglang_processor::dynamo_multimodal::video_decode::{
 };
 use sglang_processor::dynamo_multimodal::{MmError, content_hash_bytes};
 use sglang_processor::{
-    MmDecoded, MmDirFamily, MmOutput, MmProcessor, MmVideo, SourceFrames, VideoHints, VideoPolicy,
-    VideoSampling, frame_indices, spec_from_model_dir,
+    DynamoTokenizer, MmDecoded, MmDirFamily, MmOutput, MmProcessor, MmVideo, SourceFrames,
+    TextTokenizer, VideoHints, VideoPolicy, VideoSampling, frame_indices, spec_from_model_dir,
 };
 use sha2::{Digest, Sha256};
 
@@ -47,11 +47,19 @@ fn check(fixture: &Value) -> Vec<String> {
     let model = fixture["model"].as_str().unwrap();
     let filter = recorded_presize_filter(fixture);
     let model_dir = (fixture["model_dir"].as_str()).map(|dir| fixtures().join(dir));
+    // Kimi-K3 encodes each image's size header with the server's tokenizer.
+    let text = match fixture["cases"][0]["spec"]["family"].as_str() {
+        Some("kimi_k3") => match server_text(model, fixture["revision"].as_str().unwrap()) {
+            Some(text) => Some(text),
+            None => return Vec::new(),
+        },
+        _ => None,
+    };
     let mut failures = Vec::new();
     for case in fixture["cases"].as_array().unwrap() {
         let name = format!("{model} {}", case["name"]);
         // Same contract as tests/parity.rs: a known gap must keep failing.
-        let result = check_case(case, filter, model_dir.as_deref());
+        let result = check_case(case, filter, model_dir.as_deref(), text.as_ref());
         if let Err(error) = &result
             && error.starts_with(NO_DECODER)
             && case["nvdec"] == true
@@ -89,6 +97,7 @@ fn check_case(
     case: &Value,
     filter: Option<Resample>,
     model_dir: Option<&Path>,
+    text: Option<&ServerText>,
 ) -> Result<(), String> {
     let Some(dir) = model_dir else {
         if case.get("videos").is_some() {
@@ -98,6 +107,7 @@ fn check_case(
             case,
             serde_json::from_value(case["spec"].clone()).unwrap(),
             None,
+            text,
         );
     };
     let (spec, video) = model_dir_spec(dir, &case["spec"]);
@@ -108,18 +118,21 @@ fn check_case(
             check_muse_video_stages(bytes, muse, stages)?;
         }
     }
-    check_media_case(case, spec, video)
+    check_media_case(case, spec, video, text)
 }
 
-/// The processor's output for the case's images, videos and audios, in prompt order.
+/// The processor's output for the case's images, videos and audios, in prompt order;
+/// `text` encodes the expansion's text, else the generator's recorded ids do.
 fn check_media_case(
     case: &Value,
     spec: ProcessorSpec,
     video: Option<VideoPolicy>,
+    text: Option<&ServerText>,
 ) -> Result<(), String> {
     let summarize: fn(&MmOutput) -> Value = match spec {
         ProcessorSpec::DeepseekV41(_)
         | ProcessorSpec::KimiK25(_)
+        | ProcessorSpec::KimiK3(_)
         | ProcessorSpec::Gemma4(_)
         | ProcessorSpec::Inkling(_)
         | ProcessorSpec::Inkling2(_)
@@ -142,13 +155,16 @@ fn check_media_case(
     let input_ids: Vec<i32> = (case["input_ids"].as_array().unwrap().iter())
         .map(|id| id.as_i64().unwrap() as i32)
         .collect();
-    let text = Timestamps(
+    let recorded = Timestamps(
         serde_json::from_value(case.get("timestamp_ids").cloned().unwrap_or(json!({}))).unwrap(),
     );
+    let text: &dyn TextEncoder = match text {
+        Some(text) => text,
+        None => &recorded,
+    };
 
-    let output = MmProcessor::from_spec(spec, video).and_then(|processor| {
-        processor.process_media(&input_ids, &images, &videos, &audios, &text)
-    });
+    let output = MmProcessor::from_spec(spec, video)
+        .and_then(|processor| processor.process_media(&input_ids, &images, &videos, &audios, text));
     match (output, case.get("error")) {
         (Ok(output), None) => compare(&summarize(&output), &case["expected"]),
         (Err(_), Some(_)) => Ok(()),
@@ -182,6 +198,26 @@ impl TextEncoder for Timestamps {
     fn encode(&self, text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
         (self.0.get(text).cloned())
             .ok_or_else(|| MmError::invalid_input(format!("no recorded ids for {text:?}")))
+    }
+}
+
+/// The server's tokenizer, as the MM worker encodes an expansion's text with it.
+struct ServerText(DynamoTokenizer);
+
+impl TextEncoder for ServerText {
+    fn encode(&self, text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
+        (self.0.encode(text, false)).map_err(|e| MmError::internal(e.to_string()))
+    }
+}
+
+/// `model`'s tokenizer from the HF cache, as the server loads it; `None` when the cache lacks it.
+fn server_text(model: &str, revision: &str) -> Option<ServerText> {
+    match DynamoTokenizer::load(model, Some(revision)) {
+        Ok(tokenizer) => Some(ServerText(tokenizer)),
+        Err(error) => {
+            eprintln!("{model}@{revision}: {error}: cases not checked");
+            None
+        }
     }
 }
 
@@ -1016,6 +1052,28 @@ fn kimi_k25_checkpoint_matches_python() {
     let (spec, video) = spec_from_model_dir(MmDirFamily::KimiK25, &dir, Resampler::Pil).unwrap();
     assert_eq!(video, None);
     assert_eq!(format!("{spec:?}"), format!("{expected:?}"));
+}
+
+/// Kimi-K3.1-Pro's checkpoint files resolve to Kimi-K3's spec, the one Python's
+/// processor reads, and Python gives the same case results on both.
+#[test]
+fn kimi_k31_matches_kimi_k3() {
+    let fixture = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(fixtures().join(name)).unwrap()).unwrap()
+    };
+    let (k3, k31) = (fixture("kimi-k3.json"), fixture("kimi-k3.1-pro.json"));
+    assert_eq!(k3["cases"], k31["cases"]);
+    let shipped = (k3["cases"].as_array().unwrap().iter())
+        .find(|case| case["media_proc_cfg"].is_null())
+        .unwrap();
+    let expected: ProcessorSpec = serde_json::from_value(shipped["spec"].clone()).unwrap();
+    for dir in ["kimi-k3", "kimi-k3.1-pro"] {
+        let resolved =
+            spec_from_model_dir(MmDirFamily::KimiK3, &fixtures().join(dir), Resampler::Pil);
+        let (spec, video) = resolved.unwrap();
+        assert_eq!(video, None, "{dir}");
+        assert_eq!(format!("{spec:?}"), format!("{expected:?}"), "{dir}");
+    }
 }
 
 /// Every field a video case compares, from one output.

@@ -426,9 +426,12 @@ def record(path, input_ids, images):
         return {"error": f"{type(error).__name__}: {error}"}
 
 
-def record_cases(*, model, revision, cases, make_path, extra=None, model_dir=None):
+def record_cases(
+    *, model, revision, cases, make_path, extra=None, model_dir=None, known_gaps=None
+):
     """Record each case of `cases`, (name, images, placeholders, config), on the path
-    `make_path(config)` builds, and write the fixture; each case records its config."""
+    `make_path(config)` builds, and write the fixture; each case records its config,
+    and `known_gaps` maps a case name to the divergence it records."""
     fixture = {
         "model": model,
         "revision": revision,
@@ -456,6 +459,7 @@ def record_cases(*, model, revision, cases, make_path, extra=None, model_dir=Non
             **record(path, input_ids, images),
         }
         gaps = [KNOWN_GAPS[image] for image in image_names if image in KNOWN_GAPS]
+        gaps += [known_gaps[name]] if name in (known_gaps or {}) else []
         if gaps:
             case["known_gap"] = "; ".join(gaps)
         fixture["cases"].append(case)

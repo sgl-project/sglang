@@ -194,6 +194,22 @@ def kimi_k25_host(**server_args):
     )
 
 
+def kimi_k3_host(model_type="kimi_k3", **server_args):
+    # The checkpoint's remote-code image processor.
+    image_processor = type("KimiK3VisionProcessor", (), {})()
+    architecture = {"kimi_k3": "KimiK3", "kimi_k31": "KimiK31"}[model_type]
+    return _host(
+        model_path="moonshotai/Kimi-K3",
+        hf_config=SimpleNamespace(
+            architectures=[f"{architecture}ForConditionalGeneration"],
+            model_type=model_type,
+            media_placeholder_token_id=163605,
+        ),
+        processor=SimpleNamespace(image_processor=image_processor),
+        **server_args,
+    )
+
+
 def gemma4_host(image_processor_cls=Gemma4ImageProcessor, **server_args):
     return _host(
         model_path="google/gemma-4-31B-it",
@@ -308,6 +324,7 @@ class TestRustMmGate(CustomTestCase):
             # Neither side reads config.json's image_token_id: both take <|patch|>.
             (muse_spark_host, override, '{"image_token_id": 5}', False),
             (kimi_k25_host, override, '{"media_placeholder_token_id": 5}', True),
+            (kimi_k3_host, override, '{"media_placeholder_token_id": 5}', True),
             (gemma4_host, override, '{"image_token_id": 5}', True),
             # Both sides take the boi id from the checkpoint files.
             (gemma4_host, override, '{"boi_token_id": 5}', False),
@@ -605,6 +622,24 @@ class TestRustMmGate(CustomTestCase):
                 video_token_id=None,
             ),
         )
+
+    def test_kimi_k3_spec_takes_the_media_placeholder(self):
+        """KimiK3ImageProcessor serves K3 and K3.1 and expands only
+        media_placeholder_token_id; it declares no video token, so Rust serves images."""
+        for model_type in ("kimi_k3", "kimi_k31"):
+            with self.subTest(model_type=model_type):
+                self.assertEqual(
+                    kimi_k3_host(model_type).resolve_spec(),
+                    RustMmModelDirSpec(
+                        family="kimi_k3",
+                        feature_shm=False,
+                        model_path="moonshotai/Kimi-K3",
+                        revision="r1",
+                        resample="pil",
+                        image_token_id=163605,
+                        video_token_id=None,
+                    ),
+                )
 
     def test_gemma4_spec_takes_the_image_processor_backend(self):
         """`--image-processor-backend pil` loads Gemma4ImageProcessorPil in place
