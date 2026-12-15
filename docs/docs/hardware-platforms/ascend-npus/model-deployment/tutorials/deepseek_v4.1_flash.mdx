@@ -974,6 +974,46 @@ This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACH
   --hicache-storage-prefetch-policy timeout
 ```
 
+### Engram host offload
+
+Engram is a model component that retrieves embeddings for token sequences from hash tables.
+During inference, the model uses token-derived hash IDs to select rows from each Engram layer's
+table. It projects the retrieved embeddings and combines them with the layer's hidden states
+through a gating operation.
+
+By default, SGLang keeps the tables in NPU high-bandwidth memory (HBM). On Ascend A3 and A5,
+Engram host offload places the tables in a shared MemFabric pool in host memory. The NPUs fetch
+the rows needed for each lookup and perform the subsequent computation on the device. This
+reduces the HBM used by the tables and leaves more space for the KV cache. Host offload can
+be enabled independently of HiCache and Mooncake.
+
+#### Prerequisites
+
+Before you start, install a version of `memfabric-hybrid` that supports `Offload.join` and
+`Offload.synchronize` with matching `acc_offload` kernels. A full copy of the 40-layer
+DeepSeek-V4.1-Flash Engram tables can require approximately 184 GiB of host memory.
+Actual usage depends on the checkpoint and pool configuration. Allow additional memory
+for model loading. MXFP4 Engram tables do not support host offload.
+
+#### Enable host offload
+
+For a single-node deployment, make sure the default MemFabric store port (`8500`) is available.
+Add `--engram-config` to the unified launch script for your NPU as shown below. Keep the other
+hardware and serving arguments from that script.
+
+```bash
+python3 -m sglang.launch_server \
+  --model-path "$MODEL_PATH" \
+  --engram-config '{"placement":"cpu"}'
+```
+
+The `placement` value `cpu` selects host storage for the tables. After starting the server,
+check the startup logs for `[engram_offload]` messages containing `OFFLOAD mode engaged`
+and `pool chunk ready`. These messages indicate that the offload backend is active and
+the corresponding pool chunk is ready.
+
+To store the tables in HBM again, remove the `--engram-config` line and restart the server.
+
 ## Functional verification
 
 After the service starts, invoke the model by sending a prompt. Before running the command, set `HOST` to the server host address and `PORT` to the service port. For a multi-node deployment, use the address of the service endpoint reachable from the client, typically the rank-0 node (`MASTER_ADDR`).
