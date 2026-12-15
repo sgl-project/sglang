@@ -10,6 +10,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sglang-kernel"
+# setup_sail.py reads the upstream version. In a clean build copy, run
+# mv pyproject.toml pyproject_upstream.toml && cp pyproject_sail.toml pyproject.toml
+# before invoking python setup_sail.py bdist_wheel.
 dynamic = ["version"]
 description = "Kernel Library for SGLang"
 readme = "README.md"

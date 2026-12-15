@@ -13,9 +13,11 @@ on:
         default: true
 
 permissions:
-  contents: read
-  pull-requests: read
   actions: read
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: read
 
 concurrency:
   group: nightly-test-ppu
@@ -33,4 +35,4 @@ jobs:
       run_all_tests: true
       suite: ${{ (github.event_name == 'schedule' || inputs.include_nightly_models != false) && 'extra-test-1-gpu-ppu,nightly-test-1-gpu-ppu' || 'extra-test-1-gpu-ppu' }}
       timeout_per_file: "1800"
-    secrets: inherit
+      continue_on_error: true

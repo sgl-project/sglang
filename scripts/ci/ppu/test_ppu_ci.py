@@ -24,13 +24,43 @@ class TestDetectPPUTestChanges(unittest.TestCase):
             files = {
                 "ppu.py": f'register_ppu_ci(est_time=1, suite="{SUITE}")',
                 "cuda.py": 'register_cuda_ci(1, stage="base-b", runner_config="1-gpu-small")',
-                "nightly.py": 'register_ppu_ci(1, suite="nightly-test-1-gpu-ppu", nightly=True)',
+                "nightly_flag.py": f'register_ppu_ci(1, suite="{SUITE}", nightly=True)',
+                "nightly_stage.py": 'register_ppu_ci(1, stage="nightly", runner_config="1-gpu-ppu")',
+                "mixed.py": 'register_ppu_ci(1, suite="nightly-test-1-gpu-ppu")\n'
+                f'register_ppu_ci(1, suite="{SUITE}")',
                 "notes.md": "not Python",
             }
             for name, source in files.items():
                 (root / name).write_text(source)
             hits = detect.ppu_per_commit_files([*files, "deleted.py"], root)
-            self.assertEqual(hits, ["ppu.py"])
+            self.assertEqual(hits, ["ppu.py", "mixed.py"])
+
+    def test_real_moe_changes_only_trigger_when_mixed_with_per_commit(self):
+        nightly = [
+            f"test/registered/ppu/test_sail_qwen3_30b_a3b_{dtype}.py"
+            for dtype in ("bf16", "fp8")
+        ]
+        live = "test/registered/ppu/test_sail_attention_backends.py"
+        self.assertEqual(detect.ppu_per_commit_files(nightly), [])
+        self.assertEqual(detect.ppu_per_commit_files([*nightly, live]), [live])
+
+    def test_paths_cannot_escape_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside.py"
+            outside.write_text(f'register_ppu_ci(1, suite="{SUITE}")')
+            root = Path(tmp) / "pr-head"
+            root.mkdir()
+            (root / "linked.py").symlink_to(outside)
+            (root / "linked-dir").symlink_to(outside.parent, target_is_directory=True)
+            paths = [
+                "linked.py",
+                "linked-dir/outside.py",
+                "../outside.py",
+                str(outside),
+            ]
+            with patch.object(detect, "ut_parse_one_file") as parse:
+                self.assertEqual(detect.ppu_per_commit_files(paths, root), [])
+                parse.assert_not_called()
 
     def test_unparsable_files_warn_and_trigger(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -40,7 +70,7 @@ class TestDetectPPUTestChanges(unittest.TestCase):
                     (root / "broken.py").write_text(source)
                     hits = detect.ppu_per_commit_files(["broken.py"], root)
                     self.assertEqual(hits, ["broken.py"])
-                    self.assertIn("::warning::broken.py:", err.getvalue())
+                    self.assertIn("::warning::'broken.py':", err.getvalue())
 
     def test_cli_takes_json_from_paths_filter_or_argv(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -56,6 +86,24 @@ class TestDetectPPUTestChanges(unittest.TestCase):
                     self.assertEqual(result.stdout, expected + "\n")
                     if expected == "true":
                         self.assertIn(name, result.stderr)
+
+    def test_cli_diagnostics_quote_untrusted_filenames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            name = "test_%0A\r\n::notice::unexpected##[warning].py"
+            (Path(tmp) / name).write_text("def broken(:")
+            result = subprocess.run(
+                [sys.executable, "-S", detect.__file__, json.dumps([name])],
+                env=dict(os.environ, PPU_TESTS_ROOT=tmp),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(result.stdout, "true\n")
+            warning, hit = result.stderr.splitlines()
+            self.assertTrue(warning.startswith("::warning::"))
+            self.assertTrue(hit.startswith("PPU per-commit test changed: "))
+            for marker in ("::notice::", "##[", "%0A"):
+                self.assertNotIn(marker, result.stderr)
 
 
 def load_module(name, path):
@@ -137,6 +185,139 @@ class TestPPUCISuite(unittest.TestCase):
         self.assertLessEqual(moe_files, rel(nightly_enabled))
 
 
+class TestPPURunnerGuard(unittest.TestCase):
+    def run_guard(self, event="pull_request_target", workflow="pr-test-ppu.yml", **env):
+        repo = "sgl-project/sglang"
+        ref = "refs/heads/main"
+        return subprocess.run(
+            [Path(__file__).with_name("runner_job_started_guard.sh")],
+            env={
+                "GITHUB_REPOSITORY": repo,
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_REF": ref,
+                "GITHUB_BASE_REF": "main" if event == "pull_request_target" else "",
+                "GITHUB_WORKFLOW_REF": f"{repo}/.github/workflows/{workflow}@{ref}",
+                **env,
+            },
+            capture_output=True,
+            text=True,
+        )
+
+    def test_accepts_base_workflow_callers(self):
+        for event, workflow in (
+            ("pull_request_target", "pr-test-ppu.yml"),
+            ("schedule", "nightly-test-ppu.yml"),
+            ("workflow_dispatch", "nightly-test-ppu.yml"),
+            ("workflow_dispatch", "pr-test-ppu.yml"),
+            ("workflow_dispatch", "release-branch-cut.yml"),
+        ):
+            with self.subTest(event=event, workflow=workflow):
+                result = self.run_guard(event, workflow)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rejects_untrusted_or_missing_context(self):
+        prefix = "sgl-project/sglang/.github/workflows"
+        for key, *invalid in (
+            ("GITHUB_EVENT_NAME", "pull_request", "push"),
+            ("GITHUB_REPOSITORY", "fork/sglang"),
+            ("GITHUB_REF", "refs/heads/topic", "refs/tags/main"),
+            ("GITHUB_BASE_REF", "release/v1"),
+            (
+                "GITHUB_WORKFLOW_REF",
+                f"{prefix}/other.yml@refs/heads/main",
+                f"{prefix}/pr-test-ppu.yml@refs/pull/1/merge",
+                "fork/sglang/.github/workflows/pr-test-ppu.yml@refs/heads/main",
+            ),
+        ):
+            for value in ("", *invalid):
+                with self.subTest(key=key, value=value):
+                    result = self.run_guard(**{key: value})
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("Refusing this job", result.stderr)
+
+
+class TestPPUWorkflowApproval(unittest.TestCase):
+    def setUp(self):
+        self.workflows = REPO / ".github/workflows"
+        self.workflow = (self.workflows / "pr-test-ppu.yml").read_text()
+
+    def test_check_changes_only_uses_pr_checkout_as_detector_data(self):
+        trigger, jobs = self.workflow.split("\njobs:\n", 1)
+        self.assertNotIn("\n  pull_request:\n", trigger)
+        for snippet in (
+            "pull_request_target:\n    branches: [ main ]",
+            "types: [opened, synchronize, reopened, ready_for_review]",
+            "format('pr-{0}', github.event.pull_request.number)",
+        ):
+            self.assertIn(snippet, trigger)
+
+        check = jobs.split("\n  pr-gate:\n", 1)[0]
+        for snippet in (
+            "ref: ${{ github.event_name == 'pull_request_target' && github.sha || inputs.ref || github.sha }}",
+            "PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
+            'sha="$PR_HEAD_SHA"',
+            "Missing or invalid source SHA",
+            "ref: ${{ steps.source.outputs.sha }}\n"
+            "          path: pr-head\n"
+            "          sparse-checkout: test/registered\n"
+            "          allow-unsafe-pr-checkout: true\n"
+            "          persist-credentials: false",
+            "PPU_TESTS_ROOT: ${{ github.event_name == 'pull_request_target' && 'pr-head'",
+            '"test/registered/ppu/**/!(test_*.py)"',
+        ):
+            self.assertIn(snippet, check)
+        self.assertNotIn('"test/registered/ppu/**"', check)
+        self.assertNotIn("-m unittest", check)
+
+    def test_gate_and_execution_jobs_are_bound_to_approval(self):
+        _, gate, build, sanity, _ = re.split(
+            r"^  (?:pr-gate|ppu-build|ppu-sanity|pr-test-ppu-finish):\n",
+            self.workflow,
+            flags=re.MULTILINE,
+        )
+        self.assertIn("uses: ./.github/workflows/pr-gate.yml", gate)
+        self.assertIn(
+            "require-label: run-ci-ppu-extra\n      approval-mode: commit", gate
+        )
+        self.assertNotIn("secrets: inherit", self.workflow)
+        for job in (build, sanity):
+            self.assertIn("needs: [check-changes, pr-gate", job)
+            self.assertIn("needs.pr-gate.outputs.opted-in == 'true'", job)
+            self.assertIn(
+                "ref: ${{ needs.check-changes.outputs.source-sha }}\n"
+                "          allow-unsafe-pr-checkout: true\n"
+                "          persist-credentials: false",
+                job,
+            )
+        self.assertLess(
+            build.index("uses: actions/checkout@v4"), build.index("-m unittest")
+        )
+        self.assertIn(
+            "PPU_CI_CONTINUE_ON_ERROR: ${{ inputs.continue_on_error && '1' || '0' }}",
+            sanity,
+        )
+        self.assertRegex(
+            self.workflow,
+            r"continue_on_error:\n(?:        .*\n)+        default: false",
+        )
+
+    def test_nightly_and_release_callers_grant_read_only_permissions(self):
+        nightly = (self.workflows / "nightly-test-ppu.yml").read_text()
+        release = (
+            (self.workflows / "release-branch-cut.yml")
+            .read_text()
+            .split("\n  run-pr-tests-ppu:\n", 1)[1]
+            .split("\n\n", 1)[0]
+        )
+        for workflow in (self.workflow, nightly, release):
+            for scope in ("actions", "contents", "issues", "pull-requests", "statuses"):
+                self.assertIn(f"{scope}: read", workflow)
+            self.assertNotIn("secrets: inherit", workflow)
+        self.assertIn("continue_on_error: true", nightly)
+        self.assertIn("extra-test-1-gpu-ppu,nightly-test-1-gpu-ppu", nightly)
+        self.assertNotIn("continue_on_error:", release)
+
+
 class TestPPUShellScripts(unittest.TestCase):
     def test_bash_syntax(self):
         self.assertFalse(Path(__file__).with_name("run_test.sh").exists())
@@ -156,7 +337,8 @@ class TestPPUShellScripts(unittest.TestCase):
         for snippet in (
             "group: ppu-ci-runners",
             "labels: ppu-linux-cluster",
-            "image: ghcr.io/actions/actions-runner:latest",
+            "log_dir: ${{ steps.runtime.outputs.log_dir }}",
+            "PPU_CI_ARTIFACT_DIR=$(mktemp -d)",
             "board: [ZW-M890P, OAM-810E]",
             "namespace: ppu-sglang",
             "node_selector: board-type=${{ matrix.board }}",
@@ -168,7 +350,11 @@ class TestPPUShellScripts(unittest.TestCase):
             workflow,
             r"uses:\s+t-head/ci-infra/cluster-run@[0-9a-f]{40}\b",
         )
+        self.assertRegex(
+            workflow, r"ghcr.io/actions/actions-runner@sha256:[0-9a-f]{64}\b"
+        )
         self.assertNotIn("PPU_CI_JIT_CACHE_CONTAINER_DIR", workflow)
+        self.assertNotIn("/wl_nas/", workflow)
 
     def test_platform_regex(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()

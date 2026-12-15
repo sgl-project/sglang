@@ -1,9 +1,9 @@
 name: PR Test (PPU)
 
 on:
-  pull_request:
+  pull_request_target:
     branches: [ main ]
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       run_all_tests:
@@ -33,9 +33,21 @@ on:
         required: false
         type: string
         default: ''
+      continue_on_error:
+        description: "Run all suite files even if one fails"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  actions: read
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: read
 
 concurrency:
-  group: pr-test-ppu-${{ inputs.ref || github.ref }}
+  group: pr-test-ppu-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || inputs.ref || github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -48,7 +60,7 @@ env:
 jobs:
   check-changes:
     name: check-changes
-    if: github.repository == 'sgl-project/sglang'
+    if: github.repository == 'sgl-project/sglang' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -57,15 +69,29 @@ jobs:
       ppu: ${{ steps.filter.outputs.ppu == 'true' || steps.ppu-tests.outputs.ppu == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
       source-sha: ${{ steps.source.outputs.sha }}
     steps:
-      - name: Checkout code
+      # On pull_request_target only the base branch may supply detector code.
+      - name: Checkout trusted code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.event_name == 'pull_request_target' && github.sha || inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Pin the source revision for every job
         id: source
-        run: printf 'sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == 'pull_request_target' ]]; then
+            sha="$PR_HEAD_SHA"
+          else
+            sha=$(git rev-parse HEAD)
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Missing or invalid source SHA'
+            exit 1
+          fi
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
       - name: Determine run mode
         id: run-mode
@@ -113,21 +139,30 @@ jobs:
               - "python/sglang/kernels/jit/include/**"
               - "python/sglang/kernels/jit/csrc/kimi_k3/situ_and_mul.cuh"
               - "python/sglang/kernels/jit/csrc/sail/**"
-              - "test/registered/ppu/**"
+              # Keep PPU helpers in scope; classify test files by their AST registrations.
+              - "test/registered/ppu/**/!(test_*.py)"
+
+      # The trusted detector reads these files as AST input only; it never imports them.
+      - name: Checkout PR test files
+        if: steps.filter.outputs.registered_tests == 'true' && github.event_name == 'pull_request_target'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          path: pr-head
+          sparse-checkout: test/registered
+          allow-unsafe-pr-checkout: true
+          persist-credentials: false
 
       - name: Detect registered PPU test changes
         id: ppu-tests
         if: steps.run-mode.outputs.run_all_tests != 'true' && steps.filter.outputs.registered_tests == 'true'
         env:
           CHANGED_FILES: ${{ steps.filter.outputs.registered_tests_files }}
+          PPU_TESTS_ROOT: ${{ github.event_name == 'pull_request_target' && 'pr-head' || '.' }}
         run: |
           changed=$(python3 scripts/ci/ppu/detect_ppu_test_changes.py)
           [[ "$changed" == "true" || "$changed" == "false" ]]
           printf 'ppu=%s\n' "$changed" >> "$GITHUB_OUTPUT"
-
-      - name: Run PPU CI unit tests
-        if: steps.filter.outputs.ppu == 'true' || steps.ppu-tests.outputs.ppu == 'true' || steps.run-mode.outputs.run_all_tests == 'true'
-        run: python3 -m unittest scripts/ci/ppu/test_ppu_ci.py -v
 
   pr-gate:
     name: pr-gate
@@ -136,12 +171,12 @@ jobs:
     uses: ./.github/workflows/pr-gate.yml
     with:
       require-label: run-ci-ppu-extra
-    secrets: inherit
+      approval-mode: commit
 
   ppu-build:
     name: ppu-build
     needs: [check-changes, pr-gate]
-    if: needs.check-changes.outputs.ppu == 'true' && needs.pr-gate.outputs.opted-in != 'false'
+    if: needs.check-changes.outputs.ppu == 'true' && needs.check-changes.outputs.source-sha != '' && needs.pr-gate.outputs.opted-in == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -166,14 +201,16 @@ jobs:
             printf 'PPU_CI_ARTIFACT_DIR=%s\n' "$work/artifacts"
           } >> "$GITHUB_ENV"
 
-      # Same ref as check-changes. build_and_test.sh rejects any HEAD other than
-      # PPU_CI_SOURCE_SHA, so a workflow_call branch that moves after
-      # check-changes fails the run instead of building different code.
+      # Use the immutable revision selected before the gate, even if the ref has moved.
       - name: Checkout the triggering source revision
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ needs.check-changes.outputs.source-sha }}
+          allow-unsafe-pr-checkout: true
           persist-credentials: false
+
+      - name: Run PPU CI unit tests
+        run: python3 -m unittest scripts/ci/ppu/test_ppu_ci.py -v
 
       - name: Build native SAIL wheels
         run: |
@@ -199,7 +236,7 @@ jobs:
   ppu-sanity:
     name: ppu-sanity (${{ matrix.board }})
     needs: [check-changes, pr-gate, ppu-build]
-    if: needs.check-changes.outputs.ppu == 'true' && needs.pr-gate.outputs.opted-in != 'false'
+    if: needs.check-changes.outputs.ppu == 'true' && needs.check-changes.outputs.source-sha != '' && needs.pr-gate.outputs.opted-in == 'true'
     # Both PPU generations reuse the same wheels; each node supplies its own
     # device while checkpoints come from the shared NAS.
     strategy:
@@ -211,7 +248,7 @@ jobs:
       group: ppu-ci-runners
       labels: ppu-linux-cluster
     container:
-      image: ghcr.io/actions/actions-runner:latest
+      image: ghcr.io/actions/actions-runner@sha256:10b27a808cadac719f97ba54e0aad3f97de2809fae33a9d7c0e7173147952359 # 2.339.0
     timeout-minutes: 180
     permissions:
       contents: read
@@ -220,14 +257,15 @@ jobs:
       PPU_CI_SOURCE_SHA: ${{ needs.check-changes.outputs.source-sha }}
       PPU_CI_SUITE: ${{ inputs.suite }}
       PPU_CI_TIMEOUT_PER_FILE: ${{ inputs.timeout_per_file }}
+      PPU_CI_CONTINUE_ON_ERROR: ${{ inputs.continue_on_error && '1' || '0' }}
     steps:
-      # Same ref as check-changes; Resolve runtime environment rejects any HEAD
-      # other than PPU_CI_SOURCE_SHA.
+      # Use the same immutable revision as ppu-build.
       - name: Checkout the triggering source revision
         timeout-minutes: 10
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ needs.check-changes.outputs.source-sha }}
+          allow-unsafe-pr-checkout: true
           persist-credentials: false
 
       - name: Download the matching PPU wheel artifact
@@ -239,14 +277,11 @@ jobs:
 
       - name: Resolve runtime environment
         id: runtime
-        env:
-          PPU_CI_BOARD: ${{ matrix.board }}
         run: |
           [[ "$(git rev-parse HEAD)" == "$PPU_CI_SOURCE_SHA" ]] || {
             echo "::error::Source SHA mismatch"
             exit 1
           }
-          printf 'Runner PPU_CI_* keys: %s\n' "$(compgen -v PPU_CI_ | sort | paste -sd, -)"
           : "${PPU_CI_RUNTIME_IMAGE:?Missing PPU_CI_RUNTIME_IMAGE from runner environment}"
           printf '::add-mask::%s\n' "$PPU_CI_RUNTIME_IMAGE"
           printf 'image=%s\n' "$PPU_CI_RUNTIME_IMAGE" >> "$GITHUB_OUTPUT"
@@ -262,14 +297,10 @@ jobs:
             fi
           done
 
-          # Use cluster-run's run-scoped rw NAS directory for worker artifacts.
-          # Do not pre-create the parent run dir so cluster-run initializes its 0777 mode.
-          nas_artifacts="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/ppu-artifacts-${PPU_CI_BOARD}"
-          pod_artifacts="/mnt/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/ppu-artifacts-${PPU_CI_BOARD}"
-          printf '::add-mask::%s\n' "$nas_artifacts"
-          printf '::add-mask::%s\n' "$pod_artifacts"
-          printf 'nas_artifacts=%s\n' "$nas_artifacts" >> "$GITHUB_OUTPUT"
-          printf 'PPU_CI_ARTIFACT_DIR=%s\n' "$pod_artifacts" >> "$GITHUB_ENV"
+          # Keep broker and worker output outside the checkout and public artifacts.
+          log_dir=$(mktemp -d "$RUNNER_TEMP/ppu-cluster.XXXXXX")
+          printf '::add-mask::%s\n' "$log_dir"
+          printf 'log_dir=%s\n' "$log_dir" >> "$GITHUB_OUTPUT"
 
       - name: Run the PPU model sanity suite on K8s cluster
         uses: t-head/ci-infra/cluster-run@c93404fa493348de83747ea95e4eef76811cacca # main
@@ -280,22 +311,29 @@ jobs:
           nproc_per_node: 1
           node_selector: board-type=${{ matrix.board }}
           timeout_minutes: 165
+          log_dir: ${{ steps.runtime.outputs.log_dir }}
           artifact_paths: ${{ runner.temp }}/ppu-wheels
           command: |
             set -euo pipefail
-            export PPU_CI_WHEEL_DIR="$SOURCE_DIR/ppu-wheels"
+            # The worker owns its scratch files for the lifetime of the pod.
+            PPU_CI_ARTIFACT_DIR=$(mktemp -d)
+            export PPU_CI_ARTIFACT_DIR PPU_CI_WHEEL_DIR="$SOURCE_DIR/ppu-wheels"
             exec bash "$SOURCE_DIR/scripts/ci/ppu/build_and_test.sh" test
 
-      - name: Collect runtime diagnostics
-        if: always() && steps.runtime.outputs.nas_artifacts != ''
+      - name: Collect public test summary
+        if: always() && steps.runtime.outputs.log_dir != ''
         env:
-          NAS_ARTIFACTS: ${{ steps.runtime.outputs.nas_artifacts }}
+          LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
         run: |
-          mkdir -p "${RUNNER_TEMP}/ppu-artifacts"
-          if [[ -d "$NAS_ARTIFACTS" ]]; then
-            cp -a "$NAS_ARTIFACTS/." "${RUNNER_TEMP}/ppu-artifacts/" || true
-            rm -rf "$NAS_ARTIFACTS" || true
-          fi
+          # Only expose the source SHA and numeric counts, never raw cluster logs.
+          out="$RUNNER_TEMP/ppu-artifacts"
+          mkdir "$out"
+          printf '%s\n' "$PPU_CI_SOURCE_SHA" > "$out/source-sha.txt"
+          for log in "$LOG_DIR"/*/monitor.log; do
+            [[ -f "$log" ]] || continue
+            sed -nE 's/^\[worker-0\] Test Summary: ([0-9]+\/[0-9]+) passed$/\1/p' "$log" \
+              | sort -u | tee "$out/summary-counts.txt"
+          done
 
       - name: Upload runtime diagnostics
         if: always()
