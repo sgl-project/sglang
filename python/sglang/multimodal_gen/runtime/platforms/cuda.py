@@ -1008,6 +1008,24 @@ class NvmlCudaPlatform(CudaPlatformBase):
             return int(torch.cuda.get_device_properties(device_id).total_memory)
 
     @classmethod
+    def get_available_gpu_memory_without_context(cls, device_id: int = 0) -> float:
+        # NVML reads the driver's count, so asking creates no CUDA context
+        # (about 0.5 GiB per GPU) in this process.
+        try:
+            free_bytes = cls._get_nvml_free_memory(device_id)
+        except pynvml.NVMLError:
+            # e.g. integrated GPUs report no memory info through NVML
+            return super().get_available_gpu_memory_without_context(device_id)
+        return free_bytes / (1 << 30)
+
+    @classmethod
+    @with_nvml_context
+    def _get_nvml_free_memory(cls, device_id: int) -> int:
+        physical_device_id = device_id_to_physical_device_id(device_id)
+        handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+        return int(pynvml.nvmlDeviceGetMemoryInfo(handle).free)
+
+    @classmethod
     @with_nvml_context
     def is_full_nvlink(cls, physical_device_ids: list[int]) -> bool:
         """
