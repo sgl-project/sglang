@@ -235,7 +235,79 @@ def requantize_with_max_scale(
 
 
 def update_tensor_inplace(old: torch.Tensor, new: torch.Tensor) -> None:
-    old.copy_(new)
+    if old.data_ptr() == new.data_ptr():
+        return
+    with torch.no_grad():
+        old.copy_(new)
+
+
+def _extent(tensor: torch.Tensor) -> int:
+    """Number of elements spanned by ``tensor`` in its storage."""
+    if tensor.numel() == 0:
+        return 0
+    return 1 + sum(
+        (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+    )
+
+
+def _update_in_own_storage(
+    old: torch.nn.Parameter, new: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """Copy ``new`` into ``old``'s storage when its bytes and layout fit.
+
+    Returns a view into ``old``'s storage holding ``new`` (keeping ``old``'s
+    ``data_ptr()`` stable for captured CUDA graphs), or ``None`` when the caller
+    must fall back to registering a new parameter.
+    """
+    if old.is_meta or new.is_meta or old.device != new.device:
+        return None
+    storage = old.untyped_storage()
+    if new.untyped_storage().data_ptr() == storage.data_ptr():
+        return None
+    numel = new.numel()
+    extent = _extent(new)
+    elem_size = new.element_size()
+    offset = old.storage_offset() * old.element_size()
+    new_nbytes = extent * elem_size
+    if (
+        numel == 0
+        or extent != numel
+        or _extent(old) != old.numel()
+        or new_nbytes > old.numel() * old.element_size()
+        or offset % elem_size != 0
+        or offset + new_nbytes > storage.nbytes()
+    ):
+        return None
+    view = torch.empty(0, dtype=new.dtype, device=old.device).set_(
+        storage, offset // elem_size, new.shape, new.stride()
+    )
+    with torch.no_grad():
+        view.copy_(new)
+    return view
+
+
+def _register_plain_parameter(
+    mod: torch.nn.Module,
+    name: str,
+    old: torch.Tensor,
+    data: torch.Tensor,
+) -> None:
+    """Register a plain Parameter and preserve attributes from ``old``."""
+    if isinstance(data, torch.nn.Parameter):
+        data = data.data
+    param = torch.nn.Parameter(data, requires_grad=False)
+    if isinstance(old, torch.Tensor):
+        for attr_name, attr_value in getattr(old, "__dict__", {}).items():
+            setattr(param, attr_name, attr_value)
+        # Attributes exposed via properties on Parameter subclasses (e.g.
+        # BasevLLMParameter.weight_loader) are not in __dict__; preserve them.
+        for cls in type(old).__mro__:
+            if cls in (torch.nn.Parameter, torch.Tensor, object):
+                break
+            for attr_name, descriptor in cls.__dict__.items():
+                if isinstance(descriptor, property) and hasattr(old, attr_name):
+                    setattr(param, attr_name, getattr(old, attr_name))
+    mod.register_parameter(name, param)
 
 
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/utils/layer_utils.py
@@ -244,24 +316,42 @@ def update_tensor_inplace(old: torch.Tensor, new: torch.Tensor) -> None:
 def replace_parameter(
     mod: torch.nn.Module, name: str, new: Union[torch.Tensor, torch.nn.Parameter]
 ) -> None:
-
     old = getattr(mod, name)
-    if (
-        type(old) is type(new)
-        and old.dtype == new.dtype
-        and old.untyped_storage().nbytes() == new.untyped_storage().nbytes()
-    ):
-        # If we can just update in-place to avoid re-registering
-        #   can be faster if the underlying storage is the same
-        update_tensor_inplace(old, new)
-    else:
-        # Fallback re-register parameter, convert to Parameter if necessary
-        # this not only ensures we don't register a tensor as a parameter, but
-        # also ensures that all parameter subclasses get re-registered as
-        # parameters for `torch.compile` compatibility
-        if not isinstance(new, torch.nn.Parameter):
-            new = torch.nn.Parameter(new, requires_grad=False)
-        mod.register_parameter(name, torch.nn.Parameter(new, requires_grad=False))
+    if isinstance(old, torch.nn.Parameter) and isinstance(new, torch.Tensor):
+        if (
+            not old.is_meta
+            and not new.is_meta
+            and old.device == new.device
+            and old.dtype == new.dtype
+            and old.shape == new.shape
+            and old.stride() == new.stride()
+            and old.storage_offset() == new.storage_offset()
+            and old.untyped_storage().nbytes() == new.untyped_storage().nbytes()
+        ):
+            # Exact layout match: update content in-place to avoid
+            # re-registering and keep captured CUDA Graph pointers valid.
+            update_tensor_inplace(old, new)
+            if type(old) is not torch.nn.Parameter:
+                # Keep torch.compile compatibility by re-registering as a
+                # plain Parameter sharing old's storage.
+                _register_plain_parameter(mod, name, old, old.data)
+            return
+
+        # Re-layout / requantization (same or smaller bytes): keep old's
+        # storage so captured CUDA Graph pointers stay valid.
+        view = _update_in_own_storage(old, new)
+        if view is not None:
+            if type(old) is torch.nn.Parameter:
+                old.data = view
+            else:
+                _register_plain_parameter(mod, name, old, view)
+            return
+
+    # Fallback re-register parameter, convert to Parameter if necessary
+    # this not only ensures we don't register a tensor as a parameter, but
+    # also ensures that all parameter subclasses get re-registered as
+    # parameters for `torch.compile` compatibility
+    _register_plain_parameter(mod, name, old, new)
 
 
 def override_config(config: QuantizationConfig, prefix: str):
