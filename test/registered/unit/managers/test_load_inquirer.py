@@ -56,7 +56,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         )
         return SchedulerLoadInquirer(
             max_total_num_tokens=1000,
-            max_running_requests=10,
+            get_max_running_requests=lambda: 10,
             pool_stats_observer=None,
             tp_worker=None,
             token_to_kv_pool_allocator=None,
