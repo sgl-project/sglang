@@ -186,6 +186,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         enable_pdl: Optional[bool] = None,
         use_fused_finalize: bool = True,
         b_rows_shuffled_blk32: bool = False,
+        row_local_sync: bool = False,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; the TRT-LLM version has no PDL path, so the value is
@@ -199,6 +200,10 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self.raster_along_m = raster_along_m
         self.topK = topK
         self.use_fused_finalize = use_fused_finalize
+        # row_local_sync (unfused store): each epilogue thread writes and copies only its own sC row, so its own
+        # wait_group.read(0) already orders the next tile's write of that row; the 4-warp barrier is dropped.
+        self.row_local_sync = row_local_sync
+        assert not (row_local_sync and use_fused_finalize)
         # B (the weights) in trtllm-gen's shuffle_matrix_a row order (epilogue_tile_m 128): B row 32b + 8 * (i % 4)
         # + i // 4 is output column 32b + i. The epilogue puts the columns back in order; the mainloop is unchanged.
         self.b_rows_shuffled_blk32 = b_rows_shuffled_blk32
@@ -1701,7 +1706,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 # before any epilogue thread overwrites its shared rows.
                 cute.arch.cp_async_bulk_commit_group()
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
-                self.epilog_sync_barrier.arrive_and_wait()
+                if cutlass.const_expr(not self.row_local_sync):
+                    self.epilog_sync_barrier.arrive_and_wait()
                 # ============================================================
                 # END OF NEW CODE
                 # ============================================================

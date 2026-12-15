@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from typing import NamedTuple, Optional
 
 import torch
@@ -272,11 +273,14 @@ def fc2(
     mma_inst: tuple,
     cluster: tuple,
     fused_finalize: bool = False,
+    row_local_sync: bool = False,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
     fused_finalize: BF16 reduce-add of each row times its router weight into token row `out[token]` instead
     (order-dependent BF16 accumulation; `out` must be zeroed or hold the addend).
+    row_local_sync: unfused store without the per-tile 4-warp epilogue barrier (each thread waits on its own
+    row's copy); bit-identical rows (KPF2).
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -310,7 +314,7 @@ def fc2(
     )
     sizes = (permuted_m, n, k, num_experts, num_tokens, top_k)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize)
+    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync)
     compiled = _FC2_KERNELS.get(key)
     if compiled is None:
         # The vendored epilogue copies whole N tiles; the unshuffle works on whole 32-column blocks.
@@ -329,6 +333,7 @@ def fc2(
             topK=top_k,
             use_fused_finalize=fused_finalize,
             b_rows_shuffled_blk32=True,
+            row_local_sync=row_local_sync,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -405,6 +410,8 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         permuted_idx_to_expanded_idx=permuted_to_expanded,
         token_final_scales=scales_f32,
         out=expanded,
+        # SGLANG_Q38_MOE_PREFILL_FC2_NB (default off), read per call so the same-server A/B rig can flip it
+        row_local_sync=os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_NB", "0") == "1",
         **tactic,
     )
     ncp._log_once("trtllm-engaged", logging.INFO, "%s engaged: first call rows=%d pdl=%s", ENV, m, pdl)
