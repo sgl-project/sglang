@@ -29,7 +29,7 @@ from sglang.test.test_utils import (
 register_npu_ci(
     # One server launch (tp=2 x pp=2 = 4 ranks).
     est_time=900,
-    suite="full-2-npu-a3",
+    suite="nightly-test-4-npu-a3",
     nightly=True,
 )
 

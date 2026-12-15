@@ -36,7 +36,7 @@ from sglang.test.test_utils import (
 register_npu_ci(
     # Two server launches (graph-enabled + graph-disabled classes).
     est_time=1400,
-    suite="full-2-npu-a3",
+    suite="nightly-test-2-npu-a3",
     nightly=True,
 )
 
