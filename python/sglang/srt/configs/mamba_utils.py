@@ -26,6 +26,15 @@ from sglang.srt.environ import envs
 logger = logging.getLogger(__name__)
 
 
+def compact_kda_spec_ring(*, decode: bool, speculative: bool) -> bool:
+    return (
+        speculative
+        and not decode
+        and torch.version.hip is not None
+        and envs.SGLANG_ROCM_KDA_COMPACT_SPEC_RING.get()
+    )
+
+
 def extra_groups_for_head_shards(ngroups: int, tp_size: int):
     """Compute the increase in group numbers to account for
     replication in order to accompany the head shards."""
@@ -125,11 +134,13 @@ class BaseLinearStateParams(ABC):
             + ssm_numel * self.dtype.temporal.itemsize
         ) * len(self.layers)
 
-    def replayssm_ring_bytes_per_req(self, record_len: int) -> int:
+    def replayssm_ring_bytes_per_req(
+        self, record_len: int, *, decode: bool = True
+    ) -> int:
         """ReplaySSM spec-verify scratch bytes across all layers.
 
         GDN keeps compact d/k/g plus low parts for the activation-dtype d/k
-        rings. KDA keeps its raw-input fold window and d/k rings.
+        rings. KDA needs its raw-input fold window and optional decode rings.
         """
         hv, v_dim, k_dim = self.shape.temporal
         h_k = self.shape.num_k_heads_per_tp
@@ -152,9 +163,9 @@ class BaseLinearStateParams(ABC):
                 + h_k * record_len * k_dim * conv_b  # rawk
                 + hv * record_len * fp32_b  # beta
                 + hv * record_len * k_dim * fp32_b  # vector g
-                + hv * record_len * v_dim * conv_b  # d
-                + h_k * record_len * k_dim * conv_b  # k
             )
+            if not compact_kda_spec_ring(decode=decode, speculative=True):
+                per_layer += record_len * (hv * v_dim + h_k * k_dim) * conv_b
         else:
             per_layer = (
                 hv * record_len * v_dim * conv_b  # d

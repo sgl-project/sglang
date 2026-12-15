@@ -999,7 +999,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         replayssm_g = layer_cache.replayssm_g
 
         deferred_f_b = bool(getattr(layer, "_k3_deferred_f_b", False))
-        if replayssm_d is None and deferred_f_b and is_gfx95_supported():
+        # The g ring also exists for spec-only KDA without decode records.
+        no_replay = replayssm_d is None and replayssm_g is None
+        if no_replay and deferred_f_b and is_gfx95_supported():
             fused_static = getattr(layer, "_k3_hip_fused_decode_args", None)
             fused_backend = getattr(layer, "_k3_hip_fused_decode_backend", "")
             fused_ops = getattr(layer, "_k3_hip_fused_decode_ops", None)
@@ -1090,7 +1092,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # the output-norm gate for this forward (attempt-and-verify stash,
         # see kimi_k3.py) and the shapes are covered; the model applies the
         # norm itself whenever the stash is left unconsumed.
-        if replayssm_d is None:
+        if no_replay:
             fused_static = getattr(layer, "_k3_fused_decode_args", None)
             onorm_gate = getattr(layer, "_k3_onorm_gate", None)
             if (

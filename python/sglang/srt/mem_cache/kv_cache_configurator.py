@@ -4165,11 +4165,16 @@ class KVCacheConfigurator:
                 )
             else:
                 record_len = get_exec().mamba.linear_replayssm_cache_len
-            replayssm_ring_per_req = (
-                config.mamba2_cache_params.replayssm_ring_bytes_per_req(
+            params = config.mamba2_cache_params
+            if self.hybrid_kda_config is not None:
+                replayssm_ring_per_req = params.replayssm_ring_bytes_per_req(
+                    record_len=record_len,
+                    decode=get_exec().mamba.enable_linear_replayssm,
+                )
+            else:
+                replayssm_ring_per_req = params.replayssm_ring_bytes_per_req(
                     record_len=record_len
                 )
-            )
         else:
             replayssm_ring_per_req = 0
         replayssm_ring_per_req = int(replayssm_ring_per_req * pp_layer_scale)
