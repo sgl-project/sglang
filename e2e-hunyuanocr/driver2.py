@@ -4,7 +4,9 @@ Accuracy uses Tencent's own client (inference/vLLM/batch_infer.py) and the
 OmniDocBench scorer, so only the server differs between the rows of the table.
 
 Steps are independent and resumable: a finished step leaves results/<step>.json
-and is skipped on a restart. FORCE=1 reruns the named steps.
+and is skipped on a restart. FORCE=1 reruns the named steps. A restarted
+server step keeps the checks it finished and sends only the pages without an
+answer. FULL_EVERY=6 sends every 6th page (276) instead of all 1651.
 
     python driver2.py all
     FORCE=1 python driver2.py sgl_orig score
@@ -65,7 +67,9 @@ PROBE_CASES = ("text_only", "dense_page", "scattered_spot")
 SPEED_ROUNDS = os.environ.get("SPEED_ROUNDS", "1:A 16:B 64:C").split()
 FULL_CONCURRENCY = int(os.environ.get("FULL_CONCURRENCY", "64"))
 FULL_LIMIT = int(os.environ.get("FULL_LIMIT", "0"))
-FULL_TIMEOUT = int(os.environ.get("FULL_TIMEOUT", "7200"))
+FULL_EVERY = int(os.environ.get("FULL_EVERY", "1"))
+# The 1651 pages took about 3 hours on a 4090 at 32768 max tokens.
+FULL_TIMEOUT = int(os.environ.get("FULL_TIMEOUT", "21600"))
 VLLM_VERSIONS = os.environ.get("VLLM_VERSIONS", "0.35.0 0.28.0").split()
 READY_TIMEOUT = s1.READY_TIMEOUT
 SMALL_POOL_TOKENS = 24000
@@ -406,17 +410,52 @@ def speed_rounds(image_dir, sets):
 # ----------------------------------------------------------------------------
 
 
-def official_run(run_name):
-    """Tencent's batch client over the whole image folder, one .md per page."""
+def full_set():
+    """Every FULL_EVERY-th page: an image folder and the ground truth of its pages."""
     data = pages()
+    names = data["names"][::FULL_EVERY]
+    if FULL_EVERY == 1:
+        return data["image_dir"], data["gt_json"], names
+    base = BENCH / f"every{FULL_EVERY}"
+    image_dir, gt_json = base / "images", base / "OmniDocBench.json"
+    if not gt_json.exists():
+        image_dir.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            if not (image_dir / name).is_symlink():
+                (image_dir / name).symlink_to(Path(data["image_dir"]) / name)
+        keep = set(names)
+        gt = [
+            page
+            for page in json.loads(Path(data["gt_json"]).read_text())
+            if os.path.basename(page["page_info"]["image_path"]) in keep
+        ]
+        gt_json.write_text(json.dumps(gt, ensure_ascii=False))
+    return str(image_dir), str(gt_json), names
+
+
+def answered(out_dir, names):
+    """Pages with a non-empty .md, the test batch_infer.py uses to skip a page."""
+    out = set()
+    for name in names:
+        md = out_dir / (name.rsplit(".", 1)[0] + ".md")
+        if md.exists() and md.stat().st_size > 0:
+            out.add(name)
+    return out
+
+
+def official_run(run_name):
+    """Tencent's batch client over the page set, one .md per page."""
+    image_dir, _, names = full_set()
     out_dir = PREDS / run_name
     if out_dir.exists() and FORCE:
         out_dir.rename(
             out_dir.with_name(f"{run_name}.{time.strftime('%H%M%S', time.gmtime())}")
         )
     out_dir.mkdir(parents=True, exist_ok=True)
+    # The client skips pages that already have an answer, so a restart resumes.
+    before = answered(out_dir, names)
     cmd = [PY, str(TENCENT / "inference/vLLM/batch_infer.py")]
-    cmd += ["--image-dir", data["image_dir"], "--out-dir", str(out_dir)]
+    cmd += ["--image-dir", image_dir, "--out-dir", str(out_dir)]
     cmd += ["--host", "127.0.0.1", "--ports", str(PORT), "--model", SERVED]
     cmd += ["--task-type", "doc_parse", "--max-tokens", "32768"]
     cmd += ["--concurrency", str(FULL_CONCURRENCY)]
@@ -447,14 +486,18 @@ def official_run(run_name):
             for line in results.read_text().splitlines()
             if line.strip()
         ]
+    keep = set(names)
+    rows = [row for row in rows if row.get("image") in keep]
     done = {row["image"]: row for row in rows if row.get("ok")}
-    errors = [row for row in rows if not row.get("ok")]
-    markdown = {path.stem for path in out_dir.glob("*.md") if path.stat().st_size > 0}
+    errors = [row for row in rows if not row.get("ok") and row["image"] not in done]
+    markdown = answered(out_dir, names)
     record = {
         "cmd": " ".join(cmd),
         "exit_code": code,
         "timed_out": timed_out,
         "wall_s": round(wall, 1),
+        "page_set": f"every {FULL_EVERY}th page",
+        "answered_before": len(before),
         "ok": len(done),
         "errors": len(errors),
         "first_errors": [
@@ -467,12 +510,10 @@ def official_run(run_name):
         "avg_latency_s": round(
             _mean([row["latency"] for row in done.values()]) or 0, 2
         ),
-        "pages_per_s": round(len(done) / max(wall, 1e-6), 3),
+        "pages_per_s": round(len(markdown - before) / max(wall, 1e-6), 3),
         "markdown_files": len(markdown),
-        "gt_pages": len(data["names"]),
-        "gt_pages_without_markdown": len(
-            [name for name in data["names"] if name.rsplit(".", 1)[0] not in markdown]
-        ),
+        "gt_pages": len(names),
+        "gt_pages_without_markdown": len(names) - len(markdown),
     }
     say(f"  {run_name}: {json.dumps({k: v for k, v in record.items() if k != 'cmd'})}")
     return record
@@ -534,14 +575,14 @@ def scorer_alive(run_name):
 
 
 def ground_truth_for(run_name):
-    """The full ground truth, or only the pages that were sent in a limited run."""
-    data = pages()
+    """The page set's ground truth, or only the pages sent in a limited run."""
+    _, gt_json, _ = full_set()
     if not FULL_LIMIT:
-        return data["gt_json"]
+        return gt_json
     have = {path.stem for path in (PREDS / run_name).glob("*.md")}
     subset = [
         page
-        for page in json.loads(Path(data["gt_json"]).read_text())
+        for page in json.loads(Path(gt_json).read_text())
         if os.path.basename(page["page_info"]["image_path"]).rsplit(".", 1)[0] in have
     ]
     path = SCORES / run_name / "gt_subset.json"
@@ -897,8 +938,24 @@ def probe_round():
     return out
 
 
+# Checks that a restarted server step keeps from results/<name>.partial.json.
+RESUMABLE = ("speed", "batching", "largest", "probe", "pages16_penalty", "pages16_none")
+
+
+def resume(name, record):
+    earlier = {} if FORCE else (load_step(f"{name}.partial") or {})
+    keys = RESUMABLE + tuple(f"{key}_error" for key in RESUMABLE)
+    kept = {key: earlier[key] for key in keys if key in earlier}
+    if kept:
+        record.update(kept, resumed=sorted(kept))
+        say(f"{name}: kept {sorted(kept)} from the earlier run")
+    return record
+
+
 def attempt(record, key, fn):
     """A side check that fails must not cost the benchmark run after it."""
+    if key in record or f"{key}_error" in record:
+        return
     try:
         record[key] = fn()
     except Exception:
@@ -910,7 +967,7 @@ def sglang_step(name, layout, full):
     """One sglang server: timed rounds and checks when `full`, then the benchmark run."""
     data = pages()
     image_dir = Path(data["image_dir"])
-    record = {"layout": layout, "code": s1.set_sglang_layout(layout)}
+    record = resume(name, {"layout": layout, "code": s1.set_sglang_layout(layout)})
     engine = sglang_engine(name)
 
     def checkpoint():
@@ -1256,7 +1313,7 @@ def install_vllm(version):
 def vllm_step(version):
     name = vllm_run_name(version)
     data = pages()
-    record = {"version": version}
+    record = resume(name, {"version": version})
     start = time.time()
     venv, record["versions"] = install_vllm(version)
     record["install_s"] = round(time.time() - start, 1)
@@ -1374,6 +1431,7 @@ def summarize_accuracy(lines):
             )
     lines.append("")
     lines.append(
+        f"Pages: {len(full_set()[2])} of the {len(pages()['names'])} pages of OmniDocBench v1.6. "
         "Lower is better for the edit columns, higher for TEDS. Formulas are scored by edit distance, not CDM, so there is no Overall number."
     )
     for key in ("reading_order_by_layout", "text_by_source", "text_by_language"):
