@@ -684,6 +684,8 @@ def get_num_indexer_layers(config) -> int:
     if is_deepseek_dsa(config):
         return config.num_hidden_layers
     if is_deepseek_v4(config):
+        if index_source_layer_ids := getattr(config, "index_source_layer_ids", None):
+            return len(index_source_layer_ids)
         return _num_c4_layers(getattr(config, "compress_ratios", None) or [])
     return getattr(config, "num_indexer_layers", 0)
 
@@ -698,6 +700,11 @@ def indexer_slots_at(config, layer_ids: List[int]) -> List[int]:
     if is_deepseek_dsa(config):
         return list(layer_ids)
     if is_deepseek_v4(config):
+        if index_source_layer_ids := getattr(config, "index_source_layer_ids", None):
+            return [
+                sum(1 for lid in index_source_layer_ids if lid < layer_id)
+                for layer_id in layer_ids
+            ]
         # Slots are the C4 layers' compress_layer_id: the C4 layers before them
         # (DeepSeekV4TokenToKVPool._init_compressed_layer_mapping).
         return [

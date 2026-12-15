@@ -21,6 +21,7 @@ from sglang.srt.managers.io_struct import (
     flatten_output_ids,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.srt.state_capturer.indexer_topk_codec import IndexerTopkEncoder
 from sglang.srt.state_capturer.routed_experts_codec import (
     BASE64_INT32,
     RoutedExpertsEncoder,
@@ -116,6 +117,7 @@ def _detokenizer(capacity=16):
     detok.tool_close_token_ids = frozenset()
     detok.output_store_enabled = False
     detok.routed_experts_encoder = RoutedExpertsEncoder(BASE64_INT32)
+    detok.indexer_topk_encoder = IndexerTopkEncoder()
     return detok
 
 

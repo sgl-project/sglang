@@ -213,6 +213,16 @@ class ExecFeatures(msgspec.Struct):
         "Enable returning indexer topk indices of layers with indexer with "
         "responses. Not supported with pipeline parallelism.",
     ] = False
+    indexer_topk_encoding: A[
+        str,
+        Arg(
+            help="Wire encoding of returned indexer top-k selections. `base64_int32`: "
+            "raw int32 rows. `zstd`: canonical ascending rows with trailing -1 encoded "
+            "as 64-row self-contained temporal set-difference zstd chunks behind an "
+            "`SGIT` header; see sglang.srt.state_capturer.indexer_topk_codec.",
+            choices=["base64_int32", "zstd"],
+        ),
+    ] = "base64_int32"
     enable_encoder_swa_bounded_replay: A[
         bool,
         "DeepSeek-V4.1 encoder SWA bounded replay: cache Main KV and Indexer keys only, "

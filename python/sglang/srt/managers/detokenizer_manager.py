@@ -64,6 +64,7 @@ from sglang.srt.runtime_context import (
     publish,
 )
 from sglang.srt.server_args import PortArgs, ServerArgs
+from sglang.srt.state_capturer.indexer_topk_codec import IndexerTopkEncoder
 from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
 from sglang.srt.utils import (
     configure_gc_logging,
@@ -158,6 +159,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
     def init_routed_experts_encoder(self):
         self.routed_experts_encoder = RoutedExpertsEncoder(
             get_exec().features.routed_experts_encoding
+        )
+        self.indexer_topk_encoder = IndexerTopkEncoder(
+            get_exec().features.indexer_topk_encoding
         )
 
     def init_request_dispatcher(self):
@@ -443,7 +447,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             routed_experts = self.routed_experts_encoder.encode_per_request(
                 recv_obj.routed_experts
             )
-            indexer_topk = self._b64_encode_per_request(recv_obj.indexer_topk)
+            indexer_topk = self.indexer_topk_encoder.encode_per_request(
+                recv_obj.indexer_topk
+            )
             routed_experts_raw = indexer_topk_raw = None
         return BatchStrOutput(
             rids=recv_obj.rids,

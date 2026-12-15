@@ -1357,6 +1357,15 @@ class DeepseekV4AttnBackend(
         self.encoder_row_floor = None
         self.device = torch.device(model_runner.device)
         self.max_context_len = model_runner.model_config.context_len
+        index_source_layers = (
+            getattr(
+                model_runner.model_config.hf_text_config, "index_source_layer_ids", None
+            )
+            or ()
+        )
+        self._indexer_capturer_slots: Dict[int, int] = {
+            int(lid): idx for idx, lid in enumerate(index_source_layers)
+        }
         head_dim = model_runner.model_config.head_dim
         assert head_dim == 512, (
             "DSV4 MQA head_dim = qk_nope_head_dim(448) + qk_rope_head_dim(64) = 512"
@@ -4125,6 +4134,7 @@ class DeepseekV4AttnBackend(
                 self.decode_candidates.consume_decode(inputs, published)
             else:
                 self.full_topk_indexer.topk_decode(inputs)
+            self._capture_low_ratio_decode_topk(layer.layer_id, inputs)
         else:
             inputs = self._make_low_ratio_prefill_indexer_inputs(
                 layer,
@@ -4143,6 +4153,9 @@ class DeepseekV4AttnBackend(
                 self.prefill_candidates.consume_prefill(inputs, published)
             else:
                 self.full_topk_indexer.topk_prefill(inputs)
+            self._capture_low_ratio_prefill_topk(
+                layer.layer_id, inputs.out_raw_indices[: inputs.x.shape[0]]
+            )
 
     def _low_ratio_index_topk_captured(self, layer, projected_q, projected_w) -> None:
         ratio = layer.compress_ratio
@@ -4161,6 +4174,37 @@ class DeepseekV4AttnBackend(
         self.prefill_candidates.consume_prefill_captured(
             inputs, self.forward_metadata.candidate_metadata
         )
+        self._capture_low_ratio_prefill_topk(
+            layer.layer_id, inputs.out_raw_indices[: projected_q.shape[0]]
+        )
+
+    def _capture_low_ratio_prefill_topk(
+        self, layer_id: int, raw_indices: torch.Tensor
+    ) -> None:
+        from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
+
+        capturer = get_global_indexer_capturer()
+        if capturer is None or capturer.device_cache is None:
+            return
+        slot = self._indexer_capturer_slots.get(layer_id)
+        if slot is not None:
+            capturer.capture(slot, raw_indices)
+
+    def _capture_low_ratio_decode_topk(
+        self, layer_id: int, inputs: DecodeInputs
+    ) -> None:
+        from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
+
+        capturer = get_global_indexer_capturer()
+        if capturer is None or capturer.device_cache is None:
+            return
+        slot = self._indexer_capturer_slots.get(layer_id)
+        if slot is None:
+            return
+        raw_indices = _page_indices_to_raw_indices(
+            inputs.out_page_indices, inputs.paged_metadata
+        )
+        capturer.capture(slot, raw_indices)
 
     def _make_low_ratio_decode_indexer_inputs(self, layer, x, q_lora, req, pos, mode):
         ratio = layer.compress_ratio
@@ -4324,8 +4368,14 @@ class DeepseekV4AttnBackend(
         )
         if not indexer.is_candidate_source:
             self.full_topk_indexer.topk_prefill(inputs)
+            self._capture_low_ratio_prefill_topk(
+                layer.layer_id, inputs.out_raw_indices[:real]
+            )
             return
         self.prefill_candidates.publish_prefill_graph(inputs, x.shape[0], table)
+        self._capture_low_ratio_prefill_topk(
+            layer.layer_id, inputs.out_raw_indices[:real]
+        )
 
     def get_swa_out_cache_loc(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """Idle never trusts its metadata, which may be stale or unset: it writes
@@ -5372,3 +5422,33 @@ def _pad_tensor_to_size(tensor: torch.Tensor, size: int, *, value: int = 0):
             ],
             dim=0,
         )
+
+
+def _page_indices_to_raw_indices(
+    out_page_indices: torch.Tensor, metadata: PagedIndexerMetadata
+) -> torch.Tensor:
+    """Translate decode physical pool slots ``[rows, K]`` to request-local compressed positions."""
+    seq_lens = metadata.compressed_seq_lens.reshape(-1)
+    rows = seq_lens.shape[0]
+    page_indices = out_page_indices[:rows]
+    table = metadata.page_table[:rows]
+    num_pages = table.shape[1]
+    if rows == 0 or num_pages == 0:
+        return torch.full_like(page_indices, -1)
+    page_size = metadata.compressed_page_size
+    valid_pages = (seq_lens[:, None] + page_size - 1) // page_size
+    cols = torch.arange(num_pages, device=table.device, dtype=torch.int32).unsqueeze(0)
+    masked_table = torch.where(cols < valid_pages, table, torch.iinfo(torch.int32).max)
+    sorted_pages, orig_p = masked_table.sort(dim=-1)
+    clamped = page_indices.clamp_min(0)
+    phys_pages = torch.div(clamped, page_size, rounding_mode="floor")
+    in_page = clamped % page_size
+    found = torch.searchsorted(sorted_pages, phys_pages).clamp_max(num_pages - 1)
+    logical_page = orig_p.gather(1, found)
+    raw_pos = logical_page * page_size + in_page
+    valid = (
+        (page_indices >= 0)
+        & (sorted_pages.gather(1, found) == phys_pages)
+        & (raw_pos < seq_lens[:, None])
+    )
+    return torch.where(valid, raw_pos.to(torch.int32), -1)

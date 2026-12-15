@@ -59,6 +59,7 @@ from sglang.srt.observability.req_time_stats import (  # noqa: E402
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
+from sglang.srt.state_capturer.indexer_topk_codec import IndexerTopkEncoder
 from sglang.srt.state_capturer.routed_experts_codec import (  # noqa: E402
     BASE64_INT32,
     RoutedExpertsEncoder,
@@ -174,6 +175,7 @@ def _make_tokenizer_manager(case) -> TokenizerManager:
     case.addCleanup(override.restore)
     tm = TokenizerManager.__new__(TokenizerManager)
     tm.routed_experts_encoder = RoutedExpertsEncoder(BASE64_INT32)
+    tm.indexer_topk_encoder = IndexerTopkEncoder()
     tm.server_args = MagicMock()
     tm._config_updates = []
     tm.server_args.enable_trace = False

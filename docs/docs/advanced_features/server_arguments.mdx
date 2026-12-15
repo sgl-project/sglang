@@ -3094,6 +3094,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--indexer-topk-encoding`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Wire encoding of returned indexer top-k selections. `base64_int32`: raw int32 rows. `zstd`: canonical ascending rows with trailing -1 encoded as 64-row self-contained temporal set-difference zstd chunks behind an `SGIT` header; see sglang.srt.state_capturer.indexer_topk_codec.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`base64_int32`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>base64_int32</code>, <code>zstd</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--output-store-backend`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Storage backend (a radix_transfer_plugins backend name) for the routed experts, indexer top-k, and sampling masks of requests that set return_outputs_via_store; their responses carry meta_info.output_store_ref instead of the arrays. 'none' disables it.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`none`</td>

@@ -32,6 +32,7 @@ from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     _add_sampling_mask_to_meta_info,
 )
 from sglang.srt.runtime_context import get_context  # noqa: E402
+from sglang.srt.state_capturer.indexer_topk_codec import IndexerTopkEncoder
 from sglang.srt.state_capturer.routed_experts_codec import (  # noqa: E402
     BASE64_INT32,
     RoutedExpertsEncoder,
@@ -356,6 +357,7 @@ class TestDetokenizerReplayOutputs(CustomTestCase):
         manager.output_store_enabled = output_store_enabled
         manager.vocab_size = None
         manager.routed_experts_encoder = RoutedExpertsEncoder(BASE64_INT32)
+        manager.indexer_topk_encoder = IndexerTopkEncoder()
         recv_obj = SimpleNamespace(
             **{f.name: None for f in msgspec.structs.fields(BatchTokenIDOutput)}
         )

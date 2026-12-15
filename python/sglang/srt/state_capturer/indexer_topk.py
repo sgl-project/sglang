@@ -8,11 +8,18 @@ import torch
 from sglang.srt.configs.model_config import ModelConfig, get_num_indexer_layers
 from sglang.srt.runtime_context import (
     get_exec,
-    get_parallel,
     get_resources,
     get_schedule,
+    get_spec,
+    is_scheduler_io_rank,
+    max_prefill_buffer_tokens,
 )
 from sglang.srt.state_capturer.base import BaseTopkCapturer
+from sglang.srt.state_capturer.indexer_topk_codec import (
+    ZSTD,
+    decode_indexer_topk,
+    is_zstd_indexer_topk,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,14 +35,22 @@ class IndexerTopkCapturer(BaseTopkCapturer):
     ):
         self.num_indexer_layers = num_indexer_layers
         self.index_topk = index_topk
+        self.sort_rows = (
+            getattr(get_exec().features, "indexer_topk_encoding", "base64_int32")
+            == ZSTD
+        )
 
-        attn_tp_size = get_parallel().attn_tp_size
-        assert attn_tp_size == 1, "IndexerTopkCapturer now only supports DP attention"
+        draft_tokens = get_spec().speculative_num_draft_tokens or 1
+        chunked = get_schedule().chunked_prefill_size or 0
+        max_batch_size = max(
+            max_prefill_buffer_tokens(),
+            chunked,
+            max_running_requests * draft_tokens,
+        )
 
-        # DP-attention capture is per-rank-local: each rank writes [:local_batch, ...]
-        # to its own device_cache, so the buffer only needs to fit one rank's batch.
-        max_batch_size = max(get_schedule().chunked_prefill_size, max_running_requests)
-
+        # Every attention-TP rank scores replicated indexers identically; only the
+        # scheduler I/O rank sends outputs and needs device/host capture buffers.
+        keeps_rows = is_scheduler_io_rank()
         super().__init__(
             num_tokens=num_tokens,
             max_batch_size=max_batch_size,
@@ -43,16 +58,29 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             topk_size=self.index_topk,
             device=device,
             name="indexer_topk",
+            allocate_host_cache=keeps_rows,
+            allocate_device_cache=keeps_rows,
         )
+
+    def capture(self, layer_id: int, topk_indices: torch.Tensor):
+        if self.device_cache is None:
+            return
+        super().capture(layer_id, topk_indices)
+
+    def _canonicalize_rows(self, slice_gpu: torch.Tensor) -> torch.Tensor:
+        if not self.sort_rows or slice_gpu.numel() == 0:
+            return slice_gpu
+        pad = torch.iinfo(torch.int32).max
+        masked = slice_gpu.masked_fill(slice_gpu < 0, pad)
+        ordered = torch.sort(masked, dim=-1).values
+        return ordered.masked_fill_(ordered == pad, -1)
 
 
 def get_global_indexer_capturer() -> Optional[IndexerTopkCapturer]:
-
     return get_resources().indexer_capturer
 
 
 def set_global_indexer_capturer(capturer: Optional[IndexerTopkCapturer]):
-
     get_resources().indexer_capturer = capturer
 
 
@@ -65,11 +93,7 @@ def destroy_global_indexer_capturer():
 def maybe_capture_indexer_topk(
     layer_id: int, topk_indices: Optional[torch.Tensor]
 ) -> Optional[torch.Tensor]:
-    """Capture topk for layer_id if a capturer is set; pass through unchanged.
-
-    Works in both expression context (`return maybe_capture_indexer_topk(...)`)
-    and statement context (call for side-effect, ignore return).
-    """
+    """Capture topk for layer_id if a capturer is set; pass through unchanged."""
     if topk_indices is None:
         return None
     if (cap := get_global_indexer_capturer()) is not None:
@@ -78,14 +102,14 @@ def maybe_capture_indexer_topk(
 
 
 def extract_indexer_topk_from_meta_info(data):
-    # Mirrors extract_routed_experts_from_meta_info: indices are returned as
-    # base64-encoded int32 bytes. Caller reshapes to (seqlen-1, num_indexer_layers,
-    # index_topk).
-    indexer_topk_base64 = data["meta_info"].get("indexer_topk", None)
-    indexer_topk = np.frombuffer(
-        pybase64.b64decode(indexer_topk_base64.encode("utf-8")), dtype=np.int32
+    indexer_topk_b64 = data["meta_info"].get("indexer_topk", None)
+    if indexer_topk_b64 is None:
+        return None
+    if is_zstd_indexer_topk(indexer_topk_b64):
+        return decode_indexer_topk(indexer_topk_b64).reshape(-1)
+    return np.frombuffer(
+        pybase64.b64decode(indexer_topk_b64.encode("utf-8")), dtype=np.int32
     )
-    return indexer_topk
 
 
 def create_indexer_capturer(
@@ -95,10 +119,7 @@ def create_indexer_capturer(
     max_running_requests: int,
     device: str,
 ) -> Optional[IndexerTopkCapturer]:
-
     enable = get_exec().features.enable_return_indexer_topk
-    # Producer wiring is CUDA/NPU-only; other backends
-    # would create a capturer but never feed it.
     if enable and device != "cuda" and device != "npu":
         logger.warning(
             "indexer-topk capture is not wired for %s backend. Disabling capturer.",

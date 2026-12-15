@@ -207,6 +207,8 @@ class SparseTableBackend:
         topk = min(indexer.index_topk, published.blocks.shape[1] * CANDIDATE_BLOCK_SIZE)
 
         def transform(blocks: torch.Tensor, out: torch.Tensor) -> None:
+            if topk < out.shape[1]:
+                out[:rows, topk:].fill_(-1)
             target = out[:rows, :topk]
             if target.is_contiguous():
                 topk_transform_sparse(logits, published.valid_lens, blocks, target)
