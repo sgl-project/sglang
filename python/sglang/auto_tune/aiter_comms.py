@@ -29,21 +29,15 @@ from typing import Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Typ
 
 import msgspec
 
-# Where the AITER images put the tree. Another path is ``--aiter-dir``.
-DEFAULT_AITER_DIR = "/sgl-workspace/aiter"
-
-# Directory that contains the ``sglang`` package. This file lives at
-# ``<root>/sglang/auto_tune/aiter_comms.py``.
-DEFAULT_SGLANG_DIR = str(Path(__file__).resolve().parents[2])
-
-# Where the scan looks when ``--scandir`` is not given. Each entry is a
-# directory or a file, relative to the AITER tree (``--aiter-dir``) or to the
-# directory that contains the ``sglang`` package (``--sglang-dir``). An entry
-# may use ``*``. The rest of each tree is kernels.
+# Where the communicators live. Each entry is a directory or a file, relative
+# to the AITER tree (``--aiter-dir``) or to the directory that contains the
+# ``sglang`` package (``--sglang-dir``); a tree is read for the entries it has
+# and ignores the others. An entry may use ``*``. The rest of each tree is
+# kernels.
 # FlyDSL all-reduce is whichever ``quick_allreduce*.py`` that revision ships:
 # ``quick_allreduce.py`` on current AITER, ``quick_allreduce_int4.py`` on
 # older trees such as 90596736. The scan reads the files that exist.
-DEFAULT_SCAN_DIRS: Tuple[str, ...] = (
+SCAN_DIRS: Tuple[str, ...] = (
     "aiter/dist/device_communicators",
     "aiter/ops/flydsl/quick_allreduce*.py",
     "sglang/srt/distributed/device_communicators",
@@ -75,14 +69,6 @@ _QUANT_CLASS = re.compile(r"QuickAllReduce(Int4|INT4|INT8|INT6|INT3|FP8|FP)$")
 # module reads are taken from that module.
 _QR_ENV = re.compile(r"[A-Z_]*QUICK_REDUCE_QUANTIZATION")
 _QR_CAST_ENV = re.compile(r"[A-Z_]*QUICK_REDUCE_CAST_BF16_TO_FP16")
-
-# Classes the scan finds that a sweep does not time, and why. Empty on purpose:
-# the tuner runs on more than one architecture, so no class is dropped for the
-# device it was written for, and one that hangs is kept so it can be debugged.
-# ``--skip`` is how a run leaves a class out, for example when it is obsolete
-# on the AITER pin under test or its accuracy is not acceptable.
-# ``--no-default-skips`` puts the classes named here back in.
-DEFAULT_SKIP: Dict[str, str] = {}
 
 CSV_COLUMNS = (
     "source",
@@ -153,28 +139,14 @@ def unscanned_source(package: str, scanned_dir: str) -> str:
     )
 
 
-def scan_dirs(scandirs: Sequence[str] = ()) -> Tuple[str, ...]:
-    """The entries the scan will use: ``scandirs``, or the defaults if empty."""
-    cleaned = tuple(entry.strip() for entry in scandirs if entry.strip())
-    return cleaned or DEFAULT_SCAN_DIRS
-
-
-def _sources(root: Path, scandirs: Sequence[str]) -> Tuple[Path, ...]:
-    """Paths under ``root`` named by ``scandirs`` that exist, globs expanded, the rest skipped."""
+def _sources(root: Path) -> Tuple[Path, ...]:
+    """Paths under ``root`` named by ``SCAN_DIRS`` that exist, globs expanded, the rest skipped."""
     sources: List[Path] = []
-    for entry in scan_dirs(scandirs):
-        candidate = Path(entry)
-        if candidate.is_absolute():
-            try:
-                candidate = candidate.relative_to(root)
-            except ValueError:
-                continue
-        if any(char in str(candidate) for char in "*?["):
-            sources.extend(
-                sorted(path.relative_to(root) for path in root.glob(str(candidate)))
-            )
-        elif (root / candidate).exists():
-            sources.append(candidate)
+    for entry in SCAN_DIRS:
+        if any(char in entry for char in "*?["):
+            sources.extend(sorted(path.relative_to(root) for path in root.glob(entry)))
+        elif (root / entry).exists():
+            sources.append(Path(entry))
     return tuple(dict.fromkeys(sources))
 
 
@@ -208,19 +180,19 @@ class AiterScan(msgspec.Struct, frozen=True):
     commit: str = ""
 
 
-def scan_aiter(
-    root: str = DEFAULT_AITER_DIR, scandirs: Sequence[str] = ()
-) -> AiterScan:
+def scan_aiter(root: Optional[str]) -> AiterScan:
     """Parse ``root`` and return the communicator classes and quant names.
 
-    ``scandirs`` are the directories or files to read, relative to ``root``;
-    empty means ``DEFAULT_SCAN_DIRS``. Nothing is imported. A missing tree is
-    an empty scan with ``error`` set, so the tuner can still run.
+    ``None`` is a run that named no AITER tree: nothing is parsed, and only the SGLang
+    classes compete. Nothing is imported either way. A tree that is not there is an empty
+    scan with ``error`` set, so the tuner can still run.
     """
+    if root is None:
+        return AiterScan(None, (), (), ())
     path = Path(root)
     if not path.is_dir():
         return AiterScan(None, (), (), (), error=f"{root} is not a directory")
-    found, regimes, fly, found_any = _scan_files(path, _sources(path, scandirs))
+    found, regimes, fly, found_any = _scan_files(path, _sources(path))
     if not found_any:
         return AiterScan(
             str(path),
@@ -250,19 +222,18 @@ class SglangScan(msgspec.Struct, frozen=True):
     commit: str = ""
 
 
-def scan_sglang(
-    root: str = DEFAULT_SGLANG_DIR, scandirs: Sequence[str] = ()
-) -> SglangScan:
+def scan_sglang(root: Optional[str]) -> SglangScan:
     """Parse SGLang's device communicators. Nothing is imported.
 
-    ``root`` is the directory that contains the ``sglang`` package.
-    ``scandirs`` are the directories or files to read, relative to ``root``;
-    empty means ``DEFAULT_SCAN_DIRS``.
+    ``root`` is the directory that contains the ``sglang`` package, and ``None`` a run
+    that named no SGLang tree: nothing is parsed, and only the AITER classes compete.
     """
+    if root is None:
+        return SglangScan(None, ())
     path = Path(root)
     if not path.is_dir():
         return SglangScan(None, (), error=f"{root} is not a directory")
-    found, _regimes, _fly, found_any = _scan_files(path, _sources(path, scandirs))
+    found, _regimes, _fly, found_any = _scan_files(path, _sources(path))
     if not found_any:
         return SglangScan(
             str(path),
@@ -305,18 +276,20 @@ def class_regimes(item: FoundComm) -> Tuple[str, ...]:
     return ()
 
 
-def run_regime(item: FoundComm, quant: str) -> Optional[str]:
-    """The regime ``item`` runs when the sweep asks for ``quant``, or None if it does not run.
+def run_regimes(item: FoundComm, quant: str) -> Tuple[str, ...]:
+    """The regimes ``item`` competes at when the sweep asks for ``quant``, empty if it does not run.
 
-    ``quant`` where the class offers it, and for a class that offers no regimes (it has
-    nothing to select). Otherwise the class's default regime, ``FP``, which is lossless, when
-    it declares one. A class whose only regimes are lossy (FlyDSL's INT4) does not run at any
-    other quant, so the sweep stays lossless.
+    A class that offers no regimes has nothing to select and runs its plain all-reduce. One that
+    offers ``quant`` runs it, and when it offers lossless ``FP`` as well it runs that too, as a
+    competitor of its own: both are then in the raw results, and ``--allow-lossy`` decides between
+    them in the summary, without timing anything again. A class that offers regimes but not
+    ``quant`` falls back to ``FP``, and one whose only regimes are lossy (FlyDSL's INT4) does not
+    run at any other quant, so a lossless sweep stays lossless.
     """
     regimes = class_regimes(item)
-    if not regimes or quant in regimes:
-        return quant
-    return "FP" if "FP" in regimes else None
+    if not regimes:
+        return (quant,)
+    return tuple(dict.fromkeys(name for name in (quant, "FP") if name in regimes))
 
 
 def _call_methods(item: FoundComm) -> bool:
@@ -330,23 +303,16 @@ def _entry_matches(qualname: str, entry: str) -> bool:
     return entry == qualname or ("." not in entry and entry == short)
 
 
-def skip_reason(
-    qualname: str, extra: Sequence[str] = (), default_skips: bool = True
-) -> Optional[str]:
+def skip_reason(qualname: str, extra: Sequence[str] = ()) -> Optional[str]:
     """Why this class is left out of the timing, or None when it competes.
 
-    A ``--skip`` entry wins over a default one, so that a run that names a
-    class itself reads as its own decision. ``default_skips`` False drops
-    ``DEFAULT_SKIP`` and leaves only what the run named.
+    Only the run decides. No class is dropped for its name: the tuner runs on more
+    than one architecture, so a class written for another device still competes, and
+    one that hangs is kept so it can be debugged.
     """
     if any(_entry_matches(qualname, entry) for entry in extra):
         return "named in --skip"
-    if not default_skips:
-        return None
-    return next(
-        (why for entry, why in DEFAULT_SKIP.items() if _entry_matches(qualname, entry)),
-        None,
-    )
+    return None
 
 
 def unmatched_skips(found: Sequence[str], extra: Sequence[str]) -> Tuple[str, ...]:
@@ -388,18 +354,19 @@ def backend_plan(
     ignore_scr_max_size: bool = False,
     qr_cast_bf16_to_fp16: bool = True,
     skip: Sequence[str] = (),
-    default_skips: bool = True,
 ) -> Tuple[Dict[str, OpenerSpec], Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]]:
-    """One opener per scanned class this tuner can call.
+    """One opener per competitor this tuner can call: a class, at a regime it runs (``run_regimes``).
 
-    The key is the full class name the scan returned. ``params`` carries
-    that name and the methods the scan saw. It does not include the process
-    group or the device. The second item is classes that are not opened,
-    each with why: no collective to call, or ``skip_reason``. The third item
-    is classes that offer regimes but not ``quant`` and run their lossless
-    default ``FP``. The fourth item is classes that offer regimes but not
-    ``quant`` and whose only regimes are lossy, so they are left out.
-    ``params["quant"]`` is the regime the class runs (``run_regime``).
+    The key is the full class name the scan returned, and ``<class>@<regime>``
+    for a class that competes at two regimes, so that its lossy and its
+    lossless run are two competitors with names of their own. ``params``
+    carries the class name and the methods the scan saw, and
+    ``params["quant"]`` the regime of this competitor. It does not include
+    the process group or the device. The second item is classes that are not
+    opened, each with why: no collective to call, or ``skip_reason``. The
+    third item is classes that offer regimes but not ``quant`` and run their
+    lossless default ``FP``. The fourth item is classes that offer regimes
+    but not ``quant`` and whose only regimes are lossy, so they are left out.
     """
     aiter_names = set(scan.comms)
     plan: Dict[str, OpenerSpec] = {}
@@ -407,7 +374,7 @@ def backend_plan(
     left_out: List[str] = []
     skipped: List[str] = []
     for item in _scanned(scan, sglang):
-        why = skip_reason(item.qualname, skip, default_skips)
+        why = skip_reason(item.qualname, skip)
         if why is not None:
             skipped.append(f"{item.qualname} (skipped: {why})")
             continue
@@ -415,34 +382,36 @@ def backend_plan(
             skipped.append(item.qualname)
             continue
         regimes = class_regimes(item)
-        regime = run_regime(item, quant)
-        if regime is None:
+        running = run_regimes(item, quant)
+        if not running:
             left_out.append(
                 f"{item.qualname} ({quant} is not one of its regimes: {', '.join(regimes)}; "
                 "no lossless default)"
             )
             continue
-        if regimes and regime != quant:
+        if regimes and quant not in running:
             defaulted.append(
                 f"{item.qualname} ({quant} is not one of its regimes: {', '.join(regimes)}; "
-                f"runs its default {regime})"
+                f"runs its default {running[0]})"
             )
         lift_cap = (
             ignore_acr_max_size if item.qualname in aiter_names else ignore_scr_max_size
         )
-        plan[item.qualname] = {
-            "opener": "scanned",
-            "params": {
-                "qualname": item.qualname,
-                "methods": item.methods,
-                "quant_suffix": item.quant,
-                "quant": regime,
-                "lift_cap": bool(lift_cap),
-                "cast_bf16_to_fp16": bool(qr_cast_bf16_to_fp16),
-                "quant_env": item.env,
-                "cast_env": item.cast_env,
-            },
-        }
+        for regime in running:
+            name = item.qualname if len(running) == 1 else f"{item.qualname}@{regime}"
+            plan[name] = {
+                "opener": "scanned",
+                "params": {
+                    "qualname": item.qualname,
+                    "methods": item.methods,
+                    "quant_suffix": item.quant,
+                    "quant": regime,
+                    "lift_cap": bool(lift_cap),
+                    "cast_bf16_to_fp16": bool(qr_cast_bf16_to_fp16),
+                    "quant_env": item.env,
+                    "cast_env": item.cast_env,
+                },
+            }
     return plan, tuple(skipped), tuple(defaulted), tuple(left_out)
 
 
@@ -669,11 +638,10 @@ def _fly_quantizations(node: ast.Assign) -> Sequence[str]:
     return found
 
 
-def _regime_of(item: FoundComm, quant: str) -> Tuple[str, str]:
-    """The regime a planned class runs at ``quant`` (``run_regime``), and how that regime is invoked."""
+def _invoked_by(item: FoundComm, regime: str) -> Tuple[str, str]:
+    """The ``regime`` and ``invoked_by`` cells of one planned competitor: the class at this regime."""
     if not class_regimes(item):
         return "default", ""
-    regime = run_regime(item, quant) or ""
     if item.env:
         return regime, f"quick_all_reduce() with {item.env}={regime}"
     return regime, f"allreduce() of the built-in {regime} codec"
@@ -703,49 +671,54 @@ def classification_rows(
     sglang: SglangScan,
     quant: str,
     skip: Sequence[str] = (),
-    default_skips: bool = True,
 ) -> List[Dict[str, str]]:
-    """One row per scanned class: whether the tuner plans to open it at ``quant``, and at which regime.
+    """One row per competitor the tuner plans at ``quant``, and one per class it does not plan.
 
     ``status`` is ``planned`` (the class has a collective method to call; the scan reads source
     only, so it does not know the class can be constructed), ``skipped`` (``skip_reason`` says
     why) or ``not opened`` (no collective method to call). ``regime`` is filled for planned classes:
     ``quant`` where the class offers it, ``FP`` where it offers regimes but not ``quant`` and has
-    ``FP`` (``reason`` says so), ``default`` for a plain all-reduce. A class with regimes but no
-    ``FP`` is ``left out``. ``invoked_by`` says how the regime is selected.
+    ``FP`` (``reason`` says so), ``default`` for a plain all-reduce. A class that offers both gets
+    a row per regime, because it competes twice. A class with regimes but no ``FP`` is ``left out``.
+    ``invoked_by`` says how the regime is selected.
     """
-    plan, _skipped, defaulted, left_out = backend_plan(
-        scan, sglang, quant, skip=skip, default_skips=default_skips
-    )
+    plan, _skipped, defaulted, left_out = backend_plan(scan, sglang, quant, skip=skip)
+    planned: Dict[str, List[str]] = {}
+    for spec in plan.values():
+        planned.setdefault(spec["params"]["qualname"], []).append(
+            spec["params"]["quant"]
+        )
     defaulted_why = dict(entry[:-1].split(" (", 1) for entry in defaulted)
     left_out_why = dict(entry[:-1].split(" (", 1) for entry in left_out)
     rows: List[Dict[str, str]] = []
     for item in _scanned(scan, sglang):
         qualname = item.qualname
-        regime, invoked_by = "", ""
-        skipped_why = skip_reason(item.qualname, skip, default_skips)
-        if qualname in plan:
+        skipped_why = skip_reason(qualname, skip)
+        if qualname in planned:
+            cells = [_invoked_by(item, regime) for regime in planned[qualname]]
             status, reason = "planned", defaulted_why.get(qualname, "")
-            regime, invoked_by = _regime_of(item, quant)
-        elif skipped_why is not None:
-            status, reason = "skipped", skipped_why
-        elif qualname in left_out_why:
-            status, reason = "left out", left_out_why[qualname]
         else:
-            status, reason = "not opened", "no collective method to call"
-        rows.append(
-            {
-                "source": source_name(qualname),
-                "class": short_name(qualname),
-                "qualname": qualname,
-                "methods": ";".join(item.methods),
-                "quant_suffix": item.quant,
-                "status": status,
-                "regime": regime,
-                "invoked_by": invoked_by,
-                "reason": reason,
-            }
-        )
+            cells = [("", "")]
+            if skipped_why is not None:
+                status, reason = "skipped", skipped_why
+            elif qualname in left_out_why:
+                status, reason = "left out", left_out_why[qualname]
+            else:
+                status, reason = "not opened", "no collective method to call"
+        for regime, invoked_by in cells:
+            rows.append(
+                {
+                    "source": source_name(qualname),
+                    "class": short_name(qualname),
+                    "qualname": qualname,
+                    "methods": ";".join(item.methods),
+                    "quant_suffix": item.quant,
+                    "status": status,
+                    "regime": regime,
+                    "invoked_by": invoked_by,
+                    "reason": reason,
+                }
+            )
     return rows
 
 
@@ -760,23 +733,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--aiter-dir",
-        default=DEFAULT_AITER_DIR,
-        help="AITER tree. Default %(default)s.",
+        help="AITER tree to parse, for example /sgl-workspace/aiter. Without it AITER is not parsed.",
     )
     parser.add_argument(
         "--sglang-dir",
-        default=DEFAULT_SGLANG_DIR,
-        help="Directory that contains the sglang package. Default %(default)s.",
-    )
-    parser.add_argument(
-        "--scandir",
-        nargs="+",
-        action="append",
-        default=[],
-        metavar="PATH",
-        help="Directories or files to parse; replaces the defaults: "
-        + ", ".join(DEFAULT_SCAN_DIRS)
-        + ".",
+        help="Directory that contains the sglang package to parse, for example /sgl-workspace/sglang/python. "
+        "Without it SGLang is not parsed.",
     )
     parser.add_argument(
         "--qr-quant",
@@ -792,30 +754,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Class names to mark as skipped, as in the tuner.",
     )
     parser.add_argument(
-        "--no-default-skips",
-        dest="default_skips",
-        action="store_false",
-        help="Classify the classes the tuner leaves out by default as competing. The list is empty, so this changes "
-        "nothing"
-        + "".join(f"; {name} ({why})" for name, why in DEFAULT_SKIP.items())
-        + ".",
-    )
-    parser.add_argument(
         "--output",
         default=DEFAULT_OUTPUT_NAME,
         help="CSV file to write; a directory gets %(default)s inside it. Default %(default)s.",
     )
     args = parser.parse_args(argv)
+    if args.aiter_dir is None and args.sglang_dir is None:
+        parser.error("give --aiter-dir, --sglang-dir or both: there is no tree to scan")
 
-    scandirs = [path for group in args.scandir for path in group]
     skip = [name for group in args.skip for name in group]
-    scan = scan_aiter(args.aiter_dir, scandirs)
-    sglang = scan_sglang(args.sglang_dir, scandirs)
+    scan = scan_aiter(args.aiter_dir)
+    sglang = scan_sglang(args.sglang_dir)
     print(format_scan(scan, sglang, args.qr_quant))
     for package, scanned_dir in (
         ("aiter", args.aiter_dir),
         ("sglang", args.sglang_dir),
     ):
+        if scanned_dir is None:
+            continue
         mismatch = unscanned_source(package, scanned_dir)
         if mismatch:
             print(
@@ -823,7 +779,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 file=sys.stderr,
             )
 
-    rows = classification_rows(scan, sglang, args.qr_quant, skip, args.default_skips)
+    rows = classification_rows(scan, sglang, args.qr_quant, skip)
     output = Path(args.output)
     if output.is_dir() or args.output.endswith(("/", os.sep)):
         output = output / DEFAULT_OUTPUT_NAME
@@ -834,8 +790,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         writer.writerows(rows)
     print(format_table(rows))
     planned = sum(row["status"] == "planned" for row in rows)
+    classes = len({row["qualname"] for row in rows})
     print(
-        f"{len(rows)} classes ({planned} planned at {args.qr_quant}) written to {output}"
+        f"{classes} classes, {len(rows)} rows ({planned} planned at {args.qr_quant}) written to {output}"
     )
     unknown = unmatched_skips([row["qualname"] for row in rows], skip)
     if unknown:
