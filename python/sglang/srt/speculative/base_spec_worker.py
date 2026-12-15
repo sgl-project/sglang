@@ -29,6 +29,7 @@ if TYPE_CHECKING:
         ModelRunner,
         SamplingPrewarmResult,
     )
+    from sglang.srt.model_executor.runner import BaseRunner
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
@@ -137,6 +138,9 @@ class EagleDraftWorkerBase(ABC):
     # topk=1 chain constants for draft_forward's fast path; None when topk > 1.
     _topk1_parents_prealloc: Optional[torch.Tensor] = None
     _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
+    # Set by _capture_cuda_graphs(); None while nothing is captured.
+    cuda_graph_runner: Optional[BaseRunner] = None
+    cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
 
     def __init__(self) -> None:
         self._specialized_graph_memory_usage: dict[str, float] = {}
@@ -195,6 +199,14 @@ class EagleDraftWorkerBase(ABC):
         """Capture draft graphs (decode disabled on the draft TpModelWorker)."""
         self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
         self._capture_cuda_graphs()
+
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown."""
+        return [
+            *self.draft_worker.cuda_graph_runners(),
+            self.cuda_graph_runner,
+            self.cuda_graph_runner_for_draft_extend,
+        ]
 
     def _rebuild_topk1_chain_buffers(self) -> None:
         # For topk=1 the draft tree degenerates to a chain, so parent_list and
@@ -338,11 +350,6 @@ class BaseSpecWorker(ABC):
         Default returns target only; subclasses extend with draft backends."""
         return (self.target_worker.model_runner.attn_backend,)
 
-    def release_cuda_graphs(self) -> None:
-        """Free the captured graphs this worker replays, before distributed
-        teardown. Default: the target's."""
-        self.target_worker.release_cuda_graphs()
-
     def clear_cache_pool(self):
         """Default no-op: the allocator and kv cache pool are shared with the
         target worker and cleared by the scheduler."""
@@ -483,6 +490,14 @@ class BaseSpecWorker(ABC):
     def init_cuda_graphs(self):
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
+
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown.
+        The target's are the scheduler's to release; a worker that captures more
+        in init_cuda_graphs() adds those runners here."""
+        if self.draft_worker is None:
+            return []
+        return self.draft_worker.cuda_graph_runners()
 
     def on_verify_complete_cpu(
         self, num_correct_drafts_per_req: list[int], batch_size: int = 0

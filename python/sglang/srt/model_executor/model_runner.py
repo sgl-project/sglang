@@ -196,7 +196,6 @@ from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
     finalize_cuda_graph_capture,
     recapture_elastic_cuda_graph,
     release_decode_cuda_graph,
-    release_graph_runners,
     resolve_elastic_cuda_graph_config,
     sync_elastic_cuda_graph_config,
     validate_elastic_cuda_graph_recapture,
@@ -251,6 +250,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.runner import (
+    BaseRunner,
     DecodeCudaGraphRunner,
     EagerRunner,
     PrefillCudaGraphRunner,
@@ -391,6 +391,9 @@ class ModelRunner:
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
+    # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
+    prefill_cuda_graph_runner: Optional[BaseRunner] = None
+    decode_cuda_graph_runner: Optional[BaseRunner] = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -2030,13 +2033,6 @@ class ModelRunner:
         )
         if self.uocr_greedy_graph is not None:
             self.capture_tail_hooks.append(self.uocr_greedy_graph.capture_tail_hook)
-
-    def release_cuda_graphs(self):
-        release_graph_runners(
-            runners=(self.prefill_cuda_graph_runner, self.decode_cuda_graph_runner)
-        )
-        self.prefill_cuda_graph_runner = None
-        self.decode_cuda_graph_runner = None
 
     @_in_model_scope
     def init_decode_cuda_graph(self):

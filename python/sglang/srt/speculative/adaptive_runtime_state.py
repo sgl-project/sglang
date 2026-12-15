@@ -100,7 +100,7 @@ class AdaptiveController:
         key = steps if steps is not None else state.speculative_num_steps
         self._states[key] = state
 
-    def graph_runners(self) -> list:
+    def cuda_graph_runners(self) -> list:
         """The graph runners of every registered state, active or not."""
         return [
             runner

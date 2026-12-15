@@ -1,3 +1,4 @@
+import logging
 import sys
 from types import SimpleNamespace
 
@@ -158,10 +159,11 @@ def test_shared_kv_layers_keep_distinct_graph_entries():
         index_attention_layers_by_global_id([owner, duplicate], [None, None])
 
 
-def test_release_graph_runners_frees_only_graph_runners(monkeypatch):
+def test_release_graph_runners_frees_only_graph_runners(monkeypatch, caplog):
     """Eager and CPU runners have no graph backend, each runner is freed once,
     and with nothing to free the device is left alone (shutdown calls this on
-    every platform)."""
+    every platform). Anything that is not a runner is reported: its graphs,
+    if any, cannot be freed here."""
     events = []
     monkeypatch.setattr(
         cuda_graph_setup,
@@ -177,15 +179,16 @@ def test_release_graph_runners_frees_only_graph_runners(monkeypatch):
         return runner
 
     decode = graph_runner(DecodeCudaGraphRunner, "decode")
-    release_graph_runners(
+    released = release_graph_runners(
         runners=(
             graph_runner(PrefillCudaGraphRunner, "prefill"),
             None,
             decode,
-            # A runner held twice (an active adaptive state) is freed once.
+            # A runner listed twice (an active adaptive state's) is freed once.
             decode,
         )
     )
+    assert released == 2
     assert events == [
         "synchronize",
         "cleanup prefill",
@@ -194,10 +197,17 @@ def test_release_graph_runners_frees_only_graph_runners(monkeypatch):
     ]
 
     events.clear()
-    release_graph_runners(
-        runners=(object.__new__(EagerRunner), object.__new__(CPUGraphRunner), None)
-    )
+    with caplog.at_level(logging.WARNING, logger=cuda_graph_setup.logger.name):
+        released = release_graph_runners(
+            runners=(object.__new__(EagerRunner), object.__new__(CPUGraphRunner), None)
+        )
+        assert caplog.records == []
+        released += release_graph_runners(runners=(SimpleNamespace(runners=[]),))
+    assert released == 0
     assert events == []
+    assert [r.getMessage() for r in caplog.records] == [
+        "Not releasing graphs held by SimpleNamespace: not a graph runner"
+    ]
 
 
 if __name__ == "__main__":
