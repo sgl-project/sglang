@@ -67,6 +67,18 @@ _REQUIRED_VALUES = (
 )
 
 
+def video_pruning_rate(config: PretrainedConfig) -> float:
+    """EVS rate in [0, 1): the share of video frame tokens dropped; 0 keeps all.
+
+    Absent from the checkpoint config, so it is optional here; set it with
+    --json-model-override-args '{"video_pruning_rate": 0.7}'.
+    """
+    rate = float(config.to_dict().get("video_pruning_rate") or 0.0)
+    if not 0.0 <= rate < 1.0:
+        raise ValueError(f"video_pruning_rate must be in [0, 1), got {rate}")
+    return rate
+
+
 def check_supported_text_config(text_config: PretrainedConfig) -> None:
     settings = text_config.to_dict()
     unsupported = {

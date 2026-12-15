@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 from array import array
 from collections.abc import Iterable
 from typing import List, Optional
@@ -38,6 +39,7 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_conv_dim,
     gdp_key_dim,
     gdp_value_dim,
+    video_pruning_rate,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.layers.dp_attention import (
@@ -86,6 +88,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_shortcut_vision import (
     NemotronShortcutMultiModalProjector,
+    evs_video_embeddings,
     nemotron_shortcut_image_features,
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
@@ -834,6 +837,7 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         self.text_config = text_config
         self.quant_config = quant_config
         self.has_vision = not should_skip_vision_tower(config)
+        self.video_pruning_rate = video_pruning_rate(config)
         self.model = NemotronShortcutModel(
             text_config,
             quant_config,
@@ -869,8 +873,23 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         )
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        # Temporal patch 1: every frame is embedded as an image.
-        return self.get_image_feature(items)
+        outputs = []
+        for item in items:
+            # Temporal patch 1: every frame is embedded as an image.
+            features = self.get_image_feature([item])
+            data = item.model_specific_data
+            if "evs_labels" in data:
+                features = evs_video_embeddings(
+                    features=features,
+                    grid=math.isqrt(features.shape[0] // len(data["image_sizes"])),
+                    pruning_rate=self.video_pruning_rate,
+                    labels=data["evs_labels"],
+                    break_id=data["image_break_id"],
+                    end_id=data["image_end_id"],
+                    embed_tokens=self.get_input_embeddings(),
+                )
+            outputs.append(features)
+        return torch.cat(outputs)
 
     @torch.no_grad()
     def forward(

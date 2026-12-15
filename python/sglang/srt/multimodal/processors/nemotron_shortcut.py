@@ -12,7 +12,8 @@
 # limitations under the License.
 """Multimodal processor for Nemotron Shortcut: the checkpoint's processor
 expands each image into rows of image tokens for the Pixtral tower; a video is
-a list of timestamped frames, each embedded as an image."""
+a list of timestamped frames, each embedded as an image. With EVS on, the model
+drops frame tokens that barely change from the previous frame."""
 
 import bisect
 import math
@@ -23,11 +24,13 @@ import msgspec
 import numpy as np
 import torch
 
+from sglang.srt.configs.nemotron_shortcut import video_pruning_rate
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalProcessorOutput,
 )
 from sglang.srt.models.nemotron_shortcut import Nemotron4ForConditionalGeneration
+from sglang.srt.multimodal.evs.evs_core import compute_retained_tokens_count
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -121,6 +124,41 @@ def video_prompt_ids(
     return ids, rows
 
 
+class EvsPrompt(msgspec.Struct, frozen=True):
+    ids: List[int]
+    # Inclusive; the model embeds every position in it.
+    span: Tuple[int, int]
+    # The frame label ids between consecutive grids.
+    labels: List[List[int]]
+
+
+def evs_video_prompt(
+    *,
+    ids: List[int],
+    rows: List[Tuple[int, int]],
+    grid_rows: int,
+    num_kept: int,
+    image_token_id: int,
+) -> EvsPrompt:
+    """Video ids with EVS: the span from the first image token to the last grid's
+    end token shrinks by the dropped tokens and becomes image placeholders.
+
+    Which tokens survive is known only after the tower runs, so the model lays
+    out the kept tokens, row ends and frame labels inside the span.
+    """
+    num_grids = len(rows) // grid_rows
+    starts = [rows[g * grid_rows][0] for g in range(num_grids)]
+    # The end token follows the last row's image tokens.
+    ends = [rows[(g + 1) * grid_rows - 1][1] + 1 for g in range(num_grids)]
+    num_dropped = sum(e - s + 1 for s, e in rows) - num_kept
+    span_len = ends[-1] - starts[0] + 1 - num_dropped
+    return EvsPrompt(
+        ids=ids[: starts[0]] + [image_token_id] * span_len + ids[ends[-1] + 1 :],
+        span=(starts[0], starts[0] + span_len - 1),
+        labels=[ids[e + 1 : s] for e, s in zip(ends, starts[1:])],
+    )
+
+
 class NemotronShortcutMMProcessor(PixtralProcessor):
     models = [Nemotron4ForConditionalGeneration]
     gpu_image_decode = False
@@ -154,6 +192,7 @@ class NemotronShortcutMMProcessor(PixtralProcessor):
         self._video_side = side_patches * _processor.patch_size
         self._video_grid = side_patches // _processor.spatial_merge_size
         self._video_sampling = msgspec.convert(self.video_config, VideoSampling)
+        self._video_pruning_rate = video_pruning_rate(hf_config)
         self.mm_tokens = MultimodalSpecialTokens(
             image_token=self.image_token,
             image_token_id=self.IM_TOKEN_ID,
@@ -221,15 +260,33 @@ class NemotronShortcutMMProcessor(PixtralProcessor):
         for pos, video in zip(positions, videos):
             out += input_ids[cursor:pos]
             ids, rows, pixels = self._video_frames(video, tokenizer=tokenizer)
+            item_data = {
+                "image_sizes": [(self._video_side, self._video_side)] * pixels.shape[0]
+            }
+            grid_tokens = self._video_grid * self._video_grid
+            num_kept = compute_retained_tokens_count(
+                grid_tokens, pixels.shape[0], self._video_pruning_rate
+            )
+            if num_kept < grid_tokens * pixels.shape[0]:
+                evs = evs_video_prompt(
+                    ids=ids,
+                    rows=rows,
+                    grid_rows=self._video_grid,
+                    num_kept=num_kept,
+                    image_token_id=self.IM_TOKEN_ID,
+                )
+                ids, rows = evs.ids, [evs.span]
+                item_data.update(
+                    evs_labels=evs.labels,
+                    image_break_id=self._img_break_id,
+                    image_end_id=self._img_end_id,
+                )
             mm_items.append(
                 MultimodalDataItem(
                     modality=Modality.VIDEO,
                     feature=pixels,
                     offsets=[(len(out) + s, len(out) + e) for s, e in rows],
-                    model_specific_data={
-                        "image_sizes": [(self._video_side, self._video_side)]
-                        * pixels.shape[0]
-                    },
+                    model_specific_data=item_data,
                 )
             )
             out += ids
