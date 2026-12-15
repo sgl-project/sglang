@@ -804,14 +804,12 @@ class TestMistralLarge4IndexerSSMax(CustomTestCase):
             with get_context().override_server_args(dsa_topk_backend="sgl-kernel"):
                 self.assertEqual(indexer._choose_sampled_prefill_topk(ml4_cfg), lite)
                 self.assertIsNone(indexer._choose_sampled_prefill_topk(other_cfg))
-                with patch.dict(os.environ, {"SGLANG_OPT_USE_PREFILL_LITE_TOPK": "0"}):
+                with envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(False):
                     self.assertIsNone(indexer._choose_sampled_prefill_topk(ml4_cfg))
             for backend in ("flashinfer", "torch"):
                 with get_context().override_server_args(dsa_topk_backend=backend):
                     self.assertIsNone(indexer._choose_sampled_prefill_topk(ml4_cfg))
-                    with patch.dict(
-                        os.environ, {"SGLANG_OPT_USE_PREFILL_LITE_TOPK": "1"}
-                    ):
+                    with envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(True):
                         self.assertEqual(
                             indexer._choose_sampled_prefill_topk(ml4_cfg), lite
                         )
