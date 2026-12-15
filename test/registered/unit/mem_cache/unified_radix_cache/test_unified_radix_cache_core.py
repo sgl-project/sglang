@@ -19,7 +19,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.common import available_and_evictable_str, release_kv_cache
+from sglang.srt.mem_cache.common import (
+    available_and_evictable_str,
+    checkpoint_kv_cache,
+    release_kv_cache,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -661,6 +665,83 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         self.assertEqual(
             allocator.available_size(), avail_before + kv_len - prompt_aligned
         )
+        cache.sanity_check()
+
+    def _retracted_req_matching_past_its_prompt(
+        self, cache, allocator, req_to_token_pool
+    ):
+        """A retracted request re-admitted with its prompt and output. Another
+        request has cached this prompt and the first pages of that output, so the
+        match, and the prefix the request protects, end past its own prompt."""
+        ps = self.cfg.page_size
+        prompt_ids = self._make_seq(1, 3)
+        output_ids = self._make_seq(2000, 7)
+        cached = len(prompt_ids) + 3 * ps
+        self._insert(
+            cache, allocator, req_to_token_pool, prompt_ids + output_ids[: 3 * ps]
+        )
+        avail_before = allocator.available_size()
+
+        req, kv_indices = self._make_inflight_req(
+            cache, allocator, req_to_token_pool, prompt_ids, output_ids, allocated=True
+        )
+        match = match_prefix(cache, prompt_ids + output_ids)
+        self.assertEqual(match.device_prefix_len, cached)
+        # Admission reuses the matched pages: the request's own copies go back.
+        allocator.free(kv_indices[:cached])
+        req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(0, cached)),
+            cache.path_device_indices(match.last_device_node)[:cached],
+        )
+        self._apply_match_to_req(req, match)
+        req.lock = cache.lock(req.last_node)
+        req.kv.protect_prefix(cached)
+        return req, prompt_ids + output_ids, cached, avail_before
+
+    @requires(
+        lambda cfg: cfg.components == (ComponentType.FULL,) and not cfg.is_eagle,
+        "full attention with a token key",
+    )
+    def test_release_prompt_only_keeps_a_protected_prefix_past_the_prompt(self):
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        req, tokens, cached, avail_before = (
+            self._retracted_req_matching_past_its_prompt(
+                cache, allocator, req_to_token_pool
+            )
+        )
+
+        with get_serving().override(radix_cache_prompt_only=True):
+            owned = req.owned_kv_len()
+            release_kv_cache(req, cache, checkpoint=True)
+
+        # The request keeps no less than its protected prefix, the tree keeps the
+        # other request's path, and the request's output past it is freed.
+        self.assertEqual(owned, cached)
+        self.assertEqual(match_prefix(cache, tokens).device_prefix_len, cached)
+        self.assertEqual(allocator.available_size(), avail_before)
+        self.assertEqual(cache.full_protected_size(), 0)
+        cache.sanity_check()
+
+    @requires(
+        lambda cfg: cfg.components == (ComponentType.FULL,) and not cfg.is_eagle,
+        "full attention with a token key",
+    )
+    def test_checkpoint_prompt_only_keeps_a_protected_prefix_past_the_prompt(self):
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        req, tokens, cached, avail_before = (
+            self._retracted_req_matching_past_its_prompt(
+                cache, allocator, req_to_token_pool
+            )
+        )
+
+        with get_serving().override(radix_cache_prompt_only=True):
+            # A chunk checkpoint of the re-prefill, past the protected prefix.
+            checkpoint_kv_cache(req, cache)
+            self.assertEqual(req.kv.cache_protected_len, cached)
+            release_kv_cache(req, cache, checkpoint=True)
+
+        self.assertEqual(match_prefix(cache, tokens).device_prefix_len, cached)
+        self.assertEqual(allocator.available_size(), avail_before)
         cache.sanity_check()
 
     def test_release_without_insert(self):

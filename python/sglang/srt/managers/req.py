@@ -915,6 +915,13 @@ class Req(ReqDllmMixin):
         kv, self.kv = self.kv, ReqKvInfo()
         return kv
 
+    def prompt_only_kv_len(self) -> int:
+        """Where a prompt-only radix cache stops keeping this request's KV: the
+        prompt end, or the protected prefix when it already reaches past the
+        prompt. A retracted request matches its prompt and output again, so
+        another request's cached path can protect it past its own prompt."""
+        return max(len(self.origin_input_ids), self.kv.cache_protected_len)
+
     def owned_kv_len(self) -> int:
         # Report only the prompt prefix so thinking + answer fall into the
         # overallocated range and are reclaimed by release_kv_cache. #22373.
@@ -923,7 +930,7 @@ class Req(ReqDllmMixin):
         # A prompt-only radix cache keeps just the prompt; the output's KV is
         # reclaimed as overallocated.
         if get_serving().radix_cache_prompt_only:
-            return min(self.kv.kv_committed_len, len(self.origin_input_ids))
+            return min(self.kv.kv_committed_len, self.prompt_only_kv_len())
         # A prompt-only PD decode radix cache keeps just the KV prefill sent. The
         # KV decode computed for output tokens (e.g. written by a verify step with
         # its own quantization scales) is freed as overallocated, so a later turn
