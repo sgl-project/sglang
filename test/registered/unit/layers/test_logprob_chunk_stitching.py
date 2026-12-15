@@ -22,7 +22,7 @@ from sglang.srt.layers.logprob_processor import (
 from sglang.srt.lora.backend.lmhead_mixing import LoRABackendLmHeadMixing
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -184,9 +184,8 @@ class TestDefaultLogprobChunkSize(CustomTestCase):
         # vocabulary need not be the HF config's, so it is read off the model.
         from sglang.srt.lora.lora_manager import _logits_processor_chunk_size
 
-        processor = LogitsProcessor.__new__(LogitsProcessor)
-        torch.nn.Module.__init__(processor)
-        processor.input_logprob_processor = InputLogprobProcessor(vocab_size=248320)
+        with published_topology():
+            processor = LogitsProcessor(SimpleNamespace(vocab_size=248320))
         rows = processor.input_logprob_processor.logprobs_chunk_size
         model = torch.nn.ModuleDict({"logits_processor": processor})
         lora = LoRABackendLmHeadMixing()
