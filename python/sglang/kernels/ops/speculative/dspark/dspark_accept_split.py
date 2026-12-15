@@ -41,8 +41,12 @@ def _row_stats_kernel(
         mask = offs < end
         x = tl.load(base + offs, mask=mask, other=-float("inf")).to(tl.float32) / temp
         m_new = tl.maximum(m, tl.max(x, axis=0))
-        e = tl.where(mask, tl.exp(x - m_new), 0.0)
-        z = z * tl.exp(m - m_new) + tl.sum(e, axis=0)
+        # A chunk is entirely -inf whenever its slice of the vocabulary is fully
+        # masked; exp(-inf - -inf) is NaN, so shift by 0 there and let exp(-inf)
+        # leave the chunk empty.
+        shift = tl.where(m_new > -float("inf"), m_new, 0.0)
+        e = tl.where(mask, tl.exp(x - shift), 0.0)
+        z = z * tl.exp(m - shift) + tl.sum(e, axis=0)
         m = m_new
     tl.store(stats_ptr + (row * SPLITS + s) * 2, m)
     tl.store(stats_ptr + (row * SPLITS + s) * 2 + 1, z)
@@ -55,7 +59,7 @@ def _row_norm(stats_ptr, row, SPLITS: tl.constexpr):
     ms = tl.load(stats_ptr + (row * SPLITS + offs) * 2)
     zs = tl.load(stats_ptr + (row * SPLITS + offs) * 2 + 1)
     M = tl.max(ms, axis=0)
-    Z = tl.sum(zs * tl.exp(ms - M), axis=0)
+    Z = tl.sum(tl.where(ms > -float("inf"), zs * tl.exp(ms - M), 0.0), axis=0)
     return M, Z
 
 
