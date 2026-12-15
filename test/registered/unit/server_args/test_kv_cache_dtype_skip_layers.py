@@ -49,7 +49,7 @@ class TestKVCacheDtypeSkipLayersArgs(CustomTestCase):
     def setUp(self):
         self.enterContext(override_platform(is_cuda=True, is_sm100=True))
         self.gpu_sms = {}
-        self.enterContext(
+        self.get_device_sm = self.enterContext(
             patch.object(
                 kv_cache_hook,
                 "get_device_sm",
@@ -161,6 +161,25 @@ class TestKVCacheDtypeSkipLayersArgs(CustomTestCase):
             with self.subTest(**fields):
                 with self.assertRaisesRegex(ValueError, "requires Blackwell SM100"):
                     handle_cache_compatibility(self._make_args(**fields))
+
+    def test_probes_every_gpu_the_launcher_places_a_worker_on(self):
+        cases = (
+            (dict(tp_size=4, pp_size=2), range(8)),
+            (dict(tp_size=8, pp_size=2, nnodes=2, node_rank=0), range(8)),
+            (dict(tp_size=8, pp_size=2, nnodes=2, node_rank=1), range(8)),
+            (dict(tp_size=8, attn_dp_size=8), range(8)),
+            (dict(tp_size=2, dp_size=2), range(4)),
+        )
+        for fields, gpu_ids in cases:
+            with self.subTest(**fields):
+                self.get_device_sm.reset_mock()
+                handle_cache_compatibility(self._make_args(**fields))
+                probed = {call.args[0] for call in self.get_device_sm.call_args_list}
+                self.assertEqual(probed, set(gpu_ids))
+
+        self.gpu_sms = {5: 90}
+        with self.assertRaisesRegex(ValueError, "requires Blackwell SM100"):
+            handle_cache_compatibility(self._make_args(tp_size=4, pp_size=2))
 
 
 class TestKVCacheDtypeSkipLayersPool(CustomTestCase):
