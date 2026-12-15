@@ -144,7 +144,8 @@ jobs:
             if (context.repo.owner !== 'sgl-project' || context.repo.repo !== 'sglang') {
               throw new Error('NVIDIA execution is restricted to upstream SGLang');
             }
-            if (context.eventName === 'workflow_dispatch') return;
+            // Branch dispatches and scheduled runs execute trusted repository code.
+            if (context.eventName === 'workflow_dispatch' || context.eventName === 'schedule') return;
             const payload = context.payload.pull_request;
             if (!payload || context.eventName !== 'pull_request_target') {
               throw new Error('Use native PR admission or maintainer branch dispatch');
