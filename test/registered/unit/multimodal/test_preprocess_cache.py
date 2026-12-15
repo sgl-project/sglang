@@ -419,6 +419,16 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
         self.assertTrue(fresh.should_compute)
         self.assertNotEqual(fresh.generation, old_generation)
 
+    def test_reuse_admission_remembers_a_bounded_set_of_keys(self):
+        """The keys kept to recognize reuse hold no values, stay within
+        ``max_entries`` and are forgotten by a flush."""
+        cache = MultimodalPreprocessCache[str, bytes](1024, max_entries=2)
+        self.assertEqual([cache.note_seen(k) for k in "abca"], [False] * 4)
+        self.assertTrue(cache.note_seen("c"))
+        self.assertEqual(cache.stats()["seen"], 2)
+        cache.clear()
+        self.assertFalse(cache.note_seen("c"))
+
     def test_clear_starts_a_new_singleflight_generation(self):
         async def run():
             cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=1024)

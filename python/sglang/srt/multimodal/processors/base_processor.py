@@ -339,6 +339,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         self.mm_preprocess_cache = MultimodalPreprocessCache(
             max_size_bytes=worker_cache_bytes,
             max_entries=8192,
+            admission=get_mm().mm_preprocess_cache_admission,
         )
         self.trust_mm_content_hashes = bool(get_mm().trust_mm_content_hashes)
         # Compute lazily once for both preprocess and encoder-cache identities.
@@ -351,11 +352,12 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         if self.mm_preprocess_cache.enabled:
             logger.info(
                 "Multimodal preprocess cache enabled for %s: %d MiB total "
-                "(%d MiB per tokenizer worker), at most 8192 entries; "
-                "caller content hashes are %s.",
+                "(%d MiB per tokenizer worker), at most 8192 entries, "
+                "admission %r; caller content hashes are %s.",
                 type(self).__name__,
                 total_cache_mb,
                 worker_cache_bytes // (1024 * 1024),
+                self.mm_preprocess_cache.admission,
                 "trusted" if self.trust_mm_content_hashes else "verified",
             )
         self.hash_executor = MultimodalHashExecutor()

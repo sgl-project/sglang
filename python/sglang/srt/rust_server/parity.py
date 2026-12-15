@@ -100,6 +100,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "otlp_traces_endpoint": "Only with --enable-trace, which is refused.",
     "trace_modules": "Only with --enable-trace, which is refused.",
     "trust_mm_content_hashes": "Only lets Python's preprocessing cache skip reading media it holds; Rust reads every item, with the same result.",
+    "mm_preprocess_cache_admission": "Only with --mm-preprocess-cache-size-mb, which is refused.",
     "SGLANG_ENCODER_DISPATCH_MIN_ITEMS": "Only with --enable-adaptive-dispatch-to-encoder, which is refused with --language-only.",
     "encoder_bootstrap_port": "The Rust server dispatches to no encoder; an external router does.",
     # Logs, tests and debugging.

@@ -33,6 +33,13 @@ K = TypeVar("K")
 V = TypeVar("V")
 _USE_RESULT = object()
 
+# Retain an item computed after its key was seen before, or one whose request
+# carries another item the cache has seen: a conversation resending its history.
+ADMIT_ON_REUSE = "reuse"
+# Retain every computed item.
+ADMIT_ALL = "all"
+CACHE_ADMISSION_POLICIES = (ADMIT_ON_REUSE, ADMIT_ALL)
+
 
 @dataclass(frozen=True)
 class CacheLookup(Generic[V]):
@@ -133,16 +140,31 @@ class MultimodalPreprocessCache(Generic[K, V]):
     computations are tracked separately and are not part of the LRU budget.
     ``clear()`` invalidates cache writes from old computations so a flush cannot
     be undone by work that started before it.
+
+    ``admission`` decides which computed values are retained (``admits``). The
+    reuse policy remembers the last ``max_entries`` keys it saw, without values.
     """
 
-    def __init__(self, max_size_bytes: int, max_entries: int = 8192):
+    def __init__(
+        self,
+        max_size_bytes: int,
+        max_entries: int = 8192,
+        *,
+        admission: str = ADMIT_ON_REUSE,
+    ):
         if max_size_bytes < 0:
             raise ValueError("max_size_bytes must be non-negative")
         if max_entries <= 0:
             raise ValueError("max_entries must be positive")
+        if admission not in CACHE_ADMISSION_POLICIES:
+            raise ValueError(
+                f"admission must be one of {CACHE_ADMISSION_POLICIES}, got {admission!r}"
+            )
         self.max_size_bytes = max_size_bytes
         self.max_entries = max_entries
+        self.admission = admission
         self._entries: OrderedDict[K, _Entry[V]] = OrderedDict()
+        self._seen: OrderedDict[K, None] = OrderedDict()
         self._inflight: dict[K, tuple[concurrent.futures.Future[V], int]] = {}
         self._background_tasks: set[asyncio.Task] = set()
         self._lock = threading.Lock()
@@ -152,6 +174,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
         self.misses = 0
         self.evictions = 0
         self.singleflight_joins = 0
+        self.declined = 0
 
     @property
     def enabled(self) -> bool:
@@ -242,6 +265,33 @@ class MultimodalPreprocessCache(Generic[K, V]):
             self.current_size_bytes += size_bytes
             return True
 
+    def note_seen(self, key: K) -> bool:
+        """Record a key computed by a request; return whether it was seen before."""
+        if not self.enabled or self.admission != ADMIT_ON_REUSE:
+            return False
+        with self._lock:
+            if key in self._seen:
+                self._seen.move_to_end(key)
+                return True
+            self._seen[key] = None
+            if len(self._seen) > self.max_entries:
+                self._seen.popitem(last=False)
+            return False
+
+    def admits(self, *, seen_before: bool, request_seen_any: bool) -> bool:
+        """Whether to retain a computed value, under the admission policy.
+
+        ``request_seen_any``: another input of the same request hit the cache or
+        was seen before.
+        """
+        if not self.enabled:
+            return False
+        admitted = self.admission == ADMIT_ALL or seen_before or request_seen_any
+        if not admitted:
+            with self._lock:
+                self.declined += 1
+        return admitted
+
     def pop(self, key: K) -> Optional[V]:
         """Remove and return one entry without changing hit/miss counters."""
         with self._lock:
@@ -255,6 +305,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
         """Drop values and prevent older in-flight work from repopulating them."""
         with self._lock:
             self._entries.clear()
+            self._seen.clear()
             self.current_size_bytes = 0
             # Let active requests finish, but prevent work started before this
             # flush from repopulating the cache afterwards.
@@ -490,5 +541,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
                 "misses": self.misses,
                 "evictions": self.evictions,
                 "singleflight_joins": self.singleflight_joins,
+                "declined": self.declined,
+                "seen": len(self._seen),
                 "inflight": len(self._inflight),
             }

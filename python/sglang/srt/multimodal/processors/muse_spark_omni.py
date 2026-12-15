@@ -748,7 +748,7 @@ class MuseSpark1xOmniMultimodalProcessor(
         # Match the uncached path: GPU/CPU preprocessing must not block the
         # tokenizer event loop. The shared cache coordinates concurrent misses.
         return await asyncio.get_running_loop().run_in_executor(
-            self.io_executor, self.prepare_artifact_batch, entries
+            self.io_executor, self._prepare_artifacts, entries
         )
 
     def decode_media_snapshot(self, snapshot, modality):
