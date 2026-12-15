@@ -639,7 +639,12 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     ShortConvAttnBackend,
                 )
 
-                linear_attn_backend = ShortConvAttnBackend(runner)
+                linear_attn_backend = ShortConvAttnBackend(
+                    runner,
+                    torch_indexing=isinstance(
+                        mamba2_config(runner.model_config), ZayaConfig
+                    ),
+                )
                 hybrid_backend_cls = ShortConvHybridAttnBackend
             else:
                 linear_attn_backend = Mamba2AttnBackend(runner)
