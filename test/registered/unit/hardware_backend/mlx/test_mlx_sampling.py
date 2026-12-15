@@ -22,14 +22,17 @@ if _HAS_MLX:
         GREEDY_PARAMS,
         MAX_BOUNDED_TOP_K,
         MlxLogprobSpec,
+        MlxPromptLogprobSpec,
         MlxSamplingParams,
         _candidate_width,
         _gumbel_noise,
         _murmur_hash32,
         all_greedy,
         compute_logprobs,
+        join_prompt_logprob_rows,
         sample_tokens,
         sanitize_logits,
+        score_prompt_logprobs,
     )
 
 
@@ -446,7 +449,7 @@ class TestRunnerSelectTokens(CustomTestCase):
         runner.model = full_model_only  # no .model attr -> no trunk
         runner._req_sampling = {"a": _params(temperature=1.0)}
         key_before = runner._rng_key
-        tok, lazy_logprobs = runner._forward_lazy_token(
+        tok, lazy_logprobs, _ = runner._forward_lazy_token(
             mx.array([[3, 4]], dtype=mx.int32),
             [self._FakeCache(2)],
             needs_logits=False,
@@ -455,6 +458,35 @@ class TestRunnerSelectTokens(CustomTestCase):
         self.assertIsNone(lazy_logprobs)
         mx.eval(tok)
         self.assertEqual(tok.tolist(), [0])  # argmax of zeros
+        self.assertIs(runner._rng_key, key_before)
+
+    def test_discarded_chunk_still_scores_its_prompt_positions(self):
+        """A non-final chunk usually skips the logit head through the trunk;
+        with prompt logprobs it must run the head, keep its discarded token on
+        argmax and leave the RNG alone."""
+
+        def trunk(input_ids, cache=None):
+            raise AssertionError("the trunk has no logits to score")
+
+        def model(input_ids, cache=None):
+            return mx.broadcast_to(mx.arange(16, dtype=mx.float32), (1, 3, 16))
+
+        runner = self._runner(enable_sampling=True)
+        runner._trunk = trunk
+        runner.model = model
+        key_before = runner._rng_key
+        spec = MlxPromptLogprobSpec(target_ids=(15, 0), top_k=0, token_ids=None)
+        tok, lazy_logprobs, prompt_logprobs = runner._forward_lazy_token(
+            mx.array([[3, 4, 5]], dtype=mx.int32),
+            [self._FakeCache(3)],
+            needs_logits=False,
+            req_id="a",
+            prompt_logprob_spec=spec,
+        )
+        self.assertEqual(tok.tolist(), [15])
+        self.assertIsNone(lazy_logprobs)
+        self.assertEqual(len(prompt_logprobs.target), 2)
+        self.assertGreater(prompt_logprobs.target[0], prompt_logprobs.target[1])
         self.assertIs(runner._rng_key, key_before)
 
     def test_logit_edits_gate_greedy_and_sampled_and_logprobs(self):
@@ -718,6 +750,118 @@ class TestWorkerSamplingExtras(CustomTestCase):
             [[-3.0], []],
         )
         self.assertEqual(out.next_token_token_ids_logprobs_idx, [[9], []])
+
+
+@unittest.skipUnless(_HAS_MLX, _SKIP_REASON)
+class TestPromptLogprobs(CustomTestCase):
+    """Prompt (input) logprobs: scoring math and the scheduler's input
+    logprob contract."""
+
+    def test_scores_match_log_softmax_across_blocks_and_a_split(self):
+        """Rows are scored in blocks, and a hybrid prefill scores its head and
+        tail in two forwards; both must equal one log_softmax over all rows."""
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        logits = rng.normal(size=(300, 50)).astype(np.float32)
+        targets = tuple(int(t) for t in rng.integers(0, 50, 300))
+        spec = MlxPromptLogprobSpec(target_ids=targets, top_k=3, token_ids=(7, 9))
+        ref = logits - np.log(np.exp(logits).sum(-1, keepdims=True))
+
+        rows = score_prompt_logprobs(mx.array(logits), spec)
+        np.testing.assert_allclose(rows.target, ref[np.arange(300), targets], atol=1e-5)
+        np.testing.assert_allclose(rows.top_val, -np.sort(-ref, -1)[:, :3], atol=1e-5)
+        self.assertEqual(rows.top_idx, np.argsort(-ref, -1)[:, :3].tolist())
+        np.testing.assert_allclose(rows.token_ids_val, ref[:, [7, 9]], atol=1e-5)
+
+        head, tail = spec.split(100)
+        joined = join_prompt_logprob_rows(
+            score_prompt_logprobs(mx.array(logits[:200]), head),
+            score_prompt_logprobs(mx.array(logits[200:]), tail),
+        )
+        self.assertEqual(joined, rows)
+
+    def test_worker_output_feeds_the_scheduler_input_logprob_cursor(self):
+        """The prefill result once carried no input_token_logprobs, and the
+        scheduler crashed on it. The flat field steps over every batch row,
+        including rows that score nothing for the runner (a request without
+        logprobs, a mixed-in decode row), so a request must read its own."""
+        from types import SimpleNamespace
+
+        import torch
+
+        from sglang.srt.hardware_backend.mlx.sampling import MlxPromptLogprobRows
+        from sglang.srt.hardware_backend.mlx.tp_worker import MlxTpModelWorker
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.managers.req import ReqLogprob
+        from sglang.srt.managers.scheduler_components.logprob_result_processor import (
+            SchedulerLogprobResultProcessor,
+        )
+
+        def req(rid, return_logprob, ids, top_k=0, token_ids=None):
+            return SimpleNamespace(
+                rid=rid,
+                return_logprob=return_logprob,
+                origin_input_ids=ids,
+                logprob_start_len=0,
+                logprob=ReqLogprob(top_logprobs_num=top_k, token_ids_logprob=token_ids),
+                is_prefill_only=False,
+                return_flat_raw_top_logprobs=False,
+                input_token_logprobs=None,
+                temp_input_top_logprobs_val=None,
+                temp_input_top_logprobs_idx=None,
+                temp_input_top_logprobs_weights=None,
+                temp_input_token_ids_logprobs_val=None,
+                temp_input_token_ids_logprobs_idx=None,
+            )
+
+        plain = req("plain", False, [1, 2])
+        scored = req("scored", True, [10, 11, 12], top_k=1, token_ids=[5])
+        decoding = req("decoding", True, [7])
+        batch = SimpleNamespace(
+            reqs=[plain, scored, decoding],
+            return_logprob=True,
+            extend_lens=[2, 3, 1],
+            extend_logprob_start_lens=[0, 0, 0],
+            # The next prompt token of each scored position; 0 past the prompt.
+            extend_input_logprob_token_ids=torch.tensor([2, 0, 11, 12, 0]),
+            decoding_reqs=[decoding],
+            top_logprobs_nums=[0, 1, 0],
+            token_ids_logprobs=[None, [5], None],
+        )
+        specs, lens = MlxTpModelWorker._prompt_logprob_specs(batch)
+        self.assertEqual(lens, (2, 3, 1))
+        self.assertEqual(list(specs), ["scored"])
+        self.assertEqual(specs["scored"].target_ids, (11, 12, 0))
+
+        # Fake scores that name their position: -target id.
+        rows = {
+            "scored": MlxPromptLogprobRows(
+                target=[-11.0, -12.0, 0.0],
+                top_val=[[-0.5], [-0.6], [-0.7]],
+                top_idx=[[3], [4], [6]],
+                token_ids_val=[[-5.0], [-5.1], [-5.2]],
+            )
+        }
+        out = LogitsProcessorOutput(next_token_logits=None)
+        MlxTpModelWorker._attach_prompt_logprobs(out, rows, batch.reqs, lens)
+        out.finalize_input_logprobs()
+        out.input_token_logprobs = tuple(out.input_token_logprobs.tolist())
+
+        processor = SchedulerLogprobResultProcessor(
+            model_config=SimpleNamespace(token_id_vocab_size=100)
+        )
+        processor.add_input_logprob_return_values(
+            1, scored, out, logprob_pt=2, num_input_logprobs=3, last_prefill_chunk=True
+        )
+        self.assertEqual(scored.logprob.input_token_logprobs_val, [None, -11.0, -12.0])
+        self.assertEqual(scored.logprob.input_token_logprobs_idx, [10, 11, 12])
+        self.assertEqual(scored.logprob.input_top_logprobs_val, [None, [-0.5], [-0.6]])
+        self.assertEqual(scored.logprob.input_top_logprobs_idx, [None, [3], [4]])
+        self.assertEqual(
+            scored.logprob.input_token_ids_logprobs_val, [None, [-5.0], [-5.1]]
+        )
+        self.assertEqual(scored.logprob.input_token_ids_logprobs_idx, [None, [5], [5]])
 
 
 if __name__ == "__main__":
