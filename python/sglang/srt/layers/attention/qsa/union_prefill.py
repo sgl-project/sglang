@@ -178,6 +178,16 @@ def _build_module(rows: int):
     from sglang.kernels.jit.utils import load_jit, make_cpp_args
 
     args = make_cpp_args(rows)
+    # SM107: the same union build with its index loads batched and the union emitted
+    # word-strided (qsa_union_prefill_k53.cuh); bitwise to the stock build.
+    if torch.cuda.get_device_capability() == (10, 7):
+        logger.info("QSA union prefill: K53 build (qsa_union_prefill_k53.cuh)")
+        return load_jit(
+            "qsa_union_prefill_k53",
+            *args,
+            cuda_files=["elementwise/qsa_union_prefill_k53.cuh"],
+            cuda_wrappers=[("build", f"QsaUnionPrefillBuildK53<{args}>::run")],
+        )
     return load_jit(
         "qsa_union_prefill",
         *args,
