@@ -81,6 +81,7 @@ class Lora(msgspec.Struct):
             choices=SUPPORTED_LORA_TARGET_MODULES + [LORA_TARGET_ALL_MODULES],
         ),
     ] = None
+    dsv41_lora_can_fuse_wqa_wkv: A[bool, Arg(no_cli=True, resolvable=True)] = False
     lora_paths: A[
         Optional[Union[dict[str, str], List[dict[str, str]], List[str], List[LoRARef]]],
         Arg(
