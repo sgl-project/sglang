@@ -17,6 +17,17 @@ set -euxo pipefail
 : "${PIP_CMD:?must be set}"
 : "${CI_CACHE_DIR:?must be set}"
 
+download_wheels() (
+    # Stage wheels on the cache filesystem and clean up even if pip times out.
+    download_tmp=$(mktemp -d "$FLASHINFER_CACHE_DIR/.download.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$download_tmp"' EXIT
+
+    # uv pip doesn't support download.
+    TMPDIR="$download_tmp" timeout 600 pip download "flashinfer-jit-cache==${FLASHINFER_PYTHON_REQUIRED}" \
+        --index-url "https://flashinfer.ai/whl/${CU_VERSION}" \
+        -d "${FLASHINFER_CACHE_DIR}"
+)
+
 max_attempts=5
 FLASHINFER_JIT_CACHE_INSTALLED=false
 if [ "$UNINSTALL_JIT_CACHE" = false ]; then
@@ -46,11 +57,7 @@ if [ "$FLASHINFER_JIT_CACHE_INSTALLED" = false ]; then
 
     if [ "$FLASHINFER_JIT_CACHE_INSTALLED" = false ]; then
         for ((i = 1; i <= max_attempts; i++)); do
-            # Download wheel to cache directory (use pip directly as uv pip doesn't support download)
-            if timeout 600 pip download "flashinfer-jit-cache==${FLASHINFER_PYTHON_REQUIRED}" \
-                --index-url "https://flashinfer.ai/whl/${CU_VERSION}" \
-                -d "${FLASHINFER_CACHE_DIR}"; then
-
+            if download_wheels; then
                 set -- $FLASHINFER_WHEEL_GLOB
                 if [ -f "$1" ]; then
                     if $PIP_CMD install --no-index "$@" $PIP_INSTALL_SUFFIX; then
