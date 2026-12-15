@@ -98,6 +98,8 @@ def _fused_norm_rope_kernel_stacked(
         other=1.0,
     ).to(tl.float32)
     k_normed = k_raw * inv_rms * norm_w
+    # Match the separate RMSNorm -> RoPE path's dtype boundary.
+    k_normed = k_normed.to(v_raw.dtype).to(tl.float32)
 
     cos_sin_base = cos_sin_cache_ptr + position * cos_sin_stride_pos
     cos_v = tl.load(cos_sin_base + offs, mask=mask_half, other=1.0).to(tl.float32)
@@ -118,6 +120,8 @@ def _fused_norm_rope_kernel_stacked(
         other=1.0,
     ).to(tl.float32)
     k_second = k_second_raw * inv_rms * norm_w_second
+    # Match the separate RMSNorm -> RoPE path's dtype boundary.
+    k_second = k_second.to(v_raw.dtype).to(tl.float32)
 
     k_rot_first = k_first * cos_v - k_second * sin_v
     k_rot_second = k_second * cos_v + k_first * sin_v
