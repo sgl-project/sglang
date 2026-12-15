@@ -2936,9 +2936,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 wrap_shm_features(tokenized_obj, pending_handles=pending_handles)
             else:
                 shm_lease = await self.shm_feature_writer.write(
-                    tokenized_obj,
-                    pending_handles=pending_handles,
-                    alone=len(self.rid_to_state) <= 1,
+                    tokenized_obj, pending_handles=pending_handles
                 )
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
                 return

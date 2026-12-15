@@ -1116,7 +1116,7 @@ def test_threaded_shm_write_matches_the_loop_write(full):
             patch.object(mm_utils, "ShmPointerMMData", side_effect=allocate),
             patch.object(mm_utils, "_compact_inline_tensors", side_effect=compact_on),
         ):
-            lease = await writer.write(request, pending_handles=handles, alone=False)
+            lease = await writer.write(request, pending_handles=handles)
         return writer, lease
 
     loop_handles, handles = [], []
@@ -1200,14 +1200,26 @@ def test_threaded_shm_write_failure_frees_segments_and_budget(failure):
 
 
 def test_dispatched_shm_features_hold_the_budget_until_released():
+    """A lone segment is written on the loop: on a thread, single-image
+    requests were served measurably slower."""
+
     async def run():
         manager = _manager()
         writer = manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=64 * _MiB)
         request = _request(torch.ones(256))
         manager._dispatch_to_scheduler = Mock(return_value=None)
-        await manager._send_one_request(request)
+        original = mm_utils.ShmPointerMMData
+        threads = []
+
+        def allocate(*args, **kwargs):
+            threads.append(threading.current_thread())
+            return original(*args, **kwargs)
+
+        with patch.object(mm_utils, "ShmPointerMMData", side_effect=allocate):
+            await manager._send_one_request(request)
         state = manager.rid_to_state[request.rid]
         try:
+            assert threads == [threading.main_thread()]
             assert state.dispatched
             assert writer.budget.held_bytes == state.shm_feature_lease.nbytes == 1024
         finally:

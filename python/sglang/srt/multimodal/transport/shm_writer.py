@@ -166,7 +166,7 @@ class ShmByteBudget:
 
 
 class ShmFeatureWriter:
-    """Writes features under the budget, on threads unless the request is alone."""
+    """Writes features under the budget, a request's segments in parallel."""
 
     @classmethod
     def from_config(
@@ -202,9 +202,7 @@ class ShmFeatureWriter:
             thread_name_prefix="sglang-mm-shm",
         )
 
-    async def write(
-        self, obj, *, pending_handles: list, alone: bool
-    ) -> Optional[ShmBudgetLease]:
+    async def write(self, obj, *, pending_handles: list) -> Optional[ShmBudgetLease]:
         """Wrap ``obj``'s features; the caller owns the returned lease.
 
         Segments created here are in ``pending_handles``, also on failure.
@@ -217,9 +215,9 @@ class ShmFeatureWriter:
             sum(t.numel() * t.element_size() for t, _ in writes)
         )
         try:
-            if alone and len(writes) == 1:
-                # Nothing else waits on the loop, and a thread hop would only
-                # add a cold worker's start to this request.
+            if len(writes) == 1:
+                # Measured on Qwen3-VL-8B: one image per request at c32 served
+                # 7% fewer requests per second with the segment on a thread.
                 wrap_shm_features(obj, pending_handles=pending_handles)
             else:
                 written = await self._write_on_threads(writes, pending_handles)
