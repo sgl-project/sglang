@@ -116,9 +116,12 @@ def save_video_pyav(
         raise ValueError("video quality must be between 1 and 10")
     height, width = np.asarray(frames[0]).shape[:2]
     # Preserve the existing output's macroblock alignment.
-    output_width = (width + 15) // 16 * 16
-    output_height = (height + 15) // 16 * 16
-    rate = Fraction(str(fps)).limit_denominator(10000)
+    macro_block_size = 16
+    output_width = (width + macro_block_size - 1) // macro_block_size * macro_block_size
+    output_height = (
+        (height + macro_block_size - 1) // macro_block_size * macro_block_size
+    )
+    rate = Fraction(str(fps))
     with av.open(save_file_path, mode="w", format="mp4") as container:
         video_stream = container.add_stream("libx264", rate=rate)
         video_stream.width = output_width
