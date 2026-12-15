@@ -61,6 +61,26 @@ impl RankHealth {
     }
 }
 
+/// The probe as Python's `health_generate` builds it. A client cannot submit
+/// one: `into_requests` refuses its rid prefix, so only this path mints it.
+pub(crate) fn health_probe_request(rid: Rid, is_disaggregation: bool) -> GenerateRequest {
+    GenerateRequest {
+        rid,
+        input_ids: Some(vec![0]),
+        sampling_params: SamplingParams {
+            max_new_tokens: Some(1),
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stream: false,
+        // Python's `GenerateReqInput` default; a body without the field gets it too.
+        logprob_start_len: -1,
+        bootstrap_host: is_disaggregation.then(|| FAKE_BOOTSTRAP_HOST.into()),
+        bootstrap_room: is_disaggregation.then_some(0),
+        ..Default::default()
+    }
+}
+
 impl CoreHandle {
     /// This rank's [`RankHealth`]. Draining, a dead thread and warmup are
     /// reported first, so a fatal failure stays visible while paused; then a
@@ -128,22 +148,7 @@ impl CoreHandle {
             snapshot: self.snapshot_body(&body, None, &http::HeaderMap::new()),
             started_at: None,
         };
-        let probe = GenerateRequest {
-            rid,
-            input_ids: Some(vec![0]),
-            sampling_params: SamplingParams {
-                max_new_tokens: Some(1),
-                temperature: 0.0,
-                ..Default::default()
-            },
-            stream: false,
-            bootstrap_host: self
-                .inner
-                .is_disaggregation
-                .then(|| FAKE_BOOTSTRAP_HOST.into()),
-            bootstrap_room: self.inner.is_disaggregation.then_some(0),
-            ..Default::default()
-        };
+        let probe = health_probe_request(rid, self.inner.is_disaggregation);
         // The probe's own result is not awaited. Its call stays alive while
         // the heartbeat is observed, then aborts on drop to clean up a probe
         // that a busy scheduler skipped without producing a terminal frame.
