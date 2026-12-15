@@ -146,6 +146,7 @@ class _AscendKDAExtendKernel:
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
         return_intermediate_states: bool = False,
+        prefill_plan=None,
         **kwargs,
     ):
         chunk_size = 64
@@ -170,31 +171,44 @@ class _AscendKDAExtendKernel:
             .contiguous()
         )
         scale = k.shape[-1] ** -0.5
-        # Single-sequence extend avoids cu_seqlens->cpu() D2H syncs inside chunk_kda_fwd.
-        cu_seqlens = (
-            None
-            if num_sequences == 1 and q.ndim == 4 and q.shape[0] == 1
-            else query_start_loc.to(dtype=torch.int64).contiguous()
-        )
+        if prefill_plan is not None:
+            out, final_state, chunk_states = torch.ops.npu.chunk_kda_fwd_prepared(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state,
+                prefill_plan,
+                scale,
+                return_intermediate_states,
+            )
+        else:
+            # Single-sequence extend avoids cu_seqlens->cpu() D2H syncs inside chunk_kda_fwd.
+            cu_seqlens = (
+                None
+                if num_sequences == 1 and q.ndim == 4 and q.shape[0] == 1
+                else query_start_loc.to(dtype=torch.int64).contiguous()
+            )
 
-        outputs = chunk_kda_fwd(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            scale=scale,
-            initial_state=initial_state,
-            output_final_state=True,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            layout="BSND",
-            safe_gate=False,
-            use_gate_in_kernel=False,
-            state_v_first=True,
-            output_h=return_intermediate_states,
-        )
-        out, final_state, chunk_states = outputs[0], outputs[1], outputs[10]
+            outputs = chunk_kda_fwd(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                layout="BSND",
+                safe_gate=False,
+                use_gate_in_kernel=False,
+                state_v_first=True,
+                output_h=return_intermediate_states,
+            )
+            out, final_state, chunk_states = outputs[0], outputs[1], outputs[10]
         scatter_final_ssm_state(ssm_states, final_state, source_indices)
 
         if return_intermediate_states:
@@ -236,6 +250,27 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             )
         )
         self.kernel_dispatcher.extend_kernel = _AscendKDAExtendKernel()
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch):
+        super().init_forward_metadata(forward_batch)
+        metadata = self.forward_metadata
+        metadata.kda_prefill_plan = None
+        if not forward_batch.forward_mode.is_extend_without_speculative():
+            return
+
+        # Match the packed CPU lengths used to construct query_start_loc.
+        # A split TBO batch may still carry its parent's lengths.
+        lengths = forward_batch.extend_seq_lens_cpu
+        if (
+            lengths is not None
+            and len(lengths) > 1
+            and len(lengths) + 1 == metadata.query_start_loc.numel()
+            and forward_batch.tbo_parent_token_range is None
+            and hasattr(torch.ops.npu, "chunk_kda_fwd_prepared")
+        ):
+            metadata.kda_prefill_plan = torch.classes.npu.KdaPrefillPlan(
+                metadata.query_start_loc, lengths
+            )
 
     def _get_conv_weights_t(
         self, layer: RadixLinearAttention, dtype: torch.dtype
@@ -410,6 +445,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             is_spec_decode=forward_batch.forward_mode.is_draft_extend_v2(),
             return_intermediate_states=track_ssm,
+            prefill_plan=getattr(self.forward_metadata, "kda_prefill_plan", None),
             track_ssm_h_src=(
                 self.forward_metadata.track_ssm_h_src if track_ssm else None
             ),

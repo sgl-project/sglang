@@ -419,6 +419,71 @@ class TestForwardTargetVerify(CustomTestCase):
         self.assertTrue(torch.equal(result, torch.zeros(1, 6, 2, 4)))
 
 
+class TestAscendKDAPrefillPlan(CustomTestCase):
+    def _init(self, lengths, *, split=None, mode=ForwardMode.EXTEND):
+        backend = _make_backend()
+        batch = SimpleNamespace(
+            forward_mode=mode,
+            extend_seq_lens_cpu=lengths,
+            tbo_parent_token_range=split,
+        )
+        with patch.object(KDAAttnBackend, "init_forward_metadata"):
+            backend.init_forward_metadata(batch)
+        return backend.forward_metadata.kda_prefill_plan
+
+    def test_plan_is_per_forward_and_skips_unsupported_batches(self):
+        prepare = MagicMock(side_effect=lambda ref, lengths: object())
+        with patch.object(kda_mod, "torch") as api:
+            api.classes.npu.KdaPrefillPlan = prepare
+            first = self._init([3, 3])
+            second = self._init([2, 4])
+            self.assertIsNot(first, second)
+            self.assertIsNone(self._init([6]))
+            self.assertIsNone(self._init(None))
+            self.assertIsNone(self._init([1, 2, 3]))
+            self.assertIsNone(self._init([3, 3], split=(0, 6)))
+            self.assertIsNone(self._init([3, 3], mode=ForwardMode.TARGET_VERIFY))
+            self.assertEqual(prepare.call_count, 2)
+            self.assertEqual(prepare.call_args.args[1], [2, 4])
+            api.ops.npu = SimpleNamespace()
+            self.assertIsNone(self._init([3, 3]))
+
+    def test_prepared_extend_reuses_plan_and_preserves_checkpoints(self):
+        plan = object()
+        q = torch.randn(1, 6, 2, 4)
+        states = torch.zeros(4, 2, 4, 4)
+        final = torch.ones(2, 2, 4, 4)
+        h = torch.randn(1, 2, 2, 4, 4)
+        prepared = MagicMock(return_value=(q, final, h))
+        with (
+            patch.object(kda_mod, "l2norm_fwd", side_effect=lambda t: t),
+            patch.object(kda_mod, "chunk_kda_fwd") as legacy,
+            patch.object(
+                torch.ops.npu, "chunk_kda_fwd_prepared", prepared, create=True
+            ),
+        ):
+            for _ in range(2):
+                out, checkpoints = _AscendKDAExtendKernel().extend(
+                    q,
+                    q,
+                    q,
+                    q.float(),
+                    torch.randn(1, 6, 2),
+                    ssm_states=states,
+                    cache_indices=torch.tensor([1, -1]),
+                    query_start_loc=torch.tensor([0, 2, 6]),
+                    return_intermediate_states=True,
+                    prefill_plan=plan,
+                )
+                self.assertIs(out, q)
+                self.assertIs(checkpoints, h)
+                self.assertIs(prepared.call_args.args[6], plan)
+        legacy.assert_not_called()
+        self.assertEqual(prepared.call_count, 2)
+        self.assertTrue(torch.equal(states[1], final[0]))
+        self.assertEqual(torch.count_nonzero(states[[0, 2, 3]]).item(), 0)
+
+
 class TestAscendKDAExtendKernel(CustomTestCase):
     def _kernel_inputs(self, num_sequences=2, seq_len=6, heads=2, dim=4):
         q = torch.randn(seq_len, heads, dim)
