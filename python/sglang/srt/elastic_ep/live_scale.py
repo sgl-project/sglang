@@ -142,8 +142,8 @@ class LiveScaleCoordinator:
         from sglang.srt.runtime_context import get_exec, get_parallel
 
         if get_exec().moe.ep_join_mode == "recover":
-            # Survivors enter the graph-config gather before connecting NIXL.
-            self.initialize()
+            if self.reuse_graphs:
+                self.initialize()
             return
         if not get_exec().moe.is_ep_scale_joiner:
             return

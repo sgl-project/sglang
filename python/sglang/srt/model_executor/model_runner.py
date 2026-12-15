@@ -726,8 +726,19 @@ class ModelRunner:
         # Recover seeds over TCPStore: partial-recover retirees may have left WORLD.
         if not is_scale:
             sync_random_seed_via_store(is_source=False)
+            self._connect_eager_recovery()
         if not self._joiner_ready_is_deferred():
             self._finish_joiner_ready(width)
+
+    def _connect_eager_recovery(self) -> None:
+        # Without graph capture, both sides must wire NIXL before the first DP sync.
+        if (
+            get_exec().moe.elastic_ep_live_scale
+            and not self._elastic_cuda_graph_enabled()
+        ):
+            from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
+
+            NixlEPBuffer.initialize_for_live_prepare()
 
     def _joiner_ready_is_deferred(self) -> bool:
         """Defer ready to capture; it resolves the graph config survivors all-gather."""
@@ -2769,9 +2780,11 @@ class ModelRunner:
         effective_dp_size = physical_ep_size_to_dp_size(effective_size, replica_size)
         target_dp_size = self._apply_dp_size(target_size, self._elastic_global_rank())
 
-        if is_recover and self._elastic_global_rank() == 0:
-            # Single-writer store: rank 0 publishes the seed the joiner waits on.
-            sync_random_seed_via_store(is_source=True)
+        if is_recover:
+            if self._elastic_global_rank() == 0:
+                # Single-writer store: rank 0 publishes the seed the joiner waits on.
+                sync_random_seed_via_store(is_source=True)
+            self._connect_eager_recovery()
 
         if reuse_graphs:
             self.live_scale.validate_reused_graphs(target_size)
