@@ -2,6 +2,7 @@
 
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -114,10 +115,17 @@ class TestWhenItIsBuilt(CustomTestCase):
 
 
 def _comm(world_size: int) -> pag.PushAllGather:
-    comm = object.__new__(pag.PushAllGather)
-    comm.world_size = world_size
-    comm.max_shard_bytes = pag.MAX_GATHERED_BYTES[world_size] // world_size
-    return comm
+    # the real constructor, with the symmetric allocation replaced by CPU slabs
+    slabs = [torch.zeros(1, dtype=torch.uint8) for _ in range(world_size)]
+    with patch.object(pag, "SymmetricBuffer") as buffer:
+        buffer.return_value.slabs = slabs
+        return pag.PushAllGather(
+            group=None,
+            device=torch.device("cpu"),
+            rank=0,
+            world_size=world_size,
+            max_blocks=pag.MAX_BLOCKS,
+        )
 
 
 def _pair(world_size: int, nbytes: int, dtype=torch.uint8):
@@ -162,10 +170,9 @@ class TestWhichGathersFit(CustomTestCase):
         self.assertFalse(comm.fits(out[: out.numel() - 8], shard))
 
     def test_group_without_it_reports_nccl(self):
-        group = GroupCoordinator.__new__(GroupCoordinator)
-        group.push_all_gather = None
+        group = SimpleNamespace(push_all_gather=None)
         out, shard = _pair(8, 4096)
-        self.assertFalse(group.uses_push_all_gather(out, shard))
+        self.assertFalse(GroupCoordinator.uses_push_all_gather(group, out, shard))
 
 
 class TestKernelLayout(CustomTestCase):
