@@ -945,6 +945,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._aux_stream: Optional[torch.cuda.Stream] = None
         self._aux_done: Optional[torch.cuda.Event] = None
+        self._aux_spare: Optional[torch.cuda.Event] = None
         if self._aux_overlap:
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
         self._mamba_commit_overlap = False
@@ -2973,6 +2974,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._aux_stream is None:
             self._aux_stream = torch.cuda.Stream(device=self.device)
             self._aux_done = torch.cuda.Event()
+            self._aux_spare = torch.cuda.Event()
+        # Overlap launches N before retiring N-1. Re-recording N-1's event
+        # makes its CPU synchronize wait for N as well. Exactly one result
+        # can still be pending at launch, so alternate two completion events.
+        self._aux_done, self._aux_spare = self._aux_spare, self._aux_done
         self._aux_stream.wait_stream(current)
         with torch.cuda.stream(self._aux_stream):
             graph.replay()

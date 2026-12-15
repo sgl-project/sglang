@@ -131,6 +131,54 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
             worker._init_aux_graph_runner()
         return captured
 
+    def test_previous_result_keeps_its_aux_event_during_overlap(self):
+        class Event:
+            def record(self, stream):
+                self.step = stream.step
+
+        for with_commit in (False, True):
+            with self.subTest(with_commit=with_commit):
+                worker = self._worker(decode_bs=[1, 2], max_running_requests=2)
+                worker._aux_stream = None
+                worker._aux_done = None
+                worker._aux_pending = False
+                main = SimpleNamespace(wait_event=lambda ev: joins.append(ev.step))
+                aux = SimpleNamespace(
+                    step=0,
+                    wait_stream=lambda stream: self.assertIs(stream, main),
+                    wait_event=lambda ev: commits.append(ev.step),
+                )
+                graph = SimpleNamespace(
+                    replay=lambda: setattr(aux, "step", aux.step + 1)
+                )
+                joins, commits, events = [], [], set()
+                previous = None
+                with (
+                    patch.object(torch.cuda, "Stream", return_value=aux),
+                    patch.object(torch.cuda, "Event", Event),
+                    patch.object(torch.cuda, "current_stream", return_value=main),
+                    patch.object(
+                        torch.cuda, "stream", return_value=contextlib.nullcontext()
+                    ),
+                ):
+                    for step in range(1, 17):
+                        worker._join_aux()
+                        worker._mamba_commit_pending = with_commit
+                        worker._mamba_commit_done = SimpleNamespace(step=step)
+                        worker._replay_aux_overlapped(graph)
+                        done = worker._combined_side_stream_done()
+                        # event_loop_overlap retires N-1 after submitting N.
+                        if previous is not None:
+                            self.assertEqual(previous.step, step - 1)
+                        self.assertEqual(done.step, step)
+                        events.add(done)
+                        previous = done
+                    worker._join_aux()
+                    worker._join_aux()
+                self.assertEqual(joins, list(range(1, 17)))
+                self.assertEqual(commits, joins if with_commit else [])
+                self.assertEqual(len(events), 2)
+
     def test_buckets_follow_the_decode_graph_up_to_the_running_limit(self):
         decode_bs = [1, 2, 4, 8, 16, 24, 32]
         for running, expected in (
