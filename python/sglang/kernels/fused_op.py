@@ -112,6 +112,7 @@ BACKEND_METHODS: Dict[KernelBackend, str] = {
     KernelBackend.HELION: "forward_helion",
     KernelBackend.TLX: "forward_tlx",
     KernelBackend.KDA: "forward_kda",
+    KernelBackend.VIBECUDA: "forward_vibecuda",
     KernelBackend.CAKE: "forward_cake",
     KernelBackend.PLUGIN: "forward_plugin",
     KernelBackend.FLASHINFER: "forward_flashinfer",
@@ -132,6 +133,7 @@ _METHOD_BACKEND_LABELS: Dict[str, str] = {
 # needs its optional wheel. Per-op priority overrides this (see BaseFusedOp).
 DEFAULT_PRIORITY: Tuple[KernelBackend, ...] = (
     KernelBackend.KDA,
+    KernelBackend.VIBECUDA,
     KernelBackend.CAKE,
     KernelBackend.PLUGIN,
     KernelBackend.AOT,
@@ -479,6 +481,9 @@ class BaseFusedOp(nn.Module, ABC):
 
     def forward_kda(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no KDA backend")
+
+    def forward_vibecuda(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no VibeCUDA backend")
 
     def forward_cake(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no Cake backend")

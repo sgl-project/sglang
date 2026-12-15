@@ -67,6 +67,8 @@ def try_fused_flux2_qkv_epilogue(
     cos_sin_cache: torch.Tensor,
     img_eps: float,
     txt_eps: float,
+    *,
+    out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Fuse FLUX.2 Q/K norm, RoPE, QKV packing, and text/image concat."""
     if torch.compiler.is_compiling():
@@ -113,10 +115,13 @@ def try_fused_flux2_qkv_epilogue(
         return None
 
     heads = img_q.shape[2]
-    joint_shape = (1, total_tokens, heads, _HEAD_DIM)
-    joint_q = torch.empty(joint_shape, dtype=img_q.dtype, device=img_q.device)
-    joint_k = torch.empty_like(joint_q)
-    joint_v = torch.empty_like(joint_q)
+    if out is None:
+        joint_shape = (1, total_tokens, heads, _HEAD_DIM)
+        joint_q = torch.empty(joint_shape, dtype=img_q.dtype, device=img_q.device)
+        joint_k = torch.empty_like(joint_q)
+        joint_v = torch.empty_like(joint_q)
+    else:
+        joint_q, joint_k, joint_v = out
     flux2_qkv_epilogue_module().flux2_qkv_epilogue(
         joint_q.view(-1, heads, _HEAD_DIM),
         joint_k.view(-1, heads, _HEAD_DIM),
