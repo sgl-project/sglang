@@ -779,6 +779,7 @@ class KVCacheConfigurator:
         token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator],
     ) -> _InitializedPools:
         """Initialize the memory pools."""
+        self._validate_ngram_npu_kv_pool()
         token_to_kv_pool = None
 
         # Unified-pool fast path: build req_to_token + token_to_kv pool + allocator
@@ -1625,6 +1626,39 @@ class KVCacheConfigurator:
                 "models on CUDA with the FA (fa3/fa4) prefill backend, --is-embedding, "
                 "--chunked-prefill-size=-1, --disable-radix-cache, no context-parallel "
                 "attention, no HiSparse, and --kv-cache-dtype not in {nvfp4, fp4_mx_block16}."
+            )
+
+    def _validate_ngram_npu_kv_pool(self) -> None:
+        """NGRAM moves accepted draft slots through the pool after verify,
+        even for a single-branch tree. On the Ascend NPU backend only the
+        plain MHA pool implements that move: the NPU MLA pool inherits the
+        fused-kv_buffer walk from the CUDA MLA pool but keeps separate
+        k_buffer/v_buffer (the inherited mover raises AttributeError even on
+        an identity copy), and the MiniMax-sparse pool has no move at all.
+        Reject every non-plain-MHA pool family at startup until movers exist
+        and the remaining families are validated."""
+        algo = get_spec().speculative_algorithm
+        if (
+            algo is None
+            or not algo.is_ngram()
+            or get_exec().kernel.attention_backend != "ascend"
+        ):
+            return
+        if (
+            self.use_mla_backend
+            or self.is_hybrid_swa
+            or self.mambaish_config
+            or uses_compressed_kv_attention(self.model_config.hf_config)
+            or is_minimax_sparse(self.model_config.hf_config)
+        ):
+            raise ValueError(
+                "NGRAM speculative decoding on the Ascend NPU backend only "
+                "supports plain MHA models today: the NPU MLA pool has no KV "
+                "mover (the inherited mover walks a fused kv_buffer the NPU "
+                "pool does not build), the MiniMax-sparse pool has no move, "
+                "and the hybrid-SWA, hybrid-linear (Mamba) and compressed-KV "
+                "pool families are unvalidated for the post-verify move. "
+                "Disable NGRAM or use a plain MHA model."
             )
 
     def _req_pool_rows(self, max_running_requests: int) -> int:
