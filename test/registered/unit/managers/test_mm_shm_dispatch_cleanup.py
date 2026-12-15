@@ -993,7 +993,7 @@ def test_shm_budget_admits_in_arrival_order():
         assert not second.done() and not third.done()
         first.release()
         first.release()
-        leases = [await second, await third]
+        leases = [await asyncio.wait_for(task, 1) for task in (second, third)]
         assert budget.held_bytes == 7
         for lease in leases:
             lease.release()
@@ -1011,11 +1011,11 @@ def test_shm_budget_runs_an_oversize_request_alone():
         await asyncio.sleep(0)
         assert not oversize.done()
         small.release()
-        big = await oversize
+        big = await asyncio.wait_for(oversize, 1)
         await asyncio.sleep(0)
         assert budget.held_bytes == 25 and not after.done()
         big.release()
-        (await after).release()
+        (await asyncio.wait_for(after, 1)).release()
         assert budget.held_bytes == 0
 
     asyncio.run(run())
