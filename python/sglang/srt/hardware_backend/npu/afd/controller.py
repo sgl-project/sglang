@@ -73,7 +73,13 @@ class Controller:
             if len(pool) != size:
                 continue
             previous = self.jobs.get(pool)
-            if previous is None or previous.poll() == 0:
+            if previous is None:
+                return pool
+            job, published = previous
+            status = job.poll()
+            # Failed standbys can retry after torchrun exits. Once published,
+            # a pool must retire cleanly before its devices can be reused.
+            if status is not None and (not published or status == 0):
                 return pool
         raise RuntimeError("No free spare pool of the requested size")
 
@@ -98,15 +104,13 @@ class Controller:
             str(self.root / f"ffn-{port}.json"),
         ]
         with (self.root / f"ffn-{port}.log").open("xb") as log:
-            job = subprocess.Popen(
+            return subprocess.Popen(
                 command,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 env=env,
             )
-        self.jobs[pool] = job
-        return job
 
     def scale(self, size, timeout):
         if type(size) is not int or size < 1:
@@ -132,6 +136,7 @@ class Controller:
             target = replace(active, ffn=size, address=f"127.0.0.1:{port}")
             start = time.monotonic()
             job = self.load(pool, target, port)
+            self.jobs[pool] = (job, False)
             try:
                 while not all(ready(target, i).exists() for i in range(size)):
                     if job.poll() is not None:
@@ -148,6 +153,7 @@ class Controller:
                 if job.poll() is None:
                     job.terminate()
                 raise
+            self.jobs[pool] = (job, True)
             try:
                 wait_for_pool(target, timeout - (loaded - start))
             except BaseException:

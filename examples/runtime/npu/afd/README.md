@@ -471,7 +471,10 @@ curl --unix-socket "$socket" -H 'Content-Type: application/json' \
 Here the size counts FFN shards. Repeat with size 2 to shrink. The deadline
 includes loading. A successful reply reports weight loading and switching
 separately. Requests continue on the old pool during loading. Read
-`ffn-<port>.log` for worker status ports. A post-publication timeout leaves
+`ffn-<port>.log` for worker status ports. If standby loading fails before
+publication, retry after the standby launcher exits. The active pool keeps
+serving. After publication, the controller only reuses a pool after its
+launcher exits cleanly. A post-publication timeout leaves
 the switch pending and blocks further changes. Restart the whole deployment
 on failure. Supervise the controller, original processes and child jobs
 together. Do not mix the HTTP and manual controllers. The controller does

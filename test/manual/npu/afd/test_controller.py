@@ -57,6 +57,21 @@ class TestController(unittest.TestCase):
             self.assertEqual(self.post().status_code, 503)
         self.assertFalse((self.root / "requested.json").exists())
         self.assertFalse(self.ctl.state()["degraded"])
+        self.assertEqual(self.ctl.reserve(4), (2, 3, 4, 5))
+
+    def test_retry_after_standby_exits(self):
+        child = Mock()
+        child.poll.return_value = None
+        with (
+            patch.object(self.ctl, "load", return_value=child),
+            patch.object(controller, "ready", side_effect=RuntimeError("load failed")),
+        ):
+            self.assertEqual(self.post().status_code, 503)
+        child.terminate.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "No free spare"):
+            self.ctl.reserve(4)
+        child.poll.return_value = -15
+        self.assertEqual(self.ctl.reserve(4), (2, 3, 4, 5))
 
     def test_late_timeout(self):
         child = Mock()
@@ -78,6 +93,9 @@ class TestController(unittest.TestCase):
         state = self.client.get("/is_scaling_elastic_ep").json()
         self.assertTrue(state["degraded"] and state["is_scaling"])
         child.terminate.assert_not_called()
+        child.poll.return_value = 2
+        with self.assertRaisesRegex(RuntimeError, "No free spare"):
+            self.ctl.reserve(4)
 
 
 if __name__ == "__main__":
