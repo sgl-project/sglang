@@ -259,13 +259,9 @@ class TestPrefillAdder(CustomTestCase):
         )
 
     def test_chunk_cut_short_holds_its_rest_from_later_requests(self):
-        """A request admitted beside a chunk cut short may not take the KV the
-        chunk's rest needs next pass, whether its decode is projected or not;
-        a chunk given the whole chunk budget leaves it none."""
         self.create_shortest_prefill_adder()
-        # At 512 tokens, the chunk and its rest hold 5185 tokens and the short
-        # request needs 321 more, so it fits 5600 but not 5400. At the whole
-        # 1024, the spent chunk budget turns it away.
+        # At 512 tokens the chunk and its rest hold 5185 and the short request
+        # needs 321 more; at the whole 1024 no chunk budget is left for it.
         for (chunk_tokens, available, admitted), ignore_eos in itertools.product(
             (
                 (512, 5400, ["long"]),
@@ -300,10 +296,6 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
     def test_skipped_chunked_prefill_holds_its_rest_from_later_requests(self):
-        """A chunk the planner skips runs nothing, yet its rest and decode stay
-        reserved: a request admitted after it may not take that KV, and one that
-        fits beside it is admitted. An ignore_eos request, priced by the decode
-        projection, sees the skipped rest too."""
         self.create_shortest_prefill_adder()
         # The skipped rest holds 5185 tokens and the short request needs 321 more.
         for (available, admitted), ignore_eos in itertools.product(
@@ -431,10 +423,6 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.can_run_list, [])
 
     def test_continuation_runs_no_chunk_when_mixed_decode_exhausts_chunk_budget(self):
-        """With more mixed decode rows than the chunk holds, the chunk budget is
-        0; the continuation must not get an empty or negative chunk: it is held
-        like a skip, its rest reserved. A chunk cut below the grid waits and
-        leaves the budget unchanged."""
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_token_allocator.available_size.return_value = 1000

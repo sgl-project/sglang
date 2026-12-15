@@ -297,11 +297,9 @@ class PrefillAdder:
             num_mixed_decode_tokens=num_mixed_decode_tokens,
         )
 
-        # The requests this pass runs.
         self.can_run_list: List[Req] = []
-        # The requests that hold this pass's budget: those it runs, and a
-        # chunked request it skips. Request rows, adapters, the decode
-        # projection and the idle checks count them.
+        # The requests holding this pass's budget: those it runs and a skipped
+        # chunked request.
         self.counted_reqs: List[Req] = []
         self.preempt_list = []
         # `_decode_bound`'s share of the running batch, read once a pass.
@@ -310,8 +308,7 @@ class PrefillAdder:
         self.new_chunked_req = None
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted. A
-        # skipped one does not wait: its rest is reserved, and others are
-        # admitted while the pass has chunk budget left.
+        # skipped one does not wait.
         self.chunked_req_waits = False
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
@@ -425,7 +422,6 @@ class PrefillAdder:
         )
 
     def _admit(self, req: Req) -> None:
-        """Run ``req`` this pass; what runs also holds the pass's budget."""
         self.can_run_list.append(req)
         self.counted_reqs.append(req)
 
@@ -952,9 +948,7 @@ class PrefillAdder:
         return AddReqResult.NO_TOKEN if exhausted else AddReqResult.CONTINUE
 
     def chunk_budget(self, req: Req) -> int:
-        """The compute tokens this pass leaves the chunked request's next chunk;
-        memory may cut the chunk further. Mixed decode rows can spend it all.
-        Without chunked prefill (a branch cut chunks the prompt) it is the rest."""
+        # Without chunked prefill, a mamba branch cut chunks the prompt.
         if self.rem_chunk_tokens is None:
             return len(req.full_untruncated_fill_ids) - req.prefix_len
         return max(self.rem_chunk_tokens, 0)
@@ -966,10 +960,9 @@ class PrefillAdder:
         chunk_tokens: int,
         truncation_align_size: Optional[int] = None,
     ):
-        """Add the unfinished chunked request's next chunk, of at most
-        ``chunk_tokens``; returns it while it is unfinished. At 0 tokens, or with
-        no chunk budget left, it is skipped: no chunk, its rest still reserved.
-        Returned but not added otherwise, it waits and closes this pass."""
+        """Add the unfinished chunked request's next chunk; returns it while it is
+        unfinished. Skipped, it runs no chunk and holds its rest; returned but
+        not added otherwise, it waits and closes this pass."""
         if chunk_tokens == 0 or self.chunk_budget(req) == 0:
             req.extend_end = req.prefix_len
             self._charge_chunk(
@@ -993,10 +986,6 @@ class PrefillAdder:
         request_slot_reserve: int,
         admitted_chunk_limit: Optional[int],
     ) -> None:
-        """Charge the chunked request's chunk this pass, from ``prefix_len`` to
-        ``extend_end`` (empty when skipped). Requests admitted after a chunk
-        that does not finish the prompt, cut short or skipped, must stay off
-        the KV its rest and decode need in later passes."""
         rest = len(req.full_untruncated_fill_ids) - req.extend_end
         decode = self._admitted_decode_tokens(req)
         self._update_prefill_budget(
@@ -1015,6 +1004,7 @@ class PrefillAdder:
             unfinished_input_len=rest,
             deferred_max_new_tokens=decode if rest else 0,
             admitted_chunk_limit=admitted_chunk_limit,
+            # Requests admitted after it must stay off the KV its rest needs.
             commit_unfinished=rest > 0,
         )
 
@@ -1267,9 +1257,9 @@ class PrefillAdder:
         return requests
 
     def _defer_staged_for_capacity_if_idle(self, req: Req, *, pool: str) -> None:
-        # Running work, admitted prefills (including continuing chunks), a
-        # skipped chunked request and KV awaiting a decode transfer can release
-        # capacity. Only idle budget failures should force recomputation.
+        # Running work, counted prefills (including continuing chunks) and KV
+        # awaiting a decode transfer can release capacity. Only idle budget
+        # failures should force recomputation.
         if (
             self.counted_reqs
             or (self.running_batch is not None and self.running_batch.reqs)

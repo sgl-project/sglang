@@ -5024,8 +5024,8 @@ class Scheduler(
             # only finished requests to running_batch.
             reqs_to_exclude.add(self.chunked_req)
 
-            # A chunk that ran nothing this pass (it found no budget, or was
-            # skipped) leaves extend_end at prefix_len: no new KV to stash.
+            # A chunk that waited or was skipped leaves extend_end at
+            # prefix_len: it computed no new KV, so nothing to stash.
             if (
                 not self.chunked_req.pp_linker_verdict_pending
                 and self.chunked_req.extend_end > self.chunked_req.prefix_len
@@ -5469,8 +5469,7 @@ class Scheduler(
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             chunk_tokens = adder.chunk_budget(resumed_req)
-            # Without chunked prefill (a branch cut chunks the prompt) there is
-            # no chunk budget to share, so the planner has nothing to decide.
+            # Without chunked prefill there is no chunk budget to share.
             if adder.rem_chunk_tokens is not None:
                 chunk_tokens = self.schedule_planner.next_chunk_tokens(
                     resumed_req,
@@ -5736,7 +5735,6 @@ class Scheduler(
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
-        # Only a chunked request that runs a chunk is in this batch.
         batch_chunked_req = (
             self.chunked_req if self.chunked_req in can_run_set else None
         )

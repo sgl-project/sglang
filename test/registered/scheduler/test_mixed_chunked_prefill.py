@@ -52,9 +52,6 @@ class TestMixedChunkedPrefillNoRadixCache(TestMixedChunkedPrefill):
 
 
 class TestMixedChunkedPrefillSkipped(TestMixedChunkedPrefill):
-    """The unfinished chunked prefill is skipped at random passes, running no
-    chunk that pass, and resumes later, under the strict memory check."""
-
     @classmethod
     def setUpClass(cls):
         with envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.override(0.5):

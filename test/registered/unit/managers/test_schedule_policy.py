@@ -371,8 +371,6 @@ class TestForcedChunkSkip(_ServerArgsTestCase):
         ]
 
     def test_forced_skips_agree_across_ranks_and_end(self):
-        """Every rank draws the same passes, and a request skipped
-        FORCED_SKIP_MAX_IN_A_ROW passes in a row runs in the next."""
         for prob in (0.5, 1.0):
             with (
                 self.subTest(prob=prob),

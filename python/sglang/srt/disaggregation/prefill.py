@@ -1770,10 +1770,8 @@ class SchedulerDisaggregationPrefillMixin:
                     and self.prefill_admission_no_token
                 ):
                     # Admission refused a request for lack of KV. A bootstrapped
-                    # request that did not run this pass (waiting, or a chunked
-                    # prefill that waited or was skipped) holds its decode
-                    # reservation while parked KV keeps it out: one parked
-                    # request yields per refused pass.
+                    # one holds its decode reservation while parked KV keeps it
+                    # out: one parked request yields per refused pass.
                     self.prefill_admission_no_token = False
                     if (
                         self.has_bootstrapped_waiting_req()
@@ -2096,9 +2094,8 @@ class SchedulerDisaggregationPrefillMixin:
         if (req := self.chunked_req) is not None:
             reqs_to_exclude.add(req)
             if not hold_chunk:
-                # A chunk that ran nothing this pass (it found no budget, or was
-                # skipped) leaves extend_end at prefix_len: no new KV to
-                # checkpoint or send.
+                # A chunk that waited or was skipped leaves extend_end at
+                # prefix_len: it computed no new KV to checkpoint or send.
                 computed = req.extend_end > req.prefix_len
                 if computed:
                     self.checkpoint_disagg_prefill(req)

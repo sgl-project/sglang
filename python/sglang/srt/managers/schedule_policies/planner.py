@@ -69,19 +69,14 @@ WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
 
-# Under SGLANG_TEST_FORCE_SKIP_CHUNK_PROB, a chunked request skipped this many
-# passes in a row runs in the next one.
+# A chunked request forced to skip this many passes in a row runs in the next.
 FORCED_SKIP_MAX_IN_A_ROW = 4
 
 
 class ForcedChunkSkip:
-    """Test hook (SGLANG_TEST_FORCE_SKIP_CHUNK_PROB): skips the unfinished
-    chunked request at random passes. The seeded draw sequence is the same on
-    the TP and PP ranks of one attention-DP group, so they skip alike; DP ranks
-    draw independently."""
-
     def __init__(self, prob: float):
         self._prob = prob
+        # Seeded, so the TP and PP ranks of one attention-DP group skip alike.
         self._rng = random.Random(0)
         self._in_a_row = 0
 
@@ -541,10 +536,8 @@ class SchedulePlanner:
         *,
         processed_tokens: int,
     ) -> int:
-        """The most tokens the unfinished chunked request may take this pass, out
-        of the chunk ``budget``: all of it, less the tokens kept for the waiting
-        requests ranked ahead of it (shortest-prefill-first, UniBoost), or 0 to
-        skip it."""
+        """The most tokens the chunked request may take this pass out of
+        ``budget``; 0 skips it."""
         if self._forced_skip is not None and self._forced_skip.skips():
             return 0
         if not self.ranker.ranks_by_prefill_work or budget < 2 * page_size:
