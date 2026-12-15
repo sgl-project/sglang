@@ -1,6 +1,7 @@
 import gc
 import unittest
 import weakref
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -21,6 +22,7 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -28,10 +30,13 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
-def make_pool(base, *, dsa=False):
-    # Real MLA/DSA CPU-copy methods over small CPU tensors. No GPU allocation
-    # or kernels; only device synchronization is patched by the test.
-    pool = object.__new__(DSATokenToKVPool if dsa else MLATokenToKVPool)
+# The fakes below keep the production copy methods and replace only the
+# constructors, which allocate device buffers through the memory saver (DSA
+# also insists on 64-token pages). Each sets exactly the fields that
+# `get_cpu_copy` / `load_cpu_copy` and the registration checks read.
+
+
+def _init_cpu_mla(pool, base):
     pool.dtype = torch.float32
     pool.layer_num = 2
     pool.page_size = 1
@@ -42,16 +47,66 @@ def make_pool(base, *, dsa=False):
         )
         for layer in range(pool.layer_num)
     ]
-    if dsa:
-        pool.kpool_use_compress = False
-        pool.index_key_cache = object.__new__(IndexKeyCache)
-        pool.index_key_cache.pool = pool
+
+
+class _CpuMLAPool(MLATokenToKVPool):
+    def __init__(self, base):
+        _init_cpu_mla(self, base)
+
+
+class _CpuIndexKeyCache(IndexKeyCache):
+    def __init__(self, pool, base):
+        self.pool = pool
         # Includes packed index-key and scale bytes, not just the MLA KV.
-        pool.index_key_cache.buffer = [
+        self.buffer = [
             (torch.arange(192 * 132).view(192, 132) + base + layer).to(torch.uint8)
             for layer in range(pool.layer_num)
         ]
-    return pool
+
+
+class _CpuDSAPool(DSATokenToKVPool):
+    def __init__(self, base):
+        _init_cpu_mla(self, base)
+        self.kpool_use_compress = False
+        self.index_key_cache = _CpuIndexKeyCache(self, base)
+
+
+class _CpuMHAPool(MHATokenToKVPool):
+    def __init__(self, kv_cache_layout):
+        self.dtype = torch.float32
+        self.kv_cache_layout = kv_cache_layout
+
+
+class _CpuHybridPool(HybridLinearKVPool):
+    def __init__(self, full_kv_pool, mamba_pool):
+        self.dtype = full_kv_pool.dtype
+        self.full_kv_pool = full_kv_pool
+        self.mamba_pool = mamba_pool
+        self._mamba_translate = lambda ids: ids
+
+
+class _CpuQSAPool(QSATokenToKVPool):
+    __init__ = _CpuHybridPool.__init__
+
+
+class _CpuChainAllocator(ChainAllocator):
+    def __init__(self):
+        pass
+
+
+class _CpuDeepSeekV4Pool(DeepSeekV4TokenToKVPool):
+    def __init__(self):
+        pass
+
+
+def make_pool(base, *, dsa=False):
+    # Real MLA/DSA CPU-copy methods over small CPU tensors. No GPU allocation
+    # or kernels; only device synchronization is patched by the test.
+    return _CpuDSAPool(base) if dsa else _CpuMLAPool(base)
+
+
+def make_allocator(target):
+    return TokenToKVPoolAllocator(96, torch.float32, "cpu", target, need_sort=False)
 
 
 class _StatePool:
@@ -71,19 +126,13 @@ class _StatePool:
         self.state[indices] = state
 
 
-def make_hybrid(full_kv_pool, mamba_pool, cls=HybridLinearKVPool):
-    pool = object.__new__(cls)
-    pool.dtype = full_kv_pool.dtype
-    pool.full_kv_pool = full_kv_pool
-    pool.mamba_pool = mamba_pool
-    pool._mamba_translate = lambda ids: ids
-    return pool
+def make_hybrid(full_kv_pool, mamba_pool, cls=_CpuHybridPool):
+    return cls(full_kv_pool, mamba_pool)
 
 
 def make_req(indices):
-    req = object.__new__(Req)
+    req = Req("retract", "", array("q", [1] * (len(indices) + 1)), SamplingParams())
     req.kv = ReqKvInfo(req_pool_idx=0)
-    req.origin_input_ids = [1] * (len(indices) + 1)
     req.output_ids = []
     req_pool = SimpleNamespace(
         req_to_token=indices.unsqueeze(0).clone(), holds_state_slots=False
@@ -157,8 +206,7 @@ class TestEagleMtpCpuRetraction(unittest.TestCase):
 
     def test_registration_deduplicates_shared_and_target_pools(self):
         target, draft = make_pool(100), make_pool(200)
-        allocator = object.__new__(TokenToKVPoolAllocator)
-        allocator._kvcache = target
+        allocator = make_allocator(target)
         allocator.register_cpu_retraction_draft_pools((target, draft, draft))
         self.assertEqual(allocator.cpu_retraction_draft_pools, (draft,))
 
@@ -182,14 +230,11 @@ class TestEagleMtpCpuRetraction(unittest.TestCase):
 
     def test_registration_rejects_pool_without_cpu_copy(self):
         """A draft pool without a CPU copy must fail at startup, not on the first retraction."""
-        no_cpu_copy = type("NoCpuCopyPool", (KVCache,), {})
+        no_cpu_copy = type("NoCpuCopyPool", (KVCache,), {"__init__": lambda self: None})
         no_cpu_copy.__abstractmethods__ = frozenset()
-        allocator = object.__new__(TokenToKVPoolAllocator)
-        allocator._kvcache = make_pool(100)
+        allocator = make_allocator(make_pool(100))
         with self.assertRaisesRegex(NotImplementedError, "NoCpuCopyPool"):
-            allocator.register_cpu_retraction_draft_pools(
-                (object.__new__(no_cpu_copy),)
-            )
+            allocator.register_cpu_retraction_draft_pools((no_cpu_copy(),))
         self.assertEqual(allocator.cpu_retraction_draft_pools, ())
 
     def test_registration_rejects_fp4_draft_pool(self):
@@ -197,8 +242,7 @@ class TestEagleMtpCpuRetraction(unittest.TestCase):
         would dequantize its bytes against another request's scales."""
         draft = make_pool(200)
         draft.dtype = torch.float4_e2m1fn_x2
-        allocator = object.__new__(TokenToKVPoolAllocator)
-        allocator._kvcache = make_pool(100)
+        allocator = make_allocator(make_pool(100))
         with patch("sglang.srt.utils.device.is_cuda", return_value=True):
             with self.assertRaisesRegex(NotImplementedError, "FP4"):
                 allocator.register_cpu_retraction_draft_pools((draft,))
@@ -207,12 +251,9 @@ class TestEagleMtpCpuRetraction(unittest.TestCase):
     def test_registration_rejects_page_major_draft_layout(self):
         """A draft buffer that leads with pages must not be copied by token slot,
         which reads and overwrites whole pages."""
-        allocator = object.__new__(TokenToKVPoolAllocator)
-        allocator._kvcache = make_pool(100)
+        allocator = make_allocator(make_pool(100))
         for layout in ("nhd", "hnd", "vectorized_5d"):
-            mha = object.__new__(MHATokenToKVPool)
-            mha.dtype = torch.float32
-            mha.kv_cache_layout = layout
+            mha = _CpuMHAPool(layout)
             for draft in (mha, make_hybrid(mha, _StatePool(0))):
                 with self.subTest(layout=layout, pool=type(draft).__name__):
                     if layout == "nhd":
@@ -225,9 +266,8 @@ class TestEagleMtpCpuRetraction(unittest.TestCase):
     def test_registration_rejects_qsa_draft_pool(self):
         """A QSA draft's CPU copy leaves its compressed keys and pending ring
         behind, so a resumed draft indexer would read stale state."""
-        draft = make_hybrid(make_pool(200), _StatePool(0), cls=QSATokenToKVPool)
-        allocator = object.__new__(TokenToKVPoolAllocator)
-        allocator._kvcache = make_pool(100)
+        draft = make_hybrid(make_pool(200), _StatePool(0), cls=_CpuQSAPool)
+        allocator = make_allocator(make_pool(100))
         with self.assertRaisesRegex(NotImplementedError, "QSA"):
             allocator.register_cpu_retraction_draft_pools((draft,))
         self.assertEqual(allocator.cpu_retraction_draft_pools, ())
@@ -239,8 +279,7 @@ class TestEagleMtpCpuRetraction(unittest.TestCase):
         target = make_hybrid(make_pool(100), shared)
         on_shared = make_hybrid(make_pool(200), shared)
         on_private = make_hybrid(make_pool(300), private)
-        allocator = object.__new__(TokenToKVPoolAllocator)
-        allocator._kvcache = target
+        allocator = make_allocator(target)
         allocator.register_cpu_retraction_draft_pools((on_shared, on_private))
         self.assertEqual(allocator.cpu_retraction_draft_owns_state, (False, True))
         req, req_pool = make_req(torch.arange(1, 9))
@@ -256,9 +295,7 @@ class TestEagleMtpCpuRetraction(unittest.TestCase):
     def test_chain_allocator_refuses_draft_pools(self):
         """The unified chain hands out virtual ids, so copying draft pools by them reads the wrong rows."""
         with self.assertRaises(NotImplementedError):
-            object.__new__(ChainAllocator).register_cpu_retraction_draft_pools(
-                (make_pool(200),)
-            )
+            _CpuChainAllocator().register_cpu_retraction_draft_pools((make_pool(200),))
 
     def test_discard_releases_request_owned_draft_snapshots(self):
         target, draft = make_pool(100), make_pool(200, dsa=True)
@@ -366,9 +403,7 @@ class TestEagleCpuRetractionRegistration(unittest.TestCase):
                 )
                 allocator = Mock()
                 allocator.get_kvcache.return_value = (
-                    object.__new__(DeepSeekV4TokenToKVPool)
-                    if rebootstrap
-                    else make_pool(100)
+                    _CpuDeepSeekV4Pool() if rebootstrap else make_pool(100)
                 )
                 with (
                     patch(
