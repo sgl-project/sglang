@@ -37,6 +37,7 @@ from sglang.srt.arg_groups.cuda_graph_hook import (
     finalize_cuda_graph_prefill_max_context,
     handle_cuda_graph_config,
 )
+from sglang.srt.arg_groups.deepseek_v4_hook import validate_deepseek_v41_features
 from sglang.srt.arg_groups.field_order import POSITIONAL_FIELD_ORDER
 from sglang.srt.arg_groups.hicache_hook import (
     handle_hicache,
@@ -4238,6 +4239,40 @@ class TestCudaGraphPrefillMaxContextResolution(CustomTestCase):
 
 
 class TestPipelineParallelPrefillCudaGraphPolicy(CustomTestCase):
+    def test_deepseek_v41_pd_prefill_defaults_to_eager(self):
+        for backend in (None, Backend.DISABLED, Backend.BREAKABLE, Backend.FULL):
+            with self.subTest(backend=backend):
+                args = ServerArgs(
+                    model_path="dummy",
+                    pp_size=2,
+                    disaggregation_mode="prefill",
+                    disaggregation_transfer_backend="mooncake",
+                    language_model_only=True,
+                    disable_radix_cache=True,
+                    enable_decoder_swa_bounded_replay=False,
+                    cuda_graph_backend_prefill=backend,
+                )
+                args._model_config = SimpleNamespace(
+                    hf_config=SimpleNamespace(model_type="deepseek_v41"),
+                )
+                with (
+                    patch("sglang.srt.utils.is_cuda", return_value=True),
+                    patch(
+                        "sglang.srt.arg_groups.deepseek_v4_hook.get_platform",
+                        return_value=SimpleNamespace(is_cuda=True),
+                    ),
+                ):
+                    handle_cuda_graph_config(args)
+                    if backend in (Backend.BREAKABLE, Backend.FULL):
+                        with self.assertRaisesRegex(
+                            ValueError, "does not support prefill CUDA graphs"
+                        ):
+                            validate_deepseek_v41_features(args)
+                    else:
+                        validate_deepseek_v41_features(args)
+                        config = resolution_result(args, "cuda_graph_config")
+                        self.assertEqual(config.prefill.backend, Backend.DISABLED)
+
     def test_pp_prefill_graph_is_opt_in(self):
         cases = (
             (set(), Backend.DISABLED),
