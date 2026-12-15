@@ -176,6 +176,21 @@ def _fused_update_like(
 
 class TestMambaStateScatterCorrectness(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
+    def test_large_state_scatter_with_scratch_rows(self):
+        # Non-dense outer strides and a rejected request with a valid destination.
+        shape = (32, 128, 128)
+        src = torch.randn(3, 5, 2, *shape, device="cuda")[:, :4]
+        dst = torch.zeros(3, 6, *shape, device="cuda")[:, :5]
+        rows = torch.tensor([3, 0, 2, 1], device="cuda")
+        slots = torch.tensor([1, 4, 0, 3], device="cuda")
+        steps = torch.tensor([0, -1, 1, 0], device="cuda")
+        valid = steps >= 0
+        expected = dst.clone()
+        _ref_scatter(expected, src, slots[valid], rows[valid], steps[valid])
+        fused_mamba_state_scatter_with_mask(dst, src, slots, steps, rows)
+        torch.testing.assert_close(dst, expected, atol=0, rtol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
     def test_fused_matches_reference(self):
         """Test that fused_mamba_state_scatter_with_mask matches the reference."""
         if fused_mamba_state_scatter_with_mask is None:
