@@ -243,6 +243,7 @@ from sglang.srt.managers.schedule_policy import (
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.managers.q38_rank_bind import rank_bind_engaged
 from sglang.srt.managers.scheduler_components.dp_attn import SchedulerDPAttnAdapter
 from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
     DynamicChunkSizer,
@@ -875,6 +876,11 @@ class Scheduler(
 
         self.load_snapshot_writer = None
         self.recv_from_tokenizer = None
+        # serving/rankbind: the DP controller counts its own sends after this stamp.
+        self._q38_rb_stamp = rank_bind_engaged(
+            get_disagg(), get_parallel().num_dp_ranks
+        )
+        self._q38_recv_ts = 0.0
 
         if not is_rank_zero:
             return
@@ -922,6 +928,9 @@ class Scheduler(
         writer.publish_counter = 0
         try:
             load = self.load_inquirer.get_loads()
+            if self._q38_rb_stamp:
+                # Last request-socket poll whose requests are already queued.
+                load.timestamp = self._q38_recv_ts
             writer.write(load)
             return load
         except Exception as e:
@@ -2425,6 +2434,7 @@ class Scheduler(
         ):
             local_reqs = self._poll_timeout_aborts()
         recv_start_ns = time.monotonic_ns()
+        recv_ts = time.time()
         self._deferred_input_requests.extend(
             self.request_receiver.recv_requests(local_reqs=local_reqs)
         )
@@ -2442,6 +2452,7 @@ class Scheduler(
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
         self.process_input_requests(recv_reqs)
+        self._q38_recv_ts = recv_ts
         return recv_reqs
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
@@ -3327,6 +3338,7 @@ class Scheduler(
                 token_indices_to_pool=recv_req.token_indices_to_pool,
             )
             req.tokenizer = self.tokenizer
+            req.q38_rb_ready = recv_req.q38_rb_ready
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(

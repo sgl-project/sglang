@@ -989,6 +989,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             bootstrap_addr=_bootstrap_addr(req),
             bootstrap_room=req.bootstrap_room,
         )
+        # The DP controller already consumed the prefill's readiness for this
+        # room (q38_rank_bind); one-shot, a rebootstrap registers afresh.
+        if getattr(req, "q38_rb_ready", False):
+            kv_receiver.q38_rb_ready = True
+            req.q38_rb_ready = False
 
         decode_req = DecodeRequest(
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap

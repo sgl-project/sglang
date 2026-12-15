@@ -1182,6 +1182,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     lora_name: Optional[str] = None
     # See GenerateReqInput.parent_session_id; a defaulted tail field.
     parent_session_id: Optional[str] = None
+    # Set by the decode DP controller when it bound the rank on the prefill's
+    # readiness message (managers/q38_rank_bind.py); a defaulted tail field.
+    q38_rb_ready: bool = False
 
     def wrap_pickle_fields(self):
         self.time_stats = wrap_as_pickle(self.time_stats)

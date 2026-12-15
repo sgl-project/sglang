@@ -37,6 +37,7 @@ from sglang.srt.elastic_ep.topology import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
 from sglang.srt.managers.io_struct import (
+    AbortReq,
     ActiveRanksOutput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
@@ -51,6 +52,7 @@ from sglang.srt.managers.io_struct import (
     wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
+from sglang.srt.managers.q38_rank_bind import Q38RankBinder, rank_bind_engaged
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
@@ -255,6 +257,21 @@ class DataParallelController:
             self.control_message_step = 1
 
         self.init_dispatcher()
+
+        # serving/rankbind: under prefill_complete, bind the decode DP rank when
+        # the prefill reports its KV ready instead of when the request arrives.
+        self._q38_rb = None
+        if rank_bind_engaged(get_disagg(), self.launch_dp_size):
+            self._q38_rb = Q38RankBinder(self.launch_dp_size)
+            self._q38_rb_dispatch_now = self.dispatching
+            self.dispatching = self.q38_rb_hold
+            self._request_dispatcher += TypeBasedDispatcher(
+                [(AbortReq, self.q38_rb_abort)]
+            )
+            logger.info(
+                f"Q38_RANK_BIND engaged ranks={self.launch_dp_size} "
+                f"endpoint={self._q38_rb.local_ip}:{self._q38_rb.port}"
+            )
 
         self.soft_watchdog = Watchdog.create(
             debug_name="DataParallelController",
@@ -898,6 +915,47 @@ class DataParallelController:
             "are unavailable."
         )
 
+    def q38_rb_hold(self, req: Req):
+        if not self._q38_rb.hold(req):
+            self._q38_rb_dispatch_now(req)
+
+    def q38_rb_send(self, req: Req, ready: bool):
+        # Held requests left dispatching_with_trace with unwrapped time stats.
+        req.time_stats = wrap_as_pickle(req.time_stats)
+        if not ready:
+            # Stock path: the rank's own BOOTSTRAP meets the prefill's verdict.
+            self._q38_rb_dispatch_now(req)
+            return
+        rb = self._q38_rb
+        rb.placer.update(self.load_snapshot_reader.read_all())
+        rank = rb.placer.pick(self._active_workers, time.time())
+        if rb.placer.placed % 256 == 1:
+            waits = sorted(rb.waits)
+            logger.info(
+                f"Q38_RANK_BIND placed={rb.placer.placed} rank={rank} "
+                f"rows={[rb.placer.rows(r) for r in range(rb.placer.num_ranks)]} "
+                f"held={len(rb.held)} failed={rb.failed} "
+                f"wait_p50_ms={1000 * waits[len(waits) // 2]:.0f}"
+            )
+        req.routed_dp_rank = rank
+        req.q38_rb_ready = True
+        rb.mark_sent(req)
+        sock_send(self.workers[rank], req)
+
+    def q38_rb_poll(self):
+        ready, aborts = self._q38_rb.poll()
+        for req, ok in ready:
+            self.q38_rb_send(req, ok)
+        for rid in aborts:
+            self.send_control_message(
+                AbortReq(rid=rid, abort_message="Prefill bootstrap failed")
+            )
+
+    def q38_rb_abort(self, obj: AbortReq):
+        for req in self._q38_rb.release(obj.rid, obj.abort_all):
+            self.q38_rb_send(req, False)
+        self.send_control_message(obj)
+
     def follow_bootstrap_room_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
@@ -933,6 +991,8 @@ class DataParallelController:
                 except zmq.ZMQError:
                     break
                 self._request_dispatcher(recv_req)
+            if self._q38_rb is not None:
+                self.q38_rb_poll()
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):

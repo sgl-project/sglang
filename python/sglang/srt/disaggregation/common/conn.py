@@ -441,6 +441,8 @@ class CommonKVManager(BaseKVManager):
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
                     + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
                 )
+        # room -> decode endpoints that received the KV, for the deferred Success.
+        self._deferred_success_targets: Dict[int, List[Tuple[str, int]]] = {}
 
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # When SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER is True, all CP ranks
@@ -682,8 +684,12 @@ class CommonKVManager(BaseKVManager):
         if status == KVPoll.Failed:
             self.request_status[bootstrap_room] = KVPoll.Failed
             if self.deferred_bootstrap is not None:
+                # After decode published destinations, the failure goes to that
+                # rank, not the registrant (the decode DP controller, q38_rank_bind).
                 self._notify_bootstrap(
-                    bootstrap_room, self.deferred_bootstrap.fail(bootstrap_room)
+                    bootstrap_room,
+                    self.deferred_bootstrap.fail(bootstrap_room),
+                    self._room_notify_targets(bootstrap_room),
                 )
             return
         if current == KVPoll.Failed:
@@ -692,14 +698,19 @@ class CommonKVManager(BaseKVManager):
             return
         self.request_status[bootstrap_room] = max(current, status)
 
-    def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
+    def _notify_bootstrap(
+        self,
+        room: int,
+        notification: BootstrapNotification,
+        owners: Optional[List[Tuple[str, int]]] = None,
+    ) -> None:
         if notification is None:
             return
         endpoint, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
         self.send_kv_status_message(
-            targets=[endpoint],
+            targets=owners or [endpoint],
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
             failure_reason="Prefill bootstrap failed" if failed else None,
@@ -903,6 +914,9 @@ class CommonKVManager(BaseKVManager):
 
         if targets is None:
             targets = self._room_notify_targets(bootstrap_room)
+        if status == KVPoll.Success and self.deferred_bootstrap is not None:
+            # Before update_status: sender.clear() may run as soon as it is set.
+            self._deferred_success_targets[bootstrap_room] = targets
         self.update_status(bootstrap_room, status)
         if status == KVPoll.Success and self.deferred_bootstrap is not None:
             # Success permits decode to reuse the room after true retraction.
@@ -2422,7 +2436,7 @@ class CommonKVSender(BaseKVSender):
         return KVPoll.Failed
 
     def clear(self) -> None:
-        notification = None
+        notification = owners = None
         if self.kv_mgr.deferred_bootstrap is not None:
             if not self._owns_bootstrap_room:
                 return
@@ -2433,6 +2447,12 @@ class CommonKVSender(BaseKVSender):
                 == KVPoll.Success,
             )
             self._owns_bootstrap_room = False
+            # Success/Failed go to the rank that received the KV, not to the
+            # registrant (the decode DP controller under q38_rank_bind). The
+            # transfer worker may already have dropped transfer_infos.
+            owners = self.kv_mgr._deferred_success_targets.pop(
+                self.bootstrap_room, None
+            ) or self.kv_mgr._room_notify_targets(self.bootstrap_room)
         if self.conclude_state is None:
             status = self.kv_mgr.request_status.get(self.bootstrap_room)
             if status in (KVPoll.Success, KVPoll.Failed):
@@ -2452,7 +2472,7 @@ class CommonKVSender(BaseKVSender):
         if notification is not None:
             endpoint, failed = notification
             self.kv_mgr.send_kv_status_message(
-                targets=[endpoint],
+                targets=owners or [endpoint],
                 bootstrap_room=self.bootstrap_room,
                 status=KVPoll.Failed if failed else KVPoll.Success,
                 failure_reason="Prefill bootstrap failed" if failed else None,
@@ -2486,6 +2506,8 @@ class CommonKVSender(BaseKVSender):
 class CommonKVReceiver(BaseKVReceiver):
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
+    # The decode DP controller already received this room's readiness.
+    q38_rb_ready: bool = False
     _lifecycle_lock = nullcontext()
 
     _ctx = zmq.Context()
@@ -2579,7 +2601,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self._setup_bootstrap_infos()
         if self.conclude_state == KVPoll.Failed:
             return
-        if policy == "early":
+        if policy == "early" or self.q38_rb_ready:
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
