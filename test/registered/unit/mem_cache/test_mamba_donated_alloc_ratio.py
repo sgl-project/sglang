@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     TreeLock,
 )
+from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN, TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -104,15 +105,31 @@ def _build_peak(pool_size: int, lock_prefixes: bool):
     """N own slots + N matched-prefix snapshots, then return the component ready
     to allocate one donated slot. Prefix snapshots are locked (protected,
     prefill peak) or left evictable (decode steady state after skip_mamba)."""
+    from sglang.srt import runtime_context as rc
+    from sglang.srt.environ import envs
+    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.kv.plan import TreeSlot
+
     cache = _RatioCache(pool_size)
-    component = object.__new__(MambaComponent)
-    component.cache = cache
-    # The TreeCore owns the tree member-var state the component reads through.
+    slot = TreeSlot(
+        component=ComponentType.MAMBA.name, family=TREE_STATE, checkpoint_interval=1
+    )
+    params = CacheInitParams(
+        disable=False,
+        req_to_token_pool=SimpleNamespace(holds_state_slots=True),
+        token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
+        page_size=1,
+        tree_slots=(slot,),
+    )
+    with (
+        envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.override(False),
+        rc.get_context().override_server_args(
+            hybrid_cache_checkpoints_level=3,
+            enable_hybrid_cache_prompt_end_checkpoint=False,
+        ),
+    ):
+        component = MambaComponent(cache, params, slot)
     component.tree_core = cache
-    component.component_type = ComponentType.MAMBA
-    component.host_only_checkpoint = False
-    component.checkpoints_level = 3
-    component.publishes_prompt_end = False
 
     owned = [cache.allocator.alloc(1) for _ in range(N)]
     assert all(s is not None for s in owned)
@@ -410,7 +427,7 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
 
 
 class TestMambaDonationCheckpointIntegration(CustomTestCase):
-    """Exercise the scheduler's checkpoint entry point with real cache pools."""
+    """Exercise the running-chunk checkpoint with real cache pools."""
 
     cfg = CacheConfig(
         page_size=4,
@@ -475,16 +492,7 @@ class TestMambaDonationCheckpointIntegration(CustomTestCase):
             held.append(slot)
         ping_pong = req.kv.mamba_ping_pong_track_buffer.clone()
 
-        # The scheduler stashes a running chunk through the same path used
-        # after prefill, without launching a model or CUDA kernels.
-        from sglang.test.test_utils import maybe_stub_sgl_kernel
-
-        maybe_stub_sgl_kernel()
-        from sglang.srt.managers.scheduler import Scheduler
-
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.tree_cache = cache
-        scheduler.stash_chunked_request(req)
+        checkpoint_kv_cache(req, cache)
 
         match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
         self.assertEqual(match.device_prefix_len, 0)
