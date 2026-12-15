@@ -17,6 +17,8 @@ SGLANG_TRTL16_AB_ENV="KEY=a/b,..." sets each KEY to a (arm 0) or b (arm 1) in os
 at each flip, then calls the on_flip hooks so code that read KEY once re-reads it;
 SGLANG_TRTL16_AB_CTL=<file> containing 0 or 1 pins that arm (anything else: the schedule).
 Flips go to <base>.ab.csv (wall clock); rows carry the arm as knob bit 3.
+SGLANG_TRTL16_AB_PREFILL_GRAPHS=1 captures the breakable prefill graphs once per arm (arm env set during
+capture) and replays the current arm's set, so paths read at call time inside prefill graphs can flip too.
 """
 
 from __future__ import annotations
@@ -26,7 +28,8 @@ import os
 import socket
 import threading
 import time
-from typing import Callable, List, Optional
+from contextlib import contextmanager
+from typing import Callable, List, Optional, Tuple
 
 import torch
 
@@ -43,6 +46,48 @@ _HOST_COLS = (
 _COLS = ("it", "t_ms", "fct", "B", "gbs", "nnew", "npa", "npre", "nxfer", "nwait", "idle", "ar_n", "knob", "mode") + _HOST_COLS + ("ntok", "ncached")
 _ABBA = (0, 1, 1, 0)
 _FLIP_HOOKS: List[Callable[[int], None]] = []
+
+
+def ab_env_pairs() -> List[Tuple[str, str, str]]:
+    """(KEY, arm-0 value, arm-1 value) from SGLANG_TRTL16_AB_ENV."""
+    pairs = [
+        (k, *v.split("/", 1))
+        for k, v in (x.split("=", 1) for x in os.environ.get("SGLANG_TRTL16_AB_ENV", "").split(",") if x)
+    ]
+    assert all(len(e) == 3 for e in pairs), "SGLANG_TRTL16_AB_ENV: KEY=a/b,..."
+    return pairs
+
+
+def prefill_graph_arms() -> bool:
+    """SGLANG_TRTL16_AB_PREFILL_GRAPHS=1 with the phase rig on: one prefill graph set per arm."""
+    return (
+        os.environ.get("SGLANG_TRTL16_AB_PREFILL_GRAPHS", "0") == "1"
+        and bool(os.environ.get("SGLANG_TRTL16_LOOPSTAT"))
+        and float(os.environ.get("SGLANG_TRTL16_AB_PHASE_S", "0") or 0) > 0
+    )
+
+
+@contextmanager
+def capture_arm(arm: int):
+    """Set the arm's SGLANG_TRTL16_AB_ENV values while its graphs are captured; restore after."""
+    pairs = ab_env_pairs()
+    saved = {k: os.environ.get(k) for k, _, _ in pairs}
+    for key, a, b in pairs:
+        os.environ[key] = b if arm else a
+    try:
+        yield
+    finally:
+        for key, v in saved.items():
+            if v is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = v
+
+
+def current_arm() -> int:
+    """The arm whose env is set now (0 before the first flip)."""
+    st = STAT
+    return max(st.ab_arm, 0) if st is not None else 0
 
 
 def on_flip(fn: Callable[[int], None]) -> None:
@@ -103,11 +148,7 @@ class LoopStat:
         self.sync_counts = {}
         self.knob = 0
         self.ab_period = int(float(os.environ.get("SGLANG_TRTL16_AB_PHASE_S", "0") or 0) * 1e9)
-        self.ab_env = [
-            (k, *v.split("/", 1))
-            for k, v in (x.split("=", 1) for x in os.environ.get("SGLANG_TRTL16_AB_ENV", "").split(",") if x)
-        ]
-        assert all(len(e) == 3 for e in self.ab_env), "SGLANG_TRTL16_AB_ENV: KEY=a/b,..."
+        self.ab_env = ab_env_pairs()
         self.ab_ctl = os.environ.get("SGLANG_TRTL16_AB_CTL", "")
         self.ab_arm = -1
         self.ab_phase = -1

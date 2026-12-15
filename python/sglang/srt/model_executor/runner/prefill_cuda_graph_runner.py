@@ -53,6 +53,7 @@ from sglang.kernels.ops.attention.kv_indices import (
     create_chunked_prefix_cache_kv_indices,
 )
 from sglang.srt.configs.model_config import is_qwen4_exp
+from sglang.srt.disaggregation import l16_loopstat
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
@@ -302,6 +303,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     # The backend's batch-dependent check, judged from a ScheduleBatch for the DP vote.
     _backend_vote_prefill_cuda_graph = None
     _captured_attn_metadata_max_bs: Optional[int] = None
+    # SGLANG_TRTL16_AB_PREFILL_GRAPHS: graphs captured per same-server A/B arm (variant "ab0" / "ab1")
+    _ab_graph_arms: bool = False
     dllm_attention = None
 
     @property
@@ -1081,6 +1084,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def _shape_key(self, num_tokens: int, forward_batch: ForwardBatch) -> ShapeKey:
+        if self._ab_graph_arms:
+            return ShapeKey(size=num_tokens, variant_label=f"ab{l16_loopstat.current_arm()}")
         variant = None
         if self._capture_chunked_prefix:
             prefix_lens = forward_batch.extend_prefix_lens_cpu
@@ -1721,6 +1726,24 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 len(capture_shapes),
                 self.max_context_size,
             )
+        self._ab_graph_arms = self._ab_prefill_graphs()
+        ab_arms = (0, 1) if self._ab_graph_arms else (None,)
+        for ab_arm in ab_arms:
+            with (
+                l16_loopstat.capture_arm(ab_arm) if ab_arm is not None else nullcontext()
+            ):
+                self._capture_shapes(capture_shapes, ab_arm)
+
+    def _ab_prefill_graphs(self) -> bool:
+        """Same-server A/B rig with SGLANG_TRTL16_AB_PREFILL_GRAPHS=1: one breakable graph set per arm."""
+        if not l16_loopstat.prefill_graph_arms():
+            return False
+        assert isinstance(self.backend, BreakableCudaGraphBackend) and not (
+            self._capture_chunked_prefix
+        ), "SGLANG_TRTL16_AB_PREFILL_GRAPHS: breakable prefill graphs without chunked-prefix variants only"
+        return True
+
+    def _capture_shapes(self, capture_shapes, ab_arm: Optional[int]) -> None:
         capture_range = (
             tqdm.tqdm(capture_shapes) if get_parallel().tp_rank == 0 else capture_shapes
         )
@@ -1732,9 +1755,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     empty_cache=False,
                 )
                 capture_range.set_description(
-                    f"Capturing prefill shape ({num_tokens=} {avail_mem=:.2f} GB)"
+                    f"Capturing prefill shape ({num_tokens=} {ab_arm=} {avail_mem=:.2f} GB)"
                 )
-            self.capture_one_shape(num_tokens)
+            self.capture_one_shape(num_tokens, ab_arm=ab_arm)
             if self._capture_chunked_prefix:
                 for captured_n in self._prefix_capture_variants:
                     self.capture_one_shape(
@@ -1742,7 +1765,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         prefix_num_chunks=captured_n,
                     )
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
+    def capture_one_shape(
+        self, size: int, *, prefix_num_chunks: int = 0, ab_arm: Optional[int] = None
+    ) -> None:
         """Per-shape capture: build dummy ForwardBatch + run_once,
         delegate to backend. size is the prefill token count.
         """
@@ -1775,7 +1800,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             variant_label=(
                 _chunked_prefix_variant(prefix_num_chunks)
                 if prefix_num_chunks
-                else None
+                else (f"ab{ab_arm}" if ab_arm is not None else None)
             ),
         )
         if prefix_num_chunks:
@@ -2366,8 +2391,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
-            # The only variants this runner records are chunked-prefix ones.
-            if shape_key.variant_label is not None:
+            # Besides the A/B rig's arm sets, the only variants are chunked-prefix ones.
+            if shape_key.variant_label is not None and self._capture_chunked_prefix:
                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)
             # Publish after replay prep, including the chunked-prefix gather
             # above, which also reads the shared tables.
