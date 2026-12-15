@@ -52,7 +52,7 @@ _SUPPORTED_NZ_FORMATS = (
 )
 # NZ expert weights retain the logical axes [experts, M, N].
 _NZ_EXPERT_WEIGHT_NDIM = 3
-_MAX_PACKED_FIELD_BYTES = 16 * 1024
+_MAX_PACKED_SEND_BYTES = 4 << 20
 
 
 def migrate_expert_weights(
@@ -432,14 +432,24 @@ class _PackedExpertFields:
     receive_buffers: list[torch.Tensor]
 
     @classmethod
-    def create(cls, staging: list[torch.Tensor]) -> _PackedExpertFields | None:
+    def create(
+        cls, staging: list[torch.Tensor], *, ordered: bool
+    ) -> _PackedExpertFields | None:
         # The weight adapter exposes contiguous [expert, bytes] tensors.
+        # Ordered decode waits for submission. Keep its existing packing limit.
+        # Unified serving can also combine the 18-40 KiB W4A8 scale/bias rows
+        # on the migration worker without delaying forward submission.
+        max_field_bytes = (16 if ordered else 64) * 1024
         packed_indices = tuple(
-            i
-            for i, field in enumerate(staging)
-            if 0 < field.size(1) <= _MAX_PACKED_FIELD_BYTES
+            i for i, field in enumerate(staging) if 0 < field.size(1) <= max_field_bytes
         )
         if len(packed_indices) < 2:
+            return None
+        # Packing reads all local rows even if only a few experts move.
+        if (
+            not ordered
+            and sum(staging[i].nbytes for i in packed_indices) > _MAX_PACKED_SEND_BYTES
+        ):
             return None
         direct_indices = tuple(
             i for i in range(len(staging)) if i not in packed_indices

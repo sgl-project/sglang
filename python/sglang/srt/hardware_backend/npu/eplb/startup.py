@@ -182,7 +182,8 @@ def create_npu_async_eplb(
             world_size,
             world_size // parallel.nnodes,
             order_submissions=decode_worker,
-            pack_small_fields=decode_worker and parallel.nnodes == 1,
+            pack_small_fields=parallel.nnodes == 1
+            and serving_mode in ("decode", "null"),
             use_prefill_admission=use_prefill_admission,
         )
         initial_layout = metadata.physical_to_logical_map_cpu.contiguous()

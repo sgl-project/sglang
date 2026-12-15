@@ -14,9 +14,36 @@ from sglang.srt.hardware_backend.npu.eplb.placement import (
     RecordedWindow,
     plan_migration,
 )
+from sglang.srt.hardware_backend.npu.eplb.weights import _PackedExpertFields
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestExpertFieldPacking(unittest.TestCase):
+    def test_w4a8_receive_rows_retain_field_order(self):
+        # Two direct matrices interspersed with six scale and bias fields.
+        widths = (96, 36, 18, 18, 96, 40, 20, 20)
+        weights = [
+            torch.full((24, width * 1024), i, dtype=torch.uint8)
+            for i, width in enumerate(widths)
+        ]
+        staging = [torch.zeros_like(w) for w in weights]
+        self.assertIsNone(_PackedExpertFields.create(staging, ordered=True))
+        packed = _PackedExpertFields.create(staging, ordered=False)
+        self.assertEqual(packed.direct_indices, (0, 4))
+        self.assertEqual(packed.packed_indices, (1, 2, 3, 5, 6, 7))
+        packed.pack(weights)
+        packed.receive_buffers[-1][3].copy_(packed.send_buffer[2])
+        for i in packed.packed_indices:
+            self.assertTrue(torch.equal(staging[i][3], weights[i][2]))
+            self.assertFalse(staging[i][2].any())
+
+    def test_unified_packing_limits_the_whole_send_buffer(self):
+        staging = [torch.empty(33, 65536, dtype=torch.uint8) for _ in range(2)]
+        original = [field.data_ptr() for field in staging]
+        self.assertIsNone(_PackedExpertFields.create(staging, ordered=False))
+        self.assertEqual([field.data_ptr() for field in staging], original)
 
 
 class TestAsyncEplbPlanning(unittest.TestCase):

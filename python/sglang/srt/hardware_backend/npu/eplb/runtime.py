@@ -164,7 +164,7 @@ class NpuEplbRuntime:
                 "Async EPLB weight rows do not match the local expert count"
             )
         self._packed_fields = (
-            _PackedExpertFields.create(self._weight_staging)
+            _PackedExpertFields.create(self._weight_staging, ordered=order_submissions)
             if pack_small_fields
             else None
         )
