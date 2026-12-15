@@ -147,6 +147,7 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
     reject_removed_kwargs,
+    translate_renamed_kwargs,
 )
 from sglang.srt.utils import (
     MultiprocessingSerializer,
@@ -311,6 +312,7 @@ class Engine(EngineScoreMixin, EngineBase):
             if "log_level" not in kwargs:
                 # Do not print logs by default
                 kwargs["log_level"] = "error"
+            translate_renamed_kwargs(kwargs)
             reject_removed_kwargs(self.server_args_class, kwargs)
             server_args = self.server_args_class(**kwargs)
             # There was no command line, so the call is what the operator
