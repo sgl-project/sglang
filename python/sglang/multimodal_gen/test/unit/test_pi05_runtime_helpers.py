@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -7,11 +8,14 @@ import pytest
 import torch
 from torch import nn
 
+import sglang.multimodal_gen.runtime.models.vlas.pi05_core as pi05_core_module
 import sglang.multimodal_gen.runtime.models.vlas.pi05_policy as pi05_policy_module
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
+from sglang.multimodal_gen.runtime.loader.utils import set_default_torch_dtype
 from sglang.multimodal_gen.runtime.models.vlas.pi05_core import (
     Pi05CoreModel,
     Pi05SiglipVisionModel,
+    PiGemmaModel,
     create_sinusoidal_pos_embedding,
     make_att_2d_masks,
 )
@@ -338,6 +342,37 @@ def test_pi05_graph_config_validation():
             Pi05PipelineConfig(**overrides)
 
 
+def test_pi05_core_precision_follows_policy_dtype(monkeypatch):
+    def fail_download(*_args, **_kwargs):
+        raise AssertionError("maybe_download_model ran before dtype validation")
+
+    monkeypatch.setattr(pi05_policy_module, "maybe_download_model", fail_download)
+    with pytest.raises(ValueError, match="bf16 or fp32"):
+        Pi05PolicyModel.from_pretrained(
+            "unused/model", Pi05PipelineConfig(materialize_dtype="fp16")
+        )
+    with pytest.raises(ValueError, match="bf16 or fp32"):
+        Pi05PolicyModel.from_pretrained(
+            "unused/model", Pi05PipelineConfig(), dtype=torch.float16
+        )
+
+    precisions = []
+    monkeypatch.setattr(
+        pi05_core_module,
+        "PaliGemmaWithExpertModel",
+        lambda *args, precision, **kwargs: precisions.append(precision),
+    )
+    with set_default_torch_dtype(torch.bfloat16):
+        Pi05CoreModel(
+            Pi05PipelineConfig(materialize_dtype="BF16"), runtime_role="prefix"
+        )
+    with set_default_torch_dtype(torch.float32):
+        Pi05CoreModel(
+            Pi05PipelineConfig(materialize_dtype="bf16"), runtime_role="prefix"
+        )
+    assert precisions == ["bfloat16", "float32"]
+
+
 def test_prefix_cache_key_distinguishes_bucket_layouts_and_mask_holes():
     model = Pi05PolicyModel.__new__(Pi05PolicyModel)
     model.config = Pi05PipelineConfig(prompt_token_buckets=[32, 64])
@@ -512,6 +547,37 @@ def test_runai_direct_gpu_loader_does_not_reject_split_roles(monkeypatch):
     assert model._should_stream_weights_to_gpu(target_state, {})
 
 
+def test_pi05_checkpoint_excludes_declared_processor_state(tmp_path):
+    """Declared processor state leaves the weight list, and a config that is malformed
+    or declares a file holding model weights under any component map is ignored."""
+    from safetensors.torch import save_file
+
+    stats = {"action.mean": torch.zeros(7)}
+    model_file = tmp_path / "model.safetensors"
+    save_file({**stats, "action_in_proj.weight": torch.ones(2, 2)}, model_file)
+    for kind in ("pre", "post"):
+        state_file = f"policy_{kind}processor_step_0.safetensors"
+        save_file(stats, tmp_path / state_file)
+        (tmp_path / f"policy_{kind}processor.json").write_text(
+            json.dumps({"steps": [{"state_file": state_file}, {"config": {}}]})
+        )
+
+    restored = Pi05PipelineConfig()
+    del restored.loader_component_map["action_heads"]
+    restored.update_pipeline_config(
+        json.loads(json.dumps({"loader_component_map": restored.loader_component_map}))
+    )
+    manifest = Pi05PolicyModel._inspect_checkpoint(str(tmp_path), restored)
+    assert manifest.safetensor_files == [str(model_file)]
+
+    pre_state = tmp_path / "policy_preprocessor_step_0.safetensors"
+    steps = [{"state_file": pre_state.name}, {"state_file": model_file.name}]
+    for bad in ("{", "[]", '{"steps": 1}', json.dumps({"steps": steps})):
+        (tmp_path / "policy_preprocessor.json").write_text(bad)
+        manifest = Pi05PolicyModel._inspect_checkpoint(str(tmp_path), restored)
+        assert manifest.safetensor_files == [str(model_file), str(pre_state)]
+
+
 def test_pi05_loader_maps_unfused_prefix_weights_to_parallel_targets():
     q_key = (
         "paligemma_with_expert.paligemma.model.language_model.layers.0."
@@ -545,6 +611,37 @@ def test_action_parallel_info_reports_single_rank_without_process_group():
         "runtime_role": "all",
         "action_sequence_parallel": False,
     }
+
+
+def test_pi05_checkpoint_config_follows_declared_tokenizer(tmp_path):
+    ckpt = tmp_path / "ckpt"
+    tok_dir = ckpt / "tokenizer"
+    tok_dir.mkdir(parents=True)
+    (tok_dir / "tokenizer_config.json").write_text("{}")
+    (ckpt / "policy_preprocessor.json").write_text(
+        '{"steps": ["bad", {"artifacts": null}, '
+        '{"artifacts": {"tokenizer_name": "tokenizer"}}]}'
+    )
+    config = Pi05PipelineConfig()
+    Pi05PolicyModel._apply_checkpoint_tokenizer(str(ckpt), config)
+    assert config.tokenizer_name == str(tok_dir.resolve())
+    for explicit in ("google/paligemma-3b-pt-224", "custom"):
+        config = Pi05PipelineConfig(tokenizer_name=explicit)
+        Pi05PolicyModel._apply_checkpoint_tokenizer(str(ckpt), config)
+        assert config.tokenizer_name == explicit
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "tokenizer_config.json").write_text("{}")
+    (ckpt / "empty").mkdir()
+    (ckpt / "tok_link").symlink_to(outside)
+    for bad in ("empty", "../outside", str(outside), "tok_link"):
+        (ckpt / "policy_preprocessor.json").write_text(
+            json.dumps({"steps": [{"artifacts": {"tokenizer_name": bad}}]})
+        )
+        config = Pi05PipelineConfig()
+        Pi05PolicyModel._apply_checkpoint_tokenizer(str(ckpt), config)
+        assert config.tokenizer_name == "google/paligemma-3b-pt-224"
 
 
 def test_pi05_siglip_reuses_srt_model_with_layerwise_groups():
@@ -607,26 +704,28 @@ def test_pi05_siglip_checkpoint_names_map_to_srt_layers():
     ) in Pi05PolicyModel._candidate_target_weights(f"{source_prefix}.out_proj.weight")
 
 
-def test_prefix_language_embedding_matches_openpi_scale():
-    image_embedding = torch.ones(1, 2, 8)
+def test_prefix_embedding_orders_camera_tokens_and_scales_language():
+    image_embeddings = [torch.ones(1, tokens, 8) for tokens in (2, 3, 5)]
     language_embedding = torch.full((1, 3, 8), 0.25)
     model = SimpleNamespace(
         paligemma_with_expert=SimpleNamespace(
-            embed_images=lambda images: [image_embedding],
+            embed_images=lambda images: image_embeddings,
             embed_language_tokens=lambda tokens: language_embedding,
         )
     )
 
-    embeddings, _, _ = Pi05CoreModel.embed_prefix(
+    embeddings, mask, _, camera_token_counts = Pi05CoreModel.embed_prefix(
         model,
-        images=[torch.zeros(1, 3, 4, 4)],
-        image_masks=[torch.ones(1, dtype=torch.bool)],
+        images=[torch.zeros(1, 3, 4, 4) for _ in image_embeddings],
+        image_masks=[torch.tensor([present]) for present in (True, True, False)],
         tokens=torch.ones(1, 3, dtype=torch.long),
         token_masks=torch.ones(1, 3, dtype=torch.bool),
     )
 
+    assert camera_token_counts == (2, 3, 5)
+    assert mask.tolist() == [[True] * 5 + [False] * 5 + [True] * 3]
     torch.testing.assert_close(
-        embeddings[:, 2:],
+        embeddings[:, sum(camera_token_counts) :],
         language_embedding * (language_embedding.shape[-1] ** 0.5),
     )
 
@@ -694,6 +793,56 @@ def test_prepare_denoise_layout_matches_per_step_construction():
     )
     assert full_attention_mask is None
     assert torch.equal(full_attention_positions, expected_positions)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Pi0.5 compacts CUDA K/V; compaction is disabled on ROCm",
+)
+def test_compacted_prefix_visibility_separates_action_graph_signatures():
+    model = Pi05PolicyModel.__new__(Pi05PolicyModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(parallel_layout_version="single")
+    signatures = []
+    model.graph_runner = SimpleNamespace(
+        capture_or_run=lambda signature, *_args: signatures.append(signature)
+    )
+    camera_order = ("first", "second", "third")
+    cameras = torch.tensor([[True, True, False], [True, True, False]])
+    camera_tokens = (128, 128, 128)
+    observation = SimpleNamespace(
+        metadata={"camera_order": camera_order},
+        image_masks=dict(zip(camera_order, cameras.T, strict=True)),
+        token_masks=torch.tensor([[True, True, False], [True, True, False]]),
+    )
+    prefix_len = sum(camera_tokens) + 2
+    keys = torch.zeros(2, 1, prefix_len, 8, device="cuda")
+    x_t = torch.zeros(2, 4, 7, device="cuda")
+    timestep = torch.ones(2, device="cuda")
+
+    for masked in (None, "prompt", "first", None):
+        observation.token_masks[1, 1] = masked != "prompt"
+        cameras[1, 0] = masked != "first"
+        prefix_mask = torch.cat(
+            (cameras.repeat_interleave(128, dim=1), observation.token_masks[:, :2]),
+            dim=1,
+        ).cuda()
+        prefix = PrefixContext(
+            past_key_values=VLADensePrefixCache(((keys, keys, None),)),
+            prefix_pad_masks=prefix_mask,
+            prefix_len=prefix_len,
+            layout={"camera_token_counts": camera_tokens, "full_attention": False},
+        )
+        compacted = model._compact_action_prefix(observation, prefix)
+        assert compacted.prefix_len == 258
+        assert compacted.layout["full_attention"] == (masked is None)
+        assert prefix.layout["full_attention"] is False
+        assert compacted.prefix_pad_masks.all().item() == (masked is None)
+        model.denoise_step(compacted, x_t, timestep)
+
+    assert signatures[0] == signatures[3]
+    assert signatures[1] == signatures[2]
+    assert signatures[0] != signatures[1]
 
 
 def test_sample_actions_only_hoists_denoise_layout_for_eager():
@@ -793,3 +942,112 @@ def test_normalized_float_image_is_not_normalized_twice():
         preprocessed[:, (0, 3)],
         torch.full((3, 2, 4), -1.0),
     )
+
+
+def test_pi05_int8_components_reject_action_heads_and_unknown_names():
+    # FP32 action/time heads are a stability set and must never be INT8.
+    for components in (
+        ["action_heads"],
+        ["paligemma", "lm_head"],
+        ["vision", "vision"],
+    ):
+        with pytest.raises(ValueError):
+            Pi05PipelineConfig(int8_components=components)
+    assert Pi05PipelineConfig(
+        int8_components=["paligemma", "vision"]
+    ).int8_components == [
+        "paligemma",
+        "vision",
+    ]
+
+
+def test_pi05_fp8_components_validate_and_exclude_int8():
+    assert Pi05PipelineConfig(
+        fp8_components=["paligemma", "vision"]
+    ).fp8_components == [
+        "paligemma",
+        "vision",
+    ]
+    for kwargs in (
+        {"fp8_components": ["action_heads"]},
+        {"fp8_components": ["vision", "vision"]},
+        {"fp8_components": ["vision"], "int8_components": ["vision"]},
+    ):
+        with pytest.raises(ValueError):
+            Pi05PipelineConfig(**kwargs)
+
+
+class _RecordingLayer(nn.Module):
+    def __init__(self, index: int, calls: list):
+        super().__init__()
+        self.index = index
+        self.calls = calls
+        self.self_attn = SimpleNamespace(projection_dtype=torch.float32)
+
+    def forward(self, hidden_states, past_key_values=None, **kwargs):
+        self.calls.append(("forward", self.index))
+        past_key_values.update(hidden_states, hidden_states, self.index)
+        return hidden_states + 1
+
+    def cache_kv(
+        self, hidden_states, past_key_values, position_embeddings, adarms_cond
+    ):
+        self.calls.append(("cache_kv", self.index))
+        past_key_values.update(hidden_states, hidden_states, self.index)
+
+
+def _recording_prefix_model(calls: list) -> PiGemmaModel:
+    model = PiGemmaModel.__new__(PiGemmaModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        num_hidden_layers=3,
+        output_attentions=False,
+        output_hidden_states=False,
+        use_cache=True,
+    )
+    model.layers = nn.ModuleList(_RecordingLayer(i, calls) for i in range(3))
+
+    def norm(hidden_states, cond):
+        calls.append(("norm",))
+        return hidden_states, None
+
+    model.norm = norm
+    model.rotary_emb = lambda hidden_states, position_ids: (None, None)
+    model.layerwise_cpu_offload_enabled = False
+    return model
+
+
+def test_prefix_kv_cache_only_stops_after_the_last_layer_kv():
+    """Only K/V is consumed, so the last layer skips its output and the final norm."""
+    calls = []
+    model = _recording_prefix_model(calls)
+    output = model(
+        inputs_embeds=torch.zeros(1, 2, 4),
+        position_ids=torch.arange(2)[None],
+        use_cache=True,
+        kv_cache_only=True,
+    )
+    assert calls == [("forward", 0), ("forward", 1), ("cache_kv", 2)]
+    assert output.last_hidden_state is None
+    assert len(output.past_key_values) == 3
+
+    calls.clear()
+    model(inputs_embeds=torch.zeros(1, 2, 4), use_cache=True)
+    assert calls == [("forward", 0), ("forward", 1), ("forward", 2), ("norm",)]
+
+
+def test_pi05_int8_components_reject_action_heads_and_unknown_names():
+    # FP32 action/time heads are a stability set and must never be INT8.
+    for components in (
+        ["action_heads"],
+        ["paligemma", "lm_head"],
+        ["vision", "vision"],
+    ):
+        with pytest.raises(ValueError):
+            Pi05PipelineConfig(int8_components=components)
+    assert Pi05PipelineConfig(
+        int8_components=["paligemma", "vision"]
+    ).int8_components == [
+        "paligemma",
+        "vision",
+    ]

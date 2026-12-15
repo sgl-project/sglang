@@ -15,7 +15,7 @@ from unittest.mock import Mock
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
@@ -226,7 +226,7 @@ class TestHiSparseUnit(unittest.TestCase):
 
         cls.req_to_token_pool = ReqToTokenPool(
             size=MAX_NUM_REQS,
-            max_context_len=MAX_CONTEXT_LEN,
+            row_width=MAX_CONTEXT_LEN,
             device=DEVICE,
             enable_memory_saver=False,
         )
