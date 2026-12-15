@@ -1519,6 +1519,8 @@ class FlashInferTrtllmFp4MoeQuantInfo(MoeQuantInfo):
     gemm1_alpha: Optional[torch.Tensor] = None
     gemm1_beta: Optional[torch.Tensor] = None
     gemm1_clamp_limit: Optional[torch.Tensor] = None
+    # 1 / FC2 input global scale (the D3 decode MoE, SGLANG_Q38_D3_MOE)
+    w2_input_scale_quant: Optional[torch.Tensor] = None
     # nvfp4_cute_prefill.CutePrefillWeights when the layer's experts are in the CuTe-DSL layout
     # (SGLANG_QWEN_MOE_PREFILL_CUTE_RUBIN); the trtllm-gen fields then hold no trtllm-gen weights.
     cute_prefill: Optional[NamedTuple] = None

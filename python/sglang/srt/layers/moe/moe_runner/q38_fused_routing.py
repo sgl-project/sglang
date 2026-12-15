@@ -228,6 +228,19 @@ def run(*, hidden_states, topk_output, quant_info, moe_kwargs: dict) -> Optional
     # Same shapes and dtypes as the stock op's own topk buffers: part of the tuner key.
     ids = torch.empty((num_tokens, op.TOP_K), dtype=torch.int32, device=device)
     weights = torch.empty((num_tokens, op.TOP_K), dtype=torch.bfloat16, device=device)
+    from sglang.srt.layers.moe.moe_runner import q38_d3_moe
+
+    if q38_d3_moe.wants(num_tokens):
+        result = q38_d3_moe.run(
+            hidden_states=hidden_states,
+            router_logits=router_logits,
+            quant_info=quant_info,
+            moe_kwargs=moe_kwargs,
+            ids=ids,
+            weights=weights,
+        )
+        if result is not None:
+            return result
     inputs = MoeRunnerInputs(
         output=moe_kwargs["output"],
         routing_logits=router_logits,

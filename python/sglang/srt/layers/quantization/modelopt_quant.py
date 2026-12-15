@@ -3286,6 +3286,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 gemm1_alpha=gemm1_alpha.data if gemm1_alpha is not None else None,
                 gemm1_beta=gemm1_beta.data if gemm1_beta is not None else None,
                 gemm1_clamp_limit=gemm1_clamp.data if gemm1_clamp is not None else None,
+                w2_input_scale_quant=getattr(layer, "w2_input_scale_quant", None),
                 cute_prefill=getattr(layer, "_nvfp4_cute_prefill", None),
                 cute_prefill_trtllm=getattr(layer, "_nvfp4_cute_prefill_trtllm", None),
             )
