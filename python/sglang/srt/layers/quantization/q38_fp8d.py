@@ -34,6 +34,8 @@ _SCALE_PAD = 1024
 logger = logging.getLogger(__name__)
 # Graph-capture states (True / False) whose first FP8 GEMM in a forward was logged.
 _LOGGED = set()
+# The same for the GDNP fused norm + quant (the shared FP8 GEMM line fires first on in_proj).
+_GNQ_LOGGED = set()
 
 
 def _log_first_forward(path: str, rows: int) -> None:
@@ -220,5 +222,9 @@ def gdn_out_norm_quant(gdn, x: torch.Tensor, z: torch.Tensor) -> Optional[Tuple[
 
     if not gnq.supported(x, norm.weight, z):
         return None
-    _log_first_forward("GDN norm+quant -> out_proj", z.shape[0])
+    capturing = torch.cuda.is_current_stream_capturing()
+    if capturing not in _GNQ_LOGGED:
+        _GNQ_LOGGED.add(capturing)
+        logger.info("Q38 GDNP fused gated RMSNorm + FP8 quant first call (%s): %d rows",
+                    "captured into a CUDA graph" if capturing else "eager", z.shape[0])
     return gnq.gated_rmsnorm_sigmoid_quant_fp8(x, norm.weight, z, norm.eps)
