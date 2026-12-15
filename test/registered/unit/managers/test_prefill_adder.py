@@ -366,7 +366,7 @@ class TestPrefillAdder(CustomTestCase):
                 chunk_tokens = planner.chunked_req_tokens(
                     continuation,
                     waiting,
-                    adder.chunk_budget,
+                    adder.chunk_budget(continuation),
                     adder.page_size,
                     processed_tokens=0,
                 )
@@ -427,7 +427,7 @@ class TestPrefillAdder(CustomTestCase):
         )
         req = self.create_shared_req("continuation")
         req.full_untruncated_fill_ids = list(range(100_000))
-        self.assertIs(adder.add_chunked_req(req, adder.chunk_budget), req)
+        self.assertIs(adder.add_chunked_req(req, adder.chunk_budget(req)), req)
         self.assertEqual(adder.can_run_list, [])
 
     def test_continuation_runs_no_chunk_when_mixed_decode_exhausts_chunk_budget(self):
@@ -462,7 +462,9 @@ class TestPrefillAdder(CustomTestCase):
                         adder.strict_chunk_grid = True
                         req.full_untruncated_fill_ids = list(range(40))
                     before = (budget.total_offset, budget.current_offset)
-                    self.assertIs(adder.add_chunked_req(req, adder.chunk_budget), req)
+                    self.assertIs(
+                        adder.add_chunked_req(req, adder.chunk_budget(req)), req
+                    )
                     self.assertEqual(adder.can_run_list, [])
                     self.assertIsNone(req.extend_end)
                     if decode_tokens == "grid":
@@ -471,7 +473,7 @@ class TestPrefillAdder(CustomTestCase):
                             (budget.total_offset, budget.current_offset), before
                         )
                     else:
-                        self.assertEqual(adder.chunk_budget, 0)
+                        self.assertEqual(adder.chunk_budget(req), 0)
                         self.assertEqual(adder.counted_reqs, [req])
                         self.assertFalse(adder.chunked_req_waits)
 
@@ -491,7 +493,7 @@ class TestPrefillAdder(CustomTestCase):
                 req = self.create_sharded_req(
                     "continuation", prefix_len=prefix_len, extend_len=40
                 )
-                self.assertIs(adder.add_chunked_req(req, adder.chunk_budget), req)
+                self.assertIs(adder.add_chunked_req(req, adder.chunk_budget(req)), req)
                 self.assertGreater(req.extend_len, 0)
                 if aligned:
                     self.assertEqual(req.extend_end % page, 0)
@@ -527,6 +529,143 @@ class TestPrefillAdder(CustomTestCase):
                     req, has_chunked_req=False, truncation_align_size=None
                 )
                 self.assertEqual(req.extend_len, expected)
+
+    def test_mamba_branch_cut_respects_prefill_alignment(self):
+        """A branch below the cut alignment must not admit an empty chunk;
+        skip the cut when it leaves no later state boundary to preserve."""
+        self.mock_token_allocator.available_size.return_value = 32768
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.page_size = 4
+        for prefix, branch, alignment, expected in (
+            (0, 4, 8, 8),
+            (0, 8, 16, 16),
+            (0, 12, 8, 16),
+            (16, 20, 8, 8),
+        ):
+            with self.subTest(branch=branch, alignment=alignment):
+                with get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=4,
+                ):
+                    req = self.create_mock_req("branch", 0, 1)
+                    req.prefix_len = prefix
+                    req.full_untruncated_fill_ids = list(range(prefix + 16))
+                    req.mamba_branching_seqlen = branch
+                    adder = self.create_adder(
+                        self.create_running_batch(), page_size=4, rem_chunk_tokens=64
+                    )
+                    if prefix:
+                        adder.add_chunked_req(req, adder.chunk_budget(req), alignment)
+                    else:
+                        adder.add_one_req(
+                            req, has_chunked_req=False, truncation_align_size=alignment
+                        )
+                    self.assertIn(req, adder.can_run_list)
+                    self.assertEqual(req.extend_len, expected)
+
+    def test_mamba_branch_keeps_bidir_prompt_whole(self):
+        """A branch inside an indivisible prompt must not block its admission."""
+        self.mock_token_allocator.available_size.return_value = 8192
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.page_size = 1
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer", _mamba_cache_chunk_size=64
+        ):
+            req = self.create_mock_req("bidir", 0, 1)
+            req.origin_input_ids = req.full_untruncated_fill_ids = list(range(512))
+            req.bidir_prefix_len = 260
+            req.mamba_branching_seqlen = 256
+            adder = self.create_adder(
+                self.create_running_batch(), rem_chunk_tokens=2048
+            )
+            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+            self.assertEqual(adder.can_run_list, [req])
+            self.assertEqual(req.extend_len, 512)
+
+    def test_mamba_branch_reserves_tail_and_decode(self):
+        """An adjacent prefill must leave room for the rest of a forked request."""
+        self.mock_token_allocator.available_size.return_value = 1024
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.page_size = 1
+        for prefix in (0, 64):
+            with (
+                self.subTest(prefix=prefix),
+                get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=64,
+                ),
+            ):
+                adder = self.create_adder(
+                    self.create_running_batch(), rem_chunk_tokens=1024
+                )
+                req = self.create_mock_req("fork", 0, 128)
+                req.full_untruncated_fill_ids = list(range(512))
+                req.prefix_len = prefix
+                req.mamba_branching_seqlen = 256
+                if prefix:
+                    self.assertIs(
+                        adder.add_chunked_req(req, adder.chunk_budget(req)), req
+                    )
+                else:
+                    adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                self.assertEqual(req.extend_end, 256)
+                other = self.create_mock_req("other", 0, 1)
+                other.full_untruncated_fill_ids = list(range(448))
+                other.mamba_branching_seqlen = None
+                result = adder.add_one_req(
+                    other, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertEqual(result, AddReqResult.NO_TOKEN)
+                self.assertEqual(adder.can_run_list, [req])
+
+    def test_mamba_branch_cut_keeps_one_chunked_req(self):
+        """A branch cut leaves chunk budget, yet a pass still admits only one
+        chunked request, and a fork beside one is admitted whole."""
+        self.mock_token_allocator.available_size.return_value = 32768
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.page_size = 4
+        # (rem_chunk_tokens, has_chunked_req, [(prompt_len, branch, extend_len)])
+        cases = (
+            (64, False, [(16, 8, 8), (200, None, None)]),
+            (None, False, [(16, 8, 8), (32, 16, 32)]),
+            (64, True, [(16, 8, 16)]),
+        )
+        for rem_chunk_tokens, has_chunked_req, shapes in cases:
+            with self.subTest(
+                rem_chunk_tokens=rem_chunk_tokens, has_chunked_req=has_chunked_req
+            ):
+                with get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=4,
+                ):
+                    adder = self.create_adder(
+                        self.create_running_batch(),
+                        page_size=4,
+                        rem_chunk_tokens=rem_chunk_tokens,
+                    )
+                    for i, (prompt_len, branch, expected) in enumerate(shapes):
+                        req = self.create_mock_req(i, 0, 1)
+                        req.full_untruncated_fill_ids = list(range(prompt_len))
+                        req.mamba_branching_seqlen = branch
+                        adder.add_one_req(
+                            req,
+                            has_chunked_req=has_chunked_req,
+                            truncation_align_size=None,
+                        )
+                        if expected is None:
+                            self.assertNotIn(req, adder.can_run_list)
+                        else:
+                            self.assertIn(req, adder.can_run_list)
+                            self.assertEqual(req.extend_len, expected)
+                    truncated = [
+                        r
+                        for r in adder.can_run_list
+                        if r.extend_end < len(r.full_untruncated_fill_ids)
+                    ]
+                    chunked = adder.new_chunked_req
+                    self.assertEqual(truncated, [] if chunked is None else [chunked])
 
     def test_encoder_replay_rows_share_the_chunk(self):
         # A hit's replay rows run in the same step as its extend, so both must
@@ -575,7 +714,7 @@ class TestPrefillAdder(CustomTestCase):
         and its window commitment is what pricing the request charges."""
         adder = self.create_shared_adder()
         req = self.create_shared_req("continuation", max_new_tokens=80)
-        self.assertIsNone(adder.add_chunked_req(req, adder.chunk_budget))
+        self.assertIsNone(adder.add_chunked_req(req, adder.chunk_budget(req)))
         self.assertEqual(req.extend_end, len(req.full_untruncated_fill_ids))
         budget = adder.memory_budget
         self.assertGreaterEqual(budget.total_offset - budget.current_offset, 80)
@@ -654,7 +793,9 @@ class TestPrefillAdder(CustomTestCase):
                     )
                     continuation.full_untruncated_fill_ids = list(range(64))
                     self.assertIs(
-                        adder.add_chunked_req(continuation, adder.chunk_budget),
+                        adder.add_chunked_req(
+                            continuation, adder.chunk_budget(continuation)
+                        ),
                         continuation,
                     )
                     self.assertEqual(adder.can_run_list, [])
@@ -976,7 +1117,7 @@ class TestPrefillAdder(CustomTestCase):
                 req = self.create_mock_req("chunked", priority=0, max_new_tokens=128)
                 req.full_untruncated_fill_ids = list(range(500))
 
-                self.assertIs(adder.add_chunked_req(req, adder.chunk_budget), req)
+                self.assertIs(adder.add_chunked_req(req, adder.chunk_budget(req)), req)
                 if admitted:
                     self.assertGreater(req.extend_len, 0)
                     self.assertLessEqual(req.extend_len + page, rem_swa)
@@ -1459,7 +1600,9 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 continuation.prefix_len = prefix_len
                 self.assertIs(
-                    adder.add_chunked_req(continuation, adder.chunk_budget),
+                    adder.add_chunked_req(
+                        continuation, adder.chunk_budget(continuation)
+                    ),
                     continuation,
                 )
                 batch = [continuation] if case == "cut short" else []
@@ -1563,7 +1706,7 @@ class TestPrefillAdder(CustomTestCase):
         continuation.full_untruncated_fill_ids = list(range(64))
         continuation.prefix_len = 4
         self.assertIs(
-            adder.add_chunked_req(continuation, adder.chunk_budget),
+            adder.add_chunked_req(continuation, adder.chunk_budget(continuation)),
             continuation,
         )
         self.assertEqual(adder.can_run_list, [])
@@ -1574,7 +1717,7 @@ class TestPrefillAdder(CustomTestCase):
         continuation.full_untruncated_fill_ids = list(range(64))
         continuation.prefix_len = 4
         self.assertIs(
-            alone.add_chunked_req(continuation, alone.chunk_budget),
+            alone.add_chunked_req(continuation, alone.chunk_budget(continuation)),
             continuation,
         )
         self.assertEqual(alone.can_run_list, [continuation])
@@ -1617,7 +1760,7 @@ class TestPrefillAdder(CustomTestCase):
         continuation.full_untruncated_fill_ids = list(range(64))
         continuation.prefix_len = 4
         self.assertIs(
-            adder.add_chunked_req(continuation, adder.chunk_budget),
+            adder.add_chunked_req(continuation, adder.chunk_budget(continuation)),
             continuation,
         )
         self.assertEqual(adder.can_run_list, [continuation])
@@ -1638,7 +1781,7 @@ class TestPrefillAdder(CustomTestCase):
         continuation.prefix_len = 4
         again = self._next_pass(allocator)
         self.assertIs(
-            again.add_chunked_req(continuation, again.chunk_budget),
+            again.add_chunked_req(continuation, again.chunk_budget(continuation)),
             continuation,
         )
         self.assertEqual(again.can_run_list, [continuation])
@@ -1749,7 +1892,10 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 for _ in range(prompt):
                     next_pass = self._next_pass(allocator)
-                    if next_pass.add_chunked_req(req, next_pass.chunk_budget) is None:
+                    if (
+                        next_pass.add_chunked_req(req, next_pass.chunk_budget(req))
+                        is None
+                    ):
                         break
                     self.assertGreater(req.extend_end, req.prefix_len)
                     held = self._write_chunk(allocator, req, held)
@@ -1787,7 +1933,7 @@ class TestPrefillAdder(CustomTestCase):
                     if req.extend_end >= prompt:
                         break
                     next_pass = self._next_pass(allocator)
-                    next_pass.add_chunked_req(req, next_pass.chunk_budget)
+                    next_pass.add_chunked_req(req, next_pass.chunk_budget(req))
                     self.assertGreater(req.extend_end, req.prefix_len)
                 self.assertLessEqual(peak, committed, chunks)
 
@@ -1807,7 +1953,7 @@ class TestPrefillAdder(CustomTestCase):
         def admitted(prompt, committed):
             probe = self._next_pass(allocator)
             if committed:
-                self.assertIs(probe.add_chunked_req(req, probe.chunk_budget), req)
+                self.assertIs(probe.add_chunked_req(req, probe.chunk_budget(req)), req)
             else:
                 probe.memory_budget.reserve(16, 0, chunk_limit=16)
             req.extend_end = None
@@ -1839,7 +1985,7 @@ class TestPrefillAdder(CustomTestCase):
         req.prefix_len = req.extend_end
         next_adder = self.create_adder(self.create_running_batch(), rem_chunk_tokens=4)
         self.mock_token_allocator.mamba_allocator.schedulable_available_size.return_value = 0
-        self.assertIsNone(next_adder.add_chunked_req(req, next_adder.chunk_budget))
+        self.assertIsNone(next_adder.add_chunked_req(req, next_adder.chunk_budget(req)))
         self.assertEqual(self._unreserved_state_slots(next_adder), 0)
 
     def test_successful_load_back_commits_the_selected_shape_once(self):
@@ -1978,7 +2124,7 @@ class TestPrefillAdder(CustomTestCase):
         )
         req = self._create_delayer_req(200)
 
-        result = adder.add_chunked_req(req, adder.chunk_budget)
+        result = adder.add_chunked_req(req, adder.chunk_budget(req))
 
         self.assertIsNone(result)  # chunk fully admitted, not truncated
         self.assertEqual(delayer.calls, [True])
