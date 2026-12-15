@@ -50,8 +50,9 @@ class SessionSlot:
     # the prompt into the tree and move the lock onto the deepest published node.
     publishes_prompt: bool = False
     tree_namespace: tuple = ()
-    # Last consumed position confirmed at turn completion, before feeding back
-    # the sampled result. Allocation alone advances both KV lengths too early.
+    # Ascend partial-page append requires a completed one-token turn.
+    # Both KV lengths can advance before the forward pass completes.
+    # Record the confirmed input length, excluding the newly sampled token.
     single_token_commit_len: Optional[int] = None
 
     def record_single_token_turn(self, req: Req, finished_len: int) -> None:
