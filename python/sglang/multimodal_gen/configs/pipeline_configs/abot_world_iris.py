@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Any
 
 import torch
 
@@ -10,6 +11,9 @@ from sglang.multimodal_gen.configs.models.dits.wanvideo import (
 from sglang.multimodal_gen.configs.models.vaes.wanvae import (
     Wan22VAEArchConfig,
     WanVAEConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
+    ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     Wan2_2_TI2V_5B_Config,
@@ -45,6 +49,16 @@ class IrisPipelineConfig(Wan2_2_TI2V_5B_Config):
     preprocess_text_funcs: tuple = (_wan_whitespace_clean,)
     vae_precision: str = "bf16"
     vae_decode_precision: str = "bf16"
+
+    def get_model_deployment_config(self) -> ModelDeploymentConfig:
+        return replace(
+            super().get_model_deployment_config(), supports_cfg_parallel=False
+        )
+
+    def validate_server_args(self, server_args: Any) -> None:
+        super().validate_server_args(server_args)
+        if server_args.tp_size != 1 or server_args.sp_degree != 1:
+            raise ValueError("Offline Iris requires --tp-size 1 and --sp-degree 1")
 
     def get_decode_scale_and_shift(self, device, dtype, vae):
         arch = self.vae_config.arch_config
