@@ -47,6 +47,14 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of running requests.",
     ] = None
+    max_running_requests_cap: A[
+        Optional[int],
+        "A lower cap on the running requests, e.g. to meet a latency SLO. Like "
+        "--max-running-requests it is global and split across the attention-DP "
+        "ranks, while memory stays sized by --max-running-requests. It can be "
+        "changed at runtime through /set_internal_state, where null lifts it. "
+        "None means no extra cap. Not supported with pipeline parallelism.",
+    ] = None
     # Recorded by the cache hook from the raw input: a value resolved for the model
     # (DeepSeek-V4's default) leaves it False.
     _max_running_requests_explicitly_set: A[
@@ -116,7 +124,6 @@ class Schedule(msgspec.Struct):
                 "fcfs",
                 "dfs-weight",
                 "lof",
-                "priority",
                 "routing-key",
                 "hrrn",
                 "shortest-prefill-first",
@@ -138,7 +145,7 @@ class Schedule(msgspec.Struct):
     ] = False
     enable_priority_scheduling: A[
         bool,
-        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof and lpm.",
+        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof, lpm, and shortest-prefill-first.",
     ] = False
     disable_priority_preemption: A[
         bool,
@@ -349,8 +356,10 @@ class Schedule(msgspec.Struct):
             "up, so they are admitted in one batch instead of one at a time. "
             "Useful when each admission is disproportionately expensive, e.g. "
             "speculative decoding with a separate draft prefill pass. An "
-            "explicit value always wins, capped by max-running-requests "
-            "(1 disables). When unset, DFlash workloads auto-enable the "
+            "explicit value always wins, but 1, or a value at or above a DP "
+            "rank's running-request limit (its share of --max-running-requests, "
+            "lowered by --max-running-requests-cap), disables it. When unset, "
+            "DFlash workloads auto-enable the "
             "formula; other workloads stay disabled. Not supported with "
             "pipeline parallelism."
         ),
