@@ -121,6 +121,11 @@ def _mhc_post_combine_norm_decode(
     )
 
 
+def supports_early_pdl_mhc_post() -> bool:
+    cuda = current_arch().cuda
+    return cuda is not None and cuda.sm_version in (100, 103)
+
+
 def mhc_post_combine_norm_decode(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -137,9 +142,8 @@ def mhc_post_combine_norm_decode(
     """Return ``(updated_residual, normed_rows, q, sf)``; ``q``/``sf`` are None
     unless ``quant``. ``moe_input`` is ``MegaMoeInput.views()``: the normed rows
     are also quantized into the MegaMoE buffer, as mega_moe_pre_dispatch would."""
-    # SM103a-tuned cluster split/PDL/32-bit-scale kernel; kept isolated so SM100/SM80 schedules stay unchanged.
     if (
-        current_arch().is_sm(10, 3)
+        supports_early_pdl_mhc_post()
         and envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST.get()
         and not is_batch_invariant_mode_enabled()
         and x.is_cuda

@@ -1,4 +1,4 @@
-"""SM103a fast mHC post-combine-norm decode kernel tests."""
+"""Early-PDL mHC post-combine-norm decode kernel tests."""
 
 import sys
 from unittest.mock import patch
@@ -6,7 +6,9 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
+    supports_early_pdl_mhc_post,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=20, stage="base-c", runner_config="2-gpu-gb300")
@@ -14,8 +16,8 @@ register_cuda_ci(est_time=20, stage="base-c", runner_config="2-gpu-gb300")
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.cuda is None
-    or not current_arch().is_sm(10, 3),
-    reason="SM103a-specific mHC post-combine-norm kernel requires SM103a",
+    or not supports_early_pdl_mhc_post(),
+    reason="Early-PDL mHC post-combine-norm requires SM100 or SM103",
 )
 
 HIDDEN = 5120
@@ -40,7 +42,7 @@ def _post_inputs(m: int, seed: int = 0):
     return x, residual, post, comb, pre, weight
 
 
-@pytest.mark.parametrize("m", [0, 16, 32, 33, 128, 152, 153, 256, 640, 641])
+@pytest.mark.parametrize("m", [0, 16, 32, 33, 128, 129, 152, 153, 256, 640, 641])
 @pytest.mark.parametrize("quant", [False, True])
 def test_post_combine_sm103_matches_fallback_across_boundaries(
     m: int, quant: bool, monkeypatch: pytest.MonkeyPatch
