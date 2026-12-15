@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from collections import defaultdict
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -256,13 +257,15 @@ class TestMooncakeAbortNotification(
         self.assertIn(ROOM, manager.transfer_infos)
         self.assertNotIn(ROOM, manager._staging_outstanding)
 
-        sender = CommonKVSender.__new__(CommonKVSender)
-        sender.kv_mgr = manager
-        sender.bootstrap_room = ROOM
-        sender.conclude_state = None
-        sender.trace_ctx = MagicMock()
-        sender.abort()
-        sender.clear()
+        sender = SimpleNamespace(
+            kv_mgr=manager,
+            bootstrap_room=ROOM,
+            conclude_state=None,
+            trace_ctx=MagicMock(),
+        )
+        sender._retire_sends = partial(CommonKVSender._retire_sends, sender)
+        CommonKVSender.abort(sender)
+        CommonKVSender.clear(sender)
         self.assertNotIn(ROOM, manager.request_status)
         self.assertNotIn(ROOM, manager.transfer_infos)
         self.assertTrue(manager.is_shutdown_quiescent())

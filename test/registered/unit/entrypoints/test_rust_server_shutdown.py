@@ -8,7 +8,9 @@ import ctypes
 import os
 import signal
 import socket
+import threading
 import time
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -377,10 +379,12 @@ def test_rpc_drain_kills_a_wedged_scheduler_and_reports_failure(monkeypatch):
 def test_scheduler_configures_only_owning_pd_kv_manager(mode, enabled, pd_fake_server):
     from unittest.mock import Mock
 
+    from sglang.srt.disaggregation.mode import current_disaggregation_mode
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.runtime_context import get_context
 
-    scheduler = Scheduler.__new__(Scheduler)
+    scheduler = SimpleNamespace()
+    scheduler._pd_drain_kv_manager = partial(Scheduler._pd_drain_kv_manager, scheduler)
     prefill = Mock()
     decode = Mock()
     scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=prefill)
@@ -391,7 +395,8 @@ def test_scheduler_configures_only_owning_pd_kv_manager(mode, enabled, pd_fake_s
         scheduler_idle=(lambda: True) if enabled else None
     )
     with get_context().override_server_args(disaggregation_mode=mode):
-        scheduler._configure_pd_shutdown_drain()
+        scheduler.disaggregation_mode = current_disaggregation_mode()
+        Scheduler._configure_pd_shutdown_drain(scheduler)
     assert prefill.enable_shutdown_drain.call_count == int(
         enabled and mode == "prefill"
     )
@@ -473,6 +478,7 @@ def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists(prefill
     ``is_fully_idle`` skips them, and also waits on bootstrap/sending/receiving."""
     from unittest.mock import MagicMock
 
+    from sglang.srt.disaggregation.mode import current_disaggregation_mode
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.scheduler_components.pause_state import PauseState
     from sglang.srt.managers.scheduler_components.request_list import (
@@ -482,8 +488,14 @@ def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists(prefill
     )
 
     def _idle_scheduler(lists):
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.is_fully_idle = Scheduler.is_fully_idle.__get__(scheduler)
+        scheduler = SimpleNamespace(disaggregation_mode=current_disaggregation_mode())
+        for name in (
+            "is_fully_idle",
+            "_pending_results",
+            "_pd_drain_kv_manager",
+            "_pd_drain_scheduler_idle",
+        ):
+            setattr(scheduler, name, partial(getattr(Scheduler, name), scheduler))
         scheduler.running_batch = MagicMock(is_empty=MagicMock(return_value=True))
         scheduler.last_batch = None
         scheduler.enable_overlap = False
@@ -607,7 +619,20 @@ def test_pd_shutdown_waits_for_worker_cleanup_and_remembers_unproven_writes():
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.disaggregation.common.conn import CommonKVManager
 
-    manager = CommonKVManager.__new__(CommonKVManager)
+    manager = SimpleNamespace(
+        _shutdown_quiescence_lost=CommonKVManager._shutdown_quiescence_lost,
+        _status_lock=threading.Lock(),
+        _send_records=None,
+    )
+    for name in (
+        "is_shutdown_quiescent",
+        "mark_shutdown_unquiescent",
+        "poison_deferred_ack_room",
+        "update_status",
+        "_pop_staging_outstanding",
+        "_forget_sends",
+    ):
+        setattr(manager, name, partial(getattr(CommonKVManager, name), manager))
     manager.enable_deferred_decode_kv_release = True
     manager._staging_outstanding = {}
     manager._deferred_ack_poisoned_rooms = set()
