@@ -141,6 +141,14 @@ from sglang.srt.arg_groups.choices import (  # noqa: F401
     add_radix_supported_deterministic_attention_backend_choices,
     add_rl_on_policy_target_choices,
 )
+
+# isort: split
+from sglang.srt.arg_groups.choices import (
+    ONLINE_QUANTIZATION_CHOICES as ONLINE_QUANTIZATION_CHOICES,
+)
+from sglang.srt.arg_groups.choices import (
+    add_online_quantization_method_choices as add_online_quantization_method_choices,
+)
 from sglang.srt.arg_groups.fields import collect_input_fields
 from sglang.srt.arg_groups.fields.device import (
     Device,
@@ -408,6 +416,18 @@ class ServerArgs:
         add_cli_args_from_dataclass(parser, ServerArgs)
 
         # --- Fields with dynamic choices (computed at add_cli_args time) ---
+        parser.add_argument(
+            "--speculative-draft-model-online-quantization",
+            type=str,
+            choices=[*ONLINE_QUANTIZATION_CHOICES, "unquant"],
+            default=_declared_default("speculative_draft_model_online_quantization"),
+            help=(
+                "The runtime (online) weight quantization method for the "
+                "speculative draft model. Defaults to the target model's "
+                "--online-quantization if unset. Pass 'unquant' to disable "
+                "inheriting runtime quantization for the draft model."
+            ),
+        )
         sampling_backend_choices = set(SAMPLING_BACKEND_CHOICES)
         if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
             sampling_backend_choices.add("token_oracle")

@@ -8,14 +8,18 @@ import logging
 import re
 import threading
 from contextlib import ExitStack, contextmanager
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.modelopt_utils import canonicalize_modelopt_quant_algo
 from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.parameter import ModelWeightParameter
-from sglang.srt.layers.quantization.base_config import LinearMethodBase
+from sglang.srt.layers.quantization.base_config import (
+    LinearMethodBase,
+    QuantizationModeCapabilities,
+)
 from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
 from sglang.srt.layers.quantization.fp8_utils import (
     block_quant_dequant,
@@ -36,6 +40,9 @@ from sglang.srt.layers.quantization.utils import (
 )
 from sglang.srt.layers.utils.common import copy_or_rebind_param
 from sglang.srt.utils.common import temp_set_env
+
+if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
 
 logger = logging.getLogger(__name__)
 _nvfp4_weight_quantization_lock = threading.Lock()
@@ -167,6 +174,16 @@ class NvFp4OnlineConfig(ModelOptQuantConfig):
         return 100
 
     @classmethod
+    def get_mode_capabilities(
+        cls, method: Optional[str] = None
+    ) -> QuantizationModeCapabilities:
+        return QuantizationModeCapabilities(
+            supports_offline=False,
+            supports_online=True,
+            requantization_sources=frozenset({"fp8", "modelopt_fp8"}),
+        )
+
+    @classmethod
     def get_config_filenames(cls) -> List[str]:
         return []
 
@@ -190,6 +207,44 @@ class NvFp4OnlineConfig(ModelOptQuantConfig):
             weight_block_size=config.get("weight_block_size"),
             use_mxfp8=use_mxfp8,
         )
+
+    @classmethod
+    def from_online_config(
+        cls,
+        method: str,
+        *,
+        model_config: Optional[ModelConfig] = None,
+        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
+        source_quant_config: Optional[Dict[str, Any]] = None,
+    ) -> NvFp4OnlineConfig:
+        if method not in ("nvfp4", "nvfp4_online"):
+            raise ValueError(
+                f"{cls.__name__} does not support online quantization method {method!r}."
+            )
+        if source_quant_config is not None:
+            config = dict(source_quant_config)
+            quant_method = str(config.get("quant_method", "")).lower()
+            if quant_method in ("", "modelopt"):
+                canonical = canonicalize_modelopt_quant_algo(config.get("quant_algo"))
+                if canonical is not None:
+                    config["quant_method"] = canonical
+                    quant_method = canonical
+            is_embedded_draft_source = bool(
+                getattr(model_config, "is_draft_model", False)
+                and quant_method in ("modelopt_fp4", "modelopt_mixed")
+            )
+            if is_embedded_draft_source:
+                return cls(packed_modules_mapping=packed_modules_mapping)
+            if not cls.get_mode_capabilities(method).supports_requantization_from(
+                quant_method
+            ):
+                raise NotImplementedError(
+                    f"Online {method} requantization from {quant_method!r} is not supported."
+                )
+            if packed_modules_mapping is not None:
+                config["packed_modules_mapping"] = packed_modules_mapping
+            return cls.from_config(config)
+        return cls(packed_modules_mapping=packed_modules_mapping)
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         from sglang.srt.layers.linear import LinearBase
@@ -383,6 +438,16 @@ class _ModelOptFp4OnlineConfig(NvFp4OnlineConfig):
     _use_per_token_activation = False
 
     @classmethod
+    def get_mode_capabilities(
+        cls, method: Optional[str] = None
+    ) -> QuantizationModeCapabilities:
+        return QuantizationModeCapabilities(
+            supports_offline=False,
+            supports_online=True,
+            requantization_sources=frozenset({"fp8"}),
+        )
+
+    @classmethod
     def get_name(cls) -> str:
         return "modelopt_fp4"
 
@@ -393,6 +458,31 @@ class _ModelOptFp4OnlineConfig(NvFp4OnlineConfig):
     @classmethod
     def get_min_capability(cls) -> int:
         return ModelOptFp4Config.get_min_capability()
+
+    @classmethod
+    def from_online_config(
+        cls,
+        method: str,
+        *,
+        model_config: Optional[ModelConfig] = None,
+        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
+        source_quant_config: Optional[Dict[str, Any]] = None,
+    ) -> _ModelOptFp4OnlineConfig:
+        if method != "modelopt_fp4":
+            raise ValueError(
+                f"{cls.__name__} does not support online quantization method {method!r}."
+            )
+        if source_quant_config is not None:
+            quant_method = str(source_quant_config.get("quant_method", "")).lower()
+            if quant_method != "fp8":
+                raise NotImplementedError(
+                    f"Online modelopt_fp4 requantization from {quant_method!r} is not supported."
+                )
+            config = dict(source_quant_config)
+            if packed_modules_mapping is not None:
+                config["packed_modules_mapping"] = packed_modules_mapping
+            return cls.from_config(config)
+        return cls(packed_modules_mapping=packed_modules_mapping)
 
 
 def make_modelopt_fp4_online_config(

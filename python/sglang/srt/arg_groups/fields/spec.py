@@ -262,6 +262,27 @@ class Spec(msgspec.Struct):
         Optional[bool],
         Arg(no_cli=True),
     ] = None
+    speculative_draft_model_online_quantization: A[
+        Optional[str],
+        Arg(
+            help=(
+                "The runtime (online) weight quantization method for the "
+                "speculative draft model. Defaults to the target model's "
+                "--online-quantization if unset. Pass 'unquant' to disable "
+                "inheriting runtime quantization for the draft model."
+            ),
+            no_cli=True,
+            resolvable=True,
+        ),
+    ] = None
+    # Internal provenance used after the public draft online quantization
+    # inherits the target value. It is a dataclass field so ServerArgs
+    # round-trips preserve whether the user explicitly set the draft option;
+    # it has no CLI surface.
+    _speculative_draft_online_quantization_explicitly_set: A[
+        Optional[bool],
+        Arg(no_cli=True),
+    ] = None
     enable_multi_layer_eagle: A[
         bool,
         Arg(

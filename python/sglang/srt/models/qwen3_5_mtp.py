@@ -70,7 +70,11 @@ def _mtp_quant_config(quant_config):
         and quant_config.is_checkpoint_nvfp4_serialized
     ):
         return None
-    if is_npu() and get_spec().speculative_draft_model_quantization is None:
+    if (
+        is_npu()
+        and get_spec().speculative_draft_model_quantization is None
+        and get_spec().speculative_draft_model_online_quantization is None
+    ):
         return None
     # Some Quark-quantized Qwen3.5 MXFP4 checkpoints ship the MTP module
     # entirely in bf16, listing every `mtp.*` layer under the quantization

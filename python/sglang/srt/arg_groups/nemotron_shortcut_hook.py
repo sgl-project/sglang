@@ -23,18 +23,26 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     defaults = {}
     quantization = cfg.quantization
-    if quantization is None and not cfg._quantization_explicitly_unset:
+    online_quantization = getattr(cfg, "online_quantization", None)
+    if (
+        quantization is None
+        and online_quantization is None
+        and not cfg._quantization_explicitly_unset
+    ):
         # The CuTe-DSL MoE check runs before the checkpoint's quantization is
         # detected, so resolve it here.
         quantization = model_config.quantization
         if quantization is not None:
             defaults["quantization"] = quantization
+    effective_quantization = online_quantization or quantization
     moe_runner_backend = cfg.moe_runner_backend
     if moe_runner_backend == "auto":
         # The experts' soft-clamped squared ReLU runs on CuTe-DSL (quantized) or
         # Triton (BF16); auto would pick flashinfer_trtllm, which lacks it.
         moe_runner_backend = (
-            "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
+            "flashinfer_cutedsl"
+            if effective_quantization in _CUTEDSL_QUANTIZATIONS
+            else "triton"
         )
         defaults["moe_runner_backend"] = moe_runner_backend
     if cfg.speculative_algorithm is not None:
@@ -42,7 +50,7 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
     if defaults:
         declare_resolution(server_args, "nemotron_shortcut_launch_defaults", **defaults)
         logger.info("Nemotron Shortcut launch defaults: %s", defaults)
-    _default_per_token_activation(moe_runner_backend, quantization)
+    _default_per_token_activation(moe_runner_backend, effective_quantization)
 
 
 def _mtp_defaults(cfg: Any, text_config: Any) -> dict:

@@ -1,6 +1,7 @@
 """Shared config choices, re-exported by server_args for plugin compatibility."""
 
 import argparse
+from types import MappingProxyType
 from typing import Any, Callable, Optional
 
 from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS
@@ -32,8 +33,10 @@ LOAD_FORMAT_CHOICES = [
     "runai_streamer",
 ]
 
-# TODO: this list should likely contain only methods that support online quantization, or that support using custom quantization classes compatible with a given `quant_method` in config.json.
-# Some of the choices here do NOT support online quantization.
+# Offline checkpoint formats for `--quantization`, plus dual-mode formats and
+# the closed transitional runtime-only compatibility entries below. New
+# runtime-only quantization methods must be registered in
+# `ONLINE_QUANTIZATION_CHOICES` only.
 QUANTIZATION_CHOICES = [
     "awq",
     "fp8",  # MOE + linear online quantization.
@@ -70,6 +73,95 @@ QUANTIZATION_CHOICES = [
     "unquant",
     "humming",
 ]
+
+_DUAL_MODE_QUANTIZATION_METHODS = (
+    "fp8",
+    "mxfp8",
+    "mxfp4",
+    "bitsandbytes",
+    "mlx_q4",
+    "mlx_q8",
+)
+DUAL_MODE_QUANTIZATION_METHODS = frozenset(_DUAL_MODE_QUANTIZATION_METHODS)
+
+ONLINE_QUANTIZATION_CHOICES = [
+    # Dual-mode formats (valid for both --quantization and --online-quantization)
+    *_DUAL_MODE_QUANTIZATION_METHODS,
+    # Pure runtime quantization targets
+    "nvfp4",
+    "nvfp4_online",  # Deprecated alias for "nvfp4"
+    "mxfp_w4a8",
+    "quark_mxfp4",
+]
+
+ONLINE_QUANTIZATION_ALIASES = {
+    "nvfp4_online": "nvfp4",
+}
+
+# Closed transitional compatibility map for legacy `--quantization <online>`
+# callers. Do not add new runtime-only quantization methods here; register new
+# runtime-only methods in `ONLINE_QUANTIZATION_CHOICES` only.
+DEPRECATED_QUANTIZATION_TO_ONLINE = MappingProxyType(
+    {
+        "nvfp4_online": "nvfp4",
+        "mxfp_w4a8": "mxfp_w4a8",
+        "quark_mxfp4": "quark_mxfp4",
+    }
+)
+
+DEPRECATED_QUANTIZATION_ONLINE_TARGETS = MappingProxyType(
+    {
+        **DEPRECATED_QUANTIZATION_TO_ONLINE,
+        "modelopt_fp4": "nvfp4",
+    }
+)
+
+
+def quantization_flags(is_draft_model: bool = False) -> tuple[str, str]:
+    """Return `(quantization_flag, online_quantization_flag)` for target or draft."""
+    if is_draft_model:
+        return (
+            "--speculative-draft-model-quantization",
+            "--speculative-draft-model-online-quantization",
+        )
+    return ("--quantization", "--online-quantization")
+
+
+def warn_deprecated_quantization_for_online(
+    method: str, *, is_draft_model: bool = False
+) -> str:
+    """Warn once when `--quantization <method>` triggers runtime quantization."""
+    from sglang.srt.utils.log_utils import print_warning_once
+
+    lowered = method.lower()
+    target = DEPRECATED_QUANTIZATION_ONLINE_TARGETS.get(lowered, lowered)
+    quant_flag, online_flag = quantization_flags(is_draft_model)
+    print_warning_once(
+        f"`{quant_flag} {lowered}` is deprecated for runtime weight "
+        "quantization and will be removed in a future release. Use "
+        f"`{online_flag} {target}` instead."
+    )
+    return target
+
+
+def normalize_online_quantization(
+    method: Optional[str], *, is_draft_model: bool = False
+) -> Optional[str]:
+    """Normalize an --online-quantization value and warn once on deprecated aliases."""
+    if method is None:
+        return None
+    lowered = method.lower()
+    canonical = ONLINE_QUANTIZATION_ALIASES.get(lowered, lowered)
+    if canonical != lowered:
+        from sglang.srt.utils.log_utils import print_warning_once
+
+        _, online_flag = quantization_flags(is_draft_model)
+        print_warning_once(
+            f"`{online_flag} {method}` is deprecated and will be removed "
+            f"in a future release. Use `{online_flag} {canonical}` instead."
+        )
+    return canonical
+
 
 BUILT_IN_KV_CACHE_DTYPES = (
     "auto",
@@ -308,6 +400,7 @@ add_load_format_choices = LOAD_FORMAT_CHOICES.extend
 # choice let users create contradictory combos (see _handle_load_format).
 
 add_quantization_method_choices = QUANTIZATION_CHOICES.extend
+add_online_quantization_method_choices = ONLINE_QUANTIZATION_CHOICES.extend
 
 # Use register_kv_cache_dtype, which also records the value's storage dtype.
 add_kv_cache_dtype_choices = KV_CACHE_DTYPE_CHOICES.extend

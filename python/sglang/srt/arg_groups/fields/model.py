@@ -23,6 +23,7 @@ from sglang.srt.arg_groups.arg_utils import (
 from sglang.srt.arg_groups.choices import (
     KV_CACHE_DTYPE_CHOICES,
     LOAD_FORMAT_CHOICES,
+    ONLINE_QUANTIZATION_CHOICES,
     QUANTIZATION_CHOICES,
 )
 from sglang.srt.utils.common import human_readable_int
@@ -259,6 +260,21 @@ class Model(msgspec.Struct):
         Arg(
             help="The quantization method.",
             choices=QUANTIZATION_CHOICES,
+            resolvable=True,
+        ),
+    ] = None
+    online_quantization: A[
+        Optional[str],
+        Arg(
+            help=(
+                "The runtime (online) weight quantization method applied at model "
+                "load time. Supports dual-mode formats (fp8, mxfp8, mxfp4, "
+                "bitsandbytes, mlx_q4, mlx_q8) and runtime-only targets (nvfp4, "
+                "mxfp_w4a8, quark_mxfp4). Rejects pre-quantized checkpoints and "
+                "--quantization unless an explicit online requantization pair is "
+                "supported."
+            ),
+            choices=ONLINE_QUANTIZATION_CHOICES,
             resolvable=True,
         ),
     ] = None

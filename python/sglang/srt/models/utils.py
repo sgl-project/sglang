@@ -32,7 +32,11 @@ def keeps_no_quant_config(hf_config, quant_config) -> None:
 def npu_draft_quant_config(hf_config, quant_config):
     """``own_quant_config`` of a draft that runs unquantized on NPU unless a
     draft quantization is named."""
-    if is_npu() and get_spec().speculative_draft_model_quantization is None:
+    if (
+        is_npu()
+        and get_spec().speculative_draft_model_quantization is None
+        and get_spec().speculative_draft_model_online_quantization is None
+    ):
         return None
     return quant_config
 

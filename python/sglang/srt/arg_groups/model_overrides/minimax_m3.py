@@ -90,6 +90,7 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             if (
                 not get_platform().is_blackwell
                 and cfg.speculative_draft_model_quantization is None
+                and cfg.speculative_draft_model_online_quantization is None
             ):
                 overrides["speculative_draft_model_quantization"] = "minimax_m3_nvfp4"
             # DFLASH resolves its backend against the draft's attention layout.
