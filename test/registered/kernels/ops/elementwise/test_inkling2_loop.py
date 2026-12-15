@@ -38,6 +38,11 @@ def test_message_controllers_match_unfused_chain(tokens, layout):
     _check(tokens, layout, RANK)
 
 
+@pytest.mark.parametrize("tokens", [16, 17, 4096, 4097])
+def test_message_controllers_tile_count_boundaries(tokens):
+    _check(tokens, "views", RANK)
+
+
 @pytest.mark.parametrize("tokens", [1, 300, 1500])
 @pytest.mark.parametrize("rank", [8, 48])
 def test_message_controllers_any_rank(tokens, rank):
