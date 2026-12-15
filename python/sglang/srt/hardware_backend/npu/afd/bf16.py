@@ -9,6 +9,8 @@ import torch.nn.functional as F
 import torch_npu
 from safetensors import safe_open
 
+from .experts import pack_projection
+
 
 class BF16ExpertBank:
     def __init__(self, path, cfg, shape, shard, progress=None):
@@ -36,10 +38,6 @@ class BF16ExpertBank:
                     raise ValueError(f"Expected BF16 {key} with shape {(rows, cols)}")
                 return w
 
-            def pack(weights):
-                w = torch.stack(weights).npu().transpose(1, 2).contiguous()
-                return torch_npu.npu_format_cast(w, 29)
-
             for i in range(shape.layers):
                 layer = f"model.layers.{i + shape.dense}.mlp"
                 gate = load(f"{layer}.gate.weight", shape.experts, shape.hidden)
@@ -48,11 +46,17 @@ class BF16ExpertBank:
                     prefix = f"{layer}.experts.{e}."
                     w1 = load(prefix + "gate_proj.weight", shape.width, shape.hidden)
                     w3 = load(prefix + "up_proj.weight", shape.width, shape.hidden)
-                    up.append(torch.cat((w1, w3)))
+                    up.append((w1, w3))
                     down.append(
                         load(prefix + "down_proj.weight", shape.hidden, shape.width)
                     )
-                self.layers.append((gate.npu(), pack(up), pack(down)))
+                self.layers.append(
+                    (
+                        gate.npu(),
+                        pack_projection(up, down=False),
+                        pack_projection(down, down=True),
+                    )
+                )
                 torch.npu.synchronize()
                 if progress is not None:
                     progress((i + 1) * n, shape.layers * n)

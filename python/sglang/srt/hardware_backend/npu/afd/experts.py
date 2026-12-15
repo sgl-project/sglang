@@ -25,16 +25,24 @@ def checkpoint_shape(path, cfg):
     return shape
 
 
+def pack_projection(weights, *, down):
+    # Each gate/up pair is contiguous in the final [E, 2D, H] stack.
+    # Stack both views directly to avoid an extra host copy per expert.
+    if down:
+        w = torch.stack(weights)
+    else:
+        flat = [w for pair in weights for w in pair]
+        w = torch.stack(flat).view(len(weights), -1, flat[0].shape[-1])
+    # Materialize the GMM layout [E, K, N] on the device.
+    return torch_npu.npu_format_cast(w.npu().transpose(1, 2).contiguous(), 29)
+
+
 class Projection:
     def __init__(self):
         self.weights, self.scales, self.bias = [], [], []
 
     def append(self, weights, scales, compensation=None, *, down=False):
-        # The GMM ABI is expert-major [E, K, N], packed to FRACTAL_NZ.
-        # Transpose on the device instead of traversing each large expert
-        # projection with a strided copy on the host at startup.
-        w = torch.stack(weights).npu().transpose(1, 2).contiguous()
-        w = torch_npu.npu_format_cast(w, 29)
+        w = pack_projection(weights, down=down)
         if compensation is not None:
             # ModelSlim packs two adjacent outputs into each byte. The A3
             # layered ABI expects eight outputs per int32 and the FP32 scale
@@ -189,7 +197,7 @@ class ExpertBank:
                     down, ds, db = linear(
                         root + ".w2.weight", shape.hidden, shape.width
                     )
-                    w13.append(torch.cat((gate, up)))
+                    w13.append((gate, up))
                     s13.append(torch.cat((gs, us)))
                     w2.append(down)
                     s2.append(ds)
