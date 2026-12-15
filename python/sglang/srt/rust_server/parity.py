@@ -94,7 +94,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "chunked_prefill_size": "Only read by /v1/score's score_extraction_token path, which the Rust frontend refuses.",
     # Settings of features Rust-server mode refuses.
     "SGLANG_WAIT_WEIGHTS_READY_TIMEOUT": "Only with --checkpoint-engine-wait-weights-before-ready, which is refused.",
-    "max_loaded_loras": "LoRA (--enable-lora, --lora-paths) is refused.",
+    "max_host_loras": "LoRA (--enable-lora, --lora-paths) is refused.",
     "tokenizer_metrics_custom_labels_header": "Only with --tokenizer-metrics-allowed-custom-labels, which is refused.",
     "otlp_service_name": "Only with --enable-trace, which is refused.",
     "otlp_traces_endpoint": "Only with --enable-trace, which is refused.",

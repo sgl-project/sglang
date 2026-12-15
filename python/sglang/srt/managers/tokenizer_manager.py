@@ -5750,12 +5750,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             unique_lora_paths = set(obj.lora_path)
 
         if (
-            get_lora().max_loaded_loras is not None
-            and len(unique_lora_paths) > get_lora().max_loaded_loras
+            get_lora().max_host_loras is not None
+            and len(unique_lora_paths) > get_lora().max_host_loras
         ):
             raise ValueError(
                 f"Received request with {len(unique_lora_paths)} unique loras requested "
-                f"but max loaded loras is {get_lora().max_loaded_loras}"
+                f"but --max-host-loras is {get_lora().max_host_loras}"
             )
 
         # Reload all existing LoRA adapters that have been dynamically unloaded
