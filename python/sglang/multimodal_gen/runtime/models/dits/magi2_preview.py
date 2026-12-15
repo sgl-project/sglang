@@ -283,8 +283,26 @@ class Magi2MoEMLP(nn.Module):
     def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
         h = self.pre_norm(x, modality_ids)
 
-        routed = self.merge_linear(self.moe_mlp(self.split_linear(h)))
+        if self.moe_mlp.pipelined:
+            # The shared experts need only this rank's rows,
+            # so they run under the head exchange that feeds the routed experts.
+            owned, landing = self.moe_mlp.dispatch(self.split_linear(h))
+            agnostic, per_modality = self._shared_experts(
+                h=h, modality_ids=modality_ids
+            )
+            routed = self.merge_linear(
+                self.moe_mlp.collect(owned=owned, landing=landing)
+            )
+        else:
+            routed = self.merge_linear(self.moe_mlp(self.split_linear(h)))
+            agnostic, per_modality = self._shared_experts(
+                h=h, modality_ids=modality_ids
+            )
+        return routed + agnostic + per_modality
 
+    def _shared_experts(
+        self, *, h: torch.Tensor, modality_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         agnostic = self.shared_expert_fc2(
             swiglu7_interleaved(self.shared_expert_fc1(h))
         )
@@ -294,7 +312,7 @@ class Magi2MoEMLP(nn.Module):
             ),
             modality_ids,
         )
-        return routed + agnostic + per_modality
+        return agnostic, per_modality
 
 
 class Magi2PreviewAttention(nn.Module):

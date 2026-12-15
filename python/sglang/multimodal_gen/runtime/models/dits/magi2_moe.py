@@ -7,6 +7,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
 
 # gate * sigmoid(alpha * gate) * (up + 1), gate clamped above and up both ways;
@@ -168,8 +169,7 @@ class Magi2MultiHeadExperts(nn.Module):
                 f"num_experts_per_head ({num_experts_per_head}) exceeds the "
                 f"{MAX_KERNEL_EXPERTS}-expert kernel limit even for one head"
             )
-        # Balanced, not greedily filled: a trailing chunk of one head returns
-        # wrong values.
+        # Balanced, not greedily filled: 4 heads at a 3-head limit run as 2 + 2.
         max_heads = MAX_KERNEL_EXPERTS // num_experts_per_head
         num_calls = -(-num_heads // max_heads)
         self.heads_per_call = -(-num_heads // num_calls)
@@ -197,8 +197,10 @@ class Magi2MultiHeadExperts(nn.Module):
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
         topk_output = StandardTopKOutput(
-            topk_weights=topk_weights.float(),
-            topk_ids=topk_ids.to(torch.int32),
+            # The kernel indexes both flat,
+            # and a one-head slice of the token-major rows reshapes to a strided view.
+            topk_weights=topk_weights.float().contiguous(),
+            topk_ids=topk_ids.to(torch.int32).contiguous(),
             router_logits=torch.empty(0, device=tokens.device),
         )
         runner_config = MoeRunnerConfig(
@@ -248,27 +250,20 @@ class Magi2MultiHeadExperts(nn.Module):
                 self.num_local_experts,
             )
 
-        # Rows are token-major, so a head slice is dim 1 of the unflattened view;
-        # expert rows are head-major, so the same slice is a row range.
         num_tokens = tokens.shape[0] // self.num_heads
         tokens_3d = tokens.view(num_tokens, self.num_heads, self.head_dim)
         ids_3d = topk_ids.view(num_tokens, self.num_heads, -1)
         weights_3d = topk_weights.view(num_tokens, self.num_heads, -1)
         out = torch.empty_like(tokens_3d)
-
-        per_head = self.num_experts_per_head
         for start in range(0, self.num_heads, self.heads_per_call):
             stop = min(start + self.heads_per_call, self.num_heads)
-            chunk = self._run_heads(
-                tokens_3d[:, start:stop].reshape(-1, self.head_dim),
-                # Ids carry the head offset, so rebase them onto the weight slice.
-                ids_3d[:, start:stop].reshape(-1, ids_3d.shape[-1]) - start * per_head,
-                weights_3d[:, start:stop].reshape(-1, weights_3d.shape[-1]),
-                self.w13_weight[start * per_head : stop * per_head],
-                self.w2[start * per_head : stop * per_head],
-                (stop - start) * per_head,
+            out[:, start:stop] = self.run_heads(
+                tokens_3d=tokens_3d,
+                ids_3d=ids_3d,
+                weights_3d=weights_3d,
+                start=start,
+                stop=stop,
             )
-            out[:, start:stop] = chunk.view(num_tokens, stop - start, self.head_dim)
         return out.reshape(-1, self.head_dim)
 
     def forward_ranked(self, tokens, topk_ids, topk_weights, ranks, counts):
@@ -288,6 +283,48 @@ class Magi2MultiHeadExperts(nn.Module):
             SWIGLU7_ALPHA,
             SWIGLU7_LIMIT,
         ).type_as(tokens)
+
+    def run_heads(
+        self,
+        *,
+        tokens_3d: torch.Tensor,
+        ids_3d: torch.Tensor,
+        weights_3d: torch.Tensor,
+        start: int,
+        stop: int,
+    ) -> torch.Tensor:
+        """Heads ``[start, stop)`` of token-major ``[num_tokens, num_heads, *]`` inputs, inside one kernel call's chunk."""
+        from sglang.srt.layers.moe.moe_runner.triton_utils import (
+            override_config_lookup,
+        )
+
+        chunk_start = start - start % self.heads_per_call
+        chunk_stop = min(chunk_start + self.heads_per_call, self.num_heads)
+        if stop > chunk_stop:
+            raise ValueError(
+                f"heads [{start}, {stop}) straddle the kernel call that ends at "
+                f"head {chunk_stop}"
+            )
+        per_head = self.num_experts_per_head
+        top_k = ids_3d.shape[-1]
+        # Experts and row count of the whole chunk, even for part of its heads:
+        # a different tile configuration would sum the GEMMs in another order.
+        with override_config_lookup(
+            num_tokens=tokens_3d.shape[0] * (chunk_stop - chunk_start), top_k=top_k
+        ):
+            out = self._run_heads(
+                # Rows are token-major, so a head slice is dim 1;
+                # expert rows are head-major, so the same slice is a row range.
+                tokens=tokens_3d[:, start:stop].reshape(-1, self.head_dim),
+                # Ids carry the head offset, so rebase them onto the weight slice.
+                topk_ids=ids_3d[:, start:stop].reshape(-1, top_k)
+                - chunk_start * per_head,
+                topk_weights=weights_3d[:, start:stop].reshape(-1, top_k),
+                w13=self.w13_weight[chunk_start * per_head : chunk_stop * per_head],
+                w2=self.w2[chunk_start * per_head : chunk_stop * per_head],
+                num_experts=(chunk_stop - chunk_start) * per_head,
+            )
+        return out.view(tokens_3d.shape[0], stop - start, self.head_dim)
 
 
 class Magi2MultiHeadMoE(nn.Module):
@@ -327,6 +364,7 @@ class Magi2MultiHeadMoE(nn.Module):
         self.hidden_size = hidden_size
         self.head_dim = hidden_size // num_heads
         self.local_num_heads = num_heads // self.ep_size
+        self.pipelined = self.ep_size > 1 and envs.SGLANG_DIFFUSION_MAGI2_MOE_PIPELINE
 
         self.router = Magi2MultiHeadRouter(
             num_heads=self.local_num_heads,
@@ -345,16 +383,8 @@ class Magi2MultiHeadMoE(nn.Module):
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        num_tokens = hidden_states.shape[0]
-
-        owned = self._gather_owned_heads(hidden_states)
-        flat = owned.reshape(-1, self.head_dim)
-        out = self._ranked_moe(owned, flat)
-        if out is None:
-            topk_ids, topk_weights = self.router(owned)
-            out = self.experts(flat, topk_ids, topk_weights)
-        out = out.view(owned.shape[0], self.local_num_heads, self.head_dim)
-        return self._scatter_owned_heads(out, num_tokens=num_tokens)
+        owned, landing = self.dispatch(hidden_states)
+        return self.collect(owned=owned, landing=landing)
 
     # Opaque to dynamo, like the experts: the router histogram is an atomic side
     # output consumed by the expert sort.
@@ -378,11 +408,14 @@ class Magi2MultiHeadMoE(nn.Module):
             return None
         return self.experts.forward_ranked(flat, *routed)
 
-    def _gather_owned_heads(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Trade the sequence shard for a head shard, giving ``[num_tokens * ep_size, local_num_heads, head_dim]``."""
+    def dispatch(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, dist.Work | None]:
+        """Trade the sequence shard for a head shard, giving ``[num_tokens * ep_size, local_num_heads, head_dim]``;
+        pipelined, it is still in flight on return and ``collect`` takes its handle."""
         heads = hidden_states.view(-1, self.num_heads, self.head_dim)
         if self.ep_size == 1:
-            return heads
+            return heads, None
 
         num_tokens = heads.shape[0]
         # Rank must lead: all_to_all_single splits on the leading axis.
@@ -392,11 +425,81 @@ class Magi2MultiHeadMoE(nn.Module):
             .contiguous()
         )
         recv = torch.empty_like(send)
-        dist.all_to_all_single(recv, send, group=self.ep_group)
+        # Routing runs on the owning rank, so no routing result feeds this exchange,
+        # and the caller's own work can run under it.
+        landing = dist.all_to_all_single(
+            recv, send, group=self.ep_group, async_op=self.pipelined
+        )
         # recv[s] holds rank s's tokens for the heads this rank owns.
-        return recv.reshape(
+        owned = recv.view(
             self.ep_size * num_tokens, self.local_num_heads, self.head_dim
         )
+        return owned, landing
+
+    def collect(self, owned: torch.Tensor, landing: dist.Work | None) -> torch.Tensor:
+        """Route and run the heads ``dispatch`` gathered, and return every token's heads to its rank."""
+        if landing is not None:
+            self._wait(landing)
+        flat = owned.reshape(-1, self.head_dim)
+        out = self._ranked_moe(owned, flat)
+        if out is None:
+            topk_ids, topk_weights = self.router(owned)
+            # The fused call runs every head at once,
+            # so only the unfused experts can return one head while the next one runs.
+            if self.pipelined:
+                return self._run_and_scatter_pipelined(
+                    owned=owned, topk_ids=topk_ids, topk_weights=topk_weights
+                )
+            out = self.experts(flat, topk_ids, topk_weights)
+        out = out.view(owned.shape[0], self.local_num_heads, self.head_dim)
+        return self._scatter_owned_heads(out, num_tokens=owned.shape[0] // self.ep_size)
+
+    @staticmethod
+    @torch._dynamo.disable()
+    def _wait(exchange: dist.Work) -> None:
+        exchange.wait()
+
+    @torch._dynamo.disable()
+    def _run_and_scatter_pipelined(
+        self,
+        *,
+        owned: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """One return exchange per head, each travelling under the next head's GEMMs."""
+        total = owned.shape[0]
+        num_tokens = total // self.ep_size
+        ids_3d = topk_ids.view(total, self.local_num_heads, -1)
+        weights_3d = topk_weights.view(total, self.local_num_heads, -1)
+        # [head, owning rank, token, head_dim]
+        returned = torch.empty(
+            (self.local_num_heads, self.ep_size, num_tokens, self.head_dim),
+            dtype=owned.dtype,
+            device=owned.device,
+        )
+        exchanges = []
+        for head in range(self.local_num_heads):
+            out = self.experts.run_heads(
+                tokens_3d=owned,
+                ids_3d=ids_3d,
+                weights_3d=weights_3d,
+                start=head,
+                stop=head + 1,
+            )
+            exchanges.append(
+                dist.all_to_all_single(
+                    returned[head],
+                    out.view(self.ep_size, num_tokens, self.head_dim),
+                    group=self.ep_group,
+                    async_op=True,
+                )
+            )
+        for exchange in exchanges:
+            exchange.wait()
+        # Ranks own heads in ascending order,
+        # so [token, rank, head] flattens to head order 0..H-1.
+        return returned.permute(2, 1, 0, 3).reshape(num_tokens, self.hidden_size)
 
     def _scatter_owned_heads(
         self, out: torch.Tensor, *, num_tokens: int
