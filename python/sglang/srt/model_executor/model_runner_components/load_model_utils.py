@@ -482,25 +482,47 @@ def load_model_with_memory_saver(
     )
 
 
+def _resolve_unbalanced_model_loading_timeout_s(
+    dist_timeout: int | None = None,
+) -> int:
+    from sglang.srt.environ import envs
+
+    timeout_s = envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.get()
+    if timeout_s is not None:
+        return timeout_s
+
+    timeout_s = UNBALANCED_MODEL_LOADING_TIMEOUT_S
+    if dist_timeout is not None and dist_timeout > timeout_s:
+        timeout_s = dist_timeout
+    return timeout_s
+
+
 def dist_barrier_after_load(
     *,
     elastic_ep_backend: str | None,
     tp_rank: int,
     is_ep_joiner: bool = False,
 ) -> None:
+    parallel = get_parallel()
     if elastic_ep_backend == "mooncake":
         # Mooncake does not support `monitored_barrier`
         if not is_ep_joiner:
-            dist.barrier(group=get_parallel().tp_group.cpu_group)
+            dist.barrier(group=parallel.tp_group.cpu_group)
     else:
+        timeout_s = _resolve_unbalanced_model_loading_timeout_s(
+            dist_timeout=parallel.dist_timeout
+        )
         # Handle the case where some ranks do not finish loading.
         try:
             dist.monitored_barrier(
-                group=get_parallel().tp_group.cpu_group,
-                timeout=datetime.timedelta(seconds=UNBALANCED_MODEL_LOADING_TIMEOUT_S),
+                group=parallel.tp_group.cpu_group,
+                timeout=datetime.timedelta(seconds=timeout_s),
                 wait_all_ranks=True,
             )
         except RuntimeError:
             raise ValueError(
-                f"TP rank {tp_rank} could finish the model loading, but there are other ranks that didn't finish loading. It is likely due to unexpected failures (e.g., OOM) or a slow node."
+                f"TP rank {tp_rank} could finish the model loading, but there are other ranks that didn't finish loading within {timeout_s}s. "
+                "It is likely due to unexpected failures (e.g., OOM) or a slow node. "
+                "Consider increasing SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S, "
+                "or --dist-timeout if the environment variable is unset."
             ) from None
