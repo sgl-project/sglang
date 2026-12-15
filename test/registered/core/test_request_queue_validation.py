@@ -98,7 +98,12 @@ class TestMaxQueuedRequests(CustomTestCase):
                 "stream": True,
             }
             async with aiohttp.ClientSession() as session:
-                return await asyncio.gather(
+                # One request per endpoint with no other load: must be admitted.
+                admitted = [
+                    await send_one(session, "/v1/chat/completions", chat),
+                    await send_one(session, "/v1/completions", completion),
+                ]
+                burst = await asyncio.gather(
                     *[
                         send_one(session, "/v1/chat/completions", chat)
                         for _ in range(5)
@@ -108,8 +113,15 @@ class TestMaxQueuedRequests(CustomTestCase):
                         for _ in range(5)
                     ],
                 )
+                return admitted, burst
 
-        results = asyncio.run(send_all())
+        admitted, results = asyncio.run(send_all())
+        for status, body in admitted:
+            self.assertEqual(status, 200)
+            self.assertIn('"choices"', body)
+            self.assertNotIn('data: {"error"', body)
+            self.assertTrue(body.rstrip().endswith("data: [DONE]"))
+
         status_codes = [status for status, _ in results]
         self.assertLessEqual(status_codes.count(200), 2)
         for status, body in results:
