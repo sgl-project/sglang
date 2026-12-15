@@ -101,12 +101,22 @@ def test_dense_moe_token_route_reuse_graph_replay(overlap, moe_first):
                 workspace=workspace,
             )
 
+        def base():
+            if overlap is Overlap.A:
+                # A model projection can run inline on the LoRA side stream
+                # before the caller consumes its outstanding A result.
+                side = workspace.side_stream(x.device)
+                with torch.cuda.stream(side):
+                    runner.run_a(x, -a, stack=1, plan=plan)
+                torch.cuda.current_stream().wait_stream(side)
+            return x @ base_weight.T
+
         def forward():
             backend.reset_routing_cache()
             routes = moe_routes() if moe_first else None
             dense = runner.apply(
                 x,
-                lambda: x @ base_weight.T,
+                base,
                 plan,
                 a=a,
                 b=b,
@@ -146,7 +156,8 @@ def test_dense_moe_token_route_reuse_graph_replay(overlap, moe_first):
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             forward()
-            forward()
+            eager, _, again, _ = forward()
+            torch.testing.assert_close(eager, again)
         torch.cuda.current_stream().wait_stream(stream)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
