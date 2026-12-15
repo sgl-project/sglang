@@ -29,6 +29,8 @@ One row per test: what it pins, then the test.
             -> test_omni_audio_mask_and_cnn_chunk_lengths
     video   the Qwen2 decoder keeps the legacy resize
             -> test_qwen2_video_reader_keeps_legacy_resize
+            the legacy processor samples a request's videos in one job, off the event loop
+            -> test_legacy_videos_preprocess_one_request_at_a_time_off_the_event_loop
             Omni seconds per grid follow each video's own fps
             -> test_omni_seconds_per_grid_follow_the_item_fps
     audio   use_audio_in_video is rejected
@@ -41,6 +43,7 @@ import asyncio
 import functools
 import re
 import threading
+import time
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -634,6 +637,59 @@ class TestQwenTokenizedMedia(CustomTestCase):
         r = asyncio.run(proc.process_mm_data_async(img, ids, GenerateReqInput()))
         got = (seen, r.input_ids[:3], EOS in r.input_ids, r.mm_items[0].offsets[0][0])
         self.assertEqual(got, ([ids], ids[:3], False, 3))
+
+    def test_legacy_videos_preprocess_one_request_at_a_time_off_the_event_loop(self):
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+        )
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _qwen3_vl_config(), server_args, hf_processor, None
+        )
+        self.addCleanup(processor.shutdown)
+        processor.retry_on_cpu_after_gpu_oom = True
+        lock, running, peak, threads, order = threading.Lock(), [0], [0], [], []
+
+        def preprocess_video_sync(video, video_config, retry_on_cpu_after_gpu_oom):
+            self.assertTrue(retry_on_cpu_after_gpu_oom)
+            with lock:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            threads.append(threading.current_thread())
+            order.append(video)
+            time.sleep(0.05)
+            with lock:
+                running[0] -= 1
+            return video, {"source": video}
+
+        async def preprocess_two_requests():
+            return await asyncio.gather(
+                processor._preprocess_videos(["a", "b"]),
+                processor._preprocess_videos(["c"]),
+            )
+
+        with patch(
+            "sglang.srt.multimodal.processors.qwen_vl.preprocess_video_sync",
+            preprocess_video_sync,
+        ):
+            first, second = asyncio.run(preprocess_two_requests())
+
+        self.assertEqual(first, [("a", {"source": "a"}), ("b", {"source": "b"})])
+        self.assertEqual(second, [("c", {"source": "c"})])
+        self.assertEqual(peak[0], 1)
+        # a request's videos are not interleaved with another request's
+        self.assertIn(order, (["a", "b", "c"], ["c", "a", "b"]))
+        self.assertEqual(len(set(threads)), 1)
+        self.assertIsNot(threads[0], threading.main_thread())
+        self.assertTrue(threads[0].name.startswith("sglang-mm-video"))
 
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))
