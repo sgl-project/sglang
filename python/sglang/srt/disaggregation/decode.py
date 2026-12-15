@@ -2135,6 +2135,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             op=dist.ReduceOp.MIN,
         )
         storage = self._storage()
+        _kv_args = self.kv_manager.kv_args
+        _can_batch_static = (
+            not self.scheduler.enable_hisparse
+            and not self.transfer_queue.enable_staging
+            and _kv_args.state_types == [StateType.SWA]
+            and len(_kv_args.state_sub_pools) == 1
+        )
+        _page_size = self.token_to_kv_pool_allocator.page_size
+        _swa_sub_pool = (
+            _kv_args.state_sub_pools[0]
+            if _can_batch_static and _kv_args.state_sub_pools[0] is not None
+            else (
+                window_sub_pool_of(self.token_to_kv_pool_allocator)
+                if _can_batch_static
+                else None
+            )
+        )
+        _batched_entries = []
+        _batched_parts = []
+        _batched_spans = []
+        _batched_off = 0
         for entry, poll in zip(pending, polls):
             if poll == KVPoll.Failed:
                 # Aborted before its destination was published: nothing to send,
@@ -2150,6 +2171,39 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # A page move since the allocation rebinds these ids on the
                 # schedule stream: read them back after it.
                 self._publish_stream.wait_stream(torch.cuda.current_stream())
+            if (
+                _can_batch_static
+                and not entry.decode_req.is_rebootstrap
+                and not _is_fake_transfer(entry.decode_req.req)
+            ):
+                with torch.cuda.stream(self._publish_stream):
+                    _raw_kv = self.req_to_token_pool.req_to_token[
+                        entry.decode_req.req.kv.req_pool_idx
+                    ][entry.total_prefix_len : entry.fill_len]
+                    _kv_indices = self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                        _raw_kv
+                    )
+                    _kv_pg = (_kv_indices[::_page_size] // _page_size).to(torch.int32)
+                    _resume = storage.resume_units(
+                        _swa_sub_pool,
+                        entry.decode_req.req,
+                        token_start=entry.total_prefix_len,
+                        token_boundary=entry.fill_len,
+                    )
+                    _swa_np_dtype = (
+                        np.int64 if _resume.unit_ids.dtype == torch.int64 else np.int32
+                    )
+                    _swa_pg = _resume.unit_ids.to(torch.int32)
+                _lk = _kv_pg.numel()
+                _ls = _swa_pg.numel()
+                _batched_parts.append(_kv_pg)
+                _batched_parts.append(_swa_pg)
+                _batched_spans.append(
+                    (entry, _batched_off, _batched_off + _lk, _batched_off + _lk + _ls, _swa_np_dtype)
+                )
+                _batched_off += _lk + _ls
+                _batched_entries.append(entry)
+                continue
             with torch.cuda.stream(self._publish_stream):
                 self._publish_destination(
                     decode_req=entry.decode_req,
@@ -2163,6 +2217,28 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             storage.end_receive_hold(entry.decode_req.req)
             # The publish counted it again; the transfer queue has held it since.
             self.note_destinations_queued(1)
+        if _batched_entries:
+            with torch.cuda.stream(self._publish_stream):
+                _flat_cpu = (
+                    torch.cat(_batched_parts).cpu().numpy()
+                    if _batched_parts
+                    else np.empty((0,), dtype=np.int32)
+                )
+            for entry, _a, _b, _c, _swa_np_dtype in _batched_spans:
+                _page_indices = _flat_cpu[_a:_b]
+                _state_indices = [_flat_cpu[_b:_c].astype(_swa_np_dtype)]
+                self._record_receive(
+                    entry.decode_req, _page_indices, _page_size, _state_indices
+                )
+                entry.decode_req.kv_receiver.send_metadata(
+                    _page_indices,
+                    entry.decode_req.metadata_buffer_index,
+                    _state_indices,
+                    decode_prefix_len=entry.total_prefix_len,
+                )
+                self._num_published_destinations += 1
+                storage.end_receive_hold(entry.decode_req.req)
+                self.note_destinations_queued(1)
         # Order the publish stream's writes (e.g. request-state clears) before
         # later schedule-stream work, which the forwards wait on.
         torch.cuda.current_stream().wait_stream(self._publish_stream)
