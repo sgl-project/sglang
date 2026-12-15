@@ -31,6 +31,7 @@ from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
@@ -1563,6 +1564,8 @@ class TestMooncakeStalledSession(CustomTestCase):
             _send_records=None,
             _staging_ctx=None,
             _status_lock=Lock(),
+            sender_trace_module=None,
+            is_dummy_cp_rank=False,
             transfer_queues=[
                 SimpleNamespace(put=lambda chunk, i=i: routed[i].append(chunk.room))
                 for i in range(count)
@@ -1576,6 +1579,7 @@ class TestMooncakeStalledSession(CustomTestCase):
             "_notify_bootstrap",
             "_queue_held_sends",
             "_queue_transfer_chunk",
+            "update_status",
         ):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
 
@@ -1590,11 +1594,8 @@ class TestMooncakeStalledSession(CustomTestCase):
             )
 
         def sender(room):
-            sender = CommonKVSender.__new__(CommonKVSender)
-            vars(sender).update(
-                kv_mgr=manager, bootstrap_room=room, conclude_state=None
-            )
-            return sender
+            with get_parallel().override(num_dp_ranks=1):
+                return CommonKVSender(manager, "prefill:8998", room)
 
         return routed, queue, sender
 
