@@ -119,6 +119,11 @@ def _top_p_pass_kernel(
         )
         mass = tl.sum(mass, axis=0)
         target = 1.0 - tl.load(top_ps_ptr + row)
+        # cand[FANOUT - 1] is hi, so its mass is the most this bracket can offer.
+        # A row's fp32 mass can land under 1 - top_p for a tiny top_p, and then
+        # no candidate reaches the target and the bisection walks past the
+        # largest key, keeping nothing.
+        target = tl.minimum(target, tl.max(mass, axis=0))
         # The last candidate is hi; if rounding leaves even it short, keep hi.
         first = tl.minimum(
             tl.min(tl.where(mass >= target, j, FANOUT), axis=0), FANOUT - 1
