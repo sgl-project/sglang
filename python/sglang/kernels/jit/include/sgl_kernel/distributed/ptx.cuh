@@ -201,6 +201,12 @@ SGL_DEVICE uint32_t load_acquire_sys(const uint32_t* ptr) {
   return val;
 }
 
+SGL_DEVICE uint64_t load_acquire_sys(const uint64_t* ptr) {
+  uint64_t val;
+  asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
+  return val;
+}
+
 /// Peer-visible flag increment. Relaxed: ordering is established by the
 /// surrounding fence, not by this store.
 SGL_DEVICE void red_add_relaxed_sys(uint32_t* ptr, uint32_t val) {
