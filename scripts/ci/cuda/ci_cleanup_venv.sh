@@ -28,12 +28,8 @@ if command -v uv >/dev/null 2>&1; then
     df_dir="$cache_dir"
     [ -d "$df_dir" ] || df_dir=/
     used="$(df --output=pcent "$df_dir" 2>/dev/null | tr -dc '0-9')"
-    avail_gb="$(df -BG --output=avail "$df_dir" 2>/dev/null | tr -dc '0-9')"
-    # Prune only when the disk is both mostly full and short on absolute free
-    # space: 85% of a multi-TB disk still leaves hundreds of GB.
-    min_free_gb="${SGLANG_CI_UV_PRUNE_MIN_FREE_GB:-300}"
-    if [ "${used:-0}" -ge 85 ] && [ "${avail_gb:-0}" -lt "$min_free_gb" ]; then
-        echo "uv cache filesystem at ${used}% (${avail_gb} GB free) — pruning"
+    if [ "${used:-0}" -ge 85 ]; then
+        echo "uv cache filesystem at ${used}% — pruning"
         UV_LOCK_TIMEOUT="${UV_LOCK_TIMEOUT:-120}" UV_CACHE_DIR="$cache_dir" \
             uv cache prune --ci >/dev/null 2>&1 \
             || echo "uv cache prune skipped for $cache_dir (busy or failed)"
