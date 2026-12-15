@@ -11,6 +11,7 @@ CPU weight offloading via --cpu-offload-gb is not supported.
 The companion AliceAI MTP model loads the checkpoint's mtp.* weights.
 """
 
+from collections import defaultdict
 from collections.abc import Iterable
 
 import torch
@@ -21,7 +22,11 @@ from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
-from sglang.srt.layers.attn_residual import aggregate_stream, aggregate_stream_torch
+from sglang.srt.layers.attn_residual import (
+    aggregate_stream,
+    aggregate_stream_torch,
+    get_cw,
+)
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     QKVParallelLinear,
@@ -75,6 +80,11 @@ def _attention_residual(
 
 
 class AliceAIAttentionResidualFinal(nn.Module):
+    _direct_weight_update_error = (
+        "AliceAI requires checkpoint-format updates to refresh Attention Residual "
+        "weights. load_format='direct' bypasses this step."
+    )
+
     def __init__(self, config: AliceAIConfig, prefix: str):
         super().__init__()
         self.res_proj = ReplicatedLinear(
@@ -557,6 +567,12 @@ class AliceAIForCausalLM(nn.Module):
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.num_experts,
         )
+        # A fused parameter is complete only after every source has arrived.
+        # Expert source names include the expert ID as well as the projection.
+        required = defaultdict(set)
+        for target, source, *_ in stacked_mapping + expert_mapping:
+            required[target].add(source)
+        received = defaultdict(set)
         params = dict(self.named_parameters())
         loaded = set()
         for name, weight in weights:
@@ -572,9 +588,20 @@ class AliceAIForCausalLM(nn.Module):
                 weight = weight.reshape(1, 1, -1, 1)
 
             if name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
-                if weight.ndim != 3 or weight.shape[0] != self.config.num_experts:
-                    raise ValueError(f"Invalid AliceAI packed expert weight: {name}")
-                if name.endswith(".gate_up_proj"):
+                gate_up = name.endswith(".gate_up_proj")
+                hidden = self.config.hidden_size
+                intermediate = self.config.moe_intermediate_size
+                expected = (
+                    (self.config.num_experts, 2 * intermediate, hidden)
+                    if gate_up
+                    else (self.config.num_experts, hidden, intermediate)
+                )
+                if weight.shape != expected:
+                    raise ValueError(
+                        f"Invalid AliceAI packed expert weight {name}: "
+                        f"expected {expected}, got {tuple(weight.shape)}"
+                    )
+                if gate_up:
                     name = name.replace(".experts.gate_up_proj", ".experts.w13_weight")
                     shards = zip(("w1", "w3"), weight.chunk(2, dim=-2))
                 else:
@@ -619,7 +646,11 @@ class AliceAIForCausalLM(nn.Module):
                     getattr(param, "weight_loader", default_weight_loader)(
                         param, weight
                     )
-            loaded.add(name)
+                    loaded.add(name)
+                    continue
+            received[name].add(weight_name)
+            if received[name] == required[param_name]:
+                loaded.add(name)
         missing = params.keys() - loaded
         if is_mtp:
             # The draft worker shares these tensors with the target model.
@@ -628,7 +659,19 @@ class AliceAIForCausalLM(nn.Module):
             raise ValueError(
                 "AliceAI checkpoint is missing weights: " + ", ".join(sorted(missing))
             )
+        self.post_load_weights()
         return loaded
+
+    @torch.no_grad()
+    def post_load_weights(self):
+        # Refresh in place so captured graphs keep the same score buffers.
+        for module in self.model.modules():
+            if isinstance(module, AliceAIDecoderBlock):
+                if module.layer_idx > 0:
+                    get_cw(module.attn_res_proj, module.attn_res_norm, refresh=True)
+                get_cw(module.mlp_res_proj, module.mlp_res_norm, refresh=True)
+            elif isinstance(module, AliceAIAttentionResidualFinal):
+                get_cw(module.res_proj, module.res_norm, refresh=True)
 
 
 EntryClass = AliceAIForCausalLM

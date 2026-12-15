@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """AliceAI's bundled MTP head for EAGLE/NEXTN speculative decoding."""
 
-import copy
 from collections.abc import Iterable
 
 import torch
@@ -107,15 +106,9 @@ class AliceAIForCausalLMMTP(AliceAIForCausalLM):
         prefix: str = "",
     ):
         nn.Module.__init__(self)
-        if config.mtp_num_hidden_layers != 1:
-            raise ValueError("AliceAI MTP requires exactly one checkpoint MTP layer")
         if quant_config is not None:
             raise NotImplementedError("AliceAI MTP currently requires BF16 weights")
-        config = copy.deepcopy(config)
-        config.num_hidden_layers = 1
-        config.layer_types = ["full_attention"]
-        config.num_nextn_predict_layers = 1
-        self.config = config
+        self.config = config = config.get_nextn_config()
         self.model = AliceAIMultiTokenPredictor(
             config, prefix=add_prefix("model", prefix)
         )

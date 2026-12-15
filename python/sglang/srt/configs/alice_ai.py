@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """AliceAI checkpoint configuration and SGLang's KDA cache contract."""
 
+import copy
+
 from transformers.configuration_utils import PretrainedConfig
 
 from sglang.srt.configs.linear_attn_model_registry import (
@@ -149,6 +151,20 @@ class AliceAIConfig(PretrainedConfig):
             raise ValueError("AliceAI KDA with negative eigenvalues is not supported")
         if self.hidden_act != "silu":
             raise ValueError("AliceAI requires silu activation")
+
+    def get_nextn_config(self):
+        if self.mtp_num_hidden_layers != 1:
+            raise ValueError("AliceAI MTP requires exactly one checkpoint MTP layer")
+        if self.architectures == ["AliceAIForCausalLMMTP"] and self.layer_types == [
+            "full_attention"
+        ]:
+            return self
+        # The target can share this HF config with the draft during setup.
+        draft = copy.deepcopy(self)
+        draft.architectures = ["AliceAIForCausalLMMTP"]
+        draft.num_hidden_layers = 1
+        draft.layer_types = ["full_attention"]
+        return draft
 
     @property
     def linear_layer_ids(self):
