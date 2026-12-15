@@ -77,7 +77,19 @@ FP8_DTYPE = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 IndexerQuery: TypeAlias = Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
 
 
-_arange_cache = {}
+# Grown by doubling and never freed: a CUDA/HIP graph captured against an older
+# buffer still reads it on replay. All buffers together stay under 4x the longest n.
+_arange_buffers: Dict[Tuple[torch.device, torch.dtype], List[torch.Tensor]] = {}
+
+
+def _cached_arange(
+    n: int, device: torch.device, dtype: torch.dtype = torch.int64
+) -> torch.Tensor:
+    buffers = _arange_buffers.setdefault((device, dtype), [])
+    if not buffers or buffers[-1].numel() < n:
+        size = 1 << max(n - 1, 0).bit_length()
+        buffers.append(torch.arange(size, device=device, dtype=dtype))
+    return buffers[-1][:n]
 
 
 def fp8_paged_mqa_logits_torch(
@@ -130,11 +142,7 @@ def fp8_paged_mqa_logits_torch(
     scores = scores * kv_scales
 
     padded_seq_len = max_num_pages * block_size
-    cache = _arange_cache
-    arange_key = f"arange_{padded_seq_len}_{scores.device}"
-    if arange_key not in cache:
-        cache[arange_key] = torch.arange(padded_seq_len, device=scores.device)
-    positions = cache[arange_key].unsqueeze(0)
+    positions = _cached_arange(padded_seq_len, scores.device).unsqueeze(0)
     valid_mask = positions < seq_lens.unsqueeze(1)
     scores = scores.masked_fill(~valid_mask, 0.0)
 
@@ -292,18 +300,9 @@ def _topk_transform_vectorized(
     page_bits = (page_size - 1).bit_length() if page_size > 1 else 0
     page_mask = page_size - 1
 
-    cache = _arange_cache
-    key_seq = f"arange_{max_seq_len}_{device}"
-    key_topk = f"arange_{TOPK}_{device}"
-    key_bs = f"arange_{batch_size}_{device}"
-    if key_seq not in cache:
-        cache[key_seq] = torch.arange(max_seq_len, device=device)
-    if key_topk not in cache:
-        cache[key_topk] = torch.arange(TOPK, device=device, dtype=torch.int32)
-    if key_bs not in cache:
-        cache[key_bs] = torch.arange(batch_size, device=device)
+    topk_positions = _cached_arange(TOPK, device, torch.int32)
 
-    positions = cache[key_seq].unsqueeze(0).expand(batch_size, -1)
+    positions = _cached_arange(max_seq_len, device).unsqueeze(0).expand(batch_size, -1)
     valid_mask = positions < seq_lens.unsqueeze(1)
 
     masked_scores = scores.clone()
@@ -322,18 +321,18 @@ def _topk_transform_vectorized(
     if actual_k < TOPK:
         raw_indices = F.pad(raw_indices, (0, TOPK - actual_k), value=0)
 
-    batch_indices = cache[key_bs].unsqueeze(1).expand(-1, TOPK)
+    batch_indices = _cached_arange(batch_size, device).unsqueeze(1).expand(-1, TOPK)
     gathered_scores = scores[
         batch_indices.flatten(), raw_indices.clamp(min=0).flatten()
     ].view(batch_size, TOPK)
 
     valid_topk = gathered_scores != float("-inf")
     if actual_k < TOPK:
-        pad_mask = cache[key_topk].unsqueeze(0) >= actual_k
+        pad_mask = topk_positions.unsqueeze(0) >= actual_k
         valid_topk = valid_topk & ~pad_mask
 
     needs_sequential = seq_lens <= TOPK
-    sequential_indices = cache[key_topk].unsqueeze(0).expand(batch_size, -1)
+    sequential_indices = topk_positions.unsqueeze(0).expand(batch_size, -1)
     sequential_valid = sequential_indices < seq_lens.unsqueeze(1)
 
     seq_indices_or_neg1 = sequential_indices.clone()

@@ -14,6 +14,21 @@ use tch::Tensor;
 
 use crate::components::{ComponentType, FULL, NUM_COMPONENT_TYPES};
 
+const BIDIR_EXTRA_KEY_PREFIX: &str = "\x1fsglang_bidir:";
+const BIDIR_EXTRA_KEY_ESCAPE: &str = "\x1fsglang_bidir-";
+const BIDIR_EXTRA_KEY_ESCAPED_PREFIX: &str = "\x1fsglang_bidir-\x1fsglang_bidir";
+
+// Match Python's _external_extra_key_namespace byte for byte.
+pub(crate) fn external_extra_key_namespace(extra_key: Option<&str>) -> (bool, Option<&str>) {
+    match extra_key {
+        Some(key) if key.starts_with(BIDIR_EXTRA_KEY_PREFIX) => (true, Some(key)),
+        Some(key) if key.starts_with(BIDIR_EXTRA_KEY_ESCAPED_PREFIX) => {
+            (false, key.strip_prefix(BIDIR_EXTRA_KEY_ESCAPE))
+        }
+        other => (false, other),
+    }
+}
+
 /// The two independent dimensions that partition a radix tree.
 #[derive(Debug)]
 struct KeyNamespaceData {
@@ -1655,9 +1670,14 @@ impl<K: ChildKeyType> NodeArena<K> {
                 return None;
             }
             // Match Python's storage_namespace_seed byte for byte.
+            let (is_bidir, raw_extra_key) = external_extra_key_namespace(namespace.extra_key);
             let mut hasher = Sha256::new();
-            hasher.update(b"sglang-cache-namespace-v1");
-            for part in [namespace.extra_key, namespace.cache_salt] {
+            hasher.update(if is_bidir {
+                b"sglang-cache-namespace-bidir-v1".as_slice()
+            } else {
+                b"sglang-cache-namespace-v1".as_slice()
+            });
+            for part in [raw_extra_key, namespace.cache_salt] {
                 match part {
                     None => hasher.update([0u8]),
                     Some(part) => {
