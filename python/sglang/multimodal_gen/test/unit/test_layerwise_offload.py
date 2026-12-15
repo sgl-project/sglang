@@ -58,6 +58,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
@@ -1823,6 +1824,34 @@ def test_failed_disable_offload_keeps_the_module_streaming(monkeypatch, failing_
 
     assert torch.equal(model(x), expected)
     assert all(manager.enabled for manager in model.layerwise_offload_managers)
+
+
+def test_lora_context_re_enables_targets_disabled_before_a_failure(monkeypatch):
+    """When disabling offload fails on one LoRA target, the targets already
+    disabled must be re-armed rather than left resident with offload off."""
+    _patch_fake_device(monkeypatch)
+    modules = {
+        name: _TwoGroupLinearStack() for name in ("transformer", "transformer_2")
+    }
+    for module in modules.values():
+        module.configure_layerwise_offload(_server_args())
+    pipeline = SimpleNamespace(modules=modules)
+    pipeline._lora_module = LoRAPipeline._lora_module.__get__(pipeline)
+
+    def _oom():
+        raise RuntimeError("CUDA out of memory")
+
+    failing = modules["transformer_2"].layerwise_offload_managers[0]
+    monkeypatch.setattr(failing, "load_all_layers", _oom)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        with LoRAPipeline._temporarily_disable_offload(
+            pipeline, target="all", use_module_names_only=True
+        ):
+            pass
+
+    first = modules["transformer"]
+    assert all(manager.enabled for manager in first.layerwise_offload_managers)
+    assert all(manager._forward_hooks for manager in first.layerwise_offload_managers)
 
 
 def test_enable_offload_rearms_after_disable(monkeypatch):
