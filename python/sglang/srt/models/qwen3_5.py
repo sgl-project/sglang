@@ -126,6 +126,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     kv_cache_scales_loader,
     maybe_remap_kv_scale_name,
+    resolve_expert_param_name,
     sharded_weight_loader,
 )
 from sglang.srt.models.qwen2_moe import (
@@ -1171,6 +1172,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".linear_attn", "")),
+                allow_mixed_precision=True,
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
@@ -1385,6 +1387,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".self_attn", "")),
+                allow_mixed_precision=True,
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
@@ -1713,6 +1716,10 @@ QWEN3_5_KV_SCALE_MAPPER = WeightsMapper(
 
 class Qwen3_5ForCausalLM(nn.Module):
     """Qwen3.5 Model with support for dense variant."""
+
+    @staticmethod
+    def is_unused_checkpoint_weight(name: str) -> bool:
+        return "rotary_emb.inv_freq" in name or "mtp" in name
 
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
 
@@ -2047,9 +2054,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "visual" in name:
                 continue
@@ -2074,6 +2079,9 @@ class Qwen3_5ForCausalLM(nn.Module):
                     continue
 
                 if "mlp.experts" in name:
+                    continue
+                # Mixed-precision dense MLPs keep separate checkpoint parameters.
+                if weight_name in ("gate_proj", "up_proj") and name in params_dict:
                     continue
 
                 name = name.replace(weight_name, param_name)
@@ -2239,9 +2247,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
         params_dict = dict(self.named_parameters(remove_duplicate=False))
 
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "visual" in name:
                 continue
@@ -2311,6 +2317,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                     # attempted to load as other weights later
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
+                    resolved = resolve_expert_param_name(name_mapped, params_dict)
+                    if resolved is not None:
+                        name_mapped = resolved
                     if is_fused_expert:
                         # is_fused_expert is True, the checkpoint contains gate_up_proj and down_proj for each expert
                         if "experts.gate_up_proj" in name:
@@ -2419,6 +2428,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
 
 
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
+    is_unused_checkpoint_weight = staticmethod(
+        Qwen3_5ForCausalLM.is_unused_checkpoint_weight
+    )
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
@@ -2515,9 +2527,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         bare_backbone = False
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if name.startswith("language_model."):
                 # A bare Qwen3_5Model save, which has no LM head of its own.
@@ -2555,6 +2565,9 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     continue
 
                 if "visual" in name or "mlp.experts" in name:
+                    continue
+                # Keep weight/scale loader routing local to each unfused projection.
+                if weight_name in ("gate_proj", "up_proj") and name in params_dict:
                     continue
 
                 name = name.replace(weight_name, param_name)
@@ -2642,6 +2655,9 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
     """Qwen3.5 MoE Vision-Language Model."""
 
+    is_unused_checkpoint_weight = staticmethod(
+        Qwen3_5ForCausalLM.is_unused_checkpoint_weight
+    )
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
@@ -2814,9 +2830,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         params_dict = dict(self.named_parameters(remove_duplicate=False))
 
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "language_model" in name:
                 name = name.replace(r"model.language_model.", r"model.")
@@ -2902,6 +2916,9 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     # attempted to load as other weights later
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
+                    resolved = resolve_expert_param_name(name_mapped, params_dict)
+                    if resolved is not None:
+                        name_mapped = resolved
                     if is_fused_expert:
                         # is_fused_expert is True, the checkpoint contains gate_up_proj and down_proj for each expert
                         if "experts.gate_up_proj" in name:
