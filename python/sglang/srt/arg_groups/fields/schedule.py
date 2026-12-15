@@ -63,7 +63,11 @@ class Schedule(msgspec.Struct):
     ] = None
     max_queued_requests: A[
         Optional[int],
-        "The maximum number of queued requests. This option is ignored when using disaggregation-mode.",
+        (
+            "The maximum number of queued requests. It can be changed at runtime "
+            "through /set_internal_state, where null lifts it. This option is "
+            "ignored when using disaggregation-mode."
+        ),
     ] = None
     max_total_tokens: A[
         Optional[int],
@@ -102,7 +106,9 @@ class Schedule(msgspec.Struct):
         Arg(
             help=(
                 "The maximum number of tokens in a prefill batch. Automatically "
-                "raised to at least the resolved chunked prefill size."
+                "raised to at least the resolved chunked prefill size. It can be "
+                "lowered at runtime through /set_internal_state, down to the "
+                "chunked prefill size; buffers stay sized by the launch value."
                 + f"\n\n{human_readable_int.__doc__}"
             ),
             type_parser=human_readable_int,
