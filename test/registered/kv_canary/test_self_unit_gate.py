@@ -125,14 +125,6 @@ class TestInstallGate(CustomTestCase):
                     disaggregation_mode="decode", decode_retraction_backup="cpu_tensor"
                 ),
             ),
-            (
-                _mha_pool(),
-                CanaryGateConfig(
-                    speculative_algorithm="EAGLE",
-                    speculative_eagle_topk=1,
-                    disaggregation_mode="decode",
-                ),
-            ),
             (_mha_pool(pool_class=MHATokenToKVPoolMXFP8), CanaryGateConfig()),
             (_bare(MLATokenToKVPool), CanaryGateConfig()),
             (_mla_window_pool(), CanaryGateConfig()),
@@ -155,6 +147,16 @@ class TestInstallGate(CustomTestCase):
                 _bare(MLATokenToKVPool),
                 CanaryGateConfig(
                     speculative_algorithm="EAGLE", speculative_eagle_topk=1
+                ),
+            ),
+            # EAGLE on a PD decode that keeps no retraction backup.
+            (
+                _mha_pool(),
+                CanaryGateConfig(
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=1,
+                    disaggregation_mode="decode",
+                    decode_retraction_backup="none",
                 ),
             ),
             # The token check on multi-layer EAGLE, with whole prompts.
@@ -212,6 +214,23 @@ class TestInstallGate(CustomTestCase):
                     chunked_prefill_size=1024,
                 ),
                 "with multi-layer EAGLE and chunked prefill",
+            ),
+            (
+                dict(
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=1,
+                    disaggregation_mode="decode",
+                ),
+                "EAGLE on a PD decode with the cpu_tensor retraction backup",
+            ),
+            (
+                dict(
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=1,
+                    disaggregation_mode="decode",
+                    decode_retraction_backup="cpu_tensor",
+                ),
+                "EAGLE on a PD decode with the cpu_tensor retraction backup",
             ),
             (
                 dict(speculative_algorithm="STANDALONE", disaggregation_mode="decode"),

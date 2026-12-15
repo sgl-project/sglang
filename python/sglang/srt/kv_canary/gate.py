@@ -165,6 +165,20 @@ def _spec_refusals(config: CanaryGateConfig) -> list[str]:
     # An EAGLE draft's labels ride in the target's PD component, tested end to end.
     if config.disaggregation_mode != "null" and algorithm != "EAGLE":
         reasons.append(f"--speculative-algorithm {algorithm} with PD disaggregation")
+    # sglang's own bug, which the canary reports: a PD decode's cpu_tensor
+    # retraction backup copies the target's KV pool, not the EAGLE draft's own
+    # pool on the same slots, so a restored request's draft rows keep stale KV.
+    if (
+        config.disaggregation_mode == "decode"
+        and algorithm == "EAGLE"
+        and config.decode_retraction_backup in (None, "cpu_tensor")
+    ):
+        reasons.append(
+            "EAGLE on a PD decode with the cpu_tensor retraction backup: it "
+            "restores the target's KV into a retracted request's new slots but "
+            "not the draft's own pool; pass "
+            "--disaggregation-decode-retraction-backup none"
+        )
     return reasons
 
 

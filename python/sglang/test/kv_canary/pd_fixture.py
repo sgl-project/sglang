@@ -43,6 +43,13 @@ class CanaryPDFixture(CanaryViolationAssertMixin, PDDisaggregationServerBase):
         )
         cls.extra_prefill_args = list(canary_args)
         cls.extra_decode_args = list(canary_args)
+        if cls.model_mode == "eagle_mock":
+            # The canary refuses EAGLE on a decode whose retraction backup
+            # restores the target's KV without the draft's.
+            cls.extra_decode_args += [
+                "--disaggregation-decode-retraction-backup",
+                "none",
+            ]
         if cls.model_mode == "swa":
             # SWA mode uses google/gemma-4-E2B-it, whose forward does a
             # ``positions += 1`` in-place. canary's WRITE/VERIFY require
