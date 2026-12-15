@@ -83,12 +83,8 @@ def _global_scales(num_experts: int, num_cols: int, seed: int) -> torch.Tensor:
     return scales if num_cols > 1 else scales.squeeze(1)
 
 
-def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096, num_experts=1):
-    """Small CPU buffers with the real quant method and checkpoint loader.
-
-    `hidden_size` is the model dim the layer reports; the buffers stay small.
-    """
-    config = MoeRunnerConfig(is_gated=is_gated)
+def _nvfp4_method(cls=ModelOptNvFp4FusedMoEMethod, **config):
+    """The quant method built through its constructor with a stub quant config."""
     with (
         # A Blackwell platform on any host, as the CPU CI sees it.
         mock.patch.object(modelopt_quant, "is_cuda", return_value=False),
@@ -102,9 +98,18 @@ def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096, num_exper
             modelopt_quant, "is_moe_runner_backend_explicit", return_value=True
         ),
     ):
-        method = ModelOptNvFp4FusedMoEMethod(
-            SimpleNamespace(use_per_token_activation=False, is_w4a16=False)
+        return cls(
+            SimpleNamespace(use_per_token_activation=False, is_w4a16=False, **config)
         )
+
+
+def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096, num_experts=1):
+    """Small CPU buffers with the real quant method and checkpoint loader.
+
+    `hidden_size` is the model dim the layer reports; the buffers stay small.
+    """
+    config = MoeRunnerConfig(is_gated=is_gated)
+    method = _nvfp4_method()
     method.moe_runner_config = config
     layer = FusedMoE.__new__(FusedMoE)
     torch.nn.Module.__init__(layer)
@@ -740,8 +745,7 @@ class TestShareW13Scale(CustomTestCase):
         """Muse Spark allocates its own expert tensors without the base
         create_weights; the inherited restore must stay silent on a layer with
         no fold state."""
-        method = MuseSparkNvFp4FusedMoEMethod.__new__(MuseSparkNvFp4FusedMoEMethod)
-        method.quant_config = SimpleNamespace(group_size=16)
+        method = _nvfp4_method(MuseSparkNvFp4FusedMoEMethod, group_size=16)
         layer = torch.nn.Module()
         method.create_weights(layer, 2, 128, 64, torch.bfloat16)
         with mock.patch.object(modelopt_quant.logger, "warning_once") as warn:
