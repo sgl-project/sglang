@@ -183,7 +183,11 @@ class TestK3ArFusionSymmBufferOverflow(CustomTestCase):
                 "sglang.kernels.ops.communication.sp_collective.get_fusion_dispatch",
                 return_value=fake_fused_direct,
             ),
-            patch.object(ctx, "get_schedule", return_value=SimpleNamespace(chunked_prefill_size=16)),
+            patch.object(
+                ctx,
+                "get_schedule",
+                return_value=SimpleNamespace(chunked_prefill_size=16),
+            ),
         ):
             self.assertFalse(
                 k3_sp_collective.requires_symmetric_rs(24, torch.device("cpu"), 2)
@@ -206,12 +210,33 @@ class TestK3ArFusionSymmBufferOverflow(CustomTestCase):
 
     def test_kimi_k3_o_proj_symm_buffer_guard_falls_back_on_overflow(self):
         """Verifies KimiK3DeltaAttention.forward skips SymmBuffer.rows when rows > max_rows."""
-        from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention
+        from sglang.srt.models import kimi_k3 as k3
 
         sb = _make_bound_symm_buffer(k3_ar_fusion.ATTN_O_PROJ, 64, max_rows=16)
-        attn = KimiK3DeltaAttention.__new__(KimiK3DeltaAttention)
-        torch.nn.Module.__init__(attn)
-        attn._o_proj_out_buffer = sb
+        config = SimpleNamespace(
+            dtype=torch.bfloat16,
+            linear_attn_config={
+                "num_heads": 1,
+                "head_dim": 64,
+                "short_conv_kernel_size": 4,
+            },
+        )
+        with (
+            patch.object(k3, "get_parallel", return_value=SimpleNamespace(tp_size=1)),
+            patch.object(k3, "linear_attn_parallel_group", return_value="attn_tp"),
+            patch.object(k3, "linear_attn_tp_size", return_value=1),
+            patch.object(k3, "linear_attn_tp_rank", return_value=0),
+            patch.object(k3, "MergedColumnParallelRepeatedLinear"),
+            patch.object(k3, "ColumnParallelBatchedLinear"),
+            patch.object(k3, "MergedColumnParallelLinear"),
+            patch.object(k3, "RowParallelLinear"),
+            patch.object(k3, "FusedRMSNormGated"),
+            patch.object(k3, "RadixLinearAttention"),
+            patch.object(k3, "sharded_weight_loader"),
+            patch.object(k3, "_o_proj_takes_output", return_value=True),
+            patch.object(k3_ar_fusion, "request_buffer", return_value=sb),
+        ):
+            attn = k3.KimiK3DeltaAttention(0, 64, config, all_reduce_fusion=True)
 
         received_output_tensors = []
 
@@ -223,14 +248,18 @@ class TestK3ArFusionSymmBufferOverflow(CustomTestCase):
         attn.o_proj = fake_o_proj
         with patch.object(k3_ar_fusion, "_max_buffer_rows", return_value=16):
             # In-bounds: uses SymmBuffer slice as output_tensor.
-            attn.forward_pre_o_proj = lambda **kw: torch.ones((8, 64), dtype=torch.bfloat16)
+            attn.forward_pre_o_proj = lambda **kw: torch.ones(
+                (8, 64), dtype=torch.bfloat16
+            )
             out_in = attn.forward(None, None, None, None)
             self.assertEqual(out_in.shape, (8, 64))
             self.assertIsNotNone(received_output_tensors[-1])
             self.assertIsNotNone(k3_ar_fusion.find_mc_ptr(received_output_tensors[-1]))
 
             # Overflow (> 16 rows): skips SymmBuffer and calls o_proj without output_tensor.
-            attn.forward_pre_o_proj = lambda **kw: torch.ones((24, 64), dtype=torch.bfloat16)
+            attn.forward_pre_o_proj = lambda **kw: torch.ones(
+                (24, 64), dtype=torch.bfloat16
+            )
             out_over = attn.forward(None, None, None, None)
             self.assertEqual(out_over.shape, (24, 64))
             self.assertIsNone(received_output_tensors[-1])
