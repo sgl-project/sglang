@@ -53,6 +53,8 @@ class ExpertLocationDispatchInfo:
         assert expert_location_metadata is not None, (
             "Expert dispatch requires placement metadata"
         )
+        if layer_id in getattr(expert_location_metadata, "_folded_gate_layers", ()):
+            return None
 
         return cls(
             ep_dispatch_algorithm=ep_dispatch_algorithm,
