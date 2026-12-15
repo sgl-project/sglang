@@ -179,11 +179,7 @@ fn request_abort_keeps_the_sink_and_queues_behind_the_request() {
             test_mm(flume::unbounded().0, true),
             sd_rx,
         );
-        assert!(request_ring.try_push(SchedulerRequest {
-            header: b"request".to_vec().into(),
-            buffers: Vec::new(),
-            pipeline_guard: None,
-        }));
+        assert!(request_ring.try_push(SchedulerRequest::for_test(b"request".to_vec().into())));
 
         intake.on_abort(AbortSource::Request("x".into()));
 
@@ -223,18 +219,17 @@ fn test_limits() -> Limits {
 
 fn generate_req(id: u64, sampling_params: SamplingParams) -> Request {
     let (tx, _rx) = mpsc::channel(8);
-    Request {
-        rid: id.to_string().into(),
-        state: RequestState::Received,
-        sink: ResponseSink::Local(tx),
-        kind: RequestKind::Generate(Box::new(GenerateRequest {
+    Request::for_test(
+        id.to_string().into(),
+        RequestState::Received,
+        ResponseSink::Local(tx),
+        RequestKind::Generate(Box::new(GenerateRequest {
             rid: id.to_string().into(),
             input_ids: Some(vec![1, 2, 3]),
             sampling_params,
             ..Default::default()
         })),
-        pipeline_guard: None,
-    }
+    )
 }
 
 /// `input + max_new_tokens` past the context window is an actionable 400, not a
@@ -610,16 +605,15 @@ fn over_context_request_deregisters_unless_its_cap_is_defaulted() {
 fn detokenize_flows_register_then_decode_and_skips_the_channel() {
     let (mut intake, detok_rx, consumer, _tm_tx, _mm_rx) = make_intake();
     let (tx, mut rx) = mpsc::channel(8);
-    intake.drive(Request {
-        rid: "41".into(),
-        state: RequestState::Received,
-        sink: ResponseSink::Local(tx),
-        kind: RequestKind::Detokenize {
+    intake.drive(Request::for_test(
+        "41".into(),
+        RequestState::Received,
+        ResponseSink::Local(tx),
+        RequestKind::Detokenize {
             token_ids: vec![7, 8, 9],
             skip_special_tokens: false,
         },
-        pipeline_guard: None,
-    });
+    ));
     assert!(
         matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { rid, .. }) if rid.as_str() == "41"),
         "the sink must be registered before the decode job",
@@ -650,16 +644,15 @@ fn detokenize_flows_register_then_decode_and_skips_the_channel() {
 fn detokenize_negative_ids_reject_before_registration() {
     let (mut intake, detok_rx, consumer, _tm_tx, _mm_rx) = make_intake();
     let (tx, mut rx) = mpsc::channel(8);
-    intake.drive(Request {
-        rid: "43".into(),
-        state: RequestState::Received,
-        sink: ResponseSink::Local(tx),
-        kind: RequestKind::Detokenize {
+    intake.drive(Request::for_test(
+        "43".into(),
+        RequestState::Received,
+        ResponseSink::Local(tx),
+        RequestKind::Detokenize {
             token_ids: vec![1, -1],
             skip_special_tokens: true,
         },
-        pipeline_guard: None,
-    });
+    ));
     let Ok(ResponseItem::Error(err)) = rx.try_recv() else {
         panic!("sink must receive the validation error");
     };
@@ -699,16 +692,15 @@ fn tokenize_goes_to_the_pool_without_detok_registration() {
             sd_rx,
         );
         let (tx, mut rx) = mpsc::channel(8);
-        intake.drive(Request {
-            rid: "45".into(),
-            state: RequestState::Received,
-            sink: ResponseSink::Local(tx),
-            kind: RequestKind::Tokenize(TokenizeInput::Text {
+        intake.drive(Request::for_test(
+            "45".into(),
+            RequestState::Received,
+            ResponseSink::Local(tx),
+            RequestKind::Tokenize(TokenizeInput::Text {
                 text: "hi".into(),
                 add_special_tokens: false,
             }),
-            pipeline_guard: None,
-        });
+        ));
         if skip_tokenizer_init {
             let Ok(ResponseItem::Error(err)) = rx.try_recv() else {
                 panic!("sink must receive the validation error");
@@ -787,11 +779,11 @@ fn abort_deregisters_and_bypasses_request_ring_capacity() {
 #[test]
 fn one_way_control_bypasses_request_ring_capacity() {
     let (producer, consumer) = to_scheduler(1);
-    assert!(producer.try_push(SchedulerRequest {
-        header: bytes::Bytes::from_static(b"filler"),
-        buffers: Vec::new(),
-        pipeline_guard: None,
-    }));
+    assert!(
+        producer.try_push(SchedulerRequest::for_test(bytes::Bytes::from_static(
+            b"filler"
+        )))
+    );
     let (tm_tx, tm_rx) = flume::unbounded();
     let (sd_tx, sd_rx) = flume::unbounded::<()>();
     std::mem::forget(sd_tx);
@@ -1040,13 +1032,12 @@ fn negative_and_logprob_token_ids_rejected() {
 
 fn into_intake(g: GenerateRequest) -> Request {
     let (tx, _rx) = mpsc::channel(8);
-    Request {
-        rid: g.rid.clone(),
-        state: RequestState::Received,
-        sink: ResponseSink::Local(tx),
-        kind: RequestKind::Generate(Box::new(g)),
-        pipeline_guard: None,
-    }
+    Request::for_test(
+        g.rid.clone(),
+        RequestState::Received,
+        ResponseSink::Local(tx),
+        RequestKind::Generate(Box::new(g)),
+    )
 }
 
 fn logprob_req(id: u64, return_logprob: bool, top_logprobs_num: i64) -> Request {
@@ -1328,16 +1319,15 @@ fn full_tokenizer_pool_rejects_without_blocking_intake() {
         g.text = Some("hi".into());
     }
     let (tokenize_tx, mut tokenize_rx) = mpsc::channel(8);
-    let tokenize = Request {
-        rid: "3".into(),
-        state: RequestState::Received,
-        sink: ResponseSink::Local(tokenize_tx),
-        kind: RequestKind::Tokenize(TokenizeInput::Text {
+    let tokenize = Request::for_test(
+        "3".into(),
+        RequestState::Received,
+        ResponseSink::Local(tokenize_tx),
+        RequestKind::Tokenize(TokenizeInput::Text {
             text: "hi".into(),
             add_special_tokens: false,
         }),
-        pipeline_guard: None,
-    };
+    );
     // On its own thread, so a blocking hand-off fails the test, not hangs it.
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1443,11 +1433,11 @@ fn full_mm_pool_and_request_ring_name_their_stage() {
 /// Build a generate request carrying an image and a text prompt.
 fn mm_generate_req(rid: &str) -> Request {
     let (tx, _rx) = mpsc::channel(8);
-    Request {
-        rid: rid.to_string().into(),
-        state: RequestState::Received,
-        sink: ResponseSink::Local(tx),
-        kind: RequestKind::Generate(Box::new(GenerateRequest {
+    Request::for_test(
+        rid.to_string().into(),
+        RequestState::Received,
+        ResponseSink::Local(tx),
+        RequestKind::Generate(Box::new(GenerateRequest {
             rid: rid.to_string().into(),
             text: Some("<image> hi".into()),
             mm: Some(Box::new(crate::message::request::MmData {
@@ -1458,8 +1448,7 @@ fn mm_generate_req(rid: &str) -> Request {
             })),
             ..Default::default()
         })),
-        pipeline_guard: None,
-    }
+    )
 }
 
 /// The same request with client-supplied ids: passes `Tokenizing` without a
@@ -1829,18 +1818,17 @@ fn tokenizer_pool_return_leaves_fitted_prompt_ids() {
         }
         let (tx, _rx) = mpsc::channel(8);
         let slot = crate::message::request::PromptTokenIdsSlot::default();
-        intake.drive(Request {
-            rid: "text-ids".to_string().into(),
-            state: RequestState::Received,
-            sink: ResponseSink::Local(tx),
-            kind: RequestKind::Generate(Box::new(GenerateRequest {
+        intake.drive(Request::for_test(
+            "text-ids".to_string().into(),
+            RequestState::Received,
+            ResponseSink::Local(tx),
+            RequestKind::Generate(Box::new(GenerateRequest {
                 rid: "text-ids".to_string().into(),
                 text: Some("hi".into()),
                 prompt_token_ids: Some(slot.clone()),
                 ..Default::default()
             })),
-            pipeline_guard: None,
-        });
+        ));
         let mut req = tok_rx.try_recv().expect("text goes to the tokenizer pool");
         if aborted {
             intake.on_abort(AbortSource::Guard("text-ids".to_string().into()));

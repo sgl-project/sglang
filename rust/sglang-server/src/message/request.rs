@@ -695,6 +695,25 @@ pub struct Request {
     pub(crate) pipeline_guard: Option<crate::utils::inflight::InFlight>,
 }
 
+#[cfg(test)]
+impl Request {
+    /// Unit tests enter the pipeline without a live listener's drain guard.
+    pub(crate) fn for_test(
+        rid: Rid,
+        state: RequestState,
+        sink: ResponseSink,
+        kind: RequestKind,
+    ) -> Self {
+        Self {
+            rid,
+            state,
+            sink,
+            kind,
+            pipeline_guard: None,
+        }
+    }
+}
+
 /// One to_scheduler channel entry: the scalar `header` (msgpack; `input_ids`
 /// and `token_ids_logprob` left nil) plus every non-scalar payload as a named
 /// [`Buffer`], so nothing big goes through msgpack and nothing is copied on
@@ -706,6 +725,18 @@ pub struct SchedulerRequest {
     /// Moved from [`Request::pipeline_guard`]. `Runtime::recv_requests` takes
     /// and releases the poll's guards together before Python conversion.
     pub(crate) pipeline_guard: Option<crate::utils::inflight::InFlight>,
+}
+
+#[cfg(test)]
+impl SchedulerRequest {
+    /// A header-only entry for tests of the scheduler ring.
+    pub(crate) fn for_test(header: Bytes) -> Self {
+        Self {
+            header,
+            buffers: Vec::new(),
+            pipeline_guard: None,
+        }
+    }
 }
 
 /// Request variant — selects the request branch, scheduler wire message, and

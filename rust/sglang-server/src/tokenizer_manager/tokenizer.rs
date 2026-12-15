@@ -210,20 +210,19 @@ mod tests {
         };
         let (sink_tx, _sink_rx) = mpsc::channel(4);
         req_tx
-            .send(Request {
-                rid: "1".into(),
-                state: RequestState::Tokenizing {
+            .send(Request::for_test(
+                "1".into(),
+                RequestState::Tokenizing {
                     then: AfterTokenize::PreSend,
                 },
-                sink: ResponseSink::Local(sink_tx),
-                kind: RequestKind::Generate(Box::new(GenerateRequest {
+                ResponseSink::Local(sink_tx),
+                RequestKind::Generate(Box::new(GenerateRequest {
                     rid: "1".into(),
                     text: Some("hello world".into()),
                     sampling_params: sp,
                     ..Default::default()
                 })),
-                pipeline_guard: None,
-            })
+            ))
             .expect("send");
         drop(req_tx); // closes the loop after one request
 
@@ -249,18 +248,17 @@ mod tests {
         let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
         let (sink_tx, _sink_rx) = mpsc::channel(4);
         req_tx
-            .send(Request {
-                rid: "2".into(),
-                state: RequestState::Tokenizing {
+            .send(Request::for_test(
+                "2".into(),
+                RequestState::Tokenizing {
                     then: AfterTokenize::PreSend,
                 },
-                sink: ResponseSink::Local(sink_tx),
-                kind: RequestKind::Detokenize {
+                ResponseSink::Local(sink_tx),
+                RequestKind::Detokenize {
                     token_ids: vec![1, 2],
                     skip_special_tokens: true,
                 },
-                pipeline_guard: None,
-            })
+            ))
             .expect("send");
         drop(req_tx);
 
@@ -310,30 +308,30 @@ mod tests {
         let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
         let tokenize = |text: &str| {
             let (sink_tx, sink_rx) = mpsc::channel(4);
-            let request = Request {
-                rid: format!("t-{text}").as_str().into(),
-                state: RequestState::Queued,
-                sink: ResponseSink::Local(sink_tx),
-                kind: RequestKind::Tokenize(TokenizeInput::Text {
+            let request = Request::for_test(
+                format!("t-{text}").as_str().into(),
+                RequestState::Queued,
+                ResponseSink::Local(sink_tx),
+                RequestKind::Tokenize(TokenizeInput::Text {
                     text: text.into(),
                     add_special_tokens: true,
                 }),
-                pipeline_guard: None,
-            };
+            );
             (request, sink_rx)
         };
-        let generate = |rid: &str, text: &str| Request {
-            rid: rid.into(),
-            state: RequestState::Tokenizing {
-                then: AfterTokenize::PreSend,
-            },
-            sink: ResponseSink::Local(mpsc::channel(4).0),
-            kind: RequestKind::Generate(Box::new(GenerateRequest {
-                rid: rid.into(),
-                text: Some(text.into()),
-                ..Default::default()
-            })),
-            pipeline_guard: None,
+        let generate = |rid: &str, text: &str| {
+            Request::for_test(
+                rid.into(),
+                RequestState::Tokenizing {
+                    then: AfterTokenize::PreSend,
+                },
+                ResponseSink::Local(mpsc::channel(4).0),
+                RequestKind::Generate(Box::new(GenerateRequest {
+                    rid: rid.into(),
+                    text: Some(text.into()),
+                    ..Default::default()
+                })),
+            )
         };
         let (bad_tokenize, mut bad_sink) = tokenize("boom");
         let (good_tokenize, mut good_sink) = tokenize("hi there");
@@ -410,20 +408,19 @@ mod tests {
             let (req_tx, req_rx) = flume::unbounded::<Request>();
             let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
             req_tx
-                .send(Request {
-                    rid: "1".into(),
-                    state: RequestState::Tokenizing {
+                .send(Request::for_test(
+                    "1".into(),
+                    RequestState::Tokenizing {
                         then: AfterTokenize::PreSend,
                     },
-                    sink: ResponseSink::Local(tokio::sync::mpsc::channel(4).0),
-                    kind: RequestKind::Generate(Box::new(GenerateRequest {
+                    ResponseSink::Local(tokio::sync::mpsc::channel(4).0),
+                    RequestKind::Generate(Box::new(GenerateRequest {
                         rid: "1".into(),
                         text: Some("hi".into()),
                         chat_prompt,
                         ..Default::default()
                     })),
-                    pipeline_guard: None,
-                })
+                ))
                 .expect("send");
             drop(req_tx);
             TokenizerWorker::new(req_rx, tm_tx, Arc::new(MarkedTokenizer), Default::default())
@@ -460,16 +457,15 @@ mod tests {
             let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
             let (sink_tx, mut sink_rx) = tokio::sync::mpsc::channel(4);
             req_tx
-                .send(Request {
-                    rid: "t".into(),
-                    state: RequestState::Queued,
-                    sink: ResponseSink::Local(sink_tx),
-                    kind: RequestKind::Tokenize(TokenizeInput::Text {
+                .send(Request::for_test(
+                    "t".into(),
+                    RequestState::Queued,
+                    ResponseSink::Local(sink_tx),
+                    RequestKind::Tokenize(TokenizeInput::Text {
                         text: text.into(),
                         add_special_tokens,
                     }),
-                    pipeline_guard: None,
-                })
+                ))
                 .expect("send");
             drop(req_tx);
             TokenizerWorker::new(req_rx, tm_tx, Arc::new(MarkedTokenizer), Default::default())
