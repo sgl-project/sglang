@@ -23,7 +23,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
-# The restore transaction itself (CRIU, cuda-checkpoint, pidfd pinning, the
+# The restore transaction itself (CRIU with cuda_plugin, pidfd pinning, the
 # release handshake) needs a real engine and is covered by the GPU end-to-end
 # run of `sglang snapshot create|restore`; these tests cover the parts that
 # decide what the runtime is allowed to touch, and how it reports failures.
@@ -71,20 +71,204 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
     # ------------------------------------------------------------------ #
     # preflight and capture-side checks
     # ------------------------------------------------------------------ #
-    def test_preflight_reports_missing_tools_and_pidfd(self):
+    def test_preflight_reports_missing_tools_version_plugin_and_pidfd(self):
         with patch.object(runtime_module.shutil, "which", return_value=None):
             with self.assertRaises(SnapshotRuntimeFailure) as error:
                 self.runtime.preflight("create", self.artifact_path)
-        for tool in ("criu", "cuda-checkpoint", "nvidia-smi"):
+        for tool in ("criu", "nvidia-smi"):
             self.assertIn(tool, str(error.exception))
+
+        # Version parsing edge cases and non-zero exit rejection.
+        self.assertEqual(runtime_module._parse_criu_version("Version: 4.3"), (4, 3))
+        self.assertEqual(runtime_module._parse_criu_version("Version: 4.10"), (4, 10))
+        self.assertEqual(
+            runtime_module._parse_criu_version("Version: 4.2.9"), (4, 2, 9)
+        )
+        self.assertIsNone(runtime_module._parse_criu_version("not a version"))
+        failed_proc = subprocess.CompletedProcess(
+            ["criu", "--version"], 127, "", "error while loading shared libraries"
+        )
+        with patch.object(runtime_module.subprocess, "run", return_value=failed_proc):
+            with self.assertRaisesRegex(SnapshotRuntimeFailure, "failed with 127"):
+                self.runtime._tool_version(["criu", "--version"])
+
+        plugin_dir = self.artifact_path / "criu-plugins"
+        plugin_dir.mkdir()
+        (plugin_dir / "cuda_plugin.so").write_bytes(b"plugin")
+
+        # Older CRIU releases (< 4.3) and missing cuda_plugin.so fail at preflight.
+        with (
+            patch.object(runtime_module.shutil, "which", return_value="/bin/true"),
+            patch.object(self.runtime, "_tool_version", return_value="Version: 4.2"),
+            patch.dict(
+                os.environ,
+                {"SGLANG_CRIU_PLUGIN_DIR": str(self.artifact_path / "missing")},
+            ),
+        ):
+            with self.assertRaises(SnapshotRuntimeFailure) as error:
+                self.runtime.preflight("create", self.artifact_path)
+        self.assertIn("CRIU 4.3 or newer", str(error.exception))
+        self.assertIn("cuda_plugin.so", str(error.exception))
+
+        # Unreadable cuda_plugin.so fails at preflight instead of crashing later.
+        unreadable_runtime = SnapshotRuntime()
+        with (
+            patch.object(runtime_module.shutil, "which", return_value="/bin/true"),
+            patch.object(
+                unreadable_runtime, "_tool_version", return_value="Version: 4.3.1"
+            ),
+            patch.object(runtime_module.os, "access", return_value=False),
+            patch.dict(os.environ, {"SGLANG_CRIU_PLUGIN_DIR": str(plugin_dir)}),
+        ):
+            with self.assertRaisesRegex(SnapshotRuntimeFailure, "not readable"):
+                unreadable_runtime.preflight("create", self.artifact_path)
+
+        # Auto-discovery finds cuda_plugin.so in <prefix>/lib/criu relative to criu
+        # and does not fall back to system directories for custom prefixes.
+        prefix = self.artifact_path / "criu-prefix"
+        fake_criu = prefix / "sbin" / "criu"
+        fake_criu.parent.mkdir(parents=True)
+        fake_criu.write_text("")
+        custom_search = runtime_module._plugin_search_dirs(str(fake_criu))
+        self.assertNotIn(Path("/usr/local/lib/criu"), custom_search)
+        self.assertNotIn(Path("/usr/lib/criu"), custom_search)
+
+        missing_auto = SnapshotRuntime()
+        with (
+            patch.object(runtime_module.shutil, "which", return_value=str(fake_criu)),
+            patch.object(missing_auto, "_tool_version", return_value="Version: 4.3.1"),
+            patch.dict(os.environ, {"SGLANG_CRIU_PLUGIN_DIR": "", "CRIU_LIBS_DIR": ""}),
+        ):
+            with self.assertRaisesRegex(SnapshotRuntimeFailure, "cuda_plugin.so"):
+                missing_auto.preflight("create", self.artifact_path)
+
+        auto_plugin_dir = prefix / "lib" / "criu"
+        auto_plugin_dir.mkdir(parents=True)
+        (auto_plugin_dir / "cuda_plugin.so").write_bytes(b"plugin")
+        auto_runtime = SnapshotRuntime()
+        with (
+            patch.object(runtime_module.shutil, "which", return_value=str(fake_criu)),
+            patch.object(auto_runtime, "_tool_version", return_value="Version: 4.3.1"),
+            patch.dict(os.environ, {"SGLANG_CRIU_PLUGIN_DIR": "", "CRIU_LIBS_DIR": ""}),
+        ):
+            auto_runtime.preflight("create", self.artifact_path)
+            self.assertEqual(
+                auto_runtime.criu_plugin_dir, Path(os.path.abspath(auto_plugin_dir))
+            )
+
+        # Pre-r580 driver without cuda-checkpoint fails preflight; r580+ passes.
+        def which_no_ckpt(name):
+            return None if name == "cuda-checkpoint" else "/bin/true"
+
+        for driver, should_fail in (("570.124.06", True), ("580.105.08", False)):
+            with self.subTest(driver=driver):
+                drv_runtime = SnapshotRuntime()
+                with (
+                    patch.object(
+                        runtime_module.shutil, "which", side_effect=which_no_ckpt
+                    ),
+                    patch.object(
+                        drv_runtime, "_tool_version", return_value="Version: 4.3.1"
+                    ),
+                    patch.object(
+                        drv_runtime, "_host_driver_version", return_value=driver
+                    ),
+                    patch.dict(os.environ, {"SGLANG_CRIU_PLUGIN_DIR": str(plugin_dir)}),
+                ):
+                    if should_fail:
+                        with self.assertRaisesRegex(
+                            SnapshotRuntimeFailure, "cuda-checkpoint"
+                        ):
+                            drv_runtime.preflight("create", self.artifact_path)
+                    else:
+                        drv_runtime.preflight("create", self.artifact_path)
+
+        # CRIU_LIBS_DIR fallback works and SGLANG_CRIU_PLUGIN_DIR takes precedence.
+        criu_libs_runtime = SnapshotRuntime()
+        with (
+            patch.object(runtime_module.shutil, "which", return_value="/bin/true"),
+            patch.object(
+                criu_libs_runtime, "_tool_version", return_value="Version: 4.3.1"
+            ),
+            patch.dict(
+                os.environ,
+                {"SGLANG_CRIU_PLUGIN_DIR": "", "CRIU_LIBS_DIR": str(plugin_dir)},
+            ),
+        ):
+            criu_libs_runtime.preflight("create", self.artifact_path)
+            self.assertEqual(
+                criu_libs_runtime.criu_plugin_dir, Path(os.path.abspath(plugin_dir))
+            )
 
         with (
             patch.object(runtime_module.shutil, "which", return_value="/bin/true"),
+            patch.object(self.runtime, "_tool_version", return_value="Version: 4.3.1"),
+            patch.dict(os.environ, {"SGLANG_CRIU_PLUGIN_DIR": str(plugin_dir)}),
             patch.object(runtime_module.os, "pidfd_open", None, create=True),
         ):
             with self.assertRaisesRegex(SnapshotRuntimeFailure, "pidfd"):
                 self.runtime.preflight("restore", self.artifact_path)
             self.runtime.preflight("create", self.artifact_path)
+
+    def test_criu_dump_and_restore_isolate_cuda_plugin_and_timeouts(self):
+        plugin_dir = self.artifact_path / "criu-plugins"
+        plugin_dir.mkdir()
+        (plugin_dir / "cuda_plugin.so").write_bytes(b"plugin")
+        # Sibling plugins must NOT be exposed to CRIU via --libdir.
+        (plugin_dir / "amdgpu_plugin.so").write_bytes(b"unrelated")
+        observed = []
+
+        def fake_run(cmd, *args, **kwargs):
+            libdir = Path(cmd[cmd.index("--libdir") + 1])
+            entries = sorted(p.name for p in libdir.iterdir())
+            observed.append((cmd, libdir, entries))
+
+        def which_no_ckpt(name):
+            return None if name == "cuda-checkpoint" else "/usr/sbin/criu"
+
+        with (
+            patch.object(runtime_module.shutil, "which", side_effect=which_no_ckpt),
+            patch.dict(os.environ, {"SGLANG_CRIU_PLUGIN_DIR": str(plugin_dir)}),
+            patch.object(self.runtime, "_run", side_effect=fake_run),
+        ):
+            self.runtime.dump_process_tree(ROOT_PID, self.artifact_path, 120.5)
+            self.runtime.restore_process_tree(
+                self.artifact_path,
+                self.artifact_path / "work",
+                self.artifact_path / "work" / "root.pid",
+                [("pipe:[1]", 1), ("pipe:[2]", 2)],
+                90,
+            )
+
+        (
+            (dump_cmd, dump_libdir, dump_entries),
+            (
+                restore_cmd,
+                restore_libdir,
+                restore_entries,
+            ),
+        ) = observed
+        self.assertEqual(dump_entries, ["cuda_plugin.so"])
+        self.assertEqual(restore_entries, ["cuda_plugin.so"])
+        self.assertFalse(dump_libdir.exists())
+        self.assertFalse(restore_libdir.exists())
+
+        self.assertEqual(dump_cmd[:2], ["/usr/sbin/criu", "dump"])
+        self.assertEqual(dump_cmd[dump_cmd.index("--timeout") + 1], "115")
+        self.assertIn("--plugin-option=cuda_plugin.timeout=115", dump_cmd)
+        self.assertIn("--plugin-option=cuda_plugin.backend=driver-api", dump_cmd)
+
+        self.assertEqual(restore_cmd[:2], ["/usr/sbin/criu", "restore"])
+        self.assertIn("--plugin-option=cuda_plugin.timeout=85", restore_cmd)
+        self.assertIn("--plugin-option=cuda_plugin.backend=driver-api", restore_cmd)
+
+        # _run() wraps TimeoutExpired into SnapshotRuntimeFailure.
+        with self.assertRaisesRegex(SnapshotRuntimeFailure, "timed out after"):
+            self.runtime._run(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                self.artifact_path / "work" / "timeout.log",
+                0.05,
+            )
 
     def test_cuda_holders_require_exactly_one_gpu(self):
         rows = "99999991, GPU-1\n99999992, GPU-1\n1234, GPU-2\n"

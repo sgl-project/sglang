@@ -128,7 +128,8 @@ class TestSnapshotManifest(SnapshotArtifacts, CustomTestCase):
         self.write(self.manifest())
         with self.assertRaises(SnapshotCompatibilityError) as error:
             load_manifest(
-                self.artifact_path, identity=identity(gpu_uuid="GPU-2", criu="4.3")
+                self.artifact_path,
+                identity=identity(gpu_uuid="GPU-2", criu="Version: 4.4"),
             )
         self.assertIn("gpu_uuid", str(error.exception))
         self.assertIn("criu", str(error.exception))
@@ -146,6 +147,9 @@ class TestSnapshotManifest(SnapshotArtifacts, CustomTestCase):
                 "SGLANG_API_KEY": "secret",
                 "SGLANG_SNAPSHOT_DIR": "/artifact",
                 "SGLANG_SNAPSHOT_ENGINE": "1",
+                "SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE": "tcp://127.0.0.1:29500",
+                "SGLANG_CRIU": "/opt/criu/sbin/criu",
+                "SGLANG_CRIU_PLUGIN_DIR": "/opt/criu/lib/criu",
                 "GLOO_SOCKET_IFNAME": "eth0",
                 "CUDA_VISIBLE_DEVICES": "4",
                 "HF_HOME": "/hf",
@@ -164,8 +168,8 @@ class TestSnapshotManifest(SnapshotArtifacts, CustomTestCase):
             gpu_uuid="GPU-1",
             gpu_name="NVIDIA GPU",
             driver_version="580.1",
-            criu_version="Version: 4.2",
-            cuda_checkpoint_sha256="abc",
+            criu_version="Version: 4.3.1",
+            cuda_plugin_sha256="abc",
         )
         with tempfile.TemporaryDirectory() as directory:
             model = Path(directory)
@@ -180,7 +184,8 @@ class TestSnapshotManifest(SnapshotArtifacts, CustomTestCase):
                     model_path=str(model), environment={"SGLANG_A": "1"}, **captured
                 )
             self.assertEqual([entry.path for entry in built.model], ["config.json"])
-            self.assertEqual(built.criu, "Version: 4.2")
+            self.assertEqual(built.criu, "Version: 4.3.1")
+            self.assertEqual(built.cuda_plugin, "abc")
 
             with patch.object(manifest, "_code_digest", return_value="code"):
                 with self.assertRaisesRegex(

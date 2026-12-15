@@ -408,10 +408,10 @@ class Envs:
     # barriers engage on this marker, so a leftover SGLANG_SNAPSHOT_DIR in an
     # operator's environment cannot park a plain serve.
     SGLANG_SNAPSHOT_ENGINE = EnvBool(False)
-    # External tools used by `sglang snapshot`, so the commands can be pointed
-    # at wrappers when the binaries are not named or not on PATH.
+    # External CRIU binary and optional plugin directory used by `sglang snapshot`
+    # when CRIU or its `cuda_plugin.so` is installed outside standard locations.
     SGLANG_CRIU = EnvStr("criu")
-    SGLANG_CUDA_CHECKPOINT = EnvStr("cuda-checkpoint")
+    SGLANG_CRIU_PLUGIN_DIR = EnvStr("")
 
     # ===================================================================
     # HTTP server and health

@@ -117,9 +117,39 @@ class TestSnapshotController(SnapshotArtifacts, CustomTestCase):
         self.assertIn("engine died", (artifact / "failure.json").read_text())
         self.assertTrue((artifact / "control" / control.ABORT).exists())
 
+        runtime.discard_new_link_remaps.assert_called_once_with(set())
+
         (self.artifact_path / "existing").mkdir(mode=0o700)
         with self.assertRaisesRegex(SnapshotUsageError, "already exists"):
             self.create(self.mock_runtime(), output=self.artifact_path / "existing")
+
+    def test_create_success_cleans_up_new_link_remaps(self):
+        runtime = self.mock_runtime()
+        runtime.launch_child.return_value = 99999991
+        runtime.wait_ready.return_value = self.engine_info()
+        inv = SimpleNamespace(
+            root_pid=99999991,
+            pids=[99999991],
+            cuda_pids=[99999991],
+            files=[],
+            dev_shm=[],
+        )
+        runtime.inventory.return_value = inv
+
+        def fake_dump(artifact_path, inventory, timeout):
+            write_json_atomic(
+                artifact_path / control.CONTROL_DIRNAME / control.SCHEDULER,
+                msgspec.to_builtins(
+                    control.SchedulerInfo(
+                        gpu_uuid="GPU-1", canary=self.manifest().canary
+                    )
+                ),
+            )
+            return inventory
+
+        runtime.dump.side_effect = fake_dump
+        self.create(runtime)
+        runtime.discard_new_link_remaps.assert_called_once_with(set())
 
     # ------------------------------------------------------------------ #
     # restore

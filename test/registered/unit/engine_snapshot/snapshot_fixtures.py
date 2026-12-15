@@ -44,8 +44,8 @@ def identity(**overrides):
         sglang_kernel="0.4.6",
         transformers="5.12.1",
         triton="3.5.0",
-        criu="Version: 4.2",
-        cuda_checkpoint="abc",
+        criu="Version: 4.3.1",
+        cuda_plugin="abc",
         environment=[],
     )
     return msgspec.structs.replace(built, **overrides) if overrides else built

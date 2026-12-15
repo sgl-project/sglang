@@ -56,10 +56,13 @@ IDENTITY_ENV_PREFIXES = (
 # Names carrying credentials are neither hashed nor compared: they differ
 # between operators by design and must not gate a restore.
 _REDACTED_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
-# Set per artifact for the create child only; never part of the contract.
+# Set per operation or used only to locate host tools; never part of the contract.
 _TRANSPORT_ENV_NAMES = (
     "SGLANG_SNAPSHOT_DIR",
     "SGLANG_SNAPSHOT_ENGINE",
+    "SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE",
+    "SGLANG_CRIU",
+    "SGLANG_CRIU_PLUGIN_DIR",
     "GLOO_SOCKET_IFNAME",
 )
 
@@ -124,7 +127,7 @@ class SnapshotIdentity(msgspec.Struct, forbid_unknown_fields=True, frozen=True):
     transformers: str
     triton: str
     criu: str
-    cuda_checkpoint: str
+    cuda_plugin: str
     environment: list[SnapshotEnvironmentEntry]
 
 
@@ -260,7 +263,7 @@ def build_identity(
     gpu_name,
     driver_version,
     criu_version,
-    cuda_checkpoint_sha256,
+    cuda_plugin_sha256,
     environment=None,
 ):
     """Describe the runtime a captured engine may be restored into."""
@@ -281,7 +284,7 @@ def build_identity(
         transformers=_package_version("transformers"),
         triton=_package_version("triton"),
         criu=criu_version,
-        cuda_checkpoint=cuda_checkpoint_sha256,
+        cuda_plugin=cuda_plugin_sha256,
         environment=_environment_entries(
             os.environ if environment is None else environment
         ),

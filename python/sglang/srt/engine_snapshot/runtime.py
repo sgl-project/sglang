@@ -2,14 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 """Low-level runtime for initialized engine snapshots.
 
-Groups the process, CRIU, cuda-checkpoint, artifact-file and /dev/shm
+Groups the process, CRIU (with its CUDA plugin), artifact-file and /dev/shm
 operations the controller needs, so the controller stays a thin, transactional
 orchestrator. Everything CRIU reopens is carried inside the artifact, and the
 runtime only signals processes it owns: children it started, trees it pinned,
 or processes carrying the artifact's marker.
 """
 
+import contextlib
 import errno
+import math
 import os
 import random
 import re
@@ -72,6 +74,12 @@ _CACHE_ROOT_PREFIXES = _cache_root_prefixes()
 _ALIVE_POLL_SECONDS = 0.05
 _CLEANUP_GRACE_SECONDS = 0.5
 _CLEANUP_TIMEOUT_SECONDS = 10.0
+_MIN_CRIU_VERSION = (4, 3)
+_MIN_DIRECT_DRIVER_MAJOR = 580
+_CRIU_TIMEOUT_CUSHION_SECONDS = 5
+_CUDA_PLUGIN_NAME = "cuda_plugin.so"
+_CRIU_VERSION_PATTERN = re.compile(r"\bVersion:\s*(\d+)\.(\d+)(?:\.(\d+))?")
+_DRIVER_MAJOR_PATTERN = re.compile(r"^\s*(\d+)\b")
 
 
 class EngineInventory(msgspec.Struct, forbid_unknown_fields=True, frozen=True):
@@ -92,6 +100,78 @@ def _find_tool(name, configured, variable=None):
         hint = f" or set {variable} to its executable" if variable else ""
         raise SnapshotRuntimeFailure(f"Install {name}{hint}")
     return path
+
+
+def _parse_criu_version(banner):
+    match = _CRIU_VERSION_PATTERN.search(banner)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups() if part is not None)
+
+
+def _parse_driver_major(driver_version):
+    match = _DRIVER_MAJOR_PATTERN.match(driver_version)
+    return int(match.group(1)) if match is not None else None
+
+
+def _is_under(path, prefix):
+    normalized = os.path.abspath(path)
+    root = os.path.abspath(prefix).rstrip(os.sep) + os.sep
+    return normalized.startswith(root)
+
+
+def _plugin_search_dirs(criu_path):
+    raw = Path(os.path.abspath(criu_path))
+    resolved = raw.resolve()
+    candidates = [
+        raw.parent.parent / "lib" / "criu",
+        raw.parent.parent / "lib64" / "criu",
+        raw.parent / "plugins",
+        resolved.parent.parent / "lib" / "criu",
+        resolved.parent.parent / "lib64" / "criu",
+        resolved.parent / "plugins",
+    ]
+    # Only fall back to system plugin directories when CRIU itself lives under
+    # the matching system prefix, so a custom CRIU 4.3 install never silently
+    # loads an older system cuda_plugin.so.
+    if _is_under(raw, "/usr/local") or _is_under(resolved, "/usr/local"):
+        candidates.append(Path("/usr/local/lib/criu"))
+    if any(
+        _is_under(path, prefix)
+        for path in (raw, resolved)
+        for prefix in ("/usr", "/bin", "/sbin")
+    ):
+        candidates.extend((Path("/usr/lib/criu"), Path("/usr/lib64/criu")))
+    seen = set()
+    unique = []
+    for candidate in candidates:
+        key = os.path.abspath(candidate)
+        if key not in seen:
+            seen.add(key)
+            unique.append(Path(key))
+    return unique
+
+
+def _check_plugin_file(directory, source=None):
+    plugin = directory / _CUDA_PLUGIN_NAME
+    if not plugin.is_file():
+        if source is not None:
+            raise SnapshotRuntimeFailure(
+                f"CRIU CUDA plugin ({_CUDA_PLUGIN_NAME}) not found in "
+                f"{source}={directory}"
+            )
+        return False
+    if not os.access(plugin, os.R_OK):
+        raise SnapshotRuntimeFailure(f"CRIU CUDA plugin is not readable: {plugin}")
+    return True
+
+
+def _criu_internal_timeout(timeout):
+    # Leave a small cushion below `_run()`'s SIGKILL deadline so CRIU can
+    # finish rollback, network unlock, and log flushing on timeout.
+    if timeout > _CRIU_TIMEOUT_CUSHION_SECONDS * 2:
+        return max(1, math.floor(timeout) - _CRIU_TIMEOUT_CUSHION_SECONDS)
+    return max(1, math.floor(timeout))
 
 
 def _inside(path, artifact_path):
@@ -121,7 +201,7 @@ def _stdio_resource(fd):
 
 
 class SnapshotRuntime:
-    """CRIU / cuda-checkpoint / process / artifact-file / /dev/shm operations."""
+    """CRIU (with cuda_plugin) / process / artifact-file / /dev/shm operations."""
 
     SHM_DIR = Path("/dev/shm")
     CRIU_ARGS = [
@@ -135,10 +215,10 @@ class SnapshotRuntime:
 
     def __init__(self):
         # Resolve external tools lazily so the file, /dev/shm and process
-        # helpers stay usable without criu/cuda-checkpoint on PATH (unit tests);
-        # preflight resolves all of them before an operation starts.
+        # helpers stay usable without criu on PATH (unit tests); preflight
+        # resolves all of them before an operation starts.
         self._criu = None
-        self._cuda_checkpoint = None
+        self._criu_plugin_dir = None
         self._nvidia_smi = None
         self._children = {}
         self._restored = {}
@@ -150,14 +230,30 @@ class SnapshotRuntime:
         return self._criu
 
     @property
-    def cuda_checkpoint(self):
-        if self._cuda_checkpoint is None:
-            self._cuda_checkpoint = _find_tool(
-                "cuda-checkpoint",
-                envs.SGLANG_CUDA_CHECKPOINT.get(),
-                "SGLANG_CUDA_CHECKPOINT",
+    def criu_plugin_dir(self):
+        if self._criu_plugin_dir is None:
+            for variable, configured in (
+                ("SGLANG_CRIU_PLUGIN_DIR", envs.SGLANG_CRIU_PLUGIN_DIR.get()),
+                ("CRIU_LIBS_DIR", os.environ.get("CRIU_LIBS_DIR", "")),
+            ):
+                if configured:
+                    directory = Path(os.path.abspath(os.path.expanduser(configured)))
+                    _check_plugin_file(directory, source=variable)
+                    self._criu_plugin_dir = directory
+                    return self._criu_plugin_dir
+            for candidate in _plugin_search_dirs(self.criu):
+                if _check_plugin_file(candidate):
+                    self._criu_plugin_dir = candidate
+                    return self._criu_plugin_dir
+            raise SnapshotRuntimeFailure(
+                f"Install CRIU 4.3+ with {_CUDA_PLUGIN_NAME} or set "
+                "SGLANG_CRIU_PLUGIN_DIR to the directory containing it"
             )
-        return self._cuda_checkpoint
+        return self._criu_plugin_dir
+
+    @property
+    def cuda_plugin(self):
+        return self.criu_plugin_dir / _CUDA_PLUGIN_NAME
 
     @property
     def nvidia_smi(self):
@@ -179,7 +275,12 @@ class SnapshotRuntime:
                 env=env,
             )
             try:
-                code = process.wait(timeout=timeout)
+                try:
+                    code = process.wait(timeout=timeout)
+                except subprocess.TimeoutExpired as error:
+                    raise SnapshotRuntimeFailure(
+                        f"{command[0]} timed out after {timeout:g}s; see {log_path}"
+                    ) from error
                 if code:
                     raise SnapshotRuntimeFailure(
                         f"{command[0]} exited with {code}; see {log_path}"
@@ -219,18 +320,73 @@ class SnapshotRuntime:
     # ------------------------------------------------------------------ #
     # preflight and identity
     # ------------------------------------------------------------------ #
+    def _criu_version(self):
+        return self._tool_version([self.criu, "--version"])
+
+    def _require_criu_version(self):
+        banner = self._criu_version()
+        parsed = _parse_criu_version(banner)
+        if parsed is None or parsed < _MIN_CRIU_VERSION:
+            min_text = ".".join(map(str, _MIN_CRIU_VERSION))
+            raise SnapshotRuntimeFailure(
+                f"CRIU {min_text} or newer is required (found: {banner})"
+            )
+        return banner
+
+    def _host_driver_version(self):
+        output = self._capture(
+            [
+                self.nvidia_smi,
+                "--query-gpu=driver_version",
+                "--format=csv,noheader",
+            ]
+        ).strip()
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        if not lines:
+            raise SnapshotRuntimeFailure("nvidia-smi reported no driver version")
+        return lines[0]
+
+    def _require_cuda_backend(self):
+        if shutil.which("cuda-checkpoint") is not None:
+            return
+        driver_version = self._host_driver_version()
+        major = _parse_driver_major(driver_version)
+        if major is None or major < _MIN_DIRECT_DRIVER_MAJOR:
+            raise SnapshotRuntimeFailure(
+                f"NVIDIA driver {driver_version} requires cuda-checkpoint "
+                "(with --action support) on PATH for CRIU cuda_plugin; "
+                f"r{_MIN_DIRECT_DRIVER_MAJOR}+ drivers use the CUDA Driver API directly"
+            )
+
     def preflight(self, action, artifact_path):
         """Refuse to start when this host cannot finish the operation."""
         unavailable = []
-        for name, resolve in (
-            ("criu", lambda: self.criu),
-            ("cuda-checkpoint", lambda: self.cuda_checkpoint),
-            ("nvidia-smi", lambda: self.nvidia_smi),
-        ):
+        criu_available = False
+        try:
+            self.criu
+            criu_available = True
+        except SnapshotRuntimeFailure as error:
+            unavailable.append(f"criu: {error}")
+        if criu_available:
+            for name, check in (
+                ("criu", self._require_criu_version),
+                ("cuda_plugin", lambda: self.criu_plugin_dir),
+            ):
+                try:
+                    check()
+                except SnapshotRuntimeFailure as error:
+                    unavailable.append(f"{name}: {error}")
+        nvidia_available = False
+        try:
+            self.nvidia_smi
+            nvidia_available = True
+        except SnapshotRuntimeFailure as error:
+            unavailable.append(f"nvidia-smi: {error}")
+        if nvidia_available:
             try:
-                resolve()
+                self._require_cuda_backend()
             except SnapshotRuntimeFailure as error:
-                unavailable.append(f"{name}: {error}")
+                unavailable.append(f"cuda_plugin: {error}")
         if unavailable:
             raise SnapshotRuntimeFailure(
                 "snapshot dependencies are unavailable: " + "; ".join(unavailable)
@@ -246,13 +402,21 @@ class SnapshotRuntime:
 
     def current_identity(self, model_path, gpu_uuid, environment=None):
         gpu_name, driver_version = self._gpu_details(gpu_uuid)
+        criu_version = self._require_criu_version()
+        plugin_path = self.cuda_plugin
+        try:
+            plugin_sha256 = sha256_file(plugin_path)
+        except OSError as error:
+            raise SnapshotRuntimeFailure(
+                f"cannot read CRIU CUDA plugin {plugin_path}: {error}"
+            ) from error
         return build_identity(
             model_path=model_path,
             gpu_uuid=gpu_uuid,
             gpu_name=gpu_name,
             driver_version=driver_version,
-            criu_version=self._tool_version([self.criu, "--version"]),
-            cuda_checkpoint_sha256=sha256_file(Path(self.cuda_checkpoint)),
+            criu_version=criu_version,
+            cuda_plugin_sha256=plugin_sha256,
             environment=environment,
         )
 
@@ -283,6 +447,12 @@ class SnapshotRuntime:
             result = subprocess.run(command, capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.SubprocessError) as error:
             raise SnapshotRuntimeFailure(f"cannot run {command[0]}: {error}") from error
+        if result.returncode:
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            suffix = f": {detail[-1]}" if detail else ""
+            raise SnapshotRuntimeFailure(
+                f"{command[0]} failed with {result.returncode}{suffix}"
+            )
         output = (result.stdout or result.stderr).strip().splitlines()
         if not output:
             raise SnapshotRuntimeFailure(f"{command[0]} reported no version")
@@ -303,10 +473,9 @@ class SnapshotRuntime:
     def cuda_holders(self, pids):
         """Return the captured pids that hold GPU state, and that GPU's UUID.
 
-        ``nvidia-smi`` reports the processes with a compute context, but a
-        process that only opened the device still maps ``/dev/nvidia*``; CRIU
-        refuses to dump that mapping unless ``cuda-checkpoint`` handled the
-        process as well, so both views are unioned.
+        ``nvidia-smi`` reports the processes with a compute context, while
+        processes that also opened a device node map ``/dev/nvidia*``; both
+        views are unioned for the recorded CUDA holder list.
         """
         rows = self._capture(
             [
@@ -625,39 +794,61 @@ class SnapshotRuntime:
             os.close(pidfd)
 
     # ------------------------------------------------------------------ #
-    # cuda-checkpoint
-    # ------------------------------------------------------------------ #
-    def cuda_action(self, pids, action, work, timeout):
-        for pid in pids:
-            command = [self.cuda_checkpoint, "--action", action, "--pid", str(pid)]
-            if action == "lock":
-                # cuda-checkpoint takes milliseconds here, the wait takes seconds.
-                command += ["--timeout", str(int(timeout * 1000))]
-            self._run(command, work / f"cuda-{action}-{pid}.log", timeout)
-
-    # ------------------------------------------------------------------ #
     # criu
     # ------------------------------------------------------------------ #
+    @contextlib.contextmanager
+    def _isolated_plugin_dir(self, work):
+        """Stage a private --libdir containing only the verified cuda_plugin.so.
+
+        CRIU dlopens every ``*.so`` in ``--libdir`` and aborts if any sibling
+        plugin (such as ``amdgpu_plugin.so`` installed alongside ``cuda_plugin.so``)
+        fails to load or initialize on an NVIDIA host.
+        """
+        plugin_target = self.cuda_plugin.resolve()
+        with tempfile.TemporaryDirectory(prefix="criu-plugin-", dir=work) as libdir:
+            (Path(libdir) / _CUDA_PLUGIN_NAME).symlink_to(plugin_target)
+            yield libdir
+
+    def _criu_plugin_args(self, libdir, timeout):
+        seconds = _criu_internal_timeout(timeout)
+        args = [
+            "--libdir",
+            str(libdir),
+            f"--plugin-option=cuda_plugin.timeout={seconds}",
+        ]
+        if shutil.which("cuda-checkpoint") is None:
+            # Force Driver API when cuda-checkpoint is absent so CRIU fails
+            # loudly if libcuda.so.1 cannot be loaded instead of silently
+            # disabling cuda_plugin under auto selection.
+            args.append("--plugin-option=cuda_plugin.backend=driver-api")
+        return args
+
     def dump_process_tree(self, root_pid, artifact_path, timeout):
-        self._run(
-            [
-                self.criu,
-                "dump",
-                "--tree",
-                str(root_pid),
-                "--images-dir",
-                str(artifact_path / "images"),
-                "--work-dir",
-                str(artifact_path / "work"),
-                *self.CRIU_ARGS,
-                "-o",
-                "dump.log",
-                "-v4",
-            ],
-            artifact_path / "work/dump-command.log",
-            timeout,
-            env=dict(os.environ, SGLANG_SNAPSHOT_DIR=str(artifact_path)),
-        )
+        work = artifact_path / "work"
+        seconds = _criu_internal_timeout(timeout)
+        with self._isolated_plugin_dir(work) as libdir:
+            self._run(
+                [
+                    self.criu,
+                    "dump",
+                    "--tree",
+                    str(root_pid),
+                    "--images-dir",
+                    str(artifact_path / "images"),
+                    "--work-dir",
+                    str(work),
+                    "--timeout",
+                    str(seconds),
+                    *self._criu_plugin_args(libdir, timeout),
+                    *self.CRIU_ARGS,
+                    "-o",
+                    "dump.log",
+                    "-v4",
+                ],
+                work / "dump-command.log",
+                timeout,
+                env=dict(os.environ, SGLANG_SNAPSHOT_DIR=str(artifact_path)),
+            )
 
     def restore_process_tree(self, artifact_path, work, pidfile, streams, timeout):
         # The captured streams are remapped onto the caller's descriptors, so
@@ -667,28 +858,30 @@ class SnapshotRuntime:
             for resource, fd in streams
             for argument in ("--inherit-fd", f"fd[{fd}]:{resource}")
         ]
-        self._run(
-            [
-                self.criu,
-                "restore",
-                "--images-dir",
-                str(artifact_path / "images"),
-                "--work-dir",
-                str(work),
-                *self.CRIU_ARGS,
-                "--restore-detached",
-                "--pidfile",
-                str(pidfile),
-                *inherit,
-                "-o",
-                "restore.log",
-                "-v4",
-            ],
-            work / "command.log",
-            timeout,
-            pass_fds=tuple(fd for _resource, fd in streams),
-            env=dict(os.environ, SGLANG_SNAPSHOT_DIR=str(artifact_path)),
-        )
+        with self._isolated_plugin_dir(work) as libdir:
+            self._run(
+                [
+                    self.criu,
+                    "restore",
+                    "--images-dir",
+                    str(artifact_path / "images"),
+                    "--work-dir",
+                    str(work),
+                    *self._criu_plugin_args(libdir, timeout),
+                    *self.CRIU_ARGS,
+                    "--restore-detached",
+                    "--pidfile",
+                    str(pidfile),
+                    *inherit,
+                    "-o",
+                    "restore.log",
+                    "-v4",
+                ],
+                work / "command.log",
+                timeout,
+                pass_fds=tuple(fd for _resource, fd in streams),
+                env=dict(os.environ, SGLANG_SNAPSHOT_DIR=str(artifact_path)),
+            )
 
     def _read_restored_pid(self, pidfile):
         try:
@@ -1005,10 +1198,7 @@ class SnapshotRuntime:
         )
 
     def dump(self, artifact_path, inventory, timeout):
-        work = artifact_path / "work"
         remaps_before = set(self.SHM_DIR.glob("link_remap.*"))
-        self.cuda_action(inventory.cuda_pids, "lock", work, timeout)
-        self.cuda_action(inventory.cuda_pids, "checkpoint", work, timeout)
         self.dump_process_tree(inventory.root_pid, artifact_path, timeout)
         new_remaps = set(self.SHM_DIR.glob("link_remap.*")) - remaps_before
         return msgspec.structs.replace(
@@ -1130,8 +1320,6 @@ class SnapshotRuntime:
                     "restored root process PID differs from manifest"
                 )
             self.pin_restored_tree(artifact_path, manifest.root_pid, manifest.pids)
-            self.cuda_action(manifest.cuda_pids, "restore", work, timeout)
-            self.cuda_action(manifest.cuda_pids, "unlock", work, timeout)
         except BaseException as error:
             failures = []
             self.stop_restored_tree(manifest.root_pid, artifact_path, failures)

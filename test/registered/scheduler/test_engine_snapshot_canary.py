@@ -148,7 +148,7 @@ def _stub_manifest(
             transformers="0",
             triton="0",
             criu="0",
-            cuda_checkpoint="0",
+            cuda_plugin="0",
             environment=[],
         ),
         root_pid=root_pid,

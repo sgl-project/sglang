@@ -3,7 +3,7 @@
 """Transactional orchestration of snapshot create/restore/inspect.
 
 The controller is the only place that knows the order of the steps; the
-process, CRIU, cuda-checkpoint and artifact-file operations belong to
+process, CRIU, artifact-file and /dev/shm operations belong to
 :class:`SnapshotRuntime`.
 """
 
@@ -219,6 +219,7 @@ def create_snapshot(artifact, server_argv, timeout=600, runtime=None):
             )
             runtime.flush_artifact(artifact_path)
             publish_manifest(artifact_path, manifest)
+            runtime.discard_new_link_remaps(remaps_before)
             return manifest
         except BaseException as error:
             control.write_abort(control_dir)
