@@ -78,8 +78,12 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
 
     if cfg.moe_runner_backend == "auto":
         model_config = model_config_of(server_args)
-        # nvidia/DeepSeek-V4-Pro-NVFP4 uses the routed TRT-LLM runner.
-        if model_config.nvfp4_moe_meta is not None:
+        # nvidia/DeepSeek-V4-Pro-NVFP4 uses the routed TRT-LLM runner, unless
+        # flashinfer_megamoe is selected (which owns its own runner).
+        if (
+            model_config.nvfp4_moe_meta is not None
+            and cfg.moe_a2a_backend != "flashinfer_megamoe"
+        ):
             overrides["moe_runner_backend"] = "flashinfer_trtllm_routed"
             logger.info(
                 "Use flashinfer_trtllm_routed as MoE runner backend for "

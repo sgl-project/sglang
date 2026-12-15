@@ -404,6 +404,43 @@ def validate_ascend_ops_config(view: Any) -> dict:
     return {}
 
 
+def validate_flashinfer_megamoe_sm90(server_args: Any) -> None:
+    """SM90 runs ModelOpt NVFP4 checkpoints on flashinfer.megamoe (W4A8)."""
+    cfg = resolving_view(server_args)
+    model_config = model_config_of(server_args)
+    quantization = resolved_view(server_args).quantization
+    if quantization != "modelopt_fp4" and model_config.nvfp4_moe_meta is None:
+        raise ValueError(
+            "FlashInfer MegaMOE on SM90 supports only ModelOpt NVFP4 "
+            "checkpoints such as nvidia/DeepSeek-V4-Flash-NVFP4."
+        )
+    if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
+        raise ValueError(
+            "FlashInfer MegaMOE on SM90 uses W4A8 (NVFP4 weights, FP8 "
+            "activations) and does not support "
+            "SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1."
+        )
+    if cfg.enable_eplb:
+        raise ValueError("FlashInfer MegaMOE on SM90 does not support --enable-eplb.")
+    if cfg.speculative_algorithm and cfg.speculative_moe_runner_backend is None:
+        raise ValueError(
+            "Speculative decoding is not validated with FlashInfer MegaMOE on "
+            "SM90: the default draft MoE runner (flashinfer_trtllm) is "
+            "SM100-only. Set --speculative-moe-runner-backend explicitly."
+        )
+    kernel_family = envs.SGLANG_FLASHINFER_MEGAMOE_SM90_KERNEL_FAMILY.get()
+    if kernel_family not in ("auto", "fused", "split"):
+        raise ValueError(
+            "SGLANG_FLASHINFER_MEGAMOE_SM90_KERNEL_FAMILY must be one of "
+            f"'auto', 'fused', or 'split', got {kernel_family!r}."
+        )
+    if envs.SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK.get() > 0:
+        logger.warning(
+            "SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK is ignored on "
+            "SM90: flashinfer.megamoe uses a single symmetric workspace."
+        )
+
+
 def validate_flashinfer_megamoe_sm120(server_args: Any) -> None:
     """SM120 runs FP4-expert checkpoints on FlashInfer's cake MegaMOE kernel."""
     cfg = resolving_view(server_args)
@@ -504,7 +541,9 @@ def handle_a2a_moe(server_args: Any):
         assert resolved_view(server_args).moe_runner_backend == "flashinfer_megamoe", (
             "FlashInfer MegaMOE a2a backend requires --moe-runner-backend flashinfer_megamoe"
         )
-        if get_platform().device_sm == 120:
+        if get_platform().device_sm == 90:
+            validate_flashinfer_megamoe_sm90(server_args)
+        elif get_platform().device_sm == 120:
             validate_flashinfer_megamoe_sm120(server_args)
             # The cake kernel joins the EP group's ncclComm through NCCL's
             # Device API, which needs cuMem-backed NCCL buffers.
@@ -519,7 +558,8 @@ def handle_a2a_moe(server_args: Any):
         elif not is_sm100_supported():
             raise ValueError(
                 "FlashInfer MegaMOE currently requires an SM100-family "
-                "CUDA device, or an SM120 device with an FP4-expert checkpoint."
+                "CUDA device, an SM90 device with a ModelOpt NVFP4 checkpoint, "
+                "or an SM120 device with an FP4-expert checkpoint."
             )
         if cfg.nnodes == 1 and (
             cfg.speculative_algorithm is None

@@ -2653,7 +2653,14 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             if capability is None
             else _worker_is_blackwell(capability)
         )
-        if not is_blackwell and not use_marlin_fallback:
+        if (
+            not is_blackwell
+            and not use_marlin_fallback
+            # SM90 FlashInfer MegaMoE runs flashinfer.megamoe (NVFP4 W4A8).
+            and not (
+                get_platform().is_sm90 and moe_runner_backend.is_flashinfer_megamoe()
+            )
+        ):
             raise ValueError(
                 "Current platform does not support NVFP4"
                 " quantization with the selected MoE backend. Please use "
