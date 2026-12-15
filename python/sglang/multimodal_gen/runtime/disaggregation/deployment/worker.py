@@ -35,16 +35,28 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     resolve_sampling_params_cls,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.observability.trace import TraceNullContext
 
 logger = init_logger(__name__)
 
 
-def run_partition(scheduler, req):
+def _device_module(device=None):
+    # CPU workers stay on torch.cuda because the unit tests run a worker on CPU and
+    # monkeypatch torch.cuda.
+    if device is None:
+        device = current_platform.device_type
+    device_type = torch.device(device).type
+    if device_type in ("cuda", "cpu"):
+        return torch.cuda
+    return torch.get_device_module(device_type)
+
+
+def run_partition(scheduler, req, device=None):
     """collect every rank's status before the root advertises a result"""
     error = None
-    torch.cuda.reset_peak_memory_stats()
+    _device_module(device).reset_peak_memory_stats()
     try:
         result = scheduler.worker.forward_request(req)
         if isinstance(result, OutputBatch):
@@ -53,7 +65,7 @@ def run_partition(scheduler, req):
             req.extra["_deployment_result"] = result
     except Exception as exc:
         error = str(exc) or type(exc).__name__
-    peak = torch.cuda.max_memory_reserved() / (1024**2)
+    peak = _device_module(device).max_memory_reserved() / (1024**2)
     if scheduler._is_multi_rank():
         group = get_world_group()
         statuses = [None] * len(group.ranks)
@@ -67,7 +79,7 @@ def run_partition(scheduler, req):
 def broadcast_request(scheduler, req):
     """broadcast one context within a TP/SP group, keeping rank-local tracing"""
     group = get_world_group()
-    device = f"cuda:{scheduler.worker.local_rank}"
+    device = current_platform.get_device(scheduler.worker.local_rank)
     if req is not None:
         context = capture_request(req)
         metadata = [
@@ -128,7 +140,7 @@ class DeploymentWorker:
         self.role = scheduler.worker.pipeline.deployment_plan.roles[
             self.args.stage_role
         ]
-        self.device = torch.device(f"cuda:{scheduler.worker.local_rank}")
+        self.device = current_platform.get_device(scheduler.worker.local_rank)
         self.results = {}
         # cancellation tombstones prevent late compute from reviving released results
         self.expired = {}
@@ -139,11 +151,11 @@ class DeploymentWorker:
         self.context = None
 
     def _execute(self, req):
-        torch.cuda.set_device(self.device)
+        _device_module(self.device).set_device(self.device)
         if self.scheduler._is_multi_rank():
             self.scheduler._broadcast_to_all_ranks("deployment_compute")
             req = broadcast_request(self.scheduler, req)
-        error = run_partition(self.scheduler, req)
+        error = run_partition(self.scheduler, req, self.device)
         if error:
             raise RuntimeError(error)
         # staged results outlive compute and must not alias reusable output buffers
@@ -157,11 +169,11 @@ class DeploymentWorker:
             lambda value: value.clone() if isinstance(value, torch.Tensor) else value,
             values,
         )
-        ready = torch.cuda.Event()
+        ready = _device_module(self.device).Event()
         ready.record()
         peak = max(
             req.extra["_deployment_peak_memory_mb"],
-            torch.cuda.max_memory_reserved() / (1024**2),
+            _device_module(self.device).max_memory_reserved() / (1024**2),
         )
         return values, ready, req.metrics, peak
 
@@ -221,11 +233,11 @@ class DeploymentWorker:
         }
 
     def _push(self, message):
-        torch.cuda.set_device(self.device)
+        _device_module(self.device).set_device(self.device)
         with self.lock:
             _, values, ready = self.results[message["ticket"]]
             selected = {path: values[path] for path in message["fields"]}
-        torch.cuda.current_stream().wait_event(ready)
+        _device_module(self.device).current_stream().wait_event(ready)
         if message.get("cpu"):
             return {
                 "values": tree_map(
@@ -257,7 +269,7 @@ class DeploymentWorker:
         await socket.send_multipart([*envelope, pickle.dumps(reply)])
 
     async def run(self):
-        torch.cuda.set_device(self.device)
+        _device_module(self.device).set_device(self.device)
         self.transport = TensorTransport(
             self.device,
             self.args.disagg_p2p_hostname,

@@ -530,7 +530,7 @@ class ZImageAttention(nn.Module):
                 not torch.is_grad_enabled()
                 and not torch.compiler.is_compiling()
                 and not is_in_breakable_cuda_graph()
-                and not torch.cuda.is_current_stream_capturing()
+                and not torch.get_device_module(q.device).is_current_stream_capturing()
             )
             q, k, v = (
                 self._pad_heads(
@@ -1683,7 +1683,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
             or is_in_breakable_cuda_graph()
-            or torch.cuda.is_current_stream_capturing()
+            or torch.get_device_module(x[0].device).is_current_stream_capturing()
             or kwargs.get("_use_caption_valid_mask", False)
         ):
             raise ValueError("Unpadded SP requires dense eager Ulysses inference")
@@ -1815,7 +1815,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and not is_in_breakable_cuda_graph()
-            and not torch.cuda.is_current_stream_capturing()
+            and not torch.get_device_module(x.device).is_current_stream_capturing()
         )
         image_local_len = x.shape[1]
         if not shard_unified:
