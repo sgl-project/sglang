@@ -16,7 +16,8 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     save_materialized_output,
 )
 from sglang.multimodal_gen.runtime.postprocess import ffmpeg_video_encoder as x264
-from sglang.multimodal_gen.runtime.utils.png_encoder import (
+from sglang.multimodal_gen.runtime.postprocess import png_encoder
+from sglang.multimodal_gen.runtime.postprocess.png_encoder import (
     encode_png_parallel,
     png_encoder_executor,
 )
@@ -136,7 +137,7 @@ def test_large_compressed_png_frames_take_the_parallel_encoder_unless_disabled(
         pillow_saves.append((format, params.get("compress_level")))
         return original_save(self, fp, format=format, **params)
 
-    monkeypatch.setattr(output_utils, "PARALLEL_PNG_MIN_BYTES", frame.nbytes)
+    monkeypatch.setattr(png_encoder, "PARALLEL_PNG_MIN_BYTES", frame.nbytes)
     monkeypatch.setattr(Image.Image, "save", save_spy)
     if disabled:
         monkeypatch.setenv("SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG", "1")

@@ -40,6 +40,7 @@ from .common import (
     resolve_runai_obj_uri,
 )
 from .mistral_utils import (
+    is_mistral_common_tokenizer,
     is_mistral_model,
     load_mistral_config,
     patch_mistral_common_tokenizer,
@@ -281,6 +282,44 @@ def _get_minimax_m31_processor(model_path, config, revision):
     )
 
 
+def _get_glm5_next_processor(
+    *,
+    model_name: str,
+    tokenizer: PreTrainedTokenizerBase,
+    args: tuple,
+    kwargs: dict,
+    trust_remote_code: bool,
+    revision: Optional[str],
+    image_processor_backend: str,
+):
+    """Build a GLM-5.3-Flash processor around a tokenizer loaded from another path.
+
+    A tokenizer-only override has no processor config, so the media components
+    come from ``model_name`` and the media token IDs come from ``tokenizer``.
+    """
+    from transformers import AutoVideoProcessor, Glm5NextProcessor
+
+    media_kwargs = dict(kwargs, trust_remote_code=trust_remote_code, revision=revision)
+    if tokenizer.chat_template is None:
+        processor_config, _ = Glm5NextProcessor.get_processor_dict(
+            model_name, **media_kwargs
+        )
+        tokenizer.chat_template = processor_config.get("chat_template")
+    image_kwargs = dict(media_kwargs)
+    if image_processor_backend != "auto":
+        image_kwargs["backend"] = image_processor_backend
+    return Glm5NextProcessor(
+        tokenizer=tokenizer,
+        image_processor=AutoImageProcessor.from_pretrained(
+            model_name, *args, **image_kwargs
+        ),
+        video_processor=AutoVideoProcessor.from_pretrained(
+            model_name, *args, **media_kwargs
+        ),
+        chat_template=tokenizer.chat_template,
+    )
+
+
 def get_processor(
     tokenizer_name: str,
     *args,
@@ -342,7 +381,7 @@ def _get_processor(
     if model_name is not None:
         model_name = resolve_runai_obj_uri(model_name)
 
-    if is_mistral_model(tokenizer_name):
+    if is_mistral_model(tokenizer_name, revision=revision):
         config = load_mistral_config(
             tokenizer_name,
             trust_remote_code=trust_remote_code,
@@ -491,11 +530,14 @@ def _get_processor(
 
     # AutoProcessor may internally create a TokenizersBackend tokenizer
     # (same issue as get_tokenizer). Replace it with a properly loaded one.
-    if type(tokenizer).__name__ == _TOKENIZERS_BACKEND:
+    tokenizer_cls_name = type(tokenizer).__name__
+    if tokenizer_cls_name == _TOKENIZERS_BACKEND or (
+        tokenizer_mode == "mistral" and not is_mistral_common_tokenizer(tokenizer)
+    ):
         logger.warning(
-            "Processor tokenizer for %s is TokenizersBackend, "
-            "reloading via get_tokenizer",
+            "Processor tokenizer for %s is %s, reloading via get_tokenizer",
             tokenizer_name,
+            tokenizer_cls_name,
         )
         tokenizer = get_tokenizer(
             tokenizer_name,
@@ -526,6 +568,23 @@ def _get_processor(
     patch_mistral_common_tokenizer(tokenizer)
     _fix_special_tokens_pattern(tokenizer)
     _fix_added_tokens_encoding(tokenizer)
+
+    if (
+        config.model_type == "glm5_next"
+        and model_name is not None
+        and model_name != tokenizer_name
+        and isinstance(processor, PreTrainedTokenizerBase)
+    ):
+        processor = _get_glm5_next_processor(
+            model_name=model_name,
+            tokenizer=tokenizer,
+            args=args,
+            kwargs=kwargs,
+            trust_remote_code=trust_remote_code,
+            revision=revision,
+            image_processor_backend=image_processor_backend,
+        )
+
     attach_additional_stop_token_ids(tokenizer)
     return processor
 
