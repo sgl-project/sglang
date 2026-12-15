@@ -162,7 +162,10 @@ DYNAMIC_UPDATE_CASE = TestCase(
         _unload(TOPIC_ADAPTER),
         _unload(OCR_ADAPTER),
         LIST_MODELS,
-        _forward(TOPIC_ADAPTER),  # 4: implicit reload by path
+        # An unloaded adapter is not loaded again implicitly.
+        _load(TOPIC_ADAPTER),
+        _load(OCR_ADAPTER),
+        _forward(TOPIC_ADAPTER),  # 4
         _forward(OCR_ADAPTER),  # 5
         _forward(None),  # 6: base only after unloads (freed slots replayed)
         _load(TOPIC_ADAPTER, expected_error="already loaded"),
@@ -320,10 +323,6 @@ class LoRAUpdateServerTestSession:
         output = [r["text"] for r in response.json()]
         self.testcase.assertEqual(len(output), len(prompts))
         print(f"output_strs: {output}")
-        # A forward on an unloaded adapter path loads it implicitly.
-        for lora_path in lora_paths:
-            if lora_path is not None:
-                self.expected_adapters.setdefault(lora_path, lora_path)
         return output
 
     def assert_models_listing(self):

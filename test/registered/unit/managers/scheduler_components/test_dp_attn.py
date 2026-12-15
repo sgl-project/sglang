@@ -455,10 +455,17 @@ class TestPrefillCudaGraphVote(CustomTestCase):
 # with different gather / broadcast tree depths. The hosted CPU runner's
 # memory caps the largest world.
 class TestDPShutdownVote(CustomTestCase):
-    """A ShutdownReq honored on one attention-DP rank reaches every rank
-    through that step's MLP-sync gather."""
+    """A ShutdownReq honored on one attention-DP rank, or a LoRA adapter one
+    rank holds, reaches every rank through that step's MLP-sync gather."""
 
-    def _prepare(self, *, local_stop: bool, peer_stop: bool):
+    def _prepare(
+        self,
+        *,
+        local_stop: bool,
+        peer_stop: bool,
+        local_lora_vote: bool = False,
+        peer_lora_vote: bool = False,
+    ):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             batch_size=lambda: 1,
@@ -475,9 +482,11 @@ class TestDPShutdownVote(CustomTestCase):
             self.sent_before_gather = adapter.shutdown_vote_sent.value
             peer = local.clone()
             peer[11] = int(peer_stop)
+            peer[15] = int(peer_lora_vote)
             output.copy_(torch.stack([local, peer]).flatten())
 
         on_peer_shutdown = Mock()
+        self.on_lora_catalog_vote = Mock()
         adapter = dp_attn.SchedulerDPAttnAdapter(
             model_runner=SimpleNamespace(
                 prefill_cuda_graph_runner=None,
@@ -493,6 +502,8 @@ class TestDPShutdownVote(CustomTestCase):
             get_require_mlp_sync=lambda: True,
             get_shutting_down=lambda: local_stop,
             on_peer_shutdown=on_peer_shutdown,
+            get_lora_catalog_vote=lambda: local_lora_vote,
+            on_lora_catalog_vote=self.on_lora_catalog_vote,
         )
         self.last_adapter = adapter
         with (
@@ -534,6 +545,19 @@ class TestDPShutdownVote(CustomTestCase):
 
     def test_peer_shutdown_stops_this_rank(self):
         self._prepare(local_stop=False, peer_stop=True).assert_called_once_with()
+
+    def test_lora_catalog_vote_of_any_rank_reaches_every_rank(self):
+        """An adapter waiting to be freed is held on one rank only; every rank
+        must keep it until no rank holds it."""
+        for local, peer in ((True, False), (False, True), (False, False)):
+            with self.subTest(local=local, peer=peer):
+                self._prepare(
+                    local_stop=False,
+                    peer_stop=False,
+                    local_lora_vote=local,
+                    peer_lora_vote=peer,
+                )
+                self.on_lora_catalog_vote.assert_called_once_with(local or peer)
 
     def test_local_shutdown_is_gathered(self):
         info = dp_attn.MLPSyncBatchInfo(

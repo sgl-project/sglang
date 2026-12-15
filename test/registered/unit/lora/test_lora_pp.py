@@ -145,6 +145,7 @@ class TestAllPPLoras(CustomTestCase):
             running_reqs=KeyedReqList(ListKind.DECODING),
             waiting_queue=waiting_queue,
             lora_drainer=LoRADrainer(max_device_loras=2, max_wait_time_secs=3),
+            lora_catalog=SimpleNamespace(is_on_cpu=lambda lora_id: True),
             enable_lora=True,
             enable_lora_overlap_loading=False,
             enable_priority_preemption=False,

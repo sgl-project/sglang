@@ -117,7 +117,7 @@ from sglang.srt.parser.response_template import (
     ResponseTemplateToolDetector,
     grammar_holds_calls,
 )
-from sglang.srt.runtime_context import get_disagg, get_serving
+from sglang.srt.runtime_context import get_disagg, get_lora, get_serving
 from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
 )
@@ -431,16 +431,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             param=param,
         )
 
-    def _known_model_names(self) -> set[str]:
-        """Model ids a caller may address, mirroring what ``/v1/models`` lists."""
-        names = {self.tokenizer_manager.served_model_name}
-        registry = getattr(self.tokenizer_manager, "lora_registry", None)
-        if registry is not None:
-            names.update(registry.get_all_adapters().keys())
-        return names
-
-    def _validate_model(self, model: Optional[str]) -> Optional[ORJSONResponse]:
-        """Reject an unknown ``model``, as the Responses API does.
+    async def _validate_model(self, model: Optional[str]) -> Optional[ORJSONResponse]:
+        """Reject an unknown ``model``, as the Responses API does: one
+        ``/v1/models`` does not list.
 
         ``None`` means "whatever is loaded". A LoRA adapter may be addressed
         either by name or through the ``base-model:adapter`` form.
@@ -448,8 +441,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         if model is None:
             return None
         base_model, _ = self._parse_model_parameter(model)
-        known = self._known_model_names()
-        if model in known or base_model in known:
+        names = {model, base_model}
+        if self.tokenizer_manager.served_model_name in names:
+            return None
+        if get_lora().enable_lora and not names.isdisjoint(
+            await self.tokenizer_manager.list_lora_adapters()
+        ):
             return None
         return self.create_error_response(
             message=f"The model '{model}' does not exist",
@@ -509,7 +506,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "background=true requires store=true.", param="store"
             )
 
-        model_error = self._validate_model(request.model)
+        model_error = await self._validate_model(request.model)
         if model_error is not None:
             return model_error
 

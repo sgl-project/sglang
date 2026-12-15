@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 import fastapi
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.environ import envs
+from sglang.srt.lora.lora_ref import LoRARef
 from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
-    TENSOR_LORA_PATH,
     AddExternalCorpusReqInput,
     AddExternalCorpusReqOutput,
     AttachHiCacheStorageReqInput,
@@ -58,6 +58,8 @@ from sglang.srt.managers.io_struct import (
     InitWeightsUpdateGroupReqOutput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
+    ListLoRAAdaptersReqInput,
+    ListLoRAAdaptersReqOutput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
@@ -164,6 +166,7 @@ _COMMUNICATOR_SPECS = [
     ("end_weight_update", EndWeightUpdateReqOutput),
     ("plugin_weight_update", PluginWeightUpdateReqOutput),
     ("update_lora_adapter", LoRAUpdateOutput),
+    ("list_lora_adapters", ListLoRAAdaptersReqOutput, "watching"),
     ("dumper_control", DumperControlReqOutput),
     ("scale_elastic_ep", ScaleElasticEPReqOutput),
     ("rpc", RpcReqOutput),
@@ -171,12 +174,11 @@ _COMMUNICATOR_SPECS = [
 
 
 def _merge_lora_update_results(results: List[LoRAUpdateOutput]) -> LoRAUpdateOutput:
-    """Merge the per-rank replies of a LoRA load/unload fan-out into one result.
+    """Merge the per-DP-rank replies of a LoRA load/unload fan-out into one result.
 
-    The operation succeeded only if every rank succeeded. Reporting a partial
-    failure as success would let the tokenizer-side LoRA registry drift from
-    the ranks that failed, so failures win: their deduplicated error messages
-    are joined, and loaded_adapters reflects the first failed rank.
+    The operation succeeded only if every rank succeeded, so failures win: their
+    deduplicated error messages are joined, and loaded_adapters reflects the
+    first failed rank.
     """
     failed = [r for r in results if not r.success]
     if not failed:
@@ -191,15 +193,6 @@ def _merge_lora_update_results(results: List[LoRAUpdateOutput]) -> LoRAUpdateOut
     )
 
 
-def _lora_load_needs_cleanup(results: List[LoRAUpdateOutput], lora_name: str) -> bool:
-    # Rank replies include pre-existing adapters, not only the attempted ID.
-    # Callers must exclude registered names before checking for partial loads.
-    return any(
-        result.success or lora_name in (result.loaded_adapters or {})
-        for result in results
-    )
-
-
 def _check_lora_update_supported() -> None:
     if not get_lora().enable_lora:
         raise ValueError(
@@ -208,6 +201,21 @@ def _check_lora_update_supported() -> None:
     if get_parallel().dp_size != 1:
         raise ValueError(
             "data-parallel replicas are not supported for dynamic lora loading"
+        )
+    # Every rank must take each update in the same iteration, a rank that
+    # joins later never receives the earlier ones, and under attention DP an
+    # adapter is freed only after a vote gathered from every rank.
+    if is_control_broadcast_local():
+        raise ValueError(
+            "--enable-dp-attention-local-control-broadcast is not supported for "
+            "dynamic lora loading"
+        )
+    if get_exec().moe.elastic_ep_backend is not None:
+        raise ValueError("elastic EP is not supported for dynamic lora loading")
+    if get_parallel().attn_dp_enabled and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
+        raise ValueError(
+            "SGLANG_SCHEDULER_SKIP_ALL_GATHER is not supported for dynamic lora "
+            "loading with attention data parallelism"
         )
 
 
@@ -735,93 +743,6 @@ class TokenizerControlMixin:
 
         return success, message
 
-    async def _unload_lora_adapter_locked(
-        self: TokenizerManager,
-        obj: UnloadLoRAAdapterReqInput,
-    ) -> UnloadLoRAAdapterReqOutput:
-        assert self.lora_update_lock.locked(), (
-            "self.lora_update_lock must be locked in order for self._unload_lora_adapter_locked() to be called"
-        )
-
-        lora_id = self.pending_lora_unloads.get(obj.lora_name)
-        if lora_id is None:
-            # Stop new requests from using this adapter before unloading it.
-            lora_id = await self.lora_registry.unregister(obj.lora_name)
-            self.pending_lora_unloads[obj.lora_name] = lora_id
-        obj.lora_id = lora_id
-
-        # Initiate the actual unloading operation at the backend processes only after all
-        # ongoing requests using this LoRA adapter are finished.
-        await self.lora_registry.wait_for_unload(lora_id)
-        result = _merge_lora_update_results(
-            await self.update_lora_adapter_communicator(obj)
-        )
-        if result.success:
-            self.pending_lora_unloads.pop(obj.lora_name)
-        return result
-
-    async def _load_lora_adapter_locked(
-        self: TokenizerManager,
-        obj: LoadLoRAAdapterReqInput | LoadLoRAAdapterFromTensorsReqInput,
-        *,
-        lora_path: str,
-    ) -> LoRAUpdateOutput:
-        """Load one adapter on every rank and evict LRU adapters over the limit;
-        the caller holds lora_update_lock."""
-        if obj.lora_name in self.pending_lora_unloads:
-            raise ValueError(
-                f"LoRA adapter '{obj.lora_name}' has an incomplete unload. "
-                "Retry the unload before loading it again."
-            )
-
-        new_adapter = LoRARef(
-            lora_name=obj.lora_name,
-            lora_path=lora_path,
-            pinned=obj.pinned,
-        )
-
-        # Trigger the actual loading operation at the backend processes.
-        obj.lora_id = new_adapter.lora_id
-        rank_results = await self.update_lora_adapter_communicator(obj)
-        result = _merge_lora_update_results(rank_results)
-        if result.success:
-            await self.lora_registry.register(new_adapter)
-            self.lora_ref_cache[obj.lora_name] = new_adapter
-        elif (
-            obj.lora_name not in self.lora_registry.get_all_adapters()
-            and _lora_load_needs_cleanup(rank_results, obj.lora_name)
-        ):
-            self.pending_lora_unloads[obj.lora_name] = new_adapter.lora_id
-
-        if get_lora().max_host_loras is not None:
-            while self.lora_registry.num_registered_loras > get_lora().max_host_loras:
-                lru_lora_name = await self.lora_registry.lru_lora_name(
-                    exclude_pinned=True
-                )
-                if lru_lora_name is None:
-                    raise ValueError(
-                        "Didn't find any LoRA adapters when trying to evict LRU LoRA adapter. "
-                        f"LoRA registry is: {self.lora_registry._registry}"
-                    )
-
-                logger.info(
-                    f"Unloading least recently used LoRA adapter '{lru_lora_name}' "
-                    f"(current number of adapters: {self.lora_registry.num_registered_loras}, "
-                    f"max allowed: {get_lora().max_host_loras})"
-                )
-
-                unload_result = await self._unload_lora_adapter_locked(
-                    UnloadLoRAAdapterReqInput(lora_name=lru_lora_name)
-                )
-                if not unload_result.success:
-                    raise ValueError(
-                        f"Error while unloading LRU LoRA adapter '{lru_lora_name}': "
-                        f"{unload_result.error_message}"
-                    )
-                result.loaded_adapters.pop(lru_lora_name, None)
-
-        return result
-
     async def load_lora_adapter(
         self: TokenizerManager,
         obj: LoadLoRAAdapterReqInput,
@@ -837,10 +758,11 @@ class TokenizerControlMixin:
                 obj.lora_path,
             )
 
-            async with self.lora_update_lock:
-                return await self._load_lora_adapter_locked(
-                    obj, lora_path=obj.lora_path
-                )
+            # Minted once here, so every rank keys the adapter alike.
+            obj.lora_id = uuid.uuid4().hex
+            return _merge_lora_update_results(
+                await self.update_lora_adapter_communicator(obj)
+            )
         except ValueError as e:
             return LoadLoRAAdapterReqOutput(
                 success=False,
@@ -866,10 +788,10 @@ class TokenizerControlMixin:
             )
             check_one_payload_per_engine_rank(obj.serialized_named_tensors)
 
-            async with self.lora_update_lock:
-                return await self._load_lora_adapter_locked(
-                    obj, lora_path=TENSOR_LORA_PATH
-                )
+            obj.lora_id = uuid.uuid4().hex
+            return _merge_lora_update_results(
+                await self.update_lora_adapter_communicator(obj)
+            )
         except ValueError as e:
             return LoadLoRAAdapterFromTensorsReqOutput(
                 success=False,
@@ -890,10 +812,19 @@ class TokenizerControlMixin:
                 obj.lora_name,
             )
 
-            async with self.lora_update_lock:
-                return await self._unload_lora_adapter_locked(obj)
+            return _merge_lora_update_results(
+                await self.update_lora_adapter_communicator(obj)
+            )
         except ValueError as e:
             return UnloadLoRAAdapterReqOutput(success=False, error_message=str(e))
+
+    async def list_lora_adapters(self: TokenizerManager) -> Dict[str, LoRARef]:
+        """The adapters a request may name, by name, as the scheduler holds them."""
+        self.auto_create_handle_loop()
+        results = await self.list_lora_adapters_communicator(ListLoRAAdaptersReqInput())
+        # Every rank holds the same names: runtime updates are refused with DP
+        # replicas, and every other rank applies them in the same order.
+        return results[0].adapters
 
     async def get_weights_by_name(
         self: TokenizerManager,

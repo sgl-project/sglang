@@ -99,7 +99,6 @@ from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
     parse_decision_layout,
 )
-from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
 from sglang.srt.managers.async_dynamic_batch_tokenizer import AsyncDynamicbatchTokenizer
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.embed_types import (
@@ -112,7 +111,6 @@ from sglang.srt.managers.embedding_truncation import (
     truncate_embedding_input,
 )
 from sglang.srt.managers.io_struct import (
-    TENSOR_LORA_PATH,
     AbortReq,
     ActiveRanksOutput,
     BaseBatchReq,
@@ -131,7 +129,6 @@ from sglang.srt.managers.io_struct import (
     FreezeGCReq,
     GenerateReqInput,
     HealthCheckOutput,
-    LoadLoRAAdapterReqInput,
     OpenSessionReqOutput,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
@@ -374,9 +371,6 @@ class ReqState:
     # Held at generate_request's pause gate; an abort_all leaves it to run
     # after the pause.
     waiting_at_pause_gate: bool = False
-
-    # Prevent duplicate releases after completion or ownership transfer.
-    lora_released: bool = False
 
     # For streaming output
     last_output_offset: int = 0
@@ -795,9 +789,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Init weight update
         self.init_weight_update()
 
-        # Init LoRA status
-        self.init_lora()
-
         # Init PD disaggregation and encoder disaggregation
         # Behind MultiTokenizerRouter, the router runs the PD bootstrap service.
         self.init_disaggregation(
@@ -1044,8 +1035,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
         self.asyncio_tasks = set()
-        # Keep pending LoRA release tasks alive.
-        self._lora_release_tasks = set()
 
         # Health check
         self.server_status = ServerStatus.Starting
@@ -1125,27 +1114,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._elastic_scale_lock = asyncio.Lock()
         # Strong refs to in-flight staged-grow tasks; asyncio only holds weak ones.
         self._elastic_stage_tasks: Set[asyncio.Task] = set()
-
-    def init_lora(self):
-        # LoRA
-        # Initialize the `LoRARegistry` with initial LoRA adapter paths provided in `server_args`.
-        # The registry dynamically updates as adapters are loaded / unloaded during runtime. It
-        # serves as the source of truth for available adapters and maps user-friendly LoRA names
-        # to internally used unique LoRA IDs.
-        self.lora_registry = LoRARegistry(get_lora().lora_paths)
-        # Lock to serialize LoRA update operations.
-        # Please note that, unlike `model_update_lock`, this does not block inference, allowing
-        # LoRA updates and inference to overlap.
-        self.lora_update_lock = asyncio.Lock()
-        # A cache for mapping the lora_name for LoRA adapters that have been loaded at any
-        # point to their latest LoRARef objects, so that they can be
-        # dynamically loaded if needed for inference
-        self.lora_ref_cache: Dict[str, LoRARef] = {}
-        # Preserve the adapter ID across incomplete cleanup retries.
-        self.pending_lora_unloads: Dict[str, str] = {}
-        if get_lora().lora_paths is not None:
-            for lora_ref in get_lora().lora_paths:
-                self.lora_ref_cache[lora_ref.lora_name] = lora_ref
 
     def init_disaggregation(self, *, start_pd_bootstrap_service: bool = True):
         # PD Disaggregation
@@ -1339,7 +1307,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_routed_dp_rank(obj)
 
             async with self.model_update_lock.reader_lock:
-                await self._validate_and_resolve_lora(obj)
+                self._validate_lora(obj)
 
                 # Tokenize the request and send it to the scheduler
                 if obj.is_single:
@@ -2561,7 +2529,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 bootstrap_host=obj.bootstrap_host,
                 bootstrap_port=obj.bootstrap_port,
                 bootstrap_room=bootstrap_room,
-                lora_id=obj.lora_id,
                 lora_name=obj.lora_path,
                 input_embeds=input_embeds,
                 positional_embed_overrides=obj.positional_embed_overrides,
@@ -2621,7 +2588,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 priority=obj.priority,
                 dimensions=obj.dimensions,
                 encoding_format=obj.encoding_format,
-                lora_id=obj.lora_id,
                 lora_name=obj.lora_path,
                 http_worker_ipc=obj.http_worker_ipc,
                 return_pooled_hidden_states=obj.return_pooled_hidden_states,
@@ -3169,9 +3135,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if self.rid_to_state.get(state.obj.rid) is state:
             del self.rid_to_state[state.obj.rid]
 
-        release_task = self._release_lora_once(state)
-        if release_task is not None:
-            await release_task
         if not is_stream:
             if status_code == HTTPStatus.BAD_REQUEST:
                 raise ValueError(finish_reason["message"])
@@ -3179,18 +3142,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 status_code=status_code, detail=finish_reason["message"]
             )
         return out
-
-    def _release_lora_once(self, state: ReqState) -> Optional[asyncio.Task]:
-        """Schedule at most one LoRA release per state, returning the new task if any."""
-        if state.lora_released:
-            return None
-        if not (self.enable_lora and state.obj.lora_path and state.obj.lora_id):
-            return None
-        state.lora_released = True
-        task = asyncio.create_task(self.lora_registry.release(state.obj.lora_id))
-        self._lora_release_tasks.add(task)
-        task.add_done_callback(self._lora_release_tasks.discard)
-        return task
 
     def _wait_one_response(
         self,
@@ -3428,10 +3379,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # Cache the common prefix for parallel sampling
             for i in range(batch_size):
                 tmp_obj = copy.copy(objs[i])
-                # Warmup borrows the samples' LoRA references; only samples release
-                # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.
-                tmp_obj.lora_path = None
-                tmp_obj.lora_id = None
                 tokenized_obj = copy.copy(tokenized_objs[i])
                 # Ensure independent mm_items so wrap_shm_features won't mutate the original
                 if hasattr(tokenized_obj, "mm_inputs") and tokenized_obj.mm_inputs:
@@ -3486,8 +3433,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     tokenized_obj.rid = tmp_obj.regenerate_rid()
                     self._init_req_state(tmp_obj)
                     state = self.rid_to_state[tmp_obj.rid]
-                    # Initial states own the references until every sample exists.
-                    state.lora_released = True
                     request_states[tmp_obj.rid] = state
                     tokenized_obj.time_stats = state.time_stats
                     if tmp_obj.return_prompt_token_ids:
@@ -3498,10 +3443,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for initial_rid, initial_state in initial_req_states.items():
                 if self.rid_to_state.get(initial_rid) is initial_state:
                     del self.rid_to_state[initial_rid]
-                initial_state.lora_released = True
-            for samples in sample_requests:
-                for _, _, state in samples:
-                    state.lora_released = False
 
             for i, samples in enumerate(sample_requests):
                 for tmp_obj, tokenized_obj, state in samples:
@@ -4180,8 +4121,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
 
                 del self.rid_to_state[rid]
-
-                self._release_lora_once(state)
 
             if out_dict is not None:
                 state.out_list.append(out_dict)
@@ -5037,8 +4976,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             out["prompt_token_ids"] = state.prompt_token_ids
         del self.rid_to_state[recv_obj.rid]
 
-        self._release_lora_once(state)
-
         state.out_list.append(out)
         state.event.set()
 
@@ -5337,9 +5274,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if len(self.model_update_tmp) == self.model_update_expected_workers:
                 self.model_update_result.set_result(self.model_update_tmp)
 
-    async def _validate_and_resolve_lora(
-        self, obj: Union[GenerateReqInput, EmbeddingReqInput]
-    ) -> None:
+    def _validate_lora(self, obj: Union[GenerateReqInput, EmbeddingReqInput]) -> None:
+        """The LoRA checks static config answers; the scheduler resolves the
+        adapter names."""
         if not obj.lora_path:
             return
 
@@ -5356,9 +5293,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "using --lora-paths or /load_lora_adapter endpoint."
             )
 
-        await self._resolve_lora_path(obj)
-
-    async def _resolve_lora_path(self, obj: Union[GenerateReqInput, EmbeddingReqInput]):
         if isinstance(obj.lora_path, str):
             unique_lora_paths = set([obj.lora_path])
         else:
@@ -5371,50 +5305,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError(
                 f"Received request with {len(unique_lora_paths)} unique loras requested "
                 f"but --max-host-loras is {get_lora().max_host_loras}"
-            )
-
-        # Reload all existing LoRA adapters that have been dynamically unloaded
-        unregistered_loras = await self.lora_registry.get_unregistered_loras(
-            unique_lora_paths
-        )
-        for lora_path in unregistered_loras:
-            if lora_path is None:
-                continue
-
-            if lora_path not in self.lora_ref_cache:
-                raise ValueError(
-                    f"Got LoRA adapter that has never been loaded: {lora_path}\n"
-                    f"All loaded adapters: {self.lora_ref_cache.keys()}."
-                )
-
-            new_lora_ref = self.lora_ref_cache[lora_path]
-            if new_lora_ref.lora_path == TENSOR_LORA_PATH:
-                raise ValueError(
-                    f"LoRA adapter {lora_path} was loaded from tensors and is no "
-                    "longer loaded; load it from tensors again before using it."
-                )
-            logger.info(f"Reloading evicted adapter: {lora_path}")
-            load_result = await self.load_lora_adapter(
-                LoadLoRAAdapterReqInput(
-                    lora_name=new_lora_ref.lora_name,
-                    lora_path=new_lora_ref.lora_path,
-                    pinned=new_lora_ref.pinned,
-                )
-            )
-            if (
-                not load_result.success
-                and "already loaded" not in load_result.error_message
-            ):
-                raise ValueError(
-                    f"Failed to implicitly load LoRA adapter {lora_path}: {load_result.error_message}"
-                )
-
-        # Look up the LoRA ID from the registry and start tracking ongoing LoRA requests.
-        obj.lora_id = await self.lora_registry.acquire(obj.lora_path)
-        # Propagate lora_id to any sub-objects already cached by __getitem__.
-        for i, sub_obj in obj.__dict__.get("_sub_obj_cache", {}).items():
-            sub_obj.lora_id = (
-                obj.lora_id[i] if isinstance(obj.lora_id, list) else obj.lora_id
             )
 
     def _init_req_state(
@@ -5501,7 +5391,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         )
                 else:
                     del self.rid_to_state[rid]
-                    self._release_lora_once(state)
             dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
             if dispatch_ready is not None:
                 dispatch_ready.set()

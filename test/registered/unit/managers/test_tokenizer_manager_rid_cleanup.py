@@ -42,7 +42,6 @@ from zmq.utils.monitor import recv_monitor_message  # noqa: E402
 
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
-from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry  # noqa: E402
 from sglang.srt.managers import io_struct, mm_utils  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
     AbortReq,
@@ -566,37 +565,14 @@ class TestRidToStateCleanupOnAbort(CustomTestCase):
     """Test that _handle_abort_req removes rid from rid_to_state."""
 
     def test_abort_removes_rid_from_state(self):
-        """An abort must release its adapter even when no response waiter remains."""
+        """An abort removes the state even when no response waiter remains."""
+        tm = _make_tm_for_generate(self)
+        obj = GenerateReqInput(text="prompt", rid="abort_test_rid")
+        obj.normalize_batch_and_arguments()
+        tm._init_req_state(obj)
 
-        async def drive():
-            tm = _make_tm_for_generate(self, enable_lora=True)
-            obj = GenerateReqInput(
-                text="prompt", rid="abort_test_rid", lora_path="adapter"
-            )
-            obj.normalize_batch_and_arguments()
-            tm._init_req_state(obj)
-            await tm._validate_and_resolve_lora(obj)
-
-            tm._handle_abort_req(_make_abort_req(obj.rid))
-            await asyncio.gather(*tm._lora_release_tasks)
-            self.assertNotIn(obj.rid, tm.rid_to_state)
-            self.assertEqual(tm.lora_registry._counters["adapter"].value(), 0)
-
-            tm.lora_ref_cache = {}
-            missing = GenerateReqInput(
-                text="prompt", rid="missing_lora_rid", lora_path="missing-adapter"
-            )
-            missing.normalize_batch_and_arguments()
-            tm._init_req_state(missing)
-            with self.assertRaisesRegex(ValueError, "missing-adapter"):
-                await tm._validate_and_resolve_lora(missing)
-            state = tm.rid_to_state[missing.rid]
-            self.assertIsNone(tm._release_lora_once(state))
-            tm._handle_abort_req(_make_abort_req(missing.rid))
-            self.assertNotIn(missing.rid, tm.rid_to_state)
-            self.assertFalse(tm._lora_release_tasks)
-
-        asyncio.run(drive())
+        tm._handle_abort_req(_make_abort_req(obj.rid))
+        self.assertNotIn(obj.rid, tm.rid_to_state)
 
     def test_abort_sets_finished_and_notifies(self):
         """_handle_abort_req should mark state as finished and set the event."""
@@ -1023,52 +999,40 @@ class TestInitReqStateAtomicity(CustomTestCase):
         for rid, state in original_states.items():
             self.assertIs(tm.rid_to_state[rid], state)
 
-    def test_live_collision_preserves_map_and_adapter_references(self):
+    def test_live_collision_preserves_map(self):
         for request_type in (GenerateReqInput, EmbeddingReqInput):
             for collision_index in range(3):
                 with self.subTest(
                     request_type=request_type.__name__, position=collision_index
                 ):
-                    tm = _make_tm_for_generate(self, enable_lora=True)
+                    tm = _make_tm_for_generate(self)
                     tm.enable_trace = True
                     live_state = _make_req_state("live")
                     tm.rid_to_state = {"live": live_state}
                     original_map = tm.rid_to_state
                     original_states = dict(original_map)
                     tm.abort_request = Mock()
-                    tm._release_lora_once = Mock()
                     tm._tokenize_one_request = AsyncMock()
                     tm._send_one_request = AsyncMock()
                     rids = ["fresh0", "fresh1", "fresh2"]
                     rids[collision_index] = "live"
-                    obj = request_type(
-                        text=["a", "b", "c"], rid=rids, lora_path="adapter"
-                    )
+                    obj = request_type(text=["a", "b", "c"], rid=rids)
 
                     async def drive():
-                        live_state.obj.lora_path = "adapter"
-                        live_state.obj.lora_id = await tm.lora_registry.acquire(
-                            "adapter"
-                        )
                         with self.assertRaisesRegex(
                             ValueError, "Duplicate request ID detected: live"
                         ):
                             await tm.generate_request(obj).__anext__()
-                        self.assertEqual(
-                            tm.lora_registry._counters["adapter"].value(), 1
-                        )
 
                     with patch.object(APIServerReqTimeStats, "init_trace_ctx") as trace:
                         asyncio.run(drive())
                     self.assert_map_unchanged(tm, original_map, original_states)
                     trace.assert_not_called()
                     tm.abort_request.assert_not_called()
-                    tm._release_lora_once.assert_not_called()
                     tm._tokenize_one_request.assert_not_called()
                     tm._send_one_request.assert_not_called()
                     self.assertEqual(tm.send_to_scheduler.method_calls, [])
                     self.assertFalse(live_state.abort_sent)
-                    self.assertFalse(live_state.lora_released)
 
     def test_initialization_exceptions_preserve_map(self):
         targets = (
@@ -1195,7 +1159,7 @@ class _DummyAsyncCM:
         return False
 
 
-def _make_tm_for_generate(case, enable_lora=False) -> TokenizerManager:
+def _make_tm_for_generate(case) -> TokenizerManager:
     """Augment the mocked TokenizerManager with what generate_request needs."""
     tm = _make_tokenizer_manager(case)
     tm.server_args.language_only = False
@@ -1218,15 +1182,7 @@ def _make_tm_for_generate(case, enable_lora=False) -> TokenizerManager:
     tm.model_update_lock.reader_lock = _DummyAsyncCM()
     tm.request_metrics_exporter_manager = Mock()
     tm.request_metrics_exporter_manager.exporter_enabled.return_value = False
-    tm._lora_release_tasks = set()
-    if enable_lora:
-        tm.enable_lora = True
-        tm.server_args.max_host_loras = None
-        tm.lora_registry = LoRARegistry(
-            [LoRARef(lora_id="adapter", lora_name="adapter")]
-        )
-    else:
-        tm._validate_and_resolve_lora = AsyncMock(return_value=None)
+    tm._validate_lora = Mock(return_value=None)
     return tm
 
 
@@ -1333,44 +1289,33 @@ class TestReleaseReqStatesOnFailure(CustomTestCase):
         self.assertNotIn(undelivered, tm.rid_to_state)
 
     def test_completed_sample_reuse_survives_sibling_cleanup(self):
-        """Batch cleanup must preserve a reused sample RID, adapter ref and encoder gate."""
+        """Batch cleanup must preserve a reused sample RID and encoder gate."""
 
         async def drive(dispatched):
-            tm = _make_tm_for_generate(self, enable_lora=True)
+            tm = _make_tm_for_generate(self)
             tm._dispatch_to_scheduler = Mock()
-            samples = [
-                GenerateReqInput(text="sample", lora_path="adapter") for _ in range(2)
-            ]
+            samples = [GenerateReqInput(text="sample") for _ in range(2)]
             for sample in samples:
                 sample.normalize_batch_and_arguments()
                 tm._init_req_state(sample)
-                await tm._validate_and_resolve_lora(sample)
             request_states = dict(tm.rid_to_state)
             rid = samples[0].rid
             await tm._handle_batch_output(_make_batch_str_output(rid))
-            await asyncio.gather(*tm._lora_release_tasks)
 
-            replacement = GenerateReqInput(text="new", rid=rid, lora_path="adapter")
+            replacement = GenerateReqInput(text="new", rid=rid)
             replacement.normalize_batch_and_arguments()
             tm._init_req_state(replacement)
-            await tm._validate_and_resolve_lora(replacement)
             replacement_state = tm.rid_to_state[rid]
             replacement_state.dispatched = dispatched
             gate = asyncio.Event()
             tm.encoder_dispatch_ready[rid] = gate
 
             tm._release_req_states_on_failure(request_states)
-            await asyncio.gather(*tm._lora_release_tasks)
             self.assertIs(tm.rid_to_state.get(rid), replacement_state)
             self.assertNotIn(samples[1].rid, tm.rid_to_state)
             self.assertIs(tm.encoder_dispatch_ready.get(rid), gate)
             self.assertFalse(gate.is_set())
-            self.assertEqual(tm.lora_registry._counters["adapter"].value(), 1)
             tm._dispatch_to_scheduler.assert_not_called()
-
-            await tm._handle_batch_output(_make_batch_str_output(rid))
-            await asyncio.gather(*tm._lora_release_tasks)
-            self.assertEqual(tm.lora_registry._counters["adapter"].value(), 0)
 
         for dispatched in (False, True):
             with self.subTest(dispatched=dispatched):
@@ -1928,7 +1873,7 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
     async def _drive(
         self, batched, pickle_ipc, queued=False, cancel_during_probe=False
     ):
-        tm = _make_tm_for_generate(self, enable_lora=True)
+        tm = _make_tm_for_generate(self)
         tm.model_update_lock = RWLock()
         tm.tokenizer_ipc_name = None
         tm.disaggregation_mode = DisaggregationMode.NULL
@@ -1975,7 +1920,6 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
                 top_logprobs_num=0,
                 token_ids_logprob=None,
                 stream=False,
-                lora_id=req.lora_id,
                 time_stats=tm.rid_to_state[req.rid].time_stats,
             )
             tokenized.append(result)
@@ -1986,9 +1930,7 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
         tm._batch_tokenize_and_process = AsyncMock(
             side_effect=lambda size, req: [tokenize(req[i]) for i in range(size)]
         )
-        obj = GenerateReqInput(
-            text=["a", "b"] if batched else "prompt", lora_path="adapter"
-        )
+        obj = GenerateReqInput(text=["a", "b"] if batched else "prompt")
         messages = asyncio.Queue()
 
         async def receive():
@@ -2119,8 +2061,6 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
                 self.assertEqual(tm.model_update_lock._readers, 0)
                 async with tm.model_update_lock.writer_lock:
                     pass
-                await asyncio.gather(*tm._lora_release_tasks)
-                self.assertEqual(tm.lora_registry._counters["adapter"].value(), 0)
         finally:
             if task is not None and not task.done():
                 task.cancel()
@@ -2603,13 +2543,13 @@ class TestSingleTokenizerPendingAbort(CustomTestCase):
         self.assertEqual(tm._dispatch_to_scheduler.call_count, 0)
 
 
-class TestLoRARequestLifecycle(CustomTestCase):
+class TestRequestLifecycle(CustomTestCase):
     def test_abort_waiter_preserves_reused_rid(self):
-        """An old abort must neither erase a new request nor release its reference."""
+        """An old abort must not erase a new request that reuses its rid."""
 
         async def drive(status_code, expected_exception):
-            tm = _make_tm_for_generate(self, enable_lora=True)
-            obj = GenerateReqInput(text="old", rid="reused", lora_path="adapter")
+            tm = _make_tm_for_generate(self)
+            obj = GenerateReqInput(text="old", rid="reused")
             tm._tokenize_one_request = AsyncMock(
                 side_effect=lambda req: SimpleNamespace(rid=req.rid)
             )
@@ -2628,23 +2568,16 @@ class TestLoRARequestLifecycle(CustomTestCase):
             abort.finished_reason["status_code"] = status_code
             tm._handle_abort_req(abort)
             # Reuse the ID before the old waiter resumes on its abort notification.
-            replacement = GenerateReqInput(text="new", rid=obj.rid, lora_path="adapter")
+            replacement = GenerateReqInput(text="new", rid=obj.rid)
             replacement.normalize_batch_and_arguments()
             tm._init_req_state(replacement)
-            await tm._validate_and_resolve_lora(replacement)
             replacement_state = tm.rid_to_state[obj.rid]
 
             with self.assertRaises(expected_exception) as ctx:
                 await waiter
             if expected_exception is HTTPException:
                 self.assertEqual(ctx.exception.status_code, status_code)
-            await asyncio.gather(*tm._lora_release_tasks)
             self.assertIs(tm.rid_to_state.get(obj.rid), replacement_state)
-            self.assertEqual(tm.lora_registry._counters["adapter"].value(), 1)
-
-            await tm._handle_batch_output(_make_batch_str_output(obj.rid))
-            await asyncio.gather(*tm._lora_release_tasks)
-            self.assertEqual(tm.lora_registry._counters["adapter"].value(), 0)
             await generator.aclose()
 
         for status_code, expected_exception in (
@@ -2655,16 +2588,14 @@ class TestLoRARequestLifecycle(CustomTestCase):
                 asyncio.run(drive(status_code, expected_exception))
 
     async def _drive_parallel_request(self, fail_second_warmup=False):
-        tm = _make_tm_for_generate(self, enable_lora=True)
+        tm = _make_tm_for_generate(self)
         obj = GenerateReqInput(
             text=["first", "second"],
-            lora_path="adapter",
             sampling_params={"n": 2, "max_new_tokens": 4},
         )
         tm._tokenize_one_request = AsyncMock(
             side_effect=lambda req: SimpleNamespace(
                 rid=req.rid,
-                lora_id=req.lora_id,
                 input_ids=[1],
                 mm_inputs=None,
                 time_stats=tm.rid_to_state[req.rid].time_stats,
@@ -2683,7 +2614,6 @@ class TestLoRARequestLifecycle(CustomTestCase):
         try:
             for i in range(2):
                 warmup = await asyncio.wait_for(sent.get(), timeout=1)
-                self.assertEqual(warmup.lora_id, "adapter")
                 self.assertEqual(warmup.sampling_params.max_new_tokens, 0)
                 reason = None
                 if fail_second_warmup and i == 1:
@@ -2701,35 +2631,27 @@ class TestLoRARequestLifecycle(CustomTestCase):
                     await response
                 self.assertTrue(sent.empty())  # No samples were dispatched.
             else:
-                await asyncio.gather(*tm._lora_release_tasks)
-                self.assertEqual(tm.lora_registry._counters["adapter"].value(), 4)
-                for remaining in (3, 2, 1, 0):
+                for _ in range(4):
                     sample = await asyncio.wait_for(sent.get(), timeout=1)
                     await tm._handle_batch_output(_make_batch_str_output(sample.rid))
-                    await asyncio.gather(*tm._lora_release_tasks)
-                    self.assertEqual(
-                        tm.lora_registry._counters["adapter"].value(), remaining
-                    )
                 self.assertEqual(len(await response), 4)
 
-            await asyncio.gather(*tm._lora_release_tasks)
-            self.assertEqual(tm.lora_registry._counters["adapter"].value(), 0)
             self.assertFalse(tm.rid_to_state)
         finally:
             response.cancel()
             await asyncio.gather(response, return_exceptions=True)
             await generator.aclose()
 
-    def test_parallel_warmups_do_not_release_sample_references(self):
-        """Prefix warmups must not let an adapter unload while samples use it."""
+    def test_parallel_warmups_precede_samples(self):
+        """Every prefix warmup finishes before the samples go out."""
         asyncio.run(self._drive_parallel_request())
 
-    def test_second_parallel_warmup_failure_releases_all_references(self):
-        """A failed warmup must return references even after earlier warmups finish."""
+    def test_second_parallel_warmup_failure_sends_no_sample(self):
+        """A failed warmup ends the request even after earlier warmups finish."""
         asyncio.run(self._drive_parallel_request(fail_second_warmup=True))
 
-    async def _drive_parallel_lora_failure(self, mode, pickle_ipc, fail_at=1):
-        tm = _make_tm_for_generate(self, enable_lora=True)
+    async def _drive_parallel_failure(self, mode, pickle_ipc, fail_at=1):
+        tm = _make_tm_for_generate(self)
         tm.disaggregation_mode = DisaggregationMode.NULL
         tm.model_update_lock = RWLock()
         tm.tokenizer_ipc_name = None
@@ -2745,7 +2667,6 @@ class TestLoRARequestLifecycle(CustomTestCase):
         )
         obj = GenerateReqInput(
             text=["prompt"],
-            lora_path="adapter",
             sampling_params={"n": 3, "max_new_tokens": 1},
         )
         initial_rids = set()
@@ -2755,13 +2676,9 @@ class TestLoRARequestLifecycle(CustomTestCase):
         pending = asyncio.Event()
         messages = asyncio.Queue()
 
-        def references():
-            return tm.lora_registry._counters["adapter"].value()
-
         def tokenize(req):
             initial_rids.update(tm.rid_to_state)
             self.assertEqual(len(initial_rids), 3)
-            self.assertEqual(references(), 3)
             return TokenizedGenerateReqInput(
                 rid=req.rid,
                 input_text=req.text,
@@ -2775,7 +2692,6 @@ class TestLoRARequestLifecycle(CustomTestCase):
                 top_logprobs_num=0,
                 token_ids_logprob=None,
                 stream=False,
-                lora_id=req.lora_id,
                 time_stats=tm.rid_to_state[req.rid].time_stats,
             )
 
@@ -2785,16 +2701,13 @@ class TestLoRARequestLifecycle(CustomTestCase):
 
         def create(req, request=None):
             nonlocal child_count
-            if isinstance(req.rid, str) and req.lora_path:
+            if isinstance(req.rid, str):
                 child_count += 1
-                if mode == "create_failure" and child_count == fail_at:
+                # The first state is the prefix warmup's; the samples' follow.
+                if mode == "create_failure" and child_count == fail_at + 1:
                     self.assertTrue(initial_rids.issubset(tm.rid_to_state))
                     children = set(tm.rid_to_state) - initial_rids
                     self.assertEqual(len(children), fail_at - 1)
-                    self.assertTrue(
-                        all(tm.rid_to_state[rid].lora_released for rid in children)
-                    )
-                    self.assertEqual(references(), 3)
                     self.assertFalse(samples)
                     raise RuntimeError("sample state creation failed")
             return create_state(req, request)
@@ -2808,7 +2721,6 @@ class TestLoRARequestLifecycle(CustomTestCase):
                 tm._handle_abort_req(packet)
             else:
                 packet.unwrap_pickle_fields()
-                self.assertEqual(packet.lora_id, "adapter")
                 if packet.sampling_params.max_new_tokens == 0:
                     responders.append(
                         asyncio.create_task(
@@ -2867,9 +2779,7 @@ class TestLoRARequestLifecycle(CustomTestCase):
                 if mode == "finished_first":
                     await asyncio.wait_for(pending.wait(), 3)
                     await asyncio.gather(*responders)
-                    await asyncio.gather(*tm._lora_release_tasks)
                     self.assertNotIn(samples[0].rid, tm.rid_to_state)
-                    self.assertEqual(references(), 2)
                     self.assertEqual(len(tm.rid_to_state), 2)
                     self.assertTrue(
                         all(not state.dispatched for state in tm.rid_to_state.values())
@@ -2886,8 +2796,6 @@ class TestLoRARequestLifecycle(CustomTestCase):
                 with self.assertRaises(exception):
                     await asyncio.wait_for(task, 3)
                 await asyncio.gather(*responders)
-                await asyncio.gather(*tm._lora_release_tasks)
-                self.assertEqual(references(), 0)
                 self.assertFalse(tm.rid_to_state)
                 self.assertEqual(tm.model_update_lock._readers, 0)
                 expected_samples = {
@@ -2913,53 +2821,50 @@ class TestLoRARequestLifecycle(CustomTestCase):
                 await asyncio.gather(task, return_exceptions=True)
             await generator.aclose()
             await asyncio.gather(*responders, return_exceptions=True)
-            await asyncio.gather(*tm._lora_release_tasks, return_exceptions=True)
             for future in futures:
                 future.cancel()
 
-    def test_parallel_http_cancel_releases_unsent_sample_references(self):
+    def test_parallel_http_cancel_drops_unsent_samples(self):
         for pickle_ipc in (False, True):
             with self.subTest(pickle_ipc=pickle_ipc):
-                asyncio.run(self._drive_parallel_lora_failure("cancel", pickle_ipc))
+                asyncio.run(self._drive_parallel_failure("cancel", pickle_ipc))
 
-    def test_parallel_http_disconnect_releases_unsent_sample_references(self):
+    def test_parallel_http_disconnect_drops_unsent_samples(self):
         for pickle_ipc in (False, True):
             with self.subTest(pickle_ipc=pickle_ipc):
-                asyncio.run(self._drive_parallel_lora_failure("disconnect", pickle_ipc))
+                asyncio.run(self._drive_parallel_failure("disconnect", pickle_ipc))
 
-    def test_parallel_http_cancel_after_immediate_enqueue_releases_references(self):
+    def test_parallel_http_cancel_after_immediate_enqueue_drops_states(self):
         for pickle_ipc in (False, True):
             with self.subTest(pickle_ipc=pickle_ipc):
                 asyncio.run(
-                    self._drive_parallel_lora_failure("cancel_immediate", pickle_ipc)
+                    self._drive_parallel_failure("cancel_immediate", pickle_ipc)
                 )
 
-    def test_parallel_enqueue_failure_releases_all_sample_references(self):
+    def test_parallel_enqueue_failure_drops_all_samples(self):
         for pickle_ipc in (False, True):
             for fail_at in (1, 2):
                 with self.subTest(pickle_ipc=pickle_ipc, fail_at=fail_at):
                     asyncio.run(
-                        self._drive_parallel_lora_failure(
+                        self._drive_parallel_failure(
                             "send_failure", pickle_ipc, fail_at
                         )
                     )
 
-    def test_parallel_state_creation_failure_keeps_initial_owners(self):
+    def test_parallel_state_creation_failure_keeps_initial_states(self):
         for pickle_ipc in (False, True):
             for fail_at in (2, 3):
                 with self.subTest(pickle_ipc=pickle_ipc, fail_at=fail_at):
                     asyncio.run(
-                        self._drive_parallel_lora_failure(
+                        self._drive_parallel_failure(
                             "create_failure", pickle_ipc, fail_at
                         )
                     )
 
-    def test_parallel_terminal_sample_preserves_unsent_sample_references(self):
+    def test_parallel_terminal_sample_keeps_unsent_samples(self):
         for pickle_ipc in (False, True):
             with self.subTest(pickle_ipc=pickle_ipc):
-                asyncio.run(
-                    self._drive_parallel_lora_failure("finished_first", pickle_ipc)
-                )
+                asyncio.run(self._drive_parallel_failure("finished_first", pickle_ipc))
 
 
 class TestPriorityRange(CustomTestCase):

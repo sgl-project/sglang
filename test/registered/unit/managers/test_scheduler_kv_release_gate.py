@@ -71,6 +71,7 @@ def _scheduler(offload_tags: set) -> Scheduler:
     scheduler.flush_wrapper = MagicMock()
     scheduler.checkpoint_manager = MagicMock()
     scheduler.external_corpus_manager = None
+    scheduler.lora_catalog = None
     scheduler.scheduler_stage_metrics = None
     scheduler._process_input_request = MagicMock()
     return scheduler

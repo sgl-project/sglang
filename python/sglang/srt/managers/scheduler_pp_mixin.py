@@ -28,6 +28,7 @@ from sglang.srt.managers.io_struct import (
     CheckpointReqInput,
     CheckpointReqType,
     FlushCacheReqInput,
+    LoRAUpdateOutput,
 )
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
@@ -1246,6 +1247,26 @@ class SchedulerPPMixin:
             # succeeds only then, and an Engine RPC cannot overlap generation),
             # and the first stage receives it at the end of its iteration.
             self._pp_send_pyobj_to_next_stage([output], tag=_VERDICT_TAG)
+
+    def _pp_follow_first_stage(
+        self: Scheduler, output: LoRAUpdateOutput, request_name: str
+    ) -> LoRAUpdateOutput:
+        """The result every stage acts on for a LoRA update they all run: the
+        first stage's, which it answers with. A later stage that fails where
+        the first succeeded stops the server."""
+        if not self.pp_group.is_first_rank:
+            (first,) = self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
+            if not first.success:
+                output = first
+            elif not output.success:
+                raise RuntimeError(
+                    f"{request_name} failed on a later PP stage: {output.error_message}"
+                )
+        if not self.pp_group.is_last_rank:
+            self._pp_verdict_send_work += self._pp_send_pyobj_to_next_stage(
+                [output], async_send=True, tag=_VERDICT_TAG
+            )
+        return output
 
     def _pp_answer_verdict_requests(self: Scheduler) -> None:
         """Blocks on the last stage, so runs after the iteration's sends."""

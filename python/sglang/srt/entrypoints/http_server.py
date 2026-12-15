@@ -157,7 +157,7 @@ from sglang.srt.entrypoints.uvicorn_worker_spawn import (
 from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
-from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.lora_ref import LoRARef
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -2156,8 +2156,8 @@ async def available_models():
 
     # Add loaded LoRA adapters
     if get_lora().enable_lora:
-        lora_registry = _global_state.tokenizer_manager.lora_registry
-        for _, lora_ref in lora_registry.get_all_adapters().items():
+        adapters = await _global_state.tokenizer_manager.list_lora_adapters()
+        for lora_ref in adapters.values():
             model_cards.append(_lora_model_card(lora_ref, served_model_names[0]))
 
     return ModelList(data=model_cards)
@@ -2170,7 +2170,7 @@ async def retrieve_model(model: str):
 
     if model not in served_model_names:
         lora_ref = (
-            _global_state.tokenizer_manager.lora_registry.get_all_adapters().get(model)
+            (await _global_state.tokenizer_manager.list_lora_adapters()).get(model)
             if get_lora().enable_lora
             else None
         )

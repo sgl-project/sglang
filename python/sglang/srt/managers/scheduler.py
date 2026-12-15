@@ -154,6 +154,12 @@ from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
+from sglang.srt.lora.lora_catalog import (
+    LoadRequest,
+    LoRACatalog,
+    LoRACatalogStep,
+    lora_ids_in_use,
+)
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.decode_rows import DecodeRows
@@ -200,10 +206,10 @@ from sglang.srt.managers.io_struct import (
     InitWeightsUpdateGroupReqInput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
+    ListLoRAAdaptersReqInput,
+    ListLoRAAdaptersReqOutput,
     LoadLoRAAdapterFromTensorsReqInput,
-    LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
-    LoadLoRAAdapterReqOutput,
     LoRAUpdateOutput,
     MMInputsProcessError,
     OpenSessionReqInput,
@@ -231,7 +237,6 @@ from sglang.srt.managers.io_struct import (
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     UnloadLoRAAdapterReqInput,
-    UnloadLoRAAdapterReqOutput,
     UpdateCacheLinkerReqInput,
     UpdateCacheLinkerReqOutput,
     UpdateWeightFromDiskReqInput,
@@ -520,6 +525,14 @@ LOAD_STALL_REFRESH_S = 0.05
 class _MultimodalInputBroadcast:
     inputs: Optional[MultimodalInputs] = None
     error: Optional[str] = None
+
+
+class _ExactAbortReq(AbortReq, kw_only=True):
+    """An abort of the one request with this rid; an AbortReq also aborts
+    every request whose rid it prefixes."""
+
+    def matches(self, rid: str) -> bool:
+        return rid == self.rid
 
 
 class _MultimodalInputProcessingError(RuntimeError):
@@ -847,6 +860,8 @@ class Scheduler(
 
         # Init LoRA overlap loader
         self.init_lora_overlap_loader()
+
+        self.maybe_init_lora_catalog()
 
         # Init the grammar backend for constrained generation
         self.init_grammar_manager()
@@ -2305,11 +2320,10 @@ class Scheduler(
                 (RpcReqInput, self.handle_rpc_request),
                 (ExpertDistributionReq, self.expert_distribution_handle),
                 (LoadLoRAAdapterReqInput, self.load_lora_adapter),
-                (
-                    LoadLoRAAdapterFromTensorsReqInput,
-                    self.load_lora_adapter_from_tensors,
-                ),
+                (LoadLoRAAdapterFromTensorsReqInput, self.load_lora_adapter),
                 (UnloadLoRAAdapterReqInput, self.unload_lora_adapter),
+                (ListLoRAAdaptersReqInput, self.list_lora_adapters),
+                (LoRACatalogStep, lambda step: self.lora_catalog.apply_step(step)),
                 (PauseGenerationReqInput, self.pause_generation),
                 (ContinueGenerationReqInput, self.continue_generation),
                 (ConfigureLoggingReq, self.configure_logging),
@@ -2652,6 +2666,11 @@ class Scheduler(
             and get_parallel().attn_cp_rank == 0
         ):
             local_reqs = self._poll_timeout_aborts()
+            if self.lora_catalog is not None and get_parallel().pp_size > 1:
+                # Later stages apply it at the same point of the request stream.
+                lora_step = self.lora_catalog.plan_step()
+                if lora_step is not None:
+                    local_reqs.append(lora_step)
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
         recv_reqs = self.pause_state.take_inputs(
@@ -2740,6 +2759,9 @@ class Scheduler(
 
         self.flush_wrapper.check_pending()
         self.checkpoint_manager.check_pending()
+        if self.lora_catalog is not None and get_parallel().pp_size == 1:
+            # Under PP the first stage plans each step: see ingest_requests.
+            self.lora_catalog.step()
         if self.external_corpus_manager is not None:
             self.external_corpus_manager.check_pending_load()
 
@@ -2978,6 +3000,21 @@ class Scheduler(
         else:
             self.lora_drainer = None
 
+    def maybe_init_lora_catalog(self) -> None:
+        if not self.enable_lora:
+            self.lora_catalog = None
+            return
+        self.lora_catalog = LoRACatalog(
+            lora_paths=get_lora().lora_paths,
+            max_host_loras=get_lora().max_host_loras,
+            frees_by_vote=get_parallel().attn_dp_enabled,
+            load_weights=self._load_lora_weights,
+            unload_weights=self._unload_lora_weights,
+            ids_in_use=self._lora_ids_in_use,
+            abort_requests=self._abort_lora_requests,
+            send_output=self.send_control_output,
+        )
+
     def init_lora_overlap_loader(self) -> None:
         if self.enable_lora_overlap_loading:
             self.lora_overlap_loader = LoRAOverlapLoader(
@@ -3167,6 +3204,17 @@ class Scheduler(
             on_peer_shutdown=self.handle_peer_shutdown,
             **self.gc_controller.full_gc_vote_callbacks(),
             **self._dp_drain_column_callbacks(),
+            **self._lora_catalog_vote_callbacks(),
+        )
+
+    def _lora_catalog_vote_callbacks(self) -> dict:
+        """Whether this rank holds a LoRA adapter waiting to be freed
+        (``DPAnyVote``)."""
+        if self.lora_catalog is None:
+            return {}
+        return dict(
+            get_lora_catalog_vote=self.lora_catalog.vote,
+            on_lora_catalog_vote=self.lora_catalog.take_vote,
         )
 
     def _dp_drain_column_callbacks(self) -> dict:
@@ -3806,11 +3854,41 @@ class Scheduler(
         mm_inputs.release_features()
         req.multimodal_inputs = None
 
+    def _resolve_lora(
+        self,
+        recv_req: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
+    ) -> Optional[str]:
+        """Set the request's adapter id from its adapter name, before its Req
+        and extra_key are built; returns the error that rejects it."""
+        # An id sent with the request is never trusted.
+        recv_req.lora_id = None
+        if recv_req.lora_name is None or self.lora_catalog is None:
+            return None
+        recv_req.lora_id, error = self.lora_catalog.resolve(recv_req.lora_name)
+        return error
+
     def _create_generation_req(
         self, recv_req: TokenizedGenerateReqInput, *args, **kwargs
     ) -> Req:
         """Extension point for request-local state, including session requests."""
         return Req(*args, **kwargs)
+
+    def _create_refused_generation_req(
+        self, recv_req: TokenizedGenerateReqInput
+    ) -> Req:
+        """The request refused before it is built: what its error reply needs."""
+        req = self._create_generation_req(
+            recv_req,
+            recv_req.rid,
+            recv_req.input_text,
+            recv_req.input_ids if recv_req.input_ids is not None else array("q"),
+            recv_req.sampling_params,
+            vocab_size=self.model_config.token_id_vocab_size,
+            http_worker_ipc=recv_req.http_worker_ipc,
+            filler_seed=recv_req.filler_seed,
+        )
+        req.tokenizer = self.tokenizer
+        return req
 
     def handle_generate_request(
         self,
@@ -3838,6 +3916,11 @@ class Scheduler(
         batch_ingress = self._can_batch_linker_ingress_request(recv_req)
         if not batch_ingress:
             self._flush_linker_ingress_batch()
+        if (lora_error := self._resolve_lora(recv_req)) is not None:
+            self._reject_bad_request(
+                self._create_refused_generation_req(recv_req), lora_error
+            )
+            return
         # Route: normal request / session request / session-not-found
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None
@@ -3978,17 +4061,7 @@ class Scheduler(
                 )
             else:
                 error_msg = f"Invalid request: session id {session_id} does not exist"
-            req = self._create_generation_req(
-                recv_req,
-                recv_req.rid,
-                recv_req.input_text,
-                recv_req.input_ids,
-                recv_req.sampling_params,
-                vocab_size=self.model_config.token_id_vocab_size,
-                http_worker_ipc=recv_req.http_worker_ipc,
-                filler_seed=recv_req.filler_seed,
-            )
-            req.tokenizer = self.tokenizer
+            req = self._create_refused_generation_req(recv_req)
             req.set_finish_with_abort(error_msg)
             self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)
@@ -4766,6 +4839,7 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        lora_error = self._resolve_lora(recv_req)
         req = Req(
             recv_req.rid,
             recv_req.input_text,
@@ -4786,6 +4860,9 @@ class Scheduler(
             decision_layout=recv_req.decision_layout,
         )
         req.tokenizer = self.tokenizer
+        if lora_error is not None:
+            self._reject_bad_request(req, lora_error)
+            return
         self._maybe_namespace_elastic_radix_cache(req)
         self._record_kv_event_lora_name(req, recv_req.lora_name)
 
@@ -5809,10 +5886,14 @@ class Scheduler(
         """
         Check if a LoRA request can be scheduled.
 
-        This method checks two conditions:
-        1. The drainer allows scheduling (based on draining state)
-        2. The LoRA adapter can be loaded (either already running or can be added)
+        This method checks three conditions:
+        1. The adapter is on CPU (a catalog step reads evicted weights back)
+        2. The drainer allows scheduling (based on draining state)
+        3. The LoRA adapter can be loaded (either already running or can be added)
         """
+        if not self.lora_catalog.is_on_cpu(req.lora_id):
+            return False
+
         if self.lora_drainer and not self.lora_drainer.can_schedule(req):
             return False
 
@@ -7822,41 +7903,63 @@ class Scheduler(
             scale_phase=ElasticEPStateManager.get_scale_phase(),
         )
 
-    def load_lora_adapter(
-        self, recv_req: LoadLoRAAdapterReqInput
-    ) -> LoadLoRAAdapterReqOutput:
-        """In-place loading a new lora adapter from disk or huggingface."""
-
-        result = self._run_lora_update(self.tp_worker.load_lora_adapter, recv_req)
-        if result.success:
-            self.kv_event_lora_names.register(
-                lora_id=recv_req.lora_id, lora_name=recv_req.lora_name
-            )
-        return result
-
-    def load_lora_adapter_from_tensors(
-        self, recv_req: LoadLoRAAdapterFromTensorsReqInput
-    ) -> LoadLoRAAdapterFromTensorsReqOutput:
-        """In-place loading a new lora adapter from serialized tensors."""
-
-        result = self._run_lora_update(
-            self.tp_worker.load_lora_adapter_from_tensors, recv_req
-        )
-        if result.success:
-            self.kv_event_lora_names.register(
-                lora_id=recv_req.lora_id, lora_name=recv_req.lora_name
-            )
-        return result
+    def load_lora_adapter(self, recv_req: LoadRequest) -> LoRAUpdateOutput:
+        """Load a lora adapter from a path or from serialized tensors."""
+        return self.lora_catalog.load(recv_req)
 
     def unload_lora_adapter(
         self, recv_req: UnloadLoRAAdapterReqInput
-    ) -> UnloadLoRAAdapterReqOutput:
-        """Unload the lora adapter."""
+    ) -> Optional[LoRAUpdateOutput]:
+        """Unload a lora adapter; the catalog answers once no request holds it."""
+        return self.lora_catalog.unload(recv_req)
 
+    def list_lora_adapters(
+        self, recv_req: ListLoRAAdaptersReqInput
+    ) -> ListLoRAAdaptersReqOutput:
+        return ListLoRAAdaptersReqOutput(adapters=self.lora_catalog.adapters())
+
+    def _load_lora_weights(self, recv_req: LoadRequest) -> LoRAUpdateOutput:
+        load = (
+            self.tp_worker.load_lora_adapter_from_tensors
+            if isinstance(recv_req, LoadLoRAAdapterFromTensorsReqInput)
+            else self.tp_worker.load_lora_adapter
+        )
+        result = self._run_lora_update(load, recv_req)
+        if result.success:
+            self.kv_event_lora_names.register(
+                lora_id=recv_req.lora_id, lora_name=recv_req.lora_name
+            )
+        return result
+
+    def _unload_lora_weights(
+        self, recv_req: UnloadLoRAAdapterReqInput
+    ) -> LoRAUpdateOutput:
         # The unload zeroes the adapter's pool slot on this stream; a step
         # launched before this request may still run that adapter.
         self.wait_for_launched_forward()
         return self._run_lora_update(self.tp_worker.unload_lora_adapter, recv_req)
+
+    def _lora_ids_in_use(self) -> Set[Optional[str]]:
+        return lora_ids_in_use(self.request_lists(), self.collect_inflight_reqs())
+
+    def _abort_lora_requests(self, lora_id: str, message: str) -> None:
+        """Abort the requests waiting on an adapter whose weights failed to
+        load back."""
+        finished_reason = {
+            "type": "abort",
+            "status_code": HTTPStatus.BAD_REQUEST,
+            "message": message,
+        }
+        holders = [
+            req
+            for request_list in self.request_lists().values()
+            for req in request_list
+            if req.lora_id == lora_id
+        ]
+        for req in holders:
+            self.abort_request(
+                _ExactAbortReq(rid=req.rid, finished_reason=finished_reason)
+            )
 
     def _run_lora_update(self, update: Callable, recv_req) -> LoRAUpdateOutput:
         try:
@@ -7864,28 +7967,24 @@ class Scheduler(
         except Exception as e:
             logger.exception("%s failed", type(recv_req).__name__)
             result = LoRAUpdateOutput(success=False, error_message=str(e))
-        # Only the group's first rank replies, so it must carry any rank's failure.
+        # Every rank of the stage acts on the merged result, and the first
+        # rank, which replies, carries any rank's failure.
         results = control_request_all_gather_object(result)
         failed = [r for r in results if not r.success]
-        if not failed:
-            return result
-        error_message = " | ".join(
-            dict.fromkeys(r.error_message for r in failed if r.error_message)
-        )
-        if not self.pp_group.is_first_rank:
-            # Only the first stage replies, so a later stage's failure would go
-            # unreported; stop the server instead.
-            raise RuntimeError(
-                f"{type(recv_req).__name__} failed on a later PP stage: {error_message}"
+        if failed:
+            loaded_adapters = {}
+            for r in results:
+                loaded_adapters.update(r.loaded_adapters or {})
+            result = LoRAUpdateOutput(
+                success=False,
+                error_message=" | ".join(
+                    dict.fromkeys(r.error_message for r in failed if r.error_message)
+                ),
+                loaded_adapters=loaded_adapters,
             )
-        loaded_adapters = {}
-        for r in results:
-            loaded_adapters.update(r.loaded_adapters or {})
-        return LoRAUpdateOutput(
-            success=False,
-            error_message=error_message,
-            loaded_adapters=loaded_adapters,
-        )
+        if self.pp_group.world_size > 1:
+            result = self._pp_follow_first_stage(result, type(recv_req).__name__)
+        return result
 
     def init_weights_send_group_for_remote_instance(
         self, recv_req: InitWeightsSendGroupForRemoteInstanceReqInput

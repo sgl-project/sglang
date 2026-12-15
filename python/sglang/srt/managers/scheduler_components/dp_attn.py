@@ -179,14 +179,17 @@ class MLPSyncBatchInfo:
     drain_state: int = 0
     # The last step id this rank holds (see DPStepCounter).
     last_step_id: int = 0
-    # This rank's interpreter is due a full collection (see DPFullGCVote).
+    # This rank's interpreter is due a full collection (see DPAnyVote).
     full_gc_vote: bool = False
+    # This rank holds a LoRA adapter waiting to be freed (see DPAnyVote).
+    lora_catalog_vote: bool = False
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
     any_shutting_down: bool = False
     any_full_gc_vote: bool = False
+    any_lora_catalog_vote: bool = False
     sync_wait_seconds: float = 0.0
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
@@ -215,6 +218,7 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                int(self.lora_catalog_vote),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -240,6 +244,7 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                0,  # lora_catalog_vote
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -259,6 +264,7 @@ class MLPSyncBatchInfo:
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
         self.any_full_gc_vote = self.full_gc_vote
+        self.any_lora_catalog_vote = self.lora_catalog_vote
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
                 self.tp0_info_cpu[:, 5].tolist()
@@ -351,6 +357,7 @@ class MLPSyncBatchInfo:
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         # Every rank's vote, not only each DP group's leading rank's.
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
+        self.any_lora_catalog_vote = bool(tp0_info_cpu[:, 15].max())
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -625,10 +632,12 @@ class DPDrainColumn:
         self.rows: Optional[list[int]] = None
 
 
-class DPFullGCVote:
-    """Carries a rank's due full collection through the MLP-sync gather. Every
-    rank collects after a gather in which any rank voted, so the ranks pause
-    together instead of each stalling the others' next gather."""
+class DPAnyVote:
+    """Carries a rank's vote through the MLP-sync gather, so every rank acts on
+    the same outcome. A due full collection runs after a gather in which any
+    rank voted: the ranks pause together instead of each stalling the others'
+    next gather. A LoRA adapter waiting to be freed is freed after a gather in
+    which no rank held it: each group sees only its own requests."""
 
     __slots__ = ("local", "any")
 
@@ -689,7 +698,8 @@ def prepare_mlp_sync_batch_raw(
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
     step_counter: Optional[DPStepCounter] = None,
-    full_gc_vote: Optional[DPFullGCVote] = None,
+    full_gc_vote: Optional[DPAnyVote] = None,
+    lora_catalog_vote: Optional[DPAnyVote] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -814,6 +824,7 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
+        lora_catalog_vote=lora_catalog_vote is not None and lora_catalog_vote.local,
     )
 
     if num_dp_ranks == 1:
@@ -834,6 +845,8 @@ def prepare_mlp_sync_batch_raw(
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
     if full_gc_vote is not None and metadata_ready:
         full_gc_vote.any = mlp_sync_info.any_full_gc_vote
+    if lora_catalog_vote is not None and metadata_ready:
+        lora_catalog_vote.any = mlp_sync_info.any_lora_catalog_vote
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -938,9 +951,13 @@ class SchedulerDPAttnAdapter:
     get_drain_state: Callable[[], int] = lambda: 0
     on_drain_rows: Optional[Callable[[list[int]], None]] = None
     # Whether this rank is due a full collection, and the collection that runs
-    # after a gather in which any rank voted (see DPFullGCVote).
+    # after a gather in which any rank voted (see DPAnyVote).
     get_full_gc_vote: Callable[[], bool] = lambda: False
     on_full_gc_vote: Optional[Callable[[], object]] = None
+    # Whether this rank holds a LoRA adapter waiting to be freed, and what
+    # every rank does with the gathered outcome (see DPAnyVote).
+    get_lora_catalog_vote: Callable[[], bool] = lambda: False
+    on_lora_catalog_vote: Optional[Callable[[bool], None]] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
@@ -978,7 +995,8 @@ class SchedulerDPAttnAdapter:
 
         shutdown_vote = DPShutdownVote(self.get_shutting_down())
         drain_column = DPDrainColumn(self.get_drain_state())
-        full_gc_vote = DPFullGCVote(self.get_full_gc_vote())
+        full_gc_vote = DPAnyVote(self.get_full_gc_vote())
+        lora_catalog_vote = DPAnyVote(self.get_lora_catalog_vote())
         batch = prepare_mlp_sync_batch_raw(
             local_batch,
             model_runner=self.model_runner,
@@ -993,11 +1011,14 @@ class SchedulerDPAttnAdapter:
             drain_column=drain_column,
             step_counter=self.step_counter,
             full_gc_vote=full_gc_vote,
+            lora_catalog_vote=lora_catalog_vote,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
         if full_gc_vote.any and self.on_full_gc_vote is not None:
             self.on_full_gc_vote()
+        if self.on_lora_catalog_vote is not None:
+            self.on_lora_catalog_vote(lora_catalog_vote.any)
         if shutdown_vote.local:
             self.shutdown_vote_sent.value = True
         if (

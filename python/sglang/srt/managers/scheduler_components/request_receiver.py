@@ -123,16 +123,16 @@ class SchedulerRequestReceiver:
 
     @scheduler_stage_method(SCHEDULER_STAGE_RECV_REQUESTS)
     def recv_requests(
-        self, local_reqs: Optional[List[AbortReq]] = None
+        self, local_reqs: Optional[List] = None
     ) -> List[Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput, Any]]:
         """Receive results at tp_rank = 0 and broadcast it to all other TP ranks.
 
-        local_reqs are aborts the caller decided on this rank; they ride the
-        same broadcast as the pulled requests.
+        local_reqs are aborts and LoRA catalog steps the caller decided on
+        this rank; they ride the same broadcast as the pulled requests.
         """
         return self._recv_requests(local_reqs)
 
-    def _recv_requests(self, local_reqs: Optional[List[AbortReq]]) -> List:
+    def _recv_requests(self, local_reqs: Optional[List]) -> List:
         if self.scripted_scheduler_hook is not None:
             self.scripted_scheduler_hook.step()
 
@@ -146,7 +146,7 @@ class SchedulerRequestReceiver:
 
         return recv_reqs
 
-    def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
+    def _recv_and_broadcast(self, local_reqs: Optional[List]) -> List:
         recv_reqs = self._pull_raw_reqs()
         if recv_reqs and not self.rust_server_mode:
             self._count_received(recv_reqs)

@@ -118,12 +118,6 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         RustServer.IGNORED_BY_DESIGN,
         "Turns off Python's per-request metrics; the output is the same.",
     ),
-    "lora_id": (
-        RustServer.IGNORED_BY_DESIGN,
-        "Set at admission from `lora_path`; without one, a client's id only "
-        "namespaces Python's prefix cache. Python applies an adapter by id only "
-        "under --enable-lora, refused at startup.",
-    ),
     "max_dynamic_patch": (
         RustServer.IGNORED_BY_DESIGN,
         f"Read only by the InternVL {_NO_RUST_PIPELINE}.",
