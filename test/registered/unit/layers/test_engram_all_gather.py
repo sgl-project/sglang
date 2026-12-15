@@ -8,6 +8,7 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
+from sglang.srt.arg_groups.engram_config import EngramConfig
 from sglang.srt.layers.engram import EngramEmbedding, shard_range
 from sglang.srt.utils import is_cuda, is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
@@ -49,23 +50,19 @@ def _edge_ids(bounds, tokens):
 def _shard(weight, scale, bounds, rank, world):
     """One rank's EngramEmbedding over its rows of the table."""
     lo, hi = shard_range(bounds[-1], bounds, rank, world)
-    embed = EngramEmbedding.__new__(EngramEmbedding)
-    nn.Module.__init__(embed)
-    vars(embed).update(
-        dim=DIM,
-        mxfp4=False,
-        tp_size=world,
-        row_start=lo,
-        rows=hi - lo,
-        host_table=None,
-        npu_host_table=None,
-        _offload_backend=None,
-        peer=None,
-        staged_by_scheduler=False,
-        _sort_host_reads=False,
-        _cols_per_rank=(len(bounds) - 1) // world,
-        _all_gather_columns=True,
-    )
+    with (
+        patch(
+            "sglang.srt.layers.engram.resolve_engram_config",
+            return_value=EngramConfig(lookup="all_gather"),
+        ),
+        patch(
+            "sglang.srt.layers.engram.get_parallel",
+            return_value=SimpleNamespace(tp_size=world, tp_rank=rank),
+        ),
+    ):
+        embed = EngramEmbedding(
+            num_embeddings=bounds[-1], dim=DIM, layer_id=1, column_bounds=bounds
+        )
     embed.weight = nn.Parameter(
         weight[lo:hi].cuda().view(torch.float8_e4m3fn), requires_grad=False
     )
