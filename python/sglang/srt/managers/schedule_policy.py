@@ -41,7 +41,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Set, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import torch
 
@@ -106,6 +106,18 @@ IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD = int(
 IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD = int(
     os.environ.get("IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD", "32")
 )
+
+
+@lru_cache(maxsize=1)
+def s17_spf_switches() -> Tuple[bool, str]:
+    """(SGLANG_S17_SPF_FILL_IDS on, SGLANG_S17_SPF_PREPASS mode) for shortest-prefill-first.
+
+    Unset: fill ids on, and prepass mode 2 at TP 1, on Rubin (SM107); off elsewhere. An explicit
+    setting wins. Mode 2 stops on a CUDA event query, which TP ranks would not see alike."""
+    rubin = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
+    fill = os.environ.get("SGLANG_S17_SPF_FILL_IDS", "1" if rubin else "0") == "1"
+    tp1 = rubin and get_parallel().tp_size == 1
+    return fill, os.environ.get("SGLANG_S17_SPF_PREPASS", "2" if tp1 else "0")
 
 
 IGNORE_EOS_RESERVE_TOKENS = 1
@@ -200,12 +212,12 @@ class SchedulePolicy:
         self._spf_rounds: Dict[str, int] = {}
         self._spf_match_every = envs.SGLANG_PERFPF_SPF_MATCH_EVERY.get()
         # Match on the request's maintained fill ids (== origin + output) instead of a fresh copy.
-        self._s17_fill_ids = os.environ.get("SGLANG_S17_SPF_FILL_IDS", "0") == "1"
+        self._s17_fill_ids, s17_prepass = s17_spf_switches()
         # rid -> in-batch key (None when the device prefix is long) of the requests matched by
         # calc_priority(prepass=True) one scheduler pass ago; the next call reuses them for its sort.
         self._s17_pre: Optional[Dict[str, Optional[Sequence[int]]]] = None
         # "2": short-prefix requests reuse the prepass too, and the prepass stops when asked.
-        self._s17_pre_short = os.environ.get("SGLANG_S17_SPF_PREPASS", "0") == "2"
+        self._s17_pre_short = s17_prepass == "2"
         self._s17_pre_stopped = 0
         self._s17_plan_match_ns = self._s17_plan_dedupe_ns = self._s17_pre_ns = 0
         self._s17_fill_calls = self._s17_fill_matches = 0

@@ -238,6 +238,7 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
+    s17_spf_switches,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -1395,7 +1396,7 @@ class Scheduler(
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
         self._prefill_decode_interval_remaining = 0
-        s17_prepass = os.environ.get("SGLANG_S17_SPF_PREPASS", "0")
+        s17_prepass = s17_spf_switches()[1]
         self._s17_spf_prepass = s17_prepass in ("1", "2")
         # "2": the prepass ends when the previous decode's result is ready.
         self._s17_spf_prepass_until_ready = s17_prepass == "2"
