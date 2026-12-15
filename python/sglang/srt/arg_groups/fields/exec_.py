@@ -481,7 +481,9 @@ class ExecKernel(msgspec.Struct):
             "'prims_ts' runs FlashInfer's Prims-TS "
             "QToken-KvBlock-Sparse-Attention in place over the paged BF16 KV "
             "pool (one kernel, no gather; SM100/SM103/SM107, decode only) and "
-            "keeps the default path where it does not apply.",
+            "keeps the default path where it does not apply. Qwen4 checkpoints "
+            "default to an FP4 KV cache on Blackwell; pass --kv-cache-dtype bf16 "
+            "to use 'prims_ts' with them.",
             choices=["auto", "prims_ts"],
         ),
     ] = "auto"
