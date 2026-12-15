@@ -7,6 +7,7 @@ import torch
 
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.eplb.expert_location import ExpertLocationMetadata
+from sglang.srt.hardware_backend.npu.moe import topk as npu_topk
 from sglang.srt.hardware_backend.npu.moe.topk import fused_topk_npu
 from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.topk import TopK, fused_topk_torch_native
@@ -47,7 +48,7 @@ class TestNPURoutingInputs(CustomTestCase):
     def setUp(self):
         super().setUp()
         config = get_context().override_server_args(
-            ep_dispatch_algorithm="static", enable_eplb=True
+            ep_dispatch_algorithm="static", enable_eplb=True, eplb_async_rebalance=True
         )
         config.install()
         self.addCleanup(config.restore)
@@ -79,6 +80,25 @@ class TestNPURoutingInputs(CustomTestCase):
                 custom_routing_function=fused_topk_torch_native,
                 **kwargs,
             )
+
+    def test_static_recording_preserves_padding_and_accumulates_once(self):
+        _, info = self._router().routing_inputs()
+        dispatch = self.metadata.logical_to_rank_dispatch_physical_map[0].npu()
+        info.partial_logical_to_rank_dispatch_physical_map = dispatch
+        ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32).repeat(257, 1).npu()
+        counts = torch.ones(4, dtype=torch.int32, device="npu")
+        valid = torch.tensor(511, dtype=torch.int32, device="npu")
+        with patch.object(
+            npu_topk, "get_global_expert_distribution_recorder"
+        ) as get_recorder:
+            recorder = get_recorder.return_value
+            recorder.get_current_pass_count_buffer.return_value = counts
+            routed = npu_topk._map_and_record_routes(ids, info, 0, valid)
+            recorder.on_select_experts.assert_not_called()
+        expected = dispatch.cpu()[ids.cpu()].int()
+        torch.testing.assert_close(routed.cpu(), expected)
+        histogram = torch.bincount(expected[:511].flatten().long(), minlength=4)
+        torch.testing.assert_close(counts.cpu(), 1 + histogram.int())
 
     def test_npu_routes_keep_valid_ids_and_zero_only_padded_contributions(self):
         """NPU padding must stay inert without inventing invalid or duplicate routes."""

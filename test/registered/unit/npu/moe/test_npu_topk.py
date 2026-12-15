@@ -1,6 +1,5 @@
 """Unit tests for sglang.srt.hardware_backend.npu.moe.topk."""
 
-import types
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -14,22 +13,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=8, suite="extra-a-test-npu")
 
-# sgl_kernel_npu has no CPU wheel; the ops used by this module are mocked below.
-_sgl_kernel_npu = types.ModuleType("sgl_kernel_npu")
-_sgl_kernel_npu_operators = types.ModuleType("sgl_kernel_npu.operators")
-_moe_ops = types.ModuleType("sgl_kernel_npu.operators.moe")
-setattr(_moe_ops, "moe_gating_top_k", MagicMock())
-_norm_ops = types.ModuleType("sgl_kernel_npu.operators.norm")
-setattr(_norm_ops, "l1_norm", MagicMock())
-maybe_stub_modules(
-    "sgl_kernel_npu",
-    modules={
-        "sgl_kernel_npu": _sgl_kernel_npu,
-        "sgl_kernel_npu.operators": _sgl_kernel_npu_operators,
-        "sgl_kernel_npu.operators.moe": _moe_ops,
-        "sgl_kernel_npu.operators.norm": _norm_ops,
-    },
-)
+maybe_stub_modules("sgl_kernel_npu")
 
 from sglang.srt.hardware_backend.npu.moe import topk as npu_topk  # noqa: E402
 
@@ -106,9 +90,12 @@ class TestFusedTopkSqrtSoftplus(CustomTestCase):
 class TestFusedTopkFastPath(CustomTestCase):
     def setUp(self):
         self.weights, self.ids, self.aux = _softmax_result()
-        self.norm = _norm_ops
-        self.norm.l1_norm.reset_mock()
-        self.norm.l1_norm.return_value = torch.zeros_like(self.weights)
+        norm = patch(
+            "sgl_kernel_npu.operators.norm.l1_norm",
+            return_value=torch.zeros_like(self.weights),
+        )
+        self.l1_norm = norm.start()
+        self.addCleanup(norm.stop)
         self.fake_npu = SimpleNamespace(
             npu_moe_gating_top_k_softmax=MagicMock(
                 return_value=(self.weights, self.ids, self.aux)
@@ -122,7 +109,7 @@ class TestFusedTopkFastPath(CustomTestCase):
         with patch.object(npu_topk, "_finalize_topk_npu", return_value="final"):
             npu_topk.fused_topk_npu(None, torch.zeros(1, 2), _cfg(top_k=2))
         self.fake_npu.npu_moe_gating_top_k_softmax.assert_called_once()
-        self.norm.l1_norm.assert_not_called()
+        self.l1_norm.assert_not_called()
 
     def test_renormalize_norms_all_slots(self):
         with patch.object(
@@ -133,7 +120,7 @@ class TestFusedTopkFastPath(CustomTestCase):
                 torch.zeros(1, 2),
                 _cfg(renormalize=True, num_shared_topk_slots=0),
             )
-        self.norm.l1_norm.assert_called_once_with(self.weights)
+        self.l1_norm.assert_called_once_with(self.weights)
         self.assertEqual(finalize.call_args.kwargs["topk_weights"].dtype, torch.float32)
 
     def test_routed_k_excludes_shared_slots(self):
@@ -146,7 +133,7 @@ class TestFusedTopkFastPath(CustomTestCase):
         self.assertEqual(
             self.fake_npu.npu_moe_gating_top_k_softmax.call_args.kwargs["k"], 1
         )
-        self.norm.l1_norm.assert_called_once_with(self.weights)
+        self.l1_norm.assert_called_once_with(self.weights)
 
 
 class TestFusedTopkGroupedPath(CustomTestCase):
