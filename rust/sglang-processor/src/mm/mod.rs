@@ -7,7 +7,7 @@ use dynamo_multimodal::audio::decode::{
     self as audio, DecodeLimits as AudioDecodeLimits, decode_wav_pcm16,
 };
 use dynamo_multimodal::engine_fields::{EngineField, FieldLayout, rename};
-use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb_exif_transposed};
+use dynamo_multimodal::image::decode::DecodeLimits;
 use dynamo_multimodal::image::resize::Resample;
 use dynamo_multimodal::processor::{
     DecodedMedia, Geometry, MmFamilyProcessor, Modality, NamedTensors, PositionOutput,
@@ -37,8 +37,6 @@ const MAX_DECODED_BYTES: usize = 1280 << 20;
 pub struct MmProcessor {
     family: Box<dyn MmFamilyProcessor>,
     limits: DecodeLimits,
-    /// Decode images as SGLang's loader and `convert("RGB")` do, not by the family.
-    exif_rgb: bool,
     binding: spec::Binding,
     /// SGLang's frame sampling; `None` refuses video.
     video: Option<VideoPolicy>,
@@ -94,9 +92,9 @@ impl MmProcessor {
             max_pixels: Some(PIL_DECOMPRESSION_BOMB_PIXELS),
             ..DecodeLimits::default()
         };
-        let spec = spec::exif_transposed(spec)?;
+        let knobs = spec::sglang_knobs(&spec);
+        let spec = spec.merge_patch(&knobs).map_err(mm_error)?;
         Ok(Self {
-            exif_rgb: spec::host_exif(&spec),
             binding: spec::binding(&spec),
             family: build_processor(spec).map_err(mm_error)?,
             limits,
@@ -303,18 +301,12 @@ impl MmProcessor {
         Ok((feature, kwargs))
     }
 
-    /// SGLang's loader applies the EXIF orientation, then `convert("RGB")`, or GLM's
-    /// `smart_rgb_conversion`, which also composites alpha.
+    /// SGLang's loader: the EXIF orientation where [`spec::sglang_knobs`] sets it, then
+    /// `convert("RGB")`, or GLM's `smart_rgb_conversion`, which also composites alpha.
     fn decode_image(&self, bytes: &[u8]) -> Result<MmDecoded, ProcessorError> {
-        let media = if self.exif_rgb {
-            let (rgb, height, width) =
-                decode_rgb_exif_transposed(bytes, &self.limits).map_err(mm_error)?;
-            DecodedMedia::Image { rgb, height, width }
-        } else {
-            (self.family)
-                .decode_image(bytes, &self.limits)
-                .map_err(mm_error)?
-        };
+        let media = (self.family)
+            .decode_image(bytes, &self.limits)
+            .map_err(mm_error)?;
         Ok(MmDecoded {
             media,
             hash: content_hash_bytes(bytes),
