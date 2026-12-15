@@ -190,7 +190,7 @@ const cfg = {
           flags: ["--speculative-algorithm DSPARK", "--speculative-use-block-verification"],
           disable: [
             { when: { hw: ["h200"], dpAttnOn: [true] },
-              reason: "DSpark on H200 has been measured with --tp 8, not with DP attention. Pick Balanced to use it." },
+              reason: "DSpark on H200 has been measured with --tp 8, not with DP attention. Turn DP-Attention off in the Attention card above to use it." },
           ] },
         { id: "dflash2", label: "DFlash2",
           flags: DFLASH2_FLAGS,
