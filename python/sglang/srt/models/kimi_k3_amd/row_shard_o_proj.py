@@ -28,10 +28,9 @@ from sglang.srt.utils.common import get_bool_env_var
 # Only chunk the o_proj GEMM + reduce-scatter on large eager prefills (>= 4096 tokens);
 # smaller row-sharded batches (1024..4095) stay on one GEMM + one reduce-scatter.
 _O_PROJ_RS_CHUNK_MIN_TOKENS = 4096
-# RCCL's ncclReduceScatterDdaIpcEligible rejects payloads > 64 MiB and falls back
-# from meta::comms::ddaReduceScatterIpc (~86 us) to ncclDevKernel_Generic_1
-# (~302-417 us). Capping each chunk at 512 rows/rank (56 MiB for TP8 H=7168 bf16,
-# M=4096 GEMM tile) keeps every chunk inside the fast <= 64 MiB DDA IPC window.
+# The optional cap targets a 64 MiB reduce-scatter input. At TP8 with 7168
+# bf16 columns, 512 rows per rank produce 56 MiB. Smaller messages require
+# more GEMMs and collectives. Measure the tradeoff on the target topology.
 _RS_64MB_LIMIT_BYTES = 64 * 1024 * 1024
 _O_PROJ_RS_64MB_DEFAULT_MAX_ROWS_PER_RANK = 512
 
@@ -196,9 +195,11 @@ def _o_proj_rs_max_rows_per_rank(
 ) -> Optional[int]:
     """Max per-rank rows per o_proj reduce-scatter chunk, or None for uncapped.
 
-    Controlled by ``SGLANG_ROCM_K3_O_PROJ_RS_MAX_ROWS_PER_RANK`` (int; <= 0
-    disables the cap), else defaults to ``512`` (64-row aligned, <= 64 MiB per
-    RS input buffer) when ``SGLANG_ROCM_K3_RS_64MB_CAP`` is enabled (default on).
+    The default is uncapped. Setting ``SGLANG_ROCM_K3_RS_64MB_CAP=1``
+    derives a budget from the input width, element size and world size,
+    capped at 512 rows. An explicit
+    ``SGLANG_ROCM_K3_O_PROJ_RS_MAX_ROWS_PER_RANK`` takes precedence.
+    A nonpositive override disables the cap.
     """
     raw = os.environ.get("SGLANG_ROCM_K3_O_PROJ_RS_MAX_ROWS_PER_RANK", "").strip()
     if raw:

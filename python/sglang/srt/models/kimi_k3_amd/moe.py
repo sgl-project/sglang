@@ -502,9 +502,10 @@ class KimiK3MoEHip:
     ) -> Optional[list[tuple[int, int]]]:
         """Chunk bounds for non-replicated shared experts on eager batches.
 
-        When SGLANG_ROCM_K3_RS_64MB_CAP is enabled (default), caps each chunk at
-        <= 512 rows/rank (56 MiB <= 64 MiB at TP8 H=7168 bf16, M=4096 GEMM tile)
-        so every RS(shared) stays inside RCCL's <= 64 MiB ddaReduceScatterIpc path.
+        The default split uses three chunks. For 1536 < rows <
+        _TWO_CHUNK_MOE_MIN_ROWS, the opt-in SGLANG_ROCM_K3_RS_64MB_CAP
+        uses SGLANG_ROCM_K3_SHARED_RS_MAX_ROWS_PER_RANK (default 512)
+        as the chunk limit. A nonpositive limit retains the default split.
         """
         if rows < 512:
             return None
