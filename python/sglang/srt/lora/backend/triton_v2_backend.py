@@ -333,6 +333,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
         all_reduce=None,
         kind: DenseLoraKind = DenseLoraKind.LINEAR,
         pruned_batch_info: _LmHeadBatchInfo | None = None,
+        delta_dtype: torch.dtype | None = None,
     ):
         runner = self._runner_for(pruned_batch_info)
         plan = runner.plan_for(
@@ -364,6 +365,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
             offsets=offsets,
             all_reduce=all_reduce,
             a_fn=a_fn,
+            delta_dtype=delta_dtype,
         )
 
     def run_qkv_lora(self, *args, **kwargs):

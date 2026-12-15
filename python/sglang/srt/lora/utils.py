@@ -9,6 +9,8 @@ from torch import nn
 from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.lora.lora_config import (
     DSV41_ATTN_LORA_NAMES,
+    DSV41_COMPRESSOR_LORA_NAMES,
+    DSV41_MAIN_ATTN_LORA_NAMES,
     PRESERVED_LORA_TARGET_NAMES,
     get_normalized_target_modules,
     is_dsv41_lora_config,
@@ -267,7 +269,9 @@ def get_default_hidden_dim(
         )
     elif module_name == "self_attn.wq_a":
         return config.hidden_size, config.q_lora_rank
-    elif module_name == "self_attn.wkv":
+    elif module_name == "compressor.wkv_gate":
+        return config.hidden_size, 2 * head_dim
+    elif module_name in ("self_attn.wkv", "compressor.wkv", "compressor.wgate"):
         return config.hidden_size, head_dim
     elif module_name == "self_attn.wq_b":
         return config.q_lora_rank, config.num_attention_heads * head_dim
@@ -330,6 +334,7 @@ def get_stacked_multiply(
         "gate_up_proj": 2,
         "gate_up_proj_moe": 2,
         "gate_up_proj_shared_moe": 2,
+        "compressor.wkv_gate": 2,
         "in_proj": 2,
         "fused_qkv_a_proj_with_mqa": 2,
     }
@@ -377,6 +382,7 @@ REPLICATED_LINEAR_LORA_NAMES = [
     "fc2_latent_proj",
     "self_attn.wq_a",
     "self_attn.wkv",
+    *DSV41_COMPRESSOR_LORA_NAMES,
     *DSA_INDEXER_LORA_NAMES,
 ]
 # Attention-projection LoRA modules shard on the attention-TP group, which
@@ -461,15 +467,20 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
             raw_names.add("lm_head")
         elif isinstance(module, VocabParallelEmbedding):
             raw_names.add("embed_tokens")
+        elif dsv41 and getattr(module, "is_dsv41_compressor_linear", False):
+            if name.endswith(".wkv_gate"):
+                raw_names.update(("compressor.wkv", "compressor.wgate"))
+            else:
+                raw_names.add(name)
         elif isinstance(module, LinearBase):
             parts = name.split(".")
             leaf_name = parts[-1]
             parent_qualified_name = ".".join(parts[-2:])
             if dsv41 and (
                 leaf_name in dsa_indexer_leaf_names
-                or f"self_attn.{leaf_name}" in DSV41_ATTN_LORA_NAMES
+                or f"self_attn.{leaf_name}" in DSV41_MAIN_ATTN_LORA_NAMES
             ):
-                if parent_qualified_name in DSV41_ATTN_LORA_NAMES:
+                if parent_qualified_name in DSV41_MAIN_ATTN_LORA_NAMES:
                     raw_names.add(parent_qualified_name)
                 continue
             if parent_qualified_name in (

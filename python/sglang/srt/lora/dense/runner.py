@@ -397,6 +397,7 @@ class DenseLoraRunner:
         a_blocks: int | None = None,
         a_windowed: bool = False,
         a_fn: Callable[[], torch.Tensor] | None = None,
+        delta_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         """Add LoRA to ``base_fn()`` with the plan's overlap strategy.
 
@@ -440,7 +441,7 @@ class DenseLoraRunner:
                 "dense:delta",
                 (x.shape[0], out_end),
                 # Embedding inputs are integer token IDs, not activations.
-                dtype=b.dtype if a_fn is not None else x.dtype,
+                dtype=delta_dtype or (b.dtype if a_fn is not None else x.dtype),
                 device=x.device,
             )
             delta.zero_()

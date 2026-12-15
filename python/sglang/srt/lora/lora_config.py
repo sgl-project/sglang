@@ -111,9 +111,13 @@ class LoRAConfig:
 # Preserve the parent because the leaf alone names an MLP projection.
 PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
 
-DSV41_ATTN_LORA_NAMES = frozenset(
+DSV41_COMPRESSOR_LORA_NAMES = frozenset(
+    {"compressor.wkv", "compressor.wgate", "compressor.wkv_gate"}
+)
+DSV41_MAIN_ATTN_LORA_NAMES = frozenset(
     f"self_attn.{leaf}" for leaf in ("wq_a", "wkv", "wq_b", "wo_a", "wo_b")
 )
+DSV41_ATTN_LORA_NAMES = DSV41_MAIN_ATTN_LORA_NAMES | DSV41_COMPRESSOR_LORA_NAMES
 
 
 def is_dsv41_lora_config(config) -> bool:
@@ -130,6 +134,7 @@ def get_normalized_target_modules(
 
     On DeepSeek-V4.1, the bare or Miles-qualified attention names refer to
     the main projections, including wq_b which otherwise denotes the indexer.
+    Name compressor.wkv and compressor.wgate explicitly to target compressed KV.
 
     The attention gate must be named "self_attn.gate_proj"; bare "gate_proj"
     maps only to the MLP/MoE gate_up_proj.
@@ -177,14 +182,18 @@ def get_normalized_target_modules(
     for name in target_modules:
         parts = name.split(".")
         base_name = parts[-1]
-        if dsv41 and f"self_attn.{base_name}" in DSV41_ATTN_LORA_NAMES:
+        qualified_name = ".".join(parts[-2:])
+        if dsv41 and qualified_name in DSV41_COMPRESSOR_LORA_NAMES:
+            # C1 has only wkv. C2 can pack the two projections into wkv_gate.
+            result.update((qualified_name, "compressor.wkv_gate"))
+            continue
+        if dsv41 and f"self_attn.{base_name}" in DSV41_MAIN_ATTN_LORA_NAMES:
             # Only the main attention projections. The indexer and compressor
             # reuse wq_b and wkv, respectively.
             if len(parts) > 1 and parts[-2] not in ("attn", "self_attn"):
                 raise ValueError(f"Unsupported DeepSeek-V4.1 LoRA target: {name}")
             result.add(f"self_attn.{base_name}")
             continue
-        qualified_name = ".".join(parts[-2:])
         if qualified_name in PRESERVED_LORA_TARGET_NAMES:
             result.add(qualified_name)
             continue

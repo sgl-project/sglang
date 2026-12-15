@@ -30,6 +30,8 @@ SUPPORTED_LORA_TARGET_MODULES = [
     "kv_b_proj",
     "wq_a",
     "wkv",
+    "compressor.wkv",
+    "compressor.wgate",
     "wq_b",
     "wo_a",
     "wo_b",

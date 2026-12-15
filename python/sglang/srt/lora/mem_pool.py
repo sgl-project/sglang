@@ -24,7 +24,11 @@ from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.eviction_policy import get_eviction_policy
 from sglang.srt.lora.layers import BaseLayerWithLoRA, unwrap_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
+from sglang.srt.lora.lora_config import (
+    DSV41_COMPRESSOR_LORA_NAMES,
+    LoRAConfig,
+    get_normalized_target_modules,
+)
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.utils import (
     ATTN_TP_LORA_MODULE_NAMES,
@@ -615,6 +619,19 @@ class LoRAMemoryPool:
             name: self._get_dense_module_layer_ids(base_model, name)
             for name in self.target_modules & {"gate_up_proj", "down_proj"}
         }
+        # Only KV source layers own compressor projections. C2 may fuse both.
+        compressor_ids = {
+            name: set() for name in self.target_modules & DSV41_COMPRESSOR_LORA_NAMES
+        }
+        if compressor_ids:
+            for name, module in base_model.named_modules():
+                key = ".".join(name.rsplit(".", 2)[-2:])
+                if key in compressor_ids and getattr(
+                    unwrap_lora_layer(module), "is_dsv41_compressor_linear", False
+                ):
+                    layer_id = get_layer_id(name)
+                    if layer_id is not None:
+                        compressor_ids[key].add(layer_id)
 
         def alloc_per_layer(
             module_key: str,
@@ -679,7 +696,7 @@ class LoRAMemoryPool:
                 else:
                     # Standard allocation for unambiguous modules
                     buffer[module_name] = alloc_per_layer(
-                        module_name, get_lora_shape_fn
+                        module_name, get_lora_shape_fn, compressor_ids.get(module_name)
                     )
 
         def init_embedding_buffer(
@@ -917,6 +934,7 @@ class LoRAMemoryPool:
         # buffers are mutated.
         skipped_weight_names: set = set()
         matched_modules: set = set()
+        fused_kv_gate = self.A_buffer.get("compressor.wkv_gate")
         all_weight_names: list = []
         for layer in lora_adapter.layers:
             all_weight_names.extend(layer.weights.keys())
@@ -925,6 +943,14 @@ class LoRAMemoryPool:
         for name in all_weight_names:
             try:
                 target_module = get_target_module_name(name, self.target_modules)
+                if target_module in DSV41_COMPRESSOR_LORA_NAMES:
+                    layer_id = get_layer_id(name)
+                    if layer_id is None or (
+                        self.A_buffer[target_module][layer_id] is None
+                        and (fused_kv_gate is None or fused_kv_gate[layer_id] is None)
+                    ):
+                        skipped_weight_names.add(name)
+                        continue
                 matched_modules.add(target_module)
             except ValueError:
                 skipped_weight_names.add(name)
@@ -1058,6 +1084,26 @@ class LoRAMemoryPool:
                     else:
                         temp_B_buffer[target_module] = weights
                         temp_B_cache_keys[target_module] = name
+
+            # Fuse only after checking the original CLI targets. Each half owns
+            # a separate rank block; an untargeted projection contributes zero.
+            if fused_kv_gate is not None and fused_kv_gate[layer_id] is not None:
+                for factors, keys in (
+                    (temp_A_buffer, temp_A_cache_keys),
+                    (temp_B_buffer, temp_B_cache_keys),
+                ):
+                    kv = factors.get("compressor.wkv")
+                    gate = factors.get("compressor.wgate")
+                    if kv is None and gate is None:
+                        continue
+                    if kv is None:
+                        kv = torch.zeros_like(gate)
+                    if gate is None:
+                        gate = torch.zeros_like(kv)
+                    factors["compressor.wkv_gate"] = torch.cat((kv, gate))
+                    keys["compressor.wkv_gate"] = (
+                        f"{keys.get('compressor.wkv')}|{keys.get('compressor.wgate')}"
+                    )
 
             # Track which buffer keys correspond to a real wrapped module on
             # this layer. `temp_A/B_buffer` is seeded with every key in the
