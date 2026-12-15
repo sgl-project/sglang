@@ -591,6 +591,29 @@ return self.runner.run(dispatch_output, quant_info)
                 raise RuntimeError("compute failed")
         self.assertEqual(self.deep_gemm.num_sms, 131)
 
+    def test_target_num_sms_preserves_outer_budget(self):
+        for current, maximum, expected in ((131, 130, 130), (129, 130, 128)):
+            with self.subTest(current=current, maximum=maximum):
+                self.max_num_sms.return_value = maximum
+                self.assertEqual(mega_moe._mega_moe_target_num_sms(current), expected)
+        self.max_num_sms.return_value = None
+        self.assertEqual(mega_moe._mega_moe_target_num_sms(131), 131)
+
+    def test_buffer_collection_keeps_generic_allocation_entry(self):
+        buffer = object()
+        allocator = SimpleNamespace(
+            allocate_mega_moe_buffer=MagicMock(return_value=buffer)
+        )
+        empty_allocator = SimpleNamespace(
+            allocate_mega_moe_buffer=MagicMock(return_value=None)
+        )
+        model = SimpleNamespace(modules=lambda: (allocator, empty_allocator, allocator))
+        self.assertEqual(
+            mega_moe._collect_mega_moe_buffers(model), {id(buffer): buffer}
+        )
+        self.assertEqual(allocator.allocate_mega_moe_buffer.call_count, 2)
+        empty_allocator.allocate_mega_moe_buffer.assert_called_once_with()
+
     def test_buffer_cache_separates_mma_types(self):
         deep_gemm = self.deep_gemm
         expected_buffers = (object(), object())
@@ -1755,6 +1778,15 @@ return self.runner.run(dispatch_output, quant_info)
         mega_moe.check_mega_moe_shapes(2048, 768, "nvfp4xnvfp4")
         with self.assertRaisesRegex(ValueError, "intermediate_size.*multiple of 256"):
             mega_moe.check_mega_moe_shapes(2048, 384, "nvfp4xnvfp4")
+
+    def test_shape_check_preserves_relu2_and_sail_fp8_contracts(self):
+        mega_moe.check_mega_moe_shapes(512, 256, "fp8xfp8", relu2=True)
+        with self.assertRaisesRegex(ValueError, "intermediate_size.*multiple of 256"):
+            mega_moe.check_mega_moe_shapes(512, 128, "fp8xfp8", relu2=True)
+        with patch.object(mega_moe, "_is_sail", True):
+            mega_moe.check_mega_moe_shapes(256, 128, "fp8xfp8")
+            with self.assertRaisesRegex(ValueError, "hidden_size divisible by 256"):
+                mega_moe.check_mega_moe_shapes(128, 128, "fp8xfp8")
 
     def test_shape_check_mxf4_takes_intermediate_multiples_of_128(self):
         # The MXFP4 intermediate SFs are MN-major like fp8xfp4's, so DeepSeek-V4.1-Flash's

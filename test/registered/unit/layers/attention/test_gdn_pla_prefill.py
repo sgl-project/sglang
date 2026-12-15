@@ -555,6 +555,11 @@ class TestPLAPrefillContract(CustomTestCase):
             backend._model_runner = SimpleNamespace(
                 model_config=SimpleNamespace(hf_config=SimpleNamespace())
             )
+            backend.state_pool = SimpleNamespace(
+                mamba_cache=SimpleNamespace(
+                    temporal=torch.empty(1, dtype=torch.bfloat16)
+                )
+            )
             with patch.object(
                 GDNKernelDispatcher,
                 "packed_prefill",
@@ -655,6 +660,9 @@ class TestPLAPrefillContract(CustomTestCase):
                 hf_config=SimpleNamespace(gdn_round_beta_to_input_dtype=True)
             )
         )
+        backend.state_pool = SimpleNamespace(
+            mamba_cache=SimpleNamespace(temporal=torch.empty(1, dtype=torch.bfloat16))
+        )
         with patch(
             "sglang.srt.layers.attention.linear.gdn_backend.is_cpu", return_value=False
         ):
@@ -678,6 +686,38 @@ class TestPLAPrefillContract(CustomTestCase):
             self.assertEqual(
                 kernel._recurrent_kwargs, {"round_beta_to_input_dtype": True}
             )
+
+    def test_sail_dispatcher_forwards_pool_dtype_to_community_kernels(self):
+        from sglang.srt.hardware_backend.sail.attention.gdn_backend import (
+            SailGDNKernelDispatcher,
+        )
+        from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+
+        def initialize(dispatcher, *args, **kwargs):
+            for slot in (
+                "decode_kernel",
+                "extend_kernel",
+                "verify_kernel",
+                "tree_verify_kernel",
+            ):
+                setattr(dispatcher, slot, Mock())
+
+        for dtype in (None, torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                with patch.object(
+                    GDNKernelDispatcher,
+                    "__init__",
+                    autospec=True,
+                    side_effect=initialize,
+                ) as init:
+                    SailGDNKernelDispatcher(
+                        LinearAttnKernelBackend.TRITON,
+                        LinearAttnKernelBackend.TRITON,
+                        LinearAttnKernelBackend.TRITON,
+                        ssm_state_dtype=dtype,
+                    )
+                init.assert_called_once()
+                self.assertIs(init.call_args.kwargs["ssm_state_dtype"], dtype)
 
 
 class TestGDNPrefillStateContracts(CustomTestCase):

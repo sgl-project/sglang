@@ -38,13 +38,11 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
     LAYER_WINDOW,
-    DenseDraftRegion,
     DraftKVGeometry,
     DraftKVProfile,
     DraftLayerSet,
     DraftMLAGeometry,
     DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftPlacement,
     PlacementContext,
     describe_draft_parts,
@@ -65,25 +63,22 @@ from sglang.test.unified_allocator_fixtures import (
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
-_DENSE_DRAFT = DenseDraftRegion(
-    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.float16
+_DENSE_DRAFT = MHAGeometry(
+    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
 )
-_STATE_DRAFT = DraftStateRegion(
-    lane_num=1,
-    state=DraftStateGeometry(
-        conv_state_shapes=((3, 8),),
-        conv_dtype=torch.bfloat16,
-        temporal_state_shape=(1, 4, 8),
-        temporal_dtype=torch.float32,
-    ),
+_STATE_DRAFT = StateGeometry(
+    conv_state_shapes=((3, 8),),
+    conv_dtype=torch.bfloat16,
+    temporal_state_shape=(1, 4, 8),
+    temporal_dtype=torch.float32,
 )
 
 
 def _draft(*hosts: str) -> FusedDraftPlacement:
-    regions = {h: _STATE_DRAFT if h == "mamba" else _DENSE_DRAFT for h in hosts}
+    geometries = {h: _STATE_DRAFT if h == "mamba" else _DENSE_DRAFT for h in hosts}
     return FusedDraftPlacement.from_counts(
         counts={h: [1] for h in hosts},
-        regions=regions,
+        geometries=geometries,
         # The target's window sub-pool hosts as a window.
     )
 
