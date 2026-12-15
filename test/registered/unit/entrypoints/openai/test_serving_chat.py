@@ -4966,8 +4966,6 @@ class TestRequestChatTemplateTrustGate(CustomTestCase):
                     self.chat._apply_request_defaults(request)
 
     def test_merged_default_passes_later_checks(self):
-        # Native preparation merges the operator's chat_template before
-        # validation, and _process_messages merges again.
         self.chat.default_chat_template_kwargs = {"chat_template": "{{ messages }}"}
         encoder = Mock()
         encoder.encode_native.return_value = NativePrompt(prompt_ids=[7, 8], tools=[])
