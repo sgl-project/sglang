@@ -1,4 +1,5 @@
 import os
+import types
 import unittest
 from types import SimpleNamespace
 
@@ -19,6 +20,14 @@ _TRITON_OK = torch.cuda.is_available() or os.environ.get("TRITON_INTERPRET") == 
 
 def _device():
     return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _bind(receiver, cls, *names):
+    """Bind ``cls``'s methods ``names`` to ``receiver``, a namespace holding only the
+    state the methods under test read, for a class whose constructor needs a server."""
+    for name in names:
+        setattr(receiver, name, types.MethodType(getattr(cls, name), receiver))
+    return receiver
 
 
 @unittest.skipUnless(_TRITON_OK, "needs CUDA or TRITON_INTERPRET=1")
@@ -349,23 +358,20 @@ class TestFusedStepInputsRelay(unittest.TestCase):
 
     def _future_map(self, **overrides):
         from sglang.srt.managers import overlap_utils
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         pool_size = 10
-        fm = overlap_utils.FutureMap.__new__(overlap_utils.FutureMap)
-        fm.device = torch.device("cpu")
-        fm.spec_algo = SimpleNamespace(is_ngram=lambda: False)
+        fm = overlap_utils.FutureMap(
+            device=torch.device("cpu"),
+            spec_algo=SpeculativeAlgorithm.DSPARK,
+            req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros(pool_size, 1)),
+            needs_cpu_seq_lens=False,
+        )
         fm.new_seq_lens_buf = torch.arange(pool_size, dtype=torch.int64) + 100
         fm.output_tokens_buf = torch.arange(pool_size, dtype=torch.int64) + 500
-        fm._relay = object()
-        fm._deferred_relay = None
+        fm._relay = object()  # an adopted verify relay
         fm.fused_step_inputs = True
-        fm.needs_cpu_seq_lens = fm.needs_confidence_relay = False
-        fm.need_topk = fm.need_hidden_states = False
-        fm.draft_probs_buf = fm.dsa_topk_indices_buf = None
-        fm.publish_ready = None
-        fm._publish_fresh = False
         fm._seq_lens_written = _Written()
-        fm._pending_seq_lens = None
         for k, v in overrides.items():
             setattr(fm, k, v)
         return fm
@@ -405,8 +411,9 @@ class TestFusedStepInputsRelay(unittest.TestCase):
             DSparkWorkerV2,
         )
 
-        worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
-        worker._gather_step_inputs_now(batch)
+        DSparkWorkerV2._gather_step_inputs_now(
+            SimpleNamespace(num_eager_step_input_gathers=0), batch
+        )
         self.assertEqual(batch.seq_lens.tolist(), [107, 102, 105])
         self.assertEqual(draft_input.bonus_tokens.tolist(), [507, 502, 505])
         self.assertIsNone(draft_input.seq_lens_relay)
@@ -513,10 +520,22 @@ class TestRelayStepInputConsumers(unittest.TestCase):
                 )
                 return "result"
 
-        worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
-        worker._hosts_draft = True
-        worker._runtime = _Runtime()
-        self.assertEqual(worker.forward_batch_generation(batch), "result")
+        worker = _bind(
+            SimpleNamespace(
+                _hosts_draft=True,
+                _runtime=_Runtime(),
+                _runtime_gathers_step_inputs=False,
+                _runtime_waits_for_readback=False,
+                _result_readback=None,
+                num_eager_step_input_gathers=0,
+            ),
+            DSparkWorkerV2,
+            "_gather_step_inputs_now",
+            "_wait_result_readback",
+        )
+        self.assertEqual(
+            DSparkWorkerV2.forward_batch_generation(worker, batch), "result"
+        )
         self.assertEqual(seen, [([107, 102, 105], [507, 502, 505])])
         self.assertIsNone(draft_input.seq_lens_relay)
         self.assertIsNone(draft_input.bonus_relay)
@@ -527,15 +546,19 @@ class TestRelayStepInputConsumers(unittest.TestCase):
             DSparkWorkerV2,
         )
 
-        worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
+        worker = SimpleNamespace(num_relay_bonus_steps=0, num_relay_seq_lens_steps=0)
         written = _Written()
-        worker._note_relay_step_inputs(
-            seq_lens_relay=SimpleNamespace(written=written), bonus_relay=object()
+        DSparkWorkerV2._note_relay_step_inputs(
+            worker,
+            seq_lens_relay=SimpleNamespace(written=written),
+            bonus_relay=object(),
         )
         self.assertEqual(written.records, 1)
         self.assertEqual(worker.num_relay_seq_lens_steps, 1)
         self.assertEqual(worker.num_relay_bonus_steps, 1)
-        worker._note_relay_step_inputs(seq_lens_relay=None, bonus_relay=object())
+        DSparkWorkerV2._note_relay_step_inputs(
+            worker, seq_lens_relay=None, bonus_relay=object()
+        )
         self.assertEqual(written.records, 1)
         self.assertEqual(worker.num_relay_bonus_steps, 2)
 
@@ -584,24 +607,30 @@ class TestStockRoundTakesTheDraftSlots(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-        worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
-        worker.device = "cpu"
-        worker._prepare_inputs_once = prepare_once
-        worker._draft_is_moe = False
-        worker._compact_attention_dp = False
-        worker.verify_num_draft_tokens = 3
-        worker._block_pos_offsets = torch.arange(3)
-        worker.model_runner = SimpleNamespace()
-        worker._observers = SimpleNamespace(begin_step=lambda: None)
-        worker._target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(model=object())
-        )
-        worker.draft_parallel_layout = SimpleNamespace(local_dp=False)
-        worker._proposer = SimpleNamespace(
-            draft_block_ids_view=lambda bs, device: torch.zeros(
-                bs, 3, dtype=torch.long
+        worker = _bind(
+            SimpleNamespace(
+                device="cpu",
+                _prepare_inputs_once=prepare_once,
+                _draft_is_moe=False,
+                _compact_attention_dp=False,
+                verify_num_draft_tokens=3,
+                _block_pos_offsets=torch.arange(3),
+                model_runner=SimpleNamespace(),
+                _observers=SimpleNamespace(begin_step=lambda: None),
+                target_worker=SimpleNamespace(
+                    model_runner=SimpleNamespace(model=object())
+                ),
+                draft_parallel_layout=SimpleNamespace(local_dp=False),
+                _proposer=SimpleNamespace(
+                    draft_block_ids_view=lambda bs, device: torch.zeros(
+                        bs, 3, dtype=torch.long
+                    ),
+                    fused_input_slots=lambda **kw: asked.append(kw) or slots,
+                ),
+                num_eager_step_input_gathers=0,
             ),
-            fused_input_slots=lambda **kw: asked.append(kw) or slots,
+            DSparkWorkerV2,
+            "_gather_step_inputs_now",
         )
         lens = torch.tensor([5, 7])
         batch = SimpleNamespace(
@@ -615,7 +644,9 @@ class TestStockRoundTakesTheDraftSlots(unittest.TestCase):
         )
         batch.spec_info.bonus_tokens = torch.tensor([3, 4])
         with self.assertRaises(self._Stop):
-            worker._forward_decode(batch, on_publish=None, coordination_plan=plan)
+            DSparkWorkerV2._forward_decode(
+                worker, batch, on_publish=None, coordination_plan=plan
+            )
         (kw,) = seen
         return kw, asked, slots, batch
 
@@ -708,21 +739,22 @@ class TestFusedInputSlotsRunner(unittest.TestCase):
 
     Q = 4
 
-    def _proposer(self, graph_runner):
+    def _ask(self, graph_runner, bs):
         from sglang.srt.speculative.dspark_components.dspark_draft import (
             DraftBlockProposer,
         )
 
-        proposer = DraftBlockProposer.__new__(DraftBlockProposer)
-        proposer.query_token_num = self.Q
-        proposer.draft_model_runner = SimpleNamespace(
-            decode_cuda_graph_runner=graph_runner,
-            runner_ids=SimpleNamespace(space=lambda kind: SimpleNamespace(write=None)),
+        proposer = SimpleNamespace(
+            query_token_num=self.Q,
+            draft_model_runner=SimpleNamespace(
+                decode_cuda_graph_runner=graph_runner,
+                runner_ids=SimpleNamespace(
+                    space=lambda kind: SimpleNamespace(write=None)
+                ),
+            ),
         )
-        return proposer
-
-    def _ask(self, graph_runner, bs):
-        return self._proposer(graph_runner).fused_input_slots(
+        return DraftBlockProposer.fused_input_slots(
+            proposer,
             bs=bs,
             req_pool_indices=torch.zeros(bs, dtype=torch.int64),
             seq_lens=torch.zeros(bs, dtype=torch.int64),
@@ -731,12 +763,16 @@ class TestFusedInputSlotsRunner(unittest.TestCase):
     def test_the_eager_runner_of_a_server_without_decode_graphs_gives_none(self):
         # --disable-cuda-graph / --disable-decode-cuda-graph: SGLang installs its
         # EagerRunner as the decode runner; it has no captured sizes or slots.
+        from unittest import mock
+
         from sglang.srt.model_executor.runner.eager_runner import EagerRunner
 
-        self.assertIsNone(self._ask(EagerRunner.__new__(EagerRunner), bs=2))
+        self.assertIsNone(self._ask(mock.NonCallableMock(spec=EagerRunner), bs=2))
         self.assertIsNone(self._ask(None, bs=2))
 
     def test_a_decode_graph_runner_gives_its_slots_at_a_captured_size(self):
+        from unittest import mock
+
         from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
 
         max_bs = 8
@@ -753,15 +789,18 @@ class TestFusedInputSlotsRunner(unittest.TestCase):
                 "seq_lens",
             )
         }
-        graph_runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
-        graph_runner.capture_bs = [1, 2, 4, 8]
-        graph_runner.require_mlp_tp_gather = False
-        graph_runner.enable_two_batch_overlap = False
-        graph_runner.ragged_verify_mode = False
-        graph_runner.captured_req_width = self.Q
-        graph_runner.buffer_registry = SimpleNamespace(
-            has_slot=lambda name: name in buffers,
-            get_slot=lambda name: SimpleNamespace(buffer=buffers[name]),
+        # a decode graph runner by type, with the captured state the ask reads
+        graph_runner = mock.NonCallableMock(
+            spec=DecodeCudaGraphRunner,
+            capture_bs=[1, 2, 4, 8],
+            require_mlp_tp_gather=False,
+            enable_two_batch_overlap=False,
+            ragged_verify_mode=False,
+            captured_req_width=self.Q,
+            buffer_registry=SimpleNamespace(
+                has_slot=lambda name: name in buffers,
+                get_slot=lambda name: SimpleNamespace(buffer=buffers[name]),
+            ),
         )
 
         slots = self._ask(graph_runner, bs=2)

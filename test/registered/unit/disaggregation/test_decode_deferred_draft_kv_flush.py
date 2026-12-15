@@ -24,14 +24,16 @@ class _Worker:
 
 class TestPreallocFlush(CustomTestCase):
     def _flush(self, draft_worker, *, launches_before_result):
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         stream_ctx = MagicMock()
-        queue.scheduler = SimpleNamespace(
-            draft_worker=draft_worker, forward_stream_ctx=stream_ctx
+        # the queue's flush reads only its scheduler
+        queue = SimpleNamespace(
+            scheduler=SimpleNamespace(
+                draft_worker=draft_worker, forward_stream_ctx=stream_ctx
+            )
         )
         schedule = SimpleNamespace(launches_before_result=launches_before_result)
         with patch.object(decode, "get_schedule", return_value=schedule):
-            queue._flush_deferred_draft_kv_before_slot_reuse()
+            DecodePreallocQueue._flush_deferred_draft_kv_before_slot_reuse(queue)
         return stream_ctx
 
     def test_the_dspark_worker_is_flushed_on_the_forward_stream(self):

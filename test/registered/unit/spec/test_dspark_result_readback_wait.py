@@ -7,6 +7,7 @@ beside the copies. A bound DSpark runtime's round gets the wait before the worke
 hands it the round. CPU only: the stream is a stand-in that records the wait in call
 order with the round's steps."""
 
+import types
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -24,6 +25,18 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+# The DSparkWorkerV2 methods a decode round runs up to its verify launch
+_ROUND_METHODS = (
+    "forward_batch_generation",
+    "_forward_decode",
+    "_gather_step_inputs_now",
+    "_wait_result_readback",
+    "note_result_readback",
+    "_dp_verify_tier_num_tokens",
+    "_decode_idle_result",
+)
 
 
 class _Verified(Exception):
@@ -82,26 +95,10 @@ class TestResultReadbackWait(CustomTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def _worker(self, runtime) -> DSparkWorkerV2:
-        # skip __init__: the stand-ins cover what the round reads up to its verify
+    def _worker(self, runtime) -> SimpleNamespace:
+        # DSparkWorkerV2's round on a namespace with the state it reads up to its verify
+        # (the constructor needs a running target worker)
         calls = self.calls
-        worker = object.__new__(DSparkWorkerV2)
-        worker.device = "cpu"
-        worker.verify_num_draft_tokens = 3
-        worker._block_pos_offsets = torch.arange(3)
-        worker.model_runner = SimpleNamespace()
-        worker._runtime = runtime
-        worker._hosts_draft = True
-        worker._draft_is_moe = False
-        worker._compact_attention_dp = False
-        worker._simulated_num_correct_drafts = None
-        worker._verify_epilogue = None
-        worker._draft_context = nullcontext
-        worker._observers = SimpleNamespace(
-            begin_step=lambda: None,
-            segment=lambda *a: nullcontext(),
-            note_idle_decode_step=lambda: calls.append("idle"),
-        )
         ids = torch.tensor([[10, 11, 12], [20, 21, 22]])
         proposal = SimpleNamespace(
             draft_block_ids=ids,
@@ -110,36 +107,62 @@ class TestResultReadbackWait(CustomTestCase):
             confidence=None,
             folded=False,
         )
-        worker._proposer = SimpleNamespace(
-            propose=lambda **kw: calls.append("draft") or proposal
-        )
-        worker._verify_planner = SimpleNamespace(
-            mode_value="static",
-            resolve_verify_token_budget=lambda **kw: None,
-            schedule_layout=lambda **kw: None,
-            should_run_compact=lambda **kw: False,
-        )
 
         def verify(**kw):
             calls.append("verify")
             raise _Verified
 
-        worker._verify_executor = SimpleNamespace(
-            verify_epilogue=None,
-            begin_simulated_step=lambda: None,
-            run_non_compact=verify,
+        worker = SimpleNamespace(
+            device="cpu",
+            verify_num_draft_tokens=3,
+            _block_pos_offsets=torch.arange(3),
+            model_runner=SimpleNamespace(),
+            _runtime=runtime,
+            _runtime_gathers_step_inputs=False,
+            _runtime_waits_for_readback=False,
+            _result_readback=None,
+            num_folded_verify_ids_steps=0,
+            _hosts_draft=True,
+            _prepare_inputs_once=False,
+            _draft_is_moe=False,
+            _compact_attention_dp=False,
+            _simulated_num_correct_drafts=None,
+            _verify_epilogue=None,
+            _draft_context=nullcontext,
+            _observers=SimpleNamespace(
+                begin_step=lambda: None,
+                segment=lambda *a: nullcontext(),
+                note_idle_decode_step=lambda: calls.append("idle"),
+            ),
+            _proposer=SimpleNamespace(
+                propose=lambda **kw: calls.append("draft") or proposal
+            ),
+            _verify_planner=SimpleNamespace(
+                mode_value="static",
+                resolve_verify_token_budget=lambda **kw: None,
+                schedule_layout=lambda **kw: None,
+                should_run_compact=lambda **kw: False,
+            ),
+            _verify_executor=SimpleNamespace(
+                verify_epilogue=None,
+                begin_simulated_step=lambda: None,
+                run_non_compact=verify,
+            ),
+            target_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(
+                    model=object(),
+                    sampling_pipeline=SimpleNamespace(
+                        bind_verify=lambda *a: SimpleNamespace(needs_host_tree=False)
+                    ),
+                )
+            ),
         )
-        worker._target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(
-                model=object(),
-                sampling_pipeline=SimpleNamespace(
-                    bind_verify=lambda *a: SimpleNamespace(needs_host_tree=False)
-                ),
-            )
-        )
+        for name in _ROUND_METHODS:
+            method = getattr(DSparkWorkerV2, name)
+            setattr(worker, name, types.MethodType(method, worker))
         return worker
 
-    def _decode(self, worker: DSparkWorkerV2, *, idle: bool = False):
+    def _decode(self, worker: SimpleNamespace, *, idle: bool = False):
         lens = torch.tensor([5, 7])
         batch = SimpleNamespace(
             spec_info=DFlashDraftInputV2.create_idle_input(device="cpu"),
