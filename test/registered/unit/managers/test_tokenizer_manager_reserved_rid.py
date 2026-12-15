@@ -1,5 +1,5 @@
-"""A client rid with the health-check prefix is refused and leaves no state;
-only a rid the manager minted for /health_generate is admitted, once."""
+"""A client rid with the health-check prefix is refused; only a rid the
+manager minted for /health_generate is admitted, once."""
 
 import asyncio
 import time
@@ -9,8 +9,7 @@ from types import SimpleNamespace
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.entrypoints import http_server
-from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
-from sglang.srt.managers.tokenizer_manager import ServerStatus, TokenizerManager
+from sglang.srt.managers.tokenizer_manager import HealthCheckRids, ServerStatus
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope
@@ -18,57 +17,47 @@ from sglang.test.test_utils import CustomTestCase, enter_scope
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
-def _manager() -> TokenizerManager:
-    manager = TokenizerManager.__new__(TokenizerManager)
-    manager.rid_to_state = {}
-    manager._health_check_rids = set()
-    manager.auto_create_handle_loop = lambda: None
-    return manager
-
-
 class TestReservedRidAdmission(CustomTestCase):
-    def test_client_rid_with_reserved_prefix_is_refused_before_any_state(self):
-        manager = _manager()
+    def test_client_rid_with_reserved_prefix_is_refused(self):
+        rids = HealthCheckRids()
         client_rid = f"{HEALTH_CHECK_RID_PREFIX}_{'0' * 32}"
-        for obj in (
-            GenerateReqInput(text="x", rid=client_rid),
-            GenerateReqInput(text="x", rid=HEALTH_CHECK_RID_PREFIX),
-            EmbeddingReqInput(text="x", rid=client_rid),
-            GenerateReqInput(text=["x", "y"], rid=["plain", client_rid]),
+        for rid in (
+            client_rid,
+            HEALTH_CHECK_RID_PREFIX,
+            ["plain", client_rid],
         ):
             with self.assertRaisesRegex(ValueError, "reserved prefix"):
-                asyncio.run(manager.generate_request(obj).__anext__())
-            self.assertEqual(manager.rid_to_state, {})
+                rids.admit(rid)
+            self.assertEqual(len(rids), 0)
 
     def test_other_rids_are_admitted(self):
-        manager = _manager()
+        rids = HealthCheckRids()
         for rid in (None, "plain", ["a", "b"], f"x{HEALTH_CHECK_RID_PREFIX}"):
-            manager._admit_rids(GenerateReqInput(text="x", rid=rid))
-        manager._admit_rids(EmbeddingReqInput(text="x", rid="plain"))
+            rids.admit(rid)
 
     def test_minted_probe_rid_is_admitted_exactly_once(self):
-        manager = _manager()
-        rid = manager.create_health_check_rid()
+        rids = HealthCheckRids()
+        rid = rids.mint()
         self.assertTrue(rid.startswith(HEALTH_CHECK_RID_PREFIX))
 
-        manager._admit_rids(GenerateReqInput(input_ids=[0], rid=rid))
-        self.assertEqual(manager._health_check_rids, set())
+        rids.admit(rid)
+        self.assertEqual(len(rids), 0)
         with self.assertRaisesRegex(ValueError, "reserved prefix"):
-            manager._admit_rids(GenerateReqInput(input_ids=[0], rid=rid))
+            rids.admit(rid)
 
-    def test_finish_health_check_releases_an_admitted_or_unadmitted_probe(self):
-        manager = _manager()
-        unadmitted = manager.create_health_check_rid()
-        admitted = manager.create_health_check_rid()
-        manager._admit_rids(EmbeddingReqInput(input_ids=[0], rid=admitted))
-        manager.rid_to_state[admitted] = object()
+    def test_finish_releases_an_admitted_or_unadmitted_probe(self):
+        rids = HealthCheckRids()
+        unadmitted = rids.mint()
+        admitted = rids.mint()
+        rids.admit(admitted)
 
-        manager.finish_health_check(unadmitted)
-        manager.finish_health_check(admitted)
-        manager.finish_health_check(admitted)
+        rids.finish(unadmitted)
+        rids.finish(admitted)
+        rids.finish(admitted)
 
-        self.assertEqual(manager._health_check_rids, set())
-        self.assertEqual(manager.rid_to_state, {})
+        self.assertEqual(len(rids), 0)
+        with self.assertRaisesRegex(ValueError, "reserved prefix"):
+            rids.admit(unadmitted)
 
 
 class _ProbeManager:
