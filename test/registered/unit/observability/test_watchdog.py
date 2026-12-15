@@ -284,6 +284,51 @@ class TestPPWatchdogRecv(CustomTestCase):
 
         scheduler.dump_requests_before_crash.assert_called_once()
 
+    def test_pp_steady_state_proxy_recv_keeps_watchdog_active(self):
+        timeout = 0.15
+        real_sleep = time.sleep
+
+        for loop_name in (
+            "event_loop_pp",
+            "event_loop_pp_disagg_prefill",
+            "event_loop_pp_disagg_decode",
+        ):
+            with self.subTest(loop_name=loop_name):
+                batch = SimpleNamespace(
+                    batch_size=lambda: 1,
+                    reqs=["req-0"],
+                    forward_mode=ForwardMode.EXTEND,
+                )
+                scheduler = _make_pp_scheduler(batch)
+                scheduler.forward_ct = 1
+                scheduler.cur_batch_for_debug = None
+                seen = []
+                fired = threading.Event()
+                parent = MagicMock()
+                parent.send_signal.side_effect = lambda sig: fired.set()
+
+                def fake_recv():
+                    seen.append(("recv", scheduler.cur_batch_for_debug))
+                    self.assertTrue(fired.wait(5.0))
+                    raise _StopLoop()
+
+                scheduler._pp_recv_proxy_tensors = fake_recv
+                scheduler._pp_launch_batch = MagicMock()
+
+                with (
+                    patch("sglang.srt.utils.watchdog.pyspy_dump_schedulers"),
+                    patch("sglang.srt.utils.watchdog.psutil.Process") as process,
+                    patch(
+                        "sglang.srt.utils.watchdog.time.sleep",
+                        _fast_watchdog_sleep(real_sleep),
+                    ),
+                ):
+                    process.return_value.parent.return_value = parent
+                    self._run_loop_with_watchdog(scheduler, loop_name, timeout)
+
+                self.assertEqual(seen, [("recv", batch)])
+                scheduler.dump_requests_before_crash.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -266,7 +266,7 @@ class SchedulerPPMixin:
                     self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
-                self.cur_batch_for_debug = None
+                self.cur_batch_for_debug = None if self.forward_ct == 0 else cur_batch
                 if cur_batch:
                     server_is_idle = False
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
@@ -565,7 +565,7 @@ class SchedulerPPMixin:
                 self.running_mbs[mb_id] = self.running_batch
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
-                self.cur_batch_for_debug = None
+                self.cur_batch_for_debug = None if self.forward_ct == 0 else cur_batch
                 if cur_batch:
                     server_is_idle = False
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
@@ -710,7 +710,7 @@ class SchedulerPPMixin:
                 self.running_mbs[mb_id] = self.running_batch
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
-                self.cur_batch_for_debug = None
+                self.cur_batch_for_debug = None if self.forward_ct == 0 else cur_batch
                 self._flush_staging_scatters()
                 if cur_batch:
                     server_is_idle = False
