@@ -36,7 +36,9 @@ register_kernel(
         op="elementwise.fused_qwen4_gate_value",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.elementwise.qwen4_gate:fused_qwen4_gate_value",
-        capabilities=CUDA_ONLY,
+        capabilities=frozenset(
+            {CapabilityRequirement.CUDA, CapabilityRequirement.HIP}
+        ),
     )
 )
 register_kernel(
@@ -44,6 +46,16 @@ register_kernel(
         op="elementwise.fused_qwen4_gate_reduce",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.elementwise.qwen4_gate:fused_qwen4_gate_reduce",
+        capabilities=frozenset(
+            {CapabilityRequirement.CUDA, CapabilityRequirement.HIP}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="elementwise.fused_qwen4_norm_gate_norm",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.elementwise.qwen4_gate:fused_qwen4_norm_gate_norm",
         capabilities=CUDA_ONLY,
     )
 )
