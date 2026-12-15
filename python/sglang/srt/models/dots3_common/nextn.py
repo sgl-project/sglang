@@ -188,11 +188,18 @@ class Dots3NoteForCausalLMNextN(Dots3LanguageModelForCausalLM):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        weights = list(weights)
-        self._mtp_loaded_embed = any(
-            name.startswith("model.mtp.embed_tokens.") for name, _ in weights
-        )
-        super().load_weights(weights, is_nextn=True)
+        self._mtp_loaded_embed = False
+
+        # NOTE: Stream the weights instead of materializing a list: RunAI reuses
+        # its staging buffer, so draining the iterator first would overwrite the
+        # views before the loader snapshots them.
+        def flag_mtp_embed(weights):
+            for name, loaded_weight in weights:
+                if name.startswith("model.mtp.embed_tokens."):
+                    self._mtp_loaded_embed = True
+                yield name, loaded_weight
+
+        super().load_weights(flag_mtp_embed(weights), is_nextn=True)
 
     def set_embed_and_head(self, embed, head):
         # Preserve a checkpoint-provided MTP embedding; share the output head.

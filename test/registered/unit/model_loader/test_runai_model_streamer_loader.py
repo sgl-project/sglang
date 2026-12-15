@@ -16,6 +16,8 @@ from sglang.srt.models.deepseek_v4 import (
     _dequant_fp8_wo_a,
     _dequant_fp8_wo_a_streaming,
 )
+from sglang.srt.models.dots3_common.modeling import Dots3LanguageModelForCausalLM
+from sglang.srt.models.dots3_common.nextn import Dots3NoteForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
 from sglang.srt.models.kimi_k25_eagle3 import Eagle3DeepseekV2ForCausalLM
@@ -154,6 +156,27 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                 ):
                     loader.load_weights(model, streamed_projections(checkpoint_prefix))
                 torch.testing.assert_close(fused, torch.cat([q_weight, kv_weight]))
+
+    def test_dots3_nextn_streams_weights_to_loader(self):
+        produced = []
+
+        def weights():
+            for name in ("model.mtp.embed_tokens.weight", "model.layers.0.w"):
+                produced.append(name)
+                yield name, torch.zeros(1)
+
+        def parent_load_weights(model, weights, is_nextn):
+            # Each tensor must reach the loader before the next one is read:
+            # RunAI reuses its staging buffer for the next tensor.
+            for name, _ in weights:
+                self.assertEqual(produced[-1], name)
+
+        model = Dots3NoteForCausalLMNextN.__new__(Dots3NoteForCausalLMNextN)
+        with patch.object(
+            Dots3LanguageModelForCausalLM, "load_weights", parent_load_weights
+        ):
+            Dots3NoteForCausalLMNextN.load_weights(model, weights())
+        self.assertTrue(model._mtp_loaded_embed)
 
     def test_deepseek_v4_streaming_dequant_fp8_wo_a_pairs_weight_and_scale(self):
         weight = torch.eye(128, dtype=torch.float32).to(torch.float8_e4m3fn)
