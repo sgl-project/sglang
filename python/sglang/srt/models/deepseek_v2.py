@@ -2148,6 +2148,7 @@ class DeepseekV2MoE(nn.Module):
             cutlass_w8a8_block_fp8_linear_with_fallback,
             deepgemm_w8a8_block_fp8_linear_with_fallback,
         )
+        from sglang.srt.lora.layers import BaseLayerWithLoRA
 
         # Shared-expert side: fp8 block-128 weights served by a w8a8 linear
         # backend taught to accept a pre-quantized (q, scale) tuple: cutlass
@@ -2159,6 +2160,8 @@ class DeepseekV2MoE(nn.Module):
         if self.shared_experts_weight_block_size != [128, 128]:
             return False, "shared weight block size != [128, 128]"
         gate_up = self.shared_experts.gate_up_proj
+        if isinstance(gate_up, BaseLayerWithLoRA):
+            return False, "shared gate_up carries LoRA"
         if not isinstance(gate_up.quant_method, Fp8LinearMethod):
             return False, "shared gate_up quant method not Fp8LinearMethod"
         linear_fn = gate_up.quant_method.w8a8_block_fp8_linear

@@ -367,8 +367,13 @@ class LoRAManager:
         return self.create_lora_update_result(success=True)
 
     def _validate_replicated_q_targets(self, target_modules):
-        # q_proj adapter targets normalize to qkv_proj.
-        unsupported = set(target_modules) & {"q_b_proj", "qkv_proj", "kv_b_proj"}
+        # q_proj normalizes to qkv_proj, or stays q_proj on standalone-Q MLA models.
+        unsupported = set(target_modules) & {
+            "q_proj",
+            "q_b_proj",
+            "qkv_proj",
+            "kv_b_proj",
+        }
         if unsupported and get_parallel().dcp_replicate_q_proj:
             raise ValueError(
                 f"Replicated-Q decode is incompatible with LoRA targets {sorted(unsupported)}; "
@@ -793,13 +798,21 @@ class LoRAManager:
                 "Shared outer LoRA mode enabled: gate_up lora_A and "
                 "down lora_B will be shared across experts (expert_dim=1)."
             )
-        self.target_routed_moe: bool = (
+        has_routed_moe_loras = self._detect_routed_moe_loras()
+        targets_mlp = {"gate_up_proj", "down_proj"} <= self.target_modules
+        if has_routed_moe_loras and not targets_mlp:
+            raise ValueError(
+                "Routed MoE LoRA needs both gate_up_proj and down_proj targets, "
+                f"got {sorted(self.target_modules)}."
+            )
+        # Explicit --lora-target-modules reserve the routed experts for later adapters.
+        self.target_routed_moe: bool = targets_mlp and (
             (
                 self.moe_lora_runner_backend is not None
                 and self.moe_lora_runner_backend.is_lora()
             )
-            or not self.loras
-            or self._detect_routed_moe_loras()
+            or target_modules is not None
+            or has_routed_moe_loras
         )
         if not self.target_routed_moe:
             logger.info(
@@ -1275,10 +1288,8 @@ class LoRAManager:
                 )
                 continue
 
-            if (
-                self.target_routed_moe
-                and isinstance(module, (FusedMoE, InklingBatchDenseMLP))
-                and all(x in self.target_modules for x in ["gate_up_proj", "down_proj"])
+            if isinstance(module, (FusedMoE, InklingBatchDenseMLP)) and all(
+                x in self.target_modules for x in ["gate_up_proj", "down_proj"]
             ):
                 layer_id = get_layer_id(module_name)
                 if layer_id is None:
@@ -1286,6 +1297,14 @@ class LoRAManager:
                     # (e.g. nested helpers under non-".layers." prefixes) have
                     # no resolvable layer id; skip them so we don't index
                     # `self.lora_modules` with `None`.
+                    continue
+                if (
+                    isinstance(module, FusedMoE)
+                    and not module.is_shared_fused_moe
+                    and not self.target_routed_moe
+                ):
+                    # The shared-expert LoRA reads hidden_states on the alt stream.
+                    module.moe_runner_config.inplace = False
                     continue
                 if isinstance(module, InklingBatchDenseMLP):
                     module.initialize_lora(self.lora_backend)

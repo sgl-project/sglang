@@ -13,6 +13,7 @@ from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_module
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import auto_detect_lora_target_modules, get_hidden_dim
+from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 from sglang.srt.models.pixtral import PixtralForConditionalGeneration
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -81,6 +82,10 @@ class _DummyLlama(nn.Module):
         layer.mlp = _dummy_mlp()
         self.model = nn.Module()
         self.model.layers = nn.ModuleList([layer])
+
+
+def _adapter_with(weights: dict) -> SimpleNamespace:
+    return SimpleNamespace(layers=[SimpleNamespace(weights=weights)])
 
 
 class TestMistralLarge4LoRA(unittest.TestCase):
@@ -312,6 +317,81 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "routed MoE experts"):
                 mgr.load_lora_weights_from_tensors(ref, {})
         self.assertNotIn("dyn", mgr.configs)
+
+    def _init_state(self, *, loras, cli_targets, resolved_targets) -> LoRAManager:
+        mgr = LoRAManager.__new__(LoRAManager)
+        mgr.base_model = None
+        mgr.lora_backend = SimpleNamespace(validate_lora_targets=lambda **_: None)
+        mgr._experts_shared_outer_override = False
+        mgr.moe_lora_runner_backend = None
+        with (
+            patch.object(
+                mgr,
+                "init_lora_adapters",
+                side_effect=lambda _: setattr(mgr, "loras", loras),
+            ),
+            patch.object(
+                mgr,
+                "init_lora_shapes",
+                side_effect=lambda **_: setattr(
+                    mgr, "target_modules", set(resolved_targets)
+                ),
+            ),
+            patch.object(mgr, "init_lora_modules"),
+            patch.object(mgr, "init_memory_pool"),
+            patch.object(mgr, "update_lora_info"),
+        ):
+            mgr.init_state(
+                max_lora_rank=16, target_modules=cli_targets, lora_paths=["a"]
+            )
+        return mgr
+
+    def test_explicit_targets_keep_routed_experts_wrappable(self):
+        """--lora-target-modules all reserves the routed experts for a later routed
+        adapter even when the startup adapter is attention-only."""
+        attn_only = _adapter_with(
+            {"model.layers.1.self_attn.o_proj.lora_A.weight": torch.randn(4, 8)}
+        )
+        mgr = self._init_state(
+            loras={"attn": attn_only},
+            cli_targets={"all"},
+            resolved_targets={"o_proj", "gate_up_proj", "down_proj"},
+        )
+        self.assertTrue(mgr.target_routed_moe)
+
+    def test_partial_routed_moe_adapter_fails_at_startup(self):
+        """The routed-expert wrapper needs both projections, so a down_proj-only
+        routed adapter fails at startup instead of on its first request."""
+        routed_down = _adapter_with(
+            {"model.layers.1.mlp.experts.0.down_proj.lora_A.weight": torch.randn(4, 8)}
+        )
+        with self.assertRaisesRegex(ValueError, "gate_up_proj and down_proj"):
+            self._init_state(
+                loras={"down": routed_down},
+                cli_targets=None,
+                resolved_targets={"down_proj"},
+            )
+
+    def test_replicated_q_rejects_standalone_q_proj(self):
+        mgr = LoRAManager.__new__(LoRAManager)
+        with patch(
+            "sglang.srt.lora.lora_manager.get_parallel",
+            return_value=SimpleNamespace(dcp_replicate_q_proj=True),
+        ):
+            with self.assertRaisesRegex(ValueError, "Replicated-Q"):
+                mgr._validate_replicated_q_targets({"q_proj", "o_proj"})
+
+    def test_quant_once_skips_lora_wrapped_shared_gate_up(self):
+        """Quantize-once stays off when the shared expert's gate_up is LoRA-wrapped
+        while the routed experts run natively."""
+        moe = DeepseekV2MoE.__new__(DeepseekV2MoE)
+        nn.Module.__init__(moe)
+        moe.num_fused_shared_experts = 0
+        moe.shared_experts = _dummy_mlp()
+        moe.shared_experts.gate_up_proj = BaseLayerWithLoRA(_DummyLinear(), None)
+        moe.shared_experts_is_fp8 = True
+        moe.shared_experts_weight_block_size = [128, 128]
+        self.assertFalse(moe.compute_shared_moe_prequant_eligible()[0])
 
     def test_lora_hook_regex_targets_routed_experts(self):
         """Runner selection sees a regex that targets any routed expert of any layer,

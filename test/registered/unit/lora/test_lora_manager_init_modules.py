@@ -22,6 +22,8 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -31,6 +33,7 @@ from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.utils import auto_detect_lora_target_modules
+from sglang.srt.models.inkling_common.dense_mlp import InklingBatchDenseMLP
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -152,6 +155,66 @@ class TestShouldApplyLoRAGate(CustomTestCase):
         )
         self.assertLessEqual(
             {"embed_tokens", "lm_head"}, auto_detect_lora_target_modules(model)
+        )
+
+
+class _SharedSink(InklingBatchDenseMLP):
+    def __init__(self):
+        torch.nn.Module.__init__(self)
+        self.lora_backends = []
+
+    def initialize_lora(self, lora_backend):
+        self.lora_backends.append(lora_backend)
+
+
+class TestNativeRoutedExperts(CustomTestCase):
+    @staticmethod
+    def _init_modules(named_modules) -> LoRAManager:
+        manager = LoRAManager.__new__(LoRAManager)
+        manager.base_model = SimpleNamespace(named_modules=lambda: named_modules)
+        manager.base_hf_config = SimpleNamespace(num_hidden_layers=1)
+        manager.target_modules = {"gate_up_proj", "down_proj"}
+        manager.target_routed_moe = False
+        manager.lora_backend = SimpleNamespace(name="triton")
+        manager.experts_shared_outer_loras = False
+        manager.max_lora_rank = 8
+        manager.lora_use_virtual_experts = False
+        with patch.object(
+            manager, "set_lora_module", side_effect=lambda name, *_, **__: name
+        ):
+            manager.init_lora_modules()
+        return manager
+
+    def test_native_routed_experts_do_not_overwrite_hidden_states(self):
+        """The shared-expert LoRA reads hidden_states on the alt stream, so routed
+        experts left native must not write their output into it."""
+        routed = FusedMoE.__new__(FusedMoE)
+        torch.nn.Module.__init__(routed)
+        routed.moe_runner_config = MoeRunnerConfig()
+        manager = self._init_modules([("model.layers.0.mlp.experts", routed)])
+        self.assertFalse(routed.moe_runner_config.inplace)
+        self.assertEqual(manager.lora_modules[0], {})
+
+    def test_shared_sinks_take_lora_without_routed_targets(self):
+        """A shared-sink-only adapter leaves the routed experts native but still
+        attaches LoRA to both Inkling sink forms."""
+        shared_fused = FusedMoE.__new__(FusedMoE)
+        torch.nn.Module.__init__(shared_fused)
+        shared_fused.is_shared_fused_moe = True
+        sink = _SharedSink()
+        manager = self._init_modules(
+            [
+                ("model.layers.0.mlp.shared_fused", shared_fused),
+                ("model.layers.0.mlp.shared_experts", sink),
+            ]
+        )
+        self.assertEqual(sink.lora_backends, [manager.lora_backend])
+        self.assertEqual(
+            manager.lora_modules[0],
+            {
+                "model.layers.0.mlp.shared_fused": "model.layers.0.mlp.shared_fused",
+                "model.layers.0.mlp.shared_experts": sink,
+            },
         )
 
 
