@@ -11,6 +11,7 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils.arch import _jit_cuda_version
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.utils import get_device_core_count
@@ -123,7 +124,11 @@ def _mhc_post_combine_norm_decode(
 
 def supports_early_pdl_mhc_post() -> bool:
     cuda = current_arch().cuda
-    return cuda is not None and cuda.sm_version in (100, 103)
+    if cuda is None:
+        return False
+    return cuda.sm_version in (100, 103) or (
+        cuda.sm_version == 107 and _jit_cuda_version() >= (13, 4)
+    )
 
 
 def mhc_post_combine_norm_decode(
