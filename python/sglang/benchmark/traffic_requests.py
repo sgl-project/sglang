@@ -22,7 +22,7 @@ import meteorjson
 import requests
 from tqdm.asyncio import tqdm
 
-from sglang.benchmark.utils import parse_custom_headers, remove_prefix
+from sglang.benchmark.utils import parse_custom_headers
 from sglang.srt.constants import ROUTING_KEY_HEADER
 from sglang.srt.environ import envs
 from sglang.srt.utils.auth import admin_auth_headers
@@ -126,6 +126,28 @@ def get_auth_headers() -> Dict[str, str]:
         return {}
 
 
+def get_server_info(base_url: str, timeout: Optional[float] = None) -> dict:
+    """The server's /server_info, requested with the benchmark's API key headers."""
+    response = requests.get(
+        base_url + "/server_info", headers=get_auth_headers(), timeout=timeout
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def server_accept_length(server_info: dict) -> Optional[float]:
+    """Mean speculative accept length over the ranks that report one; behind a PD
+    router, over its decode workers', where speculative decoding runs."""
+    workers = server_info["decode"] if "decode" in server_info else [server_info]
+    lengths = [
+        state["avg_spec_accept_length"]
+        for worker in workers
+        for state in worker.get("internal_states") or []
+        if state.get("avg_spec_accept_length") is not None
+    ]
+    return sum(lengths) / len(lengths) if lengths else None
+
+
 def get_request_headers(args: "TrafficArgs") -> Dict[str, str]:
     headers = get_auth_headers()
     if h := args.header:
@@ -163,6 +185,43 @@ def wait_for_endpoint(url: str, timeout_sec: int = 60) -> bool:
         time.sleep(1)
 
 
+async def _stream_payloads(response: aiohttp.ClientResponse, prefix: bytes = b"data: "):
+    """Each non-empty line of a streamed response body, without its SSE prefix."""
+    async for line in response.content:
+        line = line.strip()
+        if line:
+            yield line[len(prefix) :] if line.startswith(prefix) else line
+
+
+class _TokenTimer:
+    """Fills a streamed request's TTFT and inter-token latencies from the arrival
+    times of the chunks its caller records."""
+
+    def __init__(self, output: RequestFuncOutput, start: float):
+        self.output = output
+        self.start = start
+        self.last_time = start
+
+    def record(self, num_tokens: int = 1, text_chunk: Optional[str] = None) -> None:
+        """A chunk carrying num_tokens new tokens arrived now.
+
+        The first chunk sets the TTFT. A later one splits the gap since the last
+        recorded chunk evenly over its tokens, is skipped when it has none, and
+        keeps text_chunk, if given, in text_chunks.
+        """
+        now = time.perf_counter()
+        if self.output.ttft == 0.0:
+            self.output.ttft = now - self.start
+        elif num_tokens == 0:
+            return
+        else:
+            if text_chunk is not None:
+                self.output.text_chunks.append(text_chunk)
+            gap = (now - self.last_time) / num_tokens
+            self.output.itl.extend([gap] * num_tokens)
+        self.last_time = now
+
+
 # trt llm does not support ignore_eos
 # https://github.com/triton-inference-server/tensorrtllm_backend/issues/505
 async def async_request_trt_llm(
@@ -190,34 +249,17 @@ async def async_request_trt_llm(
             del payload["end_id"]
         output = RequestFuncOutput.init_new(request_func_input)
 
-        ttft = 0.0
         st = time.perf_counter()
-        most_recent_timestamp = st
+        timer = _TokenTimer(output, st)
         try:
             async with session.post(url=api_url, json=payload) as response:
                 if response.status == 200:
-                    async for chunk_bytes in response.content:
-                        chunk_bytes = chunk_bytes.strip()
-                        if not chunk_bytes:
-                            continue
-
-                        chunk = remove_prefix(chunk_bytes.decode("utf-8"), "data:")
-
-                        data = json.loads(chunk)
+                    async for payload_bytes in _stream_payloads(response, b"data:"):
+                        data = json.loads(payload_bytes)
                         output.generated_text += data["text_output"]
-                        timestamp = time.perf_counter()
-                        # First token
-                        if ttft == 0.0:
-                            ttft = timestamp - st
-                            output.ttft = ttft
+                        timer.record()
 
-                        # Decoding phase
-                        else:
-                            output.itl.append(timestamp - most_recent_timestamp)
-
-                        most_recent_timestamp = timestamp
-
-                    output.latency = most_recent_timestamp - st
+                    output.latency = timer.last_time - st
                     output.success = True
                     output.output_len = request_func_input.output_len
 
@@ -327,53 +369,32 @@ async def async_request_openai_completions(
 
         generated_text = ""
         output_len = request_func_input.output_len
-        ttft = 0.0
         st = time.perf_counter()
         output.start_time = st
-        most_recent_timestamp = st
+        timer = _TokenTimer(output, st)
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
             ) as response:
                 if response.status == 200:
-                    async for chunk_bytes in response.content:
-                        chunk_bytes = chunk_bytes.strip()
-                        if not chunk_bytes:
-                            continue
-
-                        chunk = remove_prefix(chunk_bytes.decode("utf-8"), "data: ")
+                    async for payload_bytes in _stream_payloads(response):
                         latency = time.perf_counter() - st
-                        if chunk == "[DONE]":
-                            pass
-                        else:
-                            data = json.loads(chunk)
-                            _record_server_prompt_len(data, output)
+                        if payload_bytes == b"[DONE]":
+                            continue
+                        data = json.loads(payload_bytes)
+                        _record_server_prompt_len(data, output)
 
-                            if args.cache_report:
-                                _extract_cache_from_sglext(data, output)
+                        if args.cache_report:
+                            _extract_cache_from_sglext(data, output)
 
-                            # NOTE: Some completion API might have a last
-                            # usage summary response without a token so we
-                            # want to check a token was generated
-                            if data["choices"][0]["text"]:
-                                timestamp = time.perf_counter()
-                                # First token
-                                if ttft == 0.0:
-                                    ttft = time.perf_counter() - st
-                                    output.ttft = ttft
-
-                                # Decoding phase
-                                else:
-                                    output.text_chunks.append(
-                                        data["choices"][0]["text"]
-                                    )
-                                    output.itl.append(timestamp - most_recent_timestamp)
-
-                                most_recent_timestamp = timestamp
-                                generated_text += data["choices"][0]["text"]
-                                output_len = (data.get("usage") or {}).get(
-                                    "completion_tokens", output_len
-                                )
+                        # A last usage-summary chunk may carry no text.
+                        text = data["choices"][0]["text"]
+                        if text:
+                            timer.record(text_chunk=text)
+                            generated_text += text
+                            output_len = (data.get("usage") or {}).get(
+                                "completion_tokens", output_len
+                            )
 
                     output.generated_text = generated_text
                     output.success = True
@@ -484,10 +505,9 @@ async def async_request_openai_chat_completions(
 
         generated_text = ""
         output_len = request_func_input.output_len
-        ttft = 0.0
         st = time.perf_counter()
         output.start_time = st
-        most_recent_timestamp = st
+        timer = _TokenTimer(output, st)
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
@@ -524,52 +544,33 @@ async def async_request_openai_chat_completions(
                             _extract_cache_from_sglext(response_json, output)
                     else:
                         # Streaming response
-                        async for chunk_bytes in response.content:
-                            chunk_bytes = chunk_bytes.strip()
-                            if not chunk_bytes:
+                        async for payload_bytes in _stream_payloads(response):
+                            latency = time.perf_counter() - st
+                            if payload_bytes == b"[DONE]":
+                                continue
+                            data = json.loads(payload_bytes)
+                            # Check for usage info in final chunks. OpenAI-compatible
+                            # servers may emit usage-only chunks with choices=[].
+                            output_len = (data.get("usage") or {}).get(
+                                "completion_tokens", output_len
+                            )
+                            _record_server_prompt_len(data, output)
+
+                            if args.cache_report:
+                                _extract_cache_from_sglext(data, output)
+
+                            choices = data.get("choices") or []
+                            if not choices:
                                 continue
 
-                            chunk = remove_prefix(chunk_bytes.decode("utf-8"), "data: ")
-                            latency = time.perf_counter() - st
-                            if chunk == "[DONE]":
-                                pass
-                            else:
-                                data = json.loads(chunk)
-                                # Check for usage info in final chunks. OpenAI-compatible
-                                # servers may emit usage-only chunks with choices=[].
-                                output_len = (data.get("usage") or {}).get(
-                                    "completion_tokens", output_len
-                                )
-                                _record_server_prompt_len(data, output)
+                            # Reasoning models stream thoughts via
+                            # `reasoning_content`; count them like content.
+                            delta = choices[0].get("delta") or {}
+                            content = _combine_openai_chat_content(delta)
 
-                                if args.cache_report:
-                                    _extract_cache_from_sglext(data, output)
-
-                                choices = data.get("choices") or []
-                                if not choices:
-                                    continue
-
-                                # Reasoning models stream thoughts via
-                                # `reasoning_content`; count them like content.
-                                delta = choices[0].get("delta") or {}
-                                content = _combine_openai_chat_content(delta)
-
-                                if content:
-                                    timestamp = time.perf_counter()
-                                    # First token
-                                    if ttft == 0.0:
-                                        ttft = timestamp - st
-                                        output.ttft = ttft
-
-                                    # Decoding phase
-                                    else:
-                                        output.text_chunks.append(content)
-                                        output.itl.append(
-                                            timestamp - most_recent_timestamp
-                                        )
-
-                                    most_recent_timestamp = timestamp
-                                    generated_text += content
+                            if content:
+                                timer.record(text_chunk=content)
+                                generated_text += content
 
                         output.generated_text = generated_text
                         output.success = True
@@ -624,42 +625,24 @@ async def async_request_truss(
         output = RequestFuncOutput.init_new(request_func_input)
 
         generated_text = ""
-        ttft = 0.0
         st = time.perf_counter()
-        most_recent_timestamp = st
+        timer = _TokenTimer(output, st)
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
             ) as response:
                 if response.status == 200:
-                    async for chunk_bytes in response.content:
-                        chunk_bytes = chunk_bytes.strip()
-                        if not chunk_bytes:
-                            continue
-
-                        chunk = remove_prefix(chunk_bytes.decode("utf-8"), "data: ")
+                    async for payload_bytes in _stream_payloads(response):
                         latency = time.perf_counter() - st
-                        if chunk == "[DONE]":
-                            pass
-                        else:
-                            data = json.loads(chunk)
+                        if payload_bytes == b"[DONE]":
+                            continue
+                        data = json.loads(payload_bytes)
 
-                            # NOTE: Some completion API might have a last
-                            # usage summary response without a token so we
-                            # want to check a token was generated
-                            if data["choices"][0]["text"]:
-                                timestamp = time.perf_counter()
-                                # First token
-                                if ttft == 0.0:
-                                    ttft = time.perf_counter() - st
-                                    output.ttft = ttft
-
-                                # Decoding phase
-                                else:
-                                    output.itl.append(timestamp - most_recent_timestamp)
-
-                                most_recent_timestamp = timestamp
-                                generated_text += data["choices"][0]["text"]
+                        # A last usage-summary chunk may carry no text.
+                        text = data["choices"][0]["text"]
+                        if text:
+                            timer.record()
+                            generated_text += text
 
                     output.generated_text = generated_text
                     output.success = True
@@ -723,73 +706,41 @@ async def async_request_sglang_generate(
 
         generated_text = ""
         output_len = request_func_input.output_len
-        ttft = 0.0
         st = time.perf_counter()
         output.start_time = st
-        most_recent_timestamp = st
+        timer = _TokenTimer(output, st)
         last_output_len = 0
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
             ) as response:
                 if response.status == 200:
-                    async for chunk_bytes in response.content:
-                        chunk_bytes = chunk_bytes.strip()
-                        if not chunk_bytes:
+                    async for payload_bytes in _stream_payloads(response):
+                        latency = time.perf_counter() - st
+                        if payload_bytes == b"[DONE]":
                             continue
-
                         # Cumulative chunks make parsing O(n^2) per request on this
                         # single asyncio thread; meteorjson on raw bytes is ~2.2x cheaper.
-                        sse_data = (
-                            chunk_bytes[6:]
-                            if chunk_bytes.startswith(b"data: ")
-                            else chunk_bytes
-                        )
-                        latency = time.perf_counter() - st
-                        if sse_data == b"[DONE]":
-                            pass
-                        else:
-                            data = meteorjson.loads(sse_data)
+                        data = meteorjson.loads(payload_bytes)
 
-                            _meta_info = data.get("meta_info") or {}
-                            if _meta_info.get("spec_accept_length") is not None:
-                                output.spec_accept_length = _meta_info[
-                                    "spec_accept_length"
-                                ]
+                        _meta_info = data.get("meta_info") or {}
+                        if _meta_info.get("spec_accept_length") is not None:
+                            output.spec_accept_length = _meta_info["spec_accept_length"]
 
-                            # NOTE: Some completion API might have a last
-                            # usage summary response without a token so we
-                            # want to check a token was generated
-                            _record_server_prompt_len(data, output)
+                        _record_server_prompt_len(data, output)
 
-                            if args.cache_report:
-                                _meta = data.get("meta_info") or {}
-                                output.cached_tokens = _meta.get("cached_tokens", 0)
-                                output.cached_tokens_details = _meta.get(
-                                    "cached_tokens_details"
-                                )
+                        if args.cache_report:
+                            output.cached_tokens = _meta_info.get("cached_tokens", 0)
+                            output.cached_tokens_details = _meta_info.get(
+                                "cached_tokens_details"
+                            )
 
-                            if "text" in data and data["text"]:
-                                timestamp = time.perf_counter()
-                                generated_text = data["text"]
-                                output_len = data["meta_info"]["completion_tokens"]
-
-                                # First token
-                                if ttft == 0.0:
-                                    ttft = time.perf_counter() - st
-                                    output.ttft = ttft
-
-                                # Decoding phase
-                                else:
-                                    num_new_tokens = output_len - last_output_len
-                                    if num_new_tokens == 0:
-                                        continue
-                                    chunk_gap = timestamp - most_recent_timestamp
-                                    adjust_itl = chunk_gap / num_new_tokens
-                                    output.itl.extend([adjust_itl] * num_new_tokens)
-
-                                most_recent_timestamp = timestamp
-                                last_output_len = output_len
+                        if data.get("text"):
+                            # Each chunk carries the whole text so far.
+                            generated_text = data["text"]
+                            output_len = data["meta_info"]["completion_tokens"]
+                            timer.record(num_tokens=output_len - last_output_len)
+                            last_output_len = output_len
 
                     output.generated_text = generated_text
                     output.success = True

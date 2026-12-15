@@ -340,6 +340,39 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     return overrides
 
 
+@_register_for("ZayaForCausalLM")
+def _zaya_overrides(server_args: Any, hf_config: Any) -> dict:
+    from sglang.srt.configs.zaya import ZayaConfig
+
+    cfg = resolving_view(server_args)
+    if attn_dp_enabled_of(cfg):
+        raise ValueError(
+            "ZayaForCausalLM does not support data-parallel attention "
+            "(--enable-dp-attention). Disable DP attention or use tensor parallelism."
+        )
+    zaya_use_eda = hf_config.zaya_use_eda if isinstance(hf_config, ZayaConfig) else True
+    if cfg.pp_size > 1 and zaya_use_eda:
+        raise ValueError(
+            "ZayaForCausalLM with EDA routing (zaya_use_eda=True) does not "
+            "support pipeline parallelism (--pp-size > 1)."
+        )
+    # Zaya's no-buffer convolution state requires unit pages. The SM100
+    # defaults (TRTLLM MHA and FA4) both force larger pages.
+    if get_platform().is_sm100 and not cfg.disable_radix_cache:
+        if "fa4" in (
+            cfg.attention_backend,
+            cfg.prefill_attention_backend,
+            cfg.decode_attention_backend,
+        ):
+            raise ValueError(
+                "Zaya requires page size 1 with radix caching on SM100. "
+                "Use --attention-backend triton instead of fa4."
+            )
+        if cfg.attention_backend is None:
+            return {"attention_backend": "triton"}
+    return {}
+
+
 @register_model_override_predicate(
     lambda arch: (
         "Step3p5ForCausalLM" in arch or "Step3p7ForConditionalGeneration" in arch
@@ -1166,6 +1199,8 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
 @register_post_process
 def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
     """Enable supported FlashInfer AllReduce fusion after CP and A2A resolution."""
+    from sglang.srt.configs.model_config import is_mistral_large_4
+
     model_config = model_config_of(view)
     hf_config = model_config.hf_config
     model_arch = hf_config.architectures[0]
@@ -1194,7 +1229,11 @@ def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
     )
     if (
         view.flashinfer_allreduce_fusion_backend is None
-        and (is_mimo or model_arch in _FLASHINFER_ALLREDUCE_FUSION_ARCHS)
+        and (
+            is_mimo
+            or model_arch in _FLASHINFER_ALLREDUCE_FUSION_ARCHS
+            or is_mistral_large_4(hf_config)
+        )
         and not prefer_custom_dsv41
         # SM90 is left out: on H200 the custom all-reduce plus fused add-RMSNorm
         # was as fast or faster for the MoE models measured; opt in via the flag.
@@ -1266,6 +1305,7 @@ def _deterministic_is_deepseek_model(view: Any) -> bool:
             "DeepseekV3ForCausalLM",
             "DeepseekV32ForCausalLM",
             "MistralLarge3ForCausalLM",
+            "MistralLarge4ForCausalLM",
             "PixtralForConditionalGeneration",
             "GlmMoeDsaForCausalLM",
             "Glm4MoeLiteForCausalLM",
