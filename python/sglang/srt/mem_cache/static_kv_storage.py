@@ -1067,6 +1067,20 @@ def _static_state_entries(
             )
         )
 
+    def add_dsa(pool, ptrs, lens, item_lens):
+        # Index-K entries may be compact on only one peer. Publish global
+        # layer IDs even on the dense side to avoid positional pairing.
+        ids = pool.get_index_k_state_layer_ids()
+        if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
+            if total_kv_layers is None:
+                raise ValueError("DSA draft state transfer requires total_kv_layers")
+            ids += remap_draft_layer_ids(
+                draft_token_to_kv_pool.get_index_k_state_layer_ids(), total_kv_layers
+            )
+        if len(ids) != len(ptrs):
+            raise ValueError("DSA layer IDs must cover every Index-K buffer")
+        add(StateType.DSA, ptrs, lens, item_lens, layer_ids=ids)
+
     if registers_plain_block_scales(token_to_kv_pool):
         # Block scales travel with the quantized payload they describe
         # (MXFP8 and the per-token FP4 recipes).
@@ -1246,7 +1260,7 @@ def _static_state_entries(
                         tail_item_lens = list(tail_item_lens) + list(
                             draft_tail_item_lens
                         )
-                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
+                    add_dsa(dsa_pool, dsa_ptrs, dsa_lens, dsa_item_lens)
                     if tail_ptrs:
                         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
@@ -1333,7 +1347,7 @@ def _static_state_entries(
                 tail_ptrs = tail_ptrs + draft_tail_ptrs
                 tail_lens = tail_lens + draft_tail_lens
                 tail_item_lens = tail_item_lens + draft_tail_item_lens
-            add(StateType.DSA, data_ptrs, data_lens, item_lens)
+            add_dsa(token_to_kv_pool, data_ptrs, data_lens, item_lens)
             if tail_ptrs:
                 add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
 

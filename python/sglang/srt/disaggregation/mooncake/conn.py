@@ -251,6 +251,18 @@ def _dcp_draft_slice_copies(
     return copies
 
 
+def _ambiguous_dsa_layout(state_type, pp_size, n_src, n_dst, src_ids, dst_ids):
+    # A legacy peer with no IDs can only be paired positionally when
+    # both sides have the same slots. PP has its own stage slicing.
+    return (
+        state_type == StateType.DSA
+        and pp_size == 1
+        and n_src > 0
+        and n_src != n_dst
+        and not (src_ids and dst_ids)
+    )
+
+
 def _uses_flat_entry_layout(
     *,
     mla_backend: bool,
@@ -983,6 +995,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         wrong slot.
         """
         label = "KV" if state_type is None else state_type
+        if _ambiguous_dsa_layout(
+            state_type,
+            self.pp_size,
+            num_src_entries,
+            num_dst_entries,
+            src_layer_ids,
+            dst_layer_ids,
+        ):
+            return "DSA Index-K entry counts differ without layer IDs on both peers"
         has_layer_ids = bool(src_layer_ids or dst_layer_ids)
         if not _uses_flat_entry_layout(
             mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
@@ -1547,6 +1568,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         src_entries = list(range(num_src_entries))
         dst_entries = list(range(num_dst_entries))
         # Decode pp size should be equal to prefill pp size or 1
+        if _ambiguous_dsa_layout(
+            state_type,
+            self.pp_size,
+            num_src_entries,
+            num_dst_entries,
+            src_layer_ids,
+            dst_layer_ids,
+        ):
+            raise RuntimeError(
+                "DSA Index-K entry counts differ without layer IDs on both peers"
+            )
         has_layer_ids = bool(src_layer_ids or dst_layer_ids)
         if _uses_flat_entry_layout(
             mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,

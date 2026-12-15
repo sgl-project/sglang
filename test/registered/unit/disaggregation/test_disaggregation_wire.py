@@ -1871,6 +1871,40 @@ class TestQwen4StateWire(unittest.TestCase):
             "decode", [(0x1000 + 64, 0x5000 + 128, 16), (0x3000 + 64, 0x7000 + 128, 16)]
         )
 
+    def test_dsa_pairs_compact_index_k_by_global_layer(self):
+        manager = object.__new__(MooncakeKVManager)
+        manager.is_mla_backend = True
+        manager.is_hybrid_mla_backend = False
+        manager.pp_size = 1
+        kwargs = dict(
+            num_src_entries=3,
+            num_dst_entries=6,
+            item_lens=[64] * 3,
+            dst_item_lens=[64] * 6,
+            state_type=StateType.DSA,
+            force_flat=False,
+            src_layer_ids=[0, 2, 5],
+            dst_layer_ids=list(range(6)),
+        )
+        self.assertIsNone(manager._state_stride_mismatch(**kwargs))
+        self.assertEqual(
+            manager._generic_entry_pairs(**kwargs), [(0, 0, 64), (1, 2, 64), (2, 5, 64)]
+        )
+
+        # A legacy receiver did not publish IDs. Never write layers 2 and 5
+        # into its slots 1 and 2 just because PP=1 permits positional fallback.
+        kwargs["dst_layer_ids"] = []
+        self.assertIn("DSA Index-K", manager._state_stride_mismatch(**kwargs))
+        with self.assertRaisesRegex(RuntimeError, "DSA Index-K"):
+            manager._generic_entry_pairs(**kwargs)
+
+        kwargs.update(
+            num_dst_entries=3, dst_item_lens=[64] * 3, src_layer_ids=[0, 1, 2]
+        )
+        self.assertEqual(
+            manager._generic_entry_pairs(**kwargs), [(i, i, 64) for i in range(3)]
+        )
+
     def test_stride_check_accepts_one_sided_elided_dsa_entry(self):
         """A prefill that elides a shared-topk layer's index-K must still pair
         with a dense decode (and the reverse): the registration-time stride

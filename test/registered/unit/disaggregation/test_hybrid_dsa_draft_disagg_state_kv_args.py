@@ -8,6 +8,11 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.utils import setup_state_kv_args
+from sglang.srt.mem_cache.dsa_cache_layer_split import (
+    LayerSplitDSATokenToKVPool,
+    LayerSplitIndexKeyCache,
+)
+from sglang.srt.mem_cache.index_key_cache_hip import Fp4IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -25,6 +30,7 @@ def _dsa_pool(tag, layers):
     pool.dsa_kv_cache_store_fp8 = False
     pool.kv_lora_rank, pool.qk_rope_head_dim = 512, 64
     pool.layer_num = layers
+    pool.model_layer_ids = tuple(range(layers))
     pool.index_kpool = 4
     pool.kpool_use_compress = True
     pool.index = [f"{tag}I{i}" for i in range(layers)]
@@ -80,12 +86,61 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         )
         return kv_args
 
+    def test_index_k_ids_follow_owned_buffers(self):
+        pool = object.__new__(LayerSplitDSATokenToKVPool)
+        pool.model_layer_ids = (12, 16, 20, 24)
+        pool.layer_num = 4
+        pool.start_layer = 8
+        pool._is_layer_owned = lambda layer: layer in (10, 11)
+        cache = object.__new__(LayerSplitIndexKeyCache)
+        cache.pool = pool
+        pool.index_key_cache = cache
+        self.assertEqual(pool.get_index_k_state_layer_ids(), [20, 24])
+
+    def test_fp4_index_k_ids_cover_key_and_exponent_pages(self):
+        """FP4 registers all key pages before the exponent pages for each pool."""
+        target = _dsa_pool("t", 2)
+        target.model_layer_ids = (4, 12)
+        self.target = _hybrid_pool(target)
+        draft = _dsa_pool("d", 1)
+        for pool in (target, draft):
+            cache = object.__new__(Fp4IndexKeyCache)
+            cache.pool = pool
+            cache.buffer = [torch.empty(1, 64, dtype=torch.uint8) for _ in pool.index]
+            cache.scale_buffer = [
+                torch.empty(1, 4, dtype=torch.uint8) for _ in pool.index
+            ]
+            pool.index_k_fp4 = True
+            pool.index_key_cache = cache
+            pool.get_state_buf_infos = cache.state_buf_infos
+
+        args = self._run(draft)
+        i = args.state_types.index(StateType.DSA)
+        self.assertEqual(args.state_item_lens[i], [64, 64, 4, 4, 64, 4])
+        self.assertEqual(
+            args.state_layer_ids[i], [4, 12, 4, 12, NUM_LAYERS, NUM_LAYERS]
+        )
+
+    def test_plain_dsa_publishes_global_index_k_ids(self):
+        self.target = _dsa_pool("t", 4)
+        self.target.model_layer_ids = (12, 13, 14, 18)
+        self.target.layer_router = SimpleNamespace(
+            sub_pool=lambda kind: None, wrapped_view=lambda: None
+        )
+        args = self._run(None)
+        self.assertEqual(
+            args.state_layer_ids[args.state_types.index(StateType.DSA)],
+            [12, 13, 14, 18],
+        )
+
     def test_draft_entries_follow_the_targets_in_the_same_components(self):
         draft = _dsa_pool("d", 1)
+        self.target_dsa.model_layer_ids = tuple(range(0, 44, 4))
         kv_args = self._run(draft)
         self.assertEqual(kv_args.dsa_kv_format, "raw_fp8:512:64")
         self.target_dsa.dsa_kv_cache_store_fp8 = True
         self.assertEqual(self._run(draft).dsa_kv_format, "fp8_ds_mla:512:64")
+        self.assertEqual(kv_args.state_layer_ids[1], [*range(0, 44, 4), NUM_LAYERS])
         self.assertEqual(
             kv_args.state_types, [StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL]
         )

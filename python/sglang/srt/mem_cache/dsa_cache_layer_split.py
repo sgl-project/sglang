@@ -132,12 +132,15 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
             self.remote_layer_id = layer_id
         return self.remote_buffer
 
-    def state_buf_infos(self):
-        owned_layer_ids = [
+    def owned_layer_indices(self) -> list[int]:
+        return [
             i
             for i in range(self.pool.layer_num)
             if self.pool._is_layer_owned(self.pool.start_layer + i)
         ]
+
+    def state_buf_infos(self):
+        owned_layer_ids = self.owned_layer_indices()
         data_ptrs = [self.buffer[i].data_ptr() for i in owned_layer_ids]
         data_lens = [self.buffer[i].nbytes for i in owned_layer_ids]
         item_lens = [self._item_len(i) for i in owned_layer_ids]
@@ -176,6 +179,11 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         return get_layer_shard_range(
             self.layer_shard_rank, self.layer_shard_size, self.layer_num
         )
+
+    def get_index_k_state_layer_ids(self) -> list[int]:
+        return [
+            self.model_layer_ids[i] for i in self.index_key_cache.owned_layer_indices()
+        ]
 
     def _is_layer_owned(self, layer_id: int) -> bool:
         local_idx = self._local_layer_idx(layer_id)

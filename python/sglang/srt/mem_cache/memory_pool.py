@@ -6555,6 +6555,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
     def get_state_buf_infos(self):
         return self.index_key_cache.state_buf_infos()
 
+    def get_index_k_state_layer_ids(self) -> list[int]:
+        # Shared-topk layers retain a zero-length slot in state_buf_infos.
+        ids = list(self.model_layer_ids)
+        # Fp4IndexKeyCache registers all keys, then all exponent pages.
+        return ids * 2 if self.index_k_fp4 else ids
+
     def get_kv_size_bytes(self):
         kv_size_bytes = super().get_kv_size_bytes()
         for index_k_cache in self.index_k_with_scale_buffer:
