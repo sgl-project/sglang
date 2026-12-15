@@ -7,12 +7,13 @@ them would, in image order.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.srt.configs.model_config import is_encoderless_language_only_model
 from sglang.srt.layers.linear import LinearBase
+from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.mm_schedule import _can_skip_pre_embed_feature_move
 from sglang.srt.models import pixtral
 from sglang.srt.runtime_context import get_exec, get_parallel, reset_context
@@ -183,6 +184,23 @@ class TestPixtralDpEncoder(CustomTestCase):
         self.assertTrue(
             is_encoderless_language_only_model(["PixtralForConditionalGeneration"])
         )
+
+    def test_offloaded_image_waits_on_the_stream_not_the_host(self):
+        """Pixtral reads only shapes before its stream-ordered upload, so an image the
+        scheduler offloaded to host must not block the scheduler thread on the event."""
+        event = MagicMock()
+        stream = MagicMock()
+        item = SimpleNamespace(feature=torch.zeros(1, 3, 8, 8))
+        with (
+            patch.object(mm_schedule, "host_offload_event", event),
+            patch.object(torch.cuda, "current_stream", return_value=stream),
+        ):
+            mm_schedule._move_items_to_device(
+                [item], torch.device("cuda", 0), self.model.get_image_feature
+            )
+        event.synchronize.assert_not_called()
+        stream.wait_event.assert_called_once_with(event)
+        self.assertTrue(item.feature.is_cpu)
 
     def test_flashinfer_cudnn_metadata_uses_cpu_max_seqlen(self):
         layer = SimpleNamespace(
