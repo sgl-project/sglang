@@ -1,7 +1,10 @@
 name: Nightly Test (NPU)
 on:
-  schedule:
-    - cron: '0 16 * * *'  # Execute at 0:00 a.m. Beijing Time every day
+  # TEMP: trigger nightly test on pull requests; revert before merging.
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       ref:
