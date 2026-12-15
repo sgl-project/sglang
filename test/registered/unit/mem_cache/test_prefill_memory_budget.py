@@ -51,6 +51,15 @@ from sglang.test.unified_allocator_fixtures import (
 # A request that holds no request row: no other holder of memory unless a
 # test takes rows for one.
 _NO_ROW_REQ = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=None))
+# A request admitted later that decodes 8 more tokens exactly.
+_EXACT_REQ = SimpleNamespace(
+    sampling_params=SimpleNamespace(ignore_eos=True, max_new_tokens=9),
+    beam_group=None,
+    session=None,
+    output_ids=[0],
+    origin_input_ids=[0] * 16,
+    finished=lambda: False,
+)
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
@@ -488,15 +497,14 @@ def _random_passes(allocator, cache, rng, *, passes=12, steps=8):
             trace.append(
                 (
                     "decode",
-                    budget._decode_peak_fits(
-                        DecodeProjection(
-                            [DecodingRequest(8, 16)],
-                            paged_input=extend + 4,
-                            reserve_tokens=2,
+                    budget._admits(
+                        budget.request_demand(
+                            extend,
+                            max_new,
+                            chunk_limit=r["chunk_limit"],
+                            cached_tokens=r["cached"],
                         ),
-                        cached_tokens=r["cached"],
-                        request_rows=0,
-                        **shape,
+                        decode=budget._candidate(_EXACT_REQ, decoding=False),
                     ),
                 )
             )

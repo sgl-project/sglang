@@ -24,7 +24,6 @@ from sglang.srt.mem_cache.capacity import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.speculative.dflash_info_v2 import _add_prealloc_pages
@@ -123,16 +122,39 @@ class TestPrefillBudgetPricesDemands(CustomTestCase):
 
     def test_ignore_eos_admits_only_what_running_requests_leave(self):
         page = self.allocator.page_size
+        # Without prefix sharing the budget projects exact-length decodes.
+        cache = SimpleNamespace(
+            **{**vars(_cache()), "supports_prefix_sharing": lambda: False}
+        )
 
-        def fits(states, paged_input):
-            projection = DecodeProjection(
-                [DecodingRequest(*state) for state in states],
-                paged_input=paged_input,
-                reserve_tokens=1,
+        def exact(tokens_left, held, prompt=0):
+            return SimpleNamespace(
+                sampling_params=SimpleNamespace(
+                    ignore_eos=True, max_new_tokens=tokens_left
+                ),
+                beam_group=None,
+                session=None,
+                output_ids=[],
+                origin_input_ids=[0] * prompt,
+                finished=lambda: False,
+                decode_batch_idx=0,
+                kv=SimpleNamespace(kv_allocated_len=held),
             )
-            return self.budget._decode_peak_fits(
-                projection, request_rows=0, **self.request
+
+        def fits(states, prompt):
+            budget = create_prefill_budget(self.allocator, cache)
+            budget.reserve_running(
+                [exact(*state) for state in states], [left for left, _ in states]
             )
+            admitted, _ = budget.check_prefill(
+                extend_input_len=prompt,
+                total_tokens=prompt + 4 + page,
+                max_new_tokens=4,
+                input_tokens=prompt,
+                chunk_limit=None,
+                req=exact(4, 0, prompt),
+            )
+            return admitted
 
         # Running requests (tokens left, tokens held).
         states = [(4, 16), (8, 16), (20, 8)]

@@ -66,7 +66,12 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
-from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
+from sglang.srt.mem_cache.prefill_budget import (
+    IGNORE_EOS_RESERVE_TOKENS,
+    DecodeProjection,
+    DecodingRequest,
+    decodes_exact_length,
+)
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
@@ -96,7 +101,6 @@ def _use_exact_chunk_fill() -> bool:
     return is_gfx95_supported()
 
 
-IGNORE_EOS_RESERVE_TOKENS = 1
 # AMD/HIP-only: the prefill tile-budget admission control is part of the AMD
 # compact extend-attention work and is gated on HIP (see _check_prefill_tile_budget),
 # so non-AMD vendors keep the exact legacy scheduler behavior.
@@ -322,10 +326,7 @@ class PrefillAdder:
                 self._get_running_request_total_token_offset(r)
                 for r in running_batch.reqs
             ]
-            self.memory_budget.total_offset += sum(running_new_tokens)
-            self.memory_budget.reserve_running_windows(
-                running_batch.reqs, max_new_tokens=running_new_tokens
-            )
+            self.memory_budget.reserve_running(running_batch.reqs, running_new_tokens)
 
         self.is_hybrid_swa = self.token_to_kv_pool_allocator.has_window_pool
 
@@ -476,9 +477,10 @@ class PrefillAdder:
     ) -> tuple[bool, Optional[int]]:
         """Whether ``req`` is admitted, and the chunk limit it is priced at; a
         whole-request budget may admit at a smaller limit than ``chunk_limit``.
-        A request of an exact length (`_exact_length`) on a budget that
+        A request of an exact length (`decodes_exact_length`) on a budget that
         `projects_decodes` runs the exact decodes to their ends, fewest left
-        first, instead of charging them all at once."""
+        first, instead of charging them all at once; a budget that prices by
+        demand projects them itself from the requests it holds."""
 
         def check(decode_projection):
             return self.memory_budget.check_prefill(
@@ -501,9 +503,10 @@ class PrefillAdder:
                 credited_window_tokens=self._credited_window_tokens(
                     req, len(req.full_untruncated_fill_ids) - extend_input_len
                 ),
+                req=req,
             )
 
-        if not (self._exact_length(req) and self.memory_budget.projects_decodes):
+        if not (decodes_exact_length(req) and self.memory_budget.projects_decodes):
             return check(None)
         # Charging every decode at once bounds the projection's peak from above:
         # what the bound admits, the projection admits at the same limit.
@@ -629,6 +632,7 @@ class PrefillAdder:
         credited_window_tokens: Optional[Dict[str, int]] = None,
         reuses_kv: bool = False,
         commit_unfinished: bool = False,
+        req: Optional[Req] = None,
     ):
         """Charge one admitted request against the prefill budgets.
 
@@ -676,6 +680,7 @@ class PrefillAdder:
             credited_window_tokens=credited_window_tokens,
             commit_unfinished=commit_unfinished,
             raw_extend_input_len=0 if reuses_kv else raw_extend_input_len,
+            req=req,
         )
         self.rem_input_tokens -= compute_charge
 
@@ -1045,6 +1050,7 @@ class PrefillAdder:
             admitted_chunk_limit=_rem_tokens,
             cached_tokens=req.prefix_len,
             credited_window_tokens=self._credited_window_tokens(req, req.prefix_len),
+            req=req,
         ):
             return req
         # The continuing chunk must fit. Keep reservation outside assert for -O.
@@ -1076,6 +1082,7 @@ class PrefillAdder:
             # A planner cap or branch cut leaves room for another prefill.
             commit_unfinished=truncated
             and (self.chunked_req_limit is not None or branch_cut is not None),
+            req=req,
         )
 
         # Return if chunked prefill not finished
@@ -1158,18 +1165,13 @@ class PrefillAdder:
             return []
         return [r for r in self.running_batch.reqs if not r.finished()]
 
-    def _exact_length(self, req: Req) -> bool:
-        """Whether ``req`` decodes exactly its ``max_new_tokens``, one token a
-        step: a beam group's rows grow and finish as a group."""
-        return req.sampling_params.ignore_eos and req.beam_group is None
-
     def _tokens_left(self, req: Req) -> int:
         return req.sampling_params.max_new_tokens - len(req.output_ids)
 
     def _exact_tokens(self, reqs: List[Req]) -> float:
         """What the exact-length ``reqs`` decode to their ends, with the
         reserve of each."""
-        tokens_left = (self._tokens_left(r) for r in reqs if self._exact_length(r))
+        tokens_left = (self._tokens_left(r) for r in reqs if decodes_exact_length(r))
         return sum(t + IGNORE_EOS_RESERVE_TOKENS for t in tokens_left if t > 0)
 
     def _estimated_tokens(self, reqs: List[Req], *, running: bool) -> float:
@@ -1182,7 +1184,7 @@ class PrefillAdder:
                 else self._admitted_decode_tokens(r)
             )
             for r in reqs
-            if not self._exact_length(r)
+            if not decodes_exact_length(r)
         )
 
     def _decoding_requests(self, reqs: List[Req]) -> List[DecodingRequest]:
@@ -1205,7 +1207,9 @@ class PrefillAdder:
             )
             requests.append(
                 DecodingRequest(
-                    tokens_left=(self._tokens_left(r) if self._exact_length(r) else 0),
+                    tokens_left=(
+                        self._tokens_left(r) if decodes_exact_length(r) else 0
+                    ),
                     private_tokens=len(r.origin_input_ids)
                     + len(r.output_ids)
                     - tree_tokens,
@@ -1595,6 +1599,7 @@ class PrefillAdder:
                 admitted_chunk_limit=chunk_tokens_limit,
                 cached_tokens=prefix_len,
                 credited_window_tokens=self._credited_window_tokens(req, prefix_len),
+                req=req,
             )
         ):
             return AddReqResult.NO_TOKEN
@@ -1651,6 +1656,7 @@ class PrefillAdder:
             ),
             admitted_chunk_limit=admission.chunk_limit,
             commit_unfinished=admission.is_chunked and admission.branch_cut,
+            req=req,
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 

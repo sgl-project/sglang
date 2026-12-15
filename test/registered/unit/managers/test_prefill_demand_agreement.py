@@ -117,9 +117,15 @@ def _draft_window(window):
 
 
 def _storage(
-    *, windows=(), state=False, full_tokens=64, window_tokens=64, fused_draft=None
+    *,
+    windows=(),
+    state=False,
+    full_tokens=64,
+    window_tokens=64,
+    fused_draft=None,
+    page_size=4,
 ):
-    """A storage of page 4: one FULL layer, a layer per window length (None
+    """A storage of ``page_size`` (4): one FULL layer, a layer per window length (None
     for one the model does not state), with ``state`` two state layers, and
     a ``fused_draft``'s bands."""
     setup_allocator_context()
@@ -137,7 +143,7 @@ def _storage(
         state_geometry=_STATE if state else None,
         checkpoint_interval=4 if state else None,
     )
-    plan = plan_kv_storage(decls, page_size=4, fused_draft=fused_draft)
+    plan = plan_kv_storage(decls, page_size=page_size, fused_draft=fused_draft)
     sized = size_plan(
         plan,
         KVSizingInputs(
@@ -220,6 +226,7 @@ def _req(rid, prompt, max_new_tokens=4):
     req.needs_host_load_back.return_value = False
     req.last_node = MagicMock()
     req.beam_group = None
+    req.session = None
     return req
 
 
@@ -355,7 +362,13 @@ class TestAdmission(_AdderCase):
         its chunk as any admission does."""
         commitments = {}
         for ignore_eos in (False, True):
-            with self.subTest(ignore_eos=ignore_eos):
+            with (
+                self.subTest(ignore_eos=ignore_eos),
+                # A lone exact decode projects to itself plus its reserve row.
+                patch(
+                    "sglang.srt.mem_cache.prefill_budget.IGNORE_EOS_RESERVE_TOKENS", 0
+                ),
+            ):
                 allocator = _window_pool(self.POOL_BYTES)
                 self.tree.disable = ignore_eos
                 req = _req("lone", 100, max_new_tokens=4)
