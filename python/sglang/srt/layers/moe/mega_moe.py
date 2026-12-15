@@ -37,7 +37,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
-from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
+from sglang.srt.runtime_context import get_parallel, side_stream_reserved_sms
 from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
@@ -127,74 +127,11 @@ def _mega_moe_mma_type(experts) -> str:
     return "fp8xfp8" if experts.w13_weight.dtype == torch.float8_e4m3fn else "fp8xfp4"
 
 
-# Default sizing heuristic for concurrent KV host/device copy streams on SM100+:
-# HiCache TMA defaults to TMA_BLOCK_QUOTA=4 per stream across H2D load and D2H
-# backup, and HiSparse uses _prefetch_copy_blocks=4 on prefetch_stream alongside
-# write_staging_stream kernel backup in non-PD serving (actual CTA count can
-# vary with fallback/model kernels or quota overrides). Reserving 4 SMs per
-# active stream (capped at 8) lets concurrent IO overlap persistent MegaMoE
-# without stalling its whole-grid software barrier.
-_CONCURRENT_IO_STREAM_RESERVED_SMS = 4
-_CONCURRENT_IO_MAX_RESERVED_SMS = 8
-
-_hisparse_has_shared_index_prefetch: bool = False
-
-
-def configure_mega_moe_hisparse_prefetch(enabled: bool) -> None:
-    """Record whether the target model enables HiSparse shared-index prefetch
-    and clear the cached SM budget for the current serving config."""
-    global _hisparse_has_shared_index_prefetch
-    _hisparse_has_shared_index_prefetch = bool(enabled)
-    _mega_moe_max_num_sms.cache_clear()
-
-
-def _concurrent_io_reserved_num_sms() -> int:
-    try:
-        memory = get_memory()
-    except ValueError:
-        # RuntimeContext may be unpublished in standalone kernel/unit tests.
-        return 0
-    if memory.enable_hierarchical_cache and memory.hicache_io_backend == "kernel":
-        return _CONCURRENT_IO_MAX_RESERVED_SMS
-    try:
-        disagg = get_disagg()
-        disagg_mode = disagg.disaggregation_mode
-        role_switch = bool(getattr(disagg, "enable_pd_role_switch", False))
-        decode_offload = bool(
-            getattr(disagg, "disaggregation_decode_enable_offload_kvcache", False)
-        )
-    except ValueError:
-        disagg_mode = "null"
-        role_switch = False
-        decode_offload = False
-    reserved = 0
-    if (
-        decode_offload
-        and disagg_mode == "decode"
-        and memory.hicache_io_backend == "kernel"
-    ):
-        # DecodeKVCacheOffloadManager submits async D2H copies on its own
-        # HiCacheController without a forward-stream fence.
-        reserved += _CONCURRENT_IO_STREAM_RESERVED_SMS
-    if memory.enable_hisparse and not (disagg_mode == "prefill" and not role_switch):
-        # Steady-state PD prefill only translates KV locations (does not run
-        # decode/verify swap-in prefetch) and skips admit_request_into_staging,
-        # so neither HiSparse copy stream overlaps MegaMoE.
-        if _hisparse_has_shared_index_prefetch:
-            reserved += _CONCURRENT_IO_STREAM_RESERVED_SMS
-        if disagg_mode == "null":
-            # Non-PD serving admits prefilled requests via
-            # admit_request_into_staging (overlapping write_staging_stream
-            # kernel backup with subsequent steps). PD decode skips staging
-            # (admit_request_direct) and ModelRunner waits for
-            # decode_backup_stream before replay, so PD decode without
-            # shared-index prefetch keeps the default 2-SM margin.
-            reserved += _CONCURRENT_IO_STREAM_RESERVED_SMS
-    return min(reserved, _CONCURRENT_IO_MAX_RESERVED_SMS)
-
-
-@functools.lru_cache(maxsize=4)
-def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
+@functools.lru_cache(maxsize=8)
+def _mega_moe_max_num_sms_cached(
+    min_reserved_num_sms: int,
+    side_stream_reserved: int,
+) -> Optional[int]:
     if _device_sm < 100:
         # The SM90 MegaMoE implementation does not use the whole-grid clustered
         # launch that needs a residency margin.
@@ -203,20 +140,38 @@ def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
     # Physical count, not deep_gemm.get_num_sms(): two-batch overlap and the DSA
     # indexer reconfigure that process-wide, so reserving on top would compound.
     num_sms = torch.cuda.get_device_properties(device="cuda").multi_processor_count
-    env_field = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS
-    env_reserved_num_sms = env_field.get()
-    if env_field.is_set():
-        base_reserved = env_reserved_num_sms
-    else:
-        base_reserved = max(env_reserved_num_sms, _concurrent_io_reserved_num_sms())
-    reserved_num_sms = max(base_reserved, min_reserved_num_sms, 0)
+    env_reserved_num_sms = max(envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), 0)
+    reserved_num_sms = max(
+        env_reserved_num_sms + side_stream_reserved,
+        min_reserved_num_sms,
+    )
     return max(2, num_sms - reserved_num_sms)
 
 
+def _mega_moe_max_num_sms(
+    min_reserved_num_sms: int = 0,
+    *,
+    include_side_streams: bool = True,
+) -> Optional[int]:
+    if _device_sm < 100:
+        return None
+    side_stream_reserved = side_stream_reserved_sms() if include_side_streams else 0
+    return _mega_moe_max_num_sms_cached(min_reserved_num_sms, side_stream_reserved)
+
+
+_mega_moe_max_num_sms.cache_clear = _mega_moe_max_num_sms_cached.cache_clear
+
+
 def _mega_moe_target_num_sms(
-    current_num_sms: int, min_reserved_num_sms: int = 0
+    current_num_sms: int,
+    min_reserved_num_sms: int = 0,
+    *,
+    include_side_streams: bool = True,
 ) -> int:
-    max_num_sms = _mega_moe_max_num_sms(min_reserved_num_sms)
+    max_num_sms = _mega_moe_max_num_sms(
+        min_reserved_num_sms,
+        include_side_streams=include_side_streams,
+    )
     if max_num_sms is None:
         return current_num_sms
     # Stay under an outer context's budget instead of claiming SMs back from it.
@@ -226,13 +181,28 @@ def _mega_moe_target_num_sms(
 
 
 @contextmanager
-def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int = 0):
-    if _mega_moe_max_num_sms(min_reserved_num_sms) is None:
+def _configure_mega_moe_deep_gemm_num_sms(
+    deep_gemm,
+    min_reserved_num_sms: int = 0,
+    *,
+    include_side_streams: bool = True,
+):
+    if (
+        _mega_moe_max_num_sms(
+            min_reserved_num_sms,
+            include_side_streams=include_side_streams,
+        )
+        is None
+    ):
         yield
         return
 
     current_num_sms = deep_gemm.get_num_sms()
-    target_num_sms = _mega_moe_target_num_sms(current_num_sms, min_reserved_num_sms)
+    target_num_sms = _mega_moe_target_num_sms(
+        current_num_sms,
+        min_reserved_num_sms,
+        include_side_streams=include_side_streams,
+    )
     if target_num_sms == current_num_sms:
         yield
         return
@@ -309,10 +279,12 @@ def _get_mega_moe_symm_buffer(
 ) -> SymmBuffer:
     import deep_gemm
 
-    # Allocate the symmetric buffer at the full (min_reserved_num_sms=0) SM budget
-    # so launching fp8_fp4_mega_moe with a lower active SM cap during CUDA graph
-    # capture reuses this buffer instead of triggering a fresh NVSHMEM allocation.
-    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+    # Allocate the symmetric buffer at the full (no per-launch or side-stream
+    # deduction) SM budget so pre-pool allocation does not freeze the
+    # side-stream SM registry, and launching fp8_fp4_mega_moe with a lower
+    # active SM cap during CUDA graph capture reuses this buffer instead of
+    # triggering a fresh NVSHMEM allocation.
+    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm, include_side_streams=False):
         key = (
             id(group),
             num_max_tokens_per_rank,
@@ -505,42 +477,9 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
     )
 
 
-def allocate_mega_moe_buffers(
-    model: torch.nn.Module,
-    *,
-    model_config=None,
-    layer_info=None,
-    is_draft_worker: bool = False,
-) -> None:
+def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
     KV budget charges them like the weights rather than the runtime slack."""
-    if not is_draft_worker:
-        has_prefetch = False
-        try:
-            enable_hisparse = get_memory().enable_hisparse
-        except ValueError:
-            enable_hisparse = False
-        if enable_hisparse and model_config is not None:
-            from sglang.srt.managers.hisparse_coordinator import (
-                resolve_hisparse_kv_pool_layer_num,
-                resolve_shared_index_layers,
-            )
-
-            hf_text_config = getattr(model_config, "hf_text_config", None)
-            if hf_text_config is not None:
-                kv_pool_layer_num = resolve_hisparse_kv_pool_layer_num(
-                    model_config=model_config,
-                    layer_info=layer_info,
-                )
-                has_prefetch = (
-                    resolve_shared_index_layers(
-                        hf_text_config=hf_text_config,
-                        layer_num=kv_pool_layer_num,
-                        log=False,
-                    )
-                    is not None
-                )
-        configure_mega_moe_hisparse_prefetch(has_prefetch)
     a2a_backend = get_moe_a2a_backend()
     if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
         return

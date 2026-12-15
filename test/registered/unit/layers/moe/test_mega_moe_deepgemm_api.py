@@ -33,6 +33,11 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_model,
     get_parallel,
+    get_resources,
+    reserve_side_stream_sms,
+    reset_context,
+    restore_context,
+    snapshot_context,
 )
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -125,6 +130,8 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         deep_gemm = self.deep_gemm
         deep_gemm.set_num_sms(148)
         self._max_num_sms_patcher.stop()
+        saved = snapshot_context()
+        reset_context()
         mega_moe._mega_moe_max_num_sms.cache_clear()
         try:
             with (
@@ -154,417 +161,148 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 self.assertEqual(deep_gemm.get_num_sms(), 120)
         finally:
             mega_moe._mega_moe_max_num_sms.cache_clear()
+            restore_context(saved)
             self._max_num_sms_patcher.start()
 
-    def test_configure_num_sms_reserves_sms_for_concurrent_io(self):
+    def test_configure_num_sms_subtracts_side_stream_reservations(self):
         deep_gemm = self.deep_gemm
         deep_gemm.set_num_sms(148)
         self._max_num_sms_patcher.stop()
-        mega_moe.configure_mega_moe_hisparse_prefetch(False)
+        saved = snapshot_context()
         env_field = mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS
+        props = SimpleNamespace(multi_processor_count=148)
         try:
             with (
                 patch.object(mega_moe, "_device_sm", 100),
-                patch.object(env_field, "is_set", return_value=False),
-                patch.object(env_field, "get", return_value=2),
-                patch.object(
-                    torch.cuda,
-                    "get_device_properties",
-                    return_value=SimpleNamespace(multi_processor_count=148),
-                ),
+                patch.object(mega_moe, "is_sm100_supported", return_value=False),
+                patch.object(torch.cuda, "get_device_properties", return_value=props),
             ):
-                cases = [
-                    # Plain serving keeps the legacy 2-SM margin.
-                    ({}, False, 146),
-                    # HiCache direct backend uses DMA copy engines, not SMs.
-                    (
-                        {
-                            "enable_hierarchical_cache": True,
-                            "hicache_io_backend": "direct",
-                        },
-                        False,
-                        146,
-                    ),
-                    # HiCache kernel backend (4-CTA TMA load + backup) reserves 8 SMs,
-                    # including on PD prefill.
-                    (
-                        {
-                            "enable_hierarchical_cache": True,
-                            "hicache_io_backend": "kernel",
-                        },
-                        False,
-                        140,
-                    ),
-                    (
-                        {
-                            "enable_hierarchical_cache": True,
-                            "hicache_io_backend": "kernel",
-                            "disaggregation_mode": "prefill",
-                        },
-                        False,
-                        140,
-                    ),
-                    # PD decode async KV offload without hierarchical cache runs one
-                    # unfenced D2H stream on HiCacheController -> 4 SMs for kernel IO,
-                    # 2-SM margin for direct DMA.
-                    (
-                        {
-                            "disaggregation_mode": "decode",
-                            "disaggregation_decode_enable_offload_kvcache": True,
-                            "hicache_io_backend": "kernel",
-                        },
-                        False,
-                        144,
-                    ),
-                    (
-                        {
-                            "disaggregation_mode": "decode",
-                            "disaggregation_decode_enable_offload_kvcache": True,
-                            "hicache_io_backend": "direct",
-                        },
-                        False,
-                        146,
-                    ),
-                    # DeepSeek-V4 / non-shared-index PD decode HiSparse: no prefetch,
-                    # direct-to-host skips staging, ModelRunner waits for backup ->
-                    # keep the legacy 2-SM margin.
-                    (
-                        {
-                            "enable_hisparse": True,
-                            "disaggregation_mode": "decode",
-                            "hicache_io_backend": "direct",
-                        },
-                        False,
-                        146,
-                    ),
-                    # PD prefill HiSparse skips both staging and decode/verify
-                    # swap-in prefetch, keeping the 2-SM margin even with shared
-                    # indices unless runtime PD role switching is enabled.
-                    (
-                        {
-                            "enable_hisparse": True,
-                            "disaggregation_mode": "prefill",
-                        },
-                        False,
-                        146,
-                    ),
-                    (
-                        {
-                            "enable_hisparse": True,
-                            "disaggregation_mode": "prefill",
-                        },
-                        True,
-                        146,
-                    ),
-                    # Defensive policy for hypothetical MegaMoE + PD role switch:
-                    # keep the 4-SM shared-index prefetch reservation across a flip.
-                    (
-                        {
-                            "enable_hisparse": True,
-                            "disaggregation_mode": "prefill",
-                            "enable_pd_role_switch": True,
-                        },
-                        True,
-                        144,
-                    ),
-                    # Shared-index PD decode HiSparse overlaps 4-CTA prefetch_stream -> 4 SMs.
-                    (
-                        {
-                            "enable_hisparse": True,
-                            "disaggregation_mode": "decode",
-                        },
-                        True,
-                        144,
-                    ),
-                    # Non-PD HiSparse without shared-index prefetch overlaps 4-CTA
-                    # write_staging_stream -> 4 SMs.
-                    (
-                        {
-                            "enable_hisparse": True,
-                            "disaggregation_mode": "null",
-                        },
-                        False,
-                        144,
-                    ),
-                    # Non-PD HiSparse with shared-index prefetch overlaps both
-                    # prefetch_stream and write_staging_stream -> 8 SMs.
-                    (
-                        {
-                            "enable_hisparse": True,
-                            "disaggregation_mode": "null",
-                        },
-                        True,
-                        140,
-                    ),
-                ]
-                for overrides, has_prefetch, expected_sms in cases:
+                # 1) Buffer allocation uses the full SM budget without freezing
+                # the registry and reuses the same buffer after registration.
+                reset_context()
+                mega_moe._mega_moe_max_num_sms.cache_clear()
+                deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
+                    return_value=object()
+                )
+                group = object()
+                with patch.object(env_field, "get", return_value=2):
+                    buf1 = self._get_test_buffer(group)
+                    self.assertFalse(get_resources().side_stream_sm_frozen)
+                    self.assertEqual(
+                        deep_gemm.set_num_sms.call_args_list[-2:],
+                        [call(146), call(148)],
+                    )
+
+                    reserve_side_stream_sms("l2_transfer", 8)
+                    with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                        self.assertEqual(deep_gemm.get_num_sms(), 138)
+                    self.assertEqual(deep_gemm.get_num_sms(), 148)
+                    self.assertTrue(get_resources().side_stream_sm_frozen)
+                    with self.assertRaises(RuntimeError):
+                        reserve_side_stream_sms("too_late", 4)
+
+                    buf2 = self._get_test_buffer(group)
+                    self.assertIs(buf1, buf2)
+                    self.assertEqual(
+                        deep_gemm.get_symm_buffer_for_mega_moe.call_count, 1
+                    )
+
+                # 2) Additive env margin, single-stream reservation, and floor.
+                for env_margin, side_sms, min_res, expected_sms in (
+                    (2, 0, 0, 146),
+                    (2, 4, 0, 142),
+                    (2, 8, 0, 138),
+                    (0, 8, 0, 140),
+                    (4, 8, 0, 136),
+                    (-2, 4, 0, 144),
+                    (2, 8, 16, 132),
+                ):
                     with (
-                        self.subTest(overrides=overrides, has_prefetch=has_prefetch),
-                        get_context().override_server_args(
-                            model_path="dummy", **overrides
+                        self.subTest(
+                            env_margin=env_margin,
+                            side_sms=side_sms,
+                            min_res=min_res,
                         ),
+                        patch.object(env_field, "get", return_value=env_margin),
                     ):
-                        mega_moe.configure_mega_moe_hisparse_prefetch(has_prefetch)
-                        with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                        reset_context()
+                        mega_moe._mega_moe_max_num_sms.cache_clear()
+                        if side_sms:
+                            reserve_side_stream_sms("io", side_sms)
+                        with mega_moe._configure_mega_moe_deep_gemm_num_sms(
+                            deep_gemm, min_reserved_num_sms=min_res
+                        ):
                             self.assertEqual(deep_gemm.get_num_sms(), expected_sms)
                         self.assertEqual(deep_gemm.get_num_sms(), 148)
 
-                # Explicit caller min_reserved_num_sms still raises the reservation above 8.
-                with get_context().override_server_args(
-                    model_path="dummy",
-                    enable_hierarchical_cache=True,
-                    hicache_io_backend="kernel",
+                # 3) Repeated eager-forward calls hit the LRU cache.
+                reset_context()
+                mega_moe._mega_moe_max_num_sms.cache_clear()
+                reserve_side_stream_sms("io", 4)
+                with (
+                    patch.object(env_field, "get", return_value=2) as mock_get,
+                    patch.object(
+                        torch.cuda, "get_device_properties", return_value=props
+                    ) as mock_props,
                 ):
-                    mega_moe.configure_mega_moe_hisparse_prefetch(False)
-                    with mega_moe._configure_mega_moe_deep_gemm_num_sms(
-                        deep_gemm, min_reserved_num_sms=16
-                    ):
-                        self.assertEqual(deep_gemm.get_num_sms(), 132)
+                    for _ in range(10):
+                        with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                            self.assertEqual(deep_gemm.get_num_sms(), 142)
+                    self.assertEqual(mock_get.call_count, 1)
+                    self.assertEqual(mock_props.call_count, 1)
 
-            # Cached resolution: repeated eager-forward calls do not re-read env
-            # or RuntimeContext memory config once resolved for a serving config.
-            with (
-                get_context().override_server_args(model_path="dummy"),
-                patch.object(mega_moe, "_device_sm", 100),
-                patch.object(env_field, "is_set", return_value=False) as mock_is_set,
-                patch.object(env_field, "get", return_value=2) as mock_get,
-                patch.object(
-                    mega_moe,
-                    "get_memory",
-                    wraps=mega_moe.get_memory,
-                ) as mock_get_memory,
-                patch.object(
-                    torch.cuda,
-                    "get_device_properties",
-                    return_value=SimpleNamespace(multi_processor_count=148),
-                ),
-            ):
-                mega_moe.configure_mega_moe_hisparse_prefetch(False)
-                for _ in range(10):
-                    with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
-                        self.assertEqual(deep_gemm.get_num_sms(), 146)
-                self.assertEqual(mock_get.call_count, 1)
-                self.assertEqual(mock_is_set.call_count, 1)
-                self.assertEqual(mock_get_memory.call_count, 1)
+                # 4) Ergo buffer allocation also avoids freezing the registry.
+                from sglang.srt.layers.moe import ergo_mega_moe
 
-            # allocate_mega_moe_buffers resolves target shared-index prefetch with
-            # the HiSparse KV pool layer-count check and does not let a subsequent
-            # draft worker clobber the target setting.
-            from sglang.srt.configs.glm5_next import Glm5NextConfig
-            from sglang.srt.model_executor.model_runner_components.layer_setup import (
-                ModelLayerInfo,
-            )
-
-            def _make_model_config(
-                hf_cfg,
-                *,
-                num_hidden_layers: int,
-                num_attention_layers: int | None = None,
-                is_hybrid_swa: bool = False,
-                full_attention_layer_ids=None,
-            ):
-                hf_text_cfg = (
-                    hf_cfg.get_text_config()
-                    if hasattr(hf_cfg, "get_text_config")
-                    else hf_cfg
+                reset_context()
+                mega_moe._mega_moe_max_num_sms.cache_clear()
+                fake_symm_buf = SimpleNamespace(
+                    num_max_tokens_per_rank=1920,
+                    buffer=SimpleNamespace(nbytes=1 << 20),
                 )
-                return SimpleNamespace(
-                    hf_config=hf_cfg,
-                    hf_text_config=hf_text_cfg,
-                    is_draft_model=False,
-                    is_hybrid_swa=is_hybrid_swa,
-                    full_attention_layer_ids=full_attention_layer_ids,
-                    num_hidden_layers=num_hidden_layers,
-                    num_attention_layers=(
-                        num_hidden_layers
-                        if num_attention_layers is None
-                        else num_attention_layers
-                    ),
-                    linear_attn_registry_result=None,
-                )
-
-            def _plain_hf_cfg(**kwargs):
-                cfg = SimpleNamespace(**kwargs)
-                cfg.get_text_config = lambda: cfg
-                return cfg
-
-            dense_shared_index_mc = _make_model_config(
-                _plain_hf_cfg(
-                    architectures=["GlmMoeDsaForCausalLM"],
-                    index_topk=2048,
-                    index_topk_freq=2,
-                    num_hidden_layers=4,
-                ),
-                num_hidden_layers=4,
-            )
-            dense_layer_info = ModelLayerInfo(
-                start_layer=0, end_layer=4, num_effective_layers=4
-            )
-            glm5_next_mc = _make_model_config(
-                Glm5NextConfig(
-                    architectures=["Glm5NextForConditionalGeneration"],
-                    num_hidden_layers=8,
-                    index_topk=2048,
-                    index_topk_freq=2,
-                ),
-                num_hidden_layers=8,
-            )
-            glm5_next_layer_info = ModelLayerInfo(
-                start_layer=0, end_layer=8, num_effective_layers=8
-            )
-            longcat_mc = _make_model_config(
-                _plain_hf_cfg(
-                    architectures=["LongcatFlashForCausalLM"],
-                    index_topk=2048,
-                    index_topk_freq=2,
-                    num_hidden_layers=4,
-                ),
-                num_hidden_layers=4,
-                num_attention_layers=8,
-            )
-            longcat_layer_info = ModelLayerInfo(
-                start_layer=0, end_layer=8, num_effective_layers=8
-            )
-            dsv4_mc = _make_model_config(
-                _plain_hf_cfg(
-                    architectures=["DeepseekV4ForCausalLM"],
-                    index_topk=512,
-                    num_hidden_layers=4,
-                ),
-                num_hidden_layers=4,
-            )
-            empty_model = torch.nn.Module()
-            with (
-                patch.object(mega_moe, "_device_sm", 100),
-                patch.object(env_field, "is_set", return_value=False),
-                patch.object(env_field, "get", return_value=2),
-                patch.object(
-                    torch.cuda,
-                    "get_device_properties",
-                    return_value=SimpleNamespace(multi_processor_count=148),
-                ),
-                patch.object(
-                    mega_moe,
-                    "get_moe_a2a_backend",
-                    return_value=MoeA2ABackend.NONE,
-                ),
-                patch.object(
-                    envs.SGLANG_DISABLE_HISPARSE_PREFETCH,
-                    "get",
-                    return_value=False,
-                ),
-                get_context().override_server_args(
-                    model_path="dummy",
-                    enable_hisparse=True,
-                    disaggregation_mode="decode",
-                ),
-            ):
-                # Dense DSA with shared indices: pattern len (4) == pool layer_num (4) -> 144.
-                mega_moe.allocate_mega_moe_buffers(
-                    empty_model,
-                    model_config=dense_shared_index_mc,
-                    layer_info=dense_layer_info,
-                    is_draft_worker=False,
-                )
-                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 144)
-                # Draft worker without shared-index config must not reset target cap.
-                mega_moe.allocate_mega_moe_buffers(
-                    empty_model,
-                    model_config=dsv4_mc,
-                    layer_info=dense_layer_info,
-                    is_draft_worker=True,
-                )
-                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 144)
-                # layer_info.num_effective_layers takes precedence over model_config
-                # counts (e.g. looped models whose effective pool depth exceeds hidden layers).
-                mega_moe.allocate_mega_moe_buffers(
-                    empty_model,
-                    model_config=dense_shared_index_mc,
-                    layer_info=ModelLayerInfo(
-                        start_layer=0, end_layer=4, num_effective_layers=8
-                    ),
-                    is_draft_worker=False,
-                )
-                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 146)
-                # Kill switch disables shared-index prefetch and restores the 2-SM margin.
-                with patch.object(
-                    envs.SGLANG_DISABLE_HISPARSE_PREFETCH,
-                    "get",
-                    return_value=True,
-                ):
-                    mega_moe.allocate_mega_moe_buffers(
-                        empty_model,
-                        model_config=dense_shared_index_mc,
-                        layer_info=dense_layer_info,
-                        is_draft_worker=False,
+                fake_ergo_module = SimpleNamespace(
+                    experts=SimpleNamespace(
+                        num_experts=64,
+                        top_k=4,
+                        hidden_size=4096,
+                        intermediate_size_per_partition=1024,
+                        w13_weight=SimpleNamespace(dtype=torch.uint8),
+                        _mega_moe_nvfp4=False,
+                        _mega_moe_w4a4=False,
                     )
-                    self.assertEqual(mega_moe._mega_moe_max_num_sms(), 146)
-                # Hybrid GLM-5 Next: pattern covers all 8 hidden layers, but the
-                # HiSparse pool holds only the 2 full-attention layers -> prefetch
-                # is dropped and PD decode keeps the 2-SM margin (146).
-                mega_moe.allocate_mega_moe_buffers(
-                    empty_model,
-                    model_config=glm5_next_mc,
-                    layer_info=glm5_next_layer_info,
-                    is_draft_worker=False,
                 )
-                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 146)
-                # Doubled-attention DSA (Longcat): pattern len (4) != pool layer_num (8) -> 146.
-                mega_moe.allocate_mega_moe_buffers(
-                    empty_model,
-                    model_config=longcat_mc,
-                    layer_info=longcat_layer_info,
-                    is_draft_worker=False,
-                )
-                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 146)
-                # Target without shared-index prefetch (DeepSeek-V4 PD decode) -> 146.
-                mega_moe.allocate_mega_moe_buffers(
-                    empty_model,
-                    model_config=dsv4_mc,
-                    layer_info=dense_layer_info,
-                    is_draft_worker=False,
-                )
-                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 146)
-
-            # Explicit SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS overrides auto-IO reservation.
-            with (
-                patch.object(mega_moe, "_device_sm", 100),
-                patch.object(env_field, "is_set", return_value=True),
-                patch.object(env_field, "get", return_value=0),
-                patch.object(
-                    torch.cuda,
-                    "get_device_properties",
-                    return_value=SimpleNamespace(multi_processor_count=148),
-                ),
-                get_context().override_server_args(
-                    model_path="dummy",
-                    enable_hierarchical_cache=True,
-                    hicache_io_backend="kernel",
-                    enable_hisparse=True,
-                ),
-            ):
-                mega_moe.configure_mega_moe_hisparse_prefetch(True)
-                with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
-                    self.assertEqual(deep_gemm.get_num_sms(), 148)
-                # Explicit per-caller min_reserved_num_sms still applies.
-                with mega_moe._configure_mega_moe_deep_gemm_num_sms(
-                    deep_gemm, min_reserved_num_sms=16
+                fake_mega_mod = ModuleType("deep_gemm.mega")
+                fake_mega_mod.SymmBuffer = MagicMock(return_value=fake_symm_buf)
+                with (
+                    patch.object(env_field, "get", return_value=2),
+                    patch.dict(
+                        sys.modules,
+                        {"deep_gemm": deep_gemm, "deep_gemm.mega": fake_mega_mod},
+                    ),
+                    patch.object(
+                        ergo_mega_moe,
+                        "_ep_group",
+                        return_value=SimpleNamespace(size=lambda: 1, rank=lambda: 0),
+                    ),
+                    patch.object(
+                        torch.cuda, "is_current_stream_capturing", return_value=False
+                    ),
+                    patch.object(ergo_mega_moe, "_destroy_mega_moe_localizer"),
+                    patch.object(ergo_mega_moe, "_warm_up_kernels"),
                 ):
-                    self.assertEqual(deep_gemm.get_num_sms(), 132)
+                    ergo_mega_moe.get_ergo_mega_moe_buffer(fake_ergo_module)
+                    self.assertFalse(get_resources().side_stream_sm_frozen)
 
-            # SM90 stays unaffected (returns None).
-            with (
-                patch.object(mega_moe, "_device_sm", 90),
-                get_context().override_server_args(
-                    model_path="dummy",
-                    enable_hierarchical_cache=True,
-                    hicache_io_backend="kernel",
-                ),
-            ):
-                mega_moe.configure_mega_moe_hisparse_prefetch(False)
+            # 5) SM90 returns None and leaves the side-stream registry unfrozen.
+            reset_context()
+            mega_moe._mega_moe_max_num_sms.cache_clear()
+            reserve_side_stream_sms("io", 8)
+            with patch.object(mega_moe, "_device_sm", 90):
                 self.assertIsNone(mega_moe._mega_moe_max_num_sms())
+                self.assertFalse(get_resources().side_stream_sm_frozen)
         finally:
-            mega_moe.configure_mega_moe_hisparse_prefetch(False)
+            mega_moe._mega_moe_max_num_sms.cache_clear()
+            restore_context(saved)
             self._max_num_sms_patcher.start()
 
     def test_v41_megamoe_selects_image_bias_on_local_rows(self):

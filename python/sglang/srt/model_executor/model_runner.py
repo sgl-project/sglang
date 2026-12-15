@@ -155,6 +155,7 @@ from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigurator,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
+from sglang.srt.mem_cache.l2_transfer import register_l2_transfer_side_stream_sms
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -908,12 +909,7 @@ class ModelRunner:
             capture_tail_hooks=self.capture_tail_hooks,
             is_draft=self.is_draft_worker,
         )
-        allocate_mega_moe_buffers(
-            self.model,
-            model_config=self.model_config,
-            layer_info=self.layer_info,
-            is_draft_worker=self.is_draft_worker,
-        )
+        allocate_mega_moe_buffers(self.model)
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1231,6 +1227,8 @@ class ModelRunner:
         self.init_sampling_pipeline()
 
         self.maybe_init_hisparse_coordinator()
+        if not self.is_draft_worker:
+            register_l2_transfer_side_stream_sms()
 
         self.init_routed_experts_capturer()
         self.init_indexer_capturer()
