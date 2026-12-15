@@ -358,6 +358,9 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         scheduler.release_prefill_sender = partial(
             SchedulerDisaggregationPrefillMixin.release_prefill_sender, scheduler
         )
+        scheduler._wait_sends_drained = partial(
+            SchedulerDisaggregationPrefillMixin._wait_sends_drained, scheduler
+        )
 
         with (
             envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),

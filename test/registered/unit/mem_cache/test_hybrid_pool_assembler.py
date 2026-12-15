@@ -34,10 +34,9 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     build_unified_host_stack,
     validate_fused_hicache_draft,
 )
-from sglang.srt.mem_cache.kv.decl import WindowLifetime
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAHostLayout
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.memory_pool import (
@@ -650,8 +649,8 @@ def _build_unified_host_pair(bundle):
 class TestFusedDraftHiCacheValidation(CustomTestCase):
     def test_fused_draft_binding_uses_its_host_sub_pool(self):
         """Every fused band backs up its complete host entry."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        geometry = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
         )
         # The pool's window states no length: its sub-pool is "window", which
         # hosts as a window.
@@ -659,7 +658,7 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
             with self.subTest(host=host):
                 placement = FusedDraftPlacement.from_counts(
                     counts={host: [1]},
-                    regions={host: region},
+                    geometries={host: geometry},
                 )
                 bundle = _build_unified_swa_pool(fused_draft=placement)
                 draft = DraftMHAView(
@@ -680,12 +679,12 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
         """Each sub-pool holding draft parts, a draft-only band included, must
         back up to a host pool that keeps its complete entry; a target sub-pool
         holding no part is not checked."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        geometry = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"full": [1], "window_64": [1]},
-            regions={"full": region, "window_64": region},
+            geometries={"full": geometry, "window_64": geometry},
             lifetimes={"window_64": WindowLifetime(window=64)},
         )
         storage = _build_unified_swa_pool(fused_draft=placement).storage
@@ -789,11 +788,11 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
     def test_fused_draft_description_has_no_page_envelope(self):
         """Fused draft K/V rides in its host's envelopes, so describing it must not
         request an envelope of its own."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        geometry = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"full": [1]}, regions={"full": region}
+            counts={"full": [1]}, geometries={"full": geometry}
         )
         bundle = _build_unified_swa_pool(fused_draft=placement)
         draft = DraftMHAView(

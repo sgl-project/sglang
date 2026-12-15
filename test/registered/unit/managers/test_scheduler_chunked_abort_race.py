@@ -91,6 +91,7 @@ def _make_scheduler(pending_req, *, chunked_req, running_reqs) -> Scheduler:
     sched.last_batch = None
     sched.beam_coordinator = Mock()
     sched.output_streamer = Mock()
+    sched.metrics_reporter = SimpleNamespace(enable_metrics=False)
     sched.enable_hisparse = False
     sched.tree_cache = Mock()
     sched.hisparse_coordinator = None
@@ -365,6 +366,10 @@ class TestPrefillAbortRetiresSendRecord(CustomTestCase):
 
     def setUp(self):
         enter_scope(self, published_topology())
+        # Leave the chunk outstanding to inspect ACK ownership after the wait.
+        enter_scope(
+            self, envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.override(0)
+        )
 
     def _sender_after_first_chunk(self):
         manager = _SendBookkeeping()
@@ -416,6 +421,7 @@ class TestPrefillAbortRetiresSendRecord(CustomTestCase):
         with (
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
+            self.assertLogs("sglang.srt.disaggregation.prefill", "WARNING"),
         ):
             sched.process_pending_chunked_abort()
 
@@ -430,6 +436,7 @@ class TestPrefillAbortRetiresSendRecord(CustomTestCase):
         with (
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
+            self.assertLogs("sglang.srt.disaggregation.prefill", "WARNING"),
         ):
             self.assertTrue(sched._retire_aborted_prefill_result(req))
 
