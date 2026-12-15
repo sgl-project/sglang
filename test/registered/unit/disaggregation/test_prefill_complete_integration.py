@@ -784,6 +784,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.prefill.attn_cp_size, self.prefill.attn_cp_rank = 4, 1
         scheduler.send_kv_on_transfer_info(req)
         self.assertFalse(puts)
+        self.assertEqual(self.prefill.send_counts(1), (1, 0))
         self.receive_suffix(8, 5, [list(range(5)), [0, 1], [3]])
         [(chunk, thread)] = puts
         self.assertIsNot(thread, threading.current_thread())
@@ -803,6 +804,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.prefill._on_transfer_info_ready(1)
         scheduler.process_disagg_prefill_transfer_queue()
         self.assertEqual(req.disagg_decode_prefix_len, 8)
+        self.assertEqual(self.prefill.send_counts(1), (1, 0))
         scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 

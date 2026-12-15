@@ -1998,8 +1998,7 @@ class SchedulerDisaggregationPrefillMixin:
 
     def _can_park_suffix(self: Scheduler, req: Req) -> bool:
         sender = req.disagg_kv_sender
-        # The final result already owns a metadata row. A Mooncake scheduler
-        # can still use a fake sender for requests without a decode peer.
+        # Fake senders and unknown state layouts stay on the scheduler.
         supported = getattr(type(sender), "parkable_states", None)
         return (
             supported is not None
@@ -2028,10 +2027,8 @@ class SchedulerDisaggregationPrefillMixin:
         the bookkeeping is left."""
         if get_disagg().disaggregation_decode_allocation_policy == "early":
             sender = req.disagg_kv_sender
-            # WaitingForInput can be observed just before the hook queues the
-            # send. After worker cleanup only the sender retains the prefix.
             req.disagg_decode_prefix_len = sender.kv_mgr.req_to_decode_prefix_len.get(
-                sender.bootstrap_room, sender.parked_prefix_len
+                sender.bootstrap_room, 0
             )
             if sender.kv_mgr.is_dummy_cp_rank:
                 sender.kv_mgr.update_status(sender.bootstrap_room, KVPoll.Success)

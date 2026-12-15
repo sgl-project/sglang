@@ -9,6 +9,7 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
+    Callable,
     Dict,
     List,
     Literal,
@@ -251,13 +252,13 @@ class SendRecord:
     page move can tell when the engine is done with one send's rows; and the
     sends held until decode's transfer info is complete."""
 
-    __slots__ = ("queued", "finished", "held", "parked_sender")
+    __slots__ = ("queued", "finished", "held")
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
-        self.held: Optional[list] = None
-        self.parked_sender = None
+        # A prepared chunk list, or one send waiting for its decode prefix.
+        self.held: Optional[Union[list, Callable[[int], None]]] = None
 
 
 class CommonKVManager(BaseKVManager):
@@ -772,9 +773,13 @@ class CommonKVManager(BaseKVManager):
         does. A held send counts as queued."""
         room = kv_chunk.room
         record = (self._send_records or {}).get(room)
-        holding = record is not None and (
-            record.held is not None or record.parked_sender is not None
-        )
+        holding = record is not None and record.held is not None
+        if holding and callable(record.held):
+            # Resuming a counted send under _status_lock. Do not hold it again.
+            kv_chunk.send_record = record
+            kv_chunk.full_prompt_states = True
+            self._queue_transfer_chunk(kv_chunk)
+            return True
         if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
             return False
         with self._status_lock:
@@ -814,21 +819,22 @@ class CommonKVManager(BaseKVManager):
             status = self.request_status.get(room, KVPoll.Failed)
             if status == KVPoll.Bootstrapping:
                 return
-            held, record.held = record.held, None
-            sender, record.parked_sender = record.parked_sender, None
             # A dummy rank concludes without transfer info.
             if status == KVPoll.Failed or room not in self.transfer_infos:
+                record.held = None
                 return
-            try:
-                if sender is not None:
-                    sender.prepare_suffix(held[0], self.req_to_decode_prefix_len[room])
+            if not callable(record.held):
+                held, record.held = record.held, None
                 for kv_chunk in held:
                     self._queue_transfer_chunk(kv_chunk)
                 return
+            try:
+                record.held(self.req_to_decode_prefix_len[room])
+                return
             except Exception as exc:
-                if sender is None:
-                    raise
                 reason = f"Failed to queue parked KV: {exc}"
+            finally:
+                record.held = None
         # Failure notification takes the status lock and may contact peers.
         self.conclude_failure(bootstrap_room=room, failure_reason=reason)
 
@@ -2818,8 +2824,6 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
-    defer_prefix = False
-
     def __init__(
         self,
         mgr: CommonKVManager,
@@ -3032,20 +3036,11 @@ class CommonKVSender(BaseKVSender):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
 
-        parked = self.defer_prefix
-        if parked:
-            self.defer_prefix = False
-            if self.kv_mgr.is_dummy_cp_rank:
-                return
-            # Hold logical pages. CP ownership depends on the suffix length.
-            self.kv_mgr.send_record(self.bootstrap_room).parked_sender = self
-            index_slice, is_last_chunk = slice(0, len(kv_indices)), True
-        else:
-            kv_indices, index_slice, is_last_chunk, should_skip = (
-                self._prepare_send_indices(kv_indices, state_indices)
-            )
-            if should_skip:
-                return
+        kv_indices, index_slice, is_last_chunk, should_skip = (
+            self._prepare_send_indices(kv_indices, state_indices)
+        )
+        if should_skip:
+            return
 
         state_indices = self.kv_mgr.prepare_send_state_indices(state_indices)
         if self._transfer_start_time is None and (
@@ -3073,8 +3068,7 @@ class CommonKVSender(BaseKVSender):
             indices_event=indices_event,
             trace_ctx=self.trace_ctx.copy_for_thread(),
         )
-        if not parked:
-            self._record_transfer_indices(kv_indices, state_indices)
+        self._record_transfer_indices(kv_indices, state_indices)
 
     def poll(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status)
