@@ -118,6 +118,18 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     if draft_kv_cache_dtype == "auto":
         draft_kv_cache_dtype = None
     kv_cache_dtype = cfg.kv_cache_dtype
+    if profile is not None and kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
+        hint = "Use --kv-cache-dtype=auto."
+        if (
+            fp4_kv_supported
+            and not fp4_kv_unsupported_features
+            and draft_kv_cache_dtype in (None, "fp4_e4m3_block16")
+        ):
+            hint = "Use --kv-cache-dtype=fp4_e4m3_block16 for FP4 KV cache."
+        raise ValueError(
+            f"--kv-cache-dtype={kv_cache_dtype} is not supported by the "
+            f"compressed QSA backend (Qwen4-Exp). {hint}"
+        )
     if (
         kv_cache_dtype == "auto"
         and fp4_kv_supported

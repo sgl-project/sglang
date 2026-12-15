@@ -3868,6 +3868,22 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertIsNone(kv_dtype(None))
         self.assertIsNone(kv_dtype(blackwell=False))
         self.assertIsNone(kv_dtype(kv_cache_dtype="bfloat16"))
+
+        for dtype in ("nvfp4", "fp4_mx_block16"):
+            with self.subTest(kv_cache_dtype=dtype):
+                with self.assertRaisesRegex(
+                    ValueError, rf"--kv-cache-dtype={dtype}.*fp4_e4m3_block16"
+                ):
+                    kv_dtype(kv_cache_dtype=dtype)
+                with self.assertRaisesRegex(
+                    ValueError, r"--kv-cache-dtype=auto"
+                ) as exc:
+                    kv_dtype(kv_cache_dtype=dtype, blackwell=False)
+                self.assertNotIn("fp4_e4m3_block16", str(exc.exception))
+                with self.assertRaisesRegex(ValueError, r"--kv-cache-dtype=auto"):
+                    kv_dtype(kv_cache_dtype=dtype, enable_hierarchical_cache=True)
+                self.assertIsNone(kv_dtype(kv_cache_dtype=dtype, profile=None))
+        self.assertIsNone(kv_dtype(kv_cache_dtype="fp4_e4m3_block16"))
         self.assertEqual(kv_dtype(speculative_algorithm="NEXTN"), "fp4_e4m3_block16")
         self.assertEqual(
             kv_dtype(speculative_draft_kv_cache_dtype="auto"), "fp4_e4m3_block16"
