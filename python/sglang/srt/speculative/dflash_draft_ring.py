@@ -295,20 +295,25 @@ class DFlashDraftKVRing:
     ) -> torch.Tensor:
         """Ring locs of a draft block: ``block_size`` positions per request, in
         one launch (bitwise equal to ``locs`` on the repeated indices)."""
-        if self.paged:
-            positions = (
-                positions.reshape(-1, block_size)
-                - self.min_pos[req_pool_indices].to(positions.dtype)[:, None]
-            ).reshape(-1)
-        locs = dflash_ring_block_locs(
+        return dflash_ring_block_locs(
             req_pool_indices,
             positions,
             block_size=block_size,
             rows_per_req=self.rows_per_req,
             dcp_size=self.dcp_size,
+            min_pos=self.min_pos if self.paged else None,
+            # The kernel's sink is one row.
+            sink_add=self.sink_rows - 1,
         )
-        # The kernel's sink is one row.
-        return locs + (self.sink_rows - 1) if self.paged else locs
+
+    def prepare_block_kwargs(self, ring_locs_out: torch.Tensor) -> dict:
+        return dict(
+            ring_locs_out=ring_locs_out,
+            ring_rows_per_req=self.rows_per_req,
+            ring_dcp_size=self.dcp_size,
+            ring_min_pos=self.min_pos if self.paged else None,
+            ring_sink_add=self.sink_rows - 1,
+        )
 
     def warm_block_locs(self, max_bs: int, block_size: int) -> None:
         device = self.min_pos.device
