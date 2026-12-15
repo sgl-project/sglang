@@ -1109,20 +1109,19 @@ class TestXPUGraphMetadata(CustomTestCase):
     def test_full_xpu_graph_backend_retains_capture_inputs_and_cleans_up(self):
         from contextlib import nullcontext
 
-        backend = FullXPUGraphBackend.__new__(FullXPUGraphBackend)
-        backend._graphs = {}
-        backend._outputs = {}
-        backend._capture_inputs = {}
-        backend._output_buffer = None
-        backend._pool = None
-        backend._reuse_output_buffer = False
-        backend._cuda_graph_runner = SimpleNamespace(enable_profile_cuda_graph=False)
-        backend._device_module = SimpleNamespace(
-            synchronize=lambda: None,
-            graph=lambda **kw: nullcontext(),
+        runner = SimpleNamespace(
+            enable_profile_cuda_graph=False,
+            device_module=SimpleNamespace(
+                synchronize=lambda: None,
+                graph=lambda **kw: nullcontext(),
+            ),
         )
-        backend._tp_group = SimpleNamespace(barrier=lambda: None)
-        backend._capture_stream = None
+        tp_group = SimpleNamespace(barrier=lambda: None)
+        with patch(
+            "sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend.get_parallel",
+            return_value=SimpleNamespace(tp_group=tp_group),
+        ):
+            backend = FullXPUGraphBackend(runner)
 
         reset_called = []
         mock_graph = SimpleNamespace(reset=lambda: reset_called.append(True))
