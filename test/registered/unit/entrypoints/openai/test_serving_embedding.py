@@ -363,13 +363,25 @@ class ServingEmbeddingTestCase(unittest.TestCase):
         self.tokenizer_manager.model_path = "/data/models/bge-m3"
         self.tokenizer_manager.served_model_name = "bge-m3"
 
-        for model in ("bge-m3", "bge-m3:my-adapter"):
+        for model in ("bge-m3", "embedding-alias", "bge-m3:my-adapter", "default"):
             with self.subTest(model=model):
                 request = EmbeddingRequest(model=model, input="hello")
                 response = asyncio.run(
                     self.serving_embedding.handle_request(request, self.request)
                 )
                 self.assertEqual(response.model, model)
+
+    def test_response_uses_served_model_name_when_model_omitted(self):
+        """Omitting model returns the name listed by /v1/models instead of "default"."""
+        self.tokenizer_manager.model_path = "/data/models/bge-m3"
+        self.tokenizer_manager.served_model_name = "bge-m3"
+
+        response = asyncio.run(
+            self.serving_embedding.handle_request(
+                EmbeddingRequest(input="hello"), self.request
+            )
+        )
+        self.assertEqual(response.model, "bge-m3")
 
     def test_rejects_unknown_embedding_encoding_format(self):
         invalid_request = EmbeddingRequest(

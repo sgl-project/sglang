@@ -299,7 +299,11 @@ class OpenAIServingEmbedding(OpenAIServingBase):
 
         return EmbeddingResponse(
             data=embedding_objects,
-            model=request.model,
+            model=(
+                request.model
+                if "model" in request.model_fields_set
+                else self.tokenizer_manager.served_model_name
+            ),
             usage=UsageInfo(
                 prompt_tokens=prompt_tokens,
                 total_tokens=prompt_tokens,
