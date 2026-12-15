@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -7,9 +8,7 @@ from sglang.kernels.ops.gemm import low_latency_mxfp8_supported
 from sglang.kernels.ops.layernorm.norm import rmsnorm
 from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
 from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
-from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
-    commit_kv_proj_fused,
-)
+from sglang.kernels.ops.speculative.dspark import dspark_draft_model
 from sglang.srt.layers.quantization.fp8_utils import (
     Mxfp8DenseGemmBackend,
     dispatch_block_fp8_mxfp8_linear,
@@ -21,11 +20,35 @@ register_cuda_ci(est_time=15, stage="base-b", runner_config="4-gpu-b200")
 
 
 class TestDsparkCommitKvMxfp8(CustomTestCase):
-    @torch.inference_mode()
     def test_prequantized_projection_matches_standard_cutedsl(self):
+        from flashinfer import mm_mxfp8
+
+        major, minor = torch.cuda.get_device_capability()
+        if not mm_mxfp8.is_backend_supported("cutedsl_low_latency", 10 * major + minor):
+            self.skipTest("FlashInfer low-latency MXFP8 is unavailable on this GPU")
+
+        def flashinfer_linear(x, weight, weight_scale):
+            return mm_mxfp8(
+                x.data,
+                weight.t(),
+                x.scales.reshape(-1),
+                weight_scale.reshape(-1),
+                backend="cutedsl_low_latency",
+            )
+
+        # Exercise the same layout contract in the Base CI venv without Mega.
+        with patch.object(
+            dspark_draft_model, "low_latency_mxfp8_linear", flashinfer_linear
+        ):
+            self._check_projection_parity()
+
+    def test_plugin_prequantized_projection_matches_standard_cutedsl(self):
         if not low_latency_mxfp8_supported():
             self.skipTest("The low-latency MXFP8 plugin is unavailable")
+        self._check_projection_parity()
 
+    @torch.inference_mode()
+    def _check_projection_parity(self):
         from flashinfer import block_scale_interleave
 
         hidden_size, kv_size = 5120, 512
@@ -70,12 +93,12 @@ class TestDsparkCommitKvMxfp8(CustomTestCase):
         eps = 1e-6
         rmsnorm(x, norm_weight, normalized, eps)
         _, q, scales = rmsnorm_mxfp8(x, norm_weight, eps, return_bf16=False)
-        actual = commit_kv_proj_fused(
+        actual = dspark_draft_model.commit_kv_proj_fused(
             main_x=Mxfp8SwizzledInput(q, scales),
             wkv_linears=wkv_linears,
             use_low_latency=True,
         )
-        expected = commit_kv_proj_fused(
+        expected = dspark_draft_model.commit_kv_proj_fused(
             main_x=normalized, wkv_linears=wkv_linears, use_low_latency=False
         )
         # Per-stage calls also catch a scale layout error shared by the stacked paths.
