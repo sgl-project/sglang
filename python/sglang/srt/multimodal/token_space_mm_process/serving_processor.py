@@ -150,6 +150,11 @@ class TokenSpaceSGLangProcessor:
         self._image_device = self._serving_image_processor_device()
         self._processor_fingerprint = None
 
+    def normalize_chat_messages(self, messages, template_kwargs):
+        return self._serving_spec.normalize_chat_messages(
+            self._core._processor, messages, template_kwargs
+        )
+
     def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
         """Send pixel values in the model dtype where the serving spec opts in."""
         if self._serving_spec.pixel_values_in_model_dtype:
