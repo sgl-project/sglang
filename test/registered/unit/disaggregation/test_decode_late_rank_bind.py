@@ -17,6 +17,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     PrefillServerInfo,
+    _tcp_endpoints,
 )
 from sglang.srt.disaggregation.common.header import (
     MsgType,
@@ -1329,6 +1330,7 @@ class TestDecodeRank(CustomTestCase):
         kv_manager = SimpleNamespace(
             prefill_info_table=table,
             connection_pool=pool,
+            retired_endpoints={},
             connection_lock=threading.Lock(),
             can_rebind_with=lambda info: info.transport_ver == 2,
             try_ensure_parallel_info=lambda addr: (
@@ -1345,6 +1347,7 @@ class TestDecodeRank(CustomTestCase):
         self.assertNotIn("prefill:8998", read_at_construction[0])
         self.assertIn("other:8998", table)
         self.assertEqual(list(pool), ["other:8998_0_0_0"])
+        self.assertEqual(list(kv_manager.retired_endpoints), ["prefill:8998_0_0_0"])
         self.assertTrue(entry.kv_receiver.rebind)
         self.assertTrue(entry.awaiting_prefill_dp_rank)
         queue._init_receiver.assert_not_called()
@@ -1357,50 +1360,91 @@ class TestDecodeRank(CustomTestCase):
         self.assertIs(table["prefill:8998"], fresh)
         queue._init_receiver.assert_called_once_with(entry, 2)
 
-    def test_rebind_after_forget_prefill_fetches_the_new_endpoint(self):
-        # The prefill restarted on a new rank port. Before forget_prefill the
-        # receiver reuses the cached endpoint; after it, init() asks the
-        # bootstrap server again, registers, and sends to the new port.
-        old = [{"rank_ip": "10.0.0.1", "rank_port": 17000}]
+    def forgotten_prefill_kv_mgr(self, old_port):
         kv_mgr = SimpleNamespace(
             prefill_info_table={"prefill:8998": SimpleNamespace()},
-            connection_pool={"prefill:8998_0_0_0": old},
+            connection_pool={
+                "prefill:8998_0_0_0": [{"rank_ip": "10.0.0.1", "rank_port": old_port}]
+            },
+            retired_endpoints={},
             connection_lock=threading.Lock(),
             is_mla_backend=False,
         )
+        kv_mgr.retire_endpoints = lambda key, infos: CommonKVManager.retire_endpoints(
+            kv_mgr, key, infos
+        )
+        return kv_mgr
 
-        def setup():
-            receiver = SimpleNamespace(
-                kv_mgr=kv_mgr,
-                bootstrap_addr="prefill:8998",
-                bootstrap_room=1,
-                prefill_dp_rank=0,
-                target_tp_rank=0,
-                target_tp_ranks=[0],
-                target_cp_ranks=[0],
-                target_pp_ranks=[0],
-                _connection_pool_entries={},
-                _get_bootstrap_info_from_server=Mock(
-                    side_effect=lambda *a: {"rank_ip": "10.0.0.1", "rank_port": 18000}
-                ),
-                _register_kv_args=Mock(return_value=True),
-            )
-            CommonKVReceiver._setup_bootstrap_infos(receiver)
-            return receiver
+    @staticmethod
+    def setup_receiver(kv_mgr, new_port):
+        receiver = SimpleNamespace(
+            kv_mgr=kv_mgr,
+            bootstrap_addr="prefill:8998",
+            bootstrap_room=1,
+            prefill_dp_rank=0,
+            target_tp_rank=0,
+            target_tp_ranks=[0],
+            target_cp_ranks=[0],
+            target_pp_ranks=[0],
+            _connection_pool_entries={},
+            _get_bootstrap_info_from_server=Mock(
+                side_effect=lambda *a: {"rank_ip": "10.0.0.1", "rank_port": new_port}
+            ),
+            _register_kv_args=Mock(return_value=True),
+        )
+        CommonKVReceiver._setup_bootstrap_infos(receiver)
+        return receiver
 
-        stale = setup()
+    def test_rebind_after_forget_prefill_fetches_the_new_endpoint(self):
+        # The prefill restarted on a new rank port. Before forget_prefill the
+        # receiver reuses the cached endpoint; after it, init() asks the
+        # bootstrap server again, registers, sends to the new port, and closes
+        # the socket of the port it replaced.
+        kv_mgr = self.forgotten_prefill_kv_mgr(old_port=17000)
+        stale = self.setup_receiver(kv_mgr, new_port=18000)
         self.assertEqual(stale.bootstrap_infos[0]["rank_port"], 17000)
         stale._get_bootstrap_info_from_server.assert_not_called()
 
         CommonKVManager.forget_prefill(kv_mgr, "prefill:8998")
         self.assertEqual(kv_mgr.prefill_info_table, {})
         self.assertEqual(kv_mgr.connection_pool, {})
-        fresh = setup()
+        with patch.object(CommonKVReceiver, "disconnect_endpoint") as disconnect:
+            fresh = self.setup_receiver(kv_mgr, new_port=18000)
         self.assertEqual(fresh.bootstrap_infos[0]["rank_port"], 18000)
         fresh._register_kv_args.assert_called_once()
         self.assertEqual(
             kv_mgr.connection_pool["prefill:8998_0_0_0"][0]["rank_port"], 18000
         )
+        disconnect.assert_called_once_with(
+            *_tcp_endpoints([{"rank_ip": "10.0.0.1", "rank_port": 17000}])
+        )
+        self.assertEqual(kv_mgr.retired_endpoints, {})
+
+    def test_refill_on_the_same_port_keeps_its_socket(self):
+        # The prefill kept its rank port: receivers old and new share the
+        # socket, so the refill closes nothing.
+        kv_mgr = self.forgotten_prefill_kv_mgr(old_port=17000)
+        CommonKVManager.forget_prefill(kv_mgr, "prefill:8998")
+        with patch.object(CommonKVReceiver, "disconnect_endpoint") as disconnect:
+            self.setup_receiver(kv_mgr, new_port=17000)
+        disconnect.assert_not_called()
+        self.assertEqual(kv_mgr.retired_endpoints, {})
+
+    def test_node_failure_closes_retired_endpoints(self):
+        # The prefill fails before any refill: its retired sockets close with
+        # the live ones; another prefill's retired endpoints stay.
+        kv_mgr = self.forgotten_prefill_kv_mgr(old_port=17000)
+        CommonKVManager.forget_prefill(kv_mgr, "prefill:8998")
+        kv_mgr.retired_endpoints["other:8998_0_0_0"] = {"tcp://10.0.0.2:17000"}
+        kv_mgr.heartbeat_failures = {}
+        kv_mgr.addr_to_rooms_tracker = {}
+        kv_mgr.request_status = {}
+        with patch.object(CommonKVReceiver, "disconnect_endpoint") as disconnect:
+            CommonKVManager._handle_node_failure(kv_mgr, "prefill:8998")
+        disconnect.assert_called_once_with(
+            *_tcp_endpoints([{"rank_ip": "10.0.0.1", "rank_port": 17000}])
+        )
+        self.assertEqual(list(kv_mgr.retired_endpoints), ["other:8998_0_0_0"])
 
     def test_request_that_arrives_normally_is_not_marked(self):
         queue = self.queue_with(rank=7)
