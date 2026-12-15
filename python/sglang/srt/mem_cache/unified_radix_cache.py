@@ -1974,6 +1974,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
         insert_params.key = radix_key
         insert_params.value = values
+        if insert_params.mamba_reuse_value is not None:
+            # Use the normal duplicate-insert path. Cleanup owns only the original
+            # params, so it never frees the tree's slot.
+            insert_params = replace(
+                insert_params, mamba_value=insert_params.mamba_reuse_value
+            )
         reuse_existing_mamba = False
         if self._mamba_host_only_checkpoint():
             mamba = self.components.get(ComponentType.MAMBA)
@@ -2134,7 +2140,6 @@ class UnifiedRadixCache(BasePrefixCache):
             mamba_host_value=None,
             mamba_host_src=None,
             allow_missing_mamba=True,
-            refresh_existing_mamba=False,
         )
         return req.bidir_prefix_len, state_params
 
@@ -2163,7 +2168,6 @@ class UnifiedRadixCache(BasePrefixCache):
                     mamba_host_value=None,
                     mamba_host_src=None,
                     allow_missing_mamba=True,
-                    refresh_existing_mamba=False,
                     prev_prefix_len=page_aligned_len,
                     inserted_len=page_aligned_len,
                 )

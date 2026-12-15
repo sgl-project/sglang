@@ -921,8 +921,8 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
     if not mamba.enable_mamba_extra_buffer:
         return
     if (
-        not mamba.enable_mamba_decode_tracking
-        or not batch.token_to_kv_pool_allocator.state.tracks_decode_state
+        not batch.token_to_kv_pool_allocator.state.tracks_decode_state
+        or not mamba.enable_mamba_decode_tracking
     ):
         batch.mamba_track_indices = batch.mamba_track_mask = None
         return

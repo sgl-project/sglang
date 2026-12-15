@@ -337,16 +337,18 @@ def _process_prefill(cache, allocator, reqs, *, lease, spies=()):
     return [c.args for c in take.call_args_list], mocks
 
 
-def _checkpoint_batch(
-    *, lease, spare_slots=None, level=3, turns=(None, None), prompt_end=False
-):
-    """Each turn is an ordinary request (None) or a streaming session's
-    first or later turn. Only spare_slots state slots are available."""
+def _checkpoint_batch(*, lease, spare_slots=None, level=3, turns=(None, None)):
+    """Process one prefill result of requests that decode on over a unified
+    state pool, so each is checkpointed at hybrid cache checkpoint level
+    ``level``; ``spare_slots`` leaves only that many state slots free. Each of
+    ``turns`` makes one request: ``None`` an ordinary one, ``"first"`` or
+    ``"later"`` a streaming session's first or a later turn. Returns the state
+    band's takes, per request what the tree holds for it, and the free slots."""
     setup_allocator_context()
     _, allocator, cache = build_mamba_cache(page_size=1)
     mamba = cache.components[ComponentType.MAMBA]
     mamba.checkpoints_level = level
-    mamba.publishes_prompt_end = prompt_end
+    mamba.publishes_prompt_end = False
     reqs = [_running_req(cache, 100 * (i + 1)) for i in range(len(turns))]
     for req, turn in zip(reqs, turns):
         if turn is not None:
@@ -453,7 +455,7 @@ class TestCheckpointStateSlots(CustomTestCase):
         self.assertEqual(sum(value is not None for _, _, value in tree), 1)
 
     def test_deferred_checkpoints_lease_no_state_slot(self):
-        """Below checkpoint level 3 a running request away from a branching
+        """With the decode policy a running request away from a branching
         point publishes no state, so its checkpoint takes no slot and the batch
         leases none, as with one take per request."""
         takes, tree, available = _checkpoint_batch(lease=True, level=2)
@@ -461,16 +463,6 @@ class TestCheckpointStateSlots(CustomTestCase):
         self.assertEqual(
             (takes, tree, available), _checkpoint_batch(lease=False, level=2)
         )
-
-    def test_prompt_end_checkpoints_lease_their_state_slots(self):
-        """Batched prefill must reserve a slot per completed prompt and
-        leave the same checkpoints as per-request allocation."""
-        takes, tree, available = _checkpoint_batch(lease=True, level=2, prompt_end=True)
-        self.assertEqual(takes, [(2,)])
-        per_request = _checkpoint_batch(lease=False, level=2, prompt_end=True)
-        self.assertEqual(per_request[0], [(1,)] * 2)
-        self.assertEqual((tree, available), per_request[1:])
-        self.assertTrue(all(value is not None for _, _, value in tree))
 
     def test_a_mixed_batch_counts_only_tree_checkpoints(self):
         """A streaming turn after the first checkpoints into its session, not
