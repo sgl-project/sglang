@@ -263,6 +263,7 @@ class TestMooncakePrefetch(CustomTestCase):
         linker.load_mode = "prefetch"
         linker.staging = None
         linker.num_layers = 2
+        linker.page_size = 2
         linker.layer_done_counter = LayerWiseLoadCounter(2)
         linker.gc_frozen = True
         linker.pending_loads, linker.broadcast_loads = {}, {}
@@ -929,6 +930,168 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         cache.evict(EvictParams(num_tokens=12))
         assert allocator.available_size() == 32
         cache.sanity_check()
+
+    def test_prefetch_marks_restored_prefix_stored_and_skips_reoffload(self):
+        cache, backend, req, allocator = self._fixture()
+        offloaded = []
+        backend.offload = lambda transfers, session_id=None: (
+            offloaded.append(transfers) or True
+        )
+
+        self._enqueue(cache, req)
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+
+        match = self._match(cache, req)
+        assert match.device_prefix_len == 6
+        assert cache.tree_core.is_external_cache_stored(match.last_device_node)
+        assert offloaded == []
+
+        prefix = cache.path_device_indices(match.last_device_node)
+        new_slots = allocator.alloc(2)
+        extended = array("q", range(1, 9))
+        cache.insert(
+            InsertParams(
+                key=RadixKey(extended),
+                value=torch.cat([prefix, new_slots]),
+                prev_prefix_len=6,
+                inserted_len=6,
+            )
+        )
+        assert len(offloaded) == 1
+        (kv_offload,) = offloaded[0]
+        assert len(kv_offload.keys) == 1
+        self._assert_balanced(cache, allocator)
+
+    def test_select_prefetch_path_receives_empty_list_on_lookup_error_and_reduces(self):
+        cache, backend, req, allocator = self._fixture(async_lookup=True)
+        seen_results = []
+        reduce_calls = []
+
+        def select_path(result, num_pages, prefetch_size, reduce):
+            seen_results.append(result)
+            mask = torch.zeros(num_pages + 1, dtype=torch.int)
+            if isinstance(result, tuple):
+                for page in result[0]:
+                    mask[page] = 1
+            reduce(mask, torch.distributed.ReduceOp.MIN)
+            reduce_calls.append(mask.tolist())
+            return int(mask.sum().item()), backend.prefetch
+
+        backend.select_prefetch_path = select_path
+
+        self._enqueue(cache, req, complete_lookup=False)
+        backend.lookup_futures[-1].set_exception(RuntimeError("lookup boom"))
+        with self.assertLogs(
+            "sglang.srt.mem_cache.unified_cache.unified_cache_linker",
+            level="WARNING",
+        ):
+            cache.linker.check_prefetch_events()
+
+        assert seen_results == [[]]
+        assert len(reduce_calls) == 1
+        assert all(v == 0 for v in reduce_calls[0])
+        assert not backend.prefetch.called
+        assert not cache.linker.prefetches
+        self._assert_balanced(cache, allocator)
+
+    def test_publish_inserted_kv_locks_until_sync_and_cleans_up_on_error_or_reset(self):
+        """publish_inserted_kv must hold a tree lock until the packed all-reduce
+        drains completion, and release the lock on error or reset."""
+        cache, backend, _, allocator = self._fixture(async_lookup=True)
+        backend.offload = lambda transfers, session_id=None: False
+        backend.publishes_inserted_kv = True
+        pub_futures: list[Future] = []
+        fail_next = {"value": False}
+
+        def publish_fn(transfers):
+            if fail_next["value"]:
+                raise RuntimeError("publish boom")
+            fut: Future = Future()
+            pub_futures.append(fut)
+            return fut
+
+        backend.publish_inserted_kv = publish_fn
+
+        slots = allocator.alloc(4)
+        res = cache.insert(
+            InsertParams(key=RadixKey(array("q", range(1, 5))), value=slots)
+        )
+        assert len(pub_futures) == 1
+        assert len(cache.linker.pending_publications) == 1
+        # Node stays locked while publication is in flight.
+        assert cache.evictable_size() == 0
+
+        cache.linker.check_prefetch_events()
+        assert len(cache.linker.pending_publications) == 1
+
+        pub_futures[0].set_result(None)
+        cache.linker.check_prefetch_events()
+        assert len(cache.linker.pending_publications) == 0
+        assert cache.evictable_size() == 4
+
+        # Exception during publish must not leak lock ref.
+        fail_next["value"] = True
+        with self.assertRaisesRegex(RuntimeError, "publish boom"):
+            cache.linker.publish_inserted_kv(res.last_device_node)
+        assert len(cache.linker.pending_publications) == 0
+        assert cache.evictable_size() == 4
+
+        # Reset must release locks for still-pending publications.
+        fail_next["value"] = False
+        cache.linker.publish_inserted_kv(res.last_device_node)
+        assert len(cache.linker.pending_publications) == 1
+        cache.linker.reset()
+        assert len(cache.linker.pending_publications) == 0
+        assert cache.evictable_size() == 4
+        self._assert_balanced(cache, allocator)
+
+    def test_unsupported_load_mode_rejected_by_wrapper(self):
+        cache, backend, _, _ = self._fixture()
+        backend.supported_load_modes = ("prefetch",)
+        backend.load_mode = "layer_wise"
+        with self.assertRaisesRegex(ValueError, "does not support load_mode"):
+            UnifiedCacheLinkerWrapper(cache, backend)
+
+    def test_peer_hint_forwarded_only_when_supported_and_header_bounded(self):
+        from sglang.srt.entrypoints.openai.serving_chat import (
+            _inject_supernode_peer_hint,
+        )
+
+        # Header injection honors <= 256 byte cap and ignores oversized headers.
+        params_ok: dict = {}
+        _inject_supernode_peer_hint(
+            SimpleNamespace(headers={"x-sgl-supernode-peer": "http://peer:8000"}),
+            params_ok,
+        )
+        assert params_ok["custom_params"]["supernode_peer"] == "http://peer:8000"
+        params_too_long: dict = {}
+        _inject_supernode_peer_hint(
+            SimpleNamespace(headers={"x-sgl-supernode-peer": "x" * 257}),
+            params_too_long,
+        )
+        assert "custom_params" not in params_too_long
+
+        for supported, expected_hint in ((False, None), (True, "http://peer:8000")):
+            with self.subTest(supported=supported):
+                cache, backend, req, allocator = self._fixture(async_lookup=True)
+                backend.supports_peer_hint = supported
+                req.sampling_params = SimpleNamespace(
+                    custom_params={"supernode_peer": "http://peer:8000"}
+                )
+                seen_hints = []
+                orig_submit = backend.submit_lookup
+
+                def record_submit(rid, transfers, peer_hint=None):
+                    seen_hints.append(peer_hint)
+                    return orig_submit(rid, transfers)
+
+                backend.submit_lookup = record_submit
+                self._enqueue(cache, req, complete_lookup=False)
+                assert seen_hints == [expected_hint]
+                backend.lookup_futures[-1].set_result([])
+                cache.linker.reset()
+                self._assert_balanced(cache, allocator)
 
     def test_miss_refusal_or_no_capacity_can_retry_but_active_read_is_deduplicated(
         self,
