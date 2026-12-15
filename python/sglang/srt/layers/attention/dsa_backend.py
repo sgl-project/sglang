@@ -2297,10 +2297,6 @@ class DeepseekSparseAttnBackend(
             and not _is_hip
             and self.physical_page_size > 1
             and self.hisparse_coordinator is None
-            and (
-                not self.speculative_num_draft_tokens
-                or envs.SGLANG_OPT_DSA_SPEC_DROP_WIDE_PAGE_TABLE.get()
-            )
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
             and self.use_fused_topk
