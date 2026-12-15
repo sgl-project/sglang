@@ -254,10 +254,6 @@ class MambaAttnBackendBase(AttentionBackend):
             None if units is None else units[:num_requests],
         )
 
-    def graph_checkpoint_slots(self, num_requests: int) -> torch.Tensor:
-        # The static track buffer each replay refreshes with its batch's checkpoint ids.
-        return self.mamba_track_indices_buf[:num_requests]
-
     def state_layer(self, layer_id: int) -> KVLayer:
         """The layer's recurrent-state route, once a layer-wise host load-back
         has brought the layer in."""
@@ -2102,9 +2098,6 @@ class HybridLinearAttnBackend(AttentionBackend):
         self, num_requests: int, track_ids: Optional[torch.Tensor]
     ) -> ForwardStateSlots:
         return self.linear_attn_backend.forward_state_slots(num_requests, track_ids)
-
-    def graph_checkpoint_slots(self, num_requests: int) -> torch.Tensor:
-        return self.linear_attn_backend.graph_checkpoint_slots(num_requests)
 
     def update_mamba_state_after_mtp_verify(
         self,

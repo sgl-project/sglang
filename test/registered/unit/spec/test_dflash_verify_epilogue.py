@@ -16,8 +16,8 @@ _BLOCK = 3
 _BUCKET = 4
 _ACCEPT_LENS = (3, 2, 3, 1)
 _WORKING = (5, 6, -1, -1)
-_TRACK = (7, 8, 9, 9)
 _UNITS = (11, 12, -1, -1)
+_CHECKPOINT_IDS = torch.arange(8)
 
 
 class _Backend:
@@ -25,13 +25,10 @@ class _Backend:
         self.calls = []
 
     def forward_state_slots(self, bs, track_ids):
-        assert track_ids is None
+        track = None if track_ids is None else track_ids[:bs] + 7
         return ForwardStateSlots(
-            torch.tensor(_WORKING[:bs]), None, torch.tensor(_UNITS[:bs])
+            torch.tensor(_WORKING[:bs]), track, torch.tensor(_UNITS[:bs])
         )
-
-    def graph_checkpoint_slots(self, bs):
-        return torch.tensor(_TRACK[:bs])
 
     def update_mamba_state_after_mtp_verify(self, **kwargs):
         steps = kwargs["mamba_steps_to_track"]
@@ -57,7 +54,7 @@ def _runner():
     return SimpleNamespace(
         model_runner=SimpleNamespace(is_draft_worker=False),
         ragged_verify_mode=False,
-        _verify_checkpoint_ids=torch.zeros(8),
+        _verify_checkpoint_ids=_CHECKPOINT_IDS,
     )
 
 
@@ -99,8 +96,9 @@ class TestDFlashVerifyEpilogue(CustomTestCase):
         self.epilogue.folds_checkpoint = checkpoints
 
     def _commit(self):
-        self.epilogue._record(self.out, _verify_batch(), checkpoints=True)
+        self.epilogue._record(self.out, _verify_batch(), checkpoint_ids=_CHECKPOINT_IDS)
         slots, rows, steps = self.backend.calls[-1]
+        self.assertEqual(slots.track.tolist(), [7, 8, 9, 10])
         return (
             slots.working.tolist(),
             slots.request_units.tolist(),
@@ -150,7 +148,7 @@ class TestDFlashVerifyEpilogue(CustomTestCase):
     def test_read_accept_survives_next_replay(self):
         self._captured()
         self.epilogue.begin_step(armed=True, track_interval=None)
-        self.epilogue._record(self.out, _verify_batch(), checkpoints=True)
+        self.epilogue._record(self.out, _verify_batch(), checkpoint_ids=_CHECKPOINT_IDS)
         dsts = (
             torch.empty(2, dtype=torch.int32),
             torch.empty(2, dtype=torch.int32),

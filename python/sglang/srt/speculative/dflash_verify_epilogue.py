@@ -70,16 +70,19 @@ class DFlashVerifyEpilogue:
         if not capturing:
             self.gate.zero_()
             self._step_state = None
-        # Replay refreshes the backend's checkpoint buffer exactly when this is set.
-        checkpoints = runner._verify_checkpoint_ids is not None
-        self._record(out, forward_batch, checkpoints=checkpoints)
+        checkpoint_ids = runner._verify_checkpoint_ids
+        self._record(out, forward_batch, checkpoint_ids=checkpoint_ids)
         if capturing:
             self.captured_bs.add(forward_batch.batch_size)
             self.folds_commit = self._commit_backend is not None
-            self.folds_checkpoint = self.folds_commit and checkpoints
+            self.folds_checkpoint = self.folds_commit and checkpoint_ids is not None
 
     def _record(
-        self, out: LogitsProcessorOutput, forward_batch, *, checkpoints: bool
+        self,
+        out: LogitsProcessorOutput,
+        forward_batch,
+        *,
+        checkpoint_ids: Optional[torch.Tensor],
     ) -> None:
         bs = forward_batch.batch_size
         logits = out.next_token_logits
@@ -100,13 +103,19 @@ class DFlashVerifyEpilogue:
             new_seq_lens_out=self.new_seq_lens[:bs],
         )
         if self._commit_backend is not None:
-            self._commit(forward_batch, prefix_lens, checkpoints=checkpoints)
+            self._commit(forward_batch, prefix_lens, checkpoint_ids=checkpoint_ids)
 
-    def _commit(self, forward_batch, prefix_lens, *, checkpoints: bool) -> None:
+    def _commit(
+        self, forward_batch, prefix_lens, *, checkpoint_ids: Optional[torch.Tensor]
+    ) -> None:
         bs = forward_batch.batch_size
         backend = self._commit_backend
-        slots = backend.forward_state_slots(bs, None)
-        track = backend.graph_checkpoint_slots(bs) if checkpoints else None
+        # The runner stages these ids before every replay; the backend resolves
+        # the checkpoint slots exactly as for the eager commit.
+        slots = backend.forward_state_slots(
+            bs, None if checkpoint_ids is None else checkpoint_ids[:bs]
+        )
+        track = slots.track
         last_steps = self.last_steps[:bs]
         track_steps = self.track_steps[:bs]
         _prepare_dflash_mamba_commit(
