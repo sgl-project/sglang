@@ -6,7 +6,7 @@ use std::path::Path;
 use dynamo_multimodal::engine_fields::FieldNames;
 use dynamo_multimodal::models::qwen_vl::Resampler;
 use dynamo_multimodal::registry::{MediaSettings, ModalitySettings, ProcessorSpec};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{SourceFrames, VideoPolicy, mm_error};
 use crate::ProcessorError;
@@ -100,9 +100,12 @@ pub fn spec_from_model_dir(
         | MmDirFamily::KimiK3
         | MmDirFamily::Llama4 => json!({}),
     };
+    let Value::Object(patch) = patch else {
+        unreachable!("every family's patch is a JSON object");
+    };
     // A video spec the family refuses turns video off; images still serve.
     let mut image = patch.clone();
-    image["video"] = Value::Null;
+    image.insert("video".into(), Value::Null);
     let settings = |spec_patch| ModalitySettings {
         spec_patch,
         ..ModalitySettings::default()
@@ -152,25 +155,21 @@ pub fn spec_from_model_dir(
     Ok((spec, video))
 }
 
-/// `spec` as SGLang's loader decodes: the EXIF orientation applied before `convert("RGB")`,
-/// through the spec's `exif_transpose` where it has one.
-pub(super) fn exif_transposed(spec: ProcessorSpec) -> Result<ProcessorSpec, ProcessorError> {
-    let internal = |error: serde_json::Error| ProcessorError::Internal(error.to_string());
-    let mut value = serde_json::to_value(&spec).map_err(internal)?;
-    let Some(flag) = value.get_mut("exif_transpose") else {
-        return Ok(spec);
-    };
-    *flag = Value::Bool(true);
-    serde_json::from_value(value).map_err(internal)
-}
-
-/// Whether SGLang applies the EXIF orientation where the family decodes without it
-/// and its spec has no `exif_transpose`.
-pub(super) fn host_exif(spec: &ProcessorSpec) -> bool {
-    matches!(
-        spec,
-        ProcessorSpec::MuseSpark(_) | ProcessorSpec::MuseSparkOmni(_)
-    )
+/// SGLang's fixed knobs for `spec`'s family, as a merge patch on the spec;
+/// every other knob keeps the spec's value.
+pub(super) fn sglang_knobs(spec: &ProcessorSpec) -> Map<String, Value> {
+    match spec {
+        // `apply_exif_orientation`; Kimi-K3, Inkling and Inkling 2 decode the stored pixels.
+        ProcessorSpec::QwenVl(_)
+        | ProcessorSpec::DeepseekV41(_)
+        | ProcessorSpec::KimiK25(_)
+        | ProcessorSpec::NemotronVl(_)
+        | ProcessorSpec::MuseSpark(_)
+        | ProcessorSpec::MuseSparkOmni(_) => {
+            Map::from_iter([("exif_transpose".into(), true.into())])
+        }
+        _ => Map::new(),
+    }
 }
 
 /// How SGLang's items take one family's tensors.
