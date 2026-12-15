@@ -266,6 +266,12 @@ class LiveScaleCoordinator:
             if self.preparation is not None and not state.pending_recover_ranks:
                 return -1
             return -2
+        if state.pending_recover_ranks:
+            from mooncake.pg import get_peer_state
+
+            # Mooncake can see replacements on one survivor a tick before another.
+            if not all(get_peer_state(dist.group.WORLD, state.pending_recover_ranks)):
+                return 0
         if self.preparation is not None:
             vote = self.preparation.poll()
             # Use the next DP gather for readiness, without another WORLD op.
