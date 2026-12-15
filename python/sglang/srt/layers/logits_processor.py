@@ -717,8 +717,9 @@ class LogitsProcessor(nn.Module):
         )
         # A speculative worker must explicitly opt in after establishing that
         # its verify consumer understands ``next_token_logits_layout``.
-        # UNO, DSpark, and out-of-tree consumers otherwise retain the stock
-        # full-vocabulary gather even when the runtime master switch is on.
+        # UNO, DSpark outside its validated gfx95 setup, and out-of-tree consumers
+        # otherwise retain the stock full-vocabulary gather even when the runtime
+        # master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
         self.verify_logits_variants = VERIFY_LOGITS_VARIANTS
