@@ -12,7 +12,10 @@ With ``--disaggregation-decode-admission-cap k`` on a PD decode server:
   requests run, and never past ``max_running_requests``;
 * ``--disaggregation-decode-admission-max-wait-ms W`` admits the queue head
   anyway once it has waited ``W`` ms (unset: no guard);
-* health-check requests are never held.
+* health-check requests at the head of the queue are never held;
+* a request resumed after a retraction is never held: it has already streamed
+  tokens, so a wait would add to its inter-token latency. ``front_resumed``
+  moves resumed requests to the head of the queue, ahead of new arrivals.
 
 Every rank of a decode engine must admit the same requests. The queue order and
 the running set are the same on all ranks, but the guard's clock is not, so the
@@ -37,6 +40,7 @@ from sglang.srt.disaggregation.checksum import is_health_check_req
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
+    from sglang.srt.managers.scheduler_components.request_list import IndexedReqList
 
 logger = logging.getLogger(__name__)
 
@@ -113,8 +117,20 @@ class DecodeAdmitCap:
         self._stats = _AdmitCapStats(now=clock())
         # rid -> time the request was first seen in the waiting queue.
         self._waiting_since: Dict[str, float] = {}
-        # Requests the last allowance() let past the cap (guard or health check).
+        # Requests the last allowance() let past the cap (guard, health check,
+        # or resumed request).
         self._guarded = 0
+
+    def front_resumed(self, waiting_queue: IndexedReqList) -> None:
+        """Move requests resumed after a retraction to the head of
+        ``waiting_queue``, keeping the order within each group, so that
+        ``allowance`` lets them in ahead of new arrivals."""
+        if not any(req.retracted_stain for req in waiting_queue):
+            return
+        waiting_queue.reorder(
+            [req for req in waiting_queue if req.retracted_stain]
+            + [req for req in waiting_queue if not req.retracted_stain]
+        )
 
     def allowance(
         self,
@@ -146,11 +162,12 @@ class DecodeAdmitCap:
     def _num_exempt_after(
         self, waiting_queue: Sequence[Req], *, start: int, now: float
     ) -> int:
-        """Leading requests from ``start`` that skip the cap: health checks, or
-        requests past the max wait. Rank-uniform when a guard is set."""
+        """Leading requests from ``start`` that skip the cap: health checks,
+        resumed requests, or requests past the max wait. Rank-uniform when a
+        guard is set."""
         extra = 0
         for req in itertools.islice(waiting_queue, start, None):
-            if is_health_check_req(req):
+            if is_health_check_req(req) or req.retracted_stain:
                 extra += 1
             elif now - self._waiting_since[req.rid] >= self.max_wait_s:
                 extra += 1

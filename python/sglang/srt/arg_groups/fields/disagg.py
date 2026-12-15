@@ -152,8 +152,9 @@ class Disagg(msgspec.Struct):
         "while this many unfinished requests run; never admits past "
         "--max-running-requests. A smaller decode batch speeds up each decode "
         "step, at the cost of a longer TTFT for the held requests. Health checks "
-        "are never held. 0 (default) admits as usual. Not supported with "
-        "pipeline parallelism.",
+        "at the head of the queue and requests resumed after a retraction are "
+        "never held. 0 (default) admits as usual. Not supported with pipeline "
+        "parallelism.",
     ] = 0
     disaggregation_decode_admission_max_wait_ms: A[
         Optional[float],

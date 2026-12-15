@@ -4595,6 +4595,7 @@ class SchedulerDisaggregationDecodeMixin:
 
         admit_cap = self.disagg_decode_admit_cap
         if admit_cap is not None:
+            admit_cap.front_resumed(self.waiting_queue)
             num_not_used_batch = admit_cap.allowance(
                 waiting_queue=self.waiting_queue,
                 running_reqs=running_batch.reqs,

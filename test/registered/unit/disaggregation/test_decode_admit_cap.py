@@ -32,10 +32,11 @@ class _Clock:
         return self.now
 
 
-def _req(rid: str, *, finished: bool = False) -> FakeReq:
+def _req(rid: str, *, finished: bool = False, resumed: bool = False) -> FakeReq:
     return FakeReq(
         rid=rid,
         finished=lambda: finished,
+        retracted_stain=resumed,
         kv=SimpleNamespace(restore_done_event=None, kv_committed_len=None),
         last_node=None,
         init_next_round_input=lambda tree_cache: None,
@@ -102,6 +103,24 @@ class TestDecodeAdmitCap(CustomTestCase):
         self.assertEqual(
             cap.allowance(
                 waiting_queue=waiting, running_reqs=[_req("r0")], free_slots=6
+            ),
+            1,
+        )
+
+    def test_resumed_request_moves_ahead_and_is_never_held(self):
+        """A request resumed after a retraction has streamed tokens already, so
+        a wait would add to its inter-token latency."""
+        cap = _cap(k=1)
+        new, resumed = _req("new"), _req("resumed", resumed=True)
+        waiting_queue = IndexedReqList(ListKind.WAITING)
+        move([new, resumed], waiting_queue)
+
+        cap.front_resumed(waiting_queue)
+
+        self.assertEqual([req.rid for req in waiting_queue], ["resumed", "new"])
+        self.assertEqual(
+            cap.allowance(
+                waiting_queue=waiting_queue, running_reqs=[_req("r0")], free_slots=6
             ),
             1,
         )
@@ -212,10 +231,7 @@ class TestPrebuiltBatchHonoursCap(CustomTestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
-    def test_prebuilt_batch_admits_only_up_to_the_cap(self):
-        waiting = [_req("a"), _req("b"), _req("c")]
-        waiting_queue = IndexedReqList(ListKind.WAITING)
-        move(waiting, waiting_queue)
+    def _prebuilt_batch(self, waiting_queue):
         scheduler = SimpleNamespace(
             grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
             waiting_queue=waiting_queue,
@@ -239,12 +255,25 @@ class TestPrebuiltBatchHonoursCap(CustomTestCase):
             ),
             patch("sglang.srt.disaggregation.decode.set_time_batch"),
         ):
-            batch = SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(
+            return SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(
                 scheduler, SimpleNamespace(batch_size=lambda: 0, reqs=[])
             )
 
+    def test_prebuilt_batch_admits_only_up_to_the_cap(self):
+        waiting_queue = IndexedReqList(ListKind.WAITING)
+        move([_req("a"), _req("b"), _req("c")], waiting_queue)
+        batch = self._prebuilt_batch(waiting_queue)
+
         self.assertEqual([req.rid for req in batch.reqs], ["a"])
         self.assertEqual([req.rid for req in waiting_queue], ["b", "c"])
+
+    def test_prebuilt_batch_admits_a_resumed_request_first(self):
+        waiting_queue = IndexedReqList(ListKind.WAITING)
+        move([_req("a"), _req("b"), _req("c", resumed=True)], waiting_queue)
+        batch = self._prebuilt_batch(waiting_queue)
+
+        self.assertEqual([req.rid for req in batch.reqs], ["c"])
+        self.assertEqual([req.rid for req in waiting_queue], ["a", "b"])
 
 
 if __name__ == "__main__":
