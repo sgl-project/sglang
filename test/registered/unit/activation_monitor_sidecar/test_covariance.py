@@ -116,8 +116,9 @@ class TestCovarianceProbe(unittest.TestCase):
                     path, hidden_size=7, rank=4, normalized=normalized
                 )
                 scorer = build_scorer(path)
+                # 2060 rows fill two 1024-row scoring blocks and start a third.
                 hidden = torch.sin(
-                    torch.arange(6 * 7, dtype=torch.float32).reshape(6, 7)
+                    torch.arange(2060 * 7, dtype=torch.float32).reshape(2060, 7)
                 )
 
                 value = hidden
@@ -151,28 +152,13 @@ class TestCovarianceProbe(unittest.TestCase):
                 full = scorer.score(hidden)
                 torch.testing.assert_close(full.scores, expected)
 
+                # A prefill, one decode row, then a call that crosses a block boundary.
                 features = scorer.projector.project(hidden)
-                scores, _ = score_in_calls(scorer, features, (2, 4))
+                scores, state = score_in_calls(scorer, features, (1030, 1, 1029))
                 torch.testing.assert_close(scores, expected)
-
-    def test_saved_sums_do_not_depend_on_scoring_call_boundaries(self):
-        """Decode scores one row per call and every stored row is a restart point,
-        so a score must not depend on how its sequence was split into calls."""
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)
-            make_covariance_checkpoint(path, hidden_size=7, rank=4)
-            scorer = build_scorer(path)
-            # 2060 rows fill two 1024-row scoring blocks and start a third.
-            features = scorer.projector.project(
-                torch.sin(torch.arange(2060 * 7, dtype=torch.float32).reshape(2060, 7))
-            )
-            full = scorer.score_features(features)
-            # A prefill, two decode rows, then a call that crosses a block boundary.
-            scores, state = score_in_calls(scorer, features, (1030, 1, 1, 1028))
-            for name, rows in full.state_rows.items():
-                torch.testing.assert_close(state[name], rows, rtol=0, atol=0)
-            # The FP32 readout rounds differently with the rows per call.
-            torch.testing.assert_close(scores, full.scores, atol=4e-6, rtol=2e-5)
+                # Every stored row is a restart point, so the sums must match exactly.
+                for name, rows in full.state_rows.items():
+                    torch.testing.assert_close(state[name], rows, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

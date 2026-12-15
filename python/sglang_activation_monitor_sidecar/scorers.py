@@ -39,9 +39,8 @@ class AttentionHistory:
 @dataclass(frozen=True)
 class CovarianceHistory:
     position: int
-    sum_u: torch.Tensor
-    sum_v: torch.Tensor
-    sum_uv: torch.Tensor
+    # The running sums of one token, named as in the scorer's state_shapes.
+    sums: dict[str, torch.Tensor]
 
 
 @dataclass(frozen=True)
@@ -720,8 +719,8 @@ class CovarianceScorer:
         self.device = self.readout_weight.device
         self.readout_bias = self.checkpoint.weights["aggregation.bias"].to(self.device)
         rank = self.config.rank
-        # FP64: the sums never decay and every stored row is a restart point,
-        # so FP32 rounding would accumulate at each scoring-call boundary.
+        # Running sums, named and ordered as covariance_scores takes and returns them;
+        # FP64, because every stored row is a restart point and FP32 would round there.
         self.state_shapes = {
             "sum_u": ((rank,), torch.float64),
             "sum_v": ((rank,), torch.float64),
@@ -732,31 +731,33 @@ class CovarianceScorer:
             for output in self.config.outputs
         ]
 
+    def _has_layout(self, value, shape, dtype):
+        return (value.shape, value.dtype, value.device) == (shape, dtype, self.device)
+
+    def _validate_sums(self, position, sums, leading=()):
+        """Raise unless each named sum has its declared layout after `leading` dims."""
+        if position < 0 or sums.keys() != self.state_shapes.keys():
+            raise ValueError("Covariance history has invalid position or state names")
+        for name, (shape, dtype) in self.state_shapes.items():
+            if not self._has_layout(sums[name], (*leading, *shape), dtype):
+                raise ValueError(f"Invalid history tensor {name!r}")
+
     def empty_history(self):
-        rank = self.config.rank
         return CovarianceHistory(
             0,
-            torch.zeros(rank, device=self.device, dtype=torch.float64),
-            torch.zeros(rank, device=self.device, dtype=torch.float64),
-            torch.zeros((rank, rank), device=self.device, dtype=torch.float64),
+            {
+                name: torch.zeros(shape, dtype=dtype, device=self.device)
+                for name, (shape, dtype) in self.state_shapes.items()
+            },
         )
 
     def restore_history(self, position, rows):
         count = min(position, self.history_window)
-        if position < 0 or rows.keys() != self.state_shapes.keys():
-            raise ValueError("Covariance history has invalid position or state names")
-        for name, (shape, dtype) in self.state_shapes.items():
-            value = rows[name]
-            if (
-                value.shape != (count, *shape)
-                or value.dtype != dtype
-                or value.device != self.device
-            ):
-                raise ValueError(f"Invalid history tensor {name!r}")
+        self._validate_sums(position, rows, leading=(count,))
         if not position:
             return self.empty_history()
         return CovarianceHistory(
-            position, rows["sum_u"][-1], rows["sum_v"][-1], rows["sum_uv"][-1]
+            position, {name: value[-1] for name, value in rows.items()}
         )
 
     def history_after(self, history, result):
@@ -764,48 +765,25 @@ class CovarianceScorer:
             return history
         return CovarianceHistory(
             history.position + result.scores.shape[0],
-            result.state_rows["sum_u"][-1].clone(),
-            result.state_rows["sum_v"][-1].clone(),
-            result.state_rows["sum_uv"][-1].clone(),
+            {name: rows[-1].clone() for name, rows in result.state_rows.items()},
         )
 
     @torch.no_grad()
     def score_features(self, features, history=None):
-        if (
-            features.ndim != 2
-            or features.shape[1] != 2 * self.config.rank
-            or features.dtype != self.dtype
-            or features.device != self.device
-        ):
+        shape = (len(features), self.projector.output_width)
+        if not self._has_layout(features, shape, self.dtype):
             raise ValueError("Covariance features do not match the checkpoint layout")
         history = self.empty_history() if history is None else history
-        rank = self.config.rank
-        if (
-            history.position < 0
-            or history.sum_u.shape != (rank,)
-            or history.sum_v.shape != (rank,)
-            or history.sum_uv.shape != (rank, rank)
-            or history.sum_u.dtype != torch.float64
-            or history.sum_v.dtype != torch.float64
-            or history.sum_uv.dtype != torch.float64
-            or history.sum_u.device != self.device
-            or history.sum_v.device != self.device
-            or history.sum_uv.device != self.device
-        ):
-            raise ValueError(
-                "Covariance history does not match its position and layout"
-            )
+        self._validate_sums(history.position, history.sums)
         with torch.autocast(features.device.type, enabled=False):
-            scores, sum_u, sum_v, sum_uv = covariance_scores(
+            scores, *sums = covariance_scores(
                 features,
                 readout_weight=self.readout_weight,
                 readout_bias=self.readout_bias,
                 position=history.position,
-                sum_u=history.sum_u,
-                sum_v=history.sum_v,
-                sum_uv=history.sum_uv,
+                **history.sums,
             )
-        return ScoreResult(scores, {"sum_u": sum_u, "sum_v": sum_v, "sum_uv": sum_uv})
+        return ScoreResult(scores, dict(zip(self.state_shapes, sums, strict=True)))
 
     def score(self, hidden, history=None):
         return self.score_features(self.projector.project(hidden), history)
