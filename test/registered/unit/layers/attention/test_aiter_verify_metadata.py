@@ -1,5 +1,5 @@
-"""AITER backend on CPU: decode workspace, unified-verify metadata, DCP verify shard,
-the deterministic MLA decode startup check."""
+"""AITER backend on CPU: DCP verify shard, deterministic MLA decode startup check,
+and unified-memory opt-in."""
 
 import unittest
 from types import SimpleNamespace
@@ -7,10 +7,14 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import aiter_backend
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp import planner as dcp_planner
+from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -174,6 +178,116 @@ class TestDeterministicMlaDecodeCheck(CustomTestCase):
             with self.subTest(input_dtype=input_dtype, kv_dtype=kv_dtype):
                 with self.assertRaisesRegex(ValueError, "bf16 activations"):
                     self._check(input_dtype=input_dtype, kv_dtype=kv_dtype)
+
+
+def _init_mha_backend(*, physical_write_loc=False, runner_ids=None):
+    kv = (
+        torch.empty(2, 8, 128, dtype=torch.bfloat16),
+        torch.empty(2, 8, 128, dtype=torch.bfloat16),
+    )
+    pool = SimpleNamespace(
+        start_layer=0,
+        layer_num=1,
+        requires_physical_write_loc=physical_write_loc,
+        kv_cache_layout="nhd",
+        get_v_head_dim=lambda: 128,
+        get_kv_buffer=lambda _layer_id: kv,
+    )
+    pool.layer_router = PlainPoolRouter(pool, "full")
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(),
+        dtype=torch.bfloat16,
+        is_multimodal=False,
+        num_attention_heads=32,
+        head_dim=128,
+        get_num_kv_heads=lambda _tp_size: 8,
+        attention_arch=AttentionArch.MHA,
+    )
+    model_runner = SimpleNamespace(
+        model_config=model_config,
+        device=torch.device("cpu"),
+        kv_cache_dtype=torch.bfloat16,
+        req_to_token_pool=SimpleNamespace(
+            row_width=4096, req_to_token=None, size=_BATCH_SIZE
+        ),
+        runner_ids=runner_ids,
+        token_to_kv_pool=pool,
+        is_draft_worker=False,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: pool),
+    )
+    with (
+        get_context().override_server_args(page_size=1),
+        get_parallel().override(attn_tp_size=1, attn_dcp_size=1),
+    ):
+        return aiter_backend.AiterAttnBackend(model_runner, skip_prefill=True)
+
+
+class TestAiterUnifiedMemory(CustomTestCase):
+    def test_static_pool_is_unaffected_by_arena_opt_in(self):
+        with (
+            envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(True),
+            envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(False),
+        ):
+            backend = _init_mha_backend()
+            self.assertFalse(backend.use_unified_memory)
+            self.assertFalse(backend.use_triton_unified_attention)
+            self.assertFalse(backend.requires_eager_metadata)
+
+    def test_arena_constructor_requires_explicit_opt_in(self):
+        runner_ids = SimpleNamespace(is_fused_draft=False, reads_are_translated=True)
+        with (
+            envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(False),
+            self.assertRaisesRegex(
+                RuntimeError, "SGLANG_ENABLE_AITER_UNIFIED_MEMORY=1"
+            ),
+        ):
+            _init_mha_backend(physical_write_loc=True, runner_ids=runner_ids)
+
+    def test_fused_draft_is_rejected_even_with_arena_opt_in(self):
+        runner_ids = SimpleNamespace(is_fused_draft=True, reads_are_translated=True)
+        with (
+            envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override("1"),
+            self.assertRaisesRegex(ValueError, "fused-draft caches are not supported"),
+        ):
+            _init_mha_backend(physical_write_loc=True, runner_ids=runner_ids)
+
+    def test_opted_in_arena_enables_unified_attention_and_eager_metadata(self):
+        runner_ids = SimpleNamespace(is_fused_draft=False, reads_are_translated=True)
+        with (
+            envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(True),
+            envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(False),
+            patch(
+                "sglang.kernels.ops.kvcache.kvcache.can_use_store_cache",
+                return_value=True,
+            ),
+        ):
+            backend = _init_mha_backend(physical_write_loc=True, runner_ids=runner_ids)
+            self.assertTrue(backend.use_unified_memory)
+            self.assertTrue(backend.use_triton_unified_attention)
+            self.assertTrue(backend.requires_eager_metadata)
+
+    def test_hybrid_attn_forwards_requires_eager_metadata(self):
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+
+        for prefill_eager, decode_eager, spec_is_decode, expected in (
+            (True, False, True, False),
+            (True, False, False, True),
+            (False, True, False, True),
+        ):
+            with self.subTest(
+                prefill_eager=prefill_eager,
+                decode_eager=decode_eager,
+                spec_is_decode=spec_is_decode,
+            ):
+                hybrid = HybridAttnBackend.__new__(HybridAttnBackend)
+                hybrid.prefill_backend = SimpleNamespace(
+                    requires_eager_metadata=prefill_eager
+                )
+                hybrid.decode_backend = SimpleNamespace(
+                    requires_eager_metadata=decode_eager
+                )
+                hybrid.spec_attn_is_decode = spec_is_decode
+                self.assertEqual(hybrid.requires_eager_metadata, expected)
 
 
 if __name__ == "__main__":
