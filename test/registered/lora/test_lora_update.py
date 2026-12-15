@@ -45,7 +45,7 @@ register_cuda_ci(
 )
 register_amd_ci(
     est_time=380,
-    suite="nightly-amd-1-gpu",
+    suite="nightly-test-1-gpu-amd",
     nightly=True,
 )
 
@@ -228,7 +228,7 @@ class LoRAUpdateServerTestSession:
             self.lora_backend,
             "--random-seed",
             "42",
-            "--max-running-request",
+            "--max-running-requests",
             "1",
             "--mem-fraction-static",
             str(MEM_FRACTION_STATIC),

@@ -14,6 +14,7 @@ import gc
 import math
 import multiprocessing as mp
 import unittest
+from pathlib import Path
 
 import torch
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -23,29 +24,21 @@ from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.runners import TEST_RERANK_QUERY_DOCS, HFRunner, SRTRunner
 from sglang.test.test_utils import CustomTestCase, empty_gpu_cache
 
-register_xpu_ci(est_time=180, suite="nightly-xpu-kernel-main-1-gpu", nightly=True)
-register_xpu_ci(est_time=180, suite="nightly-xpu-kernel-wheel-1-gpu", nightly=True)
+register_xpu_ci(est_time=180, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
+register_xpu_ci(est_time=180, suite="nightly-kernel-wheel-test-1-gpu-xpu", nightly=True)
 
 MODEL_PATH = "Qwen/Qwen3-Reranker-0.6B"
 TP_SIZE = 1
 SCORE_TOLERANCE = 1e-2
 ATTENTION_BACKEND = "intel_xpu"
 TORCH_DTYPE = torch.bfloat16
-# Prompt template mirrored from examples/chat_template/qwen3_reranker.jinja.
-QWEN3_RERANKER_TEMPLATE = r"""<|im_start|>system
-Judge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>
-<|im_start|>user
-<Instruct>: {{ instruct | default("Given a web search query, retrieve relevant passages that answer the query.") }}
-<Query>: {{ messages[0]["content"] }}
-<Document>: {{ messages[1]["content"] }}<|im_end|>
-<|im_start|>assistant
-<think>
 
-</think>{{ '\n\n' }}
-"""
-
-JINJA_ENV = ImmutableSandboxedEnvironment(autoescape=False)
-QWEN3_RERANKER_JINJA = JINJA_ENV.from_string(QWEN3_RERANKER_TEMPLATE)
+QWEN3_RERANKER_TEMPLATE = (
+    Path(__file__).resolve().parents[3] / "examples/chat_template/qwen3_reranker.jinja"
+)
+QWEN3_RERANKER_JINJA = ImmutableSandboxedEnvironment(autoescape=False).from_string(
+    QWEN3_RERANKER_TEMPLATE.read_text(encoding="utf-8")
+)
 
 # Small decoder-reranker dataset (from the Qwen3-Reranker cookbook style).
 # The documents intentionally include clear relevant/irrelevant contrast.

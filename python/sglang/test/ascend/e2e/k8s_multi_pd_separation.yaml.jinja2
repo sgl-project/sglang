@@ -67,6 +67,12 @@ spec:
             value: "{{ trouble_shotting }}"
           - name: TRANSFORMERS_VERSION_FOR_SGLANG
             value: "{{ transformers_version }}"
+          - name: SGLANG_NPU_CONTAINER_PATCHES
+            value: "{{ container_patches }}"
+          - name: SGLANG_USE_IMAGE
+            value: "{{ use_image_sglang }}"
+          - name: NPU_TEST_METHOD
+            value: "{{ test_method }}"
           command: ["/bin/bash", "-c"]
           args:
             - |
@@ -190,6 +196,12 @@ spec:
             value: "{{ trouble_shotting }}"
           - name: TRANSFORMERS_VERSION_FOR_SGLANG
             value: "{{ transformers_version }}"
+          - name: SGLANG_NPU_CONTAINER_PATCHES
+            value: "{{ container_patches }}"
+          - name: SGLANG_USE_IMAGE
+            value: "{{ use_image_sglang }}"
+          - name: NPU_TEST_METHOD
+            value: "{{ test_method }}"
           command: ["/bin/bash", "-c"]
           args:
             - |
@@ -278,6 +290,17 @@ spec:
           ring-controller.atlas: ascend-1980
       spec:
         hostNetwork: True
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                - key: volcano.sh/task-spec
+                  operator: In
+                  values:
+                  - sgl-router
+                  - sglang-node
+              topologyKey: kubernetes.io/hostname
         containers:
         - image: {{ image }}
           imagePullPolicy: Always
@@ -313,6 +336,12 @@ spec:
             value: "{{ trouble_shotting }}"
           - name: TRANSFORMERS_VERSION_FOR_SGLANG
             value: "{{ transformers_version }}"
+          - name: SGLANG_NPU_CONTAINER_PATCHES
+            value: "{{ container_patches }}"
+          - name: SGLANG_USE_IMAGE
+            value: "{{ use_image_sglang }}"
+          - name: NPU_TEST_METHOD
+            value: "{{ test_method }}"
           command: ["/bin/bash", "-c"]
           args:
             - |
