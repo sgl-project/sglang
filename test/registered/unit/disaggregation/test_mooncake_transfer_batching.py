@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
     contiguous_units,
@@ -21,9 +21,12 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import group_units
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
+from sglang.srt.disaggregation.utils import setup_state_kv_args
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
+from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
+from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
@@ -283,6 +286,34 @@ class TestMooncakeScatteredPages(unittest.TestCase):
                 manager.engine.batch_transfer_sync.assert_not_called()
 
 
+def _minimax_m3_pool(*, start: int, end: int, kv_heads: int) -> MiniMaxSparseKVPool:
+    """MiniMax-M3 shape: dense layers 0-2, K-only sparse layers 3-6, 4 KV heads."""
+    return MiniMaxSparseKVPool(
+        size=16,
+        page_size=4,
+        dtype=torch.float32,
+        head_num=kv_heads,
+        head_dim=8,
+        idx_head_dim=16,
+        dense_layer_ids=[0, 1, 2],
+        sparse_layer_ids=[3, 4, 5, 6],
+        disable_value_sparse_layer_ids=[3, 4, 5, 6],
+        device="cpu",
+        start_layer=start,
+        end_layer=end,
+    )
+
+
+def _minimax_state_kv_args(pool) -> KVArgs:
+    kv_args = KVArgs()
+    allocator = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
+    setup_state_kv_args(kv_args, StaticKVStorage(None, allocator))
+    kv_args.page_size = pool.page_size
+    kv_args.kv_head_num = pool.head_num
+    kv_args.total_kv_head_num = 4
+    return kv_args
+
+
 class TestMiniMaxStateTransfer(CustomTestCase):
     def test_index_truncates_but_dense_rejects_mismatched_page_lists(self):
         """Legacy index transfers copy the common prefix; incomplete dense KV must fail."""
@@ -349,30 +380,36 @@ class TestMiniMaxStateTransfer(CustomTestCase):
             ctypes.memmove(dst, src, length)
         return 0
 
+    def _state_manager(self, kv_args, peer_state, *, attn_tp_size=1):
+        """A PP stage's sender of kv_args' state entries to a peer's."""
+        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager.kv_args = kv_args
+        attach_mooncake_transport(
+            manager,
+            engine_writes(self._copy_bytes),
+            state=kv_args.state_data_ptrs,
+            peer_state=peer_state,
+            sessions=("cpu",),
+        )
+        manager.pp_size = 2
+        manager.attn_tp_size = attn_tp_size
+        manager.is_mla_backend = manager.is_hybrid_mla_backend = False
+        manager.enable_custom_mem_pool = False
+        manager.max_transfer_batch_indices = 0
+        return manager
+
     def _pp_stage_manager(self, state, src_layers, src_layer_ids, dst_layers):
         src_ptrs = [layer.ctypes.data for layer in src_layers]
-        dst_ptrs = [layer.ctypes.data for layer in dst_layers]
-        manager = MooncakeKVManager.__new__(MooncakeKVManager)
-        manager.kv_args = SimpleNamespace(
+        kv_args = SimpleNamespace(
             state_types=[state],
             state_data_ptrs=[src_ptrs],
             state_item_lens=[[src_layers[0].itemsize] * len(src_layers)],
             state_dim_per_tensor=[[]],
             state_layer_ids=[src_layer_ids],
         )
-        attach_mooncake_transport(
-            manager,
-            engine_writes(self._copy_bytes),
-            state=[src_ptrs],
-            peer_state=[dst_ptrs],
-            sessions=("cpu",),
+        return self._state_manager(
+            kv_args, [[layer.ctypes.data for layer in dst_layers]]
         )
-        manager.pp_size = 2
-        manager.attn_tp_size = 1
-        manager.is_mla_backend = manager.is_hybrid_mla_backend = False
-        manager.enable_custom_mem_pool = False
-        manager.max_transfer_batch_indices = 0
-        return manager
 
     def test_pp_stage_pairs_compact_entries_with_decode_by_layer_id(self):
         """A PP stage's compact entries land in the decode entries of the same layers."""
@@ -437,6 +474,76 @@ class TestMiniMaxStateTransfer(CustomTestCase):
             )
         for layer in dst_layers:
             np.testing.assert_array_equal(layer, [-1, -1])
+
+    def test_dense_kv_state_is_head_sliced_across_attention_tp(self):
+        """Bug regression: the dense-layer KV state of a MiniMax pool was refused
+        for a decode of another attention TP size (a PP4 x TP1 prefill feeding a
+        TP4 decode), although it is token-major and head-sharded like the FP8 main
+        KV. Each decode rank gets exactly its heads of the stage's dense layers."""
+        src_pages, dst_pages = [3, 1], [2, 0]
+        src_tok = [p * 4 + t for p in src_pages for t in range(4)]
+        dst_tok = [p * 4 + t for p in dst_pages for t in range(4)]
+
+        def send(source, decode, *, src_tp, src_rank, dst_tp, dst_rank):
+            kv_args = _minimax_state_kv_args(source)
+            kv_args.engine_rank = src_rank
+            peer_args = _minimax_state_kv_args(decode)
+            manager = self._state_manager(
+                kv_args, peer_args.state_data_ptrs, attn_tp_size=src_tp
+            )
+            peer = SimpleNamespace(
+                dst_state_data_ptrs=peer_args.state_data_ptrs,
+                dst_state_item_lens=peer_args.state_item_lens,
+                dst_state_dim_per_tensor=peer_args.state_dim_per_tensor,
+                dst_state_layer_ids=peer_args.state_layer_ids,
+                dst_attn_tp_size=dst_tp,
+                dst_tp_rank=dst_rank,
+            )
+            with concurrent.futures.ThreadPoolExecutor(2) as executor:
+                ret = manager.maybe_send_extra(
+                    req=SimpleNamespace(
+                        mooncake_session_id="cpu",
+                        room=7,
+                        dst_state_indices=[dst_pages, dst_pages],
+                    ),
+                    prefill_state_indices=[src_pages, src_pages],
+                    executor=executor,
+                    target_rank_registration_info=peer,
+                )
+            self.assertEqual(ret, 0)
+
+        # A TP1 stage holding dense layer 2 and sparse layers 3-4 scatters two
+        # heads to each rank of a TP2 decode.
+        stage = _minimax_m3_pool(start=2, end=5, kv_heads=4)
+        for get in ("get_key_buffer", "get_value_buffer"):
+            buf = getattr(stage, get)(2)
+            buf.copy_(torch.randn(buf.shape))
+        for rank in range(2):
+            with self.subTest(src_tp=1, dst_rank=rank):
+                decode = _minimax_m3_pool(start=0, end=7, kv_heads=2)
+                send(stage, decode, src_tp=1, src_rank=0, dst_tp=2, dst_rank=rank)
+                for get in ("get_key_buffer", "get_value_buffer"):
+                    torch.testing.assert_close(
+                        getattr(decode, get)(2)[dst_tok],
+                        getattr(stage, get)(2)[src_tok][:, 2 * rank : 2 * rank + 2],
+                        rtol=0,
+                        atol=0,
+                    )
+                    self.assertFalse(getattr(decode, get)(0).any())
+        # Rank 1 of a TP2 prefill gathers its two heads at head offset 2 of a
+        # TP1 decode.
+        source = _minimax_m3_pool(start=0, end=7, kv_heads=2)
+        source.get_key_buffer(0).copy_(torch.randn(source.get_key_buffer(0).shape))
+        decode = _minimax_m3_pool(start=0, end=7, kv_heads=4)
+        with self.subTest(src_tp=2, dst_rank=0):
+            send(source, decode, src_tp=2, src_rank=1, dst_tp=1, dst_rank=0)
+            torch.testing.assert_close(
+                decode.get_key_buffer(0)[dst_tok][:, 2:],
+                source.get_key_buffer(0)[src_tok],
+                rtol=0,
+                atol=0,
+            )
+            self.assertFalse(decode.get_key_buffer(0)[dst_tok][:, :2].any())
 
 
 class TestDcpDraftHeadTransfer(unittest.TestCase):
