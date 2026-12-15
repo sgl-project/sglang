@@ -91,6 +91,7 @@ from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import (
     async_d2h,
     is_cpu,
+    is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
     is_npu,
@@ -105,8 +106,11 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
-# On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
-_use_aiter_lm_head = use_aiter() and is_gfx1250_supported()
+# Only opt the K3.1 runtime into the tuned gfx950 vocabulary projection.
+_use_aiter_lm_head = use_aiter() and (
+    is_gfx1250_supported()
+    or (is_gfx95_supported() and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get())
+)
 if _use_aiter_lm_head:
     from aiter.tuned_gemm import tgemm
 
@@ -1639,12 +1643,15 @@ class LogitsProcessor(nn.Module):
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
         return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
 
-    def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
+    def finish_deferred_gather(
+        self, logits: torch.Tensor, *, keep_dtype: bool = False
+    ) -> torch.Tensor:
         if self.final_logit_softcapping:
             return self._gather_softcap_fused(logits, None, use_buffer=False)
         # The undeferred gather; its symmetric buffer is sized by the first eager
         # full-width call (the prefill logits).
-        return self._logits_gatherer(logits)[:, : self.vocab_size].float()
+        gathered = self._logits_gatherer(logits)[:, : self.vocab_size]
+        return gathered if keep_dtype else gathered.float()
 
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to

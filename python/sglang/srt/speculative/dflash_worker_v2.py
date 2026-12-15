@@ -4446,8 +4446,32 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
             )
             if not (argmax_on_shard or sparse_on_shard):
+                # The K3.1 gfx950 sampling kernel consumes BF16 directly.
+                # Keep all fallback and logit-edit paths on the FP32 gather.
+                keep_bf16 = False
+                if (
+                    is_gfx95_supported()
+                    and logits_output.next_token_logits.dtype == torch.bfloat16
+                    and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+                    and not verify.batch.return_logprob
+                ):
+                    sampling = verify.batch.sampling_info
+                    facts = sampling.facts
+                    if (
+                        facts.need_top_p
+                        and not facts.edits_logits
+                        and not facts.need_top_k
+                        and not facts.need_min_p
+                        and sampling.sampling_mask_batch_indices is None
+                    ):
+                        from sglang.kernels.ops.sampling.top_p_renorm_hip import (
+                            has_fused_softmax_top_p_hip,
+                        )
+
+                        keep_bf16 = has_fused_softmax_top_p_hip(torch.bfloat16)
                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
-                    logits_output.next_token_logits
+                    logits_output.next_token_logits,
+                    keep_dtype=keep_bf16,
                 )
 
         logits, info = verify.adjust(

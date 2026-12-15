@@ -108,6 +108,11 @@ def top_p_renorm_probs_hip(
     return out
 
 
+def has_fused_softmax_top_p_hip(dtype: torch.dtype) -> bool:
+    """Check availability before a caller chooses its logits dtype."""
+    return _load() and dtype in _fused_kernels
+
+
 def softmax_temp_top_p_renorm_hip(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
