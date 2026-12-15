@@ -712,17 +712,20 @@ class CovarianceScorer:
         if self.config.architecture != "covariance":
             raise ValueError("Expected a covariance checkpoint")
         self.compatibility_id = self.projector.compatibility_id
-        self.device = self.projector.device
         self.dtype = self.projector.dtype
         self.readout_weight = self.checkpoint.weights["aggregation.readout"].to(
-            self.device
+            self.projector.device
         )
+        # Tensors report the resolved device ("cuda:0" for "cuda", "cpu" for "cpu:0").
+        self.device = self.readout_weight.device
         self.readout_bias = self.checkpoint.weights["aggregation.bias"].to(self.device)
         rank = self.config.rank
+        # FP64: the sums never decay and every stored row is a restart point,
+        # so FP32 rounding would accumulate at each scoring-call boundary.
         self.state_shapes = {
-            "sum_u": ((rank,), torch.float32),
-            "sum_v": ((rank,), torch.float32),
-            "sum_uv": ((rank, rank), torch.float32),
+            "sum_u": ((rank,), torch.float64),
+            "sum_v": ((rank,), torch.float64),
+            "sum_uv": ((rank, rank), torch.float64),
         }
         self.outputs = [
             {"name": output.name, "score_type": output.score_type}
@@ -733,9 +736,9 @@ class CovarianceScorer:
         rank = self.config.rank
         return CovarianceHistory(
             0,
-            torch.zeros(rank, device=self.device, dtype=torch.float32),
-            torch.zeros(rank, device=self.device, dtype=torch.float32),
-            torch.zeros((rank, rank), device=self.device, dtype=torch.float32),
+            torch.zeros(rank, device=self.device, dtype=torch.float64),
+            torch.zeros(rank, device=self.device, dtype=torch.float64),
+            torch.zeros((rank, rank), device=self.device, dtype=torch.float64),
         )
 
     def restore_history(self, position, rows):
@@ -782,9 +785,9 @@ class CovarianceScorer:
             or history.sum_u.shape != (rank,)
             or history.sum_v.shape != (rank,)
             or history.sum_uv.shape != (rank, rank)
-            or history.sum_u.dtype != torch.float32
-            or history.sum_v.dtype != torch.float32
-            or history.sum_uv.dtype != torch.float32
+            or history.sum_u.dtype != torch.float64
+            or history.sum_v.dtype != torch.float64
+            or history.sum_uv.dtype != torch.float64
             or history.sum_u.device != self.device
             or history.sum_v.device != self.device
             or history.sum_uv.device != self.device

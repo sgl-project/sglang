@@ -38,9 +38,7 @@ class FeatureProjector:
             len(self.config.outputs)
             if self.is_mlp
             else (
-                2 * self.config.rank
-                if self.is_covariance
-                else self.config.feature_size
+                2 * self.config.rank if self.is_covariance else self.config.feature_size
             )
         )
         weights = self.checkpoint.weights

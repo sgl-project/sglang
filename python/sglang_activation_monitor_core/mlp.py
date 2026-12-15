@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn.functional as F
+from sglang_activation_monitor_core.normalization import rms_normalize
 
 
 def mlp_scores_into(
@@ -26,14 +27,9 @@ def mlp_scores_into(
             end = min(start + 1024, hidden.shape[0])
             value = hidden[start:end].flatten(1)
             if normalization is not None:
-                value = value.to(getattr(torch, normalization.input_dtype))
-                value = F.rms_norm(
-                    value.float(),
-                    (value.shape[-1],),
-                    norm_weight,
-                    normalization.epsilon,
-                ).to(value.dtype)
-                value = value.to(getattr(torch, normalization.output_dtype))
+                value = rms_normalize(
+                    value, normalization=normalization, norm_weight=norm_weight
+                )
             features = F.gelu(
                 F.linear(value.to(compute_dtype), feature_weight, feature_bias)
             )
