@@ -298,6 +298,7 @@ class TestDefaultModelLoader(CustomTestCase):
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=True,
+                    allow_cooperative=True,
                 )
 
 

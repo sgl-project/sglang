@@ -438,7 +438,6 @@ POSITIONAL_FIELD_ORDER = (
     "startup_weight_load_mode",
     "custom_weight_loader",
     "weight_loader_disable_mmap",
-    "weight_loader_cooperative",
     "weight_loader_prefetch_checkpoints",
     "weight_loader_prefetch_num_threads",
     "weight_loader_drop_cache_after_load",
@@ -626,5 +625,6 @@ POSITIONAL_FIELD_ORDER = (
     "mscclpp_mode",
     "mscclpp_ep_layout",
     "disable_flash_rebalance",
+    "weight_loader_cooperative",
 )
 # fmt: on

@@ -46,8 +46,12 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.auto_loader import WeightsMapper
+from sglang.srt.model_loader.weight_utils import streams_checkpoint_weights
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     DeepseekMLAForwardMixin,
+)
+from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+    collects_weights_to_requantize,
 )
 from sglang.srt.models.deepseek_common.utils import enable_nextn_moe_bf16_cast_to_fp8
 from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV3ForCausalLM
@@ -396,6 +400,7 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
         )
         return LogitsProcessorOutput(next_token_logits=None)
 
+    @streams_checkpoint_weights(unless=collects_weights_to_requantize)
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)
 

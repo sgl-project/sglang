@@ -111,6 +111,58 @@ class TestQwenCheckpointSelection(CustomTestCase):
                 self.assertEqual(draft.is_unused_checkpoint_weight(name), draft_unused)
 
 
+class TestCooperativeLoadOptIn(CustomTestCase):
+    """--weight-loader-cooperative hands load_weights views of shared GPU shard
+    copies, so only a load_weights that streams them may get it."""
+
+    def test_streaming_mark_follows_load_weights_overrides(self):
+        from sglang.srt.model_loader.weight_utils import (
+            model_streams_checkpoint_weights,
+        )
+        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+        from sglang.srt.models.deepseek_v2 import DeepseekV3ForCausalLM
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+        from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
+        from sglang.srt.models.glm4_moe import (
+            GlmMoeDsaForCausalLM,
+            GlmMoeDsaForCausalLMNextN,
+        )
+        from sglang.srt.models.glm5_next_nextn import (
+            Glm5NextForConditionalGenerationNextN,
+        )
+
+        class Collecting(DeepseekV3ForCausalLM):
+            def load_weights(self, weights, is_nextn=False):
+                super().load_weights(list(weights), is_nextn)
+
+        for cls, streams in (
+            (DeepseekV3ForCausalLM, True),
+            (GlmMoeDsaForCausalLM, True),
+            (DeepseekV3ForCausalLMNextN, True),
+            (GlmMoeDsaForCausalLMNextN, True),
+            (DeepseekV4ForCausalLM, True),
+            (DeepseekV4ForCausalLMNextN, True),
+            (Glm5NextForConditionalGenerationNextN, False),
+            (Collecting, False),
+        ):
+            model = _without_weights(cls)
+            model.quant_config = None
+            with self.subTest(model=cls.__name__):
+                self.assertEqual(model_streams_checkpoint_weights(model), streams)
+
+    def test_nvfp4_requantization_keeps_the_default_loader(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_loader.weight_utils import (
+            model_streams_checkpoint_weights,
+        )
+        from sglang.srt.models.deepseek_v2 import DeepseekV3ForCausalLM
+
+        model = _without_weights(DeepseekV3ForCausalLM)
+        model.quant_config = None
+        with envs.SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN.override(True):
+            self.assertFalse(model_streams_checkpoint_weights(model))
+
+
 class TestDeepseekCheckpointSelection(CustomTestCase):
     """NextN drafts keep only shards with their MTP layer, by the names their
     load_weights accepts (61 = DeepSeek-V3/R1/V3.2 num_hidden_layers)."""
