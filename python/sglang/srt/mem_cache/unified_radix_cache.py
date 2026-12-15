@@ -663,8 +663,9 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_prefetch_threshold=storage_prefetch_threshold,
         )
         self._init_storage_kv_events()
-        # Tag HiCache enablement on the TreeCore.
-        if self.cache_controller is not None:
+        # Tag HiCache enablement on the TreeCore only when HiCache L2 caching is
+        # actually enabled (not for backup-only host_pool retraction).
+        if self.cache_controller is not None and get_memory().enable_hierarchical_cache:
             self.tree_core.set_hicache_enabled()
             if self.supports_swa():
                 swa = self.component_of(TREE_WINDOW)
@@ -1618,6 +1619,7 @@ class UnifiedRadixCache(BasePrefixCache):
         return (
             self.host_memory_mode == "cache"
             and self.cache_controller is not None
+            and get_memory().enable_hierarchical_cache
             and self.cache_controller.write_policy == "write_through"
         )
 
