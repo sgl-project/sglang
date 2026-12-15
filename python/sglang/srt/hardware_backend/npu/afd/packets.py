@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from struct import Struct
 
-_HEADER = Struct("!III")
+HEADER = Struct("!III")
 _capture = ContextVar("sglang_camp2p_capture", default=None)
 
 
@@ -59,7 +59,7 @@ class Packets:
         self.pending = deque()
 
     def send(self, rows, layer, capturing):
-        header = _HEADER.pack(self.rank, rows, layer)
+        header = HEADER.pack(self.rank, rows, layer)
         if capturing:
             recorded = _capture.get()
             if recorded is None:
@@ -71,16 +71,16 @@ class Packets:
     def submit(self, data):
         self.store.queue_push("packet/0", bytes(data))
 
-    def receive_batch(self):
+    def receive_packet(self):
         data = self.store.queue_pop(f"packet/{self.shard}")
         # Sources may race. Only shard zero chooses a total order so all
         # F ranks perform the same collectives, even with an idle source.
         if self.shard == 0:
             for i in range(1, self.shards):
                 self.store.queue_push(f"packet/{i}", data)
-        return tuple(_HEADER.iter_unpack(data))
+        return data
 
     def receive(self):
         if not self.pending:
-            self.pending.extend(self.receive_batch())
+            self.pending.extend(HEADER.iter_unpack(self.receive_packet()))
         return self.pending.popleft()

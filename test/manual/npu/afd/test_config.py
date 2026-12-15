@@ -12,7 +12,11 @@ from sglang.srt.hardware_backend.npu.afd.config import (
     Shape,
     validate_attention,
 )
-from sglang.srt.hardware_backend.npu.afd.packets import Packets, record_packets
+from sglang.srt.hardware_backend.npu.afd.packets import (
+    HEADER,
+    Packets,
+    record_packets,
+)
 
 
 class TestAFD(unittest.TestCase):
@@ -179,8 +183,10 @@ class TestAFD(unittest.TestCase):
         replay.submit()
         a.send(3, 2, False)
         for worker in (f, g):
-            self.assertEqual(worker.receive_batch(), tuple(pair))
-            self.assertEqual(worker.receive_batch(), ((0, 3, 2),))
+            self.assertEqual(
+                tuple(HEADER.iter_unpack(worker.receive_packet())), tuple(pair)
+            )
+            self.assertEqual(HEADER.unpack(worker.receive_packet()), (0, 3, 2))
         self.assertFalse(any(queues.values()))
 
     def test_v41_static_experts(self):

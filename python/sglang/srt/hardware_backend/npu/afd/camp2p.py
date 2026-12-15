@@ -15,7 +15,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
 )
 
 from .cam import CAM
-from .packets import Packets
+from .packets import HEADER, Packets
 
 
 class SyncCAM(CAM):
@@ -219,12 +219,15 @@ class SyncCAM(CAM):
     def serve_packet(self, executor, stream):
         # Control traffic belongs to the host. Only capture a complete sequence
         # recorded by A. Eager A sends one header at a time, with live sizes.
-        batch = self.packets.receive_batch()
-        if len(batch) == 1:
-            return self._execute(executor, *batch[0]), 1
-        entry = self.graphs.get(batch)
+        # The wire bytes already encode the exact ordered sequence of
+        # (source, rows, layer). Only unpack it on the first replay.
+        packet = self.packets.receive_packet()
+        if len(packet) == HEADER.size:
+            return self._execute(executor, *HEADER.unpack(packet)), 1
+        entry = self.graphs.get(packet)
         first = entry is None
         if first:
+            batch = tuple(HEADER.iter_unpack(packet))
             if len(self.graphs) >= 32:
                 for header in batch:
                     info = self._execute(executor, *header)
@@ -241,14 +244,14 @@ class SyncCAM(CAM):
                 for i, header in enumerate(batch):
                     self._execute(executor, *header, info=meta[i])
             self.pool = graph.pool()
-            self.graphs[batch] = entry = (graph, meta)
+            self.graphs[packet] = entry = (graph, meta, batch)
             if self.shard == 0:
                 print(
                     f"CAMP2P FFN graph captured source={batch[0][0]} rows={batch[0][1]} "
                     f"operations={len(batch)} graphs={len(self.graphs)}",
                     flush=True,
                 )
-        graph, meta = entry
+        graph, meta, batch = entry
         graph.replay()
         self.replays += 1
         if self.shard == 0 and (first or self.replays % 128 == 0):
