@@ -560,11 +560,22 @@ def dcp_cyclic_slice_cpu_tensor(
     tile: int = CYCLIC_INDEXER_TILE,
 ) -> torch.Tensor:
     """Block-cyclic slice of a 1D CPU tensor matching ``dcp_cyclic_pack_indexer_inputs_hip``."""
-    parts = [
-        t[s : min(s + tile, q_offset)]
-        for s in range(dcp_rank * tile, q_offset, dcp_size * tile)
-    ]
-    return torch.cat(parts, dim=0) if parts else t[:0]
+    # Build one strided view of the rank's tiles. The indexer calls this on
+    # each dense prefill layer, even when reusing the batch's FP4 schedules.
+    start = dcp_rank * tile
+    if start >= q_offset:
+        return t[:0]
+    stride = dcp_size * tile
+    rows = t[start:q_offset]
+    if rows.numel() <= stride:
+        return rows[:tile].clone(memory_format=torch.contiguous_format)
+
+    blocks = rows.unfold(0, tile, stride)
+    # unfold drops a partial tile. Only the rank owning it has 0 < tail < tile.
+    tail = rows.numel() % stride
+    if 0 < tail < tile:
+        return torch.cat((blocks.reshape(-1), rows[-tail:]))
+    return blocks.clone(memory_format=torch.contiguous_format).view(-1)
 
 
 def dcp_cyclic_unshuffle_topk_hip(
