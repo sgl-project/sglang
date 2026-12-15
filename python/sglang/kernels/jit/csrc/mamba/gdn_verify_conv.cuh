@@ -112,7 +112,7 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ 
   for (int t = 0; t < kS; ++t)
     p.out[(n * kS + t) * p.s_out + c] = pack(o[0][t], o[1][t]);
   constexpr int kWinPairs = (kS + 2) / 2;
-  // Window rows of channels 2c then 2c+1: state[1..2], then the kS inputs.
+  // Window entries of channel 2c, then 2c+1: state[1..2], then the kS inputs.
   uint32_t* const wdst = p.win + wrow * p.s_win + (kS + 2) * c;
   wdst[0] = (s[0] >> 16) | (s[1] << 16);
 #pragma unroll

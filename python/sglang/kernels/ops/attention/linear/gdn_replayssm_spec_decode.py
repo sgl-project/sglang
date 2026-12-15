@@ -1756,7 +1756,8 @@ def commit_gdn_replayssm_circular(
     active_rows = _use_active_row_commit(
         checkpoint_state, d_cache, k_cache, H, HV, V, K
     )
-    # The tiled commit takes the shapes it supports, given enough programs per SM.
+    # The active-row commit always tiles; otherwise the tiled commit takes the shapes
+    # it supports, given enough programs per SM.
     tiled = active_rows or _use_tiled_commit(
         checkpoint_state, d_cache, k_cache, H, HV, V, K, B, has_track
     )

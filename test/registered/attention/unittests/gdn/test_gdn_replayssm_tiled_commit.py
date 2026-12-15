@@ -193,6 +193,8 @@ def test_active_row_commit_equals_stock(track, rows_kind):
     state, caches, rows, cursors = _case(
         0, residual=True, track=track, heads=(H, HV), rows_kind=rows_kind
     )
+    if track:
+        rows["mamba_track_indices"][0] = -1  # row 0 folds without a track snapshot
     with (
         mock.patch.object(gdn, "is_sm100_supported", return_value=False),
         mock.patch.object(gdn, "_use_tiled_commit", return_value=False),
