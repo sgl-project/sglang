@@ -9,6 +9,7 @@ import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
+    get_token_ids_logprobs,
     get_token_ids_logprobs_chunk,
 )
 from sglang.srt.managers.req_types import TokenIdRows
@@ -63,6 +64,30 @@ def test_mixed_batch_across_logprob_chunks(normalized, copy_to_pinned_cpu):
     for got, want in zip(values, expected):
         for got_row, want_row in zip(got, want):
             assert got_row == pytest.approx(want_row, abs=1e-6)
+
+
+@pytest.mark.parametrize("no_copy_to_cpu", [False, True])
+@pytest.mark.parametrize(
+    "ids",
+    [
+        [[6, 0, 6], [2, 1, 5]],
+        [[1], [1, 2]],
+        [[2, 1], None, [], [0]],
+        [[3, 3]],
+    ],
+)
+def test_decode_requested_token_ids(ids, no_copy_to_cpu):
+    logprobs = torch.arange(7 * len(ids), dtype=torch.float32).view(7, -1).t()
+    values, indices = get_token_ids_logprobs(logprobs, ids, no_copy_to_cpu)
+
+    assert indices == [row or [] for row in ids]
+    assert len(values) == len(ids)
+    for i, row in enumerate(values):
+        expected = logprobs[i, indices[i]]
+        if no_copy_to_cpu:
+            assert torch.equal(row, expected)
+        else:
+            assert row == expected.tolist()
 
 
 def test_sampled_token_reports_none():
