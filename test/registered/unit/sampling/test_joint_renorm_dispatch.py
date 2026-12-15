@@ -51,7 +51,7 @@ class TestJointRenormDispatch(CustomTestCase):
         )
 
     def test_fused_kernel_runs_once_with_bound(self):
-        probs = torch.rand(2, 8)
+        probs = torch.rand(4, 32)
         calls = []
 
         def fused(probs, top_ks, top_ps, max_keep):
@@ -67,7 +67,7 @@ class TestJointRenormDispatch(CustomTestCase):
         self.assertEqual(calls, [([20, 20, 5, 5], expected_ps, 20)])
 
     def test_two_step_when_no_bound(self):
-        probs = torch.rand(2, 8)
+        probs = torch.rand(4, 32)
         order = []
 
         def top_p(probs, top_ps):
@@ -91,7 +91,7 @@ class TestJointRenormDispatch(CustomTestCase):
     def test_two_step_without_platform_kernel(self):
         # A sgl-kernel-npu wheel that predates the fused operator: the branch
         # is skipped, so the filters the call site passed in must run.
-        probs = torch.rand(2, 8)
+        probs = torch.rand(4, 32)
         order = []
 
         def top_p(probs, top_ps):
@@ -109,7 +109,7 @@ class TestJointRenormDispatch(CustomTestCase):
         self.assertEqual(order, ["top_p", "top_k"])
 
     def test_two_step_when_only_top_k_applies(self):
-        probs = torch.rand(2, 8)
+        probs = torch.rand(4, 32)
         order = []
 
         def top_p(probs, top_ps):
