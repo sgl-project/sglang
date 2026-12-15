@@ -73,6 +73,15 @@ inline auto get_hip_memcpy_batch_async() -> HipMemcpyBatchAsyncFn {
 }
 #endif
 
+// Calls f(first_page, num_pages) once per run of pages whose destination slots are
+// contiguous, so each run is one copy instead of one copy per page.
+template <typename F>
+inline void for_each_contiguous_page_run(const int64_t* dst, int64_t num_pages, int64_t page_size, F&& f) {
+  for (int64_t begin = 0, page = 1; page <= num_pages; ++page)
+    if (page == num_pages || dst[page * page_size] != dst[(page - 1) * page_size] + page_size)
+      f(begin, page - begin), begin = page;
+}
+
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
@@ -93,13 +102,14 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    for_each_contiguous_page_run(dst_indices_ptr, num_pages, page_size, [&](int64_t page_offset, int64_t run_pages) {
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
-    }
+      RuntimeDeviceCheck(cudaMemcpyAsync(
+          dst_ptr, src_ptr, src_page_bytes * static_cast<size_t>(run_pages), cudaMemcpyDeviceToHost, stream));
+    });
   }
 }
 
@@ -139,15 +149,15 @@ inline bool try_copy_page_first_pages_batch(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     host::RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : host::irange(num_pages)) {
+    for_each_contiguous_page_run(dst_indices_ptr, num_pages, page_size, [&](int64_t page_offset, int64_t run_pages) {
       char* src_ptr = static_cast<char*>(src_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
       batch_srcs.push_back(src_ptr);
       batch_dsts.push_back(dst_ptr);
-      batch_sizes.push_back(src_page_bytes);
-    }
+      batch_sizes.push_back(src_page_bytes * static_cast<size_t>(run_pages));
+    });
   }
 
   hipMemcpyAttributes attrs{};
@@ -155,7 +165,15 @@ inline bool try_copy_page_first_pages_batch(
   size_t attrs_idx = 0;
   size_t fail_idx = std::numeric_limits<size_t>::max();
   const hipError_t err = copy_fn(
-      batch_dsts.data(), batch_srcs.data(), batch_sizes.data(), num_copies, &attrs, &attrs_idx, 1, &fail_idx, stream);
+      batch_dsts.data(),
+      batch_srcs.data(),
+      batch_sizes.data(),
+      batch_sizes.size(),
+      &attrs,
+      &attrs_idx,
+      1,
+      &fail_idx,
+      stream);
   if (err == hipErrorNotSupported && fail_idx == std::numeric_limits<size_t>::max()) {
     (void)hipGetLastError();
     return false;
@@ -205,15 +223,15 @@ inline bool try_copy_page_first_pages_batch(
     if (tensor_id == 0) {
       first_page_bytes = src_page_bytes;
     }
-    for (const auto page_offset : host::irange(num_pages)) {
+    for_each_contiguous_page_run(dst_indices_ptr, num_pages, page_size, [&](int64_t page_offset, int64_t run_pages) {
       char* src_ptr = static_cast<char*>(src_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
       batch_srcs.push_back(src_ptr);
       batch_dsts.push_back(dst_ptr);
-      batch_sizes.push_back(src_page_bytes);
-    }
+      batch_sizes.push_back(src_page_bytes * static_cast<size_t>(run_pages));
+    });
   }
   if (first_page_bytes < kLargeCopyThresholdBytes) {
     return false;
@@ -233,7 +251,7 @@ inline bool try_copy_page_first_pages_batch(
       batch_dsts.data(),
       batch_srcs.data(),
       batch_sizes.data(),
-      num_copies,
+      batch_sizes.size(),
       &attrs,
       attrs_idxs.data(),
       1,
@@ -389,6 +407,18 @@ struct HiCacheStagedWriteBackKernel {
   }
 };
 
+template <int64_t kGroupBytes, bool kIsMLA>
+inline void
+launch_page_unified_relayout(const HicachePageUnifiedRelayoutParams& params, const uint8_t index_bits, DLDevice dev) {
+  using namespace host;
+  // Grid-stride traversal keeps large transfers within CUDA's grid limits.
+  constexpr uint32_t kThreads = 256;
+  const auto blocks = static_cast<uint32_t>(std::min<uint64_t>(div_ceil(params.total_vecs, uint64_t{kThreads}), 65535));
+  const auto kernel = index_bits == 32 ? hicache_page_unified_relayout_kernel<int32_t, kGroupBytes, kIsMLA>
+                                       : hicache_page_unified_relayout_kernel<int64_t, kGroupBytes, kIsMLA>;
+  LaunchKernel(blocks, kThreads, dev)(kernel, params);
+}
+
 template <int64_t kGroupBytes, bool kIsMLA = false>
 struct HiCachePageUnifiedWriteBackKernel {
   static void
@@ -440,20 +470,61 @@ struct HiCachePageUnifiedWriteBackKernel {
         .num_layers = L.unwrap(),
         .page_size = page_size,
     };
-    // Grid-stride traversal keeps large transfers within CUDA's grid limits.
-    constexpr uint32_t kThreads = 256;
-    const auto blocks =
-        static_cast<uint32_t>(std::min<uint64_t>(div_ceil(params.total_vecs, uint64_t{kThreads}), 65535));
-    const auto kernel = index_dtype.unwrap().bits == 32
-                            ? hicache_page_unified_relayout_kernel<int32_t, kGroupBytes, kIsMLA>
-                            : hicache_page_unified_relayout_kernel<int64_t, kGroupBytes, kIsMLA>;
     const auto dev = device.unwrap();
-    LaunchKernel(blocks, kThreads, dev)(kernel, params);
+    launch_page_unified_relayout<kGroupBytes, kIsMLA>(params, index_dtype.unwrap().bits, dev);
     const auto stream = LaunchKernel::resolve_device(dev);
     // The flattened tensors have one row per page (a single latent cache for MLA).
     if (!try_copy_page_first_pages_batch({staging}, {dst}, dst_ids, P.unwrap(), 1, dev.device_id, stream)) {
       copy_page_first_pages_fallback({staging}, {dst}, dst_ids, P.unwrap(), 1, stream);
     }
+  }
+};
+
+// The relayout alone, into device staging that the direct linker's store reads
+// in place: one run per head group of a page instead of one per token.
+template <int64_t kGroupBytes, bool kIsMLA = false>
+struct HiCachePageUnifiedRelayoutKernel {
+  static void
+  run(const tvm::ffi::TensorView staging,
+      const tvm::ffi::TensorView k_ptr_src,
+      const tvm::ffi::TensorView v_ptr_src,
+      const tvm::ffi::TensorView src_pages,
+      const int64_t num_groups,
+      const int64_t page_size) {
+    using namespace host;
+    auto P = SymbolicSize{"page count"};
+    auto L = SymbolicSize{"layer count"};
+    auto B = SymbolicSize{"page elements"};
+    auto dtype = SymbolicDType{};
+    auto index_dtype = SymbolicDType{};
+    auto device = SymbolicDevice{};
+    TensorMatcher({L}).with_dtype<uint64_t>().with_device<kDLGPU>(device).verify(k_ptr_src);
+    if constexpr (!kIsMLA) {
+      TensorMatcher({L}).with_dtype<uint64_t>().with_device<kDLGPU>(device).verify(v_ptr_src);
+    }
+    TensorMatcher({P}).with_dtype<int32_t, int64_t>(index_dtype).with_device<kDLGPU>(device).verify(src_pages);
+    TensorMatcher({P, B}).with_dtype(dtype).with_device<kDLGPU>(device).verify(staging);
+    RuntimeCheck(num_groups > 0 && page_size > 0 && L.unwrap() > 0, "Page-unified relayout: invalid dimensions");
+    RuntimeCheck(!kIsMLA || num_groups == 1, "Page-unified MLA relayout: expected one latent group");
+    constexpr int64_t kComponents = kIsMLA ? 1 : 2;
+    RuntimeCheck(
+        B.unwrap() * dtype_bytes(dtype.unwrap()) == num_groups * L.unwrap() * kComponents * page_size * kGroupBytes,
+        "Page-unified relayout: page byte size mismatch");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(staging.data_ptr()) % 16 == 0, "Staging must be 16-byte aligned");
+    if (P.unwrap() == 0) {
+      return;
+    }
+    const auto params = HicachePageUnifiedRelayoutParams{
+        .staging = staging.data_ptr(),
+        .k_ptr_src = k_ptr_src.data_ptr(),
+        .v_ptr_src = kIsMLA ? nullptr : v_ptr_src.data_ptr(),
+        .src_pages = src_pages.data_ptr(),
+        .total_vecs = static_cast<uint64_t>(P.unwrap()) * B.unwrap() * dtype_bytes(dtype.unwrap()) / 16,
+        .num_groups = num_groups,
+        .num_layers = L.unwrap(),
+        .page_size = page_size,
+    };
+    launch_page_unified_relayout<kGroupBytes, kIsMLA>(params, index_dtype.unwrap().bits, device.unwrap());
   }
 };
 
