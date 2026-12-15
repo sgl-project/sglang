@@ -52,7 +52,7 @@ def _rmsnorm_scale_shift_kernel(
     BLOCK_SIZE_SEQ: tl.constexpr,
     BLOCK_SIZE_DIM: tl.constexpr,
 ):
-    seq_blk_id = tl.program_id(0)
+    seq_blk_id = tl.program_id(0).to(tl.int64)
     seq_id = seq_blk_id * BLOCK_SIZE_SEQ
 
     seq_offset = seq_id + tl.arange(0, BLOCK_SIZE_SEQ)[:, None]
