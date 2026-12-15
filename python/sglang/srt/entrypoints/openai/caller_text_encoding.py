@@ -20,8 +20,9 @@ Cutting is only id-preserving when the normalizer and the pre-tokenizer act on
 each piece independently of its place in the sequence. SentencePiece-style
 backends -- a Metaspace pre-tokenizer that prepends its word separator
 (``prepend_scheme="first"`` or ``"always"``) or a ``Prepend`` normalizer --
-rewrite whatever starts a sequence, so each slice would gain a space and the
-mask is left off: those tokenizers keep today's encoding.
+rewrite whatever starts a sequence, and so does a ByteLevel pre-tokenizer with
+``add_prefix_space``, so each slice would gain a space and the mask is left off:
+those tokenizers keep today's encoding.
 
 Caller text is the content of system, developer, user and tool messages, tool
 call names and arguments, and the tool schemas. An assistant message's own
@@ -91,18 +92,18 @@ class _SpellingEncoder:
                 if self.backend.pre_tokenizer is not None
                 else [(text, None)]
             )
-            # Both steps must leave the spelling alone. Metaspace and Prepend
-            # prepend a word separator at position 0, and ``decode`` drops a
-            # leading one, so the decode check below would accept ids that
-            # decode to the spelling with a space in front of it.
-            if text == spelling and "".join(piece for piece, _ in pieces) == text:
-                ids = [
-                    t.id
-                    for piece, _ in pieces
-                    for t in self.backend.model.tokenize(piece)
-                ]
-                if not ids or self.tokenizer.decode(ids) != spelling:
-                    ids = None
+            # The pieces need not join back to the spelling: ByteLevel rewrites
+            # the characters of every one of them, and the decode check below
+            # compares against the spelling as it was added. What a decode check
+            # alone cannot tell apart -- a word separator injected at position 0
+            # that the decoder strips again -- is a backend that rewrites the
+            # start of a sequence, and `_cut_safe` rejects those before an
+            # encoder is built for one.
+            ids = [
+                t.id for piece, _ in pieces for t in self.backend.model.tokenize(piece)
+            ]
+            if not ids or self.tokenizer.decode(ids) != spelling:
+                ids = None
         except Exception:
             ids = None
         self._ids[spelling] = ids
@@ -117,6 +118,19 @@ def _normalizer_safe(cfg: Optional[Dict[str, Any]]) -> bool:
     return cfg.get("type") not in _UNSAFE_NORMALIZERS
 
 
+def _prefixes_sequence_start(cfg: Optional[Dict[str, Any]]) -> bool:
+    """Whether a pre-tokenizer prepends its word separator to whatever starts a
+    sequence. ByteLevel does when ``add_prefix_space`` is on, exactly like
+    Metaspace with ``prepend_scheme="first"`` or ``"always"``, so every slice cut
+    after a placeholder would gain a leading space. `_pre_tokenizer_safe` accepts
+    ByteLevel whatever its settings are, so read them here."""
+    if cfg is None:
+        return False
+    if cfg.get("type") == "Sequence":
+        return any(_prefixes_sequence_start(c) for c in cfg.get("pretokenizers", []))
+    return cfg.get("type") == "ByteLevel" and bool(cfg.get("add_prefix_space"))
+
+
 def _cut_safe(backend: Any) -> bool:
     """Whether the rendered prompt can be cut at a spelling and each slice
     encoded on its own: the normalizer and the pre-tokenizer must act on each
@@ -128,8 +142,11 @@ def _cut_safe(backend: Any) -> bool:
             "Cannot read the backend configuration of %r", backend, exc_info=True
         )
         return False
-    return _normalizer_safe(cfg.get("normalizer")) and _pre_tokenizer_safe(
-        cfg.get("pre_tokenizer")
+    pre_tokenizer = cfg.get("pre_tokenizer")
+    return (
+        _normalizer_safe(cfg.get("normalizer"))
+        and _pre_tokenizer_safe(pre_tokenizer)
+        and not _prefixes_sequence_start(pre_tokenizer)
     )
 
 

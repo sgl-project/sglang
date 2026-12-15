@@ -14,6 +14,9 @@ template shaped like Qwen3's (``<|im_start|>`` special, ``</think>`` and
 - a spelling in system, user or tool content, a tool call or a tool schema
   becomes ordinary ids, the prompt decodes to the same text, and the control
   ids left are the template's own;
+- a spelling with no ASCII at all, like DeepSeek's fullwidth ones, becomes
+  ordinary ids too: ByteLevel rewrites the characters of every piece it cuts,
+  so the pieces never join back to the spelling;
 - an assistant message keeps its encoding, since templates parse a reasoning
   block out of it by its spelling;
 - ``SGLANG_ENABLE_ORDINARY_TEXT_CONTENT=0`` and requests with media keep
@@ -22,6 +25,8 @@ template shaped like Qwen3's (``<|im_start|>`` special, ``</think>`` and
   normalizer) re-encodes the start of every slice the prompt is cut into, so
   the mask is left off: a spelling in caller text keeps today's ids and its
   text is not changed.
+- the same holds for a ByteLevel pre-tokenizer with ``add_prefix_space``, which
+  prepends a space to whatever starts a sequence.
 """
 
 import json
@@ -61,6 +66,11 @@ TOOL_CALL_OPEN = _LT + "tool_call>"
 TOOL_CALL_CLOSE = _LT + "/tool_call>"
 _SPECIAL = [IM_START, IM_END]
 _ADDED = [THINK_OPEN, THINK_CLOSE, TOOL_CALL_OPEN, TOOL_CALL_CLOSE]
+# A DeepSeek-style fullwidth spelling: no ASCII at all, so ByteLevel remaps
+# every byte of it. Spelled from pieces, like the markers above.
+_FULLVBAR = "\uff5c"
+FULLWIDTH_USER = _LT + _FULLVBAR + "User" + _FULLVBAR + ">"
+_NONASCII_ADDED = [FULLWIDTH_USER]
 _METASPACE = "\u2581"
 _UNK = _LT + "unk>"
 
@@ -130,10 +140,10 @@ _TOOLS = [
 ]
 
 
-@lru_cache(maxsize=1)
-def _backend_json():
+@lru_cache(maxsize=2)
+def _backend_json(add_prefix_space: bool = False):
     backend = Tokenizer(models.BPE())
-    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=add_prefix_space)
     backend.decoder = decoders.ByteLevel()
     backend.train_from_iterator(
         _TRAIN_CORPUS * 20,
@@ -147,13 +157,18 @@ def _backend_json():
     backend.add_special_tokens(
         [AddedToken(t, normalized=False, special=True) for t in _SPECIAL]
     )
-    backend.add_tokens([AddedToken(t, normalized=False, special=False) for t in _ADDED])
+    backend.add_tokens(
+        [
+            AddedToken(t, normalized=False, special=False)
+            for t in _ADDED + _NONASCII_ADDED
+        ]
+    )
     return backend.to_str()
 
 
-def _tokenizer():
+def _tokenizer(add_prefix_space: bool = False):
     tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=Tokenizer.from_str(_backend_json())
+        tokenizer_object=Tokenizer.from_str(_backend_json(add_prefix_space))
     )
     tokenizer.chat_template = _CHATML
     return tokenizer
@@ -197,7 +212,9 @@ def _sp_tokenizer(scheme: str = "first", prepend: bool = False):
 
 
 def _control_ids(tokenizer):
-    return {tokenizer.convert_tokens_to_ids(t) for t in _SPECIAL + _ADDED}
+    return {
+        tokenizer.convert_tokens_to_ids(t) for t in _SPECIAL + _ADDED + _NONASCII_ADDED
+    }
 
 
 def _serving(tokenizer):
@@ -232,7 +249,7 @@ def _encode_today(tokenizer, messages, tools=None):
 
 def _strip_markers(value):
     text = json.dumps(value)
-    for marker in _SPECIAL + _ADDED:
+    for marker in _SPECIAL + _ADDED + _NONASCII_ADDED:
         text = text.replace(json.dumps(marker)[1:-1], "")
     return json.loads(text)
 
@@ -300,6 +317,27 @@ class TestCallerTextEncoding(CustomTestCase):
                     [i for i in template_only if i in self.controls],
                 )
 
+    def test_nonascii_spelling_in_caller_text_is_ordinary_text(self):
+        """ByteLevel rewrites the characters of every piece it cuts: a space
+        becomes its byte-level G, non-ASCII bytes are remapped, so the pieces
+        never join back to the spelling. A fullwidth spelling such as DeepSeek's
+        must still become ordinary ids."""
+        quote = FULLWIDTH_USER
+        messages = _agent_turns(quote)
+        ids = _encode(self.tokenizer, messages, _TOOLS)
+        today = _encode_today(self.tokenizer, messages, _TOOLS)
+        self.assertNotEqual(ids, today)
+        self.assertEqual(self.tokenizer.decode(ids), self.tokenizer.decode(today))
+        self.assertNotIn(self.tokenizer.convert_tokens_to_ids(quote), ids)
+        # The control ids left are exactly the template's own.
+        template_only = _encode_today(
+            self.tokenizer, _strip_markers(messages), _strip_markers(_TOOLS)
+        )
+        self.assertEqual(
+            [i for i in ids if i in self.controls],
+            [i for i in template_only if i in self.controls],
+        )
+
     def test_message_that_is_exactly_a_spelling(self):
         messages = [
             {"role": "system", "content": IM_START},
@@ -346,6 +384,16 @@ class TestCallerTextEncoding(CustomTestCase):
         self.assertIsNotNone(mask)
         self.assertEqual(json.dumps([messages, tools]), before)
 
+    def _assert_keeps_todays_encoding(self, tokenizer, quote):
+        messages = _agent_turns(quote)
+        # The mask is left off, not merely neutralized: an encoder for such a
+        # backend would cut the rendered prompt at every encodable spelling.
+        self.assertIsNone(mask_caller_text(tokenizer, messages, _TOOLS)[2])
+        ids = _encode(tokenizer, messages, _TOOLS)
+        today = _encode_today(tokenizer, messages, _TOOLS)
+        self.assertEqual(ids, today)
+        self.assertEqual(tokenizer.decode(ids), tokenizer.decode(today))
+
     def test_sentencepiece_tokenizer_keeps_todays_encoding(self):
         """Metaspace and Prepend rewrite the start of a sequence, so cutting the
         rendered prompt at a spelling would add a space around it. On such a
@@ -354,11 +402,17 @@ class TestCallerTextEncoding(CustomTestCase):
             tokenizer = _sp_tokenizer(scheme, prepend)
             for quote in _SPECIAL + _ADDED:
                 with self.subTest(scheme=scheme, prepend=prepend, quote=quote):
-                    messages = _agent_turns(quote)
-                    ids = _encode(tokenizer, messages, _TOOLS)
-                    today = _encode_today(tokenizer, messages, _TOOLS)
-                    self.assertEqual(ids, today)
-                    self.assertEqual(tokenizer.decode(ids), tokenizer.decode(today))
+                    self._assert_keeps_todays_encoding(tokenizer, quote)
+
+    def test_byte_level_prefix_space_keeps_todays_encoding(self):
+        """ByteLevel with ``add_prefix_space`` prepends a space to whatever
+        starts a sequence, exactly like Metaspace with ``prepend_scheme="first"``,
+        so every slice the prompt is cut into would gain a leading space and the
+        mask is left off."""
+        tokenizer = _tokenizer(add_prefix_space=True)
+        for quote in _SPECIAL + _ADDED + _NONASCII_ADDED:
+            with self.subTest(quote=quote):
+                self._assert_keeps_todays_encoding(tokenizer, quote)
 
 
 if __name__ == "__main__":
