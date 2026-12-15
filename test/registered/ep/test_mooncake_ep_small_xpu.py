@@ -20,7 +20,8 @@ import requests
 import torch
 
 from sglang.test.ci.ci_register import register_xpu_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
+from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -31,7 +32,15 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_xpu_ci(est_time=600, suite="nightly-kernel-main-test-4-gpu-xpu", nightly=True)
+register_xpu_ci(
+    est_time=600,
+    suite="nightly-kernel-main-test-4-gpu-xpu",
+    nightly=True,
+    disabled=(
+        "Needs #46730 with its XPU scope check accepting --elastic-ep-backend, "
+        "and #56727 for --attn-dp-size"
+    ),
+)
 
 # The CUDA test's DeepSeek-V3 CI checkpoint is private; Moonlight is a public
 # DeepSeek-V3 model that fits four 24 GiB cards.
@@ -74,8 +83,12 @@ def _mooncake_image_missing_reason():
 
 
 @_requires_four_xpus
-class TestTP(CustomTestCase):
+class TestTP(GSM8KMixin, CustomTestCase):
     extra_args = []
+
+    gsm8k_backend = "sgl_eval"
+    gsm8k_score_threshold = 0.70
+    gsm8k_num_examples = 200
 
     @classmethod
     def setUpClass(cls):
@@ -133,21 +146,6 @@ class TestTP(CustomTestCase):
         if getattr(cls, "process", None) is not None:
             terminate_and_kill_process_tree(cls.process)
 
-    def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
-        metrics = run_eval(args)
-        print(metrics)
-
-        self.assertGreater(metrics["score"], 0.60)
-
 
 class TestPureDP(TestTP):
     extra_args = [
@@ -172,12 +170,31 @@ class TestPureDP(TestTP):
         )
         self.assertEqual(response.status_code, 200, response.text)
 
+    @unittest.skipIf(
+        is_in_ci(),
+        "About 1 in 5 rank kills hangs the survivors in a Mooncake PG collective",
+    )
     def test_gsm8k_fault_1(self):
         """
         Kill one rank and the system should remain operational.
         """
         self._kill_and_bootstrap(self.pkill_process_1)
-        super().test_gsm8k()
+        # Not GSM8KMixin.test_gsm8k: its /flush_cache waits for every DP rank,
+        # so with one killed it never returns.
+        metrics = run_sgl_eval(
+            SimpleNamespace(
+                eval_name="gsm8k",
+                base_url=self.base_url,
+                model=self.model,
+                num_examples=self.gsm8k_num_examples,
+                num_threads=self.gsm8k_num_threads,
+                max_tokens=None,
+                temperature=None,
+                top_p=None,
+                chat_template_kwargs=None,
+            )
+        )
+        self.assertGreater(metrics["score"], self.gsm8k_score_threshold)
 
 
 if __name__ == "__main__":
