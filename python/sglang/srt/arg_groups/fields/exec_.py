@@ -630,6 +630,14 @@ class ExecMamba(msgspec.Struct):
             choices=[2, 3],
         ),
     ] = 2
+    enable_hybrid_cache_prompt_end_checkpoint: A[
+        bool,
+        "At --hybrid-cache-checkpoints-level 2, also checkpoint each request's "
+        "recurrent state once its prompt is complete. A chat's next turn usually "
+        "diverges just before that point, so it resumes there instead of "
+        "recomputing from an earlier checkpoint. A PD prefill worker always does "
+        "this.",
+    ] = False
     enable_mamba_cache_stochastic_rounding: A[
         bool,
         "Enable stochastic rounding when writing FP16 Mamba SSM cache states. Requires --mamba-ssm-dtype float16 and CUDA. With --mamba-backend triton, requires SM100.",
