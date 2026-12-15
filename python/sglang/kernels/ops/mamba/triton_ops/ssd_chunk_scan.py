@@ -25,16 +25,17 @@ def _load_chunk_scan_state(
     mask,
     use_initial_state,
     HAS_INITSTATES: tl.constexpr,
+    out_dtype: tl.constexpr,
 ):
     # Load values inside each branch instead of merging pointers from distinct
     # allocations, which Ascend Triton (especially A3) cannot lower.
     if HAS_INITSTATES:
         if use_initial_state:
-            state = tl.load(initial_states_ptrs, mask=mask, other=0.0).to(tl.float32)
+            state = tl.load(initial_states_ptrs, mask=mask, other=0.0).to(out_dtype)
         else:
-            state = tl.load(states_ptrs, mask=mask, other=0.0).to(tl.float32)
+            state = tl.load(states_ptrs, mask=mask, other=0.0).to(out_dtype)
     else:
-        state = tl.load(states_ptrs, mask=mask, other=0.0).to(tl.float32)
+        state = tl.load(states_ptrs, mask=mask, other=0.0).to(out_dtype)
     return state
 
 
@@ -452,8 +453,8 @@ def _chunk_scan_fwd_kernel(
                 (offs_k_dstate[:, None] < dstate) & (offs_n[None, :] < hdim),
                 use_initial_state,
                 HAS_INITSTATES,
+                C_ptr.dtype.element_ty,
             )
-            prev_states = prev_states.to(C_ptr.dtype.element_ty)
             acc = tl.dot(C, prev_states) * scale_m[:, None]
         else:
             for k in range(0, dstate, BLOCK_SIZE_K):
@@ -470,13 +471,13 @@ def _chunk_scan_fwd_kernel(
                     (offs_k_dstate[:, None] < dstate - k) & (offs_n[None, :] < hdim),
                     use_initial_state,
                     HAS_INITSTATES,
+                    C_ptr.dtype.element_ty,
                 )
-                prev_states = prev_states.to(C_ptr.dtype.element_ty)
                 acc += tl.dot(C, prev_states)
-                C_ptrs += BLOCK_SIZE_K
-                prev_states_ptrs += BLOCK_SIZE_K
+                C_ptrs += BLOCK_SIZE_K * stride_C_dstate
+                prev_states_ptrs += BLOCK_SIZE_K * stride_states_dstate
                 if HAS_INITSTATES:
-                    initial_states_ptrs += BLOCK_SIZE_K
+                    initial_states_ptrs += BLOCK_SIZE_K * stride_init_states_dstate
             acc *= scale_m[:, None]
 
     offs_k = tl.arange(0, BLOCK_SIZE_K) + c_off
