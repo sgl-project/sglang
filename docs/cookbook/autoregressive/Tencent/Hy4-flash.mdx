@@ -3,8 +3,10 @@ title: Hy4-flash
 description: "Deploy Tencent Hy4-flash with SGLang — launch recipes for the ~220B Mixture-of-Experts model with sparse + sliding-window attention and Engram memory, in BF16 and FP8 on H200, B300 and GB300."
 tag: NEW
 modalities: [text]
-capabilities: [vlm, mllm]
+capabilities: [vlm, mllm, moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 

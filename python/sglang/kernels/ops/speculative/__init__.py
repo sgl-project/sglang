@@ -111,6 +111,21 @@ for _fn in (
             capabilities=CUDA_ONLY,
         )
     )
+for _fn in (
+    "corrector_norm_gemm",
+    "corrector_residual",
+    "corrector_head_correction",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"speculative.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.speculative.domino_rollout_fused:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.CUDA, CapabilityRequirement.HIP}
+            ),
+        )
+    )
 del _fn
 
 # Checked bitwise against the stock tree sampler on SM 10.x only.
@@ -145,6 +160,13 @@ register_kernel(
         capabilities=frozenset(
             {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))}
         ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="speculative.resolve_draft_params_by_slot_triton",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dspark.draft_params:resolve_draft_params_by_slot_triton",
     )
 )
 
