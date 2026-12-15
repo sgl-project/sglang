@@ -107,6 +107,10 @@ configure_environment() {
         # rebuild unless the last install ran to completion.
         UV_VENV_COMPLETE_MARKER="$UV_VENV/.install-complete"
         if [ ! -f "$UV_VENV_COMPLETE_MARKER" ]; then
+            if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+                echo "ERROR: rootless CI requires the image's completed environment: $UV_VENV"
+                return 1
+            fi
             rm -rf "$UV_VENV"
             uv venv "$UV_VENV" --python "$CI_PYTHON_VER" --python-preference only-managed --seed
         fi
@@ -254,6 +258,9 @@ install_apt_packages() {
 
     if [ ${#MISSING_APT_PACKAGES[@]} -eq 0 ]; then
         echo "All required apt packages are already installed, skipping apt-get"
+    elif [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        echo "ERROR: rootless CI image lacks required system packages: ${MISSING_APT_PACKAGES[*]}"
+        return 1
     else
         echo "Installing missing apt packages: ${MISSING_APT_PACKAGES[*]}"
         apt-get update || true
@@ -298,6 +305,11 @@ install_gdrcopy() {
         echo "GDRCopy userspace library is already installed"
         mark_step_done "${FUNCNAME[0]}"
         return
+    fi
+
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        echo "ERROR: rootless image must provide libgdrapi.so; system installation is disabled"
+        return 1
     fi
 
     local gdrcopy_root=/opt/gdrcopy
@@ -372,7 +384,14 @@ clean_site_packages() {
     fi
 
     # Install protoc + Rust toolchain (needed by setuptools-rust, e.g. the native gRPC extension)
-    bash "${SCRIPT_DIR}/../utils/install_rust_protoc.sh"
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        # Protoc is an image prerequisite; never invoke its system installer.
+        command -v protoc >/dev/null || { echo "ERROR: rootless image must provide protoc"; return 1; }
+        protoc --version
+        bash "${SCRIPT_DIR}/../utils/install_rustup.sh"
+    else
+        bash "${SCRIPT_DIR}/../utils/install_rust_protoc.sh"
+    fi
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
 
     # Same-step counterpart of the PATH export above: install_rustup.sh exports
@@ -618,6 +637,10 @@ require_prebuilt_rust_exts() {
     # setup_pip_toolchain uninstalls sglang, so clearing it here still reaches
     # install_sglang below - setup.py reads it from the environment at build time.
     if [ "${SGLANG_BUILD_RUST_EXTS:-}" != "none" ]; then
+        if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+            echo "ERROR: rootless CI requires downloaded Rust artifacts; source-build fallback is disabled"
+            return 1
+        fi
         mark_step_done "${FUNCNAME[0]}"
         return
     fi
@@ -639,6 +662,10 @@ require_prebuilt_rust_exts() {
     [ -f "python/sglang/srt/mem_cache/rust_tree_core/mem_cache_inspection${suffix}" ] \
         || missing+=("mem_cache_inspection")
     if [ ${#missing[@]} -gt 0 ]; then
+        if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+            echo "ERROR: rootless CI lacks matching Rust artifacts ${suffix} for: ${missing[*]}; source-build fallback is disabled"
+            return 1
+        fi
         echo "::warning::no prebuilt Rust extension ${suffix} for: ${missing[*]}; building from source"
         ls -l python/sglang/srt/rust_extensions/_*.so 2>/dev/null || echo "(no extension modules at all)"
         ls -l python/sglang/srt/mem_cache/rust_tree_core/mem_cache*.so 2>/dev/null || true
@@ -662,10 +689,13 @@ install_sglang() {
     fi
     echo "Installing python extras: [${EXTRAS}]"
     # editable checkout paths are identical across runner containers; keep
-    # distribution locks separate while reusing each runner's warm cache
+    # distribution locks separate while reusing each runner's warm cache.
+    # Keep these caches outside the shared uv cache root: `uv cache prune`
+    # (ci_cleanup_venv.sh) deletes any unknown directory there, including
+    # caches other runners are installing from.
     local editable_cache_dir="${UV_CACHE_DIR:-${CI_CACHE_DIR}/uv}"
     if [ -n "${RUNNER_NAME:-}" ]; then
-        editable_cache_dir="${editable_cache_dir}/runners/${RUNNER_NAME}"
+        editable_cache_dir="${editable_cache_dir}-runners/${RUNNER_NAME}"
     fi
     # The extra index keeps the cu134 torch build in scope for pip, which
     # ignores the pyproject's [tool.uv.sources] entry for torch.
@@ -813,8 +843,6 @@ stabilize_flashinfer_jit_paths() {
         return
     fi
 
-    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src"
-
     # Clear stale cached_ops (keep valid compiled kernels)
     if [ -d "${CI_CACHE_DIR}/flashinfer" ]; then
         STALE_COUNT=0
@@ -834,10 +862,19 @@ stabilize_flashinfer_jit_paths() {
     FI_DATA=$(python3 -c "import flashinfer, os; print(os.path.join(os.path.dirname(flashinfer.__file__), 'data'))")
     TVM_INC=$(python3 -c "import tvm_ffi, os; print(os.path.join(os.path.dirname(tvm_ffi.__file__), 'include'))")
 
+    # Jobs on one host can run different FlashInfer or tvm-ffi versions at once
+    # (e.g. a bump PR next to main), so each pair of versions gets its own
+    # directory. It is built in a staging directory and published with an
+    # atomic rename, and is never rewritten in place while other jobs may be
+    # compiling against it.
     FI_VERSION="${FLASHINFER_PYTHON_REQUIRED}"
-    STABLE_CACHE_OK=1
-    if [ ! -d "$STABLE_FI_DIR/flashinfer-data" ] || [ "$(cat "$STABLE_FI_DIR/.version" 2>/dev/null)" != "$FI_VERSION" ]; then
-        STABLE_CACHE_OK=0
+    TVM_FFI_VERSION=$(python3 -c "from importlib.metadata import version; print(version('apache-tvm-ffi'))")
+    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src-${FI_VERSION}-tvm-ffi-${TVM_FFI_VERSION}"
+    STABLE_CACHE_STATE=ok
+    if [ ! -e "$STABLE_FI_DIR" ]; then
+        STABLE_CACHE_STATE=missing
+    elif [ ! -d "$STABLE_FI_DIR/tvm-ffi-include" ]; then
+        STABLE_CACHE_STATE=incomplete
     else
         # A same-version cache can still be incomplete (e.g. a runner lost a
         # packaged file); accepting it would delete the freshly installed
@@ -847,21 +884,38 @@ stabilize_flashinfer_jit_paths() {
         while IFS= read -r rel_file; do
             if [ ! -e "$STABLE_FI_DIR/flashinfer-data/$rel_file" ]; then
                 echo "Stable flashinfer source cache is missing packaged file: $rel_file"
-                STABLE_CACHE_OK=0
+                STABLE_CACHE_STATE=incomplete
                 break
             fi
         done < <(cd "$FI_DATA" && find . \( -type f -o -type l \) | sed 's|^\./||')
     fi
-    if [ "$STABLE_CACHE_OK" != "1" ]; then
-        rm -rf "$STABLE_FI_DIR"
-        mkdir -p "$STABLE_FI_DIR"
-        cp -a "$FI_DATA" "$STABLE_FI_DIR/flashinfer-data"
-        cp -a "$TVM_INC" "$STABLE_FI_DIR/tvm-ffi-include"
-        echo "$FI_VERSION" > "$STABLE_FI_DIR/.version"
-        echo "Copied flashinfer source files to stable path: $STABLE_FI_DIR (version=$FI_VERSION)"
+    if [ "$STABLE_CACHE_STATE" != "ok" ]; then
+        mkdir -p "${CI_CACHE_DIR}/flashinfer"
+        STAGING_DIR=$(mktemp -d "${STABLE_FI_DIR}.tmp.XXXXXX")
+        cp -a "$FI_DATA" "$STAGING_DIR/flashinfer-data"
+        cp -a "$TVM_INC" "$STAGING_DIR/tvm-ffi-include"
+        if [ "$STABLE_CACHE_STATE" = "incomplete" ]; then
+            # Move the broken copy aside so the rename below can replace it.
+            mv -T "$STABLE_FI_DIR" "${STAGING_DIR}.old" || true
+        fi
+        if mv -T "$STAGING_DIR" "$STABLE_FI_DIR"; then
+            echo "Published flashinfer source files to stable path: $STABLE_FI_DIR"
+        elif [ -d "$STABLE_FI_DIR/flashinfer-data" ]; then
+            echo "Another job published $STABLE_FI_DIR first; using its copy"
+            rm -rf "$STAGING_DIR"
+        else
+            echo "Failed to publish $STABLE_FI_DIR" >&2
+            exit 1
+        fi
+        rm -rf "${STAGING_DIR}.old"
     else
-        echo "Stable flashinfer source path up to date (version=$FI_VERSION)"
+        echo "Stable flashinfer source path up to date: $STABLE_FI_DIR"
     fi
+
+    # Each copy is about 0.5 GB: mark this version as used, and drop versions
+    # (and staging leftovers of killed jobs) that no job has used in 3 days.
+    touch "$STABLE_FI_DIR"
+    find "${CI_CACHE_DIR}/flashinfer" -maxdepth 1 -name '_stable_src-*' -mmin +4320 -exec rm -rf {} + || true
 
     rm -rf "$FI_DATA"
     ln -s "$STABLE_FI_DIR/flashinfer-data" "$FI_DATA"
@@ -969,7 +1023,11 @@ install_msa() {
 }
 
 prepare_runner() {
-    bash "${SCRIPT_DIR}/prepare_runner.sh"
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        echo "Rootless job: shared model cache cleanup is disabled"
+    else
+        bash "${SCRIPT_DIR}/prepare_runner.sh"
+    fi
 
     mark_step_done "${FUNCNAME[0]}"
 }
@@ -1086,11 +1144,16 @@ if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
 # ---------------------------------------------------------------------------
 
 main() {
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        python3 "${SCRIPT_DIR}/rootless_runtime_contract.py" environment
+    fi
     configure_environment "$@"
     detect_host
-    kill_existing_processes
-    cleanup_stale_shm
-    repair_stale_nvidia_dkms
+    if [ "${SGLANG_CI_ROOTLESS:-0}" != "1" ]; then
+        kill_existing_processes
+        cleanup_stale_shm
+        repair_stale_nvidia_dkms
+    fi
     install_apt_packages
     install_gdrcopy
     clean_site_packages
