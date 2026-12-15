@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+import logging
+from functools import lru_cache
+from typing import Callable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -40,7 +43,120 @@ from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 
+logger = logging.getLogger(__name__)
+
 _is_npu = is_npu()
+
+# FlashInfer's fused prefill indexer: SM107, BF16 or fp8 (e4m3) q and keys,
+# 4 heads x 128, 512 blocks of 4 tokens.
+_FLASHINFER_PREFILL_TOPK_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
+_FLASHINFER_PREFILL_TOPK_Q_SHAPE = (4, 128)
+_FLASHINFER_PREFILL_TOPK_CONFIG = (
+    512,
+    2048,
+    4,
+)  # block_topk, token_topk, compress_ratio
+# Measured on SM107: the fused kernel wins when no row sees more than 512 blocks,
+# or when the request with the longest context brings at least 512 rows; with
+# fewer such rows the TileLang path is faster. fp8 inputs are widened per call
+# inside FlashInfer and need more rows to win.
+_FLASHINFER_PREFILL_TOPK_MIN_ROWS = 512
+_FLASHINFER_PREFILL_TOPK_MIN_ROWS_FP8 = 1024
+_FLASHINFER_PREFILL_TOPK_MAX_ROW_KEYS = 512
+# Latched by the first failing FlashInfer call; the TileLang path runs from then on.
+_flashinfer_prefill_topk_failed = False
+
+
+@lru_cache(maxsize=None)
+def _flashinfer_prefill_topk_fn() -> Optional[Callable[..., torch.Tensor]]:
+    try:
+        from flashinfer import qsa_prefill_topk_indexer
+    except ImportError:
+        return None
+    return qsa_prefill_topk_indexer
+
+
+@lru_cache(maxsize=None)
+def _is_sm107(device_index: Optional[int]) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (10, 7)
+
+
+def _use_flashinfer_prefill_topk(
+    q: torch.Tensor,
+    compressed_keys: torch.Tensor,
+    max_row_keys: Optional[int],
+    longest_request_rows: Optional[int] = None,
+    *,
+    config: Tuple[int, int, int],
+) -> bool:
+    if _flashinfer_prefill_topk_failed or max_row_keys is None:
+        return False
+    if max_row_keys > _FLASHINFER_PREFILL_TOPK_MAX_ROW_KEYS:
+        # Rows of the longest request, or without the host count a lower bound:
+        # blocks of the other requests that are not their own rows are cached
+        # prefix. For a single request this is the row count.
+        longest_rows = longest_request_rows
+        if longest_rows is None:
+            other_blocks = max(compressed_keys.shape[0] - max_row_keys, 0)
+            longest_rows = q.shape[0] - config[2] * other_blocks
+        min_rows = (
+            _FLASHINFER_PREFILL_TOPK_MIN_ROWS_FP8
+            if q.dtype == torch.float8_e4m3fn
+            else _FLASHINFER_PREFILL_TOPK_MIN_ROWS
+        )
+        if longest_rows < min_rows:
+            return False
+    return (
+        config == _FLASHINFER_PREFILL_TOPK_CONFIG
+        and q.is_cuda
+        and q.dtype in _FLASHINFER_PREFILL_TOPK_DTYPES
+        and compressed_keys.dtype == q.dtype
+        and tuple(q.shape[1:]) == _FLASHINFER_PREFILL_TOPK_Q_SHAPE
+        and 0 < max_row_keys <= compressed_keys.shape[0]
+        and envs.SGLANG_ENABLE_QSA_FLASHINFER_PREFILL_TOPK.get()
+        and _is_sm107(q.device.index)
+        and _flashinfer_prefill_topk_fn() is not None
+    )
+
+
+def _prefill_longest_request_rows(
+    forward_batch, compress_ratio: int, rows: int
+) -> Optional[int]:
+    """Row count of the request with the most compressed blocks, from host
+    lengths; None when they are missing or do not describe these rows."""
+    seq_lens = getattr(forward_batch, "seq_lens_cpu", None)
+    extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
+    if seq_lens is None or extend_lens is None:
+        return None
+    if isinstance(seq_lens, torch.Tensor):
+        seq_lens = seq_lens.tolist()
+    if len(seq_lens) != len(extend_lens) or sum(extend_lens) != rows:
+        return None
+    blocks = [int(length) // compress_ratio for length in seq_lens]
+    longest = max(blocks)
+    return max(int(n) for b, n in zip(blocks, extend_lens) if b == longest)
+
+
+def _flashinfer_prefill_topk(
+    *inputs,
+    max_row_keys: int,
+    longest_request_rows: Optional[int],
+    out: torch.Tensor,
+) -> bool:
+    """Fill ``out`` with FlashInfer's selection; False latches the route off."""
+    global _flashinfer_prefill_topk_failed
+    try:
+        _flashinfer_prefill_topk_fn()(
+            *inputs, max_row_keys, out=out, longest_request_rows=longest_request_rows
+        )
+    except Exception as err:
+        _flashinfer_prefill_topk_failed = True
+        logger.warning(
+            "FlashInfer QSA prefill top-k failed (%r); using the TileLang indexer.", err
+        )
+        return False
+    return True
+
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
@@ -466,6 +582,7 @@ class QSAIndexer(MultiPlatformOp):
         max_row_keys: Optional[int] = None,
         *,
         defer_expansion: bool = False,
+        longest_request_rows: Optional[int] = None,
     ) -> torch.Tensor:
         """Top-k token selection for packed prefill rows.
 
@@ -488,6 +605,29 @@ class QSAIndexer(MultiPlatformOp):
             device=q.device,
         )
         if rows == 0:
+            return output
+
+        if (
+            not defer_expansion
+            and _use_flashinfer_prefill_topk(
+                q,
+                compressed_keys,
+                max_row_keys,
+                longest_request_rows,
+                config=(self.block_topk, self.token_topk, self.compress_ratio),
+            )
+            and _flashinfer_prefill_topk(
+                q,
+                compressed_keys,
+                row_starts,
+                row_ends,
+                query_positions,
+                sequence_lengths_for_rows,
+                max_row_keys=max_row_keys,
+                longest_request_rows=longest_request_rows,
+                out=output,
+            )
+        ):
             return output
 
         relative = (
@@ -885,6 +1025,13 @@ class QSAIndexer(MultiPlatformOp):
                 else None
             ),
             defer_expansion=layout is not None,
+            longest_request_rows=(
+                _prefill_longest_request_rows(
+                    forward_batch, self.compress_ratio, q.shape[0]
+                )
+                if layout is None
+                else None
+            ),
         )
         if layout is not None:
             selected = self._exchange_prefill_blocks(
