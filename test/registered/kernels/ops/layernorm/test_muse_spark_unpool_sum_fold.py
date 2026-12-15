@@ -1,7 +1,7 @@
 """The ROCm Muse Spark FFN boundary (FusedPostNormResidualPreNorm) fed the MoE unpooler's two FP32 split-K partials
 returns the bits it returns when fed the unpooler's BF16 output (the row-major GEMM followed by its sum kernel), at
 the widths where that GEMM splits K two ways (65-128 rows), on the Triton path and the torch reference; and
-MuseSpark1xMoE.unpool_partials followed by the boundary matches MuseSpark1xMoE.unpool followed by the boundary."""
+the MoE's unpool_partials followed by the boundary matches its unpool followed by the boundary."""
 
 import itertools
 
@@ -103,25 +103,23 @@ def test_partials_match_summed_branch(m):
 
 
 def _unpooler():
-    """A MuseSpark1xMoE holding only the unpooler (all unpool / unpool_partials read), random [8192, 4096] weight."""
-    moe = muse_model.MuseSpark1xMoE.__new__(muse_model.MuseSpark1xMoE)
-    nn.Module.__init__(moe)
-    moe.post_expert_proj = nn.Linear(K, H, bias=False)
+    """The MoE unpooler (all unpool / unpool_partials read), random [8192, 4096] weight."""
+    proj = nn.Linear(K, H, bias=False)
     with torch.no_grad():
-        moe.post_expert_proj.weight.normal_(std=0.02)
-    return moe.to(device="cuda", dtype=torch.bfloat16)
+        proj.weight.normal_(std=0.02)
+    return proj.to(device="cuda", dtype=torch.bfloat16)
 
 
 @needs_gpu
 @pytest.mark.parametrize("m", [65, 104, 128])
 def test_unpool_partials_then_boundary_matches_unpool_then_boundary(m):
     torch.manual_seed(m)
-    moe = _unpooler()
+    proj = _unpooler()
     expert_output = (torch.randn(m, K, device="cuda") * 0.5).bfloat16()
     stream = torch.randn(m, H, device="cuda") * 10
-    partials = moe.unpool_partials(expert_output)
+    partials = muse_model._unpool_partials(expert_output, proj)
     assert partials.shape == (2, m, H) and partials.dtype == torch.float32
-    branch = moe.unpool(expert_output)
+    branch = muse_model._unpool(expert_output, proj)
     assert branch.shape == (m, H) and branch.dtype == torch.bfloat16
     for post_input_scale, channel_wise in itertools.product((False, True), repeat=2):
         op = _boundary(post_input_scale, channel_wise, True)

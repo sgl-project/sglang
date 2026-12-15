@@ -1595,23 +1595,31 @@ class MuseSpark1xMoE(nn.Module):
         )
 
     def unpool(self, output: torch.Tensor, prefill_fp8: bool = False) -> torch.Tensor:
-        if self.post_expert_proj is not None:
-            output = _dense_linear(
-                output, self.post_expert_proj, max_m=64, prefill_fp8=prefill_fp8
-            )
-        return output
+        return _unpool(output, self.post_expert_proj, prefill_fp8)
 
     def unpool_partials(self, output: torch.Tensor) -> torch.Tensor:
-        """``unpool(output)``, or the FP32 ``[2, M, H]`` split-K partials of its GEMM when ``_dense_linear`` would run
-        it on the row-major kernel split two ways: the FFN boundary kernel then sums them as that GEMM would."""
-        proj = self.post_expert_proj
-        if (
-            proj is not None
-            and _dense_rowmajor(output, proj)
-            and rowmajor_gemm_split_k(output, proj.weight) == 2
-        ):
-            return rowmajor_gemm_partials(output, proj.weight)
-        return self.unpool(output)
+        return _unpool_partials(output, self.post_expert_proj)
+
+
+def _unpool(
+    output: torch.Tensor, proj: nn.Linear | None, prefill_fp8: bool = False
+) -> torch.Tensor:
+    """The MoE unpooler ``proj`` (None: no unpooler) applied to the expert output."""
+    if proj is not None:
+        output = _dense_linear(output, proj, max_m=64, prefill_fp8=prefill_fp8)
+    return output
+
+
+def _unpool_partials(output: torch.Tensor, proj: nn.Linear | None) -> torch.Tensor:
+    """``_unpool(output, proj)``, or the FP32 ``[2, M, H]`` split-K partials of its GEMM when ``_dense_linear`` would
+    run it on the row-major kernel split two ways: the FFN boundary kernel then sums them as that GEMM would."""
+    if (
+        proj is not None
+        and _dense_rowmajor(output, proj)
+        and rowmajor_gemm_split_k(output, proj.weight) == 2
+    ):
+        return rowmajor_gemm_partials(output, proj.weight)
+    return _unpool(output, proj)
 
 
 class MuseSpark1xDecoderLayer(nn.Module):
