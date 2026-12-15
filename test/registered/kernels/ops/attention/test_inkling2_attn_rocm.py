@@ -589,7 +589,7 @@ def _split_decode_reference(q, k_buf, v_buf, kvp, kvi, bias, gate, sinks):
 
 
 def _split_decode(
-    q, k_buf, v_buf, kvp, kvi, bias, gate, sinks, num_splits, num_stages=1
+    q, k_buf, v_buf, kvp, kvi, bias, gate, sinks, num_splits, num_stages=1, **launch
 ):
     from sglang.kernels.ops.attention.inkling2_decode_split_hip import (
         split_decode_attention,
@@ -609,6 +609,7 @@ def _split_decode(
         sm_scale=D**-0.5,
         num_splits=num_splits,
         num_stages=num_stages,
+        **launch,
     )
 
 
@@ -677,8 +678,9 @@ def test_split_decode_gqa_groups(heads, kv_heads, batch):
 
 
 def test_plan_splits():
-    """Two programs per CU over the batch, at least one split, at most 128 on global
-    layers and one 64-key block of the window per split on window layers."""
+    """Three programs per CU over the batch on global layers, at most 128 splits; two
+    on window layers, at most one 64-key block of the window per split; at least one
+    split."""
     from sglang.kernels.ops.attention.inkling2_decode_split_hip import plan_splits
 
     def plan(batch, is_window=False, extent=1024, kv_heads=1):
@@ -690,12 +692,36 @@ def test_plan_splits():
             num_cus=256,
         )
 
-    assert [plan(b) for b in (1, 4, 16, 64, 512, 4096)] == [128, 128, 32, 8, 1, 1]
+    assert [plan(b) for b in (1, 4, 16, 64, 512, 4096)] == [128, 128, 48, 12, 1, 1]
     assert plan(1, is_window=True, extent=1024) == 17
     assert plan(1, is_window=True, extent=128) == 3
     assert plan(64, is_window=True) == 8
     # the work is requests x KV heads
-    assert plan(16, kv_heads=4) == plan(64) == 8
+    assert plan(16, kv_heads=4) == plan(64) == 12
+
+
+@pytest.mark.parametrize("kv_lens", SPLIT_DECODE_KV_LENS + [(31, 32, 33)])
+@pytest.mark.parametrize("num_splits", [1, 17, 128])
+def test_split_decode_global_launch_matches(kv_lens, num_splits):
+    """The global layers' launch (32-key blocks, 4 stages, waves_per_eu 3) against the
+    float64 reference, with key counts around its 32-key block too, and run to run."""
+    from sglang.kernels.ops.attention.inkling2_decode_split_hip import (
+        GLOBAL_BLOCK_N,
+        GLOBAL_NUM_STAGES,
+        GLOBAL_WAVES_PER_EU,
+    )
+
+    launch = dict(
+        num_stages=GLOBAL_NUM_STAGES,
+        block_n=GLOBAL_BLOCK_N,
+        waves_per_eu=GLOBAL_WAVES_PER_EU,
+    )
+    args = _split_decode_problem(kv_lens, seed=len(kv_lens) + num_splits)
+    ref = _split_decode_reference(*args)
+    out = _split_decode(*args, num_splits=num_splits, **launch)
+    assert not out.isnan().any()
+    assert _rel(out, ref) < 5e-3
+    assert torch.equal(out, _split_decode(*args, num_splits=num_splits, **launch))
 
 
 @pytest.mark.parametrize("window", [None, 512])
@@ -793,9 +819,9 @@ def test_split_decode_deterministic():
 @pytest.mark.parametrize("kv_lens", SPLIT_DECODE_KV_LENS)
 @pytest.mark.parametrize("num_splits", [1, 17, 128])
 def test_split_decode_pipelined_matches(kv_lens, num_splits):
-    """The pipelined key loop (num_stages 2, the backend's setting) changes only the
-    schedule of the key loop: same reference bound, and within one bf16 ulp of the
-    unpipelined kernel at the output's scale."""
+    """The pipelined key loop (num_stages 2, the backend's setting on window layers)
+    changes only the schedule of the key loop: same reference bound, and within one
+    bf16 ulp of the unpipelined kernel at the output's scale."""
     args = _split_decode_problem(kv_lens, seed=len(kv_lens) + num_splits)
     ref = _split_decode_reference(*args)
     one = _split_decode(*args, num_splits=num_splits, num_stages=1)

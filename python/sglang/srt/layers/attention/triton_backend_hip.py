@@ -389,14 +389,28 @@ def takes_split_decode(
 def forward_split_decode(
     backend, *, q, o, layer, kv_indptr, kv_indices, rel_bias, gate_sink
 ):
-    """Inkling2's gated decode attention on the split-KV kernel; returns o."""
+    """Inkling2's gated decode attention on the split-KV kernel; returns o. Global
+    layers take the 3-wave launch (GLOBAL_* in inkling2_decode_split_hip), window
+    layers 64-key blocks and 2 stages."""
     from sglang.kernels.ops.attention.inkling2_decode_split_hip import (
+        GLOBAL_BLOCK_N,
+        GLOBAL_NUM_STAGES,
+        GLOBAL_WAVES_PER_EU,
         plan_splits,
         split_decode_attention,
     )
 
     tokens = q.shape[0]
     is_window = layer.sliding_window_size is not None and layer.sliding_window_size > -1
+    launch = (
+        dict(num_stages=2)
+        if is_window
+        else dict(
+            num_stages=GLOBAL_NUM_STAGES,
+            block_n=GLOBAL_BLOCK_N,
+            waves_per_eu=GLOBAL_WAVES_PER_EU,
+        )
+    )
     num_splits = plan_splits(
         is_window=is_window,
         batch=tokens,
@@ -416,7 +430,7 @@ def forward_split_decode(
         sinks=gate_sink[1],
         sm_scale=layer.scaling,
         num_splits=num_splits,
-        num_stages=2,
+        **launch,
     )
     return o
 

@@ -8,7 +8,7 @@ the relative bias is the compact (batch, heads, extent) tensor indexed by
 distance, as decode_attention_fwd's relative_bias_score_mod reads it.
 
 One program owns one request, one KV head and every key block s, s + S, ... of
-its split s (64 keys each), with the query heads of the KV head as rows (padded
+its split s (block_n keys each), with the query heads of the KV head as rows (padded
 to a power of two, at least 16 rows for the MFMA tile). A second launch merges
 the FP32 partials and applies Inkling2's gate and sink:
 o * sigmoid(gate) * sigmoid(lse - sink). Timed per call on MI350X (CUDA graph
@@ -31,14 +31,31 @@ _LOG2E = 1.4426950408889634
 _LOG2E_C = tl.constexpr(_LOG2E)
 _LN2_C = tl.constexpr(0.6931471805599453)
 
+# The launch on global layers: one occupancy step to 3 waves per SIMD and a 4-stage
+# key loop. On gfx950 the window layers' launch (64-key blocks, 2 stages, 2 programs
+# per CU) runs at 2 waves per SIMD (184 VGPRs, 70,656 B of LDS) and its loop head
+# waits for every K/V copy in flight. 32-key blocks with waves_per_eu 3, plus the
+# third K/V buffer that 4 stages add, fit 3 workgroups per CU (152 VGPRs; 51,968 B
+# of LDS, under the 54,613 B a third workgroup leaves); the loop head keeps two K/V
+# copy groups in flight.
+GLOBAL_BLOCK_N = 32
+GLOBAL_NUM_STAGES = 4
+GLOBAL_WAVES_PER_EU = 3
+GLOBAL_PROGRAMS_PER_CU = 3
+
 
 def plan_splits(is_window, batch, kv_heads, extent, num_cus):
-    """Splits per request: two programs per CU over the batch, at most one key
-    block of the window per split on window layers. Depends only on the batch,
-    so a captured graph replays it for every KV length."""
-    max_splits = triton.cdiv(extent - 1, BLOCK_N) + 1 if is_window else MAX_SPLITS
+    """Splits per request: GLOBAL_PROGRAMS_PER_CU programs per CU over the batch on
+    global layers, at most MAX_SPLITS; two on window layers, at most one key block
+    of the window per split. Depends only on the batch, so a captured graph replays
+    it for every KV length."""
+    if is_window:
+        max_splits = triton.cdiv(extent - 1, BLOCK_N) + 1
+        programs = SPLIT_PROGRAMS_PER_CU
+    else:
+        max_splits, programs = MAX_SPLITS, GLOBAL_PROGRAMS_PER_CU
     work = max(1, batch * kv_heads)
-    return max(1, min(max_splits, SPLIT_PROGRAMS_PER_CU * num_cus // work))
+    return max(1, min(max_splits, programs * num_cus // work))
 
 
 # Runtime ints, not specialized: one compile per config, not per batch size.
@@ -200,13 +217,18 @@ def split_decode_attention(
     sm_scale,
     num_splits,
     num_stages=1,
+    block_n=BLOCK_N,
+    waves_per_eu=0,
 ):
     """o (tokens, heads, d) = Inkling2's gated decode attention of one query per
     request. q (tokens, heads, d); k_buf / v_buf (slots, kv_heads, d); kv_indptr /
     kv_indices list each request's keys (token slots), the query's own last;
     rel_bias (tokens, heads, extent) indexed by distance; gate (tokens, heads * d);
     sinks (tokens, heads); num_splits from plan_splits; num_stages 2 pipelines the key
-    loop (-9 to -11% per call at 16-64 requests on MI350X; the backend uses 2).
+    loop (-9 to -11% per call at 16-64 requests on MI350X; the backend uses 2 on
+    window layers). block_n keys per block (a power of two, at least 16);
+    waves_per_eu, when not 0, the waves per SIMD the compiler budgets registers for.
+    The backend launches global layers with the GLOBAL_* settings.
 
     Rejects (asserts): q / k / v of different dtypes or other than 16-bit (no scales
     are read); head dims that differ between q, k, v and o or are not a power of two;
@@ -223,6 +245,7 @@ def split_decode_attention(
     assert v_buf.shape[-2] == kv_heads and heads % kv_heads == 0, "GQA head groups"
     assert gate.shape == (tokens, heads * d) and sinks.shape == (tokens, heads)
     group = heads // kv_heads
+    assert block_n >= 16 and block_n & (block_n - 1) == 0, "power-of-two key block"
     assert q.stride(2) == k_buf.stride(-1) == v_buf.stride(-1) == 1
     assert rel_bias.stride(2) == 1 and gate.stride(1) == 1 and sinks.stride(1) == 1
     if tokens == 0:
@@ -230,6 +253,8 @@ def split_decode_attention(
     o_part = q.new_empty((num_splits * tokens, heads, d), dtype=torch.float32)
     lse_part = q.new_empty((heads, num_splits * tokens), dtype=torch.float32)
     block_m = max(16, triton.next_power_of_2(group))
+    # waves_per_eu only when set: the window layers' launch keeps its exact options.
+    occupancy = {"waves_per_eu": waves_per_eu} if waves_per_eu else {}
     _split_decode_kernel[(num_splits, kv_heads, tokens)](
         q,
         k_buf,
@@ -255,9 +280,10 @@ def split_decode_attention(
         D=d,
         EXTENT=rel_bias.shape[2],
         BLOCK_M=block_m,
-        BLOCK_N=BLOCK_N,
+        BLOCK_N=block_n,
         num_warps=4,
         num_stages=num_stages,
+        **occupancy,
     )
     _split_combine_kernel[(tokens, heads)](
         o_part,
