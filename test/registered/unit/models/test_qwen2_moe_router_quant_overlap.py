@@ -1,5 +1,6 @@
 """CPU unit tests for Qwen2MoeSparseMoeBlock routed-input quant overlap."""
 
+import dataclasses
 import unittest
 from contextlib import nullcontext
 from functools import partial
@@ -17,12 +18,12 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
-from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
 from sglang.srt.layers.moe.topk import BypassedTopKOutput
-from sglang.srt.layers.moe.utils import MoeRunnerBackend
-from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
-from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.quantization import modelopt_quant
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.models import qwen2_moe
+from sglang.srt.runtime_context import get_context, get_parallel
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -85,26 +86,84 @@ def _make_fake_moe(overlap_spec, seen_pre_quant, *, shared_expert=object()):
     return moe, cur_stream, alt_stream, cur_event, alt_event, waits
 
 
-def _make_spec_probe_moe(*, quant_method, hidden_size=256, fp4_allgather=False):
-    dispatcher = object.__new__(StandardDispatcher)
-    dispatcher.fp4_allgather = fp4_allgather
+def _cpu_context():
+    return (
+        get_context().override_server_args(model_path="dummy", device="cpu"),
+        get_parallel().override(
+            tp_size=1,
+            tp_rank=0,
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            moe_ep_size=1,
+            moe_ep_rank=0,
+            moe_tp_size=1,
+            moe_tp_rank=0,
+        ),
+    )
 
-    experts = object.__new__(FusedMoE)
-    experts._use_ascend_fuseep = False
-    experts._mega_moe_nvfp4 = False
-    experts.dispatcher = dispatcher
-    experts.quant_method = quant_method
-    experts.hidden_size = hidden_size
+
+def _make_block(hidden_size=256, num_experts=8, top_k=2):
+    """A real single-GPU Qwen MoE block on CPU (unquantized FusedMoE experts)."""
+    config = SimpleNamespace(
+        model_type="qwen2_moe",
+        hidden_size=hidden_size,
+        num_experts=num_experts,
+        num_experts_per_tok=top_k,
+        norm_topk_prob=True,
+        moe_intermediate_size=8,
+        shared_expert_intermediate_size=8,
+        hidden_act="silu",
+    )
+    server_args, parallel = _cpu_context()
+    with server_args, parallel:
+        return qwen2_moe.Qwen2MoeSparseMoeBlock(layer_id=0, config=config)
+
+
+def _make_quant_methods():
+    server_args, parallel = _cpu_context()
+    with (
+        server_args,
+        parallel,
+        patch.object(
+            modelopt_quant,
+            "get_platform",
+            return_value=SimpleNamespace(is_blackwell=True),
+        ),
+    ):
+        fp8 = Fp8MoEMethod(
+            Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+        )
+        nvfp4 = modelopt_quant.ModelOptNvFp4FusedMoEMethod(
+            SimpleNamespace(use_per_token_activation=False, is_w4a16=False)
+        )
+    # The TRTLLM-Gen runner is what Blackwell resolves for these checkpoints.
+    fp8.get_moe_runner_backend = lambda _: MoeRunnerBackend.FLASHINFER_TRTLLM
+    nvfp4.get_moe_runner_backend = lambda _: MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED
+    return fp8, nvfp4
+
+
+def _make_experts(quant_method, hidden_size=256):
+    server_args, parallel = _cpu_context()
+    with server_args, parallel, patch.object(quant_method, "create_weights"):
+        experts = FusedMoE(
+            num_experts=8,
+            top_k=2,
+            hidden_size=hidden_size,
+            intermediate_size=32,
+            layer_id=0,
+            quant_method=quant_method,
+        )
+    # What the TRTLLM-Gen NVFP4 weights would set.
     experts.trtllm_padded_hidden_size = None
     experts.w13_input_scale_quant = torch.tensor([1.0], dtype=torch.float32)
+    return experts
 
-    moe = SimpleNamespace(
-        alt_stream=object(),
-        _use_mega_moe=False,
-        moe_a2a_backend=SimpleNamespace(is_none=lambda: True),
-        experts=experts,
-    )
-    return moe, experts
+
+def _make_spec_probe_moe(quant_method):
+    moe = _make_block()
+    moe.alt_stream = object()
+    moe.experts = _make_experts(quant_method)
+    return moe, moe.experts
 
 
 class TestQwen4Router(CustomTestCase):
@@ -257,13 +316,8 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         self.assertEqual(seen, [("deferred", None)])
 
     def test_resolve_spec_accepts_and_rejects_configurations(self):
-        fp8_method = object.__new__(Fp8MoEMethod)
-        fp8_method.get_moe_runner_backend = lambda _: MoeRunnerBackend.FLASHINFER_TRTLLM
-        fp8_method.weight_block_size = [128, 128]
-        fp8_method.block_quant = True
-        fp8_method.use_mxfp8 = False
-        fp8_method.is_fp4_expert = False
-        moe, experts = _make_spec_probe_moe(quant_method=fp8_method, hidden_size=256)
+        fp8_method, nvfp4_method = _make_quant_methods()
+        moe, experts = _make_spec_probe_moe(fp8_method)
 
         with (
             patch.object(qwen2_moe, "_is_cuda", True),
@@ -299,12 +353,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             self.assertFalse(resolve(moe))
             experts.dispatcher.fp4_allgather = False
 
-            nvfp4_method = object.__new__(ModelOptNvFp4FusedMoEMethod)
-            nvfp4_method.get_moe_runner_backend = lambda _: (
-                MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED
-            )
-            nvfp4_method.quant_config = SimpleNamespace(use_per_token_activation=False)
-            experts.quant_method = nvfp4_method
+            moe.experts = experts = _make_experts(nvfp4_method)
             self.assertEqual(resolve(moe), ("nvfp4_static", None))
 
             nvfp4_method.quant_config.use_per_token_activation = True
@@ -492,30 +541,26 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 calls.append((hidden_states, topk_output))
                 return hidden_states
 
-        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
-        moe.enable_shared_expert_fusion = False
-        moe._tiny_router_max_tokens = 0
-        moe.gate = lambda x: (x, None)
-        moe.topk = lambda x, logits: SimpleNamespace()
-        moe.experts = _TwoArgExperts()
-        hs = torch.zeros(2, 4)
-        out = moe._forward_router_experts(hs, defer_finalize=False, pre_quant=None)
+        moe = _make_block()
+        hs = torch.zeros(2, 256)
+        with (
+            patch.object(moe.topk, "forward", lambda x, logits: SimpleNamespace()),
+            patch.object(moe.experts, "forward", _TwoArgExperts()),
+        ):
+            out = moe._forward_router_experts(hs, defer_finalize=False, pre_quant=None)
         self.assertIs(out, hs)
         self.assertEqual(len(calls), 1)
 
     def test_can_fuse_finalize_gate_guards_a2a_and_torch_compile(self):
         from sglang.srt.layers.moe.topk import TopKOutputFormat
 
-        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
-        moe.num_experts = 256
-        moe.topk = SimpleNamespace(
-            topk_config=SimpleNamespace(
-                top_k=8, output_format=TopKOutputFormat.BYPASSED
-            )
+        # The Qwen4-35B routed shape the fused finalize-gate kernel is built for.
+        moe = _make_block(hidden_size=2048, num_experts=256, top_k=8)
+        # What the Blackwell TRTLLM-Gen FP8 runner and its logits TopK set.
+        moe.experts.supports_deferred_finalize = True
+        moe.topk.topk_config = dataclasses.replace(
+            moe.topk.topk_config, output_format=TopKOutputFormat.BYPASSED
         )
-        moe.shared_expert = object()
-        moe.experts = SimpleNamespace(supports_deferred_finalize=True)
-        moe.moe_a2a_backend = SimpleNamespace(is_none=lambda: True)
         hs = torch.zeros(2, 2048, dtype=torch.bfloat16)
 
         with (
@@ -534,13 +579,13 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                     hs, use_fused_gate=True, defer_finalize=False
                 )
             )
-            moe.moe_a2a_backend = SimpleNamespace(is_none=lambda: False)
+            moe.moe_a2a_backend = MoeA2ABackend.DEEPEP
             self.assertFalse(
                 moe._can_fuse_finalize_gate(
                     hs, use_fused_gate=True, defer_finalize=False
                 )
             )
-            moe.moe_a2a_backend = SimpleNamespace(is_none=lambda: True)
+            moe.moe_a2a_backend = MoeA2ABackend.NONE
 
         with (
             patch.object(qwen2_moe, "_is_cuda", True),
@@ -681,14 +726,8 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         check(compile_enabled=True, expected=True)
 
     def test_gated_shared_expert_skips_folding_for_memory_saver_or_lora(self):
-        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
-        moe._gated_gate_up_weight = None
-        moe.shared_expert = SimpleNamespace(
-            gate_up_proj=SimpleNamespace(weight=torch.zeros(4, 8, dtype=torch.bfloat16))
-        )
-        moe.shared_expert_gate = SimpleNamespace(
-            weight=torch.zeros(1, 8, dtype=torch.bfloat16)
-        )
+        # BF16 weights, so only the memory saver or LoRA can stop the folding.
+        moe = _make_block().to(torch.bfloat16)
         for saver, enabled, paths in (
             (True, False, None),
             (False, True, None),
