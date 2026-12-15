@@ -322,7 +322,7 @@ fn check_case(
         && case.get("chat_template").is_none()
     {
         let fast_ids = fast_encoder
-            .encode_request(body.clone(), &defaults)
+            .encode_request(&body, &defaults)
             .ok_or("fastokens did not provide a DeepSeek encoder")?
             .map_err(|error| error.to_string())?;
         if fast_ids != u32_ids {

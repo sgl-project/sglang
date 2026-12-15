@@ -48,8 +48,8 @@ pub use deepseek_output::{
 pub use error::ProcessorError;
 #[cfg(feature = "mm")]
 pub use mm::{
-    MmDecoded, MmOutput, MmOutputItem, MmProcessor, MmVideo, VideoConfig, VideoHints,
-    VideoSampling, frame_indices,
+    MmDecoded, MmDirFamily, MmOutput, MmOutputItem, MmProcessor, MmVideo, NoText, SourceFrames,
+    VideoConfig, VideoHints, VideoPolicy, VideoSampling, frame_indices, spec_from_model_dir,
 };
 pub use model_files::{resolve_model_file, resolve_tokenizer_file};
 #[cfg(feature = "parser")]
@@ -65,7 +65,7 @@ pub use render::{
     MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, OneOrMany, PreparedChat, TemplateArgs,
     TemplateError, ThinkingTemplates, ValidatedChat, ValidatedTokenizeChat,
     continues_final_message, extract_images, extract_videos, has_image_parts, load_chat_formatter,
-    requested_effort, requested_thinking, select_chat_formatter,
+    requested_effort, requested_thinking, select_chat_formatter, video_url_objects,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::{ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning};

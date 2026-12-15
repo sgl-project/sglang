@@ -94,9 +94,10 @@ class TestQwenE2eParity(CustomTestCase):
                     "modality": "image",
                     "hash": item_hash,
                     "offsets": [list(offset)],
-                    "model_specific_data": {"image_grid_thw": list(grid)},
+                    "model_specific_data": {},
+                    "auxiliary_tensor_names": ["image_grid_thw"],
                 }
-                for grid, item_hash, offset in zip(grids, hashes, offsets)
+                for item_hash, offset in zip(hashes, offsets)
             ],
             "token_ids": None,
             "mrope_delta": delta,
@@ -112,22 +113,22 @@ class TestQwenE2eParity(CustomTestCase):
                 row * spec.feature_dim : (row + n) * spec.feature_dim
             ].reshape(n, spec.feature_dim)
             feature = buffers[f"mm.feature.{index}"]
+            grid = np.array([[t, h, w]], dtype=np.int64)
+            buffers[f"mm.aux.{index}.0"] = grid
             # Match the native worker sidecar, which commits to its actual
-            # model-facing tensor and geometry, not the old source hash hint.
+            # model-facing tensors and geometry, not the old source hash hint.
             metadata = msgspec.msgpack.encode(
-                (
-                    "image",
-                    "f32",
-                    sys.byteorder == "little",
-                    list(feature.shape),
-                    {"image_grid_thw": list(grids[index])},
-                )
+                ("image", "f32", sys.byteorder == "little", list(feature.shape), {})
             )
             digest = blake3.blake3(b"sglang-rust-mm-output-v2")
             digest.update(len(metadata).to_bytes(8, "big"))
             digest.update(metadata)
             digest.update(feature.nbytes.to_bytes(8, "big"))
             digest.update(blake3.blake3(memoryview(feature).cast("B")).digest())
+            descriptor = msgspec.msgpack.encode(("image_grid_thw", "i64", [1, 3]))
+            for chunk in (descriptor, grid.tobytes()):
+                digest.update(len(chunk).to_bytes(8, "big"))
+                digest.update(chunk)
             meta["items"][index]["identity"] = list(digest.digest())
             row += n
         buffers["mm.meta"] = np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8)

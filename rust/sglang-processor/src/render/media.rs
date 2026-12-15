@@ -87,17 +87,22 @@ pub fn extract_images(messages: &Value) -> Result<Vec<String>, String> {
 /// part order, as `process_content_for_template_format` builds `video_data`;
 /// a part without a URL fails, as there.
 pub fn extract_videos(messages: &Value) -> Result<Vec<String>, String> {
-    let parts = (messages.as_array().into_iter().flatten())
-        .filter_map(|message| message.get("content")?.as_array())
-        .flatten()
-        .filter(|part| part["type"] == "video_url");
-    parts
-        .map(|part| {
-            (part["video_url"]["url"].as_str())
+    video_url_objects(messages)
+        .map(|video_url| {
+            (video_url["url"].as_str())
                 .map(str::to_owned)
                 .ok_or_else(|| "video content part has no video_url url".to_owned())
         })
         .collect()
+}
+
+/// Each `video_url` part's object, in [`extract_videos`]'s order.
+pub fn video_url_objects(messages: &Value) -> impl Iterator<Item = &Value> {
+    (messages.as_array().into_iter().flatten())
+        .filter_map(|message| message.get("content")?.as_array())
+        .flatten()
+        .filter(|part| part["type"] == "video_url")
+        .map(|part| &part["video_url"])
 }
 
 /// Whether any message in `messages` contains an `image_url` or `input_image` content part.
@@ -111,6 +116,7 @@ fn image_parts(messages: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
         .filter(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")))
 }
+
 /// `image_url` is an object with `url`, or (the flat form) the URL itself.
 fn image_url(part: &Value) -> Option<&str> {
     match &part["image_url"] {

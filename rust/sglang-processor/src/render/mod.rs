@@ -24,7 +24,7 @@ use self::loader::DeveloperErrors;
 pub use self::loader::load_chat_formatter;
 pub use self::media::{
     MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, extract_images, extract_videos,
-    has_image_parts,
+    has_image_parts, video_url_objects,
 };
 pub(crate) use self::models::deepseek_v4_thinking;
 #[cfg(feature = "tokenizer")]
@@ -921,7 +921,7 @@ impl ChatFormatter {
     /// whose plain text never parses as special tokens. `None` for the others.
     pub fn encode_request(
         &self,
-        request: Value,
+        request: &Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Option<Result<Vec<u32>, TemplateError>> {
         let tokenizer = match self {
@@ -931,7 +931,7 @@ impl ChatFormatter {
             _ => return None,
         };
         Some(
-            self.render_request(request, default_kwargs)
+            self.render_request(request.clone(), default_kwargs)
                 .and_then(|(prompt, _)| {
                     tokenizer
                         .encode(&prompt)

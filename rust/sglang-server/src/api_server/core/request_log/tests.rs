@@ -1269,6 +1269,7 @@ fn dumps_hold_the_chat_prompt() {
             prompt: sglang_processor::dynamo_renderer::RenderedPrompt::text("<user>hi".into()),
             continuation: " there".into(),
             ids: None,
+            image_placeholder: None,
         })),
         ..Default::default()
     };

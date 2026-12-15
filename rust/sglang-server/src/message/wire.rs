@@ -109,7 +109,6 @@ pub fn media_item(item: api::MediaItem) -> Result<MmItem, Error> {
                 ("min_pixels", min_pixels.is_some()),
                 ("max_pixels", max_pixels.is_some()),
                 ("total_max_pixels", total_max_pixels.is_some()),
-                ("max_image_tokens", max_image_tokens.is_some()),
                 ("use_audio", use_audio.is_some()),
                 ("image_grid_thw", image_grid_thw.is_some()),
             ];
@@ -122,9 +121,11 @@ pub fn media_item(item: api::MediaItem) -> Result<MmItem, Error> {
                     min_frames,
                     max_frames,
                     max_tokens_per_frame,
+                    max_image_tokens,
                     unread: (unread.into_iter())
                         .filter_map(|(name, set)| set.then_some(name))
                         .collect(),
+                    preprocess: false,
                 },
             })
         }
@@ -520,7 +521,7 @@ mod tests {
         assert_eq!(conv(r#""u""#), MmDataInput::One(src("u")));
         assert_eq!(
             conv(
-                r#"{"url": "u", "detail": "high", "fps": 2.0, "max_frames": 16, "max_tokens_per_frame": 64}"#
+                r#"{"url": "u", "detail": "high", "fps": 2.0, "max_frames": 16, "max_tokens_per_frame": 64, "max_image_tokens": 8}"#
             ),
             MmDataInput::One(MmItem::Ref {
                 url: "u".into(),
@@ -529,6 +530,7 @@ mod tests {
                     detail: Some("high".into()),
                     max_frames: Some(16),
                     max_tokens_per_frame: Some(64),
+                    max_image_tokens: Some(8),
                     ..Default::default()
                 },
             })

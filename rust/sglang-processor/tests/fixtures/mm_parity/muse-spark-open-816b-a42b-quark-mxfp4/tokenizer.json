@@ -1,0 +1,54 @@
+{
+  "added_tokens": [
+    {
+      "id": 200038,
+      "content": "<|audio|>",
+      "special": true
+    },
+    {
+      "id": 200080,
+      "content": "<|image_start|>",
+      "special": true
+    },
+    {
+      "id": 200081,
+      "content": "<|image_end|>",
+      "special": true
+    },
+    {
+      "id": 200082,
+      "content": "<|vid_start|>",
+      "special": true
+    },
+    {
+      "id": 200083,
+      "content": "<|vid_end|>",
+      "special": true
+    },
+    {
+      "id": 200087,
+      "content": "<|vid_frame_separator|>",
+      "special": true
+    },
+    {
+      "id": 200091,
+      "content": "<|video|>",
+      "special": true
+    },
+    {
+      "id": 200092,
+      "content": "<|patch|>",
+      "special": true
+    },
+    {
+      "id": 201463,
+      "content": "<|soft_audio_start|>",
+      "special": true
+    },
+    {
+      "id": 201464,
+      "content": "<|soft_audio_end|>",
+      "special": true
+    }
+  ]
+}

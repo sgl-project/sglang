@@ -55,7 +55,7 @@ fn deepseek_recipe_ids_and_multimodal_boundaries() {
         Some(include_str!("fixtures/tiny-chat/tokenizer.json")),
     )
     .unwrap();
-    let ids = native.encode_request(req.clone(), &empty).unwrap().unwrap();
+    let ids = native.encode_request(&req, &empty).unwrap().unwrap();
     let prepared = native.prepare_chat(&req, &empty).unwrap();
     assert!(!prepared.prompt.as_str().is_empty());
     assert_eq!(

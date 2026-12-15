@@ -1032,7 +1032,7 @@ mod tests {
                 "{label}"
             );
             let encoded = formatter
-                .encode_request(budget_request.clone(), &no_defaults)
+                .encode_request(&budget_request, &no_defaults)
                 .expect("DeepSeekV41 with tokenizer must encode requests");
             assert!(
                 encoded.is_ok(),
@@ -1049,7 +1049,7 @@ mod tests {
         assert!(err.is_none(), "{err:?}");
         let v4 = v4.expect("deepseekv4 override must select DeepSeekV4");
         assert!(matches!(v4, ChatFormatter::DeepSeekV4(Some(_))));
-        match v4.encode_request(budget_request, &no_defaults).unwrap() {
+        match v4.encode_request(&budget_request, &no_defaults).unwrap() {
             Err(TemplateError::Renderer { message }) => assert!(
                 message.contains("DeepSeek-V4 reasoning_effort must be a named tier"),
                 "{message}"

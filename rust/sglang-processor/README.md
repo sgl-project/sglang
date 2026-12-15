@@ -116,7 +116,7 @@ ValidatedChat::{with_tools, body, prepare}
 ValidatedTokenizeChat::{new, body, prepare, prepare_compat}
 PreparedChat::{new, into_text, encode(&dyn TextTokenizer)}
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
-ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
+ChatFormatter::encode_request(&serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::encode_multimodal_request(serde_json::Value, &default_kwargs) -> Option<Result<EncodedPrompt, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::adds_special_tokens_on_encode() -> bool
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>

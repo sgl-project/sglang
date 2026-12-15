@@ -48,6 +48,109 @@ pub(in crate::api_server::http) fn checkpoint_formatter(
     formatter.unwrap_or_else(|| panic!("{error:?}"))
 }
 
+/// The DeepSeek-V4.1 checkpoint the processor's `openai_parity` fixture
+/// pins, from the HF cache CI fills; `None` skips the test elsewhere.
+pub(in crate::api_server::http) fn deepseek_v41() -> Option<(
+    super::ChatFormatter,
+    sglang_processor::dynamo_tokenizers::Tokenizer,
+)> {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../sglang-processor/tests/fixtures/openai_parity/deepseek-v4.1-flash.json"
+    )))
+    .unwrap();
+    let path = sglang_processor::resolve_model_file(
+        fixture["model"].as_str().unwrap(),
+        fixture["revision"].as_str(),
+        "tokenizer.json",
+    );
+    let Some(path) = path else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI caches the tokenizer: tests/scripts/cache_deepseek_files.sh"
+        );
+        return None;
+    };
+    let json = std::fs::read_to_string(&path).unwrap();
+    let formatter = super::ChatFormatter::deepseek_v4(true, Some(&json)).unwrap();
+    let tokenizer = sglang_processor::dynamo_tokenizers::Tokenizer::from_file(&path).unwrap();
+    Some((formatter, tokenizer))
+}
+
+/// DeepSeek-V4.1's `hf_config.image_token_id`, the placeholder its MM spec expands.
+pub(in crate::api_server::http) const DEEPSEEK_V41_IMAGE_TOKEN_ID: u32 = 129264;
+
+/// The formatter the processor's `inkling-small` MM fixture selects.
+pub(in crate::api_server::http) fn inkling() -> super::ChatFormatter {
+    let (formatter, error) =
+        sglang_processor::select_chat_formatter(&sglang_processor::ChatFormatterOptions {
+            tokenizer_path: concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../sglang-processor/tests/fixtures/mm_parity/inkling-small"
+            )
+            .into(),
+            ..Default::default()
+        });
+    formatter.unwrap_or_else(|| panic!("{error:?}"))
+}
+
+/// Inkling's specials, and the test texts as tml-renderers 0.4.2 encodes them
+/// for Python's `render_inkling_messages`.
+pub(in crate::api_server::http) const INKLING_VOCAB: &[(&str, &[i32])] = &[
+    ("<|message_user|>", &[200000]),
+    ("<|message_model|>", &[200001]),
+    ("<|message_system|>", &[200002]),
+    ("<|content_text|>", &[200004]),
+    ("<|content_image|>", &[200005]),
+    ("<|end_message|>", &[200010]),
+    (
+        "Thinking effort level: 0.9",
+        &[133850, 6942, 3211, 25, 220, 15, 13, 24],
+    ),
+    ("look", &[9001]),
+    ("and", &[427]),
+    ("Describe the image.", &[61443, 290, 3621, 13]),
+];
+
+/// Encodes text made of its strings, longest first; other text panics.
+pub(in crate::api_server::http) struct VocabTokenizer(
+    pub &'static [(&'static str, &'static [i32])],
+);
+
+impl sglang_processor::TextTokenizer for VocabTokenizer {
+    fn encode(
+        &self,
+        mut text: &str,
+        _: bool,
+    ) -> Result<Vec<i32>, sglang_processor::ProcessorError> {
+        let mut ids = Vec::new();
+        while !text.is_empty() {
+            let (piece, piece_ids) = (self.0.iter())
+                .filter(|(piece, _)| text.starts_with(piece))
+                .max_by_key(|(piece, _)| piece.len())
+                .unwrap_or_else(|| panic!("no ids for {text:?}"));
+            ids.extend_from_slice(piece_ids);
+            text = &text[piece.len()..];
+        }
+        Ok(ids)
+    }
+}
+
+/// The processor's `muse-spark` MM fixture config under a stand-in for its gated
+/// checkpoint template, which writes one `<|patch|>` per image part.
+pub(in crate::api_server::http) fn muse_spark() -> super::ChatFormatter {
+    let config: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../sglang-processor/tests/fixtures/mm_parity/muse-spark/config.json"
+    )))
+    .unwrap();
+    let template = "{% for message in messages %}<|header_start|>{{ message.role }}<|header_end|>\
+        {% for part in message.content %}{% if part.type == 'image' %}<|patch|>\
+        {% else %}{{ part.text }}{% endif %}{% endfor %}<|eot|>{% endfor %}\
+        {% if add_generation_prompt %}<|header_start|>assistant<|header_end|>{% endif %}";
+    checkpoint_formatter(&config, template)
+}
+
 pub(crate) fn core_handle() -> CoreHandle {
     CoreHandle::new(
         flume::unbounded().0,
