@@ -847,6 +847,43 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.linker._call(lambda: None)
         self.assertFalse(self.client.claims)
 
+    def peer_trailing(self, swa_on_peer):
+        transfers = self.trailing_transfers()
+        encode = self.linker.layout.encode_key
+        peer = (SimpleNamespace(value="FETCHABLE"), SimpleNamespace(value="REMOTE_G2"))
+        for key in "abc":
+            self.client.status[encode(key, PoolName.KV)] = peer
+            self.client.status[encode(key, PoolName.SWA)] = peer
+        swa_c = encode("c", PoolName.SWA)
+        if swa_on_peer:
+            self.client.fetch_data[swa_c] = list(
+                self.linker.layout._labels[PoolName.SWA][0]
+            )
+        return transfers, swa_c
+
+    def fetched(self, key):
+        return [c for c in self.client.calls if c[1] == "fetch" and key in c[2]]
+
+    def test_lookup_starts_the_trailing_fetch_and_confirm_reuses_it(self):
+        transfers, swa_c = self.peer_trailing(swa_on_peer=True)
+        self.assertIn(3, self.linker.lookup("a", transfers))
+        self.assertEqual(len(self.fetched(swa_c)), 1)
+        self.assertTrue(self.linker.confirm_lookup("a", transfers, 3))
+        self.assertEqual(len(self.fetched(swa_c)), 1)
+        self.linker.release_request_context(CacheRequestHandle("a", 0))
+        self.linker._call(lambda: None)
+        self.assertFalse(self.client.claims)
+
+    def test_early_trailing_fetch_miss_still_falls_back(self):
+        transfers, _ = self.peer_trailing(swa_on_peer=False)
+        self.linker.lookup("a", transfers)
+        self.assertFalse(self.linker.confirm_lookup("a", transfers, 3))
+        # A repeated lookup discards the first one's claims before its own.
+        self.linker.lookup("a", transfers)
+        self.linker.release_request_context(CacheRequestHandle("a", 0))
+        self.linker._call(lambda: None)
+        self.assertFalse(self.client.claims)
+
     def test_trailing_confirmation_rechecks_after_reset(self):
         transfers = self.trailing_transfers()
         key = self.linker.layout.encode_key("c", PoolName.SWA)

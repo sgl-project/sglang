@@ -404,6 +404,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         self._scopes = {}
         self._request_scopes = {}
         self._lookup_claims = {}
+        self._early_fetches = {}
         self._released_scopes = set()
         self._gc_frozen = False
         self._fatal = None
@@ -566,6 +567,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
     def _lookup(self, rid, keys, prepared):
         self._discard_lookup(self._request_scopes.get(rid))
         valid = set(range(1, len(keys) + 1))
+        trailing = []
         for transfer in prepared:
             encoded = [self.layout.encode_key(key, transfer.name) for key in keys]
             result = self._runtime.client.query(
@@ -573,6 +575,8 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             )
             if len(result) != len(encoded):
                 raise RuntimeError("KVCR query returned an incomplete result")
+            if transfer.hit_policy != PoolHitPolicy.ALL_PAGES:
+                trailing.append((transfer, encoded, result))
             hits = [
                 (status.value, tier.value if tier is not None else None)
                 in (("HIT", "DRAM"), ("FETCHABLE", "REMOTE_G2"))
@@ -597,7 +601,54 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                     else max(0, end - window)
                 ]
             }
+        scope = self._request_scopes.get(rid)
+        if trailing and valid and scope is not None:
+            self._start_early_fetch(scope, max(valid), trailing)
         return sorted(valid)
+
+    def _start_early_fetch(self, scope, pages, trailing):
+        """Fetch the peer-resident trailing window of the longest candidate.
+
+        Confirmation fetches it anyway, which also checks that the state is
+        complete; starting at lookup overlaps the fetch with the cross-rank
+        reduction of the candidates. Confirmation reuses these claims, and
+        releases them as stale if the ranks agree on a shorter prefix.
+        """
+        claims = self._lookup_claims.setdefault(scope, {})
+        early = _Confirm(claims)
+        for transfer, encoded, result in trailing:
+            start = max(0, pages - max(1, len(transfer.keys)))
+            pending = [
+                key
+                for key, (status, tier) in zip(
+                    encoded[start:pages], result[start:pages]
+                )
+                if status.value == "FETCHABLE"
+                and tier is not None
+                and tier.value == "REMOTE_G2"
+                and key not in claims
+                and (not self._shard or self._page_owner(key) == self._gather.rank)
+            ]
+            if not pending:
+                continue
+            labels = [
+                label
+                for component in self.layout._labels[transfer.name]
+                for label in component
+            ]
+            handle = self._runtime.client.fetch(
+                pending, request_id=scope, expected_layout=labels
+            )
+            self._operations[handle] = _Operation(early, set(pending))
+            early.active += 1
+        if early.active:
+            self._early_fetches[scope] = early
+
+    def _await_early_fetch(self, scope):
+        early = self._early_fetches.pop(scope, None)
+        while early is not None and early.active:
+            self._progress()
+            time.sleep(0)
 
     def _release_claims(self, claims):
         claims = [claim for claim in claims if claim is not _REMOTE]
@@ -607,6 +658,8 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 raise RuntimeError("KVCR claim release failed")
 
     def _discard_lookup(self, scope):
+        # A fetch still in flight would add claims after the release.
+        self._await_early_fetch(scope)
         claims = self._lookup_claims.get(scope, {})
         self._release_claims([claim for claim in claims.values() if claim is not None])
         self._lookup_claims.pop(scope, None)
@@ -618,6 +671,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
 
     def _confirm_lookup(self, rid, keys, prepared, hit_pages):
         scope = self._request_scopes.get(rid)
+        self._await_early_fetch(scope)
         if not hit_pages:
             self._discard_lookup(scope)
             return False
@@ -1193,6 +1247,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         self._scopes.clear()
         self._request_scopes.clear()
         self._lookup_claims.clear()
+        self._early_fetches.clear()
         self._released_scopes.clear()
         self._completed_loads = Queue()
         self._completed_offloads = Queue()
