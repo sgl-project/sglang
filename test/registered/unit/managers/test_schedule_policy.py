@@ -360,6 +360,33 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):
     PREFIX = list(range(64))
 
+    def test_host_hits_are_not_cold_prefix_duplicates(self):
+        for policy in ("lpm", "shortest-prefill-first", "uniboost"):
+            with self.subTest(policy=policy):
+                planner = _make_planner(policy, uniboost_rank_invariant=True)
+                cache = planner.tree_cache
+                original = cache.match_prefix
+                # Separate host checkpoints share a system prefix. Cold requests
+                # still need one leader for their common uncached prompt.
+                hits = {"host-a": 64, "host-b": 64, "cold": 0, "boundary": 32}
+                waiting = [
+                    _make_req(rid, "", self.PREFIX[:32] + [i] * 40)
+                    for i, rid in enumerate(hits)
+                ]
+
+                def match(params):
+                    return original(params)._replace(
+                        host_hit_length=hits[params.req.rid]
+                    )
+
+                with patch.object(cache, "match_prefix", side_effect=match):
+                    deferred = planner._compute_prefix_matches(waiting)
+                self.assertEqual([r.prefix_len for r in waiting], [0] * len(hits))
+                self.assertEqual(
+                    [r.num_matched_prefix_tokens for r in waiting], list(hits.values())
+                )
+                self.assertEqual(deferred, {"boundary"})
+
     def test_rematch_after_retraction_records_again(self):
         # Load snapshots and cache-hit reporting read the field after
         # admission; retraction zeroes it, and the next match must set it again.
