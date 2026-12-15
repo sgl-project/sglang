@@ -305,6 +305,29 @@ def _resolve_dflash_embedding_module(draft_model, target_model):
     return target_model.get_input_embeddings()
 
 
+def _mixed_ring_indices(extend_lens, span: int) -> Optional[torch.Tensor]:
+    """Keep the union of the draft and corrector windows in request order.
+
+    Each ring routes earlier rows to its sink. Unlike a pure prefill, a mixed
+    step also commits one pending decode token per running request. Use this
+    step's lengths alone, as request state can lag under overlap.
+    """
+    start = end = 0
+    ranges = []
+    for length in extend_lens:
+        if length > span:
+            if end > start:
+                ranges.append((start, end))
+            start = end + length - span
+        end += length
+    if start == 0:
+        return None
+    # All trailing one-token decodes share the final range.
+    ranges.append((start, end))
+    parts = [torch.arange(lo, hi, dtype=torch.int64) for lo, hi in ranges]
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+
 def _draft_rows(draft_model, block_hidden):
     # Row 0 is the anchor, unless shift_label: then row i drafts token i + 1.
     return block_hidden[:, :-1] if draft_model.shift_label else block_hidden[:, 1:]
@@ -3589,6 +3612,35 @@ class DFlashWorkerV2(BaseSpecWorker):
                         skip_aux_capture = True
                     elif 0 < total_kept < total_ext:
                         aux_keep_cpu = torch.cat(parts)
+                        aux_keep_idx = aux_keep_cpu.to(
+                            device=self.device, non_blocking=True
+                        )
+            elif (
+                batch.forward_mode == ForwardMode.MIXED
+                and self.draft_kv_ring is not None
+                and self.lilicorr is None
+                and self.pp_group.world_size == 1
+                and not batch.return_logprob
+                and getattr(batch, "return_hidden_states_mode", CaptureHiddenMode.NULL)
+                == CaptureHiddenMode.NULL
+                and batch.extend_lens is not None
+                and is_gfx95_supported()
+                and not get_parallel().attn_dp_enabled
+                and get_exec().graph.cuda_graph_config.prefill.backend
+                == Backend.DISABLED
+                and "KimiK31ForConditionalGeneration"
+                in self.model_runner.model_config.hf_config.architectures
+            ):
+                from sglang.srt.model_executor.forward_batch_info import (
+                    get_server_return_hidden_states_mode,
+                )
+
+                if get_server_return_hidden_states_mode() == CaptureHiddenMode.NULL:
+                    span = int(self.draft_kv_ring.span)
+                    if self.corrector_context is not None:
+                        span = max(span, int(self.corrector_context.ring.span))
+                    aux_keep_cpu = _mixed_ring_indices(batch.extend_lens, span)
+                    if aux_keep_cpu is not None:
                         aux_keep_idx = aux_keep_cpu.to(
                             device=self.device, non_blocking=True
                         )
