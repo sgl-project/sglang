@@ -36,6 +36,28 @@ def _override_row_to_tensors(
     return [torch.tensor(vec, dtype=torch.float32) for vec in row]
 
 
+def _check_override_rows(
+    rows: List[Optional[List[List[float]]]], *, num_inputs: int, single_input: bool
+) -> None:
+    # embed_overrides is [num_inputs][num_replacements][hidden_size].
+    if single_input and len(rows) != 1:
+        raise ValueError(
+            "A single input requires exactly one embed_overrides entry, "
+            f"got {len(rows)}"
+        )
+    if len(rows) != num_inputs:
+        raise ValueError(
+            f"Expected one embed_overrides entry per input ({num_inputs}), "
+            f"got {len(rows)}"
+        )
+    for index, row in enumerate(rows):
+        # The tokenizer manager stacks a row before checking its hidden size.
+        if row and len({len(vec) for vec in row}) != 1:
+            raise ValueError(
+                f"embed_overrides[{index}] vectors must all have the same length"
+            )
+
+
 class OpenAIServingEmbedding(OpenAIServingBase):
     """Handler for v1/embeddings requests"""
 
@@ -179,16 +201,13 @@ class OpenAIServingEmbedding(OpenAIServingBase):
         single_input = isinstance(prompt_kwargs.get("text"), str) or (
             isinstance(input_ids, list) and input_ids and isinstance(input_ids[0], int)
         )
-        # embed_overrides is [num_inputs][num_replacements][hidden_size]; a single
-        # input owns exactly one row.
-        if (
-            single_input
-            and request.embed_overrides
-            and len(request.embed_overrides) != 1
-        ):
-            raise ValueError(
-                "A single input requires exactly one embed_overrides entry, "
-                f"got {len(request.embed_overrides)}"
+        if request.embed_overrides is not None:
+            # Count what EmbeddingReqInput splits the batch by: its text or input_ids.
+            batch_prompts = prompt_kwargs.get("text", input_ids)
+            _check_override_rows(
+                request.embed_overrides,
+                num_inputs=1 if single_input else len(batch_prompts),
+                single_input=single_input,
             )
 
         # Convert float lists to tensors; position resolution is deferred
@@ -198,7 +217,7 @@ class OpenAIServingEmbedding(OpenAIServingBase):
             if request.embed_overrides is not None
             else None
         )
-        if single_input and embed_overrides:
+        if single_input and embed_overrides is not None:
             embed_overrides = embed_overrides[0]
 
         adapted_request = EmbeddingReqInput(
