@@ -23,6 +23,7 @@ def tick(
     partial=(0, 0),
     kv_high=(0, 0),
     params=P,
+    standalone_prefill=False,
 ):
     return decide_coalesce(
         state,
@@ -34,10 +35,78 @@ def tick(
         queue=queue,
         partial=partial,
         kv_high=kv_high,
+        standalone_prefill=standalone_prefill,
     )
 
 
 class TestPrefillDelayerCoalesce(CustomTestCase):
+    def test_standalone_singleton_and_burst_budgets(self):
+        params = CoalesceParams(
+            dp_size=1, chunk=16384, interval=0, stall_ticks=7, ttft_ticks=20
+        )
+        args = dict(
+            params=params,
+            prefillable=(1,),
+            running=(0,),
+            pending=(512,),
+            partial=(0,),
+            kv_high=(0,),
+        )
+        for queue, budget in ((1, 4), (2, 7)):
+            with self.subTest(queue=queue):
+                state = CoalesceState()
+                for _ in range(budget):
+                    state, allow, reason = tick(
+                        state, queue=(queue,), standalone_prefill=True, **args
+                    )
+                    self.assertFalse(allow)
+                    self.assertEqual(reason, "fill_wait")
+                _, allow, reason = tick(
+                    state, queue=(queue,), standalone_prefill=True, **args
+                )
+                self.assertTrue(allow)
+                self.assertEqual(reason, "stall")
+
+    def test_standalone_prefill_preserves_release_conditions(self):
+        params = CoalesceParams(
+            dp_size=1, chunk=16384, interval=0, stall_ticks=8, ttft_ticks=20
+        )
+        args = dict(
+            params=params,
+            prefillable=(1,),
+            running=(0,),
+            pending=(512,),
+            queue=(1,),
+            partial=(0,),
+            kv_high=(0,),
+            standalone_prefill=True,
+        )
+        for changes, expected in (
+            (dict(standalone_prefill=False), "no_decode"),
+            (dict(queue=(0,)), "no_decode"),
+            (dict(partial=(1,)), "partial"),
+            (dict(kv_high=(1,)), "kv_high"),
+            (dict(pending=(16384,)), "fill"),
+        ):
+            with self.subTest(expected=expected):
+                _, allow, reason = tick(CoalesceState(), **(args | changes))
+                self.assertTrue(allow)
+                self.assertEqual(reason, expected)
+        state = CoalesceState(
+            stall=3,
+            hold_ticks=19,
+            prev_pending=512,
+            prev_queue=1,
+            prev_num_prefillable=1,
+        )
+        args["queue"] = (2,)
+        state, allow, _ = tick(state, **args)
+        self.assertFalse(allow)
+        self.assertEqual(state.stall, 0)
+        _, allow, reason = tick(state, **args)
+        self.assertTrue(allow)
+        self.assertEqual(reason, "ttft")
+
     def test_fires_at_once_when_nothing_is_worth_waiting_for(self):
         for case in (
             dict(prefillable=(0, 0), pending=(0, 0)),  # nothing to prefill
