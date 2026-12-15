@@ -39,8 +39,7 @@ class AttentionHistory:
 @dataclass(frozen=True)
 class CovarianceHistory:
     position: int
-    # The running sums of one token, named as in the scorer's state_shapes.
-    sums: dict[str, torch.Tensor]
+    memory: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -55,24 +54,62 @@ class ScoreResult:
         return self.state_rows["memory"][-1].clone()
 
 
-class StatelessScorer:
+class _Scorer:
+    def __init__(self, checkpoint, device="cpu"):
+        self.projector = FeatureProjector(checkpoint, device)
+        self.checkpoint, self.config = self.projector.checkpoint, self.projector.config
+        self.compatibility_id = self.projector.compatibility_id
+        self.device, self.dtype = self.projector.device, self.projector.dtype
+        self.outputs = [
+            {"name": output.name, "score_type": output.score_type}
+            for output in self.config.outputs
+        ]
+
+    def _validate_features(self, features):
+        if (
+            features.ndim != 2
+            or features.shape[1] != self.projector.output_width
+            or features.dtype != self.dtype
+            or features.device != self.device
+        ):
+            raise ValueError("Probe features do not match the checkpoint layout")
+
+    def _validate_rows(self, position, rows):
+        count = min(position, self.history_window)
+        shapes = self.state_shapes
+        if position < 0 or rows.keys() != shapes.keys():
+            raise ValueError("Probe history has invalid position or state names")
+        for name, (shape, dtype) in shapes.items():
+            value = rows[name]
+            if (
+                value.shape != (count, *shape)
+                or value.dtype != dtype
+                or value.device != self.device
+            ):
+                raise ValueError(f"Invalid history tensor {name!r}")
+
+    def score(self, hidden, history=None):
+        return self.score_features(self.projector.project(hidden), history)
+
+    def score_batch(self, features, histories):
+        if len(features) != len(histories):
+            raise ValueError("One history is required per feature sequence")
+        return [
+            self.score_features(value, history)
+            for value, history in zip(features, histories, strict=True)
+        ]
+
+
+class StatelessScorer(_Scorer):
     """The engine exports completed scores; no prefix state is required."""
 
     history_window = 0
 
     def __init__(self, checkpoint, device="cpu"):
-        self.projector = FeatureProjector(checkpoint, device)
-        self.checkpoint, self.config = self.projector.checkpoint, self.projector.config
+        super().__init__(checkpoint, device)
         if self.config.architecture not in ("linear", "mlp"):
             raise ValueError("Expected a stateless checkpoint")
-        self.compatibility_id = self.projector.compatibility_id
-        self.device = self.projector.device
-        self.dtype = torch.float32
         self.state_shapes = {}
-        self.outputs = [
-            {"name": output.name, "score_type": output.score_type}
-            for output in self.config.outputs
-        ]
 
     def empty_history(self):
         return 0
@@ -93,14 +130,6 @@ class StatelessScorer:
         ):
             raise ValueError("Stateless features must contain FP32 output scores")
         return ScoreResult(features, {})
-
-    def score(self, hidden, history=None):
-        return self.score_features(self.projector.project(hidden), history)
-
-    def score_batch(self, features, histories):
-        if len(features) != len(histories):
-            raise ValueError("One history is required per feature sequence")
-        return [self.score_features(value) for value in features]
 
 
 class MinGRUCore:
@@ -146,73 +175,21 @@ class MinGRUCore:
         ).float()
 
 
-class _Scorer:
+class _MinGRUBase(_Scorer):
     def __init__(self, checkpoint, device="cpu"):
-        self.checkpoint = (
-            checkpoint
-            if isinstance(checkpoint, LoadedCheckpoint)
-            else load_checkpoint(checkpoint)
-        )
-        self.config = self.checkpoint.config
-        self.compatibility_id = self.checkpoint.compatibility_id
-        self.projector = FeatureProjector(self.checkpoint, device)
-        self.device, self.dtype = self.projector.device, self.projector.dtype
+        super().__init__(checkpoint, device)
         self.weights = {
             k: v.to(self.device) for k, v in self.checkpoint.weights.items()
         }
-        self.outputs = [
-            {"name": o.name, "score_type": o.score_type} for o in self.config.outputs
-        ]
         self._memory = MinGRUCore(self.weights, self.config.rms_epsilon)
-
-    def _norm(self, value, name):
-        return F.rms_norm(
-            value.float(),
-            (value.shape[-1],),
-            self.weights[name + ".weight"],
-            self.config.rms_epsilon,
-        ).to(value.dtype)
-
-    def _validate_features(self, features):
-        if (
-            features.ndim != 2
-            or features.shape[1] != self.config.feature_size
-            or features.dtype != self.dtype
-            or features.device != self.weights["feature.weight"].device
-        ):
-            raise ValueError("Probe features do not match the checkpoint layout")
-
-    def _validate_rows(self, position, rows):
-        count = min(position, self.history_window)
-        shapes = self.state_shapes
-        if position < 0 or rows.keys() != shapes.keys():
-            raise ValueError("Probe history has invalid position or state names")
-        for name, (shape, dtype) in shapes.items():
-            value = rows[name]
-            if (
-                value.shape != (count, *shape)
-                or value.dtype != dtype
-                or value.device != self.weights["feature.weight"].device
-            ):
-                raise ValueError(f"Invalid history tensor {name!r}")
-
-    def score(self, hidden, history=None):
-        return self.score_features(self.projector.project(hidden), history)
 
     @torch.no_grad()
     def score_batch(self, features, histories):
-        if len(features) != len(histories):
-            raise ValueError("One history is required per feature sequence")
-        if not features:
-            return []
+        if len(features) < 2 or not features[0].is_cuda:
+            return super().score_batch(features, histories)
         for value, history in zip(features, histories, strict=True):
             self._validate_features(value)
             self._validate_history(value, history)
-        if len(features) == 1 or not features[0].is_cuda:
-            return [
-                self.score_features(value, history)
-                for value, history in zip(features, histories, strict=True)
-            ]
         lengths = [len(value) for value in features]
         with torch.autocast("cuda", enabled=False):
             result = self._score_cuda_batch(torch.cat(features), histories, lengths)
@@ -244,7 +221,7 @@ class _Scorer:
         return output
 
 
-class MinGRUScorer(_Scorer):
+class MinGRUScorer(_MinGRUBase):
     def __init__(self, checkpoint, device="cpu"):
         super().__init__(checkpoint, device)
         if self.config.architecture != "mingru":
@@ -359,7 +336,7 @@ class MinGRUScorer(_Scorer):
         return ScoreResult(scores, {"memory": memory, "raw_scores": raw})
 
 
-class LocalAttentionScorer(_Scorer):
+class LocalAttentionScorer(_MinGRUBase):
     def __init__(self, checkpoint, device="cpu"):
         super().__init__(checkpoint, device)
         c = self.config
@@ -381,6 +358,14 @@ class LocalAttentionScorer(_Scorer):
                 "memory.value",
             )
         }
+
+    def _norm(self, value, name):
+        return F.rms_norm(
+            value.float(),
+            (value.shape[-1],),
+            self.weights[name + ".weight"],
+            self.config.rms_epsilon,
+        ).to(value.dtype)
 
     def _project(self, value, name):
         return F.linear(value.to(self.dtype), self._projections[name])
@@ -700,101 +685,61 @@ class LocalAttentionScorer(_Scorer):
         )
 
 
-class CovarianceScorer:
+class CovarianceScorer(_Scorer):
     """Cumulative centered cross-covariance scorer over projected [u, v] pairs."""
 
     history_window = 1
 
     def __init__(self, checkpoint, device="cpu"):
-        self.projector = FeatureProjector(checkpoint, device)
-        self.checkpoint, self.config = self.projector.checkpoint, self.projector.config
+        super().__init__(checkpoint, device)
         if self.config.architecture != "covariance":
             raise ValueError("Expected a covariance checkpoint")
-        self.compatibility_id = self.projector.compatibility_id
-        self.dtype = self.projector.dtype
-        self.readout_weight = self.checkpoint.weights["aggregation.readout"].to(
-            self.projector.device
-        )
-        # Tensors report the resolved device ("cuda:0" for "cuda", "cpu" for "cpu:0").
-        self.device = self.readout_weight.device
-        self.readout_bias = self.checkpoint.weights["aggregation.bias"].to(self.device)
+        weights = self.checkpoint.weights
+        self.readout_weight = weights["aggregation.readout"].to(self.device)
+        self.readout_bias = weights["aggregation.bias"].to(self.device)
         rank = self.config.rank
-        # Running sums, named and ordered as covariance_scores takes and returns them;
-        # FP64, because every stored row is a restart point and FP32 would round there.
-        self.state_shapes = {
-            "sum_u": ((rank,), torch.float64),
-            "sum_v": ((rank,), torch.float64),
-            "sum_uv": ((rank, rank), torch.float64),
-        }
-        self.outputs = [
-            {"name": output.name, "score_type": output.score_type}
-            for output in self.config.outputs
-        ]
-
-    def _has_layout(self, value, shape, dtype):
-        return (value.shape, value.dtype, value.device) == (shape, dtype, self.device)
-
-    def _validate_sums(self, position, sums, leading=()):
-        """Raise unless each named sum has its declared layout after `leading` dims."""
-        if position < 0 or sums.keys() != self.state_shapes.keys():
-            raise ValueError("Covariance history has invalid position or state names")
-        for name, (shape, dtype) in self.state_shapes.items():
-            if not self._has_layout(sums[name], (*leading, *shape), dtype):
-                raise ValueError(f"Invalid history tensor {name!r}")
+        self.state_shapes = {"memory": ((rank * (rank + 2),), torch.float64)}
 
     def empty_history(self):
-        return CovarianceHistory(
-            0,
-            {
-                name: torch.zeros(shape, dtype=dtype, device=self.device)
-                for name, (shape, dtype) in self.state_shapes.items()
-            },
-        )
+        shape, dtype = self.state_shapes["memory"]
+        return CovarianceHistory(0, torch.zeros(shape, dtype=dtype, device=self.device))
 
     def restore_history(self, position, rows):
-        count = min(position, self.history_window)
-        self._validate_sums(position, rows, leading=(count,))
+        self._validate_rows(position, rows)
         if not position:
             return self.empty_history()
-        return CovarianceHistory(
-            position, {name: value[-1] for name, value in rows.items()}
-        )
+        return CovarianceHistory(position, rows["memory"][-1])
 
     def history_after(self, history, result):
         if not result.scores.shape[0]:
             return history
         return CovarianceHistory(
-            history.position + result.scores.shape[0],
-            {name: rows[-1].clone() for name, rows in result.state_rows.items()},
+            history.position + result.scores.shape[0], result.memory_after()
         )
 
     @torch.no_grad()
     def score_features(self, features, history=None):
-        shape = (len(features), self.projector.output_width)
-        if not self._has_layout(features, shape, self.dtype):
-            raise ValueError("Covariance features do not match the checkpoint layout")
+        self._validate_features(features)
         history = self.empty_history() if history is None else history
-        self._validate_sums(history.position, history.sums)
+        shape, dtype = self.state_shapes["memory"]
+        if (
+            history.position < 0
+            or history.memory.shape != shape
+            or history.memory.dtype != dtype
+            or history.memory.device != self.device
+        ):
+            raise ValueError(
+                "Covariance history does not match its position and layout"
+            )
         with torch.autocast(features.device.type, enabled=False):
-            scores, *sums = covariance_scores(
+            scores, memory = covariance_scores(
                 features,
                 readout_weight=self.readout_weight,
                 readout_bias=self.readout_bias,
                 position=history.position,
-                **history.sums,
+                memory=history.memory,
             )
-        return ScoreResult(scores, dict(zip(self.state_shapes, sums, strict=True)))
-
-    def score(self, hidden, history=None):
-        return self.score_features(self.projector.project(hidden), history)
-
-    def score_batch(self, features, histories):
-        if len(features) != len(histories):
-            raise ValueError("One history is required per feature sequence")
-        return [
-            self.score_features(value, history)
-            for value, history in zip(features, histories, strict=True)
-        ]
+        return ScoreResult(scores, {"memory": memory})
 
 
 def build_scorer(checkpoint, device="cpu"):

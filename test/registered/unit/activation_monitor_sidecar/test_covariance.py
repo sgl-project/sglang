@@ -5,7 +5,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import msgspec
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
@@ -14,45 +13,11 @@ from sglang_activation_monitor_sidecar.checkpoint import (
     load_checkpoint,
 )
 from sglang_activation_monitor_sidecar.scorers import build_scorer
+from test_features import make_covariance_checkpoint
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
-
-
-def make_covariance_checkpoint(
-    path: Path, *, hidden_size: int = 7, rank: int = 4, normalized: bool = False
-):
-    config = {
-        "format_version": 1,
-        "architecture": "covariance",
-        "base_model": {"id": "test/model", "revision": "abc123"},
-        "weights": "model.safetensors",
-        "tap_ids": ["layer.36.output"],
-        "outputs": [{"name": name, "score_type": "logit"} for name in ("pos", "neg")],
-        "hidden_size": hidden_size,
-        "rank": rank,
-        "compute_dtype": "float32",
-        "normalization": (
-            {
-                "type": "rms_norm",
-                "epsilon": 1e-6,
-                "input_dtype": "bfloat16",
-                "output_dtype": "float32",
-            }
-            if normalized
-            else None
-        ),
-    }
-    schema = msgspec.convert(config, type=CovarianceCheckpoint)
-    generator = torch.Generator().manual_seed(29)
-    weights = {
-        name: torch.randn(shape, generator=generator) * 0.3
-        for name, shape in schema.tensor_shapes().items()
-    }
-    save_file(weights, path / config["weights"])
-    (path / "config.json").write_text(json.dumps(config))
-    return config, weights
 
 
 def score_in_calls(scorer, features, sizes):
@@ -113,7 +78,7 @@ class TestCovarianceProbe(unittest.TestCase):
             ):
                 path = Path(directory)
                 config, weights = make_covariance_checkpoint(
-                    path, hidden_size=7, rank=4, normalized=normalized
+                    path, normalization=normalized
                 )
                 scorer = build_scorer(path)
                 # 2060 rows fill two 1024-row scoring blocks and start a third.
