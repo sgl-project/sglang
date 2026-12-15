@@ -162,6 +162,7 @@ def _print_report(manifest, checks):
         ("created", manifest.created_at),
         ("model", manifest.model_path),
         ("engine", f"{manifest.host}:{manifest.port}"),
+        ("dist", f"127.0.0.1:{manifest.dist_port}"),
         ("gpu", f"{manifest.identity.gpu_name} {manifest.identity.gpu_uuid}"),
         (
             "process",
@@ -177,6 +178,7 @@ def _print_report(manifest, checks):
         ("identity", checks["identity"]),
         ("pids", "free" if not checks["occupied_pids"] else checks["occupied_pids"]),
         ("address", checks["listen_address"]),
+        ("dist_port", checks["dist_port"]),
     )
     width = max(len(name) for name, _ in fields)
     for name, value in fields:

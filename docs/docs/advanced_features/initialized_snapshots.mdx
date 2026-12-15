@@ -69,7 +69,7 @@ sglang snapshot restore --artifact /snapshots/qwen --timeout 300
 sglang snapshot restore --artifact /snapshots/qwen --host 0.0.0.0 --port 32000
 ```
 
-Before entering CRIU, restore checks the runtime identity, model file metadata, the hashes of the files the artifact carries, captured process IDs, and the listen address; it checks the address once more just before releasing the engine, because the CRIU restore in between takes time. Identity mismatches name the fields that changed, for example `snapshot identity mismatch: gpu_uuid, criu`. After the process tree is restored it is pinned with Linux pidfds and verified (session leader, command line, artifact marker, member set) before anything signals it, so cleanup only ever touches the tree this restore created. A failure after the process tree exists — including one after the engine resumed — aborts the handshake and stops that tree. The attempt's CRIU logs and PID file remain under a unique `work/restore-*/` directory, while the restored engine inherits the caller's standard output and error, so its logs appear wherever this command's output goes.
+Before entering CRIU, restore checks the runtime identity, model file metadata, the hashes of the files the artifact carries, captured process IDs, the listen address, and the captured distributed-init port (TCPStore rendezvous connects over `127.0.0.1` at create time so restoring onto another container address via `--host` does not depend on the original host IP, while the store port itself must be free on the target container); it checks the listen address once more just before releasing the engine, because the CRIU restore in between takes time. When `--random-seed` was not passed at create time, each restore reseeds the engine's RNG state from OS entropy after the canary check so restored instances sample independently; passing an explicit `--random-seed` preserves the captured seed. Identity mismatches name the fields that changed, for example `snapshot identity mismatch: gpu_uuid, criu`. After the process tree is restored it is pinned with Linux pidfds and verified (session leader, command line, artifact marker, member set) before anything signals it, so cleanup only ever touches the tree this restore created. A failure after the process tree exists — including one after the engine resumed — aborts the handshake and stops that tree. The attempt's CRIU logs and PID file remain under a unique `work/restore-*/` directory, while the restored engine inherits the caller's standard output and error, so its logs appear wherever this command's output goes.
 
 ## Inspect
 
@@ -79,7 +79,7 @@ Before entering CRIU, restore checks the runtime identity, model file metadata, 
 sglang snapshot inspect --artifact /snapshots/qwen
 ```
 
-It prints the manifest summary plus three checks: whether this host's identity matches, whether the captured PIDs are free, and whether the listen address is available. `--json` prints the whole report for scripts. The command exits 1 when the identity does not match, so it can gate a deployment.
+It prints the manifest summary plus four checks: whether this host's identity matches, whether the captured PIDs are free, whether the listen address is available, and whether the captured distributed-init port is free. `--json` prints the whole report for scripts. The command exits 1 when the identity does not match, so it can gate a deployment.
 
 ## Artifact contents and reuse
 

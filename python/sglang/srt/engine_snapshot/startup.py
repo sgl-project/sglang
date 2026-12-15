@@ -35,12 +35,17 @@ _REQUIRED_SERVER_ARGS = {
     "tokenizer_worker_num": 1,
     "detokenizer_worker_num": 1,
     "disaggregation_mode": "null",
+    "dist_init_addr": None,
     "weight_cache_mode": "off",
     "speculative_algorithm": None,
+    "dllm_algorithm": None,
     "quantization": None,
     "enable_memory_saver": True,
     "enable_lora": False,
     "enable_hierarchical_cache": False,
+    "enable_lmcache": False,
+    "enable_unified_cache_external_linker": False,
+    "checkpoint_prepare_on_startup": False,
     "use_ray": False,
     "encoder_only": False,
 }
@@ -96,6 +101,23 @@ def validate_startup(args):
         raise SnapshotUsageError(
             "Initialized snapshots require a fixed listen port (1-65535)"
         )
+    if args.nccl_port is not None:
+        if not 0 < args.nccl_port < 65536:
+            raise SnapshotUsageError(
+                "Initialized snapshots require nccl_port in 1-65535"
+            )
+        if args.nccl_port == args.port:
+            raise SnapshotUsageError(
+                "Initialized snapshots require nccl_port to differ from port"
+            )
+    if (
+        not envs.SGLANG_SNAPSHOT_ENGINE.get()
+        and envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
+    ):
+        raise SnapshotUsageError(
+            "Initialized snapshots manage distributed init over loopback; "
+            "unset SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE"
+        )
     validate_listen_host(args.host)
 
 
@@ -113,15 +135,17 @@ def validate_server_args(argv):
 def _run_canary(scheduler):
     """Run one greedy single-token prefill and describe the token it sampled.
 
-    Leaves no KV-cache slot, req-pool slot or queued request behind: the engine
-    is dumped (create) or starts serving (restore) right after.
+    Routes admission, input preparation and retirement through the scheduler's
+    own request helpers without registering the synthetic request with the
+    output ledger, leaving no KV-cache slot, req-pool slot or queued request
+    behind before capture or serving.
     """
     from array import array
 
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
-    from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
-    from sglang.srt.mem_cache.common import release_kv_cache
-    from sglang.srt.runtime_context import get_schedule
+    import torch
+
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.scheduler_components.request_list import move
     from sglang.srt.sampling.sampling_params import SamplingParams
 
     if not scheduler.is_generation:
@@ -142,66 +166,37 @@ def _run_canary(scheduler):
         array("q", input_ids),
         sampling_params,
         eos_token_ids=scheduler.model_config.hf_eos_token_id,
+        priority=0 if getattr(scheduler, "enable_priority_scheduling", False) else None,
     )
     req.tokenizer = tokenizer
-    req.init_next_round_input(scheduler.tree_cache)
 
-    attn_backend = scheduler.tp_worker.model_runner.attn_backend
-    adder = PrefillAdder(
-        scheduler.page_size,
-        scheduler.tree_cache,
-        scheduler.token_to_kv_pool_allocator,
-        scheduler.running_batch,
-        scheduler.new_token_ratio_tracker.current,
-        scheduler.max_prefill_tokens,
-        scheduler.chunked_prefill_size,
-        0,
-        scheduler.priority_scheduling_preemption_threshold,
-        max_prefill_bs=int(scheduler.max_prefill_bs),
-        max_running_requests=scheduler.max_running_requests,
-        prefill_max_requests=get_schedule().prefill_max_requests,
-        dllm_config=scheduler.dllm_config,
-        waiting_queue_len=1,
-        prefill_tile_block_m=getattr(attn_backend, "extend_attention_block_m", 64),
-    )
-    admitted = adder.add_one_req(
-        req,
-        has_chunked_req=False,
-        truncation_align_size=scheduler.truncation_align_size,
-    )
-    if admitted != AddReqResult.CONTINUE or adder.can_run_list != [req]:
-        raise SnapshotRuntimeFailure("Snapshot canary was not admitted for prefill")
-
-    batch = ScheduleBatch.init_new(
-        adder.can_run_list,
-        scheduler.req_to_token_pool,
-        scheduler.token_to_kv_pool_allocator,
-        scheduler.tree_cache,
-        scheduler.model_config,
-        scheduler.enable_overlap,
-        scheduler.spec_algorithm,
-    )
-    batch.prepare_for_extend()
-    # prepare_for_extend defers the input_ids H2D copy to resolve_forward_inputs,
-    # which only runs inside the (not yet running) event loop; do it here instead.
-    batch.input_ids = batch.prefill_input_ids_cpu.to(batch.device, non_blocking=True)
-    batch.prefill_input_ids_cpu = None
+    move([req], scheduler.waiting_queue)
     try:
-        result = scheduler.model_worker.forward_batch_generation(batch)
-        logits_output = result.logits_output
-        if result.delay_sample_func is not None:
-            result = result.delay_sample_func()
-        scheduler.device_module.synchronize()
-        token_id = int(result.next_token_ids[0].item())
-        req.output_ids.append(token_id)
-        logprob = _sampled_logprob(logits_output, token_id)
+        plan = scheduler.get_new_batch_prefill(scheduler.running_batch)
+        batch = plan.batch_to_run
+        if batch is None or batch.reqs != [req] or scheduler.chunked_req is not None:
+            raise SnapshotRuntimeFailure("Snapshot canary was not admitted for prefill")
+        with torch.inference_mode():
+            scheduler._set_sampling_launch_state(batch)
+            scheduler.resolve_forward_inputs(batch, scheduler.future_map)
+            result = scheduler.model_worker.forward_batch_generation(batch)
+            scheduler.device_module.synchronize()
+            if result.next_token_ids is None:
+                raise SnapshotRuntimeFailure(
+                    "Snapshot canary produced no sampled token"
+                )
+            token_id = int(result.next_token_ids[0].item())
+            logprob = _sampled_logprob(result.logits_output, token_id)
     finally:
-        allocator = scheduler.token_to_kv_pool_allocator
-        allocator.free_group_begin()
-        try:
-            release_kv_cache(req, scheduler.tree_cache, checkpoint=False)
-        finally:
-            allocator.free_group_end()
+        # _abort_unavailable already retires an unschedulable request; avoid a
+        # double release that would trip the exit ledger under CI checks.
+        if req.finished_reason is None:
+            allocator = scheduler.token_to_kv_pool_allocator
+            allocator.free_group_begin()
+            try:
+                scheduler.request_retirer.release(req, checkpoint=False)
+            finally:
+                allocator.free_group_end()
     return SnapshotCanary(prompt=CANARY_PROMPT, token_id=token_id, logprob=logprob)
 
 
@@ -294,6 +289,44 @@ def active_artifact_path():
     return artifact_path
 
 
+def _refresh_watchdog_parents(scheduler):
+    """Rebind cached psutil parent handles after a CRIU restore.
+
+    CRIU recreates the HTTP parent process with the same PID but a fresh start
+    time, so pre-dump psutil handles fail ``send_signal`` with NoSuchProcess.
+    """
+    import psutil
+
+    parent = psutil.Process().parent()
+    if parent is None:
+        return
+    for attr in ("watchdog", "soft_watchdog"):
+        watchdog = getattr(scheduler, attr, None)
+        old_parent = getattr(watchdog, "parent_process", None)
+        if old_parent is not None and getattr(old_parent, "pid", None) == parent.pid:
+            watchdog.parent_process = parent
+
+
+def _reseed_if_default(scheduler):
+    """Give each restored engine fresh RNG state when --random-seed was omitted.
+
+    Python's ``random`` module is itself part of the captured process image, so
+    the new seed must come from OS entropy rather than ``random.randint``.
+    """
+    if scheduler.server_args.random_seed is not None:
+        return
+    from sglang.srt.runtime_context import get_context
+    from sglang.srt.utils import set_random_seed
+
+    seed = int.from_bytes(os.urandom(4), "little") & ((1 << 30) - 1)
+    set_random_seed(seed)
+    scheduler.random_seed = seed
+    tp_worker = getattr(scheduler, "tp_worker", None)
+    if tp_worker is not None:
+        tp_worker.random_seed = seed
+    get_context().override("snapshot-restore", random_seed=seed)
+
+
 def _apply_release_address(release):
     """Apply a restore's listen-address override in this process.
 
@@ -345,9 +378,14 @@ def scheduler_barrier(scheduler, artifact_path):
         release = control.wait_and_read(
             control_dir, control.RELEASE, control.ReleaseInfo
         )
+        _refresh_watchdog_parents(scheduler)
+        # Advance the watchdog heartbeat so a restore occurring more than
+        # watchdog_timeout seconds after create resets its perf_counter window.
+        scheduler.feed_watchdog()
         _apply_release_address(release)
         expected = load_manifest(Path(artifact_path)).canary
         observed = _reload_and_verify(scheduler, server_args_view, expected)
+        _reseed_if_default(scheduler)
         # This run's evidence, so replacing a leftover marker is intended.
         write_json_atomic(
             control_dir / control.RESUMED,

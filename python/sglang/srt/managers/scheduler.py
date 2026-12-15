@@ -8204,7 +8204,17 @@ def run_scheduler_process(
             )
 
             if artifact_path := active_artifact_path():
-                scheduler_barrier(scheduler, artifact_path)
+                try:
+                    scheduler_barrier(scheduler, artifact_path)
+                finally:
+                    # CRIU recreates the parent with the same PID but a new
+                    # start time, invalidating the pre-dump psutil handle.
+                    if (
+                        parent_process is not None
+                        and os.getppid() == parent_process.pid
+                        and (refreshed := psutil.Process().parent()) is not None
+                    ):
+                        parent_process = refreshed
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()

@@ -1,5 +1,6 @@
 import contextlib
 import os
+import socket
 import subprocess
 import sys
 import unittest
@@ -91,14 +92,20 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
         # The engine root process holds an nvidia mapping without holding GPU memory,
         # so the mapping probe has to be part of the holder set.
         def mapped(pid):
-            return {"/dev/nvidia4"} if pid == 99999993 else set()
+            if pid == 99999993:
+                return {"/dev/nvidia4"}
+            if pid == 99999994:
+                return {
+                    "/venv/lib/python3.12/site-packages/nvidia/cu13/lib/libcudart.so.13"
+                }
+            return set()
 
         with (
             patch.object(self.runtime, "_capture", return_value=rows),
             patch.object(self.runtime, "_mapped_paths", side_effect=mapped),
         ):
             holders, gpu_uuid = self.runtime.cuda_holders(
-                [99999991, 99999992, 99999993]
+                [99999991, 99999992, 99999993, 99999994]
             )
         self.assertEqual(holders, [99999991, 99999992, 99999993])
         self.assertEqual(gpu_uuid, "GPU-1")
@@ -406,6 +413,75 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
         self.assertRegex(
             runtime_module._stdio_resource(slave), r"^tty\[[0-9a-f]+:[0-9a-f]+\]$"
         )
+
+    def test_check_port_free_allows_time_wait_and_rejects_active_listener(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            listener.listen(1)
+
+            with self.assertRaisesRegex(SnapshotUsageError, "already in use"):
+                self.runtime.check_port_free("127.0.0.1", port)
+
+            # Server-initiated close leaves the listening port in TIME_WAIT.
+            with socket.create_connection(("127.0.0.1", port)) as client:
+                accepted, _ = listener.accept()
+                accepted.close()
+                listener.close()
+                client.recv(1)
+
+        # SO_REUSEADDR lets a restore proceed immediately despite TIME_WAIT.
+        self.runtime.check_port_free("127.0.0.1", port)
+
+    def test_allocate_dist_port_and_verify_restorable_dist_port(self):
+        dist_port = self.runtime.allocate_dist_port(exclude={30184})
+        self.assertGreater(dist_port, 0)
+        self.assertLess(dist_port, 65536)
+        self.assertNotEqual(dist_port, 30184)
+        self.runtime.check_dist_port_free(dist_port)
+
+        manifest = self.manifest(dist_port=dist_port)
+        with self.assertRaisesRegex(SnapshotUsageError, "collides"):
+            self.runtime.verify_restorable(manifest, "127.0.0.1", dist_port)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            busy_dist_port = listener.getsockname()[1]
+            listener.listen(1)
+
+            free_listen_port = self.runtime.allocate_dist_port(exclude={busy_dist_port})
+            busy_manifest = self.manifest(dist_port=busy_dist_port)
+            with self.assertRaisesRegex(
+                SnapshotUsageError, "distributed init port is already in use"
+            ):
+                self.runtime.verify_restorable(
+                    busy_manifest, "127.0.0.1", free_listen_port
+                )
+
+        # Non-EADDRINUSE bind errors must not be mislabeled as port-in-use.
+        with self.assertRaisesRegex(SnapshotUsageError, "cannot bind"):
+            self.runtime.check_port_free("203.0.113.1", 30184)
+
+        # An IPv6-only listener must also be caught by check_dist_port_free.
+        try:
+            v6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        except OSError:
+            return
+        with v6:
+            v6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            try:
+                v6.bind(("::1", 0))
+            except OSError:
+                return
+            busy_v6_port = v6.getsockname()[1]
+            v6.listen(1)
+            with self.assertRaisesRegex(
+                SnapshotUsageError, "distributed init port is already in use"
+            ):
+                self.runtime.check_dist_port_free(busy_v6_port)
 
 
 if __name__ == "__main__":

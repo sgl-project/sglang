@@ -90,7 +90,7 @@ _MANAGED_CACHE_VARS = (
 )
 
 
-def _child_environment(launch_environment, artifact_path):
+def _child_environment(launch_environment, artifact_path, dist_port):
     """Environment for the captured engine, with its state inside the artifact.
 
     Triton, Inductor, CUDA and FlashInfer roots come from the repository's own
@@ -109,6 +109,7 @@ def _child_environment(launch_environment, artifact_path):
     }
     environment.update(
         SGLANG_SNAPSHOT_DIR=str(artifact_path),
+        SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE=f"tcp://127.0.0.1:{dist_port}",
         USE_LIBUV="0",
         GLOO_SOCKET_IFNAME="lo",
         TMPDIR=str(artifact_path / "runtime/tmp"),
@@ -124,8 +125,25 @@ def _child_environment(launch_environment, artifact_path):
     return environment
 
 
+def _select_dist_port(runtime, server_args):
+    """Choose the TCPStore port for the snapshot engine's loopback rendezvous."""
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+
+    args = resolving_view(server_args)
+    if args.nccl_port is not None:
+        runtime.check_dist_port_free(args.nccl_port)
+        return args.nccl_port
+    return runtime.allocate_dist_port(exclude={args.port})
+
+
 def _assemble_manifest(
-    artifact_path, engine_info, inventory, launch_environment, runtime, stdio
+    artifact_path,
+    engine_info,
+    dist_port,
+    inventory,
+    launch_environment,
+    runtime,
+    stdio,
 ):
     scheduler_info = control.read_json(
         artifact_path / control.CONTROL_DIRNAME,
@@ -140,6 +158,7 @@ def _assemble_manifest(
         model_path=engine_info.model_path,
         host=engine_info.host,
         port=engine_info.port,
+        dist_port=dist_port,
         identity=runtime.current_identity(
             engine_info.model_path, engine_info.gpu_uuid, launch_environment
         ),
@@ -157,9 +176,10 @@ def create_snapshot(artifact, server_argv, timeout=600, runtime=None):
     """Initialize an engine, checkpoint it and publish the artifact."""
     runtime = runtime or SnapshotRuntime()
     launch_environment = dict(os.environ)
-    validate_server_args(server_argv)
+    server_args = validate_server_args(server_argv)
     artifact_path = Path(os.path.abspath(artifact))
     runtime.preflight("create", artifact_path)
+    dist_port = _select_dist_port(runtime, server_args)
     stdio = runtime.stdio_resources()
     try:
         artifact_path.mkdir(mode=0o700)
@@ -180,7 +200,7 @@ def create_snapshot(artifact, server_argv, timeout=600, runtime=None):
         try:
             root_pid = runtime.launch_child(
                 server_argv,
-                _child_environment(launch_environment, artifact_path),
+                _child_environment(launch_environment, artifact_path, dist_port),
             )
             engine_info = runtime.wait_ready(artifact_path, root_pid, timeout)
             inventory = runtime.inventory(
@@ -191,6 +211,7 @@ def create_snapshot(artifact, server_argv, timeout=600, runtime=None):
             manifest = _assemble_manifest(
                 artifact_path,
                 engine_info,
+                dist_port,
                 inventory,
                 launch_environment,
                 runtime,
@@ -287,6 +308,7 @@ def inspect_snapshot(artifact, runtime=None):
         "identity": _identity_check(runtime, manifest),
         "occupied_pids": runtime.occupied_pids(manifest.pids),
         "listen_address": _listen_check(runtime, manifest.host, manifest.port),
+        "dist_port": _dist_port_check(runtime, manifest.dist_port),
     }
     return manifest, checks
 
@@ -305,6 +327,14 @@ def _identity_check(runtime, manifest):
 def _listen_check(runtime, host, port):
     try:
         runtime.check_port_free(host, port)
+    except SnapshotUsageError as error:
+        return str(error)
+    return "free"
+
+
+def _dist_port_check(runtime, port):
+    try:
+        runtime.check_dist_port_free(port)
     except SnapshotUsageError as error:
         return str(error)
     return "free"

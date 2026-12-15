@@ -60,6 +60,7 @@ def artifact_manifest(artifact_path, **overrides):
         model_path="/model",
         host="127.0.0.1",
         port=30184,
+        dist_port=29500,
         identity=identity(),
         root_pid=ROOT_PID,
         pids=[ROOT_PID],

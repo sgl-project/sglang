@@ -57,7 +57,11 @@ IDENTITY_ENV_PREFIXES = (
 # between operators by design and must not gate a restore.
 _REDACTED_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 # Set per artifact for the create child only; never part of the contract.
-_TRANSPORT_ENV_NAMES = ("SGLANG_SNAPSHOT_DIR",)
+_TRANSPORT_ENV_NAMES = (
+    "SGLANG_SNAPSHOT_DIR",
+    "SGLANG_SNAPSHOT_ENGINE",
+    "GLOO_SOCKET_IFNAME",
+)
 
 
 class SnapshotFile(msgspec.Struct, forbid_unknown_fields=True, frozen=True):
@@ -134,6 +138,7 @@ class SnapshotManifest(
     model_path: str
     host: str
     port: int
+    dist_port: int
     identity: SnapshotIdentity
     root_pid: int
     pids: list[int]
@@ -435,6 +440,12 @@ def load_manifest(artifact_path, identity=None):
         raise SnapshotCompatibilityError("Invalid snapshot CUDA process list")
     if len(manifest.stdio) != 2 or any(not resource for resource in manifest.stdio):
         raise SnapshotCompatibilityError("Invalid snapshot stdio")
+    if (
+        not 0 < manifest.port < 65536
+        or not 0 < manifest.dist_port < 65536
+        or manifest.port == manifest.dist_port
+    ):
+        raise SnapshotCompatibilityError("Invalid snapshot ports")
     if manifest.canary.token_id < 0 or not math.isfinite(manifest.canary.logprob):
         raise SnapshotCompatibilityError("Invalid snapshot canary")
     if identity is not None:

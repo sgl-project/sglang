@@ -9,7 +9,9 @@ runtime only signals processes it owns: children it started, trees it pinned,
 or processes carrying the artifact's marker.
 """
 
+import errno
 import os
+import random
 import re
 import select
 import shutil
@@ -338,7 +340,7 @@ class SnapshotRuntime:
         holders.update(
             pid
             for pid in pids
-            if any("nvidia" in path for path in self._mapped_paths(pid))
+            if any(path.startswith("/dev/nvidia") for path in self._mapped_paths(pid))
         )
         return sorted(holders), uuids.pop()
 
@@ -851,11 +853,85 @@ class SnapshotRuntime:
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         try:
             with socket.socket(family) as probe:
+                # Match the engine listener (uvicorn / _reserve_http_socket) so
+                # TIME_WAIT sockets left by a stopped server do not block an
+                # immediate restore, while active listeners still fail.
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 probe.bind((host, port))
         except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                raise SnapshotUsageError(
+                    f"snapshot restore address is already in use: {host}:{port}"
+                ) from error
             raise SnapshotUsageError(
-                f"snapshot restore address is already in use: {host}:{port}"
+                f"cannot bind snapshot restore address {host}:{port}: {error}"
             ) from error
+
+    def _probe_wildcard_port(self, port, *, reuseaddr):
+        """Probe wildcard IPv4 and IPv6 availability for PyTorch TCPStore.
+
+        PyTorch c10d listens on wildcard [::]:port (or 0.0.0.0:port) even when
+        the rendezvous URL pins the client side to 127.0.0.1, so both families
+        must be free before create or CRIU restore.
+        """
+        for family, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+            try:
+                probe = socket.socket(family, socket.SOCK_STREAM)
+            except OSError as error:
+                if error.errno == errno.EAFNOSUPPORT:
+                    continue
+                raise
+            with probe:
+                if reuseaddr:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6:
+                    probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                probe.bind((host, port))
+
+    def check_dist_port_free(self, port):
+        try:
+            self._probe_wildcard_port(port, reuseaddr=True)
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                raise SnapshotUsageError(
+                    f"snapshot distributed init port is already in use: {port}"
+                ) from error
+            raise SnapshotUsageError(
+                f"cannot bind snapshot distributed init port {port}: {error}"
+            ) from error
+
+    def allocate_dist_port(self, exclude=()):
+        """Pick a free TCPStore port below the kernel ephemeral range."""
+        excluded = set(exclude)
+        try:
+            ephemeral_low = int(
+                Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()[0]
+            )
+        except (OSError, ValueError, IndexError):
+            ephemeral_low = 32768
+        low, high = 22000, min(29999, ephemeral_low - 1)
+        if high >= low:
+            candidates = [port for port in range(low, high + 1) if port not in excluded]
+            for port in random.sample(candidates, min(64, len(candidates))):
+                try:
+                    self._probe_wildcard_port(port, reuseaddr=False)
+                except OSError:
+                    continue
+                return port
+        for _ in range(32):
+            with socket.socket(socket.AF_INET) as probe:
+                probe.bind(("0.0.0.0", 0))
+                port = probe.getsockname()[1]
+            if port in excluded:
+                continue
+            try:
+                self._probe_wildcard_port(port, reuseaddr=False)
+            except OSError:
+                continue
+            return port
+        raise SnapshotRuntimeFailure(
+            "could not allocate a free port for distributed init"
+        )
 
     # ------------------------------------------------------------------ #
     # create steps
@@ -1013,13 +1089,19 @@ class SnapshotRuntime:
     # restore steps
     # ------------------------------------------------------------------ #
     def verify_restorable(self, manifest, host, port):
-        """Fail early: occupied captured PID, busy listen address."""
+        """Fail early: occupied captured PID, busy listen or dist address."""
         if occupied := self.occupied_pids(manifest.pids):
             raise SnapshotUsageError(
                 "captured PIDs are already in use ("
                 f"{', '.join(map(str, occupied))}); use a fresh container PID namespace"
             )
+        if port == manifest.dist_port:
+            raise SnapshotUsageError(
+                f"snapshot restore port {port} collides with captured "
+                f"distributed init port {manifest.dist_port}"
+            )
         self.check_port_free(host, port)
+        self.check_dist_port_free(manifest.dist_port)
 
     def restore(self, artifact_path, manifest, timeout):
         """Recreate the captured tree, return the restored root process PID."""

@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import msgspec
@@ -37,6 +38,7 @@ class TestSnapshotController(SnapshotArtifacts, CustomTestCase):
         runtime.SHM_DIR = self.artifact_path / "shm"
         runtime.current_identity.return_value = identity()
         runtime.stdio_resources.return_value = ["pipe:[1]", "pipe:[2]"]
+        runtime.allocate_dist_port.return_value = 29500
         return runtime
 
     def manifest(self, **overrides):
@@ -54,8 +56,9 @@ class TestSnapshotController(SnapshotArtifacts, CustomTestCase):
         publish_manifest(artifact, self.manifest(**overrides))
         return artifact
 
-    def create(self, runtime, output=None):
-        with patch.object(controller, "validate_server_args"):
+    def create(self, runtime, output=None, *, port=30184, nccl_port=None):
+        validated = SimpleNamespace(port=port, nccl_port=nccl_port)
+        with patch.object(controller, "validate_server_args", return_value=validated):
             return controller.create_snapshot(
                 str(output or self.artifact_path / "artifact"),
                 ["--model-path", "/model"],
@@ -65,6 +68,40 @@ class TestSnapshotController(SnapshotArtifacts, CustomTestCase):
     # ------------------------------------------------------------------ #
     # create
     # ------------------------------------------------------------------ #
+
+    def test_child_environment_pins_dist_init_and_caches_inside_artifact(self):
+        artifact = self.artifact_path / "artifact"
+        env = controller._child_environment(
+            {"PATH": "/usr/bin", "TRITON_CACHE_DIR": "/outside"}, artifact, 29500
+        )
+        self.assertEqual(env["SGLANG_SNAPSHOT_DIR"], str(artifact))
+        self.assertEqual(
+            env["SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE"], "tcp://127.0.0.1:29500"
+        )
+        self.assertEqual(env["GLOO_SOCKET_IFNAME"], "lo")
+        self.assertEqual(env["USE_LIBUV"], "0")
+        for variable in CACHE_VARIABLES:
+            self.assertTrue(env[variable].startswith(str(artifact / "runtime")))
+
+    def test_select_dist_port_allocates_or_validates_explicit_nccl_port(self):
+        runtime = self.mock_runtime()
+        self.assertEqual(
+            controller._select_dist_port(
+                runtime, SimpleNamespace(port=30184, nccl_port=None)
+            ),
+            29500,
+        )
+        runtime.allocate_dist_port.assert_called_once_with(exclude={30184})
+
+        runtime = self.mock_runtime()
+        self.assertEqual(
+            controller._select_dist_port(
+                runtime, SimpleNamespace(port=30184, nccl_port=29501)
+            ),
+            29501,
+        )
+        runtime.check_dist_port_free.assert_called_once_with(29501)
+        runtime.allocate_dist_port.assert_not_called()
 
     def test_create_failure_aborts_and_explains_the_artifact(self):
         runtime = self.mock_runtime()
@@ -182,21 +219,25 @@ class TestSnapshotController(SnapshotArtifacts, CustomTestCase):
                 "identity": "match",
                 "occupied_pids": [],
                 "listen_address": "free",
+                "dist_port": "free",
             },
         )
 
         runtime.current_identity.return_value = identity(criu="Version: 4.3")
         runtime.occupied_pids.return_value = [99999991]
         runtime.check_port_free.side_effect = SnapshotUsageError("address in use")
+        runtime.check_dist_port_free.side_effect = SnapshotUsageError("dist in use")
         _, checks = controller.inspect_snapshot(str(artifact), runtime=runtime)
         self.assertIn("criu", checks["identity"])
         self.assertEqual(checks["occupied_pids"], [99999991])
         self.assertEqual(checks["listen_address"], "address in use")
+        self.assertEqual(checks["dist_port"], "dist in use")
 
         # The CLI exits 1 on a mismatch, so a deployment can gate on it.
         runtime.current_identity.return_value = identity(gpu_uuid="GPU-2")
         runtime.occupied_pids.return_value = []
         runtime.check_port_free.side_effect = None
+        runtime.check_dist_port_free.side_effect = None
         with self.assertRaises(SystemExit) as exit_code:
             snapshot(None, ["inspect", "--artifact", str(artifact)])
         self.assertEqual(exit_code.exception.code, 1)

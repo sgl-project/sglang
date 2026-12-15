@@ -94,6 +94,9 @@ class TestSnapshotManifest(SnapshotArtifacts, CustomTestCase):
             ("duplicate pids", {"pids": [ROOT_PID, ROOT_PID]}),
             ("cuda outside tree", {"cuda_pids": [1]}),
             ("no cuda pids", {"cuda_pids": []}),
+            ("invalid port", {"port": 0}),
+            ("invalid dist_port", {"dist_port": 70000}),
+            ("colliding ports", {"port": 30184, "dist_port": 30184}),
         ):
             with self.subTest(case=name):
                 self.write(self.manifest(**overrides))
@@ -105,6 +108,7 @@ class TestSnapshotManifest(SnapshotArtifacts, CustomTestCase):
         for name, edit in (
             ("missing file", None),
             ("missing canary", lambda data: data.pop("canary")),
+            ("missing dist_port", lambda data: data.pop("dist_port")),
             ("unknown field", lambda data: data.update(device_map="GPU-1=GPU-2")),
         ):
             with self.subTest(case=name):
@@ -141,6 +145,8 @@ class TestSnapshotManifest(SnapshotArtifacts, CustomTestCase):
                 "SGLANG_HOST_IP": "127.0.0.1",
                 "SGLANG_API_KEY": "secret",
                 "SGLANG_SNAPSHOT_DIR": "/artifact",
+                "SGLANG_SNAPSHOT_ENGINE": "1",
+                "GLOO_SOCKET_IFNAME": "eth0",
                 "CUDA_VISIBLE_DEVICES": "4",
                 "HF_HOME": "/hf",
                 "PATH": "/usr/bin",

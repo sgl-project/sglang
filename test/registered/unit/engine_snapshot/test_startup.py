@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -40,12 +41,17 @@ class TestSnapshotStartup(SnapshotArtifacts, CustomTestCase):
             tokenizer_worker_num=1,
             detokenizer_worker_num=1,
             disaggregation_mode="null",
+            dist_init_addr=None,
             weight_cache_mode="off",
             speculative_algorithm=None,
+            dllm_algorithm=None,
             quantization=None,
             enable_memory_saver=True,
             enable_lora=False,
             enable_hierarchical_cache=False,
+            enable_lmcache=False,
+            enable_unified_cache_external_linker=False,
+            checkpoint_prepare_on_startup=False,
             use_ray=False,
             encoder_only=False,
             grpc_port=None,
@@ -57,6 +63,7 @@ class TestSnapshotStartup(SnapshotArtifacts, CustomTestCase):
             ssl_certfile=None,
             host="0.0.0.0",
             port=30184,
+            nccl_port=None,
         )
         fields.update(overrides)
         return SimpleNamespace(**fields)
@@ -71,9 +78,17 @@ class TestSnapshotStartup(SnapshotArtifacts, CustomTestCase):
             artifact_manifest(self.artifact_path, canary=self.canary(token_id)),
         )
 
-    def barrier_scheduler(self):
+    def barrier_scheduler(self, *, random_seed=None):
         scheduler = Mock()
-        scheduler.server_args = SimpleNamespace(model_path="/model", load_format="auto")
+        scheduler.server_args = SimpleNamespace(
+            model_path="/model", load_format="auto", random_seed=random_seed
+        )
+        scheduler.random_seed = 11 if random_seed is None else random_seed
+        scheduler.tp_worker = SimpleNamespace(random_seed=scheduler.random_seed)
+        scheduler.watchdog = SimpleNamespace(parent_process=SimpleNamespace(pid=4242))
+        scheduler.soft_watchdog = SimpleNamespace(
+            parent_process=SimpleNamespace(pid=4242)
+        )
         scheduler.device_module.device_count.return_value = 1
         scheduler.device_module.get_device_properties.return_value.uuid = "1"
         scheduler.weight_updater.update_weights_from_disk.return_value = (
@@ -108,6 +123,19 @@ class TestSnapshotStartup(SnapshotArtifacts, CustomTestCase):
             ({"base_gpu_id": 1}, "CUDA"),
             ({"port": 0}, "listen port"),
             ({"port": 70000}, "listen port"),
+            ({"dist_init_addr": "192.0.2.1:29500"}, "dist_init_addr"),
+            ({"dllm_algorithm": "low_confidence"}, "dllm_algorithm"),
+            ({"enable_lmcache": True}, "enable_lmcache"),
+            (
+                {"enable_unified_cache_external_linker": True},
+                "enable_unified_cache_external_linker",
+            ),
+            (
+                {"checkpoint_prepare_on_startup": True},
+                "checkpoint_prepare_on_startup",
+            ),
+            ({"nccl_port": 0}, "nccl_port"),
+            ({"nccl_port": 30184}, "differ from port"),
             ({"host": "::1"}, "IPv6"),
             ({"ssl_certfile": "/cert.pem"}, "plain HTTP"),
         )
@@ -115,6 +143,19 @@ class TestSnapshotStartup(SnapshotArtifacts, CustomTestCase):
             with self.subTest(overrides=overrides):
                 with self.assertRaisesRegex(SnapshotUsageError, expected):
                     startup.validate_startup(self.args(**overrides))
+
+        with patch.dict(
+            os.environ,
+            {"SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE": "tcp://192.0.2.1:29500"},
+        ):
+            os.environ.pop("SGLANG_SNAPSHOT_ENGINE", None)
+            with self.assertRaisesRegex(
+                SnapshotUsageError, "SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE"
+            ):
+                startup.validate_startup(self.args())
+            # Inside the snapshot engine entry, the controller owns that override.
+            os.environ["SGLANG_SNAPSHOT_ENGINE"] = "1"
+            startup.validate_startup(self.args())
 
     # ------------------------------------------------------------------ #
     # barriers
@@ -143,11 +184,19 @@ class TestSnapshotStartup(SnapshotArtifacts, CustomTestCase):
             )
             return control.ReleaseInfo()
 
+        refreshed_parent = SimpleNamespace(pid=4242)
         with (
             patch.object(startup.control, "wait_and_read", side_effect=note_park),
             patch.object(startup, "_run_canary", return_value=self.canary()),
+            patch("psutil.Process") as process_cls,
+            patch("sglang.srt.runtime_context.get_context"),
         ):
+            process_cls.return_value.parent.return_value = refreshed_parent
             startup.scheduler_barrier(scheduler, str(self.artifact_path))
+
+        self.assertIs(scheduler.watchdog.parent_process, refreshed_parent)
+        self.assertIs(scheduler.soft_watchdog.parent_process, refreshed_parent)
+        scheduler.feed_watchdog.assert_called_once_with()
 
         self.assertEqual(observed["scheduler_json"]["gpu_uuid"], "GPU-1")
         self.assertEqual(
@@ -165,8 +214,9 @@ class TestSnapshotStartup(SnapshotArtifacts, CustomTestCase):
         request = scheduler.weight_updater.update_weights_from_disk.call_args.args[0]
         self.assertEqual((request.model_path, request.load_format), ("/model", "auto"))
 
-    def test_scheduler_barrier_applies_the_release_address(self):
-        scheduler = self.barrier_scheduler()
+    def test_scheduler_barrier_applies_release_address_and_reseeding(self):
+        # Explicit --random-seed preserves the captured seed.
+        scheduler = self.barrier_scheduler(random_seed=42)
         self.write_manifest()
         release = control.ReleaseInfo(host="0.0.0.0", port=31111)
 
@@ -179,6 +229,36 @@ class TestSnapshotStartup(SnapshotArtifacts, CustomTestCase):
 
         context.return_value.override.assert_called_once_with(
             "snapshot-restore", host="0.0.0.0", port=31111
+        )
+        self.assertEqual(scheduler.random_seed, 42)
+        self.assertEqual(scheduler.tp_worker.random_seed, 42)
+
+        # Omitting --random-seed reseeds from OS entropy, not captured random.
+        (self.control / control.SCHEDULER).unlink()
+        scheduler = self.barrier_scheduler(random_seed=None)
+        random.seed(11)
+        expected_if_unreseeded = random.random()
+        random.seed(11)
+        with (
+            patch.object(startup, "_run_canary", return_value=self.canary()),
+            patch.object(
+                startup.control, "wait_and_read", return_value=control.ReleaseInfo()
+            ),
+            patch(
+                "os.urandom",
+                side_effect=lambda n, real=os.urandom: (
+                    (123456).to_bytes(4, "little") if n == 4 else real(n)
+                ),
+            ),
+            patch("sglang.srt.runtime_context.get_context") as context,
+        ):
+            startup.scheduler_barrier(scheduler, str(self.artifact_path))
+
+        self.assertEqual(scheduler.random_seed, 123456)
+        self.assertEqual(scheduler.tp_worker.random_seed, 123456)
+        self.assertNotEqual(random.random(), expected_if_unreseeded)
+        context.return_value.override.assert_called_once_with(
+            "snapshot-restore", random_seed=123456
         )
 
     def test_scheduler_barrier_reports_failures(self):
@@ -221,7 +301,7 @@ class TestSnapshotStartup(SnapshotArtifacts, CustomTestCase):
                     # The engine parks on the release marker before it resumes.
                     control.write_release(self.control)
 
-                scheduler = self.barrier_scheduler()
+                scheduler = self.barrier_scheduler(random_seed=42)
                 if name == "reload":
                     scheduler.weight_updater.update_weights_from_disk.return_value = (
                         SimpleNamespace(success=False, message="bad weights")
@@ -283,10 +363,8 @@ class TestSnapshotStartup(SnapshotArtifacts, CustomTestCase):
                 )
 
 
-# The canary's forward pass (PrefillAdder admission, KV release, a real GPU
-# step) is exercised end to end by `sglang snapshot create`, which also fails
-# when the rehearsal cannot reproduce the canary; the mismatch path is covered
-# above.
+# The canary's real GPU forward pass and full barrier handshake are covered
+# by test/registered/scheduler/test_engine_snapshot_canary.py.
 
 
 if __name__ == "__main__":
