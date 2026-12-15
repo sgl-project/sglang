@@ -76,7 +76,12 @@ def grouped_gemm_nt_f8f8bf16_masked(
     rhs = _ensure_cuda(rhs)
 
     with compile_utils.deep_gemm_execution_hook(
-        expected_m, n, k, num_groups, kernel_type
+        expected_m,
+        n,
+        k,
+        num_groups,
+        kernel_type,
+        **_warmup_kwargs(rhs, recipe_a, recipe_b),
     ):
         with configure_deep_gemm_num_sms(
             overlap_args.num_sms if overlap_args is not None else None
@@ -104,6 +109,21 @@ def grouped_gemm_nt_f8f8bf16_masked(
                     else {}
                 ),
             )
+
+
+def _warmup_kwargs(
+    rhs: Tuple[torch.Tensor, torch.Tensor],
+    recipe_a: Optional[Tuple[int, int]],
+    recipe_b: Optional[Tuple[int, int]],
+) -> dict:
+    """Warm up on the caller's weights and scale recipes: a stand-in would hold
+    a second copy of the weights and, for MXFP4, compile an FP8 kernel."""
+    recipes = tuple(
+        (name, recipe)
+        for name, recipe in (("recipe_a", recipe_a), ("recipe_b", recipe_b))
+        if recipe is not None
+    )
+    return {"rhs": rhs, "recipes": recipes}
 
 
 def _ensure_cuda(
@@ -162,7 +182,9 @@ def grouped_gemm_nt_f8f8bf16_contig(
     if recipe_b is not None:
         fp4_kwargs["recipe_b"] = recipe_b
 
-    with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
+    with compile_utils.deep_gemm_execution_hook(
+        m, n, k, num_groups, kernel_type, **_warmup_kwargs(rhs, recipe_a, recipe_b)
+    ):
         deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
             lhs, rhs, out, m_indices, **fp4_kwargs
         )
