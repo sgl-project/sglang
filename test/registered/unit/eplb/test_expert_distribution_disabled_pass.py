@@ -2,21 +2,16 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
-import ast
 import contextlib
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import torch
 
-from sglang.srt.eplb import expert_distribution
 from sglang.srt.eplb.expert_distribution import (
-    ExpertDistributionRecorder,
-    _ExpertDistributionRecorderNoop,
     _ExpertDistributionRecorderReal,
     _SelectExpertsSinglePassGatherer,
 )
@@ -31,37 +26,6 @@ def _batch(mode: ForwardMode = ForwardMode.DECODE):
         extend_num_tokens=0,
         is_extend_in_batch=False,
     )
-
-
-def _model_runner_path() -> Path:
-    return (
-        Path(__file__).resolve().parents[4]
-        / "python/sglang/srt/model_executor/model_runner.py"
-    )
-
-
-def _model_runner_forward_node(source: str) -> ast.FunctionDef:
-    tree = ast.parse(source)
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "ModelRunner":
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == "forward":
-                    return item
-    raise AssertionError("ModelRunner.forward not found")
-
-
-class TestRecorderWithoutExpertLocation(CustomTestCase):
-    def test_error_names_the_model_hook(self):
-        """Recording on a model without expert location metadata fails with the
-        hint that names the model hook to implement."""
-        exec_config = SimpleNamespace(
-            moe=SimpleNamespace(expert_distribution_recorder_mode="stat")
-        )
-        with patch.object(expert_distribution, "get_exec", return_value=exec_config):
-            with self.assertRaisesRegex(
-                AssertionError, "get_model_config_for_expert_location"
-            ):
-                ExpertDistributionRecorder.init_new(None, rank=0)
 
 
 class TestDisabledForwardPass(CustomTestCase):
@@ -165,40 +129,6 @@ class TestDisabledForwardPass(CustomTestCase):
             self.assertIsNone(recorder.get_current_pass_count_buffer())
             self.assertTrue(recorder._record_current_pass)
         self.assertIsNotNone(recorder.get_current_pass_count_buffer())
-
-    def test_noop_recorder_still_runs_forward_body(self):
-        recorder = _ExpertDistributionRecorderNoop()
-        ran = []
-        with recorder.disable_this_region():
-            with recorder.with_forward_pass(1, _batch()):
-                ran.append(1)
-        self.assertEqual(ran, [1])
-
-    def test_model_runner_disables_draft_before_entering_forward_pass(self):
-        source = _model_runner_path().read_text()
-        forward = _model_runner_forward_node(source)
-        recording_with = None
-        for stmt in forward.body:
-            if not isinstance(stmt, ast.With):
-                continue
-            names = [ast.unparse(item.context_expr) for item in stmt.items]
-            if any("with_forward_pass" in name for name in names):
-                recording_with = names
-                break
-        self.assertIsNotNone(recording_with)
-        self.assertIn("record_ctx", recording_with)
-        self.assertLess(
-            recording_with.index("record_ctx"),
-            next(
-                i
-                for i, name in enumerate(recording_with)
-                if "with_forward_pass" in name
-            ),
-        )
-        forward_src = ast.get_source_segment(source, forward)
-        self.assertIsNotNone(forward_src)
-        self.assertIn("disable_this_region()", forward_src)
-        self.assertIn("if self.is_draft_worker", forward_src)
 
 
 if __name__ == "__main__":

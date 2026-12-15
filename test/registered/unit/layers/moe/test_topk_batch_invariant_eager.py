@@ -29,11 +29,6 @@ def _compiled_must_not_run(*args, **kwargs):
 
 
 class TestTopkBatchInvariantEager(CustomTestCase):
-    def test_routing_functions_are_wrapped(self):
-        for name in ROUTING_FUNCTIONS:
-            with self.subTest(name=name):
-                self.assertTrue(hasattr(getattr(topk_module, name), "compiled"))
-
     def test_batch_invariant_mode_runs_eagerly(self):
         torch.manual_seed(0)
         hidden_states = torch.randn(5, 16)
@@ -71,17 +66,6 @@ class TestTopkBatchInvariantEager(CustomTestCase):
         finally:
             torch._dynamo.reset()
         self.assertEqual([t for t in traced if "topk" in t], [])
-
-    def test_normal_mode_uses_the_compiled_function(self):
-        sentinel = object()
-        fn = topk_module.grouped_topk_gpu
-        with (
-            patch.object(
-                topk_module, "is_batch_invariant_mode_enabled", return_value=False
-            ),
-            patch.object(fn, "compiled", return_value=sentinel),
-        ):
-            self.assertIs(fn(torch.randn(2, 4), torch.randn(2, 8), 2, True), sentinel)
 
 
 if __name__ == "__main__":

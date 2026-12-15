@@ -8,94 +8,47 @@ Individual functions register (or are imported) under the functional op id
 they logically belong to.
 """
 
-from sglang.kernels.registry import register_kernel
-from sglang.kernels.spec import (
-    CUDA_ONLY,
-    CapabilityRequirement,
-    KernelBackend,
-    KernelSpec,
-)
+from sglang.kernels.registry import _register_op, register_kernel
+from sglang.kernels.spec import CUDA_ONLY, CUDA_SM90_PLUS, KernelBackend, KernelSpec
 
 __all__ = []
 
 for _fn in ("hc_combine_gate", "hc_combine_apply", "hc_combine_apply_norm"):
-    register_kernel(
-        KernelSpec(
-            op=f"elementwise.{_fn}",
-            backend=KernelBackend.JIT,
-            target=f"sglang.kernels.ops.elementwise.hc_combine_decode:{_fn}",
-            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
-        )
+    _register_op(
+        f"elementwise.{_fn}",
+        KernelBackend.JIT,
+        module="hc_combine_decode",
+        capabilities=CUDA_SM90_PLUS,
     )
 del _fn
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
-register_kernel(
-    KernelSpec(
-        op="elementwise.fused_qwen4_gate_value",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.elementwise.qwen4_gate:fused_qwen4_gate_value",
-        capabilities=CUDA_ONLY,
-    )
+for _op in (
+    "elementwise.fused_qwen4_gate_value",
+    "elementwise.fused_qwen4_gate_reduce",
+):
+    _register_op(_op, KernelBackend.TRITON, module="qwen4_gate", capabilities=CUDA_ONLY)
+del _op
+_register_op(
+    "elementwise.row_scale_bf16",
+    KernelBackend.JIT,
+    module="row_scale",
+    capabilities=CUDA_ONLY,
 )
-register_kernel(
-    KernelSpec(
-        op="elementwise.fused_qwen4_gate_reduce",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.elementwise.qwen4_gate:fused_qwen4_gate_reduce",
-        capabilities=CUDA_ONLY,
-    )
+_register_op("elementwise.row_sum", KernelBackend.JIT, capabilities=CUDA_ONLY)
+_register_op(
+    "elementwise.apply_log_scaling_tau", KernelBackend.TRITON, module="row_scale"
 )
-register_kernel(
-    KernelSpec(
-        op="elementwise.row_scale_bf16",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.elementwise.row_scale:row_scale_bf16",
-        capabilities=CUDA_ONLY,
-    )
+_register_op("elementwise.sam_rel_pos_bias", KernelBackend.JIT, capabilities=CUDA_ONLY)
+_register_op(
+    "elementwise.window_unpartition_add", KernelBackend.JIT, capabilities=CUDA_ONLY
 )
-register_kernel(
-    KernelSpec(
-        op="elementwise.row_sum",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.elementwise.row_sum:row_sum",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="elementwise.apply_log_scaling_tau",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.elementwise.row_scale:apply_log_scaling_tau",
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="elementwise.sam_rel_pos_bias",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.elementwise.sam_rel_pos_bias:sam_rel_pos_bias",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="elementwise.window_unpartition_add",
-        backend=KernelBackend.JIT,
-        target=(
-            "sglang.kernels.ops.elementwise.window_unpartition_add:"
-            "window_unpartition_add"
-        ),
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="elementwise.kimi_k3_mla_output_gate",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.elementwise.mla_output_gate:kimi_k3_mla_output_gate",
-        capabilities=CUDA_ONLY,
-    )
+_register_op(
+    "elementwise.kimi_k3_mla_output_gate",
+    KernelBackend.JIT,
+    module="mla_output_gate",
+    capabilities=CUDA_ONLY,
 )
 
 
