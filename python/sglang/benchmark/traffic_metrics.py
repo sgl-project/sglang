@@ -111,6 +111,10 @@ def calculate_metrics(
             output_lens.append(output_len)
             retokenized_output_len = len(
                 tokenizer.encode(outputs[i].generated_text, add_special_tokens=False)
+            ) + sum(
+                len(tokenizer.encode(extra, add_special_tokens=False))
+                for extra in getattr(outputs[i], "extra_generated_texts", ())
+                if extra
             )
             retokenized_output_lens.append(retokenized_output_len)
             if input_requests is not None:
@@ -120,13 +124,24 @@ def calculate_metrics(
             if output_len > 1:
                 tpots.append((outputs[i].latency - outputs[i].ttft) / (output_len - 1))
             if use_retokenized_itl:
+                pending_itl = 0.0
                 for k, itl in enumerate(outputs[i].itl):
-                    num_tokens = len(
-                        tokenizer.encode(
-                            outputs[i].text_chunks[k], add_special_tokens=False
+                    chunk = outputs[i].text_chunks[k]
+                    if isinstance(chunk, str):
+                        num_tokens = len(
+                            tokenizer.encode(chunk, add_special_tokens=False)
                         )
-                    )
-                    adjusted_itl = itl / num_tokens
+                    else:
+                        num_tokens = sum(
+                            len(tokenizer.encode(segment, add_special_tokens=False))
+                            for segment in chunk
+                            if segment
+                        )
+                    if num_tokens <= 0:
+                        pending_itl += itl
+                        continue
+                    adjusted_itl = (itl + pending_itl) / num_tokens
+                    pending_itl = 0.0
                     retokenized_itls.extend([adjusted_itl] * num_tokens)
             else:
                 itls += outputs[i].itl
@@ -164,7 +179,12 @@ def calculate_metrics(
             if not output.success:
                 continue
 
-            token_times = [output.start_time + output.ttft]
+            first_token_offset = (
+                output.latency
+                if output.ttft == 0.0 and not output.itl and output.latency > 0.0
+                else output.ttft
+            )
+            token_times = [output.start_time + first_token_offset]
             current_time = token_times[0]
             for itl_value in output.itl:
                 current_time += itl_value
