@@ -103,7 +103,7 @@ class ExpertBank:
         ):
             raise ValueError("Expected per-channel packed W4A8 with aligned dimensions")
         scheme = cfg.expert_quant.upper() + "_DYNAMIC"
-        n = shape.experts // cfg.ffn
+        n = cfg.experts_per_rank(shape.experts)
         if not 0 <= shard < cfg.ffn:
             raise ValueError("FFN shard out of range")
         torch.npu.config.allow_internal_format = True
@@ -177,7 +177,7 @@ class ExpertBank:
                     self.gates.append((gate.npu(), bias.npu()))
                 w13, s13, w2, s2 = [], [], [], []
                 b13, b2 = [], []
-                for expert in range(n * shard, n * (shard + 1)):
+                for expert in range(n * shard, min(n * (shard + 1), shape.experts)):
                     root = f"{prefix}.ffn.experts.{expert}"
                     gate, gs, gb = linear(
                         root + ".w1.weight", shape.width, shape.hidden
@@ -193,6 +193,11 @@ class ExpertBank:
                     if self.int4:
                         b13.append(torch.cat((gb, ub)))
                         b2.append(db)
+                # CAM still returns one count per local slot. The unused
+                # tail has zero counts and never receives a routed token.
+                for tensors in (w13, s13, w2, s2, b13, b2):
+                    if tensors and len(tensors) < n:
+                        tensors.extend([tensors[-1]] * (n - len(tensors)))
                 self.up.append(w13, s13, b13 or None)
                 self.down.append(w2, s2, b2 or None, down=True)
                 torch.npu.synchronize()

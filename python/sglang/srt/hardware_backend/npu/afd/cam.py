@@ -52,9 +52,10 @@ class CAM:
         if not 0 <= rank < size:
             raise ValueError("AFD rank out of range")
         # In the worst case every selected expert is on the same F rank.
+        local_experts = cfg.experts_per_rank(shape.experts)
         if int(
             262144 * float(os.getenv("BATCH_SIZE_FACTOR", "1"))
-        ) < cfg.max_tokens * min(shape.topk, shape.experts // cfg.ffn):
+        ) < cfg.max_tokens * min(shape.topk, local_experts):
             raise ValueError(
                 "BATCH_SIZE_FACTOR too small for one maximum-size CAM dispatch"
             )
@@ -94,7 +95,7 @@ class CAM:
             shape.topk,
             cfg.ffn,
             cfg.attention,
-            shape.experts // cfg.ffn,
+            local_experts,
             rank,
             size,
         )

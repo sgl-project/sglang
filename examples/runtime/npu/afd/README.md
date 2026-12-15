@@ -88,7 +88,7 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 
 | Variable | Default | Use |
 | --- | --- | --- |
-| `AFD_FFN` | 8 | Number of FFN ranks. Must divide the routed expert count. |
+| `AFD_FFN` | 8 | Number of FFN ranks. Layered Async CAM permits a partially filled final shard. Other paths require even partitions. |
 | `AFD_REPLICAS` | 1 | Independent mixed-mode data-parallel replicas, each using `AFD_TP` devices. Keep `AFD_DP=1`. |
 | `AFD_TP` | 1 | Mixed attention TP. In P/D use `AFD_PREFILL_TP` and `AFD_DECODE_TP` instead. |
 | `AFD_DP` | 1 | Number of attention DP ranks within that group. For P/D use `AFD_PREFILL_DP` and `AFD_DECODE_DP`. |
@@ -347,7 +347,31 @@ per generation and identical checkpoint identities. The new pool needs spare
 devices and must finish loading while the old pool is live. The full Flash
 weights consume about 258 GiB for routed experts alone. Reducing them to EP4
 exceeds the capacity of 64 GiB devices. Use the smaller regression below to
-test the protocol on one A3.
+test the protocol on one A3, or use EP6 and EP8 for full V4 Flash W8A8.
+
+For layered Async CAM, the local bank width is the ceiling of the expert
+count divided by the number of FFN ranks. With 256 experts on EP6 the
+last rank covers IDs 215 through 255. The two unused slots have no router
+IDs. The gate stays at 256 outputs. Each rank must own a real expert.
+
+For a full-model resize on one 16-device A3, use the P/D example with
+P on 6, D on 7 and the initial EP8 pool on 8–15. Set the following on
+all three roles before launch, choosing a fresh directory for each job.
+
+```bash
+export AFD_ELASTIC_DIR=/tmp/afd-ep8-to-6 AFD_MODEL_ID=V4-Flash-0731-w8a8
+export AFD_FFN=8 AFD_CHUNK_SIZE=1024 AFD_CAM_TOKENS=512 AFD_HCCL_BUFFSIZE=512
+export AFD_FFN_GRAPH=1 AFD_FUSED_ACTIVATION=1 AFD_SUBMIT_BATCH_SIZE=1
+export AFD_TRANSPORT=async AFD_DECODE_GRAPH=0 AFD_FULL_GRAPH=0
+```
+
+After the initial service is ready, use the same environment to start
+the controller below with `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5` and
+`--pool 0,1,2,3,4,5`. Request `new_data_parallel_size=6` with
+`drain_timeout=450`. Loading is concurrent with the active service.
+The switch pauses dispatch until all sources have joined the new group.
+Check both attention logs and wait for the old job to exit before using
+its devices again.
 
 Export the same absolute `AFD_ELASTIC_DIR` and a checkpoint-specific
 `AFD_MODEL_ID` in all shells before starting the original group. Keep the

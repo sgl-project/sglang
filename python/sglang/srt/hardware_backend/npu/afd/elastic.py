@@ -92,7 +92,8 @@ def _submit(cfg, path):
     if (path / "requested.json").exists():
         raise RuntimeError("A resize is pending")
     shape = Shape(**json.loads((path / "shape.json").read_text()))
-    if shape.experts % cfg.ffn or any(
+    cfg.experts_per_rank(shape.experts)
+    if any(
         json.loads(ready(cfg, i).read_text()) != cfg.signature(shape)
         for i in range(cfg.ffn)
     ):
@@ -195,8 +196,9 @@ class ElasticCAM:
         old = self.link
         if replace(old.cfg, address=cfg.address, ffn=cfg.ffn) != cfg:
             raise ValueError("Incompatible replacement pool")
-        if cfg.address == old.cfg.address or old.shape.experts % cfg.ffn:
-            raise ValueError("Use a fresh rendezvous and an even EP partition")
+        cfg.experts_per_rank(old.shape.experts)
+        if cfg.address == old.cfg.address:
+            raise ValueError("Use a fresh rendezvous")
         for i in range(cfg.ffn):
             if json.loads(ready(cfg, i).read_text()) != cfg.signature(old.shape):
                 raise ValueError("Incompatible replacement weights")

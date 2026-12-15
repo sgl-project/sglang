@@ -114,6 +114,18 @@ class AFDConfig:
                 "Invalid timeout, per-source token capacity or draft depth"
             )
 
+    def experts_per_rank(self, experts):
+        # Async CAM maps global ID e to (e // width, e % width). Padding
+        # the last bank leaves the gate and every real expert ID unchanged.
+        width = (experts + self.ffn - 1) // self.ffn
+        if width * (self.ffn - 1) >= experts:
+            raise ValueError("Each FFN rank needs at least one routed expert")
+        if experts % self.ffn and not (
+            self.transport == "async" and self.executor == "layered"
+        ):
+            raise ValueError("This executor requires an even expert partition")
+        return width
+
     def signature(self, shape):
         return json.dumps(
             [asdict(replace(self, offset=0)), asdict(shape)], sort_keys=True
@@ -193,13 +205,12 @@ class Shape:
                 )
         elif model.model_type != "deepseek_v4":
             raise ValueError("ModelSlim AFD requires DeepSeek-V4 or V4.1")
-        if model.n_routed_experts <= 0 or model.n_routed_experts % cfg.ffn:
-            raise ValueError("static EP must divide n_routed_experts")
+        local_experts = cfg.experts_per_rank(model.n_routed_experts)
         if not 0 < model.num_experts_per_tok <= model.n_routed_experts:
             raise ValueError("bad expert count or top-k")
         if cfg.executor == "mega" and (
             cfg.attention + cfg.ffn > 384
-            or model.n_routed_experts // cfg.ffn > 128
+            or local_experts > 128
             or cfg.max_tokens * model.num_experts_per_tok > 65535
             or any(
                 n <= 0 or n % 256 or n > 8192

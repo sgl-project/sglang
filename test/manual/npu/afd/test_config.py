@@ -52,6 +52,17 @@ class TestAFD(unittest.TestCase):
         with self.assertRaises(ValueError):
             Shape.from_model(self.model, replace(self.cfg, ffn=3))
 
+    def test_layered_async_tail(self):
+        cfg = replace(self.cfg, ffn=6, executor="layered")
+        shape = Shape.from_model(self.model, cfg)
+        self.assertEqual(shape.experts, 256)
+        self.assertEqual(cfg.experts_per_rank(shape.experts), 43)
+        self.assertEqual(replace(cfg, ffn=8).experts_per_rank(shape.experts), 32)
+        with self.assertRaises(ValueError):
+            Shape.from_model(self.model, replace(cfg, transport="camp2p"))
+        with self.assertRaises(ValueError):
+            Shape.from_model(self.model, replace(cfg, ffn=200))
+
     def test_invalid_modes(self):
         for updated in (
             {"graph": True},

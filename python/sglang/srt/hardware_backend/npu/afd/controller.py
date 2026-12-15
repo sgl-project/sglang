@@ -107,8 +107,8 @@ class Controller:
         return job
 
     def scale(self, size, timeout):
-        if type(size) is not int or size < 1 or self.shape.experts % size:
-            raise ValueError("new_data_parallel_size must divide the expert count")
+        if type(size) is not int or size < 1:
+            raise ValueError("new_data_parallel_size must be a positive integer")
         if type(timeout) is not int or timeout < 1:
             raise ValueError("drain_timeout must be a positive integer")
         if not self.lock.acquire(blocking=False):
@@ -119,6 +119,7 @@ class Controller:
             active = self.current()
             if size == active.ffn:
                 raise ValueError("Size unchanged")
+            replace(active, ffn=size).experts_per_rank(self.shape.experts)
             pool = self.reserve(size)
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
