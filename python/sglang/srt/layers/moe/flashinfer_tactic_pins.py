@@ -38,6 +38,7 @@ import functools
 import hashlib
 import json
 import logging
+import sys
 from typing import Optional, Union
 
 import msgspec
@@ -278,7 +279,12 @@ def valid_tactics_by_bucket(valid_tactics_dict, shape: MoeShape) -> dict[int, se
     """{token bucket: tactics} that FlashInfer listed as valid for ``shape``."""
     hidden, intermediate, experts, top_k = shape
     valid = {}
-    for (_, query), tactics in list(valid_tactics_dict.items()):
+    # SGLANG_Q38_MOE_TILE32_ROWS (tile32_tactics) offers borrowed tile-32 tactics at rows FlashInfer's list drops them
+    t32 = sys.modules.get("sglang.srt.layers.moe.tile32_tactics")
+    sources = list(valid_tactics_dict.items())
+    if t32 is not None:
+        sources += [((None, query), tactics) for query, tactics in t32.BORROWED.items()]
+    for (_, query), tactics in sources:
         # (dtype_act, dtype_w, fp8_quant, top_k, hidden, hidden_out, intermediate,
         #  experts, activation, shuffled, layout, per_token_scaling, num_tokens, lora)
         if len(query) != 14 or (query[3], query[4], query[6], query[7]) != (

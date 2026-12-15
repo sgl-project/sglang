@@ -293,6 +293,15 @@ class TestSettlePrefillTactics(CustomTestCase):
         )
         self.assertEqual(valid, {768: {A, -1}, 1024: {C}})
 
+    def test_tile32_borrowed_tactics_count_as_valid(self):
+        def query(num_tokens, experts=512):
+            return (0, 0, 0, 10, 2560, 2560, 640, experts, 0, 0, 0, 0, num_tokens, 0)
+
+        t32 = SimpleNamespace(BORROWED={query(1024): [[32, 350]], query(1024, experts=128): [[32, 351]]})
+        with mock.patch.dict("sys.modules", {"sglang.srt.layers.moe.tile32_tactics": t32}):
+            valid = valid_tactics_by_bucket({("runner", query(1024)): [C]}, SHAPE)
+        self.assertEqual(valid, {1024: {C, (32, 350)}})
+
 
 class TestDecodeTactics(CustomTestCase):
     def test_decode_buckets_must_be_powers_of_two_up_to_512(self):

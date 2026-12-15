@@ -13,6 +13,8 @@ log = logging.getLogger(__name__)
 _LO, _HI = (int(v) for v in os.environ["SGLANG_Q38_MOE_TILE32_ROWS"].split(":"))
 _TILE = 32
 _ADDED, _PICKED = set(), {}
+# valid-config query (num_tokens = the tuned rows) -> borrowed tile-32 tactics; the decode pin loader counts them valid
+BORROWED: dict = {}
 
 
 def _tile(t):
@@ -64,6 +66,7 @@ def _install():
             return valid
         extra = [t for t in query(src) if _tile(t) == _TILE]
         merged = list(valid) + extra
+        BORROWED[tuple(key[:12]) + (rows,) + tuple(key[13:])] = extra
         if rows not in _ADDED:
             _ADDED.add(rows)
             log.info("L63_T32_ADD rows=%d from_rows=%d added=%d total=%d", rows, src, len(extra), len(merged))
