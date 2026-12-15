@@ -19,6 +19,8 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsLinearScheme,
 )
 from sglang.srt.layers.quantization.fp8_utils import (
+    _use_aiter_bpreshuffle_gfx95,
+    aiter_w8a8_block_fp8_linear,
     apply_fp8_linear,
     apply_fp8_ptpc_linear,
     deepgemm_w8a8_block_fp8_linear_with_fallback,
@@ -26,6 +28,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     normalize_e4m3fn_to_e4m3fnuz,
     prepare_xpu_block_scale_for_scaled_mm,
     requant_block_scale_ue8m0_for_deepgemm,
+    use_aiter_triton_gemm_w8a8_tuned_gfx950,
     validate_fp8_block_shape,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
@@ -235,6 +238,19 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 if scale_reordered is not layer.weight_scale.data:
                     with torch.no_grad():
                         layer.weight_scale.set_(scale_reordered)
+
+            # AITER's bpreshuffle GEMM and the gfx950 small-M kernel read the
+            # weight in the (16, 16) preshuffled layout.
+            if (
+                _use_aiter_bpreshuffle_gfx95
+                and self.w8a8_block_fp8_linear is aiter_w8a8_block_fp8_linear
+                and not getattr(layer, "keep_plain_weight_layout", False)
+            ):
+                n, k = layer.weight.shape
+                if not use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k):
+                    layer.weight.copy_(shuffle_weight(layer.weight, (16, 16)))
+                    layer.aiter_bpreshuffled = True
+                    layer.weight.is_shuffled = True
 
         else:
             raise ValueError(f"Unknown quantization strategy {self.strategy}")
