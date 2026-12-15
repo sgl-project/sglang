@@ -2,6 +2,7 @@
 """A non-OOM device error (#38167) must exit the worker instead of serving on a
 broken device while /health still reports ok."""
 
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -241,3 +242,47 @@ def test_scheduler_process_exits_on_device_error(monkeypatch):
 
     # exits at the process boundary before cleanup can touch the broken device
     assert events[0] == ("exit", 1)
+
+
+def test_failed_forward_releases_its_tensors_before_empty_cache(worker, monkeypatch):
+    """After a recoverable forward error, empty_cache() must run once the failed
+    forward's tensors are unreachable, or their blocks stay reserved."""
+    worker, device = worker
+    monkeypatch.setattr(
+        gpu_worker_module,
+        "get_replica_group",
+        lambda: SimpleNamespace(world_size=1),
+    )
+    # pytest's log capture would keep the traceback alive via record.exc_info
+    monkeypatch.setattr(gpu_worker_module, "logger", Mock())
+    alive_at_empty_cache = []
+
+    def forward():
+        activation = torch.empty(4)
+        alive_at_empty_cache.append(weakref.ref(activation))
+        raise torch.OutOfMemoryError("allocator OOM")
+
+    device.empty_cache.side_effect = lambda: alive_at_empty_cache.append(
+        alive_at_empty_cache[0]() is not None
+    )
+    req = SimpleNamespace(
+        request_id="req",
+        is_warmup=False,
+        extra={},
+        metrics=None,
+        trace_ctx=MagicMock(),
+        log=lambda **kwargs: None,
+    )
+
+    output_batch = worker._execute_forward_common(
+        req,
+        forward_fn=forward,
+        log_reqs=[req],
+        return_req=False,
+        save_output_paths=lambda output_batch: None,
+        error_context="request req",
+    )
+
+    assert "allocator OOM" in output_batch.error
+    device.empty_cache.assert_called_once_with()
+    assert alive_at_empty_cache[1:] == [False]
