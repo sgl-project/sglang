@@ -1690,6 +1690,24 @@ def test_eplb_forward_end_schedule(monkeypatch):
     assert p.events[5:] == ["finish"] and p.inflight is None and not p.pending
 
 
+@pytest.mark.parametrize("from_cap", [-1, 0])
+def test_eplb_stops_refitting_after_max_refits(monkeypatch, from_cap):
+    """REFIT_TOKENS counted tokens start a plan until MAX_REFITS refits are done; after that they start none, so no
+    expert moves again."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    monkeypatch.setattr(eplb, "COUNT_MIN_TOKENS", 8)
+    monkeypatch.setattr(eplb, "REFIT_TOKENS", 16)
+    p = _placement_stub(monkeypatch)
+    p.started, p.refits = True, eplb.MAX_REFITS + from_cap
+    for _ in range(2):
+        p.on_forward_end(
+            SimpleNamespace(forward_mode=ForwardMode.EXTEND, input_ids=torch.empty(8))
+        )
+    assert p.events == (["plan"] if from_cap < 0 else [])
+    assert p.tokens == 0
+
+
 def test_eplb_quiesce_before_a_reload(monkeypatch):
     """Before a reload rewrites the experts in place, the layer in flight is finished and the open plan and moves
     not started are dropped, so nothing moves stale bytes over the reloaded experts."""

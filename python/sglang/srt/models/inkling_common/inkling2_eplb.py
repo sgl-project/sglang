@@ -3,10 +3,10 @@
 Under expert parallelism every rank runs its local experts over all routed rows, and the MoE all-reduce waits for the
 rank with the most rows. Which experts are popular depends on the served content, so the placement follows the
 traffic: the gate counts routed rows per physical slot in large prefill steps (route_topk's counts), and every
-REFIT_TOKENS counted tokens each layer swaps expert slots between ranks (sglang.srt.eplb.swap_planner, shared
-with Muse Spark), moving its heaviest rank toward the mean. A swap moves the two experts'
-weights between their ranks, renumbers the gate's rows in place and rebinds expert_slots, so the model computes the
-same function and captured graphs keep their addresses.
+REFIT_TOKENS counted tokens, up to MAX_REFITS times, each layer swaps expert slots between ranks
+(sglang.srt.eplb.swap_planner, shared with Muse Spark), moving its heaviest rank toward the mean. A swap moves the
+two experts' weights between their ranks, renumbers the gate's rows in place and rebinds expert_slots, so the model
+computes the same function and captured graphs keep their addresses.
 
 Refits stay off the serving thread's critical path: the counts are all-reduced at the trigger step and planned on a
 background thread; every rank applies the identical plan at the same forward index (checked across ranks); one layer
@@ -30,8 +30,11 @@ from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 
-# Counted tokens between refits; each refit halves the counts so the placement follows a drifting mix.
+# Counted tokens between refits; each refit halves the counts, so up to MAX_REFITS the placement follows a drifting mix.
 REFIT_TOKENS = 524288
+# Refits per server. A refit's moves slow the decode steps they overlap, and the first refits already bring the
+# heaviest rank near the mean, so the placement stays as the last refit left it; the gate keeps counting.
+MAX_REFITS = 4
 # Forwards between a refit's trigger and its application: the background planner's budget.
 APPLY_DELAY = 64
 # Only prefill steps of at least this many tokens are counted (decode steps do not set the prefill imbalance).
@@ -91,7 +94,7 @@ class InklingExpertPlacement:
         self.refits = 0
         logger.info(
             f"Inkling2 EPLB on: {len(moes)} MoE layers, {self.num_local} slots x {group.world_size} ranks, refit "
-            f"every {REFIT_TOKENS} counted tokens (steps >= {COUNT_MIN_TOKENS}), staging "
+            f"every {REFIT_TOKENS} counted tokens (steps >= {COUNT_MIN_TOKENS}) up to {MAX_REFITS} times, staging "
             f"{self.staging.numel() / 2**20:.0f} MiB"
         )
 
@@ -207,6 +210,8 @@ class InklingExpertPlacement:
         self.tokens += tokens
         if self.tokens >= REFIT_TOKENS:
             self.tokens = 0
+            if self.refits >= MAX_REFITS:
+                return
             self._start_plan()
 
     @torch.no_grad()
