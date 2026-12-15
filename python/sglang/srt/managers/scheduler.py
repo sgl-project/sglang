@@ -5469,8 +5469,7 @@ class Scheduler(
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             chunk_tokens = adder.chunk_budget(resumed_req)
-            # Without chunked prefill there is no chunk budget to share.
-            if adder.rem_chunk_tokens is not None:
+            if adder.has_chunk_budget:
                 chunk_tokens = self.schedule_planner.next_chunk_tokens(
                     resumed_req,
                     self.waiting_queue,

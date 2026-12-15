@@ -948,9 +948,13 @@ class PrefillAdder:
             exhausted = self._get_dllm_remain_tokens(req) <= 0
         return AddReqResult.NO_TOKEN if exhausted else AddReqResult.CONTINUE
 
+    @property
+    def has_chunk_budget(self) -> bool:
+        return self.rem_chunk_tokens is not None
+
     def chunk_budget(self, req: Req) -> int:
-        # Without chunked prefill, a mamba branch cut chunks the prompt.
-        if self.rem_chunk_tokens is None:
+        if not self.has_chunk_budget:
+            # Without chunked prefill, a mamba branch cut chunks the prompt.
             return len(req.full_untruncated_fill_ids) - req.prefix_len
         return max(self.rem_chunk_tokens, 0)
 
@@ -964,7 +968,7 @@ class PrefillAdder:
         """Add the unfinished chunked request's next chunk; returns it while it is
         unfinished. A 0-token chunk is a skip: it runs nothing and holds its rest;
         a chunk that finds no room waits and closes this pass."""
-        if chunk_tokens == 0 or self.chunk_budget(req) == 0:
+        if chunk_tokens == 0:
             # Its rest is priced at the chunks later passes will cut it into.
             new_len, chunk_limit = 0, self.chunk_budget(req)
         else:
