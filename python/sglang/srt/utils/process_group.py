@@ -244,16 +244,38 @@ def init_custom_process_group(
     pg_options_param_name = (
         "backend_options" if torch_release >= (2, 6) else "pg_options"
     )
-    pg, _ = _new_process_group_helper(
-        world_size,
-        rank,
-        [],
-        backend,
-        store,
-        group_name=group_name,
-        **{pg_options_param_name: pg_options},
-        timeout=timeout,
-        device_id=device_id,
+    # The custom group spans independently launched processes, so it must not be
+    # split from this process's default group, which torch does whenever that
+    # group is bound to a device and runs the same backend (NCCL2 binds at init,
+    # legacy NCCL when given a device_id). The split cannot reach the other
+    # side's ranks: NCCL2 returns a non-member, and legacy NCCL a one-rank
+    # communicator that reduces locally. Hide the binding while creating the
+    # group, and keep its device, which NCCL2 would otherwise guess from the rank.
+    default_pg = _world.default_pg
+    saved_bound_device_id = (
+        default_pg.bound_device_id if default_pg is not None else None
+    )
+    if saved_bound_device_id is not None:
+        default_pg.bound_device_id = None
+        if device_id is None:
+            device_id = saved_bound_device_id
+    try:
+        pg, _ = _new_process_group_helper(
+            world_size,
+            rank,
+            [],
+            backend,
+            store,
+            group_name=group_name,
+            **{pg_options_param_name: pg_options},
+            timeout=timeout,
+            device_id=device_id,
+        )
+    finally:
+        if saved_bound_device_id is not None:
+            default_pg.bound_device_id = saved_bound_device_id
+    assert pg is not dist.GroupMember.NON_GROUP_MEMBER, (
+        f"rank={rank} is not a member of the custom process group {group_name!r}"
     )
 
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
