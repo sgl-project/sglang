@@ -470,7 +470,10 @@ class LoRAAdapter(nn.Module):
     ):
         """Stack routed- and shared-expert gate/up factors; dense gate/up load per member."""
         for weight_name in weight_names:
-            if not _MOE_EXPERT_PATTERN.search(weight_name):
+            # An earlier gate_proj may have consumed its placeholder up_proj.
+            if weight_name not in weights or not _MOE_EXPERT_PATTERN.search(
+                weight_name
+            ):
                 continue
             if "gate_proj" in weight_name:
                 up_name = weight_name.replace("gate_proj", "up_proj")
