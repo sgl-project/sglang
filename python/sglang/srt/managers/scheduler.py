@@ -1489,6 +1489,15 @@ class Scheduler(
                 *(ns // 1_000_000 for ns in self._s17_plan_ns),
             )
 
+    def _s17_reload_switches(self, arm: int) -> None:
+        """Same-server A/B flip (l16_loopstat.on_flip): re-read the S17 switches."""
+        prepass = os.environ.get("SGLANG_S17_SPF_PREPASS", "0")
+        self._s17_spf_prepass = prepass in ("1", "2")
+        self._s17_spf_prepass_until_ready = prepass == "2"
+        self.policy._s17_fill_ids = os.environ.get("SGLANG_S17_SPF_FILL_IDS", "0") == "1"
+        self.policy._s17_pre_short = prepass == "2"
+        self.policy._s17_pre = None
+
     def _s17_maybe_spf_prepass(self, batch: ScheduleBatch) -> None:
         """Match the waiting queue for shortest-prefill-first while the host waits on the
         previous decode, when the next pass is the interval's prefill slot."""
@@ -2218,6 +2227,8 @@ class Scheduler(
         ] = deque()
 
         ls = l16_loopstat.init(self)
+        if ls is not None:
+            l16_loopstat.on_flip(self._s17_reload_switches)
 
         def pop_and_process():
             # Process the results of the last batch
