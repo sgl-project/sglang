@@ -167,10 +167,14 @@ class StaticKVStorage:
     def bind_free_fence(self, forward_stream) -> None:
         """Make the frees of rows the forward launched last may still read wait
         for the work queued on ``forward_stream``: rows a window no longer
-        reads, and a request's rows the prefix tree replaced by its own copy.
-        A scheduler that runs ahead of its forwards with no write-after-read
-        barrier frees them while that forward runs."""
-        self._free_fence = forward_stream
+        reads, a request's rows the prefix tree replaced by its own copy, and
+        the window rows a prefix-tree recovery moves to other tokens. A
+        scheduler that runs ahead of its forwards with no write-after-read
+        barrier frees them while that forward runs. Only pools with a window
+        pool are fenced: there the freed rows' window mapping is rewritten on
+        the scheduler's stream, which the forward reads for its window writes."""
+        if self._allocator.window_pool_names():
+            self._free_fence = forward_stream
 
     def bind_shape(self, shape: StaticPoolShape) -> None:
         """Describe the static pools for their usage and prefix-tree slots.
@@ -629,6 +633,8 @@ class StaticKVStorage:
     ) -> torch.Tensor:
         # The static window is reached through a token -> window row mapping:
         # point the kept ids at the incoming rows and clear the incoming ids.
+        # The launched forward may still resolve its window writes through it.
+        self._wait_for_forward(incoming_ids)
         window_ids = self.window_ids(sub_pool, incoming_ids)
         self._allocator.clear_full_to_swa_mapping(incoming_ids)
         self._allocator.set_full_to_swa_mapping(kept_ids, window_ids)

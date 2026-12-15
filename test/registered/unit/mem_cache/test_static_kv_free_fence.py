@@ -15,12 +15,36 @@ _WINDOW = 128
 _PAGE_SIZE = 16
 
 
-def _static_storage(events):
-    """A static window pool whose segment frees and stream waits land in ``events``."""
+def _static_storage(events, window_pools=("swa",)):
+    """A static pool (with a window pool unless ``window_pools`` is empty) whose
+    segment frees, window-mapping writes and stream waits land in ``events``."""
     req_to_token_pool = SimpleNamespace(req_to_token=torch.arange(1024).reshape(1, -1))
-    allocator = Mock(spec=["free_swa_segment", "free_segment", "page_size", "storage"])
+    allocator = Mock(
+        spec=[
+            "free_swa_segment",
+            "free_segment",
+            "free_full_segment",
+            "page_size",
+            "storage",
+            "window_pool_names",
+            "translate_swa_indices_for_transfer",
+            "clear_full_to_swa_mapping",
+            "set_full_to_swa_mapping",
+        ]
+    )
     allocator.page_size = _PAGE_SIZE
     allocator.storage = None
+    allocator.window_pool_names.return_value = window_pools
+    allocator.translate_swa_indices_for_transfer.side_effect = lambda ids: ids + 500
+    allocator.clear_full_to_swa_mapping.side_effect = lambda ids: events.append(
+        ("clear_mapping", ids.clone())
+    )
+    allocator.set_full_to_swa_mapping.side_effect = lambda ids, window: events.append(
+        ("set_mapping", ids.clone(), window.clone())
+    )
+    allocator.free_full_segment.side_effect = lambda ids, start_pos: events.append(
+        ("free_owner", ids.clone(), start_pos)
+    )
     allocator.free_swa_segment.side_effect = lambda ids, start_pos: events.append(
         ("free", ids.clone(), start_pos)
     )
@@ -97,6 +121,39 @@ class TestStaticKVFreeFence(unittest.TestCase):
         self.assertIs(events[0][1], forward_stream)
         self.assertTrue(torch.equal(events[1][1], rows))
         self.assertEqual(events[1][2], 0)
+
+    def test_bound_fence_orders_the_window_rehome_after_the_forward(self):
+        """A prefix-tree recovery that moves window rows to the kept tokens (a
+        locked FULL component whose SWA part was evicted) rewrites the window
+        mapping the launched forward resolves its window writes through: the wait
+        comes before the mapping changes, and the incoming owner rows are freed
+        after it."""
+        events = []
+        storage = _static_storage(events)
+        forward_stream = object()
+        storage.bind_free_fence(forward_stream)
+        kept, incoming = torch.arange(0, 16), torch.arange(64, 80)
+        with _current_stream_recording(events):
+            window_ids = storage.rehome_window("swa", kept, incoming)
+            storage.release_rehomed_owner_rows(incoming)
+
+        self.assertEqual(
+            [event[0] for event in events],
+            ["wait", "clear_mapping", "set_mapping", "free_owner"],
+        )
+        self.assertIs(events[0][1], forward_stream)
+        self.assertTrue(torch.equal(window_ids, incoming + 500))
+        self.assertTrue(torch.equal(events[2][1], kept))
+
+    def test_pool_without_a_window_pool_binds_no_fence(self):
+        """A FULL-only pool keeps main's path: its frees rewrite no row mapping the
+        launched forward reads, so binding the fence does not make them wait."""
+        events = []
+        storage = _static_storage(events, window_pools=())
+        storage.bind_free_fence(object())
+        with _current_stream_recording(events):
+            storage.free_token_rows(torch.arange(32, 48))
+        self.assertEqual([event[0] for event in events], ["free_rows"])
 
     def test_storage_over_a_new_request_table_keeps_the_fence(self):
         """The storage rebuilt for another request table still waits before frees."""
