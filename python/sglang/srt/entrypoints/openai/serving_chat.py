@@ -894,8 +894,10 @@ class OpenAIServingChat(OpenAIServingBase):
         True when an adapter knows the rendered prompt closed the reasoning
         (request._prompt_closed_reasoning), or when continuing a final
         assistant message whose text contains the detector's think-end
-        marker — the same check BaseReasoningFormatDetector.__init__ runs on
-        the continued prefix.
+        marker and whose last reasoning block stays closed. The second check
+        reuses _continues_open_reasoning, so a prefix that reopens the
+        reasoning (Mistral `[THINK]a[/THINK]b[THINK]c`) is never marked
+        closed here while the grammar resumes the reasoning.
         """
         if getattr(request, "_prompt_closed_reasoning", False):
             return True
@@ -911,7 +913,10 @@ class OpenAIServingChat(OpenAIServingBase):
         previous = request.messages[-1].content
         if not isinstance(previous, str):
             return False
-        return detector.think_end_token in previous
+        return (
+            detector.think_end_token in previous
+            and not self._continues_open_reasoning(request)
+        )
 
     def _append_assistant_prefix_to_prompt_ids(
         self, prompt_ids: list[int], assistant_prefix: str

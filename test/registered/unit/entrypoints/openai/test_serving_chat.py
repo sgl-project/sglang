@@ -79,6 +79,7 @@ from sglang.srt.sampling.sampling_params import (
     get_request_answer_frame,
     get_request_reasoning_in_grammar,
     get_request_reasoning_open,
+    get_request_reasoning_over_at_start,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import get_or_create_event_loop
@@ -4618,14 +4619,17 @@ class ServingChatTestCase(CustomTestCase):
     def test_continued_open_reasoning_reaches_the_grammar(self):
         self._setup_mistral_reasoning()
         user = {"role": "user", "content": "Is [THINK] a token?"}
+        self.chat._reasoning_detector = ReasoningParser.DetectorMap["mistral"]()
+        # (prefix, effort, reasoning open, reasoning closed by the prompt):
+        # the two flags must never both be set.
         cases = (
-            ("[THINK]I need to check", "high", True),
-            ("[THINK]a[/THINK]b[THINK]c", "high", True),
-            ("[THINK]a[/THINK]{", "high", False),
-            ("[THINK]I need to check", "none", False),
-            (None, "high", False),
+            ("[THINK]I need to check", "high", True, False),
+            ("[THINK]a[/THINK]b[THINK]c", "high", True, False),
+            ("[THINK]a[/THINK]{", "high", False, True),
+            ("[THINK]I need to check", "none", False, False),
+            (None, "high", False, False),
         )
-        for prefix, effort, expected in cases:
+        for prefix, effort, expected, closed in cases:
             with self.subTest(prefix=prefix, effort=effort):
                 fields = {
                     "messages": [user],
@@ -4639,11 +4643,10 @@ class ServingChatTestCase(CustomTestCase):
                     ]
                     fields["continue_final_message"] = True
                 adapted, _ = self._convert_rendered_as("", **fields)
+                custom_params = adapted.sampling_params.get("custom_params")
+                self.assertIs(get_request_reasoning_open(custom_params), expected)
                 self.assertIs(
-                    get_request_reasoning_open(
-                        adapted.sampling_params.get("custom_params")
-                    ),
-                    expected,
+                    get_request_reasoning_over_at_start(custom_params), closed
                 )
 
     def test_continued_content_parts_follow_the_rendered_prefix(self):
