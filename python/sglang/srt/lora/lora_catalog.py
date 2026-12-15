@@ -146,8 +146,8 @@ class LoRACatalog:
 
     def load(self, req: LoadRequest) -> LoRAUpdateOutput:
         """Load the weights on every rank and add the name. A loaded name is
-        refused; an evicted one is replaced, and requests waiting on the old
-        copy still run on it."""
+        refused; an evicted one is replaced, and requests waiting for the old
+        copy to be read back fail as not loaded."""
         old = self._table.get(req.lora_name)
         if old is not None and old.lora_id in self._on_cpu:
             return LoRAUpdateOutput(
@@ -271,12 +271,9 @@ class LoRACatalog:
         return self._max_host_loras - len(self._on_cpu)
 
     def _over_cap_by(self, wanted: int) -> int:
-        """How many named adapters must leave CPU for `wanted` more to fit;
-        pinned ones never leave, so they bound how many can fit."""
+        """How many named adapters must leave CPU for `wanted` more to fit."""
         if self._max_host_loras is None:
             return 0
-        pinned = sum(bool(ref.pinned) for ref in self._table.values())
-        wanted = max(0, min(wanted, self._max_host_loras - pinned))
         cached = sum(ref.lora_id in self._on_cpu for ref in self._table.values())
         return max(0, cached + wanted - self._max_host_loras)
 
