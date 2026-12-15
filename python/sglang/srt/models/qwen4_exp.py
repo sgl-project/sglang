@@ -610,6 +610,11 @@ def _use_attn_tp_ngram() -> bool:
 _ONE_PASS_VERIFY_CONV_TOKENS = 4
 
 
+def _one_pass_verify_conv_for_batch(layer_one_pass: bool, tokens_per_seq: int) -> bool:
+    # An adaptive worker can switch widths between batches.
+    return layer_one_pass and tokens_per_seq == _ONE_PASS_VERIFY_CONV_TOKENS
+
+
 def _uses_one_pass_verify_conv(*, channels: int, kernel: int, dilation: int) -> bool:
     # Measured on SM100/SM103 for Qwen4-35B-A3B at TP1.
     return (
@@ -1678,9 +1683,9 @@ class Qwen4ExpPLELayer(nn.Module):
                 output = fused_qwen4_verify_conv(
                     *conv_args,
                     intermediate_state_indices=batch.intermediate_state_indices,
-                    # An adaptive worker can switch widths between batches.
-                    one_pass=self._verify_conv_one_pass
-                    and batch.tokens_per_seq == _ONE_PASS_VERIFY_CONV_TOKENS,
+                    one_pass=_one_pass_verify_conv_for_batch(
+                        self._verify_conv_one_pass, batch.tokens_per_seq
+                    ),
                 )
                 return _pad_token_rows(output, batch.physical_tokens)
         if sp_active:

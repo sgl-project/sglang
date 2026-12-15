@@ -683,6 +683,15 @@ def _uses_cuda_verify_conv(
     )
 
 
+def _needs_query_start_loc_i64(forward_batch: ForwardBatch, wants_int64: bool) -> bool:
+    """A real extend whose kernel reads int64 offsets; a mixed-DP decode relabeled
+    EXTEND keeps its logical DECODE mode and needs none."""
+    return (
+        wants_int64
+        and forward_batch.logical_forward_mode.is_extend_without_speculative()
+    )
+
+
 class GDNAttnBackend(MambaAttnBackendBase):
     """Attention backend for GDN (Gated Delta Network) linear attention."""
 
@@ -1035,9 +1044,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         )
 
     def _maybe_populate_query_start_loc_i64(self, forward_batch: ForwardBatch) -> None:
-        if (
-            self._extend_wants_int64_query_start_loc
-            and forward_batch.logical_forward_mode.is_extend_without_speculative()
+        if _needs_query_start_loc_i64(
+            forward_batch, self._extend_wants_int64_query_start_loc
         ):
             self.forward_metadata.query_start_loc_i64 = (
                 self.forward_metadata.query_start_loc.to(torch.int64)

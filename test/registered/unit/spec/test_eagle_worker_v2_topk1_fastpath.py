@@ -282,6 +282,12 @@ class _InnerProcessorOnly(torch.nn.Module):
         self.language_model = _OwnsProcessor(processor)
 
 
+def _logits_processor() -> LogitsProcessor:
+    config = SimpleNamespace(vocab_size=16, final_logit_softcapping=None)
+    with get_context().override_server_args(model_path="dummy", device="cpu"):
+        return LogitsProcessor(config, skip_all_gather=True)
+
+
 class TestBf16DraftLogitsProcessor(CustomTestCase):
     # The Qwen4-35B-A3B MTP draft at TP1: hidden 2048, vocab 248320.
     MEASURED = dict(hidden_size=2048, vocab_size=248320, tp_size=1)
@@ -289,8 +295,7 @@ class TestBf16DraftLogitsProcessor(CustomTestCase):
     def test_resolves_only_a_draft_level_processor(self):
         """BF16 draft logits need a draft-level processor (own or forwarded by property);
         one only on language_model (standalone Gemma 3) keeps float32 without raising."""
-        processor = LogitsProcessor.__new__(LogitsProcessor)
-        torch.nn.Module.__init__(processor)
+        processor = _logits_processor()
         with patch.object(eagle_worker_v2, "is_sm100_supported", lambda: True):
             for model_cls, expected in (
                 (_OwnsProcessor, processor),
@@ -306,8 +311,7 @@ class TestBf16DraftLogitsProcessor(CustomTestCase):
                     )
 
     def test_unmeasured_drafts_keep_float32_logits(self):
-        processor = LogitsProcessor.__new__(LogitsProcessor)
-        torch.nn.Module.__init__(processor)
+        processor = _logits_processor()
         model = _OwnsProcessor(processor)
         with patch.object(eagle_worker_v2, "is_sm100_supported", lambda: True):
             for name, change in (

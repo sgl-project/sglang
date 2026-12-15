@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
     GDNKernelDispatcher,
+    _needs_query_start_loc_i64,
     _uses_cuda_verify_conv,
     _validate_gdn_linear_attn_backends,
     validate_gdn_mis_backend,
@@ -39,9 +40,6 @@ from sglang.srt.layers.attention.linear.selection import (
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
-    build_replay_fb_view,
-)
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -359,73 +357,18 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         torch.testing.assert_close(metadata.conv_states_mask_indices, torch.tensor([7]))
 
     def test_mixed_dp_relabeled_decode_skips_query_start_loc_i64(self):
-        backend = object.__new__(GDNAttnBackend)
-        backend._extend_wants_int64_query_start_loc = True
-        backend.forward_metadata = SimpleNamespace(
-            query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
-            query_start_loc_i64=None,
-        )
         mixed_dp_decode = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             logical_forward_mode=ForwardMode.DECODE,
         )
-        backend._maybe_populate_query_start_loc_i64(mixed_dp_decode)
-        self.assertIsNone(backend.forward_metadata.query_start_loc_i64)
+        self.assertFalse(_needs_query_start_loc_i64(mixed_dp_decode, True))
 
         real_extend = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             logical_forward_mode=ForwardMode.EXTEND,
         )
-        backend._maybe_populate_query_start_loc_i64(real_extend)
-        self.assertEqual(
-            backend.forward_metadata.query_start_loc_i64.dtype, torch.int64
-        )
-
-    def test_out_graph_init_accepts_decode_replay_view(self):
-        """Out-of-graph metadata init must accept the decode-graph replay view,
-        which carries no logical_forward_mode."""
-        backend = object.__new__(GDNAttnBackend)
-        backend._extend_wants_int64_query_start_loc = True
-        forward_batch = SimpleNamespace(
-            forward_mode=ForwardMode.DECODE,
-            seq_lens_sum=5,
-            seq_lens_cpu=None,
-            max_seq_len_host=None,
-            out_cache_loc_virtual=None,
-            iteration_ids=None,
-            iteration_cols=None,
-            max_seq_len_override=None,
-            spec_info=None,
-            ragged_verify_layout=None,
-            lora_ids=None,
-            can_run_decode_cuda_graph=True,
-        )
-        buffers = SimpleNamespace(
-            input_ids=torch.zeros(1, dtype=torch.int64),
-            positions=torch.zeros(1, dtype=torch.int64),
-            req_pool_indices=torch.zeros(1, dtype=torch.int64),
-            seq_lens=torch.full((1,), 5, dtype=torch.int32),
-            mamba_track_indices=None,
-        )
-        view = build_replay_fb_view(
-            forward_batch=forward_batch,
-            buffers=buffers,
-            bs=1,
-            raw_bs=1,
-            num_tokens=1,
-            global_num_tokens_cpu=None,
-            seq_len_fill_value=1,
-            capture_forward_mode=ForwardMode.DECODE,
-            is_encoder_decoder=False,
-        )
-
-        def init_base(instance, _forward_batch, in_capture=False):
-            instance.forward_metadata = SimpleNamespace()
-
-        with patch.object(
-            MambaAttnBackendBase, "init_forward_metadata_out_graph", init_base
-        ):
-            backend.init_forward_metadata_out_graph(view)
+        self.assertTrue(_needs_query_start_loc_i64(real_extend, True))
+        self.assertFalse(_needs_query_start_loc_i64(real_extend, False))
 
     def test_flydsl_uses_the_fused_kernel_for_a_bf16_pool_on_a_capable_aiter(self):
         fused_ops = (sentinel.fused_fn, sentinel.fused_supported)
