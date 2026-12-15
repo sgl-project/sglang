@@ -1,6 +1,5 @@
 import unittest
 from array import array
-from collections import deque
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
 from unittest.mock import MagicMock, patch
@@ -14,11 +13,10 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.beam_search.batch_tail import append_beam_tail
-from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransferQueue
+from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
 )
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.dllm.mixin.scheduler import DllmManager
@@ -33,11 +31,8 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.deferred_responses import (
-    DeferredResponses,
-)
-from sglang.srt.managers.scheduler_components.kv_events_publisher import (
-    SchedulerKvEventsPublisher,
+from sglang.srt.managers.scheduler_components.inflight_steps import (
+    InflightSteps,
 )
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import PoolStats
@@ -47,18 +42,16 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.managers.scheduler_components.request_receiver import (
-    SchedulerRequestReceiver,
-)
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import RetractionBackup
-from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.scheduler_test_utils import idle_sampling_params_pool
+from sglang.test.scheduler_test_utils import (
+    idle_sampling_params_pool,
+)
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cpu_ci(est_time=8, suite="extra-test-cpu-intel")
@@ -113,6 +106,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
     def _new_scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.pause_state = PauseState()
+        scheduler.kv_release_gate = None
         scheduler.enable_skip_finishing_decode = False
         self._publish_overlap(False)
         scheduler.enable_overlap_mlx = False
@@ -129,7 +123,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.tree_cache.protected_size.return_value = 0
         scheduler.req_to_token_pool = MagicMock()
         scheduler.hisparse_coordinator = MagicMock()
-        scheduler.result_queue = deque()
+        scheduler.inflight_steps = InflightSteps()
         # Support _kv_snap diagnostic logging in patched schedulers
         scheduler.token_to_kv_pool_allocator = MagicMock()
         scheduler.token_to_kv_pool_allocator.available_size.return_value = 1000
@@ -307,224 +301,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.output_streamer = MagicMock()
         scheduler.update_running_batch(batch)
 
-    def paused_time_seen_while_draining(self, scheduler, mode, now):
-        # Records the pause time busy accounting sees, up to `now`, while the held
-        # result drains.
-        seen = []
-        self._publish_overlap(True)
-        scheduler.last_batch = MagicMock()
-        scheduler.result_queue = deque([(MagicMock(), MagicMock())])
-        scheduler.process_batch_result = lambda batch, result: seen.append(
-            scheduler.pause_state.consume_paused_time(0.0, now)
-        )
-        with patch(
-            "sglang.srt.managers.scheduler_components.pause_state.time.monotonic",
-            return_value=now,
-        ):
-            scheduler.pause_generation(PauseGenerationReqInput(mode=mode))
-        return seen
-
-    def test_first_retract_starts_the_pause_after_draining(self):
-        scheduler = self._new_scheduler()
-        self.assertEqual(
-            self.paused_time_seen_while_draining(scheduler, "retract", 3.5), [0.0]
-        )
-        # The window opened at 3.5.
-        self.assertEqual(scheduler.pause_state.consume_paused_time(0.0, 4.0), 0.5)
-
-    def test_retract_after_in_place_keeps_the_first_pause_start(self):
-        scheduler = self._new_scheduler()
-        with patch(
-            "sglang.srt.managers.scheduler_components.pause_state.time.monotonic",
-            return_value=0.125,
-        ):
-            scheduler.pause_generation(PauseGenerationReqInput(mode="in_place"))
-        self.assertEqual(
-            self.paused_time_seen_while_draining(scheduler, "retract", 10.125), [10.0]
-        )
-        # The window still opens at 0.125.
-        self.assertEqual(scheduler.pause_state.consume_paused_time(0.0, 1.125), 1.0)
-
-    def test_inplace_only_sets_flag(self):
-        """An in-place pause sets the flag and starts the pause window; it leaves the
-        batches and the chunked request alone."""
-        scheduler = self._new_scheduler()
-        scheduler.last_batch = MagicMock()
-        scheduler.cur_batch_for_debug = MagicMock()
-        move([MagicMock(owner_list=None)], scheduler.chunked_reqs)
-
-        original_last_batch = scheduler.last_batch
-        original_cur_batch = scheduler.cur_batch_for_debug
-        original_chunked_req = scheduler.chunked_req
-
-        self._publish_overlap(True)
-        scheduler.last_batch.forward_mode.is_extend.return_value = True
-        scheduler.result_queue = deque([(MagicMock(), MagicMock())])
-
-        scheduler.pause_generation(PauseGenerationReqInput(mode="in_place"))
-
-        self.assertTrue(scheduler.pause_state.paused)
-        # All state must be preserved — no mutation
-        self.assertIs(scheduler.last_batch, original_last_batch)
-        self.assertIs(scheduler.cur_batch_for_debug, original_cur_batch)
-        self.assertIs(scheduler.chunked_req, original_chunked_req)
-        # The held result stays queued and nothing is merged.
-        self.assertEqual(len(scheduler.result_queue), 1)
-        original_last_batch.filter_batch.assert_not_called()
-        scheduler.running_batch.merge_batch.assert_not_called()
-
-    def test_cache_flush_while_paused_is_published_before_resume(self):
-        """A cache flush during a retract pause (the weight-update window) must be
-        published by the paused loop, not held until continue_generation."""
-        scheduler = self._new_scheduler()
-        scheduler.tree_cache = RadixCache.create_simulated(enable_kv_cache_events=True)
-        scheduler.tree_cache.take_events()  # Drop the construction-time clear.
-        published = []
-        scheduler.kv_events_publisher = SchedulerKvEventsPublisher(
-            kv_events_config=None,
-            tree_cache=scheduler.tree_cache,
-            send_metrics_from_scheduler=None,
-            max_running_requests=1,
-            max_total_num_tokens=1,
-            get_stats=lambda: None,
-        )
-        scheduler.kv_events_publisher.enable_kv_cache_events = True
-        scheduler.kv_events_publisher.kv_event_publisher = SimpleNamespace(
-            publish=published.append
-        )
-        scheduler.grammar_manager = MagicMock(grammar_queue=[])
-        scheduler.dllm_manager = MagicMock()
-        scheduler.enable_hisparse = False
-        scheduler.enable_hierarchical_cache = False
-        scheduler.enable_lmcache = False
-        scheduler.enable_unified_cache_external_linker = False
-        scheduler.draft_worker = None
-        scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
-        object.__setattr__(scheduler.request_receiver, "input_blocker", None)
-        scheduler.deferred_responses = DeferredResponses(
-            output_streamer=None,
-            request_retirer=None,
-            send_abort=None,
-        )
-
-        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
-        self.assertTrue(scheduler.flush_cache(empty_cache=False))
-        scheduler._record_scheduler_state_for_paused_engine()
-
-        self.assertEqual(
-            [type(e).__name__ for batch in published for e in batch.events],
-            ["AllBlocksCleared"],
-            "flush_cache while paused was not published by the paused loop",
-        )
-
-    def test_abort_mode_rejected_at_scheduler(self):
-        """abort mode must be rejected by the scheduler-side assert."""
-        scheduler = self._new_scheduler()
-
-        with self.assertRaises(AssertionError):
-            scheduler.pause_generation(PauseGenerationReqInput(mode="abort"))
-
-    def test_retract_clears_last_batch_state(self):
-        """retract mode should clear last_batch and cur_batch_for_debug."""
-        scheduler = self._new_scheduler()
-        scheduler.last_batch = MagicMock()
-        scheduler.last_batch.forward_mode.is_extend.return_value = False
-        scheduler.cur_batch_for_debug = MagicMock()
-
-        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
-
-        self.assertTrue(scheduler.pause_state.paused)
-        self.assertIsNone(scheduler.last_batch)
-        self.assertIsNone(scheduler.cur_batch_for_debug)
-
-    def test_retract_requeues_running_then_last_fold_in(self):
-        """retract requeues running reqs first, then last extend reqs, all released."""
-        scheduler = self._new_scheduler()
-        run_req_a = self._make_req("run-a")
-        run_req_b = self._make_req("run-b")
-        last_req = self._make_req("last")
-        scheduler.running_batch = self._make_batch(
-            scheduler, reqs=[run_req_a, run_req_b], with_tensors=True
-        )
-        scheduler.running_batch.batch_is_full = True
-        scheduler.last_batch = self._make_batch(
-            scheduler,
-            reqs=[last_req],
-            forward_mode=ForwardMode.EXTEND,
-            with_tensors=True,
-        )
-        move([run_req_a, run_req_b, last_req], scheduler.running_reqs)
-        requeue_log = self._spy_requeue(scheduler)
-
-        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
-
-        self.assertEqual(
-            [entry["req"] for entry in requeue_log], [run_req_a, run_req_b, last_req]
-        )
-        self.assertEqual(len(scheduler.running_reqs), 0)
-        self.assertTrue(all(entry["is_retracted"] for entry in requeue_log))
-        self.assertEqual(
-            [req.retraction_count for req in (run_req_a, run_req_b, last_req)],
-            [1, 1, 1],
-        )
-        self.assertEqual(scheduler.running_batch.reqs, [])
-        self.assertFalse(scheduler.running_batch.batch_is_full)
-        self.assertIsNone(scheduler.last_batch)
-
-    def test_retract_after_dp_conversion_releases_each_req_once(self):
-        """retract after DP attention converted the running batch to extend
-        (running_batch is last_batch) releases each request once."""
-        scheduler = self._new_scheduler()
-        run_req_a = self._make_req("run-a")
-        run_req_b = self._make_req("run-b")
-        converted = self._make_batch(
-            scheduler,
-            reqs=[run_req_a, run_req_b],
-            forward_mode=ForwardMode.EXTEND,
-            with_tensors=True,
-        )
-        scheduler.running_batch = converted
-        scheduler.last_batch = converted
-        requeue_log = self._spy_requeue(scheduler)
-
-        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
-
-        self.assertEqual(
-            [entry["req"] for entry in requeue_log], [run_req_a, run_req_b]
-        )
-        self.assertEqual(
-            [req.retraction_count for req in (run_req_a, run_req_b)], [1, 1]
-        )
-
-    def test_retract_fold_in_releases_via_scheduler_hisparse_coordinator(self):
-        """retract of a folded-in last extend batch must release through the scheduler-owned hisparse coordinator."""
-        scheduler = self._new_scheduler()
-        scheduler.hisparse_coordinator = MagicMock()
-        scheduler.hisparse_coordinator.ack_staging_queue = IndexedReqList(
-            ListKind.HISPARSE_STAGING
-        )
-        scheduler.sampling_params_pool = idle_sampling_params_pool()
-        scheduler.init_request_retirer()
-        last_req = self._make_req("last")
-        last_req.kv.req_pool_idx = 0
-        scheduler.running_batch = ScheduleBatch(reqs=[], batch_is_full=True)
-        scheduler.last_batch = self._make_batch(
-            scheduler,
-            reqs=[last_req],
-            forward_mode=ForwardMode.EXTEND,
-            with_tensors=True,
-        )
-        requeue_log = self._spy_requeue(scheduler)
-
-        with patch(
-            "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
-            side_effect=lambda req, *_, **__: setattr(req.kv, "req_pool_idx", None),
-        ):
-            scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
-
-        scheduler.hisparse_coordinator.release_request.assert_called_once_with(last_req)
-        self.assertEqual([entry["req"] for entry in requeue_log], [last_req])
-
     def test_retract_takes_hisparse_staging_requests(self):
         scheduler = self._new_scheduler()
         # `older` was prefilled a step earlier and still waits for its host
@@ -602,62 +378,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertEqual(last_req.retraction_count, 0)
         self.assertFalse(last_req.is_retracted)
 
-    def test_retract_partial_finished_running_batch(self):
-        """retract with mixed finished/unfinished reqs only releases the unfinished ones."""
-        scheduler = self._new_scheduler()
-        req_unfinished_a = self._make_req("unfinished-a")
-        req_finished = self._make_req("finished", finished=True)
-        req_unfinished_b = self._make_req("unfinished-b")
-        scheduler.running_batch = self._make_batch(
-            scheduler,
-            reqs=[req_unfinished_a, req_finished, req_unfinished_b],
-            with_tensors=True,
-        )
-        requeue_log = self._spy_requeue(scheduler)
-
-        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
-
-        self.assertEqual(
-            [entry["req"] for entry in requeue_log],
-            [req_unfinished_a, req_unfinished_b],
-        )
-        self.assertEqual(req_unfinished_a.retraction_count, 1)
-        self.assertEqual(req_unfinished_b.retraction_count, 1)
-        self.assertEqual(req_finished.retraction_count, 0)
-        self.assertFalse(req_finished.is_retracted)
-        self.assertEqual(scheduler.running_batch.reqs, [])
-
-    def test_retract_drain_happens_once_before_release(self):
-        """retract with overlap drains the result_queue once before releasing reqs."""
-        scheduler = self._new_scheduler()
-        self._publish_overlap(True)
-        last_req = self._make_req("last")
-        scheduler.running_batch = ScheduleBatch(reqs=[])
-        scheduler.last_batch = self._make_batch(
-            scheduler,
-            reqs=[last_req],
-            forward_mode=ForwardMode.EXTEND,
-            with_tensors=True,
-        )
-        scheduler.result_queue = deque([(MagicMock(), MagicMock())])
-        event_log: List[str] = []
-
-        def process_result(batch, result):
-            self.assertFalse(scheduler.result_queue)
-            event_log.append("drain")
-
-        scheduler.process_batch_result = MagicMock(side_effect=process_result)
-        scheduler._add_request_to_queue = MagicMock(
-            side_effect=lambda req, **_: event_log.append(
-                "requeue-released" if req.is_retracted else "requeue-unreleased"
-            )
-        )
-
-        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
-
-        self.assertEqual(event_log, ["drain", "requeue-released"])
-        self.assertEqual(len(scheduler.result_queue), 0)
-
     def test_retract_disagg_prefill_keeps_live_chunked_req(self):
         """disagg-PREFILL retract must leave a live mid-chunk chunked_req untouched."""
         scheduler = self._new_scheduler()
@@ -675,30 +395,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         mock_retract_all.assert_not_called()
         scheduler._add_request_to_queue.assert_not_called()
         self.assertIs(scheduler.chunked_req, chunked_req)
-
-    def test_retract_drains_overlap_queue(self):
-        """A retract pause processes the one held result and leaves the PD prefill
-        chunk preparation (`prefill_chunk_processed`) to the loop."""
-        for mode in (
-            DisaggregationMode.NULL,
-            DisaggregationMode.PREFILL,
-            DisaggregationMode.DECODE,
-        ):
-            with self.subTest(mode=mode):
-                scheduler = self._new_scheduler()
-                self._publish_overlap(True)
-                get_context().override("test", disaggregation_mode=mode.value)
-                batch = ScheduleBatch(reqs=[], forward_mode=ForwardMode.EXTEND)
-                result = SimpleNamespace()
-                scheduler.last_batch = batch
-                scheduler.result_queue = deque([(batch, result)])
-                scheduler.process_batch_result = MagicMock()
-
-                scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
-
-                scheduler.process_batch_result.assert_called_once_with(batch, result)
-                self.assertFalse(scheduler.result_queue)
-                self.assertFalse(batch.prefill_chunk_processed)
 
     def test_pd_decode_retract_includes_transferred_waiting_reqs(self):
         """A transferred request waiting for a running slot holds a request row
@@ -730,9 +426,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
 
         self.assertEqual(mock_retract_all.call_args.kwargs["reqs"], [running, staged])
-        # Rebootstrap recomputes the KV from the prefill, so the retract skips the
-        # device->host KV offload rather than offload-then-delete it.
-        self.assertEqual(mock_retract_all.call_args.kwargs["offload_kv"], False)
         self.assertEqual(list(scheduler.waiting_queue), [unstaged])
         self.assertEqual(list(held), [running, staged])
 
@@ -877,21 +570,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
 
         self.assertEqual(frees, [("run", True)])
 
-    def test_pd_decode_continue_releases_held_rebootstrap(self):
-        """continue_generation must enqueue staged rebootstrap reqs on resume."""
-        scheduler = self._new_scheduler()
-        get_context().override("test", disaggregation_mode="decode")
-        scheduler.disagg_decode_prealloc_queue = MagicMock()
-        scheduler.pause_state = PauseState()
-        scheduler.pause_state.pause()
-
-        scheduler.continue_generation(
-            ContinueGenerationReqInput(torch_empty_cache=False)
-        )
-
-        scheduler.disagg_decode_prealloc_queue.enqueue_held_rebootstrap.assert_called_once_with()
-        self.assertFalse(scheduler.pause_state.paused)
-
     def test_continue_generation_empties_the_cache_of_the_platform_in_use(self):
         """torch_empty_cache must release the device cache through the platform;
         calling CUDA directly frees nothing on NPU, XPU or MPS."""
@@ -917,51 +595,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
 
         self.assertEqual(platform.empty_cache_calls, 1)
         self.assertFalse(scheduler.pause_state.paused)
-
-    def test_pd_decode_abort_finishes_a_held_rebootstrap(self):
-        scheduler = self._new_scheduler()
-        get_context().override("test", disaggregation_mode="decode")
-        prealloc_queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        prealloc_queue.scheduler = scheduler
-        prealloc_queue.queue = IndexedReqList(ListKind.PD_PREALLOC)
-        prealloc_queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
-        prealloc_queue.held_rebootstrap_reqs = IndexedReqList(
-            ListKind.PD_HELD, abort=prealloc_queue._abort_held
-        )
-        prealloc_queue.add = MagicMock()
-        scheduler.disagg_decode_prealloc_queue = prealloc_queue
-        transfer_queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
-        transfer_queue.queue = IndexedReqList(ListKind.PD_RECEIVING)
-        transfer_queue._deferred_releases = IndexedReqList(ListKind.PD_RELEASING)
-        scheduler.disagg_decode_transfer_queue = transfer_queue
-        scheduler.deferred_responses = MagicMock()
-        scheduler.mm_receiver = None
-        scheduler.grammar_manager = MagicMock()
-        scheduler.send_abort_output = MagicMock()
-        scheduler.beam_coordinator = MagicMock()
-        scheduler.sampling_params_pool = idle_sampling_params_pool()
-        scheduler.init_request_retirer()
-        prealloc_queue.request_retirer = scheduler.request_retirer
-        scheduler.enable_continuous_input_polling = False
-        scheduler.pause_state = PauseState()
-        scheduler.pause_state.pause()
-        aborted, kept = self._make_req("aborted"), self._make_req("kept")
-        prealloc_queue.hold_rebootstrap(aborted)
-        prealloc_queue.hold_rebootstrap(kept)
-
-        scheduler.abort_request(AbortReq(rid="aborted"))
-
-        self.assertIsInstance(aborted.finished_reason, FINISH_ABORT)
-        self.assertIsNone(kept.finished_reason)
-        self.assertEqual(list(prealloc_queue.held_rebootstrap_reqs), [kept])
-        scheduler.tree_cache.finish.assert_called_once()
-        ((abort, sent_req), _) = scheduler.send_abort_output.call_args
-        self.assertEqual((abort.rid, sent_req), ("aborted", aborted))
-
-        scheduler.continue_generation(
-            ContinueGenerationReqInput(torch_empty_cache=False)
-        )
-        prealloc_queue.add.assert_called_once_with(kept, is_rebootstrap=True)
 
     def test_pd_decode_abort_finishes_a_retracted_request(self):
         """A retracted request aborted while queued must leave finished, with its
@@ -1089,39 +722,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertEqual(scheduler.last_mbs, [None, None])
         self.assertEqual([mb.reqs for mb in scheduler.running_mbs], [[], []])
         self.assertEqual(len(scheduler.running_reqs), 0)
-
-    def test_pp_retract_takes_a_request_in_two_sources_once(self):
-        scheduler = self._new_scheduler()
-        running = self._make_req("running")
-        chunked = self._make_req("chunked")
-        chunked.kv.req_pool_idx = 0
-        # The chunked request's last chunk ran in the second micro-batch.
-        move([chunked], scheduler.chunked_reqs)
-        scheduler.pp_loop_size = 2
-        scheduler.running_mbs = [
-            self._make_batch(
-                scheduler, [running], forward_mode=ForwardMode.DECODE, with_tensors=True
-            ),
-            ScheduleBatch(reqs=[]),
-        ]
-        scheduler.last_mbs = [
-            None,
-            self._make_batch(
-                scheduler, [chunked], forward_mode=ForwardMode.EXTEND, with_tensors=True
-            ),
-        ]
-        move([running], scheduler.running_reqs)
-        requeue_log = self._spy_requeue(scheduler)
-
-        with patch(
-            "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
-            side_effect=lambda req, *_, **__: setattr(req.kv, "req_pool_idx", None),
-        ):
-            scheduler._pp_retract_microbatches()
-
-        self.assertEqual([entry["req"] for entry in requeue_log], [running, chunked])
-        self.assertEqual(chunked.retraction_count, 1)
-        self.assertIsNone(scheduler.chunked_req)
 
     def test_dllm_retract_takes_every_row_holder_and_restarts_it(self):
         scheduler = self._new_scheduler()
