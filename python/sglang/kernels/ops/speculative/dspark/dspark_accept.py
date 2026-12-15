@@ -400,6 +400,10 @@ def _split_eligible(
     # differently with the batch shape; only the dense path is per-request exact.
     if sampling_info.facts.need_top_k or not sampling_info.facts.need_top_p:
         return False
+    # Mixed watermark batches need the original row indices to bypass a second
+    # top-p filter. _RequestSlice does not carry that batch-level mapping.
+    if getattr(sampling_info, "request_filtered_rows", None) is not None:
+        return False
     # The split costs a near-fixed time whatever the group size, while the unsplit
     # accept scales with bs * verify tokens * vocab; that product decides.
     return num_logits >= envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS.get()
@@ -481,10 +485,14 @@ def _accept_sampling_split(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
-    # The probability build draws none, so these draws match _accept_sampling_core,
-    # keeping every rank's RNG and every request's coins unchanged.
-    uniform_samples = torch.rand((bs, gamma), dtype=torch.float32, device=device)
-    uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+    # Advance each rank's RNG exactly as in the unsplit path, but use rank 0's
+    # coins for every request even if another rank's stream has drifted.
+    coins = torch.empty(bs * (gamma + 1), dtype=torch.float32, device=device)
+    uniform_samples = coins[: bs * gamma].view(bs, gamma)
+    uniform_samples_final = coins[bs * gamma :]
+    uniform_samples.uniform_()
+    uniform_samples_final.uniform_()
+    group.broadcast(coins, src=0)
     chunk = (bs + group.world_size - 1) // group.world_size
     start = min(group.rank_in_group * chunk, bs)
     end = min(start + chunk, bs)

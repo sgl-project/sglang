@@ -33,6 +33,7 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-small")
+# backend-specific: HIP top-p uses the dense verify probability builder.
 register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
 DEVICE = get_device()
@@ -167,6 +168,7 @@ def _case_accept_sampling_row_split(tc):
                     one_rank = types.SimpleNamespace(
                         world_size=1,
                         rank_in_group=0,
+                        broadcast=lambda x, src: x,
                         all_gather_into_tensor=lambda out, x: out.copy_(x),
                     )
                     torch.manual_seed(5)
@@ -208,6 +210,10 @@ def _case_accept_sampling_split_gate(tc):
     gate = dspark_accept._split_eligible
     # Far above any threshold, so only the group and sampling checks can refuse.
     many = 10**12
+    filtered = types.SimpleNamespace(
+        facts=dense.facts, request_filtered_rows=torch.tensor([1], device=DEVICE)
+    )
+    tc.assertFalse(gate(group=group, sampling_info=filtered, num_logits=many))
     tc.assertFalse(gate(group=None, sampling_info=dense, num_logits=many))
     tc.assertFalse(
         gate(

@@ -24,7 +24,7 @@ WORLD_SIZE = 2
 VOCAB = 129280
 
 
-# The one GroupCoordinator method the split calls, over a raw NCCL group.
+# The GroupCoordinator collectives the split calls, over a raw NCCL group.
 class _NcclGroup:
     def __init__(self, rank, group):
         self.world_size = WORLD_SIZE
@@ -33,6 +33,9 @@ class _NcclGroup:
 
     def all_gather_into_tensor(self, output_, input_):
         dist.all_gather_into_tensor(output_, input_, group=self._group)
+
+    def broadcast(self, tensor, src):
+        dist.broadcast(tensor, src=src, group=self._group)
 
 
 def _inputs(device, bs, t):
@@ -109,19 +112,25 @@ def _run_rank(rank, rendezvous):
                     sampling_info=kw["sampling_info"],
                     num_logits=kw["target_logits"].numel(),
                 )
-                torch.manual_seed(5)
+                # Each rank must advance its own RNG, but all requests must
+                # match the unsplit decision broadcast from rank 0.
+                torch.manual_seed(5 + rank)
                 ref = [x.clone() for x in dspark_accept.accept_sampling(**kw)]
                 ref_next = torch.rand(1, device=device)
-                torch.manual_seed(5)
+                for want in ref:
+                    dist.broadcast(want, src=0, group=nccl_group)
+                torch.manual_seed(5 + rank)
                 split = dspark_accept.AcceptSampling.execute(split_group=group, **kw)
                 split_next = torch.rand(1, device=device)
-            # Run collectives before assertions so a mismatch never deadlocks peers.
+            # Preserve each rank's result before TP sync can mask a mismatch.
+            gathered = [x.clone() for x in split]
             for got in split:
                 # The TP-sync step: GroupCoordinator.broadcast falls back to this outside graphs.
                 dist.broadcast(got, src=0, group=nccl_group)
             torch.cuda.synchronize()
             assert torch.equal(split_next, ref_next)
-            for got, want in zip(split, ref):
+            for before_sync, got, want in zip(gathered, split, ref):
+                assert torch.equal(before_sync, want)
                 assert got.dtype == want.dtype
                 assert got.is_contiguous()
                 assert torch.equal(got, want)
