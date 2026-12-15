@@ -171,7 +171,7 @@ class TestQSADraftExtendOpts(CustomTestCase):
         self.assertEqual(seen_positions[0].shape, (3, 2))
         torch.testing.assert_close(seen_positions[0], positions_2d[:, select_idx])
 
-    def test_forward_extend_selected_rows_casts_mismatched_paged_output_dtype(self):
+    def test_forward_extend_selected_rows_keeps_fp8_paged_output_until_finish(self):
         select_idx = torch.tensor([1, 3], dtype=torch.int64)
         backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
         backend._fused_kv_pool_eligible = False
@@ -189,12 +189,20 @@ class TestQSADraftExtendOpts(CustomTestCase):
         )
         q = torch.zeros((4, 4), dtype=torch.bfloat16)
         topk = torch.zeros((2, 2), dtype=torch.int32)
+        raw = backend._forward_extend(
+            q, None, None, layer, batch, save_kv_cache=False, topk_indices=topk
+        )
+        self.assertEqual(raw.dtype, torch.float8_e4m3fn)
         output = backend.forward_extend(
             q, None, None, layer, batch, save_kv_cache=False, topk_indices=topk
         )
         self.assertEqual(output.dtype, torch.bfloat16)
-        torch.testing.assert_close(output[[0, 2]], torch.zeros((2, 4), dtype=torch.bfloat16))
-        torch.testing.assert_close(output[select_idx], torch.ones((2, 4), dtype=torch.bfloat16))
+        torch.testing.assert_close(
+            output[[0, 2]], torch.zeros((2, 4), dtype=torch.bfloat16)
+        )
+        torch.testing.assert_close(
+            output[select_idx], torch.ones((2, 4), dtype=torch.bfloat16)
+        )
 
     def test_forward_selected_rows_skips_lm_head_when_hidden_only(self):
         mtp = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.__new__(

@@ -1880,9 +1880,17 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 rows=selected_rows,
             )
-            if selected_output.dtype != q.dtype:
-                selected_output = selected_output.to(q.dtype)
-            output = q.new_zeros((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
+            # Keep the attention dtype (FP8 under native FP4 KV); _finish_output
+            # converts it in the gate, as on the full-row path.
+            output = selected_output.new_zeros(
+                (q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+            )
+            if output.element_size() == 1:
+                # index_copy_ has no FP8 kernel; a byte view copies the rows bit-exactly.
+                output.view(torch.uint8).index_copy_(
+                    0, selected_rows, selected_output.view(torch.uint8)
+                )
+                return output
             return output.index_copy_(0, selected_rows, selected_output)
         num_output_rows = q.shape[0]
         metadata = self.forward_metadata
