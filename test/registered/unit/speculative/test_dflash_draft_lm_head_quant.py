@@ -202,8 +202,9 @@ def test_prepare_rejects_online_weight_updates_via_derived_cache_error():
     assert isinstance(cache, quant.DFlashDraftLmHeadCache)
     assert cache.mode == "fp8"
     assert (cache.num_org, cache.hidden_size) == (24, 64)
-    assert cache.w_fp8 is not None and cache.w_fp8.shape == (24, 64)
-    assert cache.w_scale_t is not None and cache.w_scale_t.shape == (1, 24)
+    # Rows padded to a multiple of 16 for torch._scaled_mm.
+    assert cache.w_fp8 is not None and cache.w_fp8.shape == (32, 64)
+    assert cache.w_scale_t is not None and cache.w_scale_t.shape == (1, 32)
     assert torch.equal(head.weight, w)
 
     error = _unsupported_derived_weight_cache_error(target_model)
@@ -244,6 +245,53 @@ def test_prepare_rejects_online_weight_updates_via_derived_cache_error():
             is None
         )
     assert _unsupported_derived_weight_cache_error(added_only) == error
+
+
+def test_prepare_fp8_pads_unaligned_num_org_and_project_slices_it_back():
+    # torch._scaled_mm needs num_org % 16 == 0 (e.g. Llama 4 at TP=8: 25256 rows).
+    num_org, k = 4100, 64
+    head = nn.Embedding.from_pretrained(
+        torch.randn(num_org + 60, k, dtype=torch.bfloat16), freeze=True
+    )
+    with mock.patch.object(
+        torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
+    ):
+        cache = quant.prepare_dflash_draft_lm_head(head, "fp8", num_org=num_org)
+        assert cache is not None and cache.num_org == num_org
+        assert cache.w_fp8.shape == (4112, k)
+        assert cache.w_scale_t.shape == (1, 4112)
+        assert not cache.w_fp8[num_org:].float().any()
+
+        full = torch.randn(7, 4112, dtype=torch.bfloat16)
+        with mock.patch.object(quant, "fp8_per_row_scaled_mm", return_value=full):
+            out = quant.project_dflash_draft_lm_head(
+                torch.randn(7, k, dtype=torch.bfloat16), cache, num_org=num_org
+            )
+    assert out.shape == (7, num_org) and out.is_contiguous()
+    assert torch.equal(out, full[:, :num_org])
+
+
+def test_prepare_fp8_skips_non_bf16_heads_on_rocm():
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        _unsupported_derived_weight_cache_error,
+    )
+
+    # hipBLASLt row-wise torch._scaled_mm only returns BF16.
+    fp16 = nn.Embedding.from_pretrained(
+        torch.randn(32, 64, dtype=torch.float16), freeze=True
+    )
+    bf16 = nn.Embedding.from_pretrained(
+        torch.randn(32, 64, dtype=torch.bfloat16), freeze=True
+    )
+    with (
+        mock.patch.object(
+            torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
+        ),
+        mock.patch.object(torch.version, "hip", "6.3.0"),
+    ):
+        assert quant.prepare_dflash_draft_lm_head(fp16, "fp8", num_org=32) is None
+        assert _unsupported_derived_weight_cache_error(fp16) is None
+        assert quant.prepare_dflash_draft_lm_head(bf16, "fp8", num_org=32) is not None
 
 
 def test_project_dflash_draft_lm_head_dispatches_and_checks_shape():
@@ -481,7 +529,8 @@ def test_fp8_quant_per_row_shared_with_dspark_and_accurate():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("mode", ["fp8", "nvfp4"])
-def test_cuda_draft_lm_head_numerical_accuracy(mode):
+@pytest.mark.parametrize("num_org", [4096, 4100])  # 4100: not a multiple of 16
+def test_cuda_draft_lm_head_numerical_accuracy(mode, num_org):
     from sglang.srt.model_executor.model_runner_components.weight_updater import (
         _unsupported_derived_weight_cache_error,
     )
@@ -495,7 +544,7 @@ def test_cuda_draft_lm_head_numerical_accuracy(mode):
         pytest.skip("fp8 draft lm_head requires NVIDIA CUDA SM89+ or ROCm gfx95x")
 
     torch.manual_seed(0)
-    num_org, padded_extra, hidden_size, batch_tokens, topk = 4096, 64, 512, 7, 16
+    padded_extra, hidden_size, batch_tokens, topk = 64, 512, 7, 16
     weight = (
         torch.randn(
             num_org + padded_extra, hidden_size, dtype=torch.bfloat16, device="cuda"

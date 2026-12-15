@@ -124,6 +124,18 @@ def prepare_dflash_draft_lm_head(
     k = int(weight.shape[1])
     if k % 16 != 0:
         return None
+    if (
+        dtype == "fp8"
+        and torch.version.hip is not None
+        and weight.dtype != torch.bfloat16
+    ):
+        # hipBLASLt row-wise torch._scaled_mm only returns BF16.
+        logger.warning(
+            "Ignoring --speculative-dflash-lm-head-dtype=fp8 for a %s lm_head: "
+            "ROCm row-wise FP8 GEMM only outputs bfloat16.",
+            weight.dtype,
+        )
+        return None
     global_has_org = (num_org > 0) if has_org_vocab is None else has_org_vocab
     if not global_has_org:
         return None
@@ -141,7 +153,12 @@ def prepare_dflash_draft_lm_head(
         return None
 
     if dtype == "fp8":
-        w_fp8, w_scale = fp8_quant_per_row(w)
+        # torch._scaled_mm needs both dims of mat2 (w_fp8.t()) divisible by 16: pad
+        # the rows with zeros, as Marlin pads N, and project_dflash_draft_lm_head
+        # slices the logits back to num_org.
+        w_fp8, w_scale = fp8_quant_per_row(
+            torch.nn.functional.pad(w, (0, 0, 0, -n % 16))
+        )
         cache = DFlashDraftLmHeadCache(
             mode="fp8",
             num_org=n,
@@ -230,4 +247,8 @@ def project_dflash_draft_lm_head(
             bias=None,
         )
     assert cache.w_fp8 is not None and cache.w_scale_t is not None
-    return fp8_per_row_scaled_mm(hidden, cache.w_fp8, cache.w_scale_t)
+    logits = fp8_per_row_scaled_mm(hidden, cache.w_fp8, cache.w_scale_t)
+    if int(cache.w_fp8.shape[0]) != cache.num_org:
+        # Drop the zero rows padded to a multiple of 16, keeping a dense row stride.
+        logits = logits[..., : cache.num_org].contiguous()
+    return logits
