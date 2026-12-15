@@ -122,6 +122,25 @@ def find_last_user_index(messages: List[Dict[str, Any]]) -> int:
     return last_user_index
 
 
+def _preceding_completed_tool_index(
+    index: int, messages: List[Dict[str, Any]]
+) -> Optional[int]:
+    prev_idx = index - 1
+    while prev_idx >= 0 and messages[prev_idx].get("role") == "system":
+        prev_idx -= 1
+    if prev_idx < 0 or messages[prev_idx].get("role") != "tool":
+        return None
+    assistant_idx = prev_idx - 1
+    while assistant_idx >= 0 and messages[assistant_idx].get("role") == "tool":
+        assistant_idx -= 1
+    if assistant_idx < 0 or messages[assistant_idx].get("role") != "assistant":
+        return None
+    assistant_tool_calls = messages[assistant_idx].get("tool_calls") or []
+    if prev_idx - assistant_idx == len(assistant_tool_calls):
+        return prev_idx
+    return None
+
+
 def render_message(
     index: int, messages: List[Dict[str, Any]], thinking_mode: str
 ) -> str:
@@ -149,6 +168,9 @@ def render_message(
         tool_calls = tool_calls_from_openai_format(tool_calls)
 
     if role == "system":
+        tool_idx = _preceding_completed_tool_index(index, messages)
+        if tool_idx is not None:
+            prompt += "\n\n"
         prompt += system_msg_template.format(content=content or "")
         if tools:
             prompt += "\n\n" + render_tools(tools)
@@ -157,6 +179,13 @@ def render_message(
             prompt += "\n\n" + response_format_template.format(
                 schema=to_json(response_format)
             )
+        if tool_idx is not None and (
+            index + 1 == len(messages) or messages[index + 1].get("role") != "system"
+        ):
+            if tool_idx >= last_user_idx and thinking_mode == "thinking":
+                prompt += "\n\n" + thinking_start_token
+            else:
+                prompt += "\n\n" + thinking_end_token
 
     elif role == "developer":
         if not content:
@@ -212,10 +241,15 @@ def render_message(
         if tool_call_order == len(assistant_tool_calls):
             prompt += "\n</function_results>"
 
-            if index >= last_user_idx and thinking_mode == "thinking":
-                prompt += "\n\n" + thinking_start_token
-            else:
-                prompt += "\n\n" + thinking_end_token
+            has_following_system = (
+                index + 1 < len(messages)
+                and messages[index + 1].get("role") == "system"
+            )
+            if not has_following_system:
+                if index >= last_user_idx and thinking_mode == "thinking":
+                    prompt += "\n\n" + thinking_start_token
+                else:
+                    prompt += "\n\n" + thinking_end_token
 
     elif role == "assistant":
         prev_assistant_idx = index

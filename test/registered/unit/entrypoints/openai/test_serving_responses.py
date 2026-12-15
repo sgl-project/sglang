@@ -2042,14 +2042,22 @@ def test_late_instruction_after_tool_result_keeps_the_dsv32_prefix():
         "system",
     ]
 
-    def render(messages):
+    def render(messages, thinking_mode="thinking"):
         return encoding_dsv32.encode_messages(
-            messages, thinking_mode="thinking", drop_thinking=False
+            messages, thinking_mode=thinking_mode, drop_thinking=False
         )
 
-    prefix, prompt = render(before), render(after)
-    assert prompt.startswith(prefix)
-    assert "thinking about results" in prompt
+    for mode, marker in (
+        ("thinking", encoding_dsv32.thinking_start_token),
+        ("chat", encoding_dsv32.thinking_end_token),
+    ):
+        prefix, prompt = render(before, mode), render(after, mode)
+        expected_prefix = prefix.removesuffix(f"\n\n{marker}")
+        assert prompt.startswith(expected_prefix)
+        assert prompt.endswith(
+            f"</function_results>\n\nPrefer short answers\n\n{marker}"
+        )
+    assert "thinking about results" in render(after, "thinking")
 
 
 def test_late_instruction_after_a_plain_reply_keeps_the_generation_marker():
