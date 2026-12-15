@@ -636,6 +636,10 @@ class GDNPrefillSparseCheckpoints(msgspec.Struct, frozen=True):
     stock_every: int
     stock_num: int
     cp_split: Optional[GDNPrefillCPSplit]
+    # K44: per sequence the checkpoint token (0: none) and, per
+    # tracked sequence in order, its row (host copies of what the tables hold)
+    targets: tuple = ()
+    src_host: tuple = ()
 
     @property
     def num_tokens(self) -> int:
@@ -684,6 +688,8 @@ def build_gdn_prefill_sparse_checkpoints(
         stock_every=stock_every,
         stock_num=stock_num,
         cp_split=cp_split,
+        targets=tuple(int(t) for t in targets),
+        src_host=tuple(src),
     )
 
 
@@ -768,6 +774,106 @@ def _run_prefill_sparse_checkpoints(
                 else {}
             ),
         )
+    return out, out_state
+
+
+# ---------------------------------------------------------------------------
+# K44 (SM107): the batch's longest sequence on the K44 chain kernel with a concurrent prep
+# producer, the others on FlashInfer's non-CP kernel (kernels/ops/mamba/gdn_k44_core.py), taken
+# per batch only where a host model beats production's modeled time. On once precompiled.
+# ---------------------------------------------------------------------------
+GDN_PREFILL_K44 = False
+_K44_LOGGED = [False]
+_K44_LAST = [None]  # last (lens, prod_us, decision), for benches
+_K44_WARM = [False]
+# hybrid GDN calls, of which multi-sequence, most sequences, longest sequence (logged at powers of two)
+_K44_STATS = [0, 0, 0, 0]
+
+
+def _k44_precompile() -> None:
+    """On SM107, JIT all K44 kernel variants once per process (backend init, before
+    any request) and turn K44 on; it stays off if that fails."""
+    global GDN_PREFILL_K44
+    if _K44_WARM[0] or torch.cuda.get_device_capability() != (10, 7):
+        return
+    _K44_WARM[0] = True
+    try:
+        from sglang.kernels.ops.mamba import gdn_k44_core as k44
+
+        t = k44.precompile()
+        GDN_PREFILL_K44 = True
+        logger.info("GDN prefill K44: precompiled at init in %.1f s %s", t["total"], t)
+    except Exception as e:  # noqa: BLE001
+        logger.error("GDN prefill K44: precompile failed, K44 off: %r", e)
+
+
+def _k44_prefill(lens, targets, src_host, cp_split, kw) -> Optional[tuple]:
+    """(output, output_state) from the K44 hybrid, or None to run the production call."""
+    if not GDN_PREFILL_K44 or len(lens) < 1:
+        return None
+    from sglang.kernels.ops.mamba import gdn_k44_core as k44
+
+    # The kernels are built for the one-GPU head layout (16 q/k heads, 48 v heads of 128).
+    if kw["q"].shape[1:] != (k44.HQ, k44.D) or kw["v"].shape[1:] != (k44.HV, k44.D):
+        return None
+    lens = tuple(int(n) for n in lens)
+    if cp_split is not None and cp_split.modeled_split_us:
+        prod_us = cp_split.modeled_split_us
+    else:
+        (_, _), (walk_a, walk_b) = _CP_SPLIT_FIT[False]
+        prod_us = _ncp_call_us(
+            lens,
+            lambda n: walk_a + walk_b * n / 1000,
+            heads=kw["v"].shape[1],
+            sms=torch.cuda.get_device_properties(kw["v"].device).multi_processor_count,
+        )
+    decision = k44.plan(lens, prod_us)
+    _K44_LAST[0] = (lens, prod_us, decision)
+    if decision is None:
+        return None
+    q, k, v, g, beta = kw["q"], kw["k"], kw["v"], kw["g"], kw["beta"]
+    init, out_state = kw["initial_state"], kw["output_state"]
+    out = kw["output"]
+    if out is None:
+        out = q.new_empty((q.shape[0], max(q.shape[1], v.shape[1]), q.shape[2]))
+    ck_tok = list(targets) if targets else [0] * len(lens)
+    if not k44.ck_ok(lens, ck_tok):
+        return None
+    ck_row, it = [0] * len(lens), iter(src_host)
+    for i, t in enumerate(ck_tok):
+        if t:
+            ck_row[i] = next(it)
+    if any(ck_tok) and (
+        kw["state_checkpoints"] is None
+        or max(r for r, t in zip(ck_row, ck_tok) if t) >= kw["state_checkpoints"].shape[0]
+    ):
+        return None
+    scale = kw["scale"] if kw["scale"] else 1.0 / math.sqrt(q.shape[-1])
+    k44.runner().run(
+        lens, ck_tok, ck_row, q, k, v, g, beta, init, out_state, out,
+        kw["state_checkpoints"] if any(ck_tok) else None, scale, decision,
+    )
+    if not _K44_LOGGED[0]:
+        _K44_LOGGED[0] = True
+        logger.info(
+            "GDN prefill K44 on: first hybrid batch %s (long %d, short grid %d, est %.0f us vs %.0f)",
+            lens, decision[0], decision[1], decision[2], decision[3],
+        )
+    st = _K44_STATS
+    st[0] += 1
+    st[1] += len(lens) > 1
+    st[2] = max(st[2], len(lens))
+    st[3] = max(st[3], max(lens))
+    if st[0] >= 64 and st[0] & (st[0] - 1) == 0:
+        logger.info(
+            "GDN prefill K44: %d hybrid GDN calls (%d multi-sequence, up to %d sequences, longest %d)",
+            *st,
+        )
+    if k44.runner().late_jit:
+        logger.warning(
+            "GDN prefill K44: late JIT %s at batch %s", k44.runner().late_jit, lens
+        )
+        k44.runner().late_jit = []
     return out, out_state
 
 
@@ -865,6 +971,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
 
             self._mtp_fn = _mtp_bf16_adapted
 
+        if self.use_state_pool and not self._prefill_needs_fp32_state:
+            _k44_precompile()
         logger.info("Using FlashInfer GDN kernels")
 
     def _prepare_dynamic_input(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
@@ -1091,6 +1199,16 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         when the backend planned one for this forward and the call matches it."""
         if sparse_ckpt is not None:
             return self._run_prefill_sparse(cp_split, sparse_ckpt, kw)
+        if (
+            cp_split is not None
+            and not (kw.get("checkpoint_every_n_tokens") or 0)
+            and self.use_state_pool
+            and not self._prefill_needs_fp32_state
+            and _cp_split_mismatch(cp_split, kw) is None
+        ):
+            k44 = _k44_prefill(cp_split.lens, (), (), cp_split, kw)
+            if k44 is not None:
+                return k44
         if cp_split is None:
             return self._prefill_fn(**kw)
         reason = (
@@ -1121,6 +1239,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             else _sparse_checkpoints_mismatch(plan, kw)
         )
         if reason is None:
+            k44 = _k44_prefill(plan.lens, plan.targets, plan.src_host, cp_split, kw)
+            if k44 is not None:
+                return k44
             return _run_prefill_sparse_checkpoints(self._prefill_fn, plan, kw)
         ckpts = kw["state_checkpoints"]
         if ckpts is None or ckpts.shape[0] != plan.num_rows:
