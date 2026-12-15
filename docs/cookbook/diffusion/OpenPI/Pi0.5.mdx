@@ -1,18 +1,14 @@
 ---
 title: Pi0.5
 metatags:
-    description: "Deploy OpenPI / LeRobot Pi0.5 diffusion Vision-Language-Action policies with SGLang's native multimodal_gen runtime."
+    description: "Deploy OpenPI / LeRobot Pi0.5 diffusion Vision-Language-Action (dVLA) policies with SGLang's native multimodal_gen runtime."
 tag: dVLA
 modalities: [action]
 use_cases: [robotics]
+highlights: ["OpenPI / LeRobot", "flow matching action", "robot edge"]
 ---
 
-<div className="not-prose" style={{display: "flex", flexWrap: "wrap", gap: "6px", margin: "8px 0 30px"}}>
-  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>dVLA</span>
-  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>OpenPI / LeRobot</span>
-  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>flow matching action</span>
-  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>robot edge</span>
-</div>
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=vla">VLA</a><span>OpenPI / LeRobot</span><span>flow matching action</span><span>robot edge</span></div>
 
 ## 1. Model Introduction
 
@@ -123,6 +119,7 @@ Requests that arrive while the GPU is busy share one prefix pass and one action 
 | `runtime.cuda_graph` | boolean or `"auto"`, optional | Enable the available prefix and action-denoise CUDA graph paths for this request. Defaults to `"auto"`. |
 | `runtime.output_format` | `"list"` or `"numpy"`, optional | Use `"list"` for JSON compatibility. Use `"numpy"` with msgpack or Python clients to avoid Python-list materialization. Defaults to `"list"`. |
 | `runtime.response_format` | `"envelope"` or `"raw"`, optional | HTTP-only response shape. `"envelope"` returns the generic action envelope. `"raw"` returns the policy payload directly. Defaults to `"envelope"`. |
+| `runtime.deadline_ms` | number, optional | Latency budget in milliseconds, measured from when the scheduler receives the request. Needs `enable_segmented_actions=true` in the pipeline config. Earlier deadlines run first and requests without one run after them. A request that expires before launch returns HTTP 504, or `error_type: "deadline_expired"` on the realtime WebSocket; a launched request is not cancelled. |
 
 ## 4. API Usage
 
