@@ -154,6 +154,7 @@ def _round(bs, generator, vocab=VOCAB):
             facts=SamplingFacts(all_greedy=True),
             penalties=None,
             logit_bias=None,
+            sampling_mask_batch_indices=None,
             sampling_seeds=None,
             watermark=None,
             temperatures=None,
