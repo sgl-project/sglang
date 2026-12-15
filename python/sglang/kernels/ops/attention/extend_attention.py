@@ -1386,8 +1386,8 @@ def _fwd_kernel_unified(
     mask_d = offs_d < Lq
     mask_dv = offs_dv < Lv
 
-    # XAI temperature handling
-    if xai_temperature_len > 0:
+    # XAI temperature handling (> 1 required so log2(xai_temperature_len) != 0)
+    if xai_temperature_len > 1:
         offs_qidx = cur_seq_prefix_len + cur_block_m * BLOCK_M + offs_m
         xai_temperature_scale = 1.0 / tl.log2(float(xai_temperature_len))
         xai_temperature_reg = tl.where(
@@ -1563,7 +1563,7 @@ def _fwd_kernel_unified(
             if logit_cap > 0:
                 qk = logit_cap * tanh(qk / logit_cap)
 
-            if xai_temperature_len > 0:
+            if xai_temperature_len > 1:
                 qk *= xai_temperature_reg[:, None]
 
             if SCORE_MOD is not None:
@@ -1696,7 +1696,9 @@ def extend_attention_fwd_unified(
         sinks: Sink tokens
         window_start_pos: Absolute position of first key in sliding window [batch_size]
                          (None if sliding window not used)
-        xai_temperature_len: XAI temperature length
+        xai_temperature_len: XAI temperature length (> 1 to enable logarithmic
+                             scaling; values <= 1 disable scaling to avoid
+                             dividing by log2(1) == 0)
     """
     Lq, Lv = q.shape[-1], v_buffer.shape[-1]
 
