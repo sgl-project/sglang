@@ -5,15 +5,16 @@ The serving benchmark client, ported from `python/sglang/benchmark/server_traffi
 ## Why
 
 The Python client drives every request and parses every response stream on one
-asyncio thread, and it builds a fresh aiohttp session, and so a fresh
-connection, per request. Both bite as the request count grows: past some
-point the client, not the server, sets the measured throughput, and the
-benchmark reports the client's limit. Here each request is a Tokio task on a
+asyncio thread. That bites as the request count grows: past some point the
+client, not the server, sets the measured throughput, and the benchmark
+reports the client's limit. Here each request is a Tokio task on a
 shared pooled HTTP client, so stream parsing spreads across
 `--worker-threads` cores and connections are reused.
 
 What that is worth was measured on one host against a mock server, 96 output
-tokens per request at concurrency 256, two repeats each:
+tokens per request at concurrency 256, two repeats each. At that time, the
+Python client also opened a new connection for every request, which it no
+longer does:
 
 | Requests | Python | Rust |
 |---|---|---|
