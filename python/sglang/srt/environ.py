@@ -1215,6 +1215,22 @@ class Envs:
     # symmetric-memory kernel), OFF elsewhere (would fall back to RCCL); override
     # explicitly to force on/off on any platform.
     SGLANG_DP_USE_REDUCE_SCATTER = EnvBool(_default_hip)
+    # Lossy DP2 MoE combine on gfx95: the layer-boundary DP combine
+    # (dp_reduce_scatterv) runs AITER's QuantReduceScatter, which sends the peer's
+    # half as FP6 e2m3 with a bf16 scale a 64 values and adds the local half
+    # exactly (per-row error within (2^-4 + 2^-8) of the row max). Takes effect
+    # only with: ROCm gfx95, a 2-rank TP group (attention DP 2) with the AITER
+    # custom all-reduce, the layer-boundary DP combine when it uses
+    # reduce_scatterv (e.g. DeepSeek V4/V4.1 with attention DP 2 + EP 2), equal
+    # per-rank sizes (always in CUDA-graph decode; an eager batch too when both
+    # ranks hold the same number of tokens), bf16, hidden 4096/5120/7168/8192, at
+    # most 1024 x 8192 values a rank (1638 rows at 5120), and an AITER with
+    # QuantReduceScatter. Every other call stays on NCCL. On first use it
+    # allocates 14 MiB of uncached staging memory a rank, after KV-cache sizing,
+    # from what --mem-fraction-static leaves free. Boolean (1/true/on,
+    # 0/false/off); other values are rejected when a 2-rank group is created on
+    # gfx95.
+    SGLANG_DP_COMBINE_QUANT_REDUCE_SCATTER = EnvBool(False)
     # Quantize the variable-length DP-MoE gather payload (SGLANG_DP_USE_GATHERV
     # path, prefill/extend only) to fp8-e4m3 with per-token-group-128 scales:
     # halves the gathered hidden-state bytes over NCCL; the combine

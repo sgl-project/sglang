@@ -312,6 +312,7 @@ def dp_reduce_scatterv(
         hidden_states,
         output=local_hidden_states,
         sizes=get_dp_global_num_tokens(),
+        allow_quantized=True,
     )
 
 
