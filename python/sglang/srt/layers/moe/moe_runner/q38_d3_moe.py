@@ -40,7 +40,7 @@ __global__ void ld_probe(const unsigned* __restrict__ b0, const unsigned* __rest
   const unsigned* bs[2] = {b0, b1};
   unsigned long long t[2];
   for (int d = 0; d < 2; ++d) {
-    unsigned idx = (blockIdx.x * 7919u) % n;
+    unsigned idx = (blockIdx.x * 104729u) % n;
     unsigned long long t0 = clock64();
     for (int i = 0; i < steps; ++i) { unsigned v; asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(bs[d] + idx)); idx = v; }
     t[d] = clock64() - t0 + (idx == 0xffffffffu ? 1 : 0);
@@ -73,7 +73,7 @@ def _die_table(dev) -> torch.Tensor:
     mod = load_inline("q38_d3_ldprobe", cpp_sources="void run_probe(torch::Tensor, torch::Tensor, int64_t, int64_t, "
                       "torch::Tensor, int64_t);", cuda_sources=_PROBE_SRC, functions=["run_probe"],
                       extra_cuda_cflags=["-O3"], verbose=False)
-    half = 64 << 20
+    half = 512 << 20  # past L2: 64 MB per die stays L2-resident on Rubin and leaves SMs unclassified
     base, c0, c1, o0, o1, _ = dl._module().ld_alloc2(2 * half)
     if (int(o0), int(o1)) != (0, 1):
         raise RuntimeError(f"D3 MoE: LD ordinals {o0}/{o1}")
@@ -88,6 +88,7 @@ def _die_table(dev) -> torch.Tensor:
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     lat = torch.full((512,), 2**62, dtype=torch.int64, device=dev)
     mod.run_probe(raw[:half].view(torch.int32), raw[c0:c0 + half].view(torch.int32), n, 48, lat, sms * 6)
+    torch.cuda.synchronize()
     lv = lat.view(256, 2).cpu()
     tab = torch.full((256,), -1, dtype=torch.int32)
     for sm in range(sms):
