@@ -2227,9 +2227,9 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
       <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hybrid-cache-checkpoint-policy`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>At level 2, <code>both</code> keeps the last tracked prompt state and the latest valid state at finish. Use <code>prompt</code> to skip states beyond the prompt, or <code>request_end</code> to wait until finish. A short decode may finish with the prompt state. The soft path cap is two for <code>both</code> and one otherwise. PD prefill always keeps the prompt. See <a href="/docs/advanced_features/hybrid_cache_checkpoints">Hybrid Cache Checkpoints</a>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>At level 2, <code>prefill</code> keeps the last tracked prompt state. <code>decode</code> keeps the last valid state at request finish, falling back to the prompt state when there is no decode checkpoint. <code>both</code> keeps both when distinct. The soft path cap is two for <code>both</code> and one otherwise. PD prefill always keeps the prompt. See <a href="/docs/advanced_features/hybrid_cache_checkpoints">Hybrid Cache Checkpoints</a>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`both`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>both</code>, <code>prompt</code>, <code>request_end</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>both</code>, <code>prefill</code>, <code>decode</code></td>
     </tr>
       <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-int8-mamba-checkpoint`</td>

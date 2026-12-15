@@ -10,14 +10,14 @@ A hybrid model can resume a prefix only from a position where the tree holds a r
 | Level | Checkpoints taken | Per-path cap |
 |---|---|---|
 | `3` | Every prefill chunk and every `--mamba-track-interval` decode boundary, plus fork points and request ends. | Unlimited (or `--mamba-max-states-per-path N`). |
-| `2` (default) | Fork points (`mamba_branching_seqlen`) and the last eligible states at prompt and request end by default. PD prefill always publishes the complete prompt. | Soft cap of 2 for `both`, 1 for `prompt` or `request_end`, unless explicitly overridden. |
+| `2` (default) | Fork points (`mamba_branching_seqlen`) and the last eligible states at prompt and request end by default. PD prefill always publishes the complete prompt. | Soft cap of 2 for `both`, 1 for `prefill` or `decode`, unless explicitly overridden. |
 
 `--mamba-max-states-per-path` is deprecated; an explicit value still sets the soft cap at either level (`-1` = unlimited). Its old meaning is the cap only; level 2 additionally skips intermediate checkpoints except on the paths described below. The cap is a pruning target, not a hard bound: tail, fork, locked, and device-leaf states can be preserved. Budget and measure retained checkpoints as well as running states; do not assume one state slot per session. With a HiCache host tier in cache mode the cap counts host copies too, and a pruned checkpoint loses its host copy unless that copy is host-locked or has a backup or load-back in flight (`MambaComponent._evict_excess_path_states`, enabled at HiCache init by `UnifiedRadixCache._init_mamba_path_cap_counts_host`).
 
 ## Where it lives
 
 - `MambaComponent._defers_checkpoint` / `prepare_for_caching_req` (`mem_cache/unified_cache/components/mamba.py`) decide when to publish. A deferred checkpoint keeps the tracked state on the request. At finish, select the valid depth after speculative rollback before applying the policy. Never truncate a decode state's key to label it as a prompt state.
-- `--hybrid-cache-checkpoint-policy` applies at level 2. `both` (default) publishes the prompt and the last valid state at finish. `prompt` skips finish states beyond the input. `request_end` waits for finish, which may still yield the prompt state after a short answer. See `docs/docs/advanced_features/hybrid_cache_checkpoints.mdx`.
+- `--hybrid-cache-checkpoint-policy` applies at level 2. `both` (default) publishes the prompt and the last valid state at finish. `prefill` skips finish states beyond the input. `decode` waits for finish and falls back to the prompt state if no valid decode checkpoint exists. See `docs/docs/advanced_features/hybrid_cache_checkpoints.mdx`.
 - `exec.mamba.mamba_path_state_cap` (derived, `arg_groups/overrides.py::mamba_path_state_cap_of`) feeds the cap to both tree cores.
 - A tree with sliding-window slots keeps checkpointing every chunk at level 2: prefill frees window rows only behind a checkpoint the tree takes.
 

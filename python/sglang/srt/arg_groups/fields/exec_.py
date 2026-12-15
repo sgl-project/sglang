@@ -633,12 +633,13 @@ class ExecMamba(msgspec.Struct):
     hybrid_cache_checkpoint_policy: A[
         str,
         Arg(
-            help="At hybrid checkpoint level 2, keep the last tracked prompt state "
-            "(prompt), the last valid state at request finish (request_end), "
-            "or both (default). A short reply may end with the prompt state. "
-            "The soft path cap is two for both and one otherwise. "
-            "Disaggregated prefill always checkpoints the prompt.",
-            choices=["both", "prompt", "request_end"],
+            help="At hybrid checkpoint level 2, 'prefill' keeps the last tracked "
+            "prompt state. 'decode' keeps the last valid state at request finish, "
+            "falling back to the prompt state if no decode checkpoint exists. "
+            "'both' (default) keeps both when distinct. The soft path cap is "
+            "two for 'both' and one otherwise. Disaggregated prefill always "
+            "checkpoints the prompt.",
+            choices=["both", "prefill", "decode"],
         ),
     ] = "both"
     enable_mamba_cache_stochastic_rounding: A[

@@ -104,12 +104,10 @@ class MambaComponent(TreeComponent):
         mamba = get_exec().mamba
         self.mamba_max_states_per_path = mamba.mamba_path_state_cap
         self.checkpoints_level = mamba.hybrid_cache_checkpoints_level
-        self.publishes_prompt_end = (
-            mamba.hybrid_cache_checkpoint_policy != "request_end"
-        )
+        self.publishes_prompt_end = mamba.hybrid_cache_checkpoint_policy != "decode"
         self.prompt_only = (
             self.checkpoints_level == 2
-            and mamba.hybrid_cache_checkpoint_policy == "prompt"
+            and mamba.hybrid_cache_checkpoint_policy == "prefill"
         )
         # --radix-eviction-policy state_cost: None keeps the LRU walk.
         self.state_cost = (

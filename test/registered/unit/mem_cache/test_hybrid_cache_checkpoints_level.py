@@ -249,7 +249,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache.sanity_check()
 
     def test_level2_publishes_complete_prompt_by_policy(self):
-        for policy in ("both", "prompt", "request_end"):
+        for policy in ("both", "prefill", "decode"):
             with self.subTest(policy=policy):
                 cache, allocator, pool = _build(
                     2, hybrid_cache_checkpoint_policy=policy
@@ -260,7 +260,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
 
                 req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
                 cache.checkpoint(req, up_to=len(PROMPT))
-                if policy == "request_end":
+                if policy == "decode":
                     self.assertEqual(_cached_len(cache, PROMPT), 0)
                     self.assertIsNone(req.lock)
                     self.assertEqual(req.kv.mamba_last_track_seqlen, len(PROMPT))
@@ -274,7 +274,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
         accumulating earlier states on an unbranched path."""
         tokens = list(range(1, 21))
         for policy, extra_buffer, quantized in itertools.product(
-            ("both", "prompt", "request_end"), (False, True), (False, True)
+            ("both", "prefill", "decode"), (False, True), (False, True)
         ):
             with self.subTest(
                 policy=policy, extra_buffer=extra_buffer, quantized=quantized
@@ -308,8 +308,8 @@ class TestRequestEndCheckpoints(CustomTestCase):
                     req.finished_reason = FINISH_LENGTH(length=4)
                     release_kv_cache(req, cache, checkpoint=True)
 
-                    rewrite = start if policy != "request_end" else 0
-                    continuation = end if policy != "prompt" else start
+                    rewrite = start if policy != "decode" else 0
+                    continuation = end if policy != "prefill" else start
                     self.assertEqual(_cached_len(cache, prompt + [999]), rewrite)
                     self.assertEqual(
                         _cached_len(cache, tokens[:end] + [999]), continuation
@@ -439,7 +439,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
                         2,
                         page_size=1,
                         enable_mamba_extra_buffer=extra_buffer,
-                        hybrid_cache_checkpoint_policy="request_end",
+                        hybrid_cache_checkpoint_policy="decode",
                     )
                     prompt = PROMPT + list(range(17, 33)) if later_turn else PROMPT
                     held = []
@@ -735,9 +735,7 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
         configs = [
             (level, strategy, overlap, policy)
             for level, strategy, overlap in SPEC_CONFIGS
-            for policy in (
-                ("both", "prompt", "request_end") if level == 2 else ("both",)
-            )
+            for policy in (("both", "prefill", "decode") if level == 2 else ("both",))
         ]
         for level, strategy, overlap, policy in configs:
             with self.subTest(
@@ -764,7 +762,7 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
     def test_level2_short_answer_keeps_the_prompt_state(self):
         # Prompt end 8 is tracked; three verifies reach 14, short of 16.
         for strategy, policy in itertools.product(
-            ("extra_buffer", "extra_buffer_lazy"), ("both", "prompt", "request_end")
+            ("extra_buffer", "extra_buffer_lazy"), ("both", "prefill", "decode")
         ):
             with self.subTest(strategy=strategy, policy=policy):
                 states = _spec_request_states(
@@ -789,13 +787,15 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
 
     def test_level2_single_endpoint_policies(self):
         for strategy, policy in itertools.product(
-            ("extra_buffer", "extra_buffer_lazy"), ("prompt", "request_end")
+            ("extra_buffer", "extra_buffer_lazy"), ("prefill", "decode")
         ):
             with self.subTest(strategy=strategy, policy=policy):
                 states = _spec_request_states(
                     2, strategy, True, 11, (4, 4, 1), 0, policy
                 )
-                self.assertEqual(states, [(8, 8)] if policy == "prompt" else [(16, 16)])
+                self.assertEqual(
+                    states, [(8, 8)] if policy == "prefill" else [(16, 16)]
+                )
 
     def test_level3_finish_adds_the_latest_decode_state(self):
         # The prefill donated the prompt's state at 8; the finish adds the state the
@@ -806,16 +806,16 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
             ("extra_buffer_lazy", True),
         ):
             with self.subTest(strategy=strategy, overlap=overlap):
-                # The level 2 prompt policy cannot suppress a level 3 decode state.
+                # The level 2 prefill policy cannot suppress a level 3 decode state.
                 states = _spec_request_states(
-                    3, strategy, overlap, 11, (4, 4, 1), 0, "prompt"
+                    3, strategy, overlap, 11, (4, 4, 1), 0, "prefill"
                 )
                 self.assertEqual(states, [(16, 16), (8, 8)])
 
     def test_level2_stop_before_the_crossing_falls_back_to_the_prompt_state(self):
         # The second verify runs 13 -> 17 past 16, but the stop at its first token
         # leaves a 15-token key: the finish keeps the prompt's state at 8.
-        for policy in ("both", "prompt", "request_end"):
+        for policy in ("both", "prefill", "decode"):
             with self.subTest(policy=policy):
                 states = _spec_request_states(
                     2, "extra_buffer", True, 11, (2, 4), 0, policy

@@ -867,7 +867,7 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         cfg = replace(
             self.cfg,
             hybrid_cache_checkpoints_level=2,
-            hybrid_cache_checkpoint_policy="request_end",
+            hybrid_cache_checkpoint_policy="decode",
         )
         cache, allocator, req_to_token_pool = build_fixture(cfg)
         self._init_hicache(cache, write_policy="write_through")
