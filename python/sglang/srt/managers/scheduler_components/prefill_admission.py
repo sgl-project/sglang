@@ -49,6 +49,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Tuple,
     Union,
 )
 
@@ -585,7 +586,7 @@ class PrefillAdder:
             return trunc_len
         floored = trunc_len // self.mamba_chunk_grid * self.mamba_chunk_grid
         if self.strict_chunk_grid:
-            # A continuation still gets one unit: see `_add_chunked_req` and
+            # A continuation still gets one unit: see `_fit_next_chunk` and
             # `grid_continuation_limit`.
             return floored
         return floored or trunc_len
@@ -961,41 +962,43 @@ class PrefillAdder:
         truncation_align_size: Optional[int] = None,
     ):
         """Add the unfinished chunked request's next chunk; returns it while it is
-        unfinished. Skipped, it runs no chunk and holds its rest; returned but
-        not added otherwise, it waits and closes this pass."""
+        unfinished. A 0-token chunk is a skip: it runs nothing and holds its rest;
+        a chunk that finds no room waits and closes this pass."""
         if chunk_tokens == 0 or self.chunk_budget(req) == 0:
-            req.extend_end = req.prefix_len
-            self._charge_chunk(
-                req,
-                prefix_tokens=0,
-                request_slot_reserve=self._request_slot_reserve_for_req(req),
-                admitted_chunk_limit=None,
+            # Its rest is priced at the chunks later passes will cut it into.
+            new_len, chunk_limit = 0, self.chunk_budget(req)
+        else:
+            fit = self._fit_next_chunk(req, chunk_tokens, truncation_align_size)
+            if fit is None:
+                self.chunked_req_waits = True
+                return req
+            new_len, chunk_limit = fit
+        req.extend_end = req.prefix_len + new_len
+        if new_len:
+            # The continuing chunk must fit. Keep reservation outside assert for -O.
+            reserved = self._kv_shard_reserve_scratch(
+                prefix_len=req.prefix_len, extend_len=new_len
             )
+            if not reserved:
+                raise RuntimeError(
+                    "chunked request exceeds the sharded assembly scratch"
+                )
+            self._admit(req)
+        else:
             self.counted_reqs.append(req)
-            return req
-        result = self._add_chunked_req(req, chunk_tokens, truncation_align_size)
-        if result is req and not any(r is req for r in self.can_run_list):
-            self.chunked_req_waits = True
-        return result
-
-    def _charge_chunk(
-        self,
-        req: Req,
-        *,
-        prefix_tokens: int,
-        request_slot_reserve: int,
-        admitted_chunk_limit: Optional[int],
-    ) -> None:
         rest = len(req.full_untruncated_fill_ids) - req.extend_end
         decode = self._admitted_decode_tokens(req)
         self._update_prefill_budget(
-            prefix_tokens,
-            req.extend_len,
+            # Existing prefix padding can supply part of this chunk's KV rows.
+            req.prefix_len if is_cp_sharded_padded() else 0,
+            new_len,
             0 if rest else decode,
             req.retracted_stain,
             state_slots=self._state_slots_for_req(req),
             request_rows=self._request_rows_for_req(req),
-            request_slot_reserve=request_slot_reserve,
+            request_slot_reserve=self._request_slot_reserve_for_req(
+                req, extend_input_len=new_len
+            ),
             is_chunked_continuation=True,
             # Its window rows behind the chunk are held, as its shape check
             # credits them.
@@ -1003,14 +1006,18 @@ class PrefillAdder:
             credited_window_tokens=self._credited_window_tokens(req, req.prefix_len),
             unfinished_input_len=rest,
             deferred_max_new_tokens=decode if rest else 0,
-            admitted_chunk_limit=admitted_chunk_limit,
+            admitted_chunk_limit=chunk_limit,
             # Requests admitted after it must stay off the KV its rest needs.
             commit_unfinished=rest > 0,
         )
+        return req if rest else None
 
-    def _add_chunked_req(
+    def _fit_next_chunk(
         self, req: Req, chunk_tokens: int, truncation_align_size: Optional[int]
-    ):
+    ) -> Optional[Tuple[int, int]]:
+        """The next chunk's length and the limit admission chose for it; None
+        when it finds no room this pass. Past the first memory check it
+        negotiates the prefill delayer."""
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
         else:
@@ -1018,7 +1025,7 @@ class PrefillAdder:
                 self.chunk_budget(req)
             )
             if _rem_tokens is None:
-                return req
+                return None
             if self.kv_shard_granule:
                 # Align the absolute boundary to keep pages within one scratch region.
                 prefix_len = req.prefix_len
@@ -1029,7 +1036,7 @@ class PrefillAdder:
                     _rem_tokens = floored
                 elif _rem_tokens < self.rem_chunk_tokens:
                     # Memory holds less than one aligned step: wait for it.
-                    return req
+                    return None
                 # Otherwise the chunk itself is shorter than one aligned step;
                 # take it unaligned to make progress.
 
@@ -1061,10 +1068,6 @@ class PrefillAdder:
         _rem_tokens = self.grid_continuation_limit(
             branch_cut or _rem_tokens, cand_extend_input_len
         )
-        prefix_tokens = 0
-        if is_cp_sharded_padded():
-            # Existing prefix padding can supply part of this chunk's KV rows.
-            prefix_tokens = req.prefix_len
         _rem_tokens = self.memory_budget.fit_chunk(
             req,
             state_slots=self._state_slots_for_req(req),
@@ -1075,14 +1078,14 @@ class PrefillAdder:
             chunk_align=self.mamba_chunk_grid if self.mamba_chunk_grid > 1 else None,
         )
         if _rem_tokens is None:
-            return req
+            return None
         truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
-            return req
+            return None
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
@@ -1103,24 +1106,8 @@ class PrefillAdder:
             cached_tokens=req.prefix_len,
             credited_window_tokens=self._credited_window_tokens(req, req.prefix_len),
         ):
-            return req
-        # The continuing chunk must fit. Keep reservation outside assert for -O.
-        reserved = self._kv_shard_reserve_scratch(
-            prefix_len=req.prefix_len, extend_len=new_len
-        )
-        if not reserved:
-            raise RuntimeError("chunked request exceeds the sharded assembly scratch")
-        req.extend_end = req.prefix_len + new_len
-        self._admit(req)
-        self._charge_chunk(
-            req,
-            prefix_tokens=prefix_tokens,
-            request_slot_reserve=request_slot_reserve,
-            admitted_chunk_limit=_rem_tokens,
-        )
-
-        # Return if chunked prefill not finished
-        return req if truncated else None
+            return None
+        return new_len, _rem_tokens
 
     @contextmanager
     def _lock_node(self, last_node: TreeNode, *, lock_host: bool = False):
