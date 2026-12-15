@@ -267,6 +267,18 @@ class SchedulerBatchResultProcessor:
             req_to_token_pool=self.req_to_token_pool,
             start_len=start_len,
         )
+        expected_rows = max(0, seqlen - 1 - start_len)
+        if req.indexer_topk is not None and req.indexer_topk.shape[0] != expected_rows:
+            logger.warning(
+                "indexer_topk row-count mismatch for req %s: got %d, expected %d "
+                "(seqlen=%d, cached_tokens=%s, start_len=%d)",
+                req.rid,
+                req.indexer_topk.shape[0],
+                expected_rows,
+                seqlen,
+                req.cached_tokens,
+                start_len,
+            )
 
     def _maybe_collect_customized_info(
         self,

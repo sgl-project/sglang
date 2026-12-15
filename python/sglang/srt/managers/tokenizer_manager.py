@@ -4131,7 +4131,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # (queued, retracted or mid-chunk), so the routed experts of the tokens
         # it produced are gone. A non-streaming reply then carries no output
         # tokens rather than tokens without routed-experts rows.
-        drop_output = is_generate and not is_stream and state.obj.return_routed_experts
+        drop_output = (
+            is_generate
+            and not is_stream
+            and (state.obj.return_routed_experts or state.obj.return_indexer_topk)
+        )
         if recv_obj.weight_versions is not None:
             add_weight_versions_to_meta_info(
                 meta_info,
@@ -4157,7 +4161,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         text = state.get_text()
         if drop_output:
             output_ids, text = [], ""
-            meta_info["routed_experts"] = ""
+            if state.obj.return_routed_experts:
+                meta_info["routed_experts"] = ""
+            if state.obj.return_indexer_topk:
+                meta_info["indexer_topk"] = ""
             for key in _INCREMENTAL_STREAMING_META_INFO_KEYS:
                 if key in meta_info:
                     meta_info[key] = []

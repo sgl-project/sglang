@@ -210,6 +210,7 @@ def _make_req_state(rid: str = "test_rid") -> ReqState:
     obj.stream = False
     obj.return_logprob = False
     obj.return_routed_experts = False
+    obj.return_indexer_topk = False
     obj.lora_path = None
     obj.log_metrics = False
     return ReqState(

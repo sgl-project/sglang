@@ -3732,7 +3732,7 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
-        if recv_req.return_routed_experts:
+        if recv_req.return_routed_experts or recv_req.return_indexer_topk:
             error_msg = None
             if recv_req.routed_experts_start_len < 0:
                 error_msg = (
