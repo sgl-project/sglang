@@ -13,6 +13,9 @@ from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import auto_detect_lora_target_modules, get_hidden_dim
 from sglang.srt.models.pixtral import PixtralForConditionalGeneration
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 TRL_REGEX = (
     r"^model\.layers\.\d+\."
@@ -48,7 +51,9 @@ class _DummyML4Model(nn.Module):
             layer = nn.Module()
             attn = nn.Module()
             attn.q_proj = _DummyLinear()
-            attn.kv_a_proj_with_mqa = None if i in kv_consumer_layers else _DummyLinear()
+            attn.kv_a_proj_with_mqa = (
+                None if i in kv_consumer_layers else _DummyLinear()
+            )
             attn.kv_b_proj = _DummyLinear()
             attn.o_proj = _DummyLinear()
             layer.self_attn = attn
@@ -69,15 +74,32 @@ class TestMistralLarge4LoRA(unittest.TestCase):
     def test_standalone_q_and_kv_a_normalization(self):
         ml4 = _DummyML4Model()
         targets = get_normalized_target_modules(
-            ["q_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            [
+                "q_proj",
+                "kv_a_proj_with_mqa",
+                "kv_b_proj",
+                "o_proj",
+                "gate_proj",
+                "up_proj",
+                "down_proj",
+            ],
             base_model=ml4,
         )
         self.assertEqual(
             targets,
-            {"q_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj", "gate_up_proj", "down_proj"},
+            {
+                "q_proj",
+                "kv_a_proj_with_mqa",
+                "kv_b_proj",
+                "o_proj",
+                "gate_up_proj",
+                "down_proj",
+            },
         )
         self.assertEqual(
-            get_normalized_target_modules(["q_proj", "kv_a_proj_with_mqa"], base_model=None),
+            get_normalized_target_modules(
+                ["q_proj", "kv_a_proj_with_mqa"], base_model=None
+            ),
             {"qkv_proj", "fused_qkv_a_proj_with_mqa"},
         )
 
@@ -92,7 +114,14 @@ class TestMistralLarge4LoRA(unittest.TestCase):
     def test_trl_regex_target_modules_resolution(self):
         self.assertEqual(
             get_normalized_target_modules(TRL_REGEX, base_model=_DummyML4Model()),
-            {"q_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj", "gate_up_proj", "down_proj"},
+            {
+                "q_proj",
+                "kv_a_proj_with_mqa",
+                "kv_b_proj",
+                "o_proj",
+                "gate_up_proj",
+                "down_proj",
+            },
         )
 
     def test_layer_aware_hidden_dims_rope_and_nope(self):
@@ -105,16 +134,33 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             kv_lora_rank=512,
             nope_layer_flags=[False, True],
         )
-        self.assertEqual(get_hidden_dim("q_proj", cfg, base_model=None, layer_idx=0), (6144, 8192))
-        self.assertEqual(get_hidden_dim("kv_a_proj_with_mqa", cfg, base_model=None, layer_idx=0), (6144, 576))
-        self.assertEqual(get_hidden_dim("kv_b_proj", cfg, base_model=None, layer_idx=0), (512, 12288))
-        self.assertEqual(get_hidden_dim("kv_a_proj_with_mqa", cfg, base_model=None, layer_idx=1), (6144, 512))
-        self.assertEqual(get_hidden_dim("kv_b_proj", cfg, base_model=None, layer_idx=1), (512, 16384))
+        self.assertEqual(
+            get_hidden_dim("q_proj", cfg, base_model=None, layer_idx=0), (6144, 8192)
+        )
+        self.assertEqual(
+            get_hidden_dim("kv_a_proj_with_mqa", cfg, base_model=None, layer_idx=0),
+            (6144, 576),
+        )
+        self.assertEqual(
+            get_hidden_dim("kv_b_proj", cfg, base_model=None, layer_idx=0), (512, 12288)
+        )
+        self.assertEqual(
+            get_hidden_dim("kv_a_proj_with_mqa", cfg, base_model=None, layer_idx=1),
+            (6144, 512),
+        )
+        self.assertEqual(
+            get_hidden_dim("kv_b_proj", cfg, base_model=None, layer_idx=1), (512, 16384)
+        )
 
     def test_kv_sharing_consumer_layers_skipped_in_dense_layer_ids(self):
         ml4 = _DummyML4Model(num_layers=4, kv_consumer_layers=(3,))
-        self.assertEqual(LoRAMemoryPool._get_dense_module_layer_ids(ml4, "kv_a_proj_with_mqa"), {0, 1, 2})
-        self.assertEqual(LoRAMemoryPool._get_dense_module_layer_ids(ml4, "kv_b_proj"), {0, 1, 2, 3})
+        self.assertEqual(
+            LoRAMemoryPool._get_dense_module_layer_ids(ml4, "kv_a_proj_with_mqa"),
+            {0, 1, 2},
+        )
+        self.assertEqual(
+            LoRAMemoryPool._get_dense_module_layer_ids(ml4, "kv_b_proj"), {0, 1, 2, 3}
+        )
 
     def test_normalize_qkv_proj_preserves_standalone_q_proj(self):
         adapter = LoRAAdapter.__new__(LoRAAdapter)
@@ -128,14 +174,30 @@ class TestMistralLarge4LoRA(unittest.TestCase):
         mgr = LoRAManager.__new__(LoRAManager)
         mgr.loras = {
             "a": SimpleNamespace(
-                layers=[SimpleNamespace(weights={"language_model.model.layers.1.mlp.shared_experts.gate_up_proj.lora_A.weight": torch.randn(32, 6144)})]
+                layers=[
+                    SimpleNamespace(
+                        weights={
+                            "language_model.model.layers.1.mlp.shared_experts.gate_up_proj.lora_A.weight": torch.randn(
+                                32, 6144
+                            )
+                        }
+                    )
+                ]
             )
         }
         self.assertFalse(mgr._detect_routed_moe_loras())
 
         mgr.loras = {
             "b": SimpleNamespace(
-                layers=[SimpleNamespace(weights={"language_model.model.layers.1.mlp.experts.0.gate_up_proj.lora_A.weight": torch.randn(32, 6144)})]
+                layers=[
+                    SimpleNamespace(
+                        weights={
+                            "language_model.model.layers.1.mlp.experts.0.gate_up_proj.lora_A.weight": torch.randn(
+                                32, 6144
+                            )
+                        }
+                    )
+                ]
             )
         }
         self.assertTrue(mgr._detect_routed_moe_loras())
@@ -145,20 +207,39 @@ class TestMistralLarge4LoRA(unittest.TestCase):
         mgr.configs = {"dyn": SimpleNamespace()}
         mgr.base_hf_config = mgr.load_config = mgr.lora_backend = mgr.base_model = None
         ref = SimpleNamespace(lora_id="dyn", lora_name="dyn_routed")
-        with patch("sglang.srt.lora.lora_manager.LoRAAdapter", return_value=SimpleNamespace(initialize_weights_from_tensors=lambda t: None, layers=mgr.loras["b"].layers, embedding_layers={})):
+        with patch(
+            "sglang.srt.lora.lora_manager.LoRAAdapter",
+            return_value=SimpleNamespace(
+                initialize_weights_from_tensors=lambda t: None,
+                layers=mgr.loras["b"].layers,
+                embedding_layers={},
+            ),
+        ):
             with self.assertRaisesRegex(ValueError, "routed MoE experts"):
                 mgr.load_lora_weights_from_tensors(ref, {})
         self.assertNotIn("dyn", mgr.configs)
 
     def test_lora_hook_regex_targets_routed_experts(self):
+        """Runner selection sees a regex that targets any routed expert of any layer,
+        not only layer 1 expert 0, the same names the LoRA resolver matches."""
         cfg = SimpleNamespace(lora_target_modules=None, lora_paths=["a=/tmp/a"])
-        with patch("sglang.srt.arg_groups.lora_hook.load_adapter_config", return_value={"target_modules": TRL_REGEX}):
-            self.assertFalse(_targets_routed_experts(cfg))
-        with patch(
-            "sglang.srt.arg_groups.lora_hook.load_adapter_config",
-            return_value={"target_modules": r"^model\.layers\.\d+\.mlp\.experts\.\d+\.gate_proj$"},
+        text_config = SimpleNamespace(num_hidden_layers=88, n_routed_experts=128)
+        model_config = SimpleNamespace(
+            hf_text_config=text_config, hf_config=text_config
+        )
+        for target, want in (
+            (TRL_REGEX, False),
+            (r"^model\.layers\.\d+\.mlp\.experts\.\d+\.gate_proj$", True),
+            (r"^model\.layers\.30\.mlp\.experts\.7\.(gate|up|down)_proj$", True),
+            (r"^model\.layers\.30\.mlp\.experts\.200\.down_proj$", False),
         ):
-            self.assertTrue(_targets_routed_experts(cfg))
+            with patch(
+                "sglang.srt.arg_groups.lora_hook.load_adapter_config",
+                return_value={"target_modules": target},
+            ):
+                self.assertEqual(
+                    _targets_routed_experts(cfg, model_config), want, target
+                )
 
 
 if __name__ == "__main__":

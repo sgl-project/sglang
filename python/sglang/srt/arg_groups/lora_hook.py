@@ -202,14 +202,32 @@ def _adapter_paths(lora_paths: Any) -> list[str]:
     return [path for path in paths if path]
 
 
-_ROUTED_EXPERT_PROBES = (
-    "model.layers.1.mlp.experts.0.gate_proj",
-    "model.layers.1.mlp.experts.gate_up_proj",
-    "language_model.model.layers.1.mlp.experts.0.gate_proj",
-)
+def _routed_expert_module_names(model_config: Any) -> list[str]:
+    """Every routed-expert projection name a PEFT regex can select, as the LoRA
+    resolver sees them (``resolve_regex_target_modules``)."""
+    num_layers = model_config.hf_text_config.num_hidden_layers
+    num_experts = _routed_expert_count(model_config)
+    names = []
+    for layer in range(num_layers):
+        base = f"model.layers.{layer}.mlp.experts"
+        names.append(f"{base}.gate_up_proj")
+        names.extend(
+            f"{base}.{expert}.{proj}"
+            for expert in range(num_experts)
+            for proj in ("gate_proj", "up_proj", "down_proj")
+        )
+    return names
 
 
-def _targets_routed_experts(cfg: Any) -> bool:
+def _regex_targets_routed_experts(pattern: str, model_config: Any) -> bool:
+    regex = re.compile(pattern)
+    return any(
+        regex.search(name) or regex.search(f"language_model.{name}")
+        for name in _routed_expert_module_names(model_config)
+    )
+
+
+def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
     if cfg.lora_target_modules:
         names = get_normalized_target_modules(cfg.lora_target_modules)
     else:
@@ -217,7 +235,7 @@ def _targets_routed_experts(cfg: Any) -> bool:
         for path in _adapter_paths(cfg.lora_paths):
             target = load_adapter_config(path).get("target_modules") or []
             if isinstance(target, str) and target not in ("all", "all-linear"):
-                if any(re.search(target, p) for p in _ROUTED_EXPERT_PROBES):
+                if _regex_targets_routed_experts(target, model_config):
                     return True
                 continue
             names |= get_normalized_target_modules(target)
@@ -226,6 +244,21 @@ def _targets_routed_experts(cfg: Any) -> bool:
 
 # Text model types treated as dense regardless of expert-count fields.
 _DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
+
+
+def _routed_expert_count(model_config: Any) -> int:
+    text_config = model_config.hf_text_config
+    for config in (text_config, model_config.hf_config):
+        for field in (
+            "num_experts",
+            "num_local_experts",
+            "n_routed_experts",
+            "moe_num_experts",
+        ):
+            value = getattr(config, field, None)
+            if isinstance(value, int) and value > 0:
+                return value
+    return 0
 
 
 def _has_routed_experts(model_config: Any) -> bool:
@@ -238,17 +271,7 @@ def _has_routed_experts(model_config: Any) -> bool:
         return "moe" in text_config.layers_block_type
     if text_model_type in ("gemma4", "gemma4_text"):
         return bool(getattr(text_config, "enable_moe_block", False))
-    for config in (text_config, model_config.hf_config):
-        for field in (
-            "num_experts",
-            "num_local_experts",
-            "n_routed_experts",
-            "moe_num_experts",
-        ):
-            value = getattr(config, field, None)
-            if isinstance(value, int) and value > 0:
-                return True
-    return False
+    return _routed_expert_count(model_config) > 0
 
 
 @register_post_process
@@ -261,7 +284,9 @@ def resolve_lora_moe_runner_backend(view: Any) -> dict:
     ):
         return {}
     model_config = model_config_of(view)
-    if not _has_routed_experts(model_config) or not _targets_routed_experts(view):
+    if not _has_routed_experts(model_config) or not _targets_routed_experts(
+        view, model_config
+    ):
         return {}
     family = family_of_config(model_config)
     if family is None:
