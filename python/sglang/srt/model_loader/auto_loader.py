@@ -15,9 +15,8 @@
 
 This module provides:
 - StackedParamsDispatch: reusable stacked-parameter routing (qkv_proj, gate_up_proj).
-- ExpertParamsDispatch: MoE expert_id + w1/w2/w3 shard routing.
 - filter_pp_weights: generator that drops out-of-range PP layers.
-- RemapRegistry: architecture-specific name remap registration.
+- register_weight_remap / get_weight_remap: architecture-specific name remap registration.
 - WeightsMapper and AutoWeightsLoader: weight name remapping and module-tree loading.
 
 Load / post-load split (PR1 protocol, see #31051):

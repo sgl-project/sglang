@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
+from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.exit_ledger import record_exit
@@ -11,8 +12,10 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     backup_kv_cache,
     discard_kv_cache_backup,
+    evict_from_tree_cache,
     release_kv_cache,
 )
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_disagg
 
 logger = logging.getLogger(__name__)
@@ -116,8 +119,20 @@ class RequestRetirer:
             self.hisparse_coordinator.release_request(req)
         self._release_request_memory(req, checkpoint=checkpoint)
 
-    def retract(self, req: Req, *, offload_kv: bool) -> bool:
-        """Release a retracted request's memory uncheckpointed; return whether it can resume."""
+    def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
+        """Free a retracted request's memory without a checkpoint and reset it
+        for re-admission; return whether it can resume. Also evicts tree cache
+        for `evict_for_req_count` requests' next decode steps."""
+        if req.beam_group is not None:
+            # Before the leader's release: the member rows are found through its
+            # lockstep allocated length.
+            free_member_rows(
+                req.beam_group,
+                kv_storage_of(
+                    self.tree_cache.req_to_token_pool,
+                    self.tree_cache.token_to_kv_pool_allocator,
+                ),
+            )
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 
@@ -137,6 +152,11 @@ class RequestRetirer:
             resumable = req.resumable_by_rebootstrap
         # TODO (csy): for preempted requests, we may want to insert into the tree
         self._release_request_memory(req, checkpoint=False)
+        # NOTE(lsyin): we should use the newly evictable memory instantly.
+        num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
+        evict_from_tree_cache(self.tree_cache, num_tokens)
+
+        req.reset_for_retract()
         return resumable
 
     def _release_request_memory(self, req: Req, *, checkpoint: bool) -> None:
@@ -212,6 +232,28 @@ class RequestRetirer:
                 req.session.turns.pop(req.rid, None)
         if self.uocr_runtime is not None:
             self.uocr_runtime.on_req_dropped(req)
+
+
+def stream_then_release(
+    stream: Callable[[], None],
+    reqs: Sequence[Req],
+    release_ops: List[Callable[[], None]],
+) -> None:
+    """Send reqs, then run release_ops with each req's pre-send finished_len."""
+    lens_before = [req.finished_len for req in reqs]
+    stream()
+    lens_sent = [req.finished_len for req in reqs]
+    for req, finished_len in zip(reqs, lens_before):
+        req.finished_len = finished_len
+    run_release_ops(release_ops)
+    for req, finished_len in zip(reqs, lens_sent):
+        req.finished_len = finished_len
+
+
+def run_release_ops(release_ops: List[Callable[[], None]]) -> None:
+    for op in release_ops:
+        op()
+    release_ops.clear()
 
 
 def _leave_owner_list(req: Req) -> None:
