@@ -2,7 +2,7 @@
 
 import os
 import unittest
-from concurrent.futures import wait
+from concurrent.futures import Future, wait
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -302,7 +302,11 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
             reduce=Mock(),
         ):
             snapshot = accumulator.take_rebalance_snapshot(
-                spec, lambda _: True, lambda _, ready, error: (ready, error), migration
+                spec,
+                lambda _: True,
+                lambda _, ready, error: (ready, error),
+                migration,
+                enough_samples=True,
             )
             manager.dist.all_reduce.assert_called_once_with(counts, group=migration)
             manager.dist.reduce.assert_called_once_with(
@@ -311,6 +315,52 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
         self.assertIs(accumulator._communication_group, tp)
         self.assertTrue(torch.equal(snapshot.slot_counts, expected))
         self.assertFalse(counts.any())
+
+    def test_incomplete_snapshot_keeps_all_recorders_and_skips_device_collectives(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        for gated in (False, True):
+            for local_ready in (False, True):
+                with self.subTest(gated=gated, local_ready=local_ready):
+                    accumulator = object.__new__(manager._AsyncStatAccumulator)
+                    accumulator._enable = gated
+                    accumulator._previous_layouts = {}
+                    counts = torch.ones(2, 1, 4, dtype=torch.int32)
+                    accumulator._global_physical_count_of_buffered_step = (
+                        SimpleNamespace(get_all=lambda: counts)
+                    )
+                    accumulator.reset = Mock()
+                    vote = Mock(return_value=(False, False))
+                    spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
+                    with (
+                        patch.object(manager, "get_exec") as config,
+                        patch.multiple(
+                            manager.dist,
+                            get_rank=Mock(return_value=1),
+                            all_reduce=Mock(),
+                            reduce=Mock(),
+                        ),
+                    ):
+                        config.return_value.moe.eplb_min_rebalancing_utilization_threshold = 0.9
+                        self.assertIsNone(
+                            accumulator.take_rebalance_snapshot(
+                                spec,
+                                lambda _: True,
+                                vote,
+                                object(),
+                                enough_samples=local_ready,
+                            )
+                        )
+                        manager.dist.reduce.assert_not_called()
+                        manager.dist.all_reduce.assert_not_called()
+                    point = coordinator.ControlPoint
+                    vote.assert_called_once_with(
+                        point.RECORDER_WINDOW if gated else point.SNAPSHOT_PREPARE,
+                        local_ready,
+                        False,
+                    )
+                    accumulator.reset.assert_not_called()
+                    self.assertTrue((counts == 1).all())
 
     def test_peer_preparation_or_copy_failure_discards_the_window(self):
         from sglang.srt.hardware_backend.npu.eplb import manager
@@ -334,7 +384,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                 ):
                     self.assertIsNone(
                         accumulator.take_rebalance_snapshot(
-                            spec, lambda _: True, vote, object()
+                            spec, lambda _: True, vote, object(), enough_samples=True
                         )
                     )
                     self.assertEqual(
@@ -404,6 +454,167 @@ class TestAsyncEplbPlanExchange(unittest.TestCase):
 
 
 class TestAsyncEplbCoordinator(unittest.TestCase):
+    def _staging(self):
+        control = Mock()
+        control.vote.return_value = (True, False)
+        runtime = Mock(world_size=2)
+        c = coordinator.AsyncEplbCoordinator(control, runtime)
+        self.addCleanup(c._executor.shutdown)
+        c.phase = coordinator.Phase.STAGING
+        c.epoch = 4
+        c._layers = (7,)
+        c._future = Future()
+        c._future.set_result(Mock())
+        return c
+
+    def test_scheduler_vote_needs_every_rank_and_is_consumed_once(self):
+        c = self._staging()
+        local = list(c.dp_vote())
+        c.observe_dp_votes([local, [*local[:3], 0, 0]])
+        self.assertFalse(c.poll())
+        c.runtime.install.assert_not_called()
+        c._control.vote.assert_not_called()
+        # A forward without an intervening gather must use the control group.
+        self.assertTrue(c.poll())
+        c._control.vote.assert_called_once_with(
+            4, coordinator.Phase.STAGING, 7, True, False
+        )
+        c.runtime.install.assert_called_once()
+
+    def test_scheduler_rechecks_after_idle_and_discards_vote_on_reset(self):
+        c = self._staging()
+        local = list(c.dp_vote())
+        c.observe_dp_votes([local, [*local[:3], 0, 0]])
+        c.observe_dp_votes([local, local])
+        self.assertTrue(c.poll())
+        c._control.vote.assert_not_called()
+        c.runtime.install.assert_called_once()
+        c = self._staging()
+        c.observe_dp_votes([local, local])
+        c.reset()
+        self.assertFalse(c.has_dp_vote)
+        c.runtime.install.assert_not_called()
+
+    def test_scheduler_rejects_partial_groups_drift_and_failed_staging(self):
+        failed = []
+        with patch.object(coordinator, "_FAILED_OWNERS", failed):
+            for remote in ([3, 2, 7, 1, 0], [4, 1, 7, 1, 0], [4, 2, 8, 1, 0], None):
+                with self.subTest(remote=remote):
+                    c = self._staging()
+                    rows = [list(c.dp_vote())]
+                    if remote is not None:
+                        rows.append(remote)
+                    with self.assertRaises(coordinator.UnsafeRebalanceFailure):
+                        c.observe_dp_votes(rows)
+                    c.runtime.install.assert_not_called()
+            c = self._staging()
+            c.observe_dp_votes([list(c.dp_vote()), [4, 2, 7, 0, 1]])
+            with self.assertRaisesRegex(
+                coordinator.UnsafeRebalanceFailure, "staging failed"
+            ):
+                c.poll()
+            c.runtime.install.assert_not_called()
+
+    def test_scheduler_plan_failure_drains_before_disabling(self):
+        c = self._staging()
+        c.phase = coordinator.Phase.PLANNING
+        c._future = Future()
+        c._future.set_exception(RuntimeError("plan failed"))
+        vote = list(c.dp_vote())
+        self.assertEqual(vote[-2:], [0, 1])
+        c.observe_dp_votes([vote, [*vote[:3], 1, 0]])
+        with self.assertRaises(coordinator.RebalanceAborted):
+            c.poll()
+        c.runtime.synchronize.assert_called_once()
+        self.assertEqual(c.phase, coordinator.Phase.DISABLED)
+
+    def test_consume_ready_vote_before_forward_without_double_advance(self):
+        from sglang.srt.hardware_backend.npu.eplb.manager import NpuAsyncEPLBManager
+
+        c = self._staging()
+        manager = NpuAsyncEPLBManager.__new__(NpuAsyncEPLBManager)
+        manager._async_coordinator = c
+        events = []
+
+        def steps():
+            events.append(c.poll())
+            yield
+            events.append("next")
+            yield
+
+        manager._main_generator = steps()
+        c.observe_dp_votes([list(c.dp_vote())] * 2)
+        manager.on_forward_pass_start(is_extend_in_batch=False)
+        c.runtime.install.assert_called_once()
+        manager.on_forward_pass_end()
+        self.assertEqual(events, [True])
+        manager.on_forward_pass_start(is_extend_in_batch=False)
+        self.assertEqual(events, [True])
+        manager.on_forward_pass_end()
+        self.assertEqual(events, [True, "next"])
+
+    def test_extend_consumes_scheduler_vote_after_forward(self):
+        from sglang.srt.hardware_backend.npu.eplb.manager import NpuAsyncEPLBManager
+
+        c = self._staging()
+        manager = NpuAsyncEPLBManager.__new__(NpuAsyncEPLBManager)
+        manager._async_coordinator = c
+        manager._main_generator = (c.poll() for _ in range(1))
+        c.observe_dp_votes([list(c.dp_vote())] * 2)
+        manager.on_forward_pass_start(is_extend_in_batch=True)
+        c.runtime.install.assert_not_called()
+        manager.on_forward_pass_end()
+        c.runtime.install.assert_called_once()
+        c._control.vote.assert_not_called()
+
+    def test_normal_dispatch_waits_for_enqueue_but_not_device_completion(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager as npu_manager
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        c = self._staging()
+        c.runtime.order_submissions = False
+        issued, release = Event(), Event()
+
+        def stage(layer, submitted):
+            submitted.set_result(None)
+            issued.set()
+            release.wait()
+
+        c.runtime.stage.side_effect = stage
+        manager = npu_manager.NpuAsyncEPLBManager.__new__(
+            npu_manager.NpuAsyncEPLBManager
+        )
+        manager._async_coordinator = c
+        try:
+            c._start_stage(7)
+            self.assertTrue(issued.wait(2))
+            with (
+                patch.object(npu_manager, "get_exec") as config,
+                patch(
+                    "sglang.srt.layers.moe.utils.get_deepep_mode",
+                    return_value=DeepEPMode.AUTO,
+                ),
+            ):
+                config.return_value.moe.moe_a2a_backend = "deepep"
+                manager.on_forward_pass_start(is_extend_in_batch=False)
+                self.assertTrue(c.submission_pending)
+                manager.on_forward_pass_start(is_extend_in_batch=True)
+                self.assertFalse(c.submission_pending)
+                self.assertFalse(c._future.done())
+                c.runtime.install.assert_not_called()
+        finally:
+            release.set()
+
+    def test_submission_failure_prevents_dispatch(self):
+        c = self._staging()
+        c.runtime.order_submissions = True
+        c.runtime.stage.side_effect = RuntimeError("failed during enqueue")
+        with self.assertRaisesRegex(
+            coordinator.UnsafeRebalanceFailure, "before dispatch"
+        ):
+            c._start_stage(7)
+        c.runtime.install.assert_not_called()
+
     def test_slow_cpu_plan_can_drain_after_deadline(self):
         working, release = Event(), Event()
         runtime = Mock()

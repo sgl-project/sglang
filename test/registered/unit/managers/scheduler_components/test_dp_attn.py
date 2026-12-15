@@ -87,6 +87,44 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
             )
         )
 
+    def test_eplb_votes_include_nonleading_tp_ranks_and_keep_departure_last(self):
+        info = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=2,
+            tp_size=2,
+            cp_size=1,
+            num_tokens=0,
+            num_tokens_for_logprob=0,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=True,
+            local_forward_mode=ForwardMode.IDLE.value,
+        )
+        original = info._get_local_tensor("cpu")
+        info.eplb_vote = (3, 2, 7, 1, 0)
+        local = info._get_local_tensor("cpu")
+        self.assertEqual(local.numel(), original.numel() + 5)
+        self.assertEqual(local[-1], original[-1])
+        self.assertEqual(info._get_fallback_tensor("cpu").shape, local.shape)
+        rows = local.repeat(4, 1)
+        rows[3, -3:-1] = torch.tensor([0, 1])
+        with (
+            dp_attn.get_parallel().override(
+                tp_group=SimpleNamespace(
+                    active_ranks_cpu=torch.ones(4, dtype=torch.int64)
+                )
+            ),
+            patch.object(
+                dp_attn,
+                "exchange_sync_rows",
+                side_effect=lambda output, local, group: output.copy_(rows.flatten()),
+            ),
+        ):
+            info.all_gather(device="cpu", group=object())
+        self.assertEqual(info.eplb_votes, [[3, 2, 7, 1, 0]] * 3 + [[3, 2, 7, 0, 1]])
+        self.assertFalse(info.any_full_gc_vote)
+
     def test_skip_all_gather_policy(self):
         with envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False):
             self.assertTrue(dp_attn.should_skip_scheduler_all_gather(num_dp_ranks=1))
@@ -784,6 +822,12 @@ def _exchange_worker(rank, world, port, out_q):
                     ),
                     drain_state=(rank + round_idx) % 8,
                     last_step_id=10 * rank + round_idx,
+                    # Alternate the original row and a pending EPLB vote.
+                    eplb_vote=(
+                        (round_idx, 2, 7, int(rank != sub - 1), 0)
+                        if round_idx % 2
+                        else ()
+                    ),
                 )
                 local = info._get_local_tensor(device="cpu")
                 reference = torch.zeros(sub * local.numel(), dtype=torch.int64)
@@ -815,6 +859,7 @@ def _exchange_worker(rank, world, port, out_q):
                         info.any_shutting_down,
                         info.tp0_info_cpu[:, 12].tolist(),
                         info.tp0_info_cpu[:, 13].tolist(),
+                        info.eplb_votes,
                     )
                 )
     finally:
@@ -860,7 +905,7 @@ class TestSyncRowExchangeGloo(CustomTestCase):
         for sub in _EXCHANGE_WORLDS:
             for round_idx in range(_EXCHANGE_ROUNDS):
                 for rank in range(sub):
-                    same, tokens, pairs, graph, stop, drain, step_ids = results[
+                    same, tokens, pairs, graph, stop, drain, step_ids, votes = results[
                         (sub, round_idx, rank)
                     ]
                     self.assertTrue(
@@ -876,6 +921,12 @@ class TestSyncRowExchangeGloo(CustomTestCase):
                     self.assertFalse(graph)
                     # One rank's ShutdownReq reaches every rank in the same step.
                     self.assertEqual(stop, round_idx == _EXCHANGE_ROUNDS - 1)
+                    expected = (
+                        [[round_idx, 2, 7, int(r != sub - 1), 0] for r in range(sub)]
+                        if round_idx % 2
+                        else None
+                    )
+                    self.assertEqual(votes, expected)
                     # Every rank's drain state, one row per DP rank.
                     self.assertEqual(drain, [(r + round_idx) % 8 for r in range(sub)])
                     # Every rank's last step id, likewise.

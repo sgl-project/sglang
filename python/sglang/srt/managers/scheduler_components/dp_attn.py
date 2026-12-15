@@ -182,6 +182,10 @@ class MLPSyncBatchInfo:
     # This rank's interpreter is due a full collection (see DPFullGCVote).
     full_gc_vote: bool = False
 
+    # Extra fields only for fixed-world async EPLB, before departure_pending.
+    eplb_vote: tuple[int, ...] = ()
+    eplb_votes: Optional[list[list[int]]] = field(default=None, init=False)
+
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
@@ -215,6 +219,7 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                *self.eplb_vote,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -240,6 +245,7 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                *([0] * len(self.eplb_vote)),
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -351,6 +357,10 @@ class MLPSyncBatchInfo:
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         # Every rank's vote, not only each DP group's leading rank's.
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
+        if self.eplb_vote:
+            # The last column is reserved for departure_pending.
+            first = info_width - 1 - len(self.eplb_vote)
+            self.eplb_votes = global_info_cpu.view(-1, info_width)[:, first:-1].tolist()
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -793,7 +803,19 @@ def prepare_mlp_sync_batch_raw(
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
+    # Only the regular TP gather covers exactly the fixed EPLB group.
+    eplb = None
+    manager = getattr(model_runner, "eplb_manager", None)
+    if (
+        manager is not None
+        and not use_world_group
+        and not skip_all_gather
+        and num_dp_ranks > 1
+        and get_exec().moe.eplb_async_rebalance
+    ):
+        eplb = manager.dp_sync
     mlp_sync_info = MLPSyncBatchInfo(
+        eplb_vote=eplb.dp_vote() if eplb is not None else (),
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
         cp_size=parallel.attn_cp_size,
@@ -827,6 +849,9 @@ def prepare_mlp_sync_batch_raw(
             use_all_reduce=use_world_group,
         )
 
+    if eplb is not None:
+        assert mlp_sync_info.eplb_votes is not None
+        eplb.observe_dp_votes(mlp_sync_info.eplb_votes)
     metadata_ready = mlp_sync_info.tp0_info_cpu is not None
     if shutdown_vote is not None and metadata_ready:
         shutdown_vote.any = mlp_sync_info.any_shutting_down

@@ -54,11 +54,14 @@ WeightWriteback = Callable[[], None]
 
 
 class Runtime(Protocol):
+    world_size: int
+    order_submissions: bool
+
     def prepare(self, placement: Any) -> tuple[int, ...]: ...
 
-    def record_source_ready(self) -> Future[None] | None: ...
+    def record_source_ready(self) -> None: ...
 
-    def stage(self, layer: int, submitted: Future[None] | None) -> WeightWriteback: ...
+    def stage(self, layer: int, submitted: Future[None]) -> WeightWriteback: ...
 
     def install(self, layer: int, writeback: WeightWriteback) -> None: ...
 
@@ -98,6 +101,11 @@ class AsyncEplbCoordinator:
         self._deadline = 0.0
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eplb")
         self._closed = False
+        # One scheduler decision, consumed only by the next forward poll.
+        self._dp_ready: tuple[bool, bool] | None = None
+        self._pending_submission: (
+            tuple[Future[None], Future[WeightWriteback]] | None
+        ) = None
 
     @property
     def active(self) -> bool:
@@ -150,9 +158,39 @@ class AsyncEplbCoordinator:
             self._error = error
         return False
 
+    @property
+    def _vote_layer(self) -> int:
+        if self.phase == Phase.STAGING:
+            return self._layers[self.layers_installed]
+        return ControlPoint.NO_LAYER
+
+    @property
+    def has_dp_vote(self) -> bool:
+        return self._dp_ready is not None
+
+    def dp_vote(self) -> tuple[int, ...]:
+        """Snapshot readiness before the scheduler launches the next forward."""
+        layer = self._vote_layer
+        ready = self.active and self._local_ready(layer)
+        return self.epoch, self.phase, layer, int(ready), int(self._error is not None)
+
+    def observe_dp_votes(self, rows: list[list[int]]) -> None:
+        """Use all TP rows, including idle DP ranks. A new gather supersedes an idle tick."""
+        expected = (self.epoch, self.phase, self._vote_layer)
+        if len(rows) != self.runtime.world_size or any(
+            (epoch, phase, layer) != expected for epoch, phase, layer, _, _ in rows
+        ):
+            self._fatal("EPLB ranks reached different DP sync boundaries", None)
+        if self.active:
+            self._dp_ready = (all(row[3] for row in rows), any(row[4] for row in rows))
+
     def _all_ranks_ready(self, layer: int) -> bool:
-        ready = self._local_ready(layer)
-        all_ready, any_error = self.vote(layer, ready, self._error is not None)
+        if self._dp_ready is None:
+            ready = self._local_ready(layer)
+            all_ready, any_error = self.vote(layer, ready, self._error is not None)
+        else:
+            all_ready, any_error = self._dp_ready
+            self._dp_ready = None
         if any_error:
             cause = self._error
             if self.phase == Phase.STAGING:
@@ -166,9 +204,7 @@ class AsyncEplbCoordinator:
         if not self.active:
             return self.phase == Phase.IDLE
         planning = self.phase == Phase.PLANNING
-        vote_layer = (
-            ControlPoint.NO_LAYER if planning else self._layers[self.layers_installed]
-        )
+        vote_layer = self._vote_layer
         if not self._all_ranks_ready(vote_layer):
             return False
 
@@ -183,6 +219,7 @@ class AsyncEplbCoordinator:
             except Exception as error:
                 self._fatal("EPLB install failed; layout integrity unknown", error)
         self._future = None
+        self._pending_submission = None
 
         if self.layers_installed == len(self._layers):
             self.phase = Phase.IDLE
@@ -196,20 +233,26 @@ class AsyncEplbCoordinator:
         self.phase = Phase.STAGING
         self._deadline = time.monotonic() + self.timeout
         try:
-            submitted = self.runtime.record_source_ready()
+            self.runtime.record_source_ready()
+            submitted = Future()
             staged = self._executor.submit(self.runtime.stage, layer, submitted)
         except Exception as error:
             # Peers may already be waiting for our transfers on this layer.
             self._fatal(f"EPLB could not launch transfers for layer {layer}", error)
         self._future = staged
-        if submitted is not None:
-            self._wait_for_submission(submitted, staged)
+        self._pending_submission = submitted, staged
+        if self.runtime.order_submissions:
+            self.wait_for_submission()
 
-    def _wait_for_submission(
-        self, submitted: Future[None], staged: Future[WeightWriteback]
-    ) -> None:
-        # Decode can continue after local P2P submission. Publication still
-        # waits for device completion and agreement across ranks.
+    @property
+    def submission_pending(self) -> bool:
+        return self._pending_submission is not None
+
+    def wait_for_submission(self) -> None:
+        """Order a conflicting dispatch after local P2P enqueue, not completion."""
+        assert self._pending_submission is not None
+        submitted, staged = self._pending_submission
+        self._pending_submission = None
         start = time.perf_counter()
         try:
             done, _ = wait(
@@ -222,7 +265,7 @@ class AsyncEplbCoordinator:
             if submitted not in done:
                 raise TimeoutError("EPLB did not submit the layer transfers")
         except Exception as error:
-            self._fatal("EPLB could not order P2P before decode", error)
+            self._fatal("EPLB could not order P2P before dispatch", error)
         finally:
             self.submission_wait_seconds += time.perf_counter() - start
 
@@ -271,6 +314,8 @@ class AsyncEplbCoordinator:
         if not drained:
             self._fatal("EPLB could not drain every rank", local_error)
         self._future = None
+        self._dp_ready = None
+        self._pending_submission = None
         self.phase = Phase.DISABLED
 
     def close(self) -> None:

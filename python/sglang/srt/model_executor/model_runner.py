@@ -2224,6 +2224,14 @@ class ModelRunner:
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+        if (
+            _is_npu
+            and self.eplb_manager is not None
+            and get_exec().moe.eplb_async_rebalance
+        ):
+            self.eplb_manager.on_forward_pass_start(
+                is_extend_in_batch=forward_batch.is_extend_in_batch
+            )
 
         # On the forward stream, outside every CUDA graph: orders a reused row's
         # reset after its previous request's last forward.

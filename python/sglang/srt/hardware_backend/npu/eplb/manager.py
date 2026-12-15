@@ -18,6 +18,7 @@ from sglang.srt.eplb.expert_distribution import (
     get_global_expert_distribution_recorder,
 )
 from sglang.srt.hardware_backend.npu.eplb.coordinator import (
+    AsyncEplbCoordinator,
     ControlPoint,
     RebalanceAborted,
     UnsafeRebalanceFailure,
@@ -74,11 +75,6 @@ class _AsyncStatAccumulator(_StatAccumulator):
     def _vote_on_utilization(
         self, rebalance_needed: Callable[[float], bool], vote: SnapshotVote
     ) -> tuple[bool, bool]:
-        if not self._enable or math.isclose(
-            get_exec().moe.eplb_min_rebalancing_utilization_threshold, 1.0
-        ):
-            return True, False
-
         # Utilization history lives on rank 0. Share its decision on Gloo.
         needed, failed = True, False
         if self._rank == 0:
@@ -117,12 +113,22 @@ class _AsyncStatAccumulator(_StatAccumulator):
         rebalance_needed: Callable[[float], bool],
         vote: SnapshotVote,
         group: dist.ProcessGroup,
+        *,
+        enough_samples: bool,
     ) -> RecordedWindow | None:
         """Return a consumed window on all ranks, or None to skip the plan."""
-        needed, admission_failed = self._vote_on_utilization(rebalance_needed, vote)
-        if admission_failed or not needed:
-            self._finish_snapshot(vote, snapshot_failed=admission_failed)
-            return None
+        if self._enable and not math.isclose(
+            get_exec().moe.eplb_min_rebalancing_utilization_threshold, 1.0
+        ):
+            # The optional utilization gate can discard a full window. It
+            # must not discard a partial one if an idle rank is still short.
+            ready, _ = vote(ControlPoint.RECORDER_WINDOW, enough_samples, False)
+            if not ready:
+                return None
+            needed, admission_failed = self._vote_on_utilization(rebalance_needed, vote)
+            if admission_failed or not needed:
+                self._finish_snapshot(vote, snapshot_failed=admission_failed)
+                return None
 
         rank = dist.get_rank(group)
         window = None
@@ -130,18 +136,23 @@ class _AsyncStatAccumulator(_StatAccumulator):
         try:
             # A completed migration resets the window before the next epoch.
             assert not self._previous_layouts
-            counts = self._global_physical_count_of_buffered_step.get_all()
-            window = self._prepare_snapshot(counts, spec, rank, group)
+            if enough_samples:
+                counts = self._global_physical_count_of_buffered_step.get_all()
+                window = self._prepare_snapshot(counts, spec, rank, group)
         except Exception:
             logger.exception("Async EPLB could not prepare a recorder snapshot")
             prepare_failed = True
-        _, any_prepare_failed = vote(
-            ControlPoint.SNAPSHOT_PREPARE, not prepare_failed, prepare_failed
+        # Preparation only reads the local window. Combine readiness and
+        # allocation status before any rank mutates counts or enters HCCL.
+        ready, any_prepare_failed = vote(
+            ControlPoint.SNAPSHOT_PREPARE, window is not None, prepare_failed
         )
         if any_prepare_failed:
             self._finish_snapshot(vote, snapshot_failed=True)
             return None
 
+        if not ready:
+            return None
         assert window is not None
         # Failures inside device collectives propagate to the serving worker.
         if window.source_totals is not None:
@@ -208,10 +219,6 @@ class AsyncEplbRecorder(_ExpertDistributionRecorderReal):
             for gatherer in self._single_pass_gatherers.values()
         )
 
-    @property
-    def window_samples(self):
-        return self._accumulator.window_samples
-
     def before_layer_install(self, layer):
         self._accumulator.before_layer_install(layer)
 
@@ -224,7 +231,12 @@ class AsyncEplbRecorder(_ExpertDistributionRecorderReal):
             # Per-pass gatherers reset at the next forward. The accumulator
             # owns the recorder window and clears it after taking a snapshot.
             return self._accumulator.take_rebalance_snapshot(
-                spec, rebalance_needed, vote, group
+                spec,
+                rebalance_needed,
+                vote,
+                group,
+                enough_samples=self._accumulator.window_samples
+                >= get_exec().moe.expert_distribution_recorder_buffer_size,
             )
 
 
@@ -257,7 +269,13 @@ def make_prefill_release_policy(scheduler):
 class NpuAsyncEPLBManager(EPLBManager):
     def __init__(self, **kwargs):
         self._async_coordinator = None
+        self._advanced_before_forward = False
         super().__init__(**kwargs)
+
+    @property
+    def dp_sync(self) -> AsyncEplbCoordinator | None:
+        """The scheduler can reuse its TP gather for the pending async vote."""
+        return self._async_coordinator
 
     def init_after_model_load(self, startup_weight_load):
         model = self._get_model()
@@ -275,7 +293,38 @@ class NpuAsyncEPLBManager(EPLBManager):
                 "move, and the weight export does not include their routing table."
             )
 
+    def on_forward_pass_start(self, *, is_extend_in_batch: bool) -> None:
+        # Decode can consume an agreed vote before graph replay and free the
+        # staging buffer one step earlier. On extend, start new transfers
+        # after the forward so normal dispatch need not wait for their enqueue.
+        coordinator = self._async_coordinator
+        self._advanced_before_forward = (
+            coordinator.has_dp_vote and not is_extend_in_batch
+        )
+        if self._advanced_before_forward:
+            next(self._main_generator)
+
+        # Normal DeepEP dispatch can block the host while another rank is
+        # still issuing HCCL batches. Fence pending submissions, including
+        # those carried over from a previous low-latency decode.
+        if (
+            coordinator.submission_pending
+            and get_exec().moe.moe_a2a_backend == "deepep"
+        ):
+            from sglang.srt.layers.moe.utils import get_deepep_mode
+
+            if get_deepep_mode().resolve(is_extend_in_batch).is_normal():
+                coordinator.wait_for_submission()
+
+    def on_forward_pass_end(self) -> None:
+        # Idle ticks, snapshots and forwards without a DP gather still advance
+        # here, after the current pass has contributed its expert counts.
+        if not self._advanced_before_forward:
+            super().on_forward_pass_end()
+        self._advanced_before_forward = False
+
     def reset_generator(self):
+        self._advanced_before_forward = False
         if self._async_coordinator is not None:
             self._async_coordinator.reset()
             get_global_expert_distribution_recorder()._reset()
@@ -313,14 +362,6 @@ class NpuAsyncEPLBManager(EPLBManager):
                 "Async EPLB resources were not initialized before KV sizing"
             )
         recorder = get_global_expert_distribution_recorder()
-        enough_samples = (
-            recorder.window_samples
-            >= get_exec().moe.expert_distribution_recorder_buffer_size
-        )
-
-        ready, _ = coordinator.vote(ControlPoint.RECORDER_WINDOW, enough_samples)
-        if not ready:
-            return
         start = time.perf_counter()
         snapshot = recorder.snapshot_for_rebalance(
             coordinator.runtime.spec,

@@ -189,7 +189,7 @@ class NpuEplbRuntime:
         self._p2p_stream = self.device_module.Stream(device=self.device)
         self._owner_stream = self.device_module.current_stream()
         self._owner_ready = self.device_module.Event()
-        self._order_submissions = order_submissions
+        self.order_submissions = order_submissions
         self.use_prefill_admission = use_prefill_admission
         self._routing_plan: _RoutingPlan | None = None
         self.stage_seconds = self.install_enqueue_seconds = 0.0
@@ -312,12 +312,11 @@ class NpuEplbRuntime:
         if self.device_module.current_stream() != self._owner_stream:
             raise RuntimeError("EPLB target forwards changed their owning stream")
 
-    def record_source_ready(self) -> Future[None] | None:
+    def record_source_ready(self) -> None:
         self._check_stream()
         # Reuse the event after the previous transfers finish and their writes
         # are on the owner stream.
         self._owner_ready.record(self._owner_stream)
-        return Future() if self._order_submissions else None
 
     def stage(
         self, layer: int, submitted: Future[None] | None = None
