@@ -105,6 +105,7 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.managers.utils import modelexpress_topology_rejection
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -937,16 +938,8 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ) -> UpdateWeightsFromModelExpressReqOutput:
         # Static topology: reject before the update lock drains in-flight requests.
-        if get_parallel().dp_size > 1:
-            return UpdateWeightsFromModelExpressReqOutput(
-                success=False,
-                message="ModelExpress does not support data-parallel replicas (dp_size > 1)",
-            )
-        if is_control_broadcast_local():
-            return UpdateWeightsFromModelExpressReqOutput(
-                success=False,
-                message="ModelExpress does not support attention data parallelism with local control broadcast",
-            )
+        if error := modelexpress_topology_rejection():
+            return UpdateWeightsFromModelExpressReqOutput(success=False, message=error)
         success, message = await self._weight_update_session_call(
             self.modelexpress_communicator, obj
         )

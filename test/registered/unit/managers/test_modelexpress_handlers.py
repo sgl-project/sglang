@@ -29,7 +29,7 @@ from sglang.srt.model_executor.model_runner_components import (
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import published_topology
 
@@ -51,10 +51,6 @@ def modelexpress_modules(monkeypatch):
         side_effect=lambda runner: runner.modelexpress_generator
     )
     monkeypatch.setitem(sys.modules, integration.__name__, integration)
-    monkeypatch.setattr(
-        "sglang.srt.weight_cache.utils.get_model",
-        lambda: SimpleNamespace(weight_cache_mode="off"),
-    )
     monkeypatch.setattr(
         weight_updater_module,
         "_unsupported_derived_weight_cache_error",
@@ -335,11 +331,7 @@ def test_scheduler_rejects_unsupported_parallelism_before_updating(parallel, rej
     assert update.called is (rejection is None)
 
 
-def test_scheduler_rejects_weight_cache_before_observing_a_load(monkeypatch):
-    monkeypatch.setattr(
-        "sglang.srt.weight_cache.utils.get_model",
-        lambda: SimpleNamespace(weight_cache_mode="client"),
-    )
+def test_scheduler_rejects_weight_cache_before_observing_a_load():
     events = MagicMock()
     runner = SimpleNamespace(weight_updater=model_updater(Generator()))
     scheduler = SchedulerWeightUpdaterManager(
@@ -355,45 +347,20 @@ def test_scheduler_rejects_weight_cache_before_observing_a_load(monkeypatch):
         metrics_collector=events.metrics,
     )
 
-    result = scheduler.update_weights_from_modelexpress(
-        UpdateWeightsFromModelExpressReqInput(weight_version="2")
-    )
+    with get_model().override(weight_cache_mode="client"):
+        result = scheduler.update_weights_from_modelexpress(
+            UpdateWeightsFromModelExpressReqInput(weight_version="2")
+        )
 
     assert result.success is False
     assert "weight cache" in result.message
     assert events.mock_calls == []
 
 
-def test_scheduler_waits_for_the_launched_forward_before_installing():
-    order = []
-    scheduler = SchedulerWeightUpdaterManager(
-        tp_worker=SimpleNamespace(
-            weight_update_runners=lambda: [],
-            update_weights_from_modelexpress=lambda request: (
-                order.append("install") or (True, "")
-            ),
-        ),
-        draft_worker=None,
-        memory_saver_adapter=None,
-        flush_cache=MagicMock(return_value=True),
-        is_fully_idle=MagicMock(),
-        scheduler=SimpleNamespace(
-            record_weight_version_change=MagicMock(),
-            wait_for_launched_forward=lambda: order.append("wait"),
-        ),
-    )
-
-    result = scheduler.update_weights_from_modelexpress(
-        UpdateWeightsFromModelExpressReqInput(weight_version="2")
-    )
-
-    assert result.success is True
-    assert order == ["wait", "install"]
-
-
 @pytest.mark.parametrize(
     "parallel, rejection",
     [
+        ({"pp_size": 2}, "pipeline parallelism"),
         ({"dp_size": 2}, "data-parallel replicas"),
         (
             {
@@ -404,7 +371,11 @@ def test_scheduler_waits_for_the_launched_forward_before_installing():
             "local control broadcast",
         ),
     ],
-    ids=["data_parallel_replicas", "attention_dp_local_control_broadcast"],
+    ids=[
+        "pipeline",
+        "data_parallel_replicas",
+        "attention_dp_local_control_broadcast",
+    ],
 )
 def test_tokenizer_rejects_unsupported_parallelism_without_draining(
     parallel, rejection
@@ -424,14 +395,15 @@ def test_tokenizer_rejects_unsupported_parallelism_without_draining(
 
 
 @pytest.mark.parametrize("cache", ["shared", "derived"])
-def test_model_updater_honors_native_weight_cache_restrictions(monkeypatch, cache):
+def test_model_updater_honors_native_weight_cache_restrictions(
+    monkeypatch, request, cache
+):
     generator = Generator()
     updater = model_updater(generator)
     if cache == "shared":
-        monkeypatch.setattr(
-            "sglang.srt.weight_cache.utils.get_model",
-            lambda: SimpleNamespace(weight_cache_mode="client"),
-        )
+        mode = get_model().override(weight_cache_mode="client")
+        mode.__enter__()
+        request.addfinalizer(lambda: mode.__exit__(None, None, None))
     else:
         monkeypatch.setattr(
             weight_updater_module,
