@@ -1206,174 +1206,198 @@ def _flash_attn_fwd(
                 device,
             )
 
-        rows_per_cta = 4
-        group_tile_bias = _group_tile_bias(qhead_per_kvhead_packgqa)
-        # Decode and target verification fit each sequence in one packed-Q block.
-        # In that case the batch index is already a scheduler coordinate, so the
-        # prefix-sum/block-map preparation kernel is pure launch overhead.
-        max_m_blocks_leq_one = seqlen_q_packgqa <= group_tile_bias
-        use_pdl = is_arch_support_pdl()
-        bias_max_seqlen_q = max_seqlen_q if max_seqlen_q is not None else seqlen_q
-        bias_max_seqlen_k = max_seqlen_k if max_seqlen_k is not None else seqlen_k
+        _used_fast_shear = False
+        if (
+            not fake_mode
+            and cu_seqlens_q is not None
+            and causal
+            and seqused_q is None
+            and window_size_right is None
+            and rel_bias.dtype == torch.bfloat16
+            and rel_extent % 256 == 0
+        ):
+            from sglang.kernels.ops.attention.inkling2_shearing_bias_fast import (
+                fast_shearing_bias_varlen,
+            )
 
-        # Block-packed scheduling for the shear kernel (varlen only).
-        use_prepare_bias_kernel = (
-            cu_seqlens_q is not None and not max_m_blocks_leq_one and batch_size <= 1024
-        )
-        if use_prepare_bias_kernel:
-            prep_cache_key = (
-                group_tile_bias,
-                qhead_per_kvhead_packgqa,
-                cu_seqlens_q.data_ptr(),
+            _used_fast_shear = fast_shearing_bias_varlen(
+                rel_bias,
+                bias,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                seqused_k=seqused_k,
+                max_seqlen_k=max_seqlen_k if max_seqlen_k is not None else seqlen_k,
+                has_window_left=window_size_left is not None,
             )
-            cached_prep = (
-                rel_bias_prep_cache.get(prep_cache_key)
-                if rel_bias_prep_cache is not None
-                else None
+        if not _used_fast_shear:
+            rows_per_cta = 4
+            group_tile_bias = _group_tile_bias(qhead_per_kvhead_packgqa)
+            # Decode and target verification fit each sequence in one packed-Q block.
+            # In that case the batch index is already a scheduler coordinate, so the
+            # prefix-sum/block-map preparation kernel is pure launch overhead.
+            max_m_blocks_leq_one = seqlen_q_packgqa <= group_tile_bias
+            use_pdl = is_arch_support_pdl()
+            bias_max_seqlen_q = max_seqlen_q if max_seqlen_q is not None else seqlen_q
+            bias_max_seqlen_k = max_seqlen_k if max_seqlen_k is not None else seqlen_k
+
+            # Block-packed scheduling for the shear kernel (varlen only).
+            use_prepare_bias_kernel = (
+                cu_seqlens_q is not None and not max_m_blocks_leq_one and batch_size <= 1024
             )
-            if cached_prep is not None:
-                cu_total_m_blocks_bias, blocks_to_batch_idx = cached_prep
-            else:
-                cu_total_m_blocks_bias = torch.empty(
-                    batch_size + 1, dtype=torch.int32, device=device
+            if use_prepare_bias_kernel:
+                prep_cache_key = (
+                    group_tile_bias,
+                    qhead_per_kvhead_packgqa,
+                    cu_seqlens_q.data_ptr(),
                 )
-                total_group_blocks_max = (
-                    total_q * qhead_per_kvhead_packgqa
-                    + batch_size * (group_tile_bias - 1)
-                ) // group_tile_bias
-                blocks_to_batch_idx = torch.empty(
-                    total_group_blocks_max, dtype=torch.int32, device=device
+                cached_prep = (
+                    rel_bias_prep_cache.get(prep_cache_key)
+                    if rel_bias_prep_cache is not None
+                    else None
                 )
-                compile_key_prepare = (group_tile_bias, qhead_per_kvhead_packgqa)
-                if (
-                    compile_key_prepare
-                    not in _flash_attn_fwd.compile_cache_prepare_shear_bias
-                ):
-                    (
-                        cu_total_m_blocks_bias_tensor,
-                        cu_seqlens_q_tensor,
-                        blocks_to_batch_idx_tensor,
-                    ) = [
-                        to_cute_tensor(t, assumed_align=4, leading_dim=0)
-                        for t in (
+                if cached_prep is not None:
+                    cu_total_m_blocks_bias, blocks_to_batch_idx = cached_prep
+                else:
+                    cu_total_m_blocks_bias = torch.empty(
+                        batch_size + 1, dtype=torch.int32, device=device
+                    )
+                    total_group_blocks_max = (
+                        total_q * qhead_per_kvhead_packgqa
+                        + batch_size * (group_tile_bias - 1)
+                    ) // group_tile_bias
+                    blocks_to_batch_idx = torch.empty(
+                        total_group_blocks_max, dtype=torch.int32, device=device
+                    )
+                    compile_key_prepare = (group_tile_bias, qhead_per_kvhead_packgqa)
+                    if (
+                        compile_key_prepare
+                        not in _flash_attn_fwd.compile_cache_prepare_shear_bias
+                    ):
+                        (
+                            cu_total_m_blocks_bias_tensor,
+                            cu_seqlens_q_tensor,
+                            blocks_to_batch_idx_tensor,
+                        ) = [
+                            to_cute_tensor(t, assumed_align=4, leading_dim=0)
+                            for t in (
+                                cu_total_m_blocks_bias,
+                                cu_seqlens_q,
+                                blocks_to_batch_idx,
+                            )
+                        ]
+                        _flash_attn_fwd.compile_cache_prepare_shear_bias[
+                            compile_key_prepare
+                        ] = cute.compile(
+                            CuSeqlensToBlocksKernel(
+                                tile=group_tile_bias,
+                                seqlen_multiple=qhead_per_kvhead_packgqa,
+                                use_pdl=use_pdl,
+                            ),
+                            cu_total_m_blocks_bias_tensor,
+                            cu_seqlens_q_tensor,
+                            blocks_to_batch_idx_tensor,
+                            current_stream,
+                            options="--enable-tvm-ffi",
+                        )
+                    if not fake_mode:
+                        _flash_attn_fwd.compile_cache_prepare_shear_bias[
+                            compile_key_prepare
+                        ](
                             cu_total_m_blocks_bias,
                             cu_seqlens_q,
                             blocks_to_batch_idx,
                         )
-                    ]
-                    _flash_attn_fwd.compile_cache_prepare_shear_bias[
-                        compile_key_prepare
-                    ] = cute.compile(
-                        CuSeqlensToBlocksKernel(
-                            tile=group_tile_bias,
-                            seqlen_multiple=qhead_per_kvhead_packgqa,
-                            use_pdl=use_pdl,
-                        ),
-                        cu_total_m_blocks_bias_tensor,
-                        cu_seqlens_q_tensor,
-                        blocks_to_batch_idx_tensor,
-                        current_stream,
-                        options="--enable-tvm-ffi",
-                    )
-                if not fake_mode:
-                    _flash_attn_fwd.compile_cache_prepare_shear_bias[
-                        compile_key_prepare
-                    ](
-                        cu_total_m_blocks_bias,
-                        cu_seqlens_q,
-                        blocks_to_batch_idx,
-                    )
-                if rel_bias_prep_cache is not None:
-                    rel_bias_prep_cache[prep_cache_key] = (
-                        cu_total_m_blocks_bias,
-                        blocks_to_batch_idx,
-                    )
+                    if rel_bias_prep_cache is not None:
+                        rel_bias_prep_cache[prep_cache_key] = (
+                            cu_total_m_blocks_bias,
+                            blocks_to_batch_idx,
+                        )
 
-        shear_compile_key = (
-            rel_bias.dtype,
-            rel_extent,
-            causal,
-            window_size_left is not None,
-            window_size_right is not None,
-            cu_seqlens_q is None,
-            cu_seqlens_k is None,
-            seqused_q is None,
-            seqused_k is None,
-            pack_gqa,
-            qhead_per_kvhead,
-            rows_per_cta,
-            group_tile_bias,
-            tile_m,
-            max_m_blocks_leq_one,
-            cu_total_m_blocks_bias is not None,
-            blocks_to_batch_idx is not None,
-        )
-        if shear_compile_key not in _flash_attn_fwd.compile_cache_shear_bias:
-            (
-                cu_seqlens_q_tensor,
-                cu_seqlens_k_tensor,
-                seqused_q_tensor,
-                seqused_k_tensor,
-                cu_total_m_blocks_bias_tensor,
-                blocks_to_batch_idx_tensor,
-            ) = [
+            shear_compile_key = (
+                rel_bias.dtype,
+                rel_extent,
+                causal,
+                window_size_left is not None,
+                window_size_right is not None,
+                cu_seqlens_q is None,
+                cu_seqlens_k is None,
+                seqused_q is None,
+                seqused_k is None,
+                pack_gqa,
+                qhead_per_kvhead,
+                rows_per_cta,
+                group_tile_bias,
+                tile_m,
+                max_m_blocks_leq_one,
+                cu_total_m_blocks_bias is not None,
+                blocks_to_batch_idx is not None,
+            )
+            if shear_compile_key not in _flash_attn_fwd.compile_cache_shear_bias:
                 (
-                    to_cute_tensor(t, assumed_align=4, leading_dim=0)
-                    if t is not None
-                    else None
+                    cu_seqlens_q_tensor,
+                    cu_seqlens_k_tensor,
+                    seqused_q_tensor,
+                    seqused_k_tensor,
+                    cu_total_m_blocks_bias_tensor,
+                    blocks_to_batch_idx_tensor,
+                ) = [
+                    (
+                        to_cute_tensor(t, assumed_align=4, leading_dim=0)
+                        if t is not None
+                        else None
+                    )
+                    for t in (
+                        cu_seqlens_q,
+                        cu_seqlens_k,
+                        seqused_q,
+                        seqused_k,
+                        cu_total_m_blocks_bias,
+                        blocks_to_batch_idx,
+                    )
+                ]
+                _flash_attn_fwd.compile_cache_shear_bias[shear_compile_key] = cute.compile(
+                    ShearingBias(
+                        rel_extent,
+                        is_causal=causal,
+                        is_local=local,
+                        pack_gqa=pack_gqa,
+                        qhead_per_kvhead=qhead_per_kvhead,
+                        rows_per_cta=rows_per_cta,
+                        tile_m=group_tile_bias,
+                        attention_tile_m=tile_m,
+                        max_m_blocks_leq_one=max_m_blocks_leq_one,
+                        use_pdl=use_pdl,
+                    ),
+                    to_cute_tensor(rel_bias),
+                    to_cute_tensor(bias),
+                    bias_max_seqlen_q,
+                    bias_max_seqlen_k,
+                    cu_seqlens_q_tensor,
+                    cu_seqlens_k_tensor,
+                    seqused_q_tensor,
+                    seqused_k_tensor,
+                    cu_total_m_blocks_bias_tensor,
+                    blocks_to_batch_idx_tensor,
+                    window_size_left,
+                    window_size_right,
+                    current_stream,
+                    options="--enable-tvm-ffi",
                 )
-                for t in (
+            if not fake_mode:
+                _flash_attn_fwd.compile_cache_shear_bias[shear_compile_key](
+                    rel_bias,
+                    bias,
+                    bias_max_seqlen_q,
+                    bias_max_seqlen_k,
                     cu_seqlens_q,
                     cu_seqlens_k,
                     seqused_q,
                     seqused_k,
                     cu_total_m_blocks_bias,
                     blocks_to_batch_idx,
+                    window_size_left,
+                    window_size_right,
                 )
-            ]
-            _flash_attn_fwd.compile_cache_shear_bias[shear_compile_key] = cute.compile(
-                ShearingBias(
-                    rel_extent,
-                    is_causal=causal,
-                    is_local=local,
-                    pack_gqa=pack_gqa,
-                    qhead_per_kvhead=qhead_per_kvhead,
-                    rows_per_cta=rows_per_cta,
-                    tile_m=group_tile_bias,
-                    attention_tile_m=tile_m,
-                    max_m_blocks_leq_one=max_m_blocks_leq_one,
-                    use_pdl=use_pdl,
-                ),
-                to_cute_tensor(rel_bias),
-                to_cute_tensor(bias),
-                bias_max_seqlen_q,
-                bias_max_seqlen_k,
-                cu_seqlens_q_tensor,
-                cu_seqlens_k_tensor,
-                seqused_q_tensor,
-                seqused_k_tensor,
-                cu_total_m_blocks_bias_tensor,
-                blocks_to_batch_idx_tensor,
-                window_size_left,
-                window_size_right,
-                current_stream,
-                options="--enable-tvm-ffi",
-            )
-        if not fake_mode:
-            _flash_attn_fwd.compile_cache_shear_bias[shear_compile_key](
-                rel_bias,
-                bias,
-                bias_max_seqlen_q,
-                bias_max_seqlen_k,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                seqused_q,
-                seqused_k,
-                cu_total_m_blocks_bias,
-                blocks_to_batch_idx,
-                window_size_left,
-                window_size_right,
-            )
         if os.environ.get("BIAS_PREP_ONLY", "0") == "1":
             # Benchmark hook: time just the shear-prep kernels, skip the attention kernel.
             return out, lse
