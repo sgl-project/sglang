@@ -1,19 +1,11 @@
 #!/usr/bin/env python3
 """
-Pre-commit hook: stop tests from adding constructor bypasses.
+Pre-commit hook: a change may not add `.__new__(...)` calls to tests.
 
-`obj = Scheduler.__new__(Scheduler)` (or `object.__new__(Scheduler)`) followed
-by hand-set attributes builds a copy of a production object that skips its
-`__init__`. Every new field the constructor gains breaks these copies. Such a
-test is either deleted, or the logic it tests moves into a plain module the
-test constructs directly.
-
-The `.__new__(...)` calls in the Python files under test/registered/ and
-python/sglang/test/ that the change touches are counted before and after it;
-the change may not raise the total. Comparing totals keeps moves, renames, and
-file splits neutral. The base is the PR's base tip in CI (the merge commit's
-first parent, or the previous commit on a push), and the merge base with main
-locally.
+`Scheduler.__new__(Scheduler)` plus hand-set attributes copies a production
+object without its `__init__`, and every new constructor field breaks the copy.
+Totals over the touched files are compared, so moves and file splits stay
+neutral.
 """
 
 from __future__ import annotations
@@ -27,8 +19,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCAN_PATHS = ("test/registered/", "python/sglang/test/")
-# A fork's clone usually names the upstream repo `upstream`; CI and direct
-# clones name it `origin`.
+# Fork clones name the upstream repo `upstream`.
 MAIN_REFS = ("upstream/main", "origin/main")
 
 
@@ -42,6 +33,7 @@ def has_commit(ref: str) -> bool:
 
 def find_base(in_ci: bool) -> str | None:
     if in_ci:
+        # A PR's merge commit has the base tip as first parent; a push, the previous commit.
         result = git("rev-parse", "-q", "--verify", "HEAD^1^{commit}")
     else:
         mains = [ref for ref in MAIN_REFS if has_commit(ref)]
@@ -63,7 +55,7 @@ def dunder_new_call_lines(source: bytes, name: str) -> list[int]:
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "__new__"
-        # `super().__new__(cls)` inside a class's own `__new__` builds it properly.
+        # A class's own `__new__` calling `super().__new__(cls)` is not a bypass.
         and not (
             isinstance(node.func.value, ast.Call)
             and isinstance(node.func.value.func, ast.Name)
