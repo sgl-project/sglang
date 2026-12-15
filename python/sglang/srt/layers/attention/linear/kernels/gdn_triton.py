@@ -111,7 +111,15 @@ class TritonGDNKernel(LinearAttnKernelBase):
         # (maybe_build_flashinfer_checkpoint_plan) instead of per-chunk states.
         if self._uses_state_checkpoints_override is not None:
             return self._uses_state_checkpoints_override
-        return _gfx950_gdn_prefill_enabled() and not is_batch_invariant_mode_enabled()
+        if not _gfx950_gdn_prefill_enabled() or is_batch_invariant_mode_enabled():
+            return False
+        # Unsupported geometry must keep FLA's per-chunk plan; advertising
+        # packed checkpoints then remapping would raise on the first tracked extend.
+        head_k = getattr(self, "_opt_gdn_head_k", None)
+        head_v = getattr(self, "_opt_gdn_head_v", None)
+        if head_k is not None and head_v is not None:
+            return head_k == 128 and head_v == 128
+        return True
 
     @uses_state_checkpoints.setter
     def uses_state_checkpoints(self, value: bool) -> None:
@@ -285,6 +293,10 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 "track_chunk_idx": kwargs.get("track_chunk_idx"),
             }
         num_state_checkpoints = kwargs.get("num_state_checkpoints") or 0
+        # Remember geometry so uses_state_checkpoints stops advertising packed
+        # plans for unsupported head sizes after the first extend.
+        self._opt_gdn_head_k = int(q.shape[-1])
+        self._opt_gdn_head_v = int(v.shape[-1])
         if (
             inplace_update
             and use_qk_l2norm_in_kernel
@@ -292,6 +304,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             and kwargs.get("chunk_indices") is None
             and kwargs.get("track_state") is None
             and (num_state_checkpoints or not kwargs.get("needs_track_state"))
+            and not is_batch_invariant_mode_enabled()
             and _gfx950_gdn_prefill_supported(q, v, ssm_states)
         ):
             return _gfx950_gdn_prefill(
@@ -309,6 +322,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 or 0,
             )
         if num_state_checkpoints:
+            # Remapped packed rows are only valid for the Gluon path. Unsupported
+            # geometry should not have advertised checkpoints; fail closed.
             raise NotImplementedError(
                 "packed GDN state checkpoints need the gfx950 Gluon prefill "
                 "(128-dim heads, no mapped output or prefill-graph tables)"

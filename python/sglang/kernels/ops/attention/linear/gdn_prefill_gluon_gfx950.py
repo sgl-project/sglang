@@ -735,7 +735,14 @@ def gluon_gdn_chunk_prefill_gfx950(
         True,
         STORE_CHECKPOINTS,
     )
-    if group == num_groups - 1:
+    # Last nonempty group writes the final FP32 state so empty trailing groups
+    # do not BF16-round an already-complete state through identity transfers.
+    num_chunks = gl.cdiv(length, BT)
+    last_chunk = num_chunks - 1
+    writes_final = ((length == 0) & (group == 0)) | (
+        (length > 0) & (chunk_lo <= last_chunk) & (chunk_hi > last_chunk)
+    )
+    if writes_final:
         cdna4.buffer_store(state, final_state + plane, offsets, mask=mask)
 
 
