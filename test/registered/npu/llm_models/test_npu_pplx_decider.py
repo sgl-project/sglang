@@ -6,12 +6,15 @@ on the same questions on Ascend A3. v1.1 runs its full-attention layers
 noncausally, so its case is repeated with ASCEND_USE_FIA=1 and with
 ASCEND_USE_FA=1: both kernels are causal and must not serve those layers. v1 keeps
 causal full attention, so it is repeated with ASCEND_USE_FIA=1 to check that the
-kernel still serves causal layers.
+kernel still serves causal layers. Every case also serves two different-length
+prompts together and checks that neither answer moves, which is what keeps the
+noncausal attention inside its own request.
 """
 
 import os
 import unittest
 from abc import ABC
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
@@ -72,12 +75,31 @@ REFERENCE = {
 }
 # The largest gap SGLang showed against the reference on these questions was 0.009.
 TOLERANCE = 0.03
+# A prompt served next to another one may only move within kernel noise.
+BATCH_TOLERANCE = 0.01
+# A second, longer prompt, so the two requests in a batch differ in length.
+OTHER_STATE = (
+    "Hi, I was charged twice for my subscription last month and the refund still "
+    "has not arrived. I emailed support twice without a reply. Could someone look "
+    "at invoice 44821 and tell me when the money will be back on my card? I would "
+    "rather not cancel the account, but if this is not resolved this week I will "
+    "have to. Thanks."
+)
+
+
+def _served_probabilities(answer):
+    """The probability mass a decision answer exposes, keyed by option."""
+    if "probabilities" in answer:
+        return answer["probabilities"]
+    return {"true": answer["noul"]}
 
 
 class PPLXDeciderMixin(ABC):
     model = ""
     reference = {}
-    env = None
+    # Pin both kernel switches, so an inherited setting cannot turn the native
+    # baseline into a duplicate of a kernel case.
+    env = {**os.environ, "ASCEND_USE_FIA": "0", "ASCEND_USE_FA": "0"}
 
     @classmethod
     def setUpClass(cls):
@@ -95,31 +117,49 @@ class PPLXDeciderMixin(ABC):
         if hasattr(cls, "process") and cls.process:
             terminate_and_kill_process_tree(cls.process)
 
-    def test_decisions_match_reference(self):
+    def _ask(self, state):
         response = requests.post(
             self.base_url + "/v1/systemone",
-            json={"state": STATE, "model": self.model, "questions": QUESTIONS},
+            json={"state": state, "model": self.model, "questions": QUESTIONS},
             timeout=300,
         )
         self.assertEqual(response.status_code, 200, response.text)
-        answers = response.json()["answers"]
+        return response.json()["answers"]
+
+    def test_decisions_match_reference(self):
+        answers = self._ask(STATE)
 
         self.assertGreater(answers["urgency"]["noul"], 0.9)
         self.assertEqual(answers["routing"]["choice"], "technical_support")
 
-        served = {
-            "urgency": {"true": answers["urgency"]["noul"]},
-            "routing": answers["routing"]["probabilities"],
-            "frustration": answers["frustration"]["probabilities"],
-        }
         for question_id, expected in self.reference.items():
+            served = _served_probabilities(answers[question_id])
             for option, probability in expected.items():
                 self.assertAlmostEqual(
-                    served[question_id][option],
+                    served[option],
                     probability,
                     delta=TOLERANCE,
                     msg=f"{question_id}.{option} differs from the reference",
                 )
+
+    def test_batched_prompts_match_standalone(self):
+        """Two different-length prompts served together must not change each other."""
+        states = [STATE, OTHER_STATE]
+        with ThreadPoolExecutor(max_workers=len(states)) as pool:
+            batched = list(pool.map(self._ask, states))
+
+        for state, answers in zip(states, batched):
+            standalone = self._ask(state)
+            for question_id in QUESTIONS:
+                served = _served_probabilities(answers[question_id])
+                alone = _served_probabilities(standalone[question_id])
+                for option, probability in served.items():
+                    self.assertAlmostEqual(
+                        probability,
+                        alone[option],
+                        delta=BATCH_TOLERANCE,
+                        msg=f"{question_id}.{option} moved when served with another prompt",
+                    )
 
 
 class TestPPLXDeciderV1(PPLXDeciderMixin, CustomTestCase):
@@ -139,7 +179,7 @@ class TestPPLXDeciderV1FIA(PPLXDeciderMixin, CustomTestCase):
 
     model = PPLX_DECIDER_V1_27B_WEIGHTS_PATH
     reference = REFERENCE["v1"]
-    env = {**os.environ, "ASCEND_USE_FIA": "1"}
+    env = {**os.environ, "ASCEND_USE_FIA": "1", "ASCEND_USE_FA": "0"}
 
 
 class TestPPLXDeciderV11(PPLXDeciderMixin, CustomTestCase):
@@ -158,7 +198,7 @@ class TestPPLXDeciderV11FIA(PPLXDeciderMixin, CustomTestCase):
 
     model = PPLX_DECIDER_V1_1_27B_WEIGHTS_PATH
     reference = REFERENCE["v1.1"]
-    env = {**os.environ, "ASCEND_USE_FIA": "1"}
+    env = {**os.environ, "ASCEND_USE_FIA": "1", "ASCEND_USE_FA": "0"}
 
 
 class TestPPLXDeciderV11FA(PPLXDeciderMixin, CustomTestCase):
@@ -171,7 +211,7 @@ class TestPPLXDeciderV11FA(PPLXDeciderMixin, CustomTestCase):
 
     model = PPLX_DECIDER_V1_1_27B_WEIGHTS_PATH
     reference = REFERENCE["v1.1"]
-    env = {**os.environ, "ASCEND_USE_FA": "1"}
+    env = {**os.environ, "ASCEND_USE_FIA": "0", "ASCEND_USE_FA": "1"}
 
 
 if __name__ == "__main__":

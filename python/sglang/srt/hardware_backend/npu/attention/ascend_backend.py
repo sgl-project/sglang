@@ -2683,6 +2683,12 @@ class AscendAttnBackend(AttentionBackend):
                 and forward_batch.attn_cp_metadata is not None
                 and self.attn_cp_size > 1
             )
+            # Refuse before the CP branch below writes K/V into the pool.
+            if is_cp_mode and is_noncausal:
+                raise NotImplementedError(
+                    "Prefill CP attention on Ascend is causal only; "
+                    "ENCODER_ONLY layers are not supported."
+                )
 
             # In cross attention layer, when there is no vision input,the values of k and v is None
             if save_kv_cache and k is not None and v is not None:
@@ -2925,11 +2931,6 @@ class AscendAttnBackend(AttentionBackend):
                 return attn_out
 
             if is_cp_mode:
-                if is_noncausal:
-                    raise NotImplementedError(
-                        "Prefill CP attention on Ascend is causal only; "
-                        "ENCODER_ONLY layers are not supported."
-                    )
                 if self.use_fia:
                     attn_output = self.do_cp_attn_fia(
                         q, k_cache, v_cache, layer, forward_batch
