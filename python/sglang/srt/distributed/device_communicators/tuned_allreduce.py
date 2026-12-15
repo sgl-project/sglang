@@ -54,9 +54,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Method prefix for a kernel the tune table chose. The rest is the full class
-# name. ``_all_reduce_out_place`` does not dispatch on that name: it calls
-# ``TunedAllReduce.apply_tuned``, which reads the table again.
+# Method prefix for a kernel the tune table chose. The rest is the champion as
+# the table spells it. ``_all_reduce_out_place`` does not dispatch on that name:
+# it calls ``TunedAllReduce.apply_tuned``, which reads the table again.
 _TUNED_METHOD_PREFIX = "tuned:"
 
 _QR_QUANT_ENVS = (
@@ -223,12 +223,15 @@ def _fly_algorithm(table: AllreduceTuneTable) -> str:
 
 
 class _TableSpec:
-    """One class named by the tune table."""
+    """One champion named by the tune table: the class, and the regime it was timed at when it has one."""
 
-    # Split ``module.Class`` into the module and the class name.
-    def __init__(self, class_name: str) -> None:
+    # ``module.Class``, or ``module.Class@REGIME`` for a class the tuner ran at two regimes.
+    def __init__(self, champion: str) -> None:
+        class_name, _, regime = champion.partition("@")
         module, _, name = class_name.rpartition(".")
+        self.champion: str = champion
         self.class_name: str = class_name
+        self.regime: Optional[str] = regime or None
         self.module: str = module
         self.name: str = name
 
@@ -552,21 +555,23 @@ def _construct_comm(
     table: AllreduceTuneTable,
     method: str,
     quant: bool,
-    qualname: str,
+    spec: _TableSpec,
 ) -> Optional[Comm]:
     previous: Optional[Dict[str, Optional[str]]] = None
     previous_cast: Optional[str] = None
     try:
         if method == "quick_all_reduce":
-            # The table does not carry the codec: QuickReduce reads the same
-            # environment variables the server was started with.
+            # The class name carries no codec: the row's regime says which one it won at, and a row without one
+            # was measured at the sweep's qr_quant. With neither, QuickReduce reads the environment the server
+            # was started with.
+            codec = spec.regime or table.qr_quant
             previous_cast = os.environ.get(_QR_CAST_ENV)
             if table.qr_cast_bf16_to_fp16 is not None:
                 os.environ[_QR_CAST_ENV] = "1" if table.qr_cast_bf16_to_fp16 else "0"
-            if table.qr_quant:
+            if codec:
                 previous = {name: os.environ.get(name) for name in _QR_QUANT_ENVS}
                 for name in _QR_QUANT_ENVS:
-                    os.environ[name] = table.qr_quant
+                    os.environ[name] = codec
         comm: Comm = cls(**_constructor_kwargs(cls, group, _fly_algorithm(table)))
         # Compile a FlyDSL communicator before the first call or a capture.
         if method == "allreduce" or quant:
@@ -583,7 +588,7 @@ def _construct_comm(
                 torch.cuda.synchronize(group.device)
         return comm
     except Exception as e:
-        logger.warning("Setup %s for the tune table failed with %s.", qualname, e)
+        logger.warning("Setup %s for the tune table failed with %s.", spec.champion, e)
         return None
     finally:
         _restore_quick_env(previous, previous_cast, table.qr_cast_bf16_to_fp16)
@@ -633,17 +638,22 @@ class TunedAllReduce:
     """One tune table and the communicators it opened.
 
     ``GroupCoordinator`` holds two of these, eager and graph capture, and
-    either is None when that table was not given. A class name present in
+    either is None when that table was not given. A champion present in
     both tables shares one communicator (``opened``), so graph capture
     registers that object once. ``custom_all_reduce`` then hands the kernel
     the captured input instead of copying it into a staging buffer.
-    QuickAllReduce is one exception: its class name does not include the
-    codec, so a second table measured at another ``qr_quant`` opens its own
-    instance. ``QuickAllReduceInt4`` and ``FlyQuickAllReduce`` are the other:
-    a second table measured with another ``fly_algorithm`` opens its own.
+    QuickAllReduce is one exception: a champion without an ``@`` regime does
+    not say which codec it won at, so a second table measured at another
+    ``qr_quant`` opens its own instance. ``QuickAllReduceInt4`` and
+    ``FlyQuickAllReduce`` are the other: a second table measured with another
+    ``fly_algorithm`` opens its own.
+
+    A class the tuner ran at two regimes is two champions, ``Class@INT4`` and
+    ``Class@FP``, and each opens its own communicator with its own codec, so
+    one table can take one regime at the sizes it won and the other elsewhere.
     """
 
-    # Open one communicator for each class the table names.
+    # Open one communicator for each champion the table names.
     def __init__(
         self,
         group: _TuneGroup,
@@ -654,33 +664,36 @@ class TunedAllReduce:
         self.group: _TuneGroup = group
         self.table: AllreduceTuneTable = table
         self.specs: List[_TableSpec] = [
-            _TableSpec(class_name) for class_name in table.class_names()
+            _TableSpec(champion) for champion in table.champions()
         ]
         self.comms: Dict[str, Comm] = {}
         self._fallback_logged: bool = False
         for spec in self.specs:
-            class_name = spec.class_name
+            champion = spec.champion
             # HIP QuickReduce's class name omits the codec. FlyDSL's class
             # name omits the schedule. Everything else is one object per class.
             key: ShareKey
-            if class_name.endswith(".QuickAllReduce"):
-                key = ShareKey("qr", table.qr_quant, table.qr_cast_bf16_to_fp16)
-            elif ".flydsl." in class_name:
+            if spec.class_name.endswith(".QuickAllReduce"):
+                key = ShareKey(
+                    "qr", spec.regime or table.qr_quant, table.qr_cast_bf16_to_fp16
+                )
+            elif ".flydsl." in spec.class_name:
                 key = ShareKey("fly", algorithm=_fly_algorithm(table))
             else:
                 key = ShareKey("one")
-            reuse = class_name in opened and opened_qr.get(class_name) == key
+            reuse = champion in opened and opened_qr.get(champion) == key
             if not reuse:
-                opened[class_name] = self._open_class(spec)
-                opened_qr[class_name] = key
+                opened[champion] = self._open_class(spec)
+                opened_qr[champion] = key
 
-            shared = opened[class_name]
+            shared = opened[champion]
             if shared is not None:
-                self.comms[class_name] = shared
+                self.comms[champion] = shared
 
     # Import, reuse, or construct the class this row timed. None when it cannot open.
     def _open_class(self, spec: _TableSpec) -> Optional[Comm]:
-        qualname = spec.class_name
+        # The champion in every message, so a regime that could not open is told apart from its sibling.
+        qualname = spec.champion
         if not spec.module or not spec.name:
             logger.warning("[AR] Tune table names %s, which is not a class.", qualname)
             return None
@@ -709,7 +722,7 @@ class TunedAllReduce:
             comm = existing
             reused = True
         else:
-            built = _construct_comm(cls, self.group, self.table, method, quant, qualname)
+            built = _construct_comm(cls, self.group, self.table, method, quant, spec)
             if built is None:
                 return None
             comm = built
@@ -725,7 +738,7 @@ class TunedAllReduce:
         # The class selects the collective. ``method`` only records which
         # one the row timed, so a class whose rows disagree was not opened.
         captures = callable(getattr(comm, "capture", None))
-        bound = _bound_call(cls, qualname, captures)
+        bound = _bound_call(cls, spec.class_name, captures)
         if bound is None:
             if not reused:
                 _close_comm(comm)
@@ -752,8 +765,8 @@ class TunedAllReduce:
     # Communicator and spec for this tensor, or None when it cannot run.
     def _choose(self, input_: torch.Tensor) -> Optional[Tuple[Comm, _BoundCall]]:
         nbytes = input_.numel() * input_.element_size()
-        class_name = self.table.class_for(nbytes, str(input_.dtype))
-        comm = self.comms.get(class_name)
+        champion = self.table.champion_for(nbytes, str(input_.dtype))
+        comm = self.comms.get(champion)
         if comm is not None:
             spec = _tuned_spec(comm)
             if spec is not None and spec.fits(self.group, comm, input_):
@@ -763,21 +776,21 @@ class TunedAllReduce:
                 "[AR] Tune table %s chose %s for %d bytes, which this group "
                 "cannot run. Using the built-in all-reduce order for that size.",
                 self.table.source,
-                class_name,
+                champion,
                 nbytes,
             )
             self._fallback_logged = True
         return None
 
-    # ``"tuned:<class name>"`` when this table can run the tensor.
+    # ``"tuned:<champion>"`` when this table can run the tensor.
     def select_method(self, input_: torch.Tensor) -> Optional[str]:
         chosen = self._choose(input_)
         if chosen is None:
             return None
         comm, _spec = chosen
-        for class_name, stored in self.comms.items():
+        for champion, stored in self.comms.items():
             if stored is comm:
-                return _TUNED_METHOD_PREFIX + class_name
+                return _TUNED_METHOD_PREFIX + champion
         return None
 
     def apply_tuned(self, input_: torch.Tensor) -> Optional[torch.Tensor]:

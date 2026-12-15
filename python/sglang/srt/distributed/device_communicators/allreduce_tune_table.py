@@ -1,13 +1,17 @@
 """Load an all-reduce tune table and pick a communicator class for a message size.
 
-``python -m sglang.auto_tune.summarize_allreduce`` writes ``champions_<mode>.csv``
-for each mode it found raw results for. The columns are ``size`` (message size in
-bytes), ``champion``, ``timing_champion``, ``runner_up`` and ``timing_runner_up``.
-The server reads ``size`` and ``champion``. ``champion`` is the full class name the
-tuner timed, for example
-``sglang.srt.distributed.device_communicators.pynccl.PyNcclCommunicator``. The
-server opens one communicator per class and calls the collective that class
-defines; ``tuned_allreduce`` finds that collective from the class itself.
+``python -m sglang.auto_tune.summary_round`` writes ``champions_<mode>.csv`` for
+each mode it found raw results for. The columns are ``size`` (message size in
+bytes), ``champion``, ``timing_champion``, ``runner_up``, ``timing_runner_up``,
+``third``, ``timing_third`` and ``gain_pct``. The server reads ``size`` and
+``champion``, and ignores the rest.
+
+``champion`` is the full class name the tuner timed, for example
+``sglang.srt.distributed.device_communicators.pynccl.PyNcclCommunicator``, and
+``<class name>@<regime>`` for a class the tuner ran at two regimes, such as
+``...quick_all_reduce.QuickAllReduce@FP``. ``tuned_allreduce`` splits that name:
+it opens one communicator per class and regime the table names, so one table may
+hold both codecs of QuickReduce, and finds the collective from the class itself.
 
 A file named ``champions_eager.csv`` goes in ``SGLANG_TUNED_EAGER_CONFIG``; a file
 named ``champions_graph.csv`` goes in ``SGLANG_TUNED_GRAPH_CONFIG``. The mode is
@@ -23,13 +27,14 @@ The tuner also writes the setup it measured in, as constant columns after
 ``gain_pct``: ``tp_size``, ``gfx``, ``partition``, ``aiter_pin``, ``qr_quant``,
 ``qr_cast_bf16_to_fp16`` and ``fly_algorithm``. When they are there, a table for
 another ``tp_size`` or another ``gfx`` arch is refused, and ``qr_quant``,
-``qr_cast_bf16_to_fp16`` and ``fly_algorithm`` are kept beside the class name:
-``QuickAllReduce`` reads its codec from the environment at construction, and
-the class name does not carry the codec, nor the FlyDSL schedule (``mesh`` or
-``ring``) that ``QuickAllReduceInt4`` and ``FlyQuickAllReduce`` take. A CSV
-without them is still read: QuickReduce then uses the codec the server's
-environment sets, and FlyDSL opens as ``mesh``. ``partition`` and ``aiter_pin``
-are logged, not checked.
+``qr_cast_bf16_to_fp16`` and ``fly_algorithm`` are kept beside the champions:
+``QuickAllReduce`` reads its codec from the environment at construction, and a
+champion without an ``@`` regime does not carry the codec, nor does any name
+carry the FlyDSL schedule (``mesh`` or ``ring``) that ``QuickAllReduceInt4`` and
+``FlyQuickAllReduce`` take. A CSV without them is still read: QuickReduce then
+uses the codec of its own regime, or the one the server's environment sets, and
+FlyDSL opens as ``mesh``. ``partition`` and ``aiter_pin`` are logged, not
+checked.
 """
 
 from __future__ import annotations
@@ -53,7 +58,7 @@ TUNE_TABLE_GROUPS = frozenset({"tp", "attention_tp", "moe_tp", "shared_experts_t
 @dataclass(frozen=True)
 class TuneRow:
     size_bytes: int
-    class_name: str
+    champion: str
     dtype: str
 
 
@@ -79,11 +84,11 @@ class AllreduceTuneTable:
         self.fly_algorithm: str = fly_algorithm
         self._cache: Dict[Tuple[int, str], str] = {}
 
-    def class_names(self) -> Tuple[str, ...]:
-        """Full class names named by at least one row, smallest size first."""
-        return tuple(dict.fromkeys(row.class_name for row in self.rows))
+    def champions(self) -> Tuple[str, ...]:
+        """Champions named by at least one row, smallest size first, as the CSV spells them."""
+        return tuple(dict.fromkeys(row.champion for row in self.rows))
 
-    def class_for(self, nbytes: int, dtype: str) -> str:
+    def champion_for(self, nbytes: int, dtype: str) -> str:
         key = (nbytes, dtype)
         cached = self._cache.get(key)
         if cached is not None:
@@ -96,8 +101,8 @@ class AllreduceTuneTable:
                 chosen = row
             else:
                 break
-        self._cache[key] = chosen.class_name
-        return chosen.class_name
+        self._cache[key] = chosen.champion
+        return chosen.champion
 
 
 _REQUIRED_COLUMNS = ("size", "champion")
@@ -172,7 +177,7 @@ def load_allreduce_tune_table(
                     rows.append(
                         TuneRow(
                             size_bytes=int(entry["size"]),
-                            class_name=champion,
+                            champion=champion,
                             dtype="",
                         )
                     )
@@ -253,7 +258,7 @@ def load_allreduce_tune_table(
         expected_mode,
         path,
         ", ".join(f"{key}={value}" for key, value in setup.items()) or "not recorded",
-        ", ".join(f"{row.size_bytes}B->{row.class_name}" for row in table.rows),
+        ", ".join(f"{row.size_bytes}B->{row.champion}" for row in table.rows),
     )
     _LOAD_CACHE[key] = table
     return table

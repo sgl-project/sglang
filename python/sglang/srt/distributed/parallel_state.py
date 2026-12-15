@@ -638,7 +638,7 @@ class GroupCoordinator:
         self.tlx_ar_comm: Optional[Any] = None
         self._on_destroy: List[Callable[[], None]] = []
         # One instance per table. None when that table was not given. The
-        # shared ``opened`` map below keeps one communicator per class name
+        # shared ``opened`` map below keeps one communicator per champion
         # across the two instances.
         self.tuned_eager: Optional[TunedAllReduce] = None
         self.tuned_graph: Optional[TunedAllReduce] = None
