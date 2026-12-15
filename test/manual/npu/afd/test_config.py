@@ -376,6 +376,29 @@ class TestAFD(unittest.TestCase):
             "dp_size": 2,
         }
         validate_attention(SimpleNamespace(**graph), self.model)
+        tp = graph | dict(
+            tp_size=4,
+            disable_decode_cuda_graph=True,
+            afd_config=json.dumps(
+                asdict(replace(self.cfg, transport="camp2p", v4_route_on_ffn=True))
+            ),
+        )
+        model = SimpleNamespace(
+            **vars(self.model),
+            scoring_func="sqrtsoftplus",
+            topk_method="noaux_tc",
+            norm_topk_prob=True,
+            num_hash_layers=3,
+        )
+        validate_attention(SimpleNamespace(**tp), model)
+        for bad in (
+            {"dp_size": 3},
+            {"disable_decode_cuda_graph": False},
+            {"disable_prefill_cuda_graph": False},
+            {"afd_config": graph["afd_config"]},
+        ):
+            with self.assertRaises(ValueError):
+                validate_attention(SimpleNamespace(**(tp | bad)), model)
         full = graph | dict(
             disable_prefill_cuda_graph=False,
             attention_backend="dsv4",

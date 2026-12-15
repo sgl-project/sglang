@@ -283,14 +283,16 @@ def validate_attention(args, model):
         args.disable_decode_cuda_graph and args.disable_prefill_cuda_graph
     ):
         raise ValueError("Online resize and Mega require eager attention")
-    if (
-        cfg.transport == "camp2p"
-        and args.tp_size != 1
-        and model.model_type != "deepseek_v41"
-    ):
+    if cfg.transport == "camp2p" and args.tp_size != 1:
         # A graph is served atomically. A collective across two such graphs
         # would wait for another A source that cannot enter the FFN yet.
-        raise ValueError("CAMP2P requires TP1 outside eager V4.1")
+        if not (
+            (cfg.v4_route_on_ffn or model.model_type == "deepseek_v41")
+            and args.disable_decode_cuda_graph
+            and args.disable_prefill_cuda_graph
+            and not cfg.graph
+        ):
+            raise ValueError("CAMP2P TP>1 requires eager V4/V4.1 with FFN routing")
     if (
         cfg.transport == "camp2p"
         and not args.disable_prefill_cuda_graph

@@ -147,7 +147,7 @@ INT4 plan. Leave W8A8 on the layered or grouped path to keep clipping.
 ### Synchronous CAMP2P
 
 For the mixed example, set `AFD_TRANSPORT=camp2p` in both shells.
-Use one or more independent TP1 attention workers with a fixed FFN pool.
+Use independent TP1 attention workers with a fixed FFN pool for graph replay.
 For V4 with the default router, A2E carries BF16
 hidden states, expert IDs and FP32 weights to FFN shard 0. In this
 two-rank channel the FFN endpoint has native rank 0 and attention rank 1.
@@ -163,7 +163,22 @@ capture and sends them as one ordered sequence before each replay. A graph
 occupies the FFN until all its transactions complete. Do not use collectives
 across attention sources inside these graphs. MXFP8 is unsupported.
 
-For V4 on A3, set the following in **all three shells** before running
+For experimental eager V4 with FFN routing, the following mixed-mode
+settings reserve eight sources for two independent TP4 replicas. Set these
+in both shells. Select eight devices per role on separate device sets.
+
+```bash
+export AFD_TRANSPORT=camp2p AFD_V4_ROUTE_ON_FFN=1
+export AFD_REPLICAS=2 AFD_TP=4 AFD_DP=1 AFD_FFN=8
+export AFD_FULL_GRAPH=0 AFD_DECODE_GRAPH=0 AFD_FFN_GRAPH=0
+```
+
+Each TP rank sends only its contiguous slice of the rows and matching
+token IDs. The attention group gathers the results in row order, including
+when some ranks have no rows. The two replicas use independent TP groups.
+This layout has host protocol coverage and still needs NPU validation.
+
+For V4 graphs on A3, use TP1 and set the following in **all three shells** before running
 the shared FFN example above. Use the same options in both shells for mixed mode.
 
 ```bash
