@@ -2,8 +2,8 @@
 
 `<arch>.plans.json` selects the base row layout and LoRA execution stages for
 `lora_triton`, `lora_cutedsl` and `lora_marlin`. Supported capability majors
-9 and 10 select `sm90` and `sm100`, respectively. Other architectures,
-including SM120, are unsupported.
+9, 10, and 12 select `sm90`, `sm100`, and `sm120`, respectively. Other
+architectures are unsupported.
 
 ## Selection and overrides
 

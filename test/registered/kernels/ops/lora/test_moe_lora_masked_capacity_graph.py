@@ -26,8 +26,8 @@ def _require_cuda():
 )
 def masked_provider(request):
     _require_cuda()
-    if torch.cuda.get_device_capability()[0] not in (9, 10):
-        pytest.skip("CuTe providers require SM90 or SM100")
+    if torch.cuda.get_device_capability()[0] not in (9, 10, 12):
+        pytest.skip("CuTe providers require SM90, SM100, or SM120")
     pytest.importorskip("cutlass")
     pytest.importorskip("cuda.bindings.driver")
 

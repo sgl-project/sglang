@@ -87,7 +87,7 @@ def _resolve_execution(
         vendor="cutedsl",
     )[mode]
     launch_config = selected.tiles.config_for(num_tokens)
-    if architecture == "sm100" and mode is Phase.DECODE:
+    if architecture in ("sm100", "sm120") and mode is Phase.DECODE:
         # Small-rank decode exercises serial split-K; rank 256 must stay unsplit.
         expected_split = 1
         if physical_rank <= 16:
@@ -275,7 +275,7 @@ def test_selected_pipeline_matches_reference_in_eager_and_cuda_graph(
 ) -> None:
     device = torch.device("cuda")
     capability = torch.cuda.get_device_capability(device)
-    if capability[0] not in (9, 10):  # the table mapper itself never raises
+    if capability[0] not in (9, 10, 12):  # the table mapper itself never raises
         pytest.skip(f"MoE LoRA does not support SM{capability[0]}{capability[1]}")
 
     monkeypatch.setattr(MoeLoraRunner, "_allocate_output", standalone_output_allocation)
@@ -452,7 +452,7 @@ def test_fp8_base_pipeline_matches_reference_under_graph_replay(
     eager, replayed, and replayed again after inputs, routes and adapters change."""
     device = torch.device("cuda")
     capability = torch.cuda.get_device_capability(device)
-    if capability[0] not in (9, 10):
+    if capability[0] not in (9, 10, 12):
         pytest.skip(f"MoE LoRA does not support SM{capability[0]}{capability[1]}")
     monkeypatch.setattr(MoeLoraRunner, "_allocate_output", standalone_output_allocation)
 
