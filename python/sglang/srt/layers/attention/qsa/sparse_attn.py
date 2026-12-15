@@ -1,15 +1,17 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
-from functools import lru_cache
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequant_compressed_kv_fp4,
+)
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_from_byte,
+    fp8_loads_from_bytes,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
@@ -35,32 +37,15 @@ def _get_best_config(total_q: int):
     return next(cfg for limit, cfg in table if total_q <= limit)
 
 
-@lru_cache(maxsize=1)
-def _triton_has_fp8_e4m3() -> bool:
-    # Triton's NVIDIA backend knows the fp8e4nv (e4m3fn) type only from SM89 up.
-    cuda = current_arch().cuda
-    return cuda is None or cuda.is_sm_at_least(8, 9)
-
-
 def _fp8_pool_views(src, dst):
     """Views that let a pool gather run where Triton has no e4m3 type: an FP8 pool
     is read as bytes, and copied as bytes into an FP8 destination. Returns
     (src, dst, decode) where decode says the kernel must decode the bytes."""
-    if src.dtype != torch.float8_e4m3fn or _triton_has_fp8_e4m3():
+    if src.dtype != torch.float8_e4m3fn or not fp8_loads_from_bytes():
         return src, dst, False
     if dst.dtype == torch.float8_e4m3fn:
         return src.view(torch.uint8), dst.view(torch.uint8), False
     return src.view(torch.uint8), dst, True
-
-
-@triton.jit
-def _e4m3_bytes_to_float(raw):
-    # e4m3fn bits shifted into an fp16 (s, 5-bit exponent, 10-bit mantissa) read as
-    # 2^-8 of the value, subnormals included; 0x7f / 0xff are NaN.
-    bits = raw.to(tl.int32)
-    half = (((bits & 0x80) << 8) | ((bits & 0x7F) << 7)).to(tl.uint16)
-    half = half.to(tl.float16, bitcast=True)
-    return tl.where((bits & 0x7F) == 0x7F, float("nan"), half.to(tl.float32) * 256.0)
 
 
 @triton.jit
@@ -294,8 +279,8 @@ def _sparse_gqa_chunk_prefill(
             other=0,
         )
         if FP8_BYTES:
-            keys = _e4m3_bytes_to_float(keys)
-            values = _e4m3_bytes_to_float(values)
+            keys = e4m3_from_byte(keys)
+            values = e4m3_from_byte(values)
         # Direct callers and the KV pool can be FP8; packing uses Q's dtype.
         # QSA stores unscaled K/V, so a plain cast supports both callers.
         keys = keys.to(q_values.dtype)
@@ -394,8 +379,8 @@ def _pack_qsa_prefill_kv(
         keys = tl.load(k + slot * SK0 + head * SK1 + dim * SK2, valid, 0)
         values = tl.load(v + slot * SV0 + head * SV1 + dim * SV2, valid, 0)
         if FP8_BYTES:
-            keys = _e4m3_bytes_to_float(keys)
-            values = _e4m3_bytes_to_float(values)
+            keys = e4m3_from_byte(keys)
+            values = e4m3_from_byte(values)
     tl.store(packed_k + dst, keys.to(packed_k.dtype.element_ty), valid)
     tl.store(packed_v + dst, values.to(packed_v.dtype.element_ty), valid)
 
@@ -1061,8 +1046,8 @@ def _compact_kv(
         keys = tl.load(k + src, mask=load_mask, other=0)
         values = tl.load(v + src, mask=load_mask, other=0)
         if FP8_BYTES:
-            keys = _e4m3_bytes_to_float(keys)
-            values = _e4m3_bytes_to_float(values)
+            keys = e4m3_from_byte(keys)
+            values = e4m3_from_byte(values)
     tl.store(out_k + dst, keys.to(out_dtype), mask=store_mask)
     tl.store(out_v + dst, values.to(out_dtype), mask=store_mask)
 
