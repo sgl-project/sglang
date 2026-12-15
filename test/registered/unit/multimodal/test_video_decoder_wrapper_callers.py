@@ -487,6 +487,23 @@ class TestQwenVLCpuFallback(CustomTestCase):
         video.cpu.assert_not_called()
         empty_cache.assert_not_called()
 
+    def test_token_space_strategy_enables_retry(self):
+        """The strategy passes a live flag down, not a getattr that defaults off."""
+        from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (
+            QwenTokenSpaceProcessStrategy,
+        )
+
+        hf_config = SimpleNamespace(
+            model_type="qwen3_vl",
+            image_token_id=151655,
+            video_token_id=151656,
+            vision_start_token_id=151652,
+            vision_end_token_id=151653,
+            vision_config=SimpleNamespace(temporal_patch_size=2, spatial_merge_size=2),
+        )
+        strategy = QwenTokenSpaceProcessStrategy(hf_config, SimpleNamespace())
+        self.assertTrue(strategy.retry_on_cpu_after_gpu_oom)
+
 
 if __name__ == "__main__":
     unittest.main()
