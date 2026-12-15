@@ -18,7 +18,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_mlu_ci
 from sglang.test.mlu.kernels.attention import (
     check_mlu_attention_graph_replay,
-    check_mlu_draft_dp_padding,
+    check_mlu_speculative_dp_padding,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -106,6 +106,7 @@ class TestMLUMLABackend(CustomTestCase):
             forward_mode=mode,
             ragged_verify_layout=None,
             out_cache_loc=loc,
+            _attn_output=None,
             attn_attend_prefix_cache=None,
             mha_one_shot=None,
             mha_return_lse=None,
@@ -257,13 +258,22 @@ class TestMLUMLABackend(CustomTestCase):
                     )
                     self.assertGreaterEqual(call.kwargs["max_context_len"], 35)
 
-    def test_draft_dp_padding(self):
-        for mode, width in ((ForwardMode.DECODE, 1), (ForwardMode.DRAFT_EXTEND_V2, 4)):
-            with self.subTest(mode=mode):
+    def test_speculative_dp_padding(self):
+        for mode, width, heads in (
+            (ForwardMode.DECODE, 1, 8),
+            (ForwardMode.DRAFT_EXTEND_V2, 4, 8),
+            (ForwardMode.TARGET_VERIFY, 3, 8),
+            (ForwardMode.TARGET_VERIFY, 5, 64),  # Per-token verify fallback.
+        ):
+            with self.subTest(mode=mode, width=width):
                 fixture = self._create_latent_fixture(
-                    [width, width], [21, 35], mode, is_draft_worker=True
+                    [width, width],
+                    [21, 35],
+                    mode,
+                    num_q_heads=heads,
+                    is_draft_worker=not mode.is_target_verify(),
                 )
-                check_mlu_draft_dp_padding(fixture, fixture.current)
+                check_mlu_speculative_dp_padding(fixture, fixture.current)
 
     def test_speculative_graph_replay(self):
         for mode, width, heads in (

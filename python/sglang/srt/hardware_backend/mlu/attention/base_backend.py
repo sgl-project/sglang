@@ -81,9 +81,17 @@ class MLUAttentionBackend(AttentionBackend):
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         mode = forward_batch.forward_mode
-        if self.is_draft_worker and (mode.is_decode() or mode.is_draft_extend_v2()):
-            # Draft metadata has one row per query token before DP padding.
-            num_tokens = self.forward_metadata.block_tables.shape[0]
+        is_verify = mode.is_target_verify()
+        if is_verify or (
+            self.is_draft_worker and (mode.is_decode() or mode.is_draft_extend_v2())
+        ):
+            # DP padding can leave a partial verify chain. Draft metadata is
+            # planned before padding with one row per query token.
+            num_tokens = (
+                forward_batch.batch_size * forward_batch.spec_info.num_tokens_per_req
+                if is_verify
+                else self.forward_metadata.block_tables.shape[0]
+            )
             if 0 < num_tokens < q.shape[0]:
                 return _attention_on_real_rows(
                     layer, num_tokens, q, k, v, forward_batch, save_kv_cache, **kwargs

@@ -214,6 +214,36 @@ class TestMLUSpeculativeArgs(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "positive num_steps"):
             handle_speculative_decoding(args)
 
+    def test_triton_draft_token_bounds(self):
+        for steps, draft_tokens, valid in (
+            (3, 3, False),
+            (3, 4, True),
+            (2, 7, True),
+            (2, 8, False),
+            (1, 3, True),
+            (1, 4, False),
+        ):
+            with self.subTest(steps=steps, draft_tokens=draft_tokens):
+                args = self._make_args(
+                    attention_backend="triton",
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=2,
+                    speculative_num_steps=steps,
+                    speculative_num_draft_tokens=draft_tokens,
+                )
+                handle_mlu_backends(args)
+                if valid:
+                    handle_speculative_decoding(args)
+                    self.assertEqual(
+                        resolution_result(args, "speculative_num_draft_tokens"),
+                        draft_tokens,
+                    )
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "speculative_num_draft_tokens"
+                    ):
+                        handle_speculative_decoding(args)
+
     def test_draft_window_size_warns_only_for_native_mlu_backend(self):
         logger_name = "sglang.srt.hardware_backend.mlu.speculative.config"
         args_mlu = self._make_args(

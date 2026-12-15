@@ -446,12 +446,14 @@ def build_eagle_verify_input(
     num_draft_tokens: int,
     tree_mask_mode: TreeMaskMode,
     device: str,
+    skip_cache_loc: bool = False,
 ) -> EagleVerifyInput:
     """Shared draft() tail: idle input, tree-mask build, EagleVerifyInput assembly.
 
     ``draft_probs`` is the caller's source of draft distributions (single-layer
     eagle: this round's draft_forward output; multi-layer eagle: the ones the
     draft input carried).
+    Set ``skip_cache_loc`` when the caller supplies the draft's planned verify slots.
     """
     if batch.forward_mode.is_idle():
         return EagleVerifyInput.create_idle_input(
@@ -497,7 +499,9 @@ def build_eagle_verify_input(
             batch.seq_lens,
             tree_mask_buf,
             req_pool_indices=batch.req_pool_indices,
-            req_to_token=batch.req_to_token_pool.req_to_token,
+            req_to_token=(
+                None if skip_cache_loc else batch.req_to_token_pool.req_to_token
+            ),
             with_mrope=target_worker.model_runner.model_config.model_is_mrope
             and all(x is None for x in batch.multimodal_inputs),
         )

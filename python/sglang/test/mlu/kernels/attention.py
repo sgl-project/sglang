@@ -5,16 +5,21 @@ import torch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 
 
-def check_mlu_draft_dp_padding(fixture, k, v=None):
-    """Pad one request after draft metadata planning, as on a shorter DP rank."""
+def check_mlu_speculative_dp_padding(fixture, k, v=None):
+    """DP padding must preserve each request's attention output and add zero rows."""
     backend, batch, q = fixture.backend, fixture.forward_batch, fixture.q
-    width = batch.spec_info.num_tokens_per_req
+    padded = copy(batch)
+    if batch.forward_mode.is_target_verify():
+        # Align two odd-width chains to attention TP=4 without adding a request.
+        pad_tokens = -q.shape[0] % 4
+    else:
+        # A shorter DP rank can gain a whole request after draft metadata planning.
+        pad_tokens = batch.spec_info.num_tokens_per_req
+        padded.batch_size += 1
 
     def pad(tensor):
-        return torch.cat([tensor, torch.zeros_like(tensor[:width])])
+        return torch.cat([tensor, torch.zeros_like(tensor[:pad_tokens])])
 
-    padded = copy(batch)
-    padded.batch_size += 1
     padded.out_cache_loc = pad(batch.out_cache_loc)
     padded.positions = torch.arange(padded.out_cache_loc.numel(), device=q.device)
     padded._attn_output = None

@@ -21,7 +21,8 @@ def validate_speculative_config(cfg: ResolvingConfig) -> None:
         raise NotImplementedError(
             f"MLU does not support {algorithm} speculative decoding."
         )
-    if cfg.speculative_num_steps < 1:
+    steps = cfg.speculative_num_steps
+    if steps < 1:
         raise ValueError("MLU speculative decoding requires positive num_steps.")
     if cfg.speculative_adaptive:
         raise NotImplementedError(
@@ -30,7 +31,8 @@ def validate_speculative_config(cfg: ResolvingConfig) -> None:
     if cfg.enable_multi_layer_eagle:
         raise NotImplementedError("MLU does not yet support multi-layer EAGLE.")
     attention_backends = attention_backends_of(cfg)
-    if attention_backends != ("triton", "triton") and cfg.speculative_eagle_topk != 1:
+    topk = cfg.speculative_eagle_topk
+    if attention_backends != ("triton", "triton") and topk != 1:
         raise ValueError(
             "MLU speculative decoding requires topk=1 unless both attention phases use Triton."
         )
@@ -42,6 +44,18 @@ def validate_speculative_config(cfg: ResolvingConfig) -> None:
         raise ValueError(
             "MLU speculative target and draft must use the same attention backend."
         )
+    if topk > 1:
+        draft_tokens = cfg.speculative_num_draft_tokens
+        # The full accepted path needs one token per step plus the bonus token.
+        min_tokens = steps + 1
+        # The first step produces K candidates. Each later step expands K parents.
+        max_tokens = 1 + topk + (steps - 1) * topk**2
+        if not min_tokens <= draft_tokens <= max_tokens:
+            raise ValueError(
+                f"speculative_num_draft_tokens must be between {min_tokens} and "
+                f"{max_tokens} for speculative_eagle_topk={topk} and "
+                f"speculative_num_steps={steps}, got {draft_tokens}."
+            )
     if cfg.speculative_draft_window_size is not None and attention_backends != (
         "triton",
         "triton",

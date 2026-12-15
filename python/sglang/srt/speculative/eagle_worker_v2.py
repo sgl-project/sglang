@@ -848,6 +848,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_draft_tokens=self.speculative_num_draft_tokens,
             tree_mask_mode=self.tree_mask_mode,
             device=self.device,
+            skip_cache_loc=_is_mlu and iteration_ids is not None,
         )
         if iteration_ids is not None:
             # Verify and draft extend write the window the draft planned.

@@ -23,7 +23,7 @@ from sglang.srt.speculative.eagle_worker_common import build_eagle_verify_input
 from sglang.test.ci.ci_register import register_mlu_ci
 from sglang.test.mlu.kernels.attention import (
     check_mlu_attention_graph_replay,
-    check_mlu_draft_dp_padding,
+    check_mlu_speculative_dp_padding,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -288,13 +288,21 @@ class TestMLUMHABackend(CustomTestCase):
             with self.subTest(mode=mode):
                 self._check_attention(mode, query_lens, count, window=8)
 
-    def test_draft_dp_padding(self):
-        for mode, width in ((ForwardMode.DECODE, 1), (ForwardMode.DRAFT_EXTEND_V2, 4)):
-            with self.subTest(mode=mode):
+    def test_speculative_dp_padding(self):
+        for mode, width, heads in (
+            (ForwardMode.DECODE, 1, 8),
+            (ForwardMode.DRAFT_EXTEND_V2, 4, 8),
+            (ForwardMode.TARGET_VERIFY, 3, 8),
+            (ForwardMode.TARGET_VERIFY, 5, 128),  # Per-token verify fallback.
+        ):
+            with self.subTest(mode=mode, width=width):
                 fixture = self._create_fixture(
-                    mode, [width, width], is_draft_worker=True
+                    mode,
+                    [width, width],
+                    num_q_heads=heads,
+                    is_draft_worker=not mode.is_target_verify(),
                 )
-                check_mlu_draft_dp_padding(
+                check_mlu_speculative_dp_padding(
                     fixture, fixture.current_k, fixture.current_v
                 )
 

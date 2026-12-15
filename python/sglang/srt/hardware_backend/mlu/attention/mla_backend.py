@@ -181,7 +181,9 @@ class MLUMLABackend(MLUAttentionBackend):
             or mode.is_draft_extend_v2()
             or num_prefill_reqs == 0  # MIXED batch with only decode requests.
         ):
-            return self._forward_mla_decode(q, layer, return_lse=return_lse)
+            return self._forward_mla_decode(
+                q, layer, return_lse=return_lse, out=forward_batch._attn_output
+            )
         q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
         num_prefill_tokens = (
             forward_metadata.mixed_prefill_tokens
@@ -203,7 +205,7 @@ class MLUMLABackend(MLUAttentionBackend):
             layer,
             num_prefill_reqs,
             return_lse=return_lse,
-            out=output[num_prefill_tokens:].unsqueeze(1),
+            out=output[num_prefill_tokens:],
         )
         if return_lse:
             return output.flatten(1), torch.cat((prefill[1], decode[1]), dim=0)
@@ -268,10 +270,11 @@ class MLUMLABackend(MLUAttentionBackend):
             -1, 1, self.page_size, layer.qk_head_dim
         )
         block_tables = forward_metadata.block_tables[start_req:]
+        q = q.reshape(block_tables.shape[0], -1, layer.tp_q_head_num, layer.qk_head_dim)
+        if out is not None:
+            out = out.view(*q.shape[:-1], layer.v_head_dim)
         result = torch_mlu_ops.single_query_cached_kv_attn(
-            q=q.reshape(
-                block_tables.shape[0], -1, layer.tp_q_head_num, layer.qk_head_dim
-            ),
+            q=q,
             k_cache=cache,
             v_cache=None,
             out=out,
