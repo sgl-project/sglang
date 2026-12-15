@@ -152,10 +152,10 @@ repos:
         files: ^(test/registered/.*\.py|scripts/ci/.*|\.github/(workflows|actions)/.*)$
         pass_filenames: false
       - id: check-test-constructor-bypass
-        name: reject new constructor bypasses (X.__new__) in registered tests
+        name: reject new constructor bypasses (X.__new__) in tests
         entry: python3 scripts/lint/check_test_constructor_bypass.py
         language: system
-        files: ^(test/registered/.*\.py|python/sglang/test/.*\.py|scripts/lint/(check_test_constructor_bypass\.py|test_constructor_bypass_baseline\.json))$
+        files: ^(test/registered/.*\.py|python/sglang/test/.*\.py|scripts/lint/check_test_constructor_bypass\.py)$
         pass_filenames: false
       - id: check-no-registered-tests-in-package
         name: reject CI-registered tests inside the sglang package
