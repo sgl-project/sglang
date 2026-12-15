@@ -1366,3 +1366,7 @@ def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
         )
 
     return None
+
+
+def is_dmtp_draft_config(draft_hf_config: Any) -> bool:
+    return bool(_get_dflash_config(draft_hf_config).get("mtp_t1_residual", False))
