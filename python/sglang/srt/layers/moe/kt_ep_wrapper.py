@@ -387,7 +387,7 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         if scale is None or layer.should_fuse_routed_scaling_factor_in_topk:
             scale = 1.0
         if self.gpu_output_needs_scaling and scale != 1.0:
-            output = output * scale
+            output.mul_(scale)
         if self.tp_rank == 0:
             cpu_output = self.sync(x)
             output = output.add(cpu_output, alpha=scale)

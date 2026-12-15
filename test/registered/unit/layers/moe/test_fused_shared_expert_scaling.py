@@ -213,6 +213,26 @@ class TestKtRoutedScaling(CustomTestCase):
                 gpu_method, SimpleNamespace(num_gpu_experts=self.NUM_GPU_EXPERTS)
             )
 
+    def _ct_nvfp4_cutlass_scheme(self):
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            compressed_tensors_w4a4_nvfp4_moe as ct_nvfp4,
+        )
+
+        # The scheme refuses to build off Blackwell and reads its backend at init.
+        with (
+            patch.object(
+                ct_nvfp4,
+                "get_platform",
+                return_value=SimpleNamespace(is_blackwell=True),
+            ),
+            patch.object(
+                ct_nvfp4,
+                "get_moe_runner_backend",
+                return_value=MoeRunnerBackend.FLASHINFER_CUTLASS,
+            ),
+        ):
+            return ct_nvfp4.CompressedTensorsW4A4Nvfp4MoE()
+
     def test_cpu_experts_get_the_scale_the_gpu_runner_applies(self):
         torch.manual_seed(0)
         x = torch.randn(3, 8)
@@ -275,13 +295,7 @@ class TestKtRoutedScaling(CustomTestCase):
 
     def test_ct_nvfp4_cutlass_applies_the_scale_unless_topk_fused(self):
         """The CUTLASS runner scales exactly when top-k did not fold the factor."""
-        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4_moe import (
-            CompressedTensorsW4A4Nvfp4MoE,
-        )
-
-        # Skip __init__: it requires a Blackwell GPU.
-        scheme = object.__new__(CompressedTensorsW4A4Nvfp4MoE)
-        scheme.use_flashinfer_trtllm = False
+        scheme = self._ct_nvfp4_cutlass_scheme()
         scheme.moe_runner_config = MoeRunnerConfig()
         scheme.runner = SimpleNamespace(run=lambda d, quant_info: quant_info)
         weights = {
@@ -323,9 +337,7 @@ class TestKtRoutedScaling(CustomTestCase):
         )
 
         backend = MoeRunnerBackend.FLASHINFER_CUTLASS
-        # Skip __init__: it requires a Blackwell GPU.
-        scheme = object.__new__(ct_nvfp4.CompressedTensorsW4A4Nvfp4MoE)
-        scheme.use_flashinfer_trtllm = False
+        scheme = self._ct_nvfp4_cutlass_scheme()
         layer = SimpleNamespace(scheme=scheme)
         method = ct.CompressedTensorsFusedMoEMethod(quantization_config=None)
         with patch.object(ct_nvfp4, "MoeRunner"):
@@ -394,9 +406,9 @@ class TestKtRoutedScaling(CustomTestCase):
                     scale = self.ROUTED_SCALING_FACTOR if apply_scale else 1.0
                     torch.testing.assert_close(output, kernel_out * scale)
 
-    def test_mxfp4_marlin_and_flashinfer_fold_the_scale_into_topk(self):
-        """The MXFP4 Marlin and FlashInfer runners never apply the factor, so
-        top-k must."""
+    def test_mxfp4_runners_without_an_output_scale_fold_it_into_topk(self):
+        """The MXFP4 Marlin, CuTe-DSL and FlashInfer runners never apply the
+        factor, so top-k must."""
         from sglang.srt.layers.moe.fused_moe_triton.layer import (
             _fuses_routed_scaling_factor_in_topk,
         )
@@ -404,9 +416,10 @@ class TestKtRoutedScaling(CustomTestCase):
 
         cases = [
             (MoeRunnerBackend.MARLIN, MoeA2ABackend.NONE, True),
-            (MoeRunnerBackend.MARLIN, MoeA2ABackend.MEGAMOE, False),
+            (MoeRunnerBackend.MARLIN, MoeA2ABackend.MEGAMOE, True),
             (MoeRunnerBackend.FLASHINFER_MXFP4, MoeA2ABackend.NONE, True),
             (MoeRunnerBackend.FLASHINFER_MXFP4, MoeA2ABackend.MEGAMOE, False),
+            (MoeRunnerBackend.FLASHINFER_CUTEDSL, MoeA2ABackend.NONE, True),
             (MoeRunnerBackend.TRITON, MoeA2ABackend.NONE, False),
         ]
         # The FlashInfer MXFP4 method picks its kernel from the GPU at init.
@@ -431,7 +444,7 @@ class TestKtRoutedScaling(CustomTestCase):
 
     def test_gguf_gpu_experts_get_the_scale_from_the_wrapper(self):
         """GGUF MoE never applies the factor, so the wrapper scales both parts."""
-        from sglang.srt.layers.quantization.gguf import GGUFMoEMethod
+        from sglang.srt.layers.quantization.gguf import GGUFConfig, GGUFMoEMethod
 
         torch.manual_seed(0)
         gpu_out = torch.randn(3, 8)
@@ -447,7 +460,7 @@ class TestKtRoutedScaling(CustomTestCase):
         )
         for fused_in_topk in (False, True):
             with self.subTest(fused_in_topk=fused_in_topk), self._cpu_tp1():
-                gpu = object.__new__(GGUFMoEMethod)
+                gpu = GGUFMoEMethod(GGUFConfig())
                 gpu.apply = lambda layer, d: StandardCombineInput(gpu_out.clone())
                 method = self._wrap(gpu)
                 method.moe_runner_config = MoeRunnerConfig(
