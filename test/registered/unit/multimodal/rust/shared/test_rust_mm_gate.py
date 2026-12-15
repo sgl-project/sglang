@@ -623,23 +623,12 @@ class TestRustMmGate(CustomTestCase):
             ),
         )
 
-    def test_kimi_k3_spec_takes_the_media_placeholder(self):
-        """KimiK3ImageProcessor serves K3 and K3.1 and expands only
-        media_placeholder_token_id; it declares no video token, so Rust serves images."""
+    def test_kimi_k3_stays_on_python_for_video(self):
+        """KimiK3ImageProcessor serves K3 and K3.1 video, which the Rust Kimi-K3
+        spec does not take, so the Rust pipeline must not replace it."""
         for model_type in ("kimi_k3", "kimi_k31"):
             with self.subTest(model_type=model_type):
-                self.assertEqual(
-                    kimi_k3_host(model_type).resolve_spec(),
-                    RustMmModelDirSpec(
-                        family="kimi_k3",
-                        feature_shm=False,
-                        model_path="moonshotai/Kimi-K3",
-                        revision="r1",
-                        resample="pil",
-                        image_token_id=163605,
-                        video_token_id=None,
-                    ),
-                )
+                self.assertIsNone(kimi_k3_host(model_type).resolve_spec())
 
     def test_gemma4_spec_takes_the_image_processor_backend(self):
         """`--image-processor-backend pil` loads Gemma4ImageProcessorPil in place
