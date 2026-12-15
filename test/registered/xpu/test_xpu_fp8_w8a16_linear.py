@@ -19,16 +19,14 @@ M_VALUES = (1, 8, 300)
 
 
 def _make_layer(weight: torch.Tensor):
-    """A bare ``LinearBase`` holding a bf16 weight, as after online loading."""
-    from sglang.srt.layers.linear import LinearBase
+    """A ``ReplicatedLinear`` holding ``weight``, as after online loading."""
+    from sglang.srt.layers.linear import ReplicatedLinear
 
-    layer = LinearBase.__new__(LinearBase)
-    torch.nn.Module.__init__(layer)
+    n, k = weight.shape
+    layer = ReplicatedLinear(k, n, bias=False, params_dtype=torch.bfloat16)
     layer.weight = torch.nn.Parameter(weight, requires_grad=False)
-    # Set by LinearBase.__init__ / create_weights for a single-partition layer.
-    layer.params_dtype = torch.bfloat16
-    layer.deepgemm_mxfp8_input = False
-    layer.logical_widths = [weight.shape[0]]
+    # Set by Fp8LinearMethod.create_weights for a single-partition layer.
+    layer.logical_widths = [n]
     layer.input_scale = None
     return layer
 
