@@ -1,5 +1,7 @@
 """Unit tests for buffer-mode device-pin reclaim and live anchor headroom."""
 
+# ruff: noqa: E402
+
 import unittest
 from array import array
 from collections import deque
@@ -183,41 +185,73 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         cache.tree_core.dec_full_pin.assert_not_called()
 
     def test_reclaim_jointly_shared_pool_reclaims_pins_and_skips_impossible(self):
-        """Shared-memory reclaim_jointly keeps _reclaim's contract, reclaims
-        anchors when demand fits an empty pool, and skips impossible demands."""
-        state = {"avail": 0, "evictable": 0}
+        """Shared-memory reclaim_jointly runs real _reclaim_with_fit without
+        redundant fits_after_frees checks, skips impossible/state-only demands,
+        and reclaims pins only when FULL anchors can actually help."""
+        state = {"avail": 0, "evictable": 0, "state_avail": 2, "state_evictable": 0}
         node_tokens = {10: 2048, 20: 2048}
 
         cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         cache.disable = False
         cache.pp_size = 1
+        cache.evicts_by_joint_lru = False
         cache._fenced_write_acks = deque()
         cache.metrics_collector = None
         cache.tree_components = (BASE_COMPONENT_TYPE,)
         cache.full_evictable_size = lambda: state["evictable"]
+        cache.supports_mamba = lambda: True
+        cache.mamba_evictable_size = lambda: state["state_evictable"]
+        cache._reclaimable_units = lambda: {
+            "full": state["evictable"],
+            "mamba": state["state_evictable"],
+        }
+
+        fits_calls = {"n": 0}
+
+        def fits_after_frees(demands):
+            fits_calls["n"] += 1
+            return state["avail"] >= demands.get("full", 0) and state[
+                "state_avail"
+            ] >= demands.get("mamba", 0)
+
+        def admits(demand, *, empty_pool=False, evictable=None):
+            if empty_pool:
+                return demand.full_tokens <= 4096 and demand.state_slots <= 4
+            ev = evictable or {}
+            return (
+                state["avail"] + ev.get("full", 0) >= demand.full_tokens
+                and state["state_avail"] + ev.get("mamba", 0) >= demand.state_slots
+            )
 
         allocator = SimpleNamespace(
             pools_share_memory=True,
             window_pool_names=lambda: (),
-            page_demands=lambda demand: {"full": demand.full_tokens},
-            fits_after_frees=lambda demands: state["avail"] >= demands.get("full", 0),
-            admits=lambda demand, *, empty_pool=False, evictable=None: (
-                demand.full_tokens <= 4096
-                if empty_pool
-                else state["avail"] + state["evictable"] >= demand.full_tokens
+            sub_pool_roles=lambda: ("full", (), "mamba"),
+            page_demands=lambda demand: {
+                "full": demand.full_tokens,
+                "mamba": demand.state_slots,
+            },
+            fits_after_frees=fits_after_frees,
+            units_fit=lambda units: (
+                state["avail"] >= units.get("full", 0)
+                and state["state_avail"] >= units.get("mamba", 0)
             ),
+            admits=admits,
+            compaction_can_run=lambda: False,
         )
         cache.token_to_kv_pool_allocator = allocator
+        cache._units_demand = lambda units: KVDemand(
+            full_tokens=units.get("full", 0), state_slots=units.get("mamba", 0)
+        )
 
-        def fake_reclaim(units, *, windows_first=False):
-            need = max(0, units.get("full", 0) - state["avail"])
-            if state["evictable"] < need:
-                return EvictResult()
-            state["evictable"] -= need
-            state["avail"] += need
-            return EvictResult(num_tokens_evicted=need)
+        def fake_evict_units(reclaimable, demands, result):
+            need = max(0, demands.get("full", 0) - state["avail"])
+            take = min(need, reclaimable.get("full", 0), state["evictable"])
+            state["evictable"] -= take
+            state["avail"] += take
+            result.num_tokens_evicted += take
 
-        cache._reclaim = fake_reclaim
+        cache._evict_units = fake_evict_units
         cache.tree_core = SimpleNamespace(
             page_size=128,
             is_eagle=False,
@@ -232,16 +266,34 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         pipeline.anchor_locks[req2] = _AnchorLock(node_id=20, tokens=2048)
         pipeline.anchor_locked_tokens_ = 4096
 
-        # Impossible demand (> empty pool 4096): must not release pins.
+        # 1) When free space already fits, reclaim_jointly runs fits_after_frees once.
+        state["avail"] = 1024
+        fits_calls["n"] = 0
+        res_fit = cache.evict_for_alloc(KVDemand(full_tokens=512))
+        self.assertEqual(res_fit.num_tokens_evicted, 0)
+        self.assertEqual(fits_calls["n"], 1)
+        self.assertEqual(len(pipeline.anchor_locks), 2)
+
+        # 2) Impossible demand (> empty pool 4096): must not release pins.
+        state["avail"] = 0
         res_big = cache.evict_for_alloc(KVDemand(full_tokens=8192))
         self.assertEqual(res_big.num_tokens_evicted, 0)
         self.assertEqual(len(pipeline.anchor_locks), 2)
 
-        # Feasible demand (3072): releases req2 then req1 and evicts 3072.
+        # 3) Unsatisfiable state-slot demand (needs 3, only 2 avail + 0 evictable):
+        #    empty_pool admits(4) is True, but FULL anchors cannot relieve state slots.
+        res_state = cache.evict_for_alloc(KVDemand(full_tokens=512, state_slots=3))
+        self.assertEqual(res_state.num_tokens_evicted, 0)
+        self.assertEqual(len(pipeline.anchor_locks), 2)
+
+        # 4) Feasible demand (3072): releases req2 then req1 and evicts 3072
+        #    with minimal fits_after_frees checks (initial miss + final fit).
+        fits_calls["n"] = 0
         res = cache.evict_for_alloc(KVDemand(full_tokens=3072))
         self.assertEqual(res.num_tokens_evicted, 3072)
         self.assertEqual(state["avail"], 3072)
         self.assertEqual(len(pipeline.anchor_locks), 0)
+        self.assertEqual(fits_calls["n"], 2)
 
     def test_pp_stages_with_skewed_d2h_acks_evict_identical_victims(self):
         """When PP0 already finished D2H on leaf A while PP1 still holds A's
@@ -409,6 +461,9 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         )
         self.assertIs(out_static, sentinel)
         make_room_static.assert_not_called()
+        self.assertEqual(
+            static_alloc.alloc_decode.call_args.kwargs.get("num_new_pages"), 0
+        )
 
         # KVStorage (unified pool)
         unified_alloc = SimpleNamespace(
@@ -427,9 +482,13 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         )
         self.assertIs(out_kv, sentinel)
         make_room_kv.assert_not_called()
+        self.assertEqual(
+            unified_alloc.alloc_decode.call_args.kwargs.get("num_new_pages"), 0
+        )
 
         # When one sequence crosses a page boundary (257 -> (257-1)%128 == 0),
-        # make_room is called with exactly 1 page (128 tokens), not 4 * 128.
+        # make_room is called with exactly 1 page (128 tokens), not 4 * 128,
+        # and the count is forwarded to alloc_decode.
         crossing = torch.tensor([257, 258, 258, 258], dtype=torch.int64)
         static_storage.take_decode(
             rows=None,
@@ -440,6 +499,120 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
             tree_cache=tree_cache,
         )
         make_room_static.assert_called_once_with(128)
+        self.assertEqual(
+            static_alloc.alloc_decode.call_args.kwargs.get("num_new_pages"), 1
+        )
+
+    def test_buffer_mode_extend_uses_exact_page_delta_and_forwards_count(self):
+        """Paged buffer_only extend (including EAGLE) must request only the
+        actual new page delta and forward num_new_pages to alloc_extend."""
+        sentinel = torch.tensor([1, 2], dtype=torch.int64)
+        tree_cache = SimpleNamespace(buffer_pipeline=object())
+
+        # Growing 128 -> 256 with page_size=128 needs 1 new page (128 tokens), not 256.
+        prefix_128 = torch.tensor([128], dtype=torch.int64)
+        seq_256 = torch.tensor([256], dtype=torch.int64)
+        last_loc = torch.tensor([127], dtype=torch.int64)
+
+        static_alloc = SimpleNamespace(
+            page_size=128, alloc_extend=Mock(return_value=sentinel)
+        )
+        static_storage = StaticKVStorage.__new__(StaticKVStorage)
+        static_storage._allocator = static_alloc
+        make_room_static = Mock()
+        static_storage.take_extend(
+            rows=None,
+            prefix_lens=prefix_128,
+            prefix_lens_cpu=prefix_128,
+            seq_lens=seq_256,
+            seq_lens_cpu=seq_256,
+            last_loc=last_loc,
+            num_tokens=128,
+            make_room=make_room_static,
+            tree_cache=tree_cache,
+        )
+        make_room_static.assert_called_once_with(128)
+        self.assertEqual(
+            static_alloc.alloc_extend.call_args.kwargs.get("num_new_pages"), 1
+        )
+
+        # In-page extend (130 -> 134) needs 0 new pages: skip make_room.
+        prefix_130 = torch.tensor([130], dtype=torch.int64)
+        seq_134 = torch.tensor([134], dtype=torch.int64)
+        make_room_static.reset_mock()
+        static_storage.take_extend(
+            rows=None,
+            prefix_lens=prefix_130,
+            prefix_lens_cpu=prefix_130,
+            seq_lens=seq_134,
+            seq_lens_cpu=seq_134,
+            last_loc=last_loc,
+            num_tokens=4,
+            make_room=make_room_static,
+            tree_cache=tree_cache,
+        )
+        make_room_static.assert_not_called()
+        self.assertEqual(
+            static_alloc.alloc_extend.call_args.kwargs.get("num_new_pages"), 0
+        )
+
+        # Same for KVStorage (unified pool).
+        unified_alloc = SimpleNamespace(
+            page_size=128, alloc_extend=Mock(return_value=sentinel)
+        )
+        kv_storage = KVStorage.__new__(KVStorage)
+        kv_storage._allocator = unified_alloc
+        make_room_kv = Mock()
+        kv_storage.take_extend(
+            rows=sentinel,
+            prefix_lens=prefix_128,
+            prefix_lens_cpu=prefix_128,
+            seq_lens=seq_256,
+            seq_lens_cpu=seq_256,
+            last_loc=last_loc,
+            num_tokens=128,
+            make_room=make_room_kv,
+            tree_cache=tree_cache,
+        )
+        make_room_kv.assert_called_once_with(128)
+        self.assertEqual(
+            unified_alloc.alloc_extend.call_args.kwargs.get("num_new_pages"), 1
+        )
+
+    def test_evict_tolerates_minimal_fixtures_without_pipeline_or_pp_size(self):
+        """Fixtures constructed via __new__ without buffer_pipeline or pp_size
+        must still succeed in evict_pool_shortfalls."""
+        state = {"avail": 0, "evictable": 256}
+        cache = _make_own_pool_cache(state)
+        del cache.pp_size
+        # No buffer_pipeline attribute set either.
+        res = cache.evict_pool_shortfalls(KVDemand(full_tokens=256))
+        self.assertEqual(res.num_tokens_evicted, 256)
+        self.assertEqual(state["avail"], 256)
+
+    def test_non_buffer_decode_preserves_strict_allocator_signature(self):
+        """Outside buffer_only mode, storage wrappers must not forward
+        num_new_pages so strict/simulator allocators remain compatible."""
+        seq_lens = torch.tensor([258, 258], dtype=torch.int64)
+        sentinel = torch.tensor([1, 2], dtype=torch.int64)
+
+        def strict_decode(sl, sl_cpu, last_loc):
+            return sentinel
+
+        static_alloc = SimpleNamespace(page_size=128, alloc_decode=strict_decode)
+        static_storage = StaticKVStorage.__new__(StaticKVStorage)
+        static_storage._allocator = static_alloc
+        make_room = Mock()
+        out = static_storage.take_decode(
+            rows=None,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens,
+            last_loc=None,
+            make_room=make_room,
+            tree_cache=SimpleNamespace(buffer_pipeline=None),
+        )
+        self.assertIs(out, sentinel)
+        make_room.assert_called_once_with(256)
 
 
 if __name__ == "__main__":

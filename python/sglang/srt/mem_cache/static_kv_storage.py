@@ -308,21 +308,46 @@ class StaticKVStorage:
         # availability floor must cover every request's ceil(K_i/N) rounding,
         # matching the N*ps per-request admission reserve).
         allocator = self._allocator
+        page_size = allocator.page_size
         shard_size = page_interleave_shard_size(allocator)
-        conservative_num_tokens = num_tokens + len(seq_lens_cpu) * (
-            allocator.page_size * shard_size
-        )
-        make_room(
-            allocator.get_extend_allocation_demand(
-                prefix_lens_cpu,
-                seq_lens_cpu,
-                conservative_num_tokens=conservative_num_tokens,
-                shard_size=shard_size,
-            )
-        )
-
         is_dsv4 = rows is not None and hasattr(allocator, "c128_attn_allocator")
+        num_new_pages: Optional[int] = None
+        if (
+            tree_cache is not None
+            and getattr(tree_cache, "buffer_pipeline", None) is not None
+            and page_size > 1
+            and shard_size == 1
+            and window_tails is None
+            and not is_dsv4
+            and prefix_lens_cpu is not None
+            and seq_lens_cpu is not None
+        ):
+            # Exact paged extend demand prevents over-requesting tokens (e.g.
+            # EAGLE verify or aligned chunked prefill) that would trigger
+            # unnecessary buffer-mode D2H syncs or anchor drops.
+            num_new_pages = get_num_new_pages(
+                seq_lens=seq_lens_cpu,
+                page_size=page_size,
+                prefix_lens=prefix_lens_cpu,
+            )
+            if num_new_pages > 0:
+                make_room(num_new_pages * page_size)
+        else:
+            conservative_num_tokens = num_tokens + len(seq_lens_cpu) * (
+                page_size * shard_size
+            )
+            make_room(
+                allocator.get_extend_allocation_demand(
+                    prefix_lens_cpu,
+                    seq_lens_cpu,
+                    conservative_num_tokens=conservative_num_tokens,
+                    shard_size=shard_size,
+                )
+            )
+
         extra_alloc_kwargs = {}
+        if num_new_pages is not None and not is_npu():
+            extra_alloc_kwargs["num_new_pages"] = num_new_pages
         kv_shard_rotation_bases = None
         if shard_size > 1:
             kv_shard_rotation_bases = _kv_shard_rotation_bases(
@@ -392,11 +417,16 @@ class StaticKVStorage:
     ) -> Optional[torch.Tensor]:
         allocator = self._allocator
         page_size = allocator.page_size
+        # DSV4-NPU allocator also needs req_pool_indices for C128 KV allocation and
+        # returns a DSV4OutCacheLoc bundle; hasattr-gated so others stay unchanged.
+        is_dsv4 = rows is not None and hasattr(allocator, "c128_attn_allocator")
+        num_new_pages: Optional[int] = None
         if (
-            page_size > 1
-            and seq_lens_cpu is not None
-            and tree_cache is not None
+            tree_cache is not None
             and getattr(tree_cache, "buffer_pipeline", None) is not None
+            and page_size > 1
+            and not is_dsv4
+            and seq_lens_cpu is not None
         ):
             # Paged decode allocates a page only when a sequence crosses a page
             # boundary. Exact page demand prevents over-requesting tokens that
@@ -410,10 +440,9 @@ class StaticKVStorage:
             # Over estimate the number of tokens: assume each request needs a new page.
             make_room(len(seq_lens) * page_size)
 
-        # DSV4-NPU allocator also needs req_pool_indices for C128 KV allocation and
-        # returns a DSV4OutCacheLoc bundle; hasattr-gated so others stay unchanged.
-        is_dsv4 = rows is not None and hasattr(allocator, "c128_attn_allocator")
         extra_alloc_kwargs = {}
+        if num_new_pages is not None and not is_npu():
+            extra_alloc_kwargs["num_new_pages"] = num_new_pages
         if req_to_token_write is not None:
             extra_alloc_kwargs["req_to_token_write"] = req_to_token_write
         if is_dsv4:

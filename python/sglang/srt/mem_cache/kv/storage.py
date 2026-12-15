@@ -302,14 +302,39 @@ class KVStorage:
         ``batch`` are for pools that need the step's context (static ones);
         a unified pool needs neither. ``receive``: a network receive writes
         the pages first."""
+        page_size = self._allocator.page_size
+        if (
+            tree_cache is not None
+            and getattr(tree_cache, "buffer_pipeline", None) is not None
+            and page_size > 1
+            and window_tails is None
+            and prefix_lens_cpu is not None
+            and seq_lens_cpu is not None
+        ):
+            num_new_pages = get_num_new_pages(
+                seq_lens=seq_lens_cpu,
+                page_size=page_size,
+                prefix_lens=prefix_lens_cpu,
+            )
+            if num_new_pages > 0:
+                make_room(num_new_pages * page_size)
+            return self._allocator.alloc_extend(
+                prefix_lens,
+                prefix_lens_cpu,
+                seq_lens,
+                seq_lens_cpu,
+                last_loc,
+                num_tokens,
+                consumer=_consumer(receive),
+                num_new_pages=num_new_pages,
+            )
+
         demand = self._allocator.get_extend_allocation_demand(
             prefix_lens_cpu,
             seq_lens_cpu,
-            conservative_num_tokens=num_tokens
-            + len(seq_lens_cpu) * self._allocator.page_size,
+            conservative_num_tokens=num_tokens + len(seq_lens_cpu) * page_size,
             shard_size=1,
         )
-
         make_room(demand)
         if window_tails is not None:
             return self._allocator.alloc_extend_swa_tail(
@@ -350,18 +375,29 @@ class KVStorage:
 
         page_size = self._allocator.page_size
         if (
-            page_size > 1
-            and seq_lens_cpu is not None
-            and tree_cache is not None
+            tree_cache is not None
             and getattr(tree_cache, "buffer_pipeline", None) is not None
+            and page_size > 1
+            and seq_lens_cpu is not None
         ):
             num_new_pages = get_num_new_pages(
                 seq_lens=seq_lens_cpu, page_size=page_size, decode=True
             )
             if num_new_pages > 0:
                 make_room(num_new_pages * page_size)
-        else:
-            make_room(len(seq_lens) * page_size)
+            if req_to_token_write is None:
+                return self._allocator.alloc_decode(
+                    seq_lens, seq_lens_cpu, last_loc, num_new_pages=num_new_pages
+                )
+            return self._allocator.alloc_decode(
+                seq_lens,
+                seq_lens_cpu,
+                last_loc,
+                req_to_token_write=req_to_token_write,
+                num_new_pages=num_new_pages,
+            )
+
+        make_room(len(seq_lens) * page_size)
         if req_to_token_write is None:
             return self._allocator.alloc_decode(seq_lens, seq_lens_cpu, last_loc)
         return self._allocator.alloc_decode(
