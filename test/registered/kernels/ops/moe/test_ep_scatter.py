@@ -426,45 +426,39 @@ class TestEpScatter(CustomTestCase):
         rows = torch.tensor(
             [[7.0] * hidden, [3.0] * hidden], dtype=torch.bfloat16, device="cuda"
         )
-        res = post_permute_deep_gemm_to_standard(
-            DeepGemmRunnerOutput(hidden_states=rows),
-            qinfo,
-            cfg,
-            {
-                "hidden_states_shape": (2, hidden),
-                "hidden_states_dtype": torch.bfloat16,
-                "hidden_states_device": "cuda",
-                "topk_ids": topk_ids,
-                "topk_weights": topk_weights,
-                "src2dst": src2dst,
-            },
-        )
+
+        def run(hidden_states, indices):
+            return post_permute_deep_gemm_to_standard(
+                DeepGemmRunnerOutput(hidden_states=hidden_states),
+                qinfo,
+                cfg,
+                {
+                    "hidden_states_shape": (2, hidden),
+                    "hidden_states_dtype": torch.bfloat16,
+                    "hidden_states_device": "cuda",
+                    "topk_ids": topk_ids,
+                    "topk_weights": topk_weights,
+                    "src2dst": indices,
+                },
+            )
+
+        res = run(rows, src2dst)
         expected = torch.zeros((2, 2, hidden), dtype=torch.bfloat16, device="cuda")
         expected[0, 1] = 7.0
         expected[1, 0] = 3.0
         torch.testing.assert_close(res.hidden_states, expected)
 
-        res_empty = post_permute_deep_gemm_to_standard(
-            DeepGemmRunnerOutput(
-                hidden_states=torch.empty(
-                    (0, hidden), dtype=torch.bfloat16, device="cuda"
-                )
-            ),
-            qinfo,
-            cfg,
-            {
-                "hidden_states_shape": (2, hidden),
-                "hidden_states_dtype": torch.bfloat16,
-                "hidden_states_device": "cuda",
-                "topk_ids": topk_ids,
-                "topk_weights": topk_weights,
-                "src2dst": torch.full((2, 2), -1, dtype=torch.int32, device="cuda"),
-            },
-        )
+        res_empty = run(rows[:0], torch.full_like(src2dst, -1))
         torch.testing.assert_close(
             res_empty.hidden_states,
             torch.zeros((2, 2, hidden), dtype=torch.bfloat16, device="cuda"),
         )
+
+        # Indexed consumers handle the sentinels and need the unexpanded rows.
+        cfg.no_combine_rows = True
+        indexed = run(rows, src2dst)
+        torch.testing.assert_close(indexed.hidden_states, rows)
+        torch.testing.assert_close(indexed.route_index, src2dst)
 
     def test_int64_offsets_beyond_int32_elements(self):
         free_bytes, _ = torch.cuda.mem_get_info()
