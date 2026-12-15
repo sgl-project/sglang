@@ -443,9 +443,36 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
         torch.testing.assert_close(w_p2, new_w[:, 4:8])
         torch.testing.assert_close(w_h2, new_w[:, 8:])
 
+    def test_direct_weight_update_refreshes_the_draft_split_weights(self):
+        """A direct tensor update (update_weights_from_tensor, load_format="direct")
+        skips load_weights; the ML4 DSpark draft must still refresh its derived copies."""
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+        from sglang.srt.models.dspark_mla import MistralLarge4DSparkModel
+
+        torch.manual_seed(0)
+        model = object.__new__(MistralLarge4DSparkModel)
+        nn.Module.__init__(model)
+        model.markov_head = MistralLarge4RNNHead(
+            vocab_size=16, markov_rank=4, hidden_size=8
+        )
+        model.markov_head._get_split_joint_weights()
+        new_w = torch.randn_like(model.markov_head.joint_proj.weight)
+        with (
+            patch.object(MistralLarge4DSparkModel, "_build_stacked_kv_a_weight"),
+            patch.object(MistralLarge4DSparkModel, "_build_fp8_weight_copies") as fp8,
+        ):
+            weight_updater._model_load_weights_direct(
+                model, [("markov_head.joint_proj.weight", new_w)]
+            )
+
+        fp8.assert_called_once()
+        w_sp, _, w_h = model.markov_head._get_split_joint_weights()
+        torch.testing.assert_close(w_sp, new_w[:, :8])
+        torch.testing.assert_close(w_h, new_w[:, 8:])
+
     def test_dspark_lm_head_dtype_none_keeps_native_on_sm100_ml4(self):
         from sglang.srt.arg_groups import speculative_hook
-        from sglang.srt.arg_groups.overrides import resolving_view
+        from sglang.srt.arg_groups.model_override_base import resolving_view
 
         hf_cfg = SimpleNamespace(model_type="mistral_large_4")
         platform = SimpleNamespace(is_sm100=True, is_blackwell=True, is_gfx95=False)

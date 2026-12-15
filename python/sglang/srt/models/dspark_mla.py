@@ -566,9 +566,16 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
             raise ValueError(
                 f"MLA DSpark draft checkpoint is missing Markov head weights: {missing}."
             )
+        self._refresh_derived_weights()
+
+    def _refresh_derived_weights(self) -> None:
         self._build_stacked_kv_a_weight()
         if isinstance(self.markov_head, MistralLarge4RNNHead):
             self.markov_head.refresh_split_joint_weights()
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        # Direct tensor updates write param.data without going through load_weights.
+        self._refresh_derived_weights()
 
     prune_to_ctx_kv_injection = DSparkDraftModel.prune_to_ctx_kv_injection
 
@@ -1068,6 +1075,9 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             for name, weight in weights
             if (target := mistral_large_4_dspark_weight_name(name)) is not None
         )
+
+    def _refresh_derived_weights(self) -> None:
+        super()._refresh_derived_weights()
         self._build_fp8_weight_copies()
 
     def _build_fp8_weight_copies(self) -> None:
