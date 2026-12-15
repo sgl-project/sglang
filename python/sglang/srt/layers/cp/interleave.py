@@ -29,7 +29,7 @@ After all-gather, tokens are restored to the original order:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -128,8 +128,69 @@ def cp_interleave_to_sequence_order(hidden_states, forward_batch):
 
 
 def _use_interleave_rows(x) -> bool:
-    """interleave_rows is a Triton kernel: any GPU device, contiguous rows."""
-    return x.device.type != "cpu" and x.is_contiguous()
+    """interleave_rows is a Triton kernel: any GPU device, contiguous >=2D rows."""
+    return x.device.type != "cpu" and x.ndim >= 2 and x.is_contiguous()
+
+
+def interleave_gather_layout(
+    metadata: InterleaveContextParallelMetadata,
+    *,
+    cp_rank: int,
+    cp_size: int,
+    local_rows: int,
+) -> Tuple[int, int]:
+    total_tokens = int(metadata.total_seq_lens)
+    if total_tokens < 0:
+        raise RuntimeError(
+            f"Invalid interleave CP total_seq_lens={total_tokens}; expected >= 0."
+        )
+    logical_rank_lens = (
+        metadata.per_rank_logical_token or metadata.per_rank_actual_token
+    )
+    local_logical_len = logical_rank_lens[cp_rank]
+    if local_rows < local_logical_len:
+        raise RuntimeError(
+            "Interleave CP gather received an unexpected local token count: "
+            f"rank={cp_rank}, got={local_rows}, "
+            f"expected_at_least={local_logical_len}, "
+            f"total={total_tokens}, cp_size={cp_size}."
+        )
+    return local_logical_len, max(metadata.per_rank_actual_token)
+
+
+def interleave_global_order(
+    gathered: torch.Tensor,
+    metadata: InterleaveContextParallelMetadata,
+    *,
+    cp_size: int,
+    physical_rank_len: int,
+) -> torch.Tensor:
+    """Restore global logical token order from rank-major gathered slots."""
+    if metadata.gather_index is not None:
+        return gathered.index_select(0, metadata.gather_index)
+
+    total_tokens = int(metadata.total_seq_lens)
+    if total_tokens == 0:
+        return gathered[:0]
+    # Uniform physical slots per rank: one coalesced interleave kernel (or
+    # strided transpose + reshape on CPU / 1D) restores logical token order for
+    # both even and uneven total_tokens without building an int64 index tensor.
+    if total_tokens <= cp_size * physical_rank_len:
+        if _use_interleave_rows(gathered):
+            from sglang.kernels.ops.memory.interleave_rows import interleave_rows
+
+            return interleave_rows(gathered, cp_size, total_tokens)
+        return (
+            gathered.view(cp_size, physical_rank_len, *gathered.shape[1:])
+            .transpose(0, 1)
+            .reshape(cp_size * physical_rank_len, *gathered.shape[1:])[:total_tokens]
+        )
+
+    flat_indices = torch.arange(total_tokens, device=gathered.device)
+    gather_indices = (
+        flat_indices % cp_size
+    ) * physical_rank_len + flat_indices // cp_size
+    return gathered.index_select(0, gather_indices)
 
 
 def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows):
@@ -232,14 +293,9 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             return input_[indices]
 
         tokens = len(input_)
-        if tokens % cp_size != 0:
-            cur_len = tokens // cp_size + (tokens % cp_size > cp_rank)
-            if cur_len == 0:
-                return input_.new_empty(0, *input_.shape[1:])
-            indices = torch.arange(cp_rank, tokens, cp_size, device=input_.device)
-            return input_[indices]
-
-        return input_.view(-1, cp_size, *input_.shape[1:])[:, cp_rank].contiguous()
+        if tokens <= cp_rank:
+            return input_[:0]
+        return input_[cp_rank:tokens:cp_size].contiguous()
 
     def local_q_indices(self, num_tokens: int, forward_batch) -> Any:
         device = getattr(getattr(forward_batch, "input_ids", None), "device", None)
@@ -288,30 +344,103 @@ class InterleaveCPStrategy(ContextParallelStrategy):
     ) -> Any:
         return self._gather_interleaved_tensor(x, forward_batch)
 
+    def gather_kv_cache_many(
+        self,
+        parts: Sequence[torch.Tensor],
+        forward_batch,
+        stream: Optional[Any] = None,
+    ) -> Tuple[torch.Tensor, ...]:
+        if not parts:
+            return ()
+        if len(parts) == 1:
+            return (self._gather_interleaved_tensor(parts[0], forward_batch),)
+        local_rows = parts[0].shape[0]
+        packable_dtypes = (
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
+            torch.float8_e4m3fn,
+        )
+        if not all(
+            p.ndim == 2
+            and p.shape[0] == local_rows
+            and p.device == parts[0].device
+            and p.dtype in packable_dtypes
+            and (p.shape[1] * p.element_size()) % 2 == 0
+            for p in parts
+        ):
+            return tuple(
+                self._gather_interleaved_tensor(p, forward_batch) for p in parts
+            )
+
+        metadata = getattr(forward_batch, "attn_cp_metadata", None)
+        if metadata is None:
+            raise RuntimeError("Interleave CP gather requires attn_cp_metadata.")
+
+        local_logical_len, physical_rank_len = interleave_gather_layout(
+            metadata,
+            cp_rank=self.cp_rank,
+            cp_size=self.cp_size,
+            local_rows=local_rows,
+        )
+        if physical_rank_len == 0:
+            return tuple(p.new_empty((0, p.shape[1])) for p in parts)
+
+        widths = [(p.shape[1] * p.element_size()) // 2 for p in parts]
+        total_width = sum(widths)
+        if total_width == 0:
+            total_tokens = int(metadata.total_seq_lens)
+            return tuple(p.new_empty((total_tokens, p.shape[1])) for p in parts)
+
+        alloc = torch.empty if local_logical_len == physical_rank_len else torch.zeros
+        padded = alloc(
+            (physical_rank_len, total_width),
+            dtype=torch.bfloat16,
+            device=parts[0].device,
+        )
+        col = 0
+        for part, width in zip(parts, widths):
+            if width and local_logical_len:
+                part_slice = part[:local_logical_len].contiguous()
+                padded[:local_logical_len, col : col + width] = (
+                    part_slice
+                    if part_slice.dtype == torch.bfloat16
+                    else part_slice.view(torch.bfloat16)
+                )
+            col += width
+
+        with use_symmetric_memory(
+            get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
+        ):
+            gathered = padded.new_empty((self.cp_size * physical_rank_len, total_width))
+        attn_cp_all_gather_into_tensor(gathered, padded)
+        ordered = interleave_global_order(
+            gathered,
+            metadata,
+            cp_size=self.cp_size,
+            physical_rank_len=physical_rank_len,
+        )
+        outputs = []
+        col = 0
+        for part, width in zip(parts, widths):
+            piece = ordered[:, col : col + width].contiguous()
+            outputs.append(
+                piece if part.dtype == torch.bfloat16 else piece.view(part.dtype)
+            )
+            col += width
+        return tuple(outputs)
+
     def _gather_interleaved_tensor(self, x: Any, forward_batch) -> Any:
         metadata = getattr(forward_batch, "attn_cp_metadata", None)
         if metadata is None:
             raise RuntimeError("Interleave CP gather requires attn_cp_metadata.")
 
-        total_tokens = int(metadata.total_seq_lens)
-        if total_tokens < 0:
-            raise RuntimeError(
-                f"Invalid interleave CP total_seq_lens={total_tokens}; expected >= 0."
-            )
-
-        logical_rank_lens = (
-            metadata.per_rank_logical_token or metadata.per_rank_actual_token
+        local_logical_len, physical_rank_len = interleave_gather_layout(
+            metadata,
+            cp_rank=self.cp_rank,
+            cp_size=self.cp_size,
+            local_rows=x.shape[0],
         )
-        local_logical_len = logical_rank_lens[self.cp_rank]
-        if x.shape[0] < local_logical_len:
-            raise RuntimeError(
-                "Interleave CP gather received an unexpected local token count: "
-                f"rank={self.cp_rank}, got={x.shape[0]}, "
-                f"expected_at_least={local_logical_len}, "
-                f"total={total_tokens}, cp_size={self.cp_size}."
-            )
-
-        physical_rank_len = max(metadata.per_rank_actual_token)
         if physical_rank_len == 0:
             return x.new_empty((0, *x.shape[1:]))
 
@@ -328,31 +457,12 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         ):
             gathered = x.new_empty((self.cp_size * physical_rank_len, *x.shape[1:]))
         attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
-
-        if metadata.gather_index is not None:
-            return gathered.index_select(0, metadata.gather_index)
-
-        # Equal per-rank lengths: one interleave copy restores the original
-        # token order; cheaper than the index_select fallback below.
-        actual = metadata.per_rank_actual_token
-        if total_tokens == self.cp_size * physical_rank_len and all(
-            int(n) == physical_rank_len for n in actual
-        ):
-            if _use_interleave_rows(gathered):
-                from sglang.kernels.ops.memory.interleave_rows import interleave_rows
-
-                return interleave_rows(gathered, self.cp_size, total_tokens)
-            return (
-                gathered.view(self.cp_size, physical_rank_len, *x.shape[1:])
-                .transpose(0, 1)
-                .reshape(total_tokens, *x.shape[1:])
-            )
-
-        flat_indices = torch.arange(total_tokens, device=x.device)
-        gather_indices = (
-            flat_indices % self.cp_size
-        ) * physical_rank_len + flat_indices // self.cp_size
-        return gathered.index_select(0, gather_indices)
+        return interleave_global_order(
+            gathered,
+            metadata,
+            cp_size=self.cp_size,
+            physical_rank_len=physical_rank_len,
+        )
 
     def get_supported_attention_backend(self):
         return [CPAttentionBackendKind.DSA]
