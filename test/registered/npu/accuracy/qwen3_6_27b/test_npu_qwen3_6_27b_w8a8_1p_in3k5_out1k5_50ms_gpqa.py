@@ -107,6 +107,7 @@ class TestNPUQwen3_6_27B_1P_In3k5_Out1k5_gpqa(TestNpuAccuracyTestCaseBase):
     envs = QWEN3_6_27B_3K5_1K5_ENVS
     other_args = QWEN3_6_27B_3K5_1K5_OTHER_ARGS
     max_retries = 2
+    # Accuracy metric referenced from https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-27B-w8a8
     accuracy = 0.854
     datasets = ["gpqa_diamond"]
     few_shot_num = 0
