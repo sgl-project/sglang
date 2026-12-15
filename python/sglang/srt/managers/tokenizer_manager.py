@@ -1112,7 +1112,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._cancel_retirement_enqueues: Dict[str, ReqState] = {}
         self._cancel_retirement_abort_marks: Dict[str, ReqState] = {}
         self._cancel_retirement_wait_instance_ids: Dict[str, str] = {}
-        self._cancel_retirement_deferred_aborts: Dict[str, ReqState] = {}
         self._health_check_rids = HealthCheckRids()
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
@@ -3814,23 +3813,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 marked_abort = False
 
                 def _resolve_dispatch_unknown() -> None:
-                    replay = False
                     if marked_abort:
-                        marked_state = self._cancel_retirement_abort_marks.pop(
-                            cancellation_id, None
+                        marked_state = self._cancel_retirement_abort_marks.get(
+                            cancellation_id
                         )
                         if marked_state is state:
-                            if (
-                                self._cancel_retirement_wait_instance_ids.get(
-                                    instance_id
-                                )
-                                == cancellation_id
-                            ):
-                                self._cancel_retirement_wait_instance_ids.pop(
-                                    instance_id, None
-                                )
-                            replay = self._restore_rejected_abort(
-                                rid, instance_id, state
+                            self._restore_rejected_abort(rid, instance_id, state)
+                            self._release_cancel_retirement_wait(
+                                cancellation_id, instance_id
                             )
                     registry.resolve(
                         CancellationRetirementOutput(
@@ -3841,8 +3831,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             reason="Cancellation dispatch failed; retirement is unknown",
                         )
                     )
-                    if replay:
-                        self._replay_deferred_abort(rid)
 
                 try:
                     enqueue_future = self._dispatch_to_scheduler(
@@ -3863,19 +3851,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         )
 
                         def _release_abort_mark(fut: asyncio.Future) -> None:
-                            replay = False
                             output = fut.result()
                             if output.status != "retired":
                                 marked_state = self._cancel_retirement_abort_marks.get(
                                     cancellation_id
                                 )
                                 if marked_state is state:
-                                    replay = self._restore_rejected_abort(
+                                    self._restore_rejected_abort(
                                         rid, instance_id, state
                                     )
-                            self._release_cancel_retirement_wait(cancellation_id)
-                            if replay:
-                                self._replay_deferred_abort(rid)
+                            self._release_cancel_retirement_wait(
+                                cancellation_id, instance_id
+                            )
 
                         # Bound marker ownership to the same five-minute receipt,
                         # including local expiry if a scheduler reply is lost.
@@ -3901,67 +3888,47 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def _restore_rejected_abort(
         self, rid: str, instance_id: str, state: ReqState
-    ) -> bool:
-        """Restore a rejected wait and return whether deferred abort needs replay."""
-        deferred_state = self._cancel_retirement_deferred_aborts.pop(instance_id, None)
-        current = self.rid_to_state.get(rid)
-        if current is not state or state.request_instance_id != instance_id:
-            return False
-        state.abort_sent = False
-        return deferred_state is state
+    ) -> None:
+        """Allow an ordinary abort after a rejected wait for the same instance."""
+        if (
+            self.rid_to_state.get(rid) is state
+            and state.request_instance_id == instance_id
+        ):
+            state.abort_sent = False
 
-    def _replay_deferred_abort(self, rid: str) -> None:
-        try:
-            self.abort_request(rid, metric_already_recorded=True)
-        except Exception:
-            logger.exception(
-                "Failed to replay ordinary abort for rejected retirement %s", rid
-            )
-
-    def _release_cancel_retirement_wait(self, cancellation_id: str) -> None:
-        marked_state = self._cancel_retirement_abort_marks.pop(cancellation_id, None)
-        if marked_state is None:
-            for instance_id, current_id in list(
-                self._cancel_retirement_wait_instance_ids.items()
-            ):
-                if current_id == cancellation_id:
-                    self._cancel_retirement_wait_instance_ids.pop(instance_id, None)
-                    self._cancel_retirement_deferred_aborts.pop(instance_id, None)
-            return
-        instance_id = marked_state.request_instance_id
+    def _release_cancel_retirement_wait(
+        self, cancellation_id: str, instance_id: str
+    ) -> None:
         if (
             self._cancel_retirement_wait_instance_ids.get(instance_id)
             == cancellation_id
         ):
-            self._cancel_retirement_wait_instance_ids.pop(instance_id, None)
-        self._cancel_retirement_deferred_aborts.pop(instance_id, None)
+            self._cancel_retirement_wait_instance_ids.pop(instance_id)
+            self._cancel_retirement_abort_marks.pop(cancellation_id, None)
 
     def _handle_cancel_retirement_output(self, recv_obj: CancellationRetirementOutput):
-        marks = getattr(self, "_cancel_retirement_abort_marks", None)
-        marked_state = (
-            marks.pop(recv_obj.cancellation_id, None) if marks is not None else None
-        )
-        replay = False
+        marked_state = self._cancel_retirement_abort_marks.get(recv_obj.cancellation_id)
+        if marked_state is not None and (
+            marked_state.request_instance_id != recv_obj.request_instance_id
+            or marked_state.obj.rid != recv_obj.rid
+        ):
+            return
         if (
             recv_obj.status == "unsupported" or recv_obj.reason == "receipt_capacity"
         ) and marked_state is not None:
             # Restore ordinary cancellation before removing the wait-owned index.
-            replay = self._restore_rejected_abort(
+            self._restore_rejected_abort(
                 recv_obj.rid, recv_obj.request_instance_id, marked_state
             )
-        self._release_cancel_retirement_wait(recv_obj.cancellation_id)
+        if marked_state is not None:
+            self._release_cancel_retirement_wait(
+                recv_obj.cancellation_id, recv_obj.request_instance_id
+            )
         registry = self._cancel_retirement_registry
         if registry is not None:
             registry.resolve(recv_obj)
-        if replay:
-            self._replay_deferred_abort(recv_obj.rid)
 
-    def abort_request(
-        self,
-        rid: str = "",
-        abort_all: bool = False,
-        metric_already_recorded: bool = False,
-    ):
+    def abort_request(self, rid: str = "", abort_all: bool = False):
         # Empty rid would startswith-match every request on the scheduler.
         if not abort_all and not rid:
             logger.warning("Ignore abort_request with empty rid and abort_all=False")
@@ -3978,7 +3945,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         # The ordinary AbortReq follows the CancellationRetirementReq
                         # on the same socket. The scheduler sees the target already
                         # cancelled and the AbortReq also covers any prefix-related
-                        # RIDs. No need to scan for siblings or defer.
+                        # RIDs.
                         cancellation_id = self._cancel_retirement_wait_instance_ids.pop(
                             instance_id
                         )
@@ -3987,7 +3954,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             is state
                         ):
                             self._cancel_retirement_abort_marks.pop(cancellation_id)
-                        self._cancel_retirement_deferred_aborts.pop(instance_id, None)
                     else:
                         return
                 newly_aborted = True
@@ -4013,20 +3979,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for pending in self.rid_to_state.values():
                 if not pending.dispatched and not pending.waiting_at_pause_gate:
                     pending.abort_sent = True
-        if (
-            self.enable_metrics
-            and not metric_already_recorded
-            and (
-                state is None
-                or abort_all
-                or (newly_aborted and not state.abort_metric_recorded)
-            )
+        if self.enable_metrics and (
+            state is None
+            or abort_all
+            or (newly_aborted and not state.abort_metric_recorded)
         ):
             # TODO: also use custom_labels from the request
             self.metrics_collector.observe_one_aborted_request(
                 self.metrics_collector.labels
             )
-        if state is not None and (newly_aborted or metric_already_recorded):
+        if state is not None and newly_aborted:
             state.abort_metric_recorded = True
 
     async def pause_generation(self, obj: PauseGenerationReqInput):

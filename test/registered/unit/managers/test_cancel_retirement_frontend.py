@@ -324,22 +324,18 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         )
         state.abort_sent = True
         self.tm.abort_request(state.obj.rid)
-        self.assertNotIn(
-            state.request_instance_id,
-            self.tm._cancel_retirement_deferred_aborts,
-        )
+        await self._no_request()
+        self.assertIs(self.tm._cancel_retirement_abort_marks["other-wait"], other)
 
-        # A repeat abort during a wait releases the wait and sends AbortReq
-        # immediately instead of deferring and scanning for prefix siblings.
+        # A repeat abort during a wait releases the wait and sends AbortReq immediately.
         self.tm._cancel_retirement_abort_marks["current-wait"] = state
         self.tm._cancel_retirement_wait_instance_ids[state.request_instance_id] = (
             "current-wait"
         )
         self.tm.abort_request(state.obj.rid)
-        self.assertNotIn(
-            state.request_instance_id,
-            self.tm._cancel_retirement_deferred_aborts,
-        )
+        abort_req = await self._next_request()
+        self.assertIsInstance(abort_req, AbortReq)
+        self.assertEqual(abort_req.rid, state.obj.rid)
         self.assertNotIn(
             state.request_instance_id,
             self.tm._cancel_retirement_wait_instance_ids,
@@ -355,15 +351,12 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
             )
         )
         self.assertNotIn(
-            state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
-        )
-        self.assertNotIn(
             state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
         )
 
         state.request_instance_id = None
-        self.tm._cancel_retirement_deferred_aborts.pop("ignored", None)
         self.tm.abort_request(state.obj.rid)
+        await self._no_request()
 
     async def test_dispatched_wait_marks_abort_once_and_deduplicates_disconnect(self):
         state = self._state()
@@ -377,22 +370,14 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertIsInstance(control, CancellationRetirementReq)
         self.assertTrue(state.abort_sent)
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
-        # A repeat abort during a wait now releases the wait and sends AbortReq
-        # immediately. No deferral.
+        # A repeat abort releases the wait and sends AbortReq immediately.
         self.tm.abort_request(state.obj.rid)
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
         abort_req = await self._next_request()
         self.assertIsInstance(abort_req, AbortReq)
 
-        self.assertNotIn(
-            state.request_instance_id,
-            self.tm._cancel_retirement_deferred_aborts,
-        )
         self._receipt(control)
         await asyncio.sleep(0)
-        self.assertNotIn(
-            state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
-        )
         self.assertNotIn(
             state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
         )
@@ -406,17 +391,15 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertEqual(pending.status_code, 202)
         control = await self._next_request()
 
-        self.tm.abort_request("job")
+        states = Mock(wraps=self.tm.rid_to_state)
+        states.values.side_effect = AssertionError("repeat abort scanned live requests")
+        with patch.object(self.tm, "rid_to_state", states):
+            self.tm.abort_request("job")
         ordinary = await self._next_request()
         self.assertIsInstance(ordinary, AbortReq)
         self.assertTrue(ordinary.matches("job"))
         self.assertTrue(ordinary.matches("job-child"))
-        self.assertNotIn(
-            state.request_instance_id,
-            self.tm._cancel_retirement_deferred_aborts,
-        )
-
-        # A successful exact wait must neither clear nor replay this fan-out.
+        # A successful exact wait keeps the ordinary abort marked as sent.
         self._receipt(control)
         await asyncio.sleep(0)
         self.assertTrue(state.abort_sent)
@@ -434,22 +417,19 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertEqual(pending.status_code, 202)
         control = await self._next_request()
         self.tm._release_req_states_on_failure({state.obj.rid: state})
+        ordinary = await self._next_request()
+        self.assertIsInstance(ordinary, AbortReq)
+        self.assertEqual(ordinary.rid, state.obj.rid)
         self._receipt(control, status="unknown", reason="receipt_capacity")
-
         capacity = await self._cancel()
         self.assertEqual(capacity.status_code, 429)
         self.assertEqual(capacity.json()["status"], "unknown")
         self.assertEqual(capacity.json()["reason"], "receipt_capacity")
-        replayed = await self._next_request()
-        self.assertIsInstance(replayed, AbortReq)
-        self.assertEqual(replayed.rid, state.obj.rid)
+        await self._no_request()
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
         self.assertFalse(self.tm._cancel_retirement_abort_marks)
         self.assertNotIn(
             state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
-        )
-        self.assertNotIn(
-            state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
         )
 
     async def test_forwarded_abort_for_remote_worker_restores_dispatch_metric(self):
@@ -542,37 +522,34 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.tm.abort_request(new_state.obj.rid)
         await self._no_request()
 
-    async def test_disconnect_during_wait_replays_after_scheduler_rejection(self):
+    async def test_disconnect_abort_is_sent_once_when_wait_is_rejected(self):
         state = self._state()
         pending = await self._cancel()
         self.assertEqual(pending.status_code, 202)
         control = await self._next_request()
 
-        # Disconnect during wait now sends AbortReq immediately (no deferral).
+        # Disconnect during the wait sends AbortReq immediately.
         self.tm._release_req_states_on_failure({state.obj.rid: state})
         abort_req = await self._next_request()
         self.assertIsInstance(abort_req, AbortReq)
         self.assertEqual(abort_req.rid, state.obj.rid)
         self._receipt(control, status="unsupported", reason="unsupported_request_queue")
 
-        # No deferred abort to replay since the abort was already sent.
         await self._no_request()
         rejected = await self._cancel()
         self.assertEqual(rejected.status_code, 422)
 
-    async def test_deferred_abort_is_not_replayed_into_reused_rid(self):
+    async def test_rejected_wait_does_not_abort_reused_rid(self):
         old_state = self._state(instance="instance-a")
         pending = await self._cancel()
         self.assertEqual(pending.status_code, 202)
         control = await self._next_request()
-        # Repeat abort during wait sends AbortReq immediately (no deferral).
         self.tm.abort_request(old_state.obj.rid)
         abort_req = await self._next_request()
         self.assertIsInstance(abort_req, AbortReq)
 
         new_state = self._state(instance="instance-b")
         self._receipt(control, status="unsupported", reason="unsupported_request_queue")
-        # No deferred abort to replay; new_state must not be affected.
         await self._no_request()
         self.assertFalse(new_state.abort_sent)
 
@@ -693,6 +670,10 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         )
 
         self._receipt(new_request, instance=old_request.request_instance_id)
+        self.assertEqual(
+            self.tm._cancel_retirement_wait_instance_ids[new_state.request_instance_id],
+            new_request.cancellation_id,
+        )
         self._receipt(old_request)
         self.assertEqual((await self._cancel("old-operation")).status_code, 200)
         self.assertEqual((await self._cancel("new-operation")).status_code, 202)
@@ -721,7 +702,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertEqual(retry.json()["status"], "retired")
         await self._no_request()
 
-    async def test_enqueue_failure_replays_deferred_disconnect(self):
+    async def test_enqueue_failure_does_not_repeat_disconnect_abort(self):
         loop = asyncio.get_running_loop()
         state = self._state()
         enqueue_future = loop.create_future()
@@ -733,7 +714,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
             return original_dispatch(obj)
 
         with patch.object(self.tm, "_dispatch_to_scheduler", side_effect=dispatch):
-            pending = await self._cancel("enqueue-failure-replay")
+            pending = await self._cancel("enqueue-failure-disconnect")
             self.assertEqual(pending.status_code, 202)
             # Disconnect during pending enqueue sends AbortReq immediately.
             self.tm._release_req_states_on_failure({state.obj.rid: state})
@@ -742,18 +723,13 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
             self.assertEqual(abort_req.rid, state.obj.rid)
 
             enqueue_future.set_exception(zmq.ZMQError("send failed"))
-            # The abort was already sent; no deferred replay needed.
             await asyncio.sleep(0)
             await self._no_request()
-            failed = await self._cancel("enqueue-failure-replay")
+            failed = await self._cancel("enqueue-failure-disconnect")
             self.assertEqual(failed.status_code, 409)
             self.assertTrue(state.abort_sent)
             self.assertNotIn(
-                state.request_instance_id,
-                self.tm._cancel_retirement_deferred_aborts,
-            )
-            self.assertNotIn(
-                "enqueue-failure-replay",
+                "enqueue-failure-disconnect",
                 self.tm._cancel_retirement_abort_marks,
             )
             self.assertNotIn(
@@ -761,10 +737,6 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
                 self.tm._cancel_retirement_wait_instance_ids,
             )
             self.tm.abort_request(state.obj.rid)
-            self.assertNotIn(
-                state.request_instance_id,
-                self.tm._cancel_retirement_deferred_aborts,
-            )
             await self._no_request()
 
     async def test_enqueue_failure_does_not_replay_into_reused_rid(self):
@@ -781,7 +753,6 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         with patch.object(self.tm, "_dispatch_to_scheduler", side_effect=dispatch):
             pending = await self._cancel("enqueue-failure-reuse")
             self.assertEqual(pending.status_code, 202)
-            # Repeat abort during wait sends AbortReq immediately (no deferral).
             self.tm.abort_request(old_state.obj.rid)
             abort_req = await self._next_request()
             self.assertIsInstance(abort_req, AbortReq)
@@ -793,7 +764,6 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
                     break
                 await asyncio.sleep(0)
             self.assertFalse(self.tm._cancel_retirement_abort_marks)
-            # No deferred abort to replay into the new RID.
             await self._no_request()
             self.assertFalse(new_state.abort_sent)
 
@@ -965,7 +935,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertEqual(expired.json()["status"], "unknown")
         self.assertIn("expired", expired.json()["reason"].lower())
 
-    async def test_unresolved_expiry_restores_deferred_abort(self):
+    async def test_wait_expiry_does_not_repeat_disconnect_abort(self):
         self.tm._cancel_retirement_registry = CancellationRetirementRegistry(
             capacity=1, ttl_seconds=0
         )
@@ -973,20 +943,15 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         pending = await self._cancel()
         self.assertEqual(pending.status_code, 202)
         await self._next_request()
-        # Disconnect during wait sends AbortReq immediately (no deferral).
         self.tm._release_req_states_on_failure({state.obj.rid: state})
         abort_req = await self._next_request()
         self.assertIsInstance(abort_req, AbortReq)
         other = await self._cancel("other-operation", rid="missing")
         self.assertEqual(other.status_code, 409)
-        # No deferred abort to replay; the abort was already sent above.
         await self._no_request()
         self.assertTrue(state.abort_metric_recorded)
         self.assertNotIn(
             state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
-        )
-        self.assertNotIn(
-            state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
         )
 
     async def test_expiry_does_not_replay_into_reused_rid(self):
@@ -997,7 +962,6 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         pending = await self._cancel()
         self.assertEqual(pending.status_code, 202)
         await self._next_request()
-        # Repeat abort during wait sends AbortReq immediately (no deferral).
         self.tm.abort_request(old_state.obj.rid)
         abort_req = await self._next_request()
         self.assertIsInstance(abort_req, AbortReq)
@@ -1005,10 +969,6 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         other = await self._cancel("other-operation", rid="missing")
         self.assertEqual(other.status_code, 409)
         self.assertIs(self.tm.rid_to_state[old_state.obj.rid], new_state)
-        self.assertNotIn(
-            old_state.request_instance_id,
-            self.tm._cancel_retirement_deferred_aborts,
-        )
         self.assertFalse(new_state.abort_sent)
         await self._no_request()
 
@@ -1110,6 +1070,35 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         response = await asyncio.wait_for(waiter, 1)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "retired")
+
+    async def test_terminal_enqueue_failures_bind_unknown_receipt(self):
+        self._state()
+
+        def enqueue(req):
+            if req.cancellation_id == "raise":
+                raise OSError("enqueue failed")
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+            if req.cancellation_id == "already-failed":
+                future.set_exception(OSError("enqueue failed"))
+            else:
+                loop.call_soon(future.cancel)
+            return future
+
+        with patch.object(
+            self.tm, "_dispatch_to_scheduler", side_effect=enqueue
+        ) as send:
+            for key, timeout in (("raise", 0), ("already-failed", 0), ("cancelled", 1)):
+                with self.subTest(cancellation_id=key):
+                    answer = await self._cancel(key, timeout=timeout)
+                    self.assertEqual(answer.status_code, 409)
+                    self.assertEqual(answer.json()["status"], "unknown")
+                    self.assertEqual(
+                        answer.json()["reason"],
+                        "Cancellation dispatch failed; retirement is unknown",
+                    )
+                    self.assertEqual((await self._cancel(key)).json(), answer.json())
+            self.assertEqual(send.call_count, 3)
 
 
 if __name__ == "__main__":
