@@ -1876,9 +1876,7 @@ def _auto_choose_speculative_params(server_args: ServerArgs, model_arch: str) ->
     cfg = resolving_view(server_args)
     if cfg.speculative_algorithm == "STANDALONE":
         return (3, 1, 4)
-    if model_arch in ["LlamaForCausalLM"]:
-        return (5, 4, 8)
-    elif model_arch in ["Grok1ForCausalLM", "Grok1VForCausalLM"]:
+    if model_arch in ("LlamaForCausalLM", "Grok1ForCausalLM", "Grok1VForCausalLM"):
         return (5, 4, 8)
     elif model_arch == ERNIE5_5_MOE_ARCH:
         # One ECHO step; the cookbook's low-latency recipes pass 2.
