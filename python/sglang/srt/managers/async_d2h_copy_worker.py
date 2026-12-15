@@ -97,6 +97,9 @@ class AsyncD2HCopyWorker:
             finally:
                 # Signal on failure too, so the caller never hangs.
                 done.set_done(error=error)
+            # Release the finished job before blocking on the next one, so an
+            # idle worker doesn't keep copy_fn's captured tensors alive.
+            del item, src_ready, copy_fn, done, error
 
     def shutdown(self, timeout: float = 2.0):
         """Signal the worker to stop and join it (best-effort, bounded wait)."""
