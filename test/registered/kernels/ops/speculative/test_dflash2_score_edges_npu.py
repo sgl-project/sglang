@@ -49,12 +49,16 @@ class TestDFlash2ScoreEdgesNPU(CustomTestCase):
             patch.object(dflash, "_score_edges", wraps=dflash._score_edges) as fallback,
         ):
             build()
+            fallback.reset_mock()
             with torch.npu.graph(graph):
                 actual = build()
         self.assertEqual(fallback.called, k != 16)
 
         # Replay must read the new strided anchors, including at batch boundaries.
         anchors.copy_(block_ids[:, -1])
+        # A middle slot supplies successors here and predecessors at the next slot.
+        middle = ids[:, slots // 2]
+        middle.copy_((middle + 1) % vocab)
         graph.replay()
         expected = build()
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
