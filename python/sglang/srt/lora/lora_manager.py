@@ -357,6 +357,7 @@ class LoRAManager:
             self.lora_refs[lora_ref.lora_id] = lora_ref
             self.num_pinned_loras += int(lora_ref.pinned)
         except Exception as e:
+            self.configs.pop(lora_ref.lora_id, None)
             return self.create_lora_update_result(
                 success=False,
                 error_message=str(e),
@@ -408,9 +409,11 @@ class LoRAManager:
         incompatible = memory_pool and not memory_pool.can_support(lora_config)
         if incompatible:
             raise ValueError(
-                f"LoRA adapter {lora_ref.lora_name} with rank {lora_config.r} is incompatible with the current "
-                "LoRA memory pool configuration. Please ensure that the LoRA adapter's rank is within the configured "
-                "`--max-lora-rank` and that the target modules are included in `--lora-target-modules`."
+                f"LoRA adapter {lora_ref.lora_name} with rank {lora_config.r} and target modules "
+                f"{lora_config.target_modules} is incompatible with the current LoRA memory pool "
+                f"configuration (`--max-lora-rank` {memory_pool.max_lora_rank}, `--lora-target-modules` "
+                f"{sorted(memory_pool.target_modules)}). Please ensure that the LoRA adapter's rank is within the "
+                "configured `--max-lora-rank` and that the target modules are included in `--lora-target-modules`."
             )
 
         # Ensure pinned LoRA adapters does not exceed maximal limit or cause starvation.
@@ -1062,6 +1065,7 @@ class LoRAManager:
             self.lora_refs[lora_ref.lora_id] = lora_ref
             self.num_pinned_loras += int(lora_ref.pinned)
         except Exception as e:
+            self.configs.pop(lora_ref.lora_id, None)
             return self.create_lora_update_result(
                 success=False,
                 error_message=str(e),
