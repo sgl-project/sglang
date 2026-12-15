@@ -2,7 +2,9 @@
 #![allow(unused_variables)]
 
 pub use crate::cache_action::{BackupKV, CacheAction, CacheActions};
-use crate::cache_action::{FreeDeviceKV, FreeDeviceKVFullOnly, UpdatePendingBackupOnNodeSplit};
+use crate::cache_action::{
+    DeviceFree, DeviceFrees, FreeDeviceKV, FreeDeviceKVFullOnly, UpdatePendingBackupOnNodeSplit,
+};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
@@ -327,7 +329,7 @@ pub(crate) struct InsertWalkState<K: ChildKeyType> {
     result: Option<InsertResult>,
     /// Emitted actions awaiting the next barrier flush (or the final step).
     pub(crate) pending_actions: CacheActions,
-    /// The node the walk's last buffer-only backup ended on; later chains stop there.
+    /// The node the walk's last queued backup ended on; later chains stop there.
     backup_chain_tail: Option<NodeId>,
 }
 
@@ -614,7 +616,7 @@ impl Default for CacheInitParams {
 #[derive(Default, Debug)]
 pub struct EvictionStepResult {
     pub tracker: HashMap<ComponentType, usize>,
-    pub device_frees: HashMap<ComponentType, Vec<Tensor>>,
+    pub device_frees: DeviceFrees,
     pub host_frees: HashMap<ComponentType, Vec<Tensor>>,
     pub cache_actions: CacheActions,
     pub backup_kv: Option<BackupKV>,
@@ -1305,7 +1307,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeId,
         component_type: ComponentType,
         params: &DecLockRefParams,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Result<(), NodeAccessError> {
@@ -1333,7 +1335,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         node_id: NodeId,
         params: &DecLockRefParams,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Result<(), NodeAccessError> {
@@ -2305,12 +2307,21 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 }));
             }
             if swa_already_freed < dup_len {
+                let start = dup_start + swa_already_freed;
+                // The duplicates are the request's own pages, allocated under
+                // the insert's rotation base.
+                let rotation_phase = state
+                    .rotation_base
+                    .map(|base| base + ((cursor + start) / self.page_size) as i64);
                 state.pending_actions.push(Box::new(FreeDeviceKV {
-                    indices: vec![value_slice.narrow(
-                        0,
-                        (dup_start + swa_already_freed) as i64,
-                        (dup_len - swa_already_freed) as i64,
-                    )],
+                    indices: vec![DeviceFree {
+                        value: value_slice.narrow(
+                            0,
+                            start as i64,
+                            (dup_len - swa_already_freed) as i64,
+                        ),
+                        rotation_phase,
+                    }],
                 }));
             }
         }
@@ -3273,7 +3284,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeIdx_,
         medium: StorageMedium,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -3299,7 +3310,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         node_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -3392,7 +3403,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeIdx_,
         component_type: ComponentType,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -3428,7 +3439,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         node_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -3496,7 +3507,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         node_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -3551,7 +3562,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeIdx_,
         trigger_component_type: ComponentType,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
@@ -3695,7 +3706,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         node_id: NodeIdx_,
         component_type: ComponentType,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
@@ -3757,7 +3768,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         deleted_node_parent_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -4743,6 +4754,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(self.arena.node(node_id).is_root())
     }
 
+    /// The parent node's external handle, or None for the root.
+    pub fn parent_node_id(&self, node_id: NodeId) -> Result<Option<NodeId>, NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        Ok(self
+            .arena
+            .node(node_id)
+            .try_parent()
+            .map(|parent_id| self.arena.node(parent_id).id))
+    }
+
     /// The node's last page hash, or None when it was never hashed.
     pub fn get_last_hash_value(&self, node_id: NodeId) -> Result<Option<String>, NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
@@ -4868,17 +4889,21 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// The rotation base plus the node's first position-page: the shard owner
     /// of its first page, which host backups draw their slots from.
     pub fn rotation_phase_of(&self, node_id: NodeId) -> Result<Option<i64>, NodeAccessError> {
-        let node_idx = self.arena.resolve(node_id)?;
+        Ok(self.rotation_phase_(self.arena.resolve(node_id)?))
+    }
+
+    /// Logical-page KV sharding: the node's rotation base plus its first
+    /// position-page; host backups draw slots of the same owners, and a free
+    /// of its device value types its pages by it.
+    pub(crate) fn rotation_phase_(&self, node_idx: NodeIdx_) -> Option<i64> {
         let mut node = self.arena.node(node_idx);
-        let Some(rotation_base) = node.rotation_base else {
-            return Ok(None);
-        };
+        let rotation_base = node.rotation_base?;
         let mut prefix_len = 0;
         while !node.is_root() {
             node = self.arena.node(node.parent());
             prefix_len += node.key.atom_len();
         }
-        Ok(Some(rotation_base + (prefix_len / self.page_size) as i64))
+        Some(rotation_base + (prefix_len / self.page_size) as i64)
     }
 
     /// Return input indices in depth-first, subtree-weight order.
@@ -4940,11 +4965,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(self.build_backup_kv_action_(self.arena.node(node_id), false))
     }
 
-    /// The walk's write-through backup for a node; buffer-only chains stop where the
-    /// previous one ended.
+    /// Queued backups already hold the ancestors from the previous walk step.
     fn insert_backup_action_(&self, state: &mut InsertWalkState<K>, node_id: NodeIdx_) -> BackupKV {
         let node = self.arena.node(node_id);
-        if !self.is_host_memory_buffer_only {
+        if self.enable_external_cache_linker {
             return self.build_backup_kv_action_(node, /* write_back = */ false);
         }
         let stop_at = state.backup_chain_tail.replace(node.id);
@@ -6106,19 +6130,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Whether the external node handle is currently live.
     pub fn inspect_contains_node(&self, node_id: NodeId) -> bool {
         self.arena.resolve(node_id).is_ok()
-    }
-
-    /// The parent node's external handle, or None for the root.
-    pub fn inspect_get_parent_node_id(
-        &self,
-        node_id: NodeId,
-    ) -> Result<Option<NodeId>, NodeAccessError> {
-        let node_id = self.arena.resolve(node_id)?;
-        Ok(self
-            .arena
-            .node(node_id)
-            .try_parent()
-            .map(|parent_id| self.arena.node(parent_id).id))
     }
 
     /// A materialized snapshot of the node's child handles.
