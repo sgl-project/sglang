@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 import gc
 import glob
 import pickle
@@ -610,6 +611,146 @@ class TestShmRequestFailureConsensus(CustomTestCase):
 
         self.assertIsInstance(failed_req.mm_inputs, MMInputsProcessError)
         self.assertIsInstance(healthy_req.mm_inputs, MultimodalProcessorOutput)
+
+
+class TestCudaIpcPublicationConsensus(CustomTestCase):
+    _MODULE = "sglang.srt.managers.scheduler_components.request_receiver"
+
+    @staticmethod
+    def _proxy():
+        from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
+
+        proxy = object.__new__(CudaIpcTensorTransportProxy)
+        proxy.total_consumer_count = 1
+        proxy.released = 0
+
+        def release(count=1):
+            proxy.released += 1
+
+        proxy.release_without_reconstruction = release
+        return proxy
+
+    def _finalize(self, requests, *, parallel, local_errors, peer_failures=None):
+        """Finalize with a fake publication check and fake peer verdicts."""
+
+        def inject_peer_failures(mask, **kwargs):
+            for index, code in (peer_failures or {}).items():
+                mask[index] = max(int(mask[index]), code)
+
+        with (
+            patch(f"{self._MODULE}.get_parallel", return_value=parallel),
+            patch(
+                f"{self._MODULE}.confirm_proxy_groups_published",
+                return_value=local_errors,
+            ) as confirm,
+            patch(f"{self._MODULE}.torch.cuda.current_device", return_value=0),
+            patch(
+                f"{self._MODULE}.all_reduce", side_effect=inject_peer_failures
+            ) as all_reduce,
+        ):
+            _receiver()._finalize_shm_features(requests)
+        return confirm, all_reduce
+
+    def test_unpublished_input_is_rejected_by_every_tp_and_cp_rank(self):
+        """A CUDA IPC input that never arrives on any rank of the request's TP
+        and CP groups must fail it on all of them, through mm_inputs so later
+        PP stages abort it too, and one shared check must cover the batch."""
+        tp_group, cp_group = object(), object()
+        parallel = SimpleNamespace(
+            attn_dp_enabled=True,
+            attn_tp_size=2,
+            attn_tp_group=SimpleNamespace(cpu_group=tp_group),
+            attn_cp_size=2,
+            attn_cp_group=SimpleNamespace(cpu_group=cp_group),
+        )
+        local_proxy, peer_proxy, healthy_proxy = (
+            self._proxy(),
+            self._proxy(),
+            self._proxy(),
+        )
+        local = _request(local_proxy, rid="local-timeout")
+        peer = _request(peer_proxy, rid="peer-timeout")
+        healthy = _request(healthy_proxy, rid="healthy")
+
+        confirm, all_reduce = self._finalize(
+            [BatchTokenizedEmbeddingReqInput(batch=[local, peer, healthy])],
+            parallel=parallel,
+            local_errors=["timed out", None, None],
+            peer_failures={1: 2},
+        )
+
+        confirm.assert_called_once_with(
+            [[local_proxy], [peer_proxy], [healthy_proxy]], 0
+        )
+        self.assertEqual(
+            [kwargs["group"] for _, kwargs in all_reduce.call_args_list],
+            [tp_group, cp_group],
+        )
+        for req, proxy in ((local, local_proxy), (peer, peer_proxy)):
+            self.assertIsInstance(req.mm_inputs, MMInputsProcessError)
+            self.assertIn("not published", req.mm_inputs.message)
+            self.assertEqual(proxy.released, 1)
+        self.assertIsInstance(healthy.mm_inputs, MultimodalProcessorOutput)
+        self.assertEqual(healthy_proxy.released, 0)
+
+    def test_unpublished_positional_embed_override_fails_only_its_request(self):
+        """Overrides ride CUDA IPC whatever the MM transport, on text models too;
+        an unpublished one must fail its request, not the scheduler later, even
+        when releasing it fails again the way its open did."""
+        from sglang.srt.managers.embed_types import PositionalEmbeds
+
+        proxy = self._proxy()
+
+        def release_fails(count=1):
+            proxy.released += 1
+            raise RuntimeError("pool handle cannot be opened")
+
+        proxy.release_without_reconstruction = release_fails
+        req = _request(None, rid="override")
+        req.mm_inputs = None
+        req.positional_embed_overrides = PositionalEmbeds(embeds=proxy, positions=[0])
+        receiver = dataclasses.replace(
+            _receiver(), model_config=SimpleNamespace(is_multimodal=False)
+        )
+        with (
+            patch(
+                f"{self._MODULE}.get_parallel",
+                return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
+            ),
+            patch(
+                f"{self._MODULE}.confirm_proxy_groups_published",
+                return_value=["timed out"],
+            ),
+            patch(f"{self._MODULE}.torch.cuda.current_device", return_value=0),
+        ):
+            receiver._finalize_shm_features([req])
+
+        self.assertIsInstance(req.mm_inputs, MMInputsProcessError)
+        self.assertIsNone(req.positional_embed_overrides)
+        self.assertEqual(proxy.released, 1)
+        with self.assertRaises(_MultimodalInputProcessingError):
+            Scheduler._get_multimodal_inputs(object.__new__(Scheduler), req.mm_inputs)
+
+    def test_cuda_vmm_proxies_skip_the_ready_word_check(self):
+        """VMM proxies subclass the IPC proxy but have no pool ready word;
+        a healthy VMM image must not be sent to the IPC publication check."""
+        from sglang.srt.multimodal.transport.cuda_vmm import (
+            CudaVmmTensorTransportProxy,
+        )
+
+        req = _request(object.__new__(CudaVmmTensorTransportProxy), rid="vmm")
+        mm_inputs = req.mm_inputs
+        with (
+            patch(
+                f"{self._MODULE}.get_parallel",
+                return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
+            ),
+            patch(f"{self._MODULE}.confirm_proxy_groups_published") as confirm,
+        ):
+            _receiver()._finalize_shm_features([req])
+
+        confirm.assert_not_called()
+        self.assertIs(req.mm_inputs, mm_inputs)
 
 
 class TestPipelineRelayDropsRawFeatures(unittest.TestCase):

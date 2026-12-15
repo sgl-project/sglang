@@ -2,11 +2,13 @@
 
 import logging
 import threading
+import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -14,6 +16,9 @@ logger = logging.getLogger(__name__)
 CONTROL_WORD_BYTES = 4
 DATA_ALIGNMENT = 256
 DEFAULT_MAX_INFLIGHT_SLICES = 4096
+# Arbitrary; a published slice is normally ready on the first read.
+_READY_POLL_INITIAL_SEC = 0.0005
+_READY_POLL_MAX_SEC = 0.05
 
 
 class InactivePoolLeaseError(RuntimeError):
@@ -62,6 +67,82 @@ def stream_write_value32(
     )
 
 
+def read_values32(
+    device_id: int, addresses: Sequence[int], transport_name: str
+) -> List[int]:
+    """Read device words without queueing behind the compute stream."""
+    cuda, check_drv = _driver_modules()
+    # Pool streams are non-blocking, so the copies cannot wait on a spinning
+    # compute stream.
+    side_stream = torch.cuda.Stream(device=device_id)
+    host_words = torch.empty(len(addresses), dtype=torch.int32, pin_memory=True)
+    for index, address in enumerate(addresses):
+        check_drv(
+            cuda.cuMemcpyDtoHAsync(
+                host_words.data_ptr() + index * CONTROL_WORD_BYTES,
+                address,
+                CONTROL_WORD_BYTES,
+                side_stream.cuda_stream,
+            ),
+            f"cuMemcpyDtoHAsync(mm {transport_name})",
+        )
+    side_stream.synchronize()
+    return host_words.tolist()
+
+
+def wait_values32_on_host(
+    *,
+    device_id: int,
+    targets: Sequence[Tuple[int, int]],
+    timeout_sec: float,
+    transport_name: str,
+) -> List[bool]:
+    """Poll (address, value) words under one shared deadline; report which arrived."""
+    deadline = time.monotonic() + timeout_sec
+    poll_sec = _READY_POLL_INITIAL_SEC
+    reached = [False] * len(targets)
+    pending = list(range(len(targets)))
+    while True:
+        current = read_values32(
+            device_id, [targets[index][0] for index in pending], transport_name
+        )
+        # Slot generations only grow, so >= matches cuStreamWaitValue32 GEQ.
+        for index, value in zip(pending, current):
+            reached[index] = value >= targets[index][1]
+        pending = [index for index in pending if not reached[index]]
+        if not pending or time.monotonic() >= deadline:
+            return reached
+        time.sleep(poll_sec)
+        poll_sec = min(poll_sec * 2, _READY_POLL_MAX_SEC)
+
+
+def confirm_published_together(
+    consumers: Sequence[Tuple["StreamOrderedPoolConsumerMixin", int]],
+    device_id: int,
+) -> List[bool]:
+    """Wait for each (consumer, base_address) slice under one shared deadline,
+    so a burst of unpublished slices costs one timeout, not one each."""
+    pending = [
+        (consumer, base_address)
+        for consumer, base_address in consumers
+        if not consumer._publish_confirmed and not consumer._publish_timed_out
+    ]
+    if pending:
+        timeout_sec = envs.SGLANG_MM_FEATURE_READY_TIMEOUT_SEC.get()
+        reached = wait_values32_on_host(
+            device_id=device_id,
+            targets=[
+                (base_address + consumer.ready_byte_offset, consumer.generation)
+                for consumer, base_address in pending
+            ],
+            timeout_sec=timeout_sec,
+            transport_name=pending[0][0].transport_name,
+        )
+        for (consumer, _), published in zip(pending, reached, strict=True):
+            consumer._record_publication(published=published, timeout_sec=timeout_sec)
+    return [consumer._publish_confirmed for consumer, _ in consumers]
+
+
 def resolve_consumer_rank(
     total_consumer_count: int,
     consumer_rank: Optional[int] = None,
@@ -108,8 +189,37 @@ class StreamOrderedPoolConsumerMixin:
         self.total_consumer_count = total_consumer_count
         self.transport_name = transport_name
         self._consumer_acknowledged = False
+        self._publish_confirmed = False
+        self._publish_timed_out = False
+
+    def _record_publication(self, *, published: bool, timeout_sec: float) -> None:
+        if published:
+            self._publish_confirmed = True
+            return
+        self._publish_timed_out = True
+        logger.error(
+            "%s multimodal feature slice (ready offset %d, generation %d) was not "
+            "published within %.1fs; failing its request",
+            self.transport_name,
+            self.ready_byte_offset,
+            self.generation,
+            timeout_sec,
+        )
+
+    def _confirm_published(self, base_address: int, device_id: int) -> None:
+        """Bound the wait for the producer on the host; raise TimeoutError."""
+        if not confirm_published_together([(self, base_address)], device_id)[0]:
+            raise TimeoutError(
+                f"{self.transport_name} multimodal feature was not published within "
+                f"{envs.SGLANG_MM_FEATURE_READY_TIMEOUT_SEC.get():.1f}s; failing the "
+                "request instead of blocking the scheduler. Raise "
+                "SGLANG_MM_FEATURE_READY_TIMEOUT_SEC if the producer is slow."
+            )
 
     def _wait_until_ready(self, base_address: int, device_id: int) -> None:
+        # cuStreamWaitValue32 has no timeout, so confirm publication on the host
+        # before enqueueing it on the compute stream.
+        self._confirm_published(base_address, device_id)
         stream_wait_value32(
             device_id,
             base_address + self.ready_byte_offset,

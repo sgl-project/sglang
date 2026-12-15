@@ -224,6 +224,70 @@ class AsyncShmMaterializerTest(CustomTestCase):
         object.__setattr__(receiver, "async_shm_materializer", None)
         self.assertFalse(limit_reached(receiver, 10_000))
 
+    def test_override_only_request_still_gets_the_cuda_ipc_check(self):
+        """The materializer finalizes only SHM values, so an unpublished CUDA
+        IPC positional embed override must be rejected before it is queued,
+        not raise later in scheduler dispatch."""
+        from array import array
+
+        from sglang.srt.managers.embed_types import PositionalEmbeds
+        from sglang.srt.managers.io_struct import (
+            MMInputsProcessError,
+            TokenizedEmbeddingReqInput,
+        )
+        from sglang.srt.multimodal.transport.cuda_ipc import (
+            CudaIpcTensorTransportProxy,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        proxy = object.__new__(CudaIpcTensorTransportProxy)
+        proxy.total_consumer_count = 1
+        proxy.release_without_reconstruction = Mock()
+        req = TokenizedEmbeddingReqInput(
+            rid="override",
+            input_text="",
+            input_ids=array("q", [1]),
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            positional_embed_overrides=PositionalEmbeds(embeds=proxy, positions=[0]),
+        )
+        coordinator = self._coordinator()
+        receiver = UocrRequestReceiver(
+            recv_from_tokenizer=None,
+            recv_skipper=None,
+            input_blocker=None,
+            mm_receiver=None,
+            model_config=SimpleNamespace(is_multimodal=True),
+            max_recv_per_poll=2,
+            request_retirer=Mock(),
+            get_last_batch=lambda: None,
+            rust_server_mode=False,
+            async_shm_materializer=coordinator,
+            submit_crop_prefetch=None,
+        )
+        module = "sglang.srt.managers.scheduler_components.request_receiver"
+        with (
+            patch.object(
+                UocrRequestReceiver, "_recv_and_broadcast", return_value=[req]
+            ),
+            patch(
+                f"{module}.get_parallel",
+                return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
+            ),
+            patch(
+                f"{module}.confirm_proxy_groups_published",
+                return_value=["timed out"],
+            ),
+            patch(f"{module}.torch.cuda.current_device", return_value=0),
+        ):
+            ready = receiver._recv_requests_async(None)
+
+        self.assertEqual(ready, [req])
+        self.assertIsInstance(req.mm_inputs, MMInputsProcessError)
+        self.assertIsNone(req.positional_embed_overrides)
+        proxy.release_without_reconstruction.assert_called_once()
+
 
 if __name__ == "__main__":
     import unittest
