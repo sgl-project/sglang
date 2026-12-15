@@ -1,6 +1,7 @@
 from typing import Optional
 
 import msgspec
+import numpy as np
 import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
@@ -413,10 +414,12 @@ class RequestWindow:
 
     def page_indices(self, slot: int, start: int, end: int):
         assert start % self.page_size == 0, (start, self.page_size)
-        positions = torch.arange(start, end, self.page_size)
+        if end <= start:
+            return np.empty(0, dtype=np.int32)
+        positions = np.arange(start, end, self.page_size, dtype=np.int64)
         # capacity is whole pages, so a page's rows keep a paged pool's offsets
         # and pair with decode's paged SWA pages one for one.
-        return (self.row_loc(slot, positions) // self.page_size).to(torch.int32).numpy()
+        return (self.row_loc(slot, positions) // self.page_size).astype(np.int32)
 
     def reset(self, slots):
         loc = slots.to(torch.int64)[:, None] * self.capacity + torch.arange(
