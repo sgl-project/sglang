@@ -9,6 +9,10 @@ from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmissio
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_cost import (
+    LongChunkCap,
+    PrefillCost,
+)
 from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
     ShortestPrefillTiers,
 )
@@ -330,6 +334,85 @@ class TestPrefillChunkShare(_ServerArgsTestCase):
             with self.subTest(policy=schedule_policy, share=share_min_tokens):
                 with self.assertRaises(ValueError):
                     self.make_planner(share_min_tokens, schedule_policy=schedule_policy)
+
+
+class TestLongChunkCap(_ServerArgsTestCase):
+    # A token after 65536 computed ones costs 1 + 1e-5 x 65536 = 1.65536.
+    COST = PrefillCost(full_context_ratio=1e-5)
+    PAGE = 64
+
+    def limit(self, *, cap_tokens, computed, budget, share_min_tokens=0, waiting=()):
+        planner = _make_planner(
+            "fcfs",
+            prefill_chunk_share_min_tokens=share_min_tokens,
+            long_chunk_cap=(
+                None
+                if cap_tokens is None
+                else LongChunkCap(tokens=cap_tokens, cost=self.COST)
+            ),
+        )
+        req = _make_req("long", "", [1] * (computed + 50000))
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.prefix_len = computed
+        return planner.continuing_chunk_limit(
+            req,
+            list(waiting),
+            budget,
+            self.PAGE,
+            processed_tokens=0,
+            join_slots=len(waiting),
+            kv_admits=lambda req: True,
+        )
+
+    def test_caps_chunks_once_enough_is_computed(self):
+        """10000 token equivalents at 65536 computed tokens are 6040 tokens,
+        6016 page-aligned; below 65536 computed tokens there is no cap."""
+        self.assertEqual(
+            self.limit(cap_tokens=10000, computed=65536, budget=16384), 6016
+        )
+        self.assertIsNone(self.limit(cap_tokens=10000, computed=65535, budget=16384))
+
+    def test_cap_never_drops_below_sixteen_pages(self):
+        # 1M computed tokens leave 909 tokens, under the 16-page floor.
+        self.assertEqual(
+            self.limit(cap_tokens=10000, computed=1_000_000, budget=16384),
+            16 * self.PAGE,
+        )
+
+    def test_no_cap_when_it_would_not_shorten_the_chunk(self):
+        self.assertIsNone(self.limit(cap_tokens=10000, computed=65536, budget=6016))
+        self.assertIsNone(self.limit(cap_tokens=None, computed=1_000_000, budget=16384))
+
+    def test_the_tighter_of_the_cap_and_the_room_for_waiting_requests_wins(self):
+        cap = LongChunkCap(tokens=10000, cost=self.COST)
+        for room, expected in ((2048, 2048), (8192, 6016), (None, 6016)):
+            with self.subTest(room=room):
+                self.assertEqual(
+                    cap.limit(
+                        computed=65536, budget=16384, page_size=self.PAGE, limit=room
+                    ),
+                    expected,
+                )
+
+    def test_with_chunk_sharing_the_tighter_limit_wins(self):
+        """Chunk sharing reserves page-rounded room for shorter waiting
+        requests (2048 for one of 2000, 2 x 6016 for two of 6000)."""
+
+        def short(rid, uncached):
+            req = _make_req(rid, "", list(range(uncached)))
+            req.full_untruncated_fill_ids = req.origin_input_ids[:]
+            return req
+
+        for waiting, shared, capped in (
+            ((short("a", 2000),), 14336, 6016),
+            ((short("a", 6000), short("b", 6000)), 4352, 4352),
+        ):
+            with self.subTest(waiting=[r.rid for r in waiting]):
+                kwargs = dict(
+                    computed=65536, budget=16384, share_min_tokens=1024, waiting=waiting
+                )
+                self.assertEqual(self.limit(cap_tokens=None, **kwargs), shared)
+                self.assertEqual(self.limit(cap_tokens=10000, **kwargs), capped)
 
 
 class TestSchedulePolicyMediaIdentity(CustomTestCase):

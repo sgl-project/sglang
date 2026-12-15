@@ -380,16 +380,21 @@ class BreakableCUDAGraph:
         self._hicache_graph_events = hicache_graph_events
         self._hicache_wait_nodes = []
 
-    def replay(self) -> None:
+    def replay(self, pacer=None) -> None:
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
+        if self._deduped_cuda_graph is None:
+            pacer = None
         try:
             if self._hicache_graph_events is not None:
                 self._hicache_graph_events.bind(
                     self._segments, self._hicache_wait_nodes
                 )
             for i, seg in enumerate(self._segments):
-                seg.replay()
+                if pacer is None:
+                    seg.replay()
+                else:
+                    seg.replay(pacer=pacer)
                 if i < len(self._break_fns):
                     self._break_fns[i]()
         finally:

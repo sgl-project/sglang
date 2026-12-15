@@ -6357,6 +6357,64 @@ class TestPrefillChunkShareArgs(CustomTestCase):
                     self.check(**kwargs)
 
 
+class TestPrefillLongChunkArgs(CustomTestCase):
+    def test_non_positive_cap_rejected_before_the_scheduler_starts(self):
+        def check(**kwargs):
+            ServerArgs(
+                model_path="dummy",
+                served_model_name="dummy",
+                page_size=1,
+                chunked_prefill_size=4096,
+                **kwargs,
+            ).check_server_args()
+
+        for value in (0, -1):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                check(prefill_long_chunk_tokens=value)
+        check(prefill_long_chunk_tokens=64000)
+
+
+class TestPrefillLaunchPacingArgs(CustomTestCase):
+    def check(self, **kwargs):
+        ServerArgs(
+            model_path="dummy",
+            served_model_name="dummy",
+            page_size=1,
+            chunked_prefill_size=4096,
+            **kwargs,
+        ).check_server_args()
+
+    def test_rejected_before_the_scheduler_starts(self):
+        """A non-positive threshold, and pacing without the deduplicated graph
+        launch it hooks, fail at startup instead of doing nothing."""
+        with envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.override(True):
+            for value in (0, -1):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    self.check(prefill_pace_min_forward_tokens=value)
+            self.check(prefill_pace_min_forward_tokens=60000)
+        with envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.override(False):
+            with self.assertRaisesRegex(ValueError, "SGLANG_ENABLE_CUDA_GRAPH_DEDUP"):
+                self.check(prefill_pace_min_forward_tokens=60000)
+            self.check()
+
+    def test_rejected_without_the_breakable_prefill_graph(self):
+        with envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.override(True):
+            for backend in (Backend.FULL, Backend.DISABLED, Backend.BREAKABLE):
+                graphs = CudaGraphConfig(prefill=PhaseConfig(backend=backend))
+                with self.subTest(backend=backend):
+                    if backend == Backend.BREAKABLE:
+                        self.check(
+                            prefill_pace_min_forward_tokens=60000,
+                            cuda_graph_config=graphs,
+                        )
+                        continue
+                    with self.assertRaisesRegex(ValueError, "breakable"):
+                        self.check(
+                            prefill_pace_min_forward_tokens=60000,
+                            cuda_graph_config=graphs,
+                        )
+
+
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
     """A decode graph that can capture a collective must not run with NCCL's
     graph buffer registration: the registered graph-pool temporaries alias

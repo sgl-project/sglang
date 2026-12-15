@@ -38,6 +38,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAd
 from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
     PrefillChunkSharer,
 )
+from sglang.srt.managers.scheduler_components.prefill_cost import LongChunkCap
 from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
     HARD_AGED,
     ShortestPrefillTiers,
@@ -97,7 +98,9 @@ class SchedulePlanner:
         uniboost_step_clock: Optional[Callable[[], int]] = None,
         prefill_chunk_share_min_tokens: int = 0,
         shortest_prefill_tiers: Optional[ShortestPrefillTiers] = None,
+        long_chunk_cap: Optional[LongChunkCap] = None,
     ):
+        self._long_chunk_cap = long_chunk_cap
         self.on_bounded_lpm_state_change: Optional[Callable[[bool], None]] = None
         try:
             policy_enum = SchedulePolicy(policy)
@@ -681,6 +684,35 @@ class SchedulePlanner:
         `join_slots` is how many requests admission could still add beside it,
         and `kv_admits(req)` whether req fits the KV beside the requests it
         admitted before, once a capped chunk commits its unfinished rest."""
+        limit = self._room_for_waiting_limit(
+            chunked_req,
+            waiting_queue,
+            budget,
+            page_size,
+            processed_tokens=processed_tokens,
+            join_slots=join_slots,
+            kv_admits=kv_admits,
+        )
+        if self._long_chunk_cap is None:
+            return limit
+        return self._long_chunk_cap.limit(
+            computed=chunked_req.prefix_len,
+            budget=budget,
+            page_size=page_size,
+            limit=limit,
+        )
+
+    def _room_for_waiting_limit(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        processed_tokens: int,
+        join_slots: int,
+        kv_admits: Callable[[Req], bool],
+    ) -> Optional[int]:
         if self._chunk_sharer is not None:
             return self._chunk_sharer.chunk_limit(
                 chunked_req=chunked_req,

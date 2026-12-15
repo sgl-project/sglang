@@ -1,12 +1,18 @@
 import sys
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pytest
 
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+    capture_prefill_graph,
     has_standard_gqa_for_all_local_layers,
     index_attention_layers_by_global_id,
+    require_prefill_graph_for_pacing,
 )
+from sglang.srt.model_executor.runner import PrefillCudaGraphRunner
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -84,6 +90,43 @@ def test_cp_decode_dispatch_capture_buckets(
         assert (
             get_cuda_graph_batch_size_alignment(gathered_buffer_required=False)
             == cp_size
+        )
+
+
+def _target_runner(*, is_draft_worker=False):
+    return SimpleNamespace(
+        device="cuda",
+        is_draft_worker=is_draft_worker,
+        spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
+        lora_manager=None,
+        model=SimpleNamespace(model=SimpleNamespace()),
+    )
+
+
+def test_prefill_pacing_refuses_a_skipped_prefill_graph():
+    with get_context().override_server_args(
+        prefill_pace_min_forward_tokens=20000,
+        cuda_graph_config=SimpleNamespace(
+            prefill=SimpleNamespace(backend=Backend.BREAKABLE, bs=[])
+        ),
+    ):
+        capture = capture_prefill_graph(
+            model_runner=_target_runner(), eager_runner=None
+        )
+        with pytest.raises(RuntimeError, match="--prefill-pace-min-forward-tokens"):
+            require_prefill_graph_for_pacing(
+                model_runner=_target_runner(), prefill_runner=capture.runner
+            )
+        require_prefill_graph_for_pacing(
+            model_runner=_target_runner(is_draft_worker=True), prefill_runner=None
+        )
+        require_prefill_graph_for_pacing(
+            model_runner=_target_runner(),
+            prefill_runner=create_autospec(PrefillCudaGraphRunner, instance=True),
+        )
+    with get_context().override_server_args(prefill_pace_min_forward_tokens=None):
+        require_prefill_graph_for_pacing(
+            model_runner=_target_runner(), prefill_runner=None
         )
 
 

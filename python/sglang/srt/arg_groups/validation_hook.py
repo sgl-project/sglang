@@ -411,6 +411,32 @@ def _validate_shortest_prefill_tiers(cfg: Any) -> None:
         )
 
 
+def _validate_prefill_long_chunk(cfg: Any) -> None:
+    value = cfg.prefill_long_chunk_tokens
+    if value is not None and value <= 0:
+        raise ValueError(f"--prefill-long-chunk-tokens must be > 0, got {value}")
+
+
+def _validate_prefill_pacing(cfg: Any) -> None:
+    value = cfg.prefill_pace_min_forward_tokens
+    if value is None:
+        return
+    if value <= 0:
+        raise ValueError(f"--prefill-pace-min-forward-tokens must be > 0, got {value}")
+    # The pacer hooks the deduplicated breakable graph launch, the only one it sees.
+    if not envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
+        raise ValueError(
+            "--prefill-pace-min-forward-tokens paces deduplicated CUDA graph "
+            "launches and needs SGLANG_ENABLE_CUDA_GRAPH_DEDUP=1"
+        )
+    graph_cfg = cfg.cuda_graph_config
+    if graph_cfg is not None and graph_cfg.prefill.backend != Backend.BREAKABLE:
+        raise ValueError(
+            "--prefill-pace-min-forward-tokens paces the breakable prefill CUDA "
+            f"graph, but the prefill graph backend is {graph_cfg.prefill.backend}"
+        )
+
+
 def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 
@@ -622,6 +648,8 @@ def check_server_args(server_args: Any):
             "chunked prompt's floor"
         )
     _validate_shortest_prefill_tiers(cfg)
+    _validate_prefill_long_chunk(cfg)
+    _validate_prefill_pacing(cfg)
 
     # Check hisparse
     # Moved to the resolution pipeline (arg_groups/overrides.py:

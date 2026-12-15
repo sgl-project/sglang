@@ -470,6 +470,9 @@ def capture_cuda_graphs(
     prefill = capture_prefill_graph(
         model_runner=model_runner, eager_runner=eager_runner
     )
+    require_prefill_graph_for_pacing(
+        model_runner=model_runner, prefill_runner=prefill.runner
+    )
 
     decode_phase = "draft_decode" if model_runner.is_draft_worker else "decode"
     decode = GraphCapture(
@@ -516,6 +519,20 @@ def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
 
     if model_runner.canary_manager is not None and not model_runner.is_draft_worker:
         model_runner.canary_manager.mark_init_finished()
+
+
+def require_prefill_graph_for_pacing(
+    *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner]
+) -> None:
+    if (
+        get_schedule().prefill_pace_min_forward_tokens is not None
+        and not model_runner.is_draft_worker
+        and not isinstance(prefill_runner, PrefillCudaGraphRunner)
+    ):
+        raise RuntimeError(
+            "--prefill-pace-min-forward-tokens needs the breakable prefill CUDA "
+            "graph, but its capture was skipped (see the warning above)."
+        )
 
 
 def capture_prefill_graph(

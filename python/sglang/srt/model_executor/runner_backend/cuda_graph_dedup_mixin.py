@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import heapq
 import logging
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass, field
 
+import msgspec
 import torch
 
+from sglang.srt.managers.scheduler_components.prefill_cost import PrefillCost
 from sglang.srt.runtime_context import get_exec
 
 try:
@@ -23,6 +28,101 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_ut
 )
 
 logger = logging.getLogger(__name__)
+
+
+class GraphLaunchPacer:
+    """Holds a paced launch until fewer than `max_inflight` earlier paced
+    launches on its stream are unfinished, so the launching thread does not run
+    far ahead of the GPU and then park in the driver. Host timing only: the same
+    graphs launch in the same order."""
+
+    # Not tuned; safe to change.
+    max_inflight = 6
+    poll_s = 0.0002
+
+    def __init__(self) -> None:
+        self.failed = False
+        self._inflight: dict[int, deque] = {}
+        self._free_events: list = []
+        self._created_events: list = []
+        self._lock = threading.Lock()
+
+    def before_launch(self, stream: int) -> None:
+        pending = self._inflight.setdefault(stream, deque())
+        while len(pending) >= self.max_inflight:
+            event = pending.popleft()
+            while not self._event_done(event):
+                time.sleep(self.poll_s)
+            with self._lock:
+                self._free_events.append(event)
+
+    def after_launch(self, stream: int) -> None:
+        with self._lock:
+            event = self._free_events.pop() if self._free_events else None
+        if event is None:
+            event = checkCudaErrors(
+                cuda_rt.cudaEventCreateWithFlags(cuda_rt.cudaEventDisableTiming)
+            )
+            self._created_events.append(event)
+        checkCudaErrors(cuda_rt.cudaEventRecord(event, stream))
+        self._inflight[stream].append(event)
+
+    def guarded(self, *, step, stream: int) -> bool:
+        # Pacing only orders host time: a failed step turns it off for good and
+        # the launch goes on unpaced.
+        if self.failed:
+            return False
+        try:
+            step(stream)
+            return True
+        except Exception as e:
+            self.failed = True
+            logger.error("Graph launch pacing failed, disabled: %r", e)
+            return False
+
+    def close(self) -> None:
+        for event in self._created_events:
+            cuda_rt.cudaEventDestroy(event)
+        self._created_events.clear()
+        self._free_events.clear()
+        self._inflight.clear()
+
+    @staticmethod
+    def _event_done(event) -> bool:
+        err = cuda_rt.cudaEventQuery(event)[0]
+        if err == cuda_rt.cudaError_t.cudaErrorNotReady:
+            return False
+        checkCudaErrors((err,))
+        return True
+
+
+class PrefillLaunchPacing(msgspec.Struct, frozen=True, kw_only=True):
+    """--prefill-pace-min-forward-tokens: paces the graph launches of prefill
+    forwards of at least `min_forward_tokens` token equivalents."""
+
+    min_forward_tokens: int
+    prefill_cost: PrefillCost
+    pacer: GraphLaunchPacer
+
+    @classmethod
+    def build(cls, *, min_forward_tokens: int, model_config) -> PrefillLaunchPacing:
+        return cls(
+            min_forward_tokens=min_forward_tokens,
+            prefill_cost=PrefillCost.from_model_config(model_config),
+            pacer=GraphLaunchPacer(),
+        )
+
+    def pacer_for(self, forward_batch) -> GraphLaunchPacer | None:
+        if not forward_batch.forward_mode.is_extend_without_speculative():
+            return None
+        extend_lens = forward_batch.extend_seq_lens_cpu
+        seq_lens = forward_batch.seq_lens_cpu
+        if extend_lens is None or seq_lens is None:
+            return None
+        cost = self.prefill_cost.forward(
+            extend_lens=extend_lens, seq_lens=seq_lens.tolist()
+        )
+        return self.pacer if cost >= self.min_forward_tokens else None
 
 
 def dedup_update(graph_exec: int, raw_graph: int) -> tuple[bool, str]:
@@ -196,10 +296,12 @@ class DedupedCudaGraph:
     registry: DedupedCudaGraphRegistry
     group: GraphExecGroup | None = None
 
-    def replay(self, stream: int | None = None) -> None:
+    def replay(
+        self, stream: int | None = None, pacer: GraphLaunchPacer | None = None
+    ) -> None:
         if stream is None:
             stream = torch.cuda.current_stream().cuda_stream
-        self.registry.replay(self, stream)
+        self.registry.replay(self, stream, pacer=pacer)
 
 
 class DedupedCudaGraphRegistry:
@@ -270,8 +372,16 @@ class DedupedCudaGraphRegistry:
             self.groups
         )
 
-    def replay(self, graph: DedupedCudaGraph, stream: int) -> None:
+    def replay(
+        self,
+        graph: DedupedCudaGraph,
+        stream: int,
+        pacer: GraphLaunchPacer | None = None,
+    ) -> None:
         assert cuda_rt is not None
+        paced = pacer is not None and pacer.guarded(
+            step=pacer.before_launch, stream=stream
+        )
         group = graph.group
         assert group is not None, (
             "captured CUDA graph does not belong to this dedup state"
@@ -290,6 +400,8 @@ class DedupedCudaGraphRegistry:
         if not group.uploaded:
             self.upload(group, stream)
         checkCudaErrors(cuda_rt.cudaGraphLaunch(graph_exec, stream))
+        if paced:
+            pacer.guarded(step=pacer.after_launch, stream=stream)
 
     def close(self) -> None:
         self.sealed = True

@@ -353,6 +353,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
     mamba_prefill_chunk_grid,
 )
+from sglang.srt.managers.scheduler_components.prefill_cost import LongChunkCap
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
 )
@@ -1732,6 +1733,10 @@ class Scheduler(
                 small_tokens=get_schedule().shortest_prefill_small_bypass_tokens,
                 soft_age_s=get_schedule().shortest_prefill_age_cap_s,
                 hard_age_s=get_schedule().shortest_prefill_hard_age_cap_s,
+            ),
+            long_chunk_cap=LongChunkCap.from_args(
+                tokens=get_schedule().prefill_long_chunk_tokens,
+                model_config=self.model_config,
             ),
         )
         self.schedule_planner.on_bounded_lpm_state_change = lambda active: (
