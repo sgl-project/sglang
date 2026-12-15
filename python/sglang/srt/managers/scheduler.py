@@ -6005,12 +6005,9 @@ class Scheduler(
             page_size=self.logical_page_size,
             chunked_req=self.chunked_req,
             num_mixed_decode_tokens=len(batch.reqs) if self.is_mixed_chunk else 0,
+            max_queued_requests=self.max_queued_requests,
         )
-        if plan is None or (
-            self.max_queued_requests is not None
-            and len(self.waiting_queue) + len(plan.victim_indices)
-            > self.max_queued_requests
-        ):
+        if plan is None:
             return
         if self.decode_offload_manager is not None:
             # Pending offload copies may still read the device KV being released.

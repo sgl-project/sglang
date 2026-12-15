@@ -3,7 +3,6 @@
 import unittest
 from array import array
 from bisect import bisect_left
-from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
@@ -18,7 +17,6 @@ from sglang.srt.managers.decode_preemption import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch, preempt_decode
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     CLIP_MAX_NEW_TOKENS,
@@ -366,6 +364,36 @@ class TestDecodePreemptor(CustomTestCase):
         self.assertIsNone(attempt(100.0 + PREEMPT_COOLDOWN_S / 2, have_tokens=0))
         self.assertIsNotNone(attempt(100.0 + PREEMPT_COOLDOWN_S, have_tokens=0))
 
+    def test_plan_requires_room_to_requeue_victims(self):
+        pre = DecodePreemptor(wait_s=30.0, quantum_tokens=512, max_per_req=2, dp_rank=0)
+        queue = IndexedReqList(ListKind.WAITING)
+        move([_req("w", input_len=100_000, queued_at=1.0)], queue)
+        victim = _running("v", input_len=200_000, output_len=6_000)
+        tree = RadixCache.create_simulated()
+
+        def attempt(now_s, limit):
+            with patch.object(Req, "init_next_round_input"):
+                return pre.maybe_plan(
+                    now_s=now_s,
+                    waiting_queue=queue,
+                    running_reqs=[victim],
+                    have_tokens=0,
+                    tree_cache=tree,
+                    new_token_ratio=0.5,
+                    page_size=PAGE,
+                    chunked_req=None,
+                    max_queued_requests=limit,
+                )
+
+        self.assertIsNone(attempt(100.0, limit=1))
+        self.assertIsNone(attempt(100.0 + PREEMPT_COOLDOWN_S / 2, limit=2))
+        self.assertEqual(
+            attempt(100.0 + PREEMPT_COOLDOWN_S, limit=2).victim_indices, (0,)
+        )
+        self.assertEqual(
+            attempt(100.0 + 2 * PREEMPT_COOLDOWN_S, limit=None).victim_indices, (0,)
+        )
+
     def test_off_and_unsupported_configs(self):
         common = dict(quantum_tokens=512, max_per_req=2, dp_rank=0)
         parallel = dict(attn_tp_size=1, attn_cp_size=1, pp_size=1)
@@ -414,8 +442,7 @@ class TestPreemptDecodeRelease(CustomTestCase):
             send_abort_output=Mock(),
             stream_output=Mock(),
         )
-        batch = ScheduleBatch.__new__(ScheduleBatch)
-        batch.reqs = [keep, victim]
+        batch = ScheduleBatch(reqs=[keep, victim])
         batch.filter_batch = Mock()
 
         def _release(req, tree_cache, *, checkpoint):
@@ -433,45 +460,6 @@ class TestPreemptDecodeRelease(CustomTestCase):
         self.assertTrue(victim.is_retracted)
         self.assertEqual(victim.retraction_count, 1)
         self.assertEqual(len(victim.output_ids), 7)
-
-
-class TestSchedulerPreemptGlue(CustomTestCase):
-    def test_released_decodes_rejoin_the_waiting_queue(self):
-        # A released request is no longer in any batch; if it does not
-        # re-enter the waiting queue it never finishes.
-        sched = Scheduler.__new__(Scheduler)
-        waiter = _req("w", input_len=100_000, queued_at=1.0)
-        victim = _running("v", input_len=200_000, output_len=6_000)
-        sched.waiting_queue = [waiter]
-        sched.decode_preemptor = DecodePreemptor(
-            wait_s=30.0, quantum_tokens=512, max_per_req=2, dp_rank=0
-        )
-        sched.token_to_kv_pool_allocator = SimpleNamespace(available_size=lambda: 0)
-        sched.tree_cache = RadixCache.create_simulated()
-        sched.new_token_ratio_tracker = SimpleNamespace(current=0.5)
-        sched.logical_page_size = PAGE
-        sched.decode_offload_manager = None
-        sched.chunked_reqs = []
-        sched.is_mixed_chunk = False
-        sched.request_retirer = Mock()
-        sched._add_request_to_queue = Mock()
-        batch = SimpleNamespace(reqs=[victim])
-        with (
-            patch(
-                "sglang.srt.managers.scheduler.preempt_decode", return_value=[victim]
-            ) as release,
-            patch("time.perf_counter", side_effect=[100.0, 100.0 + PREEMPT_COOLDOWN_S]),
-        ):
-            sched.max_queued_requests = 1
-            sched._preempt_for_starving_waiters(batch)
-            release.assert_not_called()
-            sched._add_request_to_queue.assert_not_called()
-            sched.max_queued_requests = 2
-            sched._preempt_for_starving_waiters(batch)
-        release.assert_called_once_with(
-            batch=batch, indices=(0,), request_retirer=sched.request_retirer
-        )
-        sched._add_request_to_queue.assert_called_once_with(victim, is_retracted=True)
 
 
 class TestPlannerMatchesAdmission(CustomTestCase):

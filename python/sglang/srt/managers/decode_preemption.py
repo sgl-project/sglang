@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Collection, Iterable, List, Optional, Sequence
 
 import msgspec
 
@@ -249,7 +249,7 @@ class DecodePreemptor:
         self,
         *,
         now_s: float,
-        waiting_queue: Iterable[Req],
+        waiting_queue: Collection[Req],
         running_reqs: Sequence[Req],
         have_tokens: int,
         tree_cache: BasePrefixCache,
@@ -257,13 +257,14 @@ class DecodePreemptor:
         page_size: int,
         chunked_req: Optional[Req],
         num_mixed_decode_tokens: int = 0,
+        max_queued_requests: Optional[int] = None,
     ) -> Optional[DecodePreemptionPlan]:
         if now_s - self._last_plan_s < PREEMPT_COOLDOWN_S:
             return None
         # Attempts that form no plan are rate-limited too: the planner rescans
         # the queue and running decodes, and this runs on every decode step.
         self._last_plan_s = now_s
-        return plan_decode_preemption(
+        plan = plan_decode_preemption(
             now_s=now_s,
             waiting_queue=waiting_queue,
             running_reqs=running_reqs,
@@ -278,6 +279,14 @@ class DecodePreemptor:
             chunked_req=chunked_req,
             num_mixed_decode_tokens=num_mixed_decode_tokens,
         )
+        # Releasing a decode is optional. Keep it running if it cannot requeue.
+        if (
+            plan is not None
+            and max_queued_requests is not None
+            and len(waiting_queue) + len(plan.victim_indices) > max_queued_requests
+        ):
+            return None
+        return plan
 
     def on_preempted(
         self, plan: DecodePreemptionPlan, preempted: Sequence[Req], now_s: float
