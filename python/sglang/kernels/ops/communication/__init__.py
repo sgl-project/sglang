@@ -5,6 +5,8 @@ workspace ownership, and tuning helpers stay together. The registry below only
 records metadata; importing this group does not load the implementations.
 """
 
+from typing import TYPE_CHECKING
+
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
@@ -13,7 +15,19 @@ from sglang.kernels.spec import (
     KernelSpec,
 )
 
-__all__ = []
+if TYPE_CHECKING:
+    import torch
+
+__all__ = ["shm_allreduce_gemma_norm"]
+
+register_kernel(
+    KernelSpec(
+        op="communication.shm_allreduce_gemma_norm",
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.communication:shm_allreduce_gemma_norm",
+        capabilities=frozenset({CapabilityRequirement.CPU}),
+    )
+)
 
 # Fused all-reduce: cluster push (1-shot / 2-shot) and NVLS pull, named in compute order.
 for _mod, _fns in (

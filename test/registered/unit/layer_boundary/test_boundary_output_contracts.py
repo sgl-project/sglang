@@ -21,12 +21,16 @@ from sglang.srt.layers.layer_boundary.contracts import (
 )
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual import batch
-from sglang.srt.layers.layer_boundary.residual.add_norm import REPLACE_AT_EXIT
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    REPLACE_AT_EXIT,
+)
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.boundary_fixtures import build_stages
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -334,6 +338,131 @@ class TestBoundaryIntegrations(unittest.TestCase):
                 SimpleNamespace(forward_mode=ForwardMode.DECODE),
                 torch.arange(num_tokens),
             )
+
+
+class TestGemma4CpuBoundary(CustomTestCase):
+    def _run_boundary(self, fused=True, capture=False, **options):
+        from sglang.srt.models import gemma4_causal
+
+        calls = []
+        captures = []
+
+        post_norm = RMSNorm(
+            32,
+            eps=1e-5,
+            weight_dtype=torch.bfloat16,
+            force_native=True,
+        )
+        pre_norm = RMSNorm(
+            32,
+            eps=1e-6,
+            weight_dtype=torch.bfloat16,
+            force_native=True,
+        )
+
+        torch.manual_seed(42)
+        partial = torch.randn(3, 32, dtype=options.get("dtype", torch.bfloat16))
+        residual = torch.randn_like(partial)
+        saved_residual = residual.clone()
+
+        expected_output, expected_residual = pre_norm.forward_native(
+            post_norm.forward_native(partial * 2),
+            saved_residual.clone(),
+        )
+
+        def all_reduce(value, *args, **kwargs):
+            calls.append("all_reduce")
+            return value * 2
+
+        def fused_kernel(*, input, residual, **kwargs):
+            calls.append("fused")
+            output, updated = pre_norm.forward_native(
+                post_norm.forward_native(input * 2), residual
+            )
+            input.copy_(output)
+            residual.copy_(updated)
+
+        parallel = fixture.parallel_of(attn_dp=1, attn_tp=2)
+        parallel.attn_tp_group.world_size = 2
+        parallel.attn_tp_group.local_size = 2
+        parallel.attn_tp_group.all_reduce = all_reduce
+
+        with (
+            fixture.planning(parallel),
+            patch.object(gemma4_causal, "get_parallel", return_value=parallel),
+            patch.object(gemma4_causal, "is_shm_available", return_value=fused),
+            patch.object(
+                gemma4_causal,
+                "shm_allreduce_gemma_norm",
+                side_effect=fused_kernel,
+            ),
+            patch_communicator("attn_tp_all_reduce", all_reduce),
+        ):
+            attn, ffn, _ = build_stages(
+                (declare_attn(), fixture.Norm()),
+                (
+                    declare_ffn(
+                        read=gemma4_causal._Gemma4CpuReadout.create(post_norm),
+                        update=REPLACE_AT_EXIT,
+                    ),
+                    pre_norm,
+                ),
+                (declare_attn(), fixture.Norm()),
+            )
+
+            fb = SimpleNamespace(
+                residual_stream=ResidualStream(residual),
+                forward_mode=ForwardMode.DECODE,
+            )
+
+            if capture:
+
+                def capture_output(value, *, owned=False):
+                    captures.append(value.clone())
+
+                attn.prepare(residual, fb, capture=capture_output)
+
+            hidden = attn.finish(partial, fb)
+            output = ffn.prepare(hidden, fb)
+            actual_residual = batch.written_residual(fb)
+
+            torch.testing.assert_close(output, expected_output)
+            torch.testing.assert_close(actual_residual, expected_residual)
+            self.assertIsNone(fb.residual_stream.pending)
+
+            if calls == ["fused"]:
+                self.assertIs(output, partial)
+                self.assertIs(actual_residual, residual)
+
+            if capture:
+                self.assertEqual(len(captures), 1)
+                torch.testing.assert_close(captures[0], saved_residual)
+
+        return calls
+
+    def test_fusion(self):
+        self.assertEqual(self._run_boundary(), ["fused"])
+
+    def test_fallback(self):
+        self.assertEqual(self._run_boundary(fused=False), ["all_reduce"])
+        self.assertEqual(self._run_boundary(dtype=torch.float32), ["all_reduce"])
+
+    def test_inplace_capture(self):
+        self.assertEqual(self._run_boundary(capture=True), ["fused"])
+
+    def test_read_residual(self):
+        from sglang.srt.models.gemma4_causal import _Gemma4CpuReadout
+
+        read = _Gemma4CpuReadout.create(
+            Mock(side_effect=AssertionError("Unexpected post norm"))
+        )
+        residual = torch.randn(3, 32)
+        expected = residual.clone()
+
+        output, updated = read.read(residual, fixture.Norm())
+
+        torch.testing.assert_close(output, expected * 2)
+        torch.testing.assert_close(updated, expected)
 
 
 if __name__ == "__main__":

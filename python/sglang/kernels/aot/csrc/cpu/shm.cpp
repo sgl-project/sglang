@@ -350,12 +350,10 @@ size_t slice_el_start(size_t chunk_el, int slice_idx, int group_size) {
   return slice_size * slice_idx;
 }
 
-void symmetric_naive_all_reduce(
-    struct shm_context* ctx, char* data_ptr, c10::ScalarType scalar_type, size_t chunk_size, size_t chunk_el) {
+// Both ordinary and fused symmetric collectives must advance the same state.
+static void symmetric_publish_chunk(shm_context* ctx, char** buffers, const char* data_ptr, size_t chunk_size) {
   const int state_group = STATE_GROUP_SYMMETRIC_ALLREDUCE;
-  int& current_buffer = ctx->symmetric_current_buffer;
   int& state_idx = ctx->symmetric_state_idx;
-
   // init states to case 0 to get rid of "maybe-uninitialized" warning.
   enum coll_state copy_current = coll_allreduce_naive__copy_in_done;
   enum coll_state copy_next = coll_alt1_allreduce_naive__copy_in_done;
@@ -378,20 +376,44 @@ void symmetric_naive_all_reduce(
   }
   state_idx = (state_idx + 1) % 3;
 
-  parallel_memcpy(ctx->symmetric_buffer[current_buffer][ctx->group_rank], data_ptr, chunk_size);
-  std::atomic_thread_fence(std::memory_order_release);
-  ctx->workspace[ctx->group_rank]->states[state_group] = copy_current;
+  parallel_memcpy(buffers[ctx->group_rank], const_cast<char*>(data_ptr), chunk_size);
+  __atomic_store_n(&ctx->workspace[ctx->group_rank]->states[state_group], copy_current, __ATOMIC_RELEASE);
 
   for (int i = 0; i < ctx->group_size; i++) {
     // wait until the other rank copy the buffer
     if (i != ctx->group_rank) {
-      wait_buffer_state_until_2(ctx, i, copy_current, copy_next, state_group);
+      // A peer may publish the next buffer while we consume this one.
+      // Acquire pairs with its release publication of the copied payload.
+      const auto* state = &ctx->workspace[i]->states[state_group];
+      enum coll_state observed;
+      do {
+        observed = __atomic_load_n(state, __ATOMIC_ACQUIRE);
+      } while (observed != copy_current && observed != copy_next);
     }
   }
+}
+
+void symmetric_naive_all_reduce(
+    struct shm_context* ctx, char* data_ptr, c10::ScalarType scalar_type, size_t chunk_size, size_t chunk_el) {
+  int& current_buffer = ctx->symmetric_current_buffer;
+
+  // TP2 uses the large double buffers with the symmetric three-state protocol.
+  const bool inplace_tp2 = ctx->group_size == 2;
+  char** buffers = inplace_tp2 ? ctx->distributed_buffer[current_buffer] : ctx->symmetric_buffer[current_buffer];
+
+  symmetric_publish_chunk(ctx, buffers, data_ptr, chunk_size);
 
   // each rank reduce the buffer independently so there is no need for
   // synchronization afterward
-  reduce_all_buffers(0, chunk_el, scalar_type, data_ptr, ctx->symmetric_buffer[current_buffer], ctx->group_size);
+  if (inplace_tp2) {
+    // Keep rank order and leave the published SHM payload immutable.
+    // Reduction loads both inputs before storing each output vector.
+    char* inputs[2] = {buffers[0], buffers[1]};
+    inputs[ctx->group_rank] = data_ptr;
+    reduce_all_buffers(0, chunk_el, scalar_type, data_ptr, inputs, 2);
+  } else {
+    reduce_all_buffers(0, chunk_el, scalar_type, data_ptr, buffers, ctx->group_size);
+  }
 
   // switch buffer
   current_buffer = 1 - current_buffer;
@@ -474,7 +496,9 @@ void all_reduce_outer_loop(torch::Tensor& data, size_t numel, int data_size, int
     auto data_ptr = ((char*)(data.data_ptr()) + offset);
     size_t chunk_size = data_size - offset > MAX_BUF_SIZE ? MAX_BUF_SIZE : data_size - offset;
     size_t chunk_el = chunk_size / (data_size / numel);
-    if (chunk_size < NAIVE_ALLREDUCE_THRESHOLD) {
+    // TP2 uses the large symmetric double buffers for every chunk.
+    const bool use_symmetric = ctx->group_size == 2 || chunk_size < NAIVE_ALLREDUCE_THRESHOLD;
+    if (use_symmetric) {
       symmetric_naive_all_reduce(ctx, data_ptr, data.scalar_type(), chunk_size, chunk_el);
     } else {
       distributed_naive_reduce(ctx, data_ptr, data.scalar_type(), chunk_size, chunk_el);
@@ -712,4 +736,61 @@ void all_to_all(char* output_ptr, char* input_ptr, size_t data_size, int64_t han
         chunk_size);
   }
   current_buffer = 1 - current_buffer;
+}
+
+void shm_allreduce_gemma_norm_cpu(
+    at::Tensor input,
+    at::Tensor residual,
+    const at::Tensor& post_weight,
+    const at::Tensor& pre_weight,
+    double post_eps,
+    double pre_eps,
+    int64_t handle) {
+  auto* ctx = get_shm_context(handle);
+  TORCH_CHECK(
+      input.scalar_type() == at::kBFloat16 && input.dim() == 2 && input.is_contiguous() && input.size(1) > 0,
+      "Expected contiguous 2D CPU BF16 input");
+  TORCH_CHECK(
+      residual.scalar_type() == at::kBFloat16 && residual.is_contiguous() && residual.sizes() == input.sizes(),
+      "Invalid residual");
+  for (const auto* w : {&post_weight, &pre_weight}) {
+    TORCH_CHECK(
+        w->scalar_type() == at::kBFloat16 && w->is_contiguous() && w->numel() == input.size(1), "Invalid norm weight");
+  }
+  if (input.numel() == 0) return;
+  const int64_t d = input.size(1);
+  const size_t row_bytes = static_cast<size_t>(d) * sizeof(at::BFloat16);
+  const size_t bytes = static_cast<size_t>(input.numel()) * sizeof(at::BFloat16);
+  // Keep the original collective selection for groups larger than two.
+  const bool large_symmetric = ctx->group_size == 2;
+  const bool use_symmetric = large_symmetric || bytes < NAIVE_ALLREDUCE_THRESHOLD;
+  const size_t capacity = large_symmetric ? (MAX_BUF_SIZE) : NAIVE_ALLREDUCE_THRESHOLD;
+  if (ctx->group_size > 1 && use_symmetric && d % 32 == 0 && row_bytes <= capacity) {
+    const int64_t chunk_rows = capacity / row_bytes;
+    auto* base = reinterpret_cast<char*>(input.data_ptr<at::BFloat16>());
+    std::vector<const char*> sources(ctx->group_size);
+    for (int64_t first = 0; first < input.size(0); first += chunk_rows) {
+      const int64_t rows = std::min(chunk_rows, input.size(0) - first);
+      auto* local = base + first * row_bytes;
+      int& current = ctx->symmetric_current_buffer;
+      char** buffers = large_symmetric ? ctx->distributed_buffer[current] : ctx->symmetric_buffer[current];
+      symmetric_publish_chunk(ctx, buffers, local, rows * row_bytes);
+      for (int rank = 0; rank < ctx->group_size; ++rank) {
+        sources[rank] = buffers[rank];
+      }
+      if (large_symmetric) {
+        sources[ctx->group_rank] = local;
+      }
+      gemma4_ar_norm_rows(
+          input, residual, post_weight, pre_weight, post_eps, pre_eps, first, rows, sources.data(), ctx->group_size);
+      current = 1 - current;
+    }
+    return;
+  }
+  // TP1: no communication. Distributed and unsupported symmetric shapes:
+  // preserve original collective selection, chunking and reduction order.
+  if (ctx->group_size > 1) {
+    all_reduce_outer_loop(input, input.numel(), static_cast<int>(bytes), handle);
+  }
+  gemma4_ar_norm_rows(input, residual, post_weight, pre_weight, post_eps, pre_eps, 0, input.size(0), nullptr, 0);
 }

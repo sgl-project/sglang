@@ -1438,3 +1438,84 @@ void fused_qk_norm_rope_cpu(
         rotary_dim);
   });
 }
+
+namespace {
+
+template <typename scalar_t>
+inline void
+reduce_sum(scalar_t* __restrict__ out, const char* const* sources, int64_t offset, int64_t size, int world_size) {
+  using bVec = at::vec::Vectorized<scalar_t>;
+  constexpr int64_t kVecSize = bVec::size();
+  const auto* src = reinterpret_cast<const scalar_t*>(sources[0]) + offset;
+
+  int64_t i = 0;
+  for (; i <= size - kVecSize; i += kVecSize) {
+    auto [sum0, sum1] = load_float_vec2(src + i);
+    // Match the rank accumulation order of the existing SHM SIMD reduction.
+    for (int rank = 1; rank < world_size; ++rank) {
+      const int r = world_size <= 16 ? world_size - rank : rank;
+      auto [x0, x1] = load_float_vec2(reinterpret_cast<const scalar_t*>(sources[r]) + offset + i);
+      sum0 += x0;
+      sum1 += x1;
+    }
+    convert_from_float_ext<scalar_t>(sum0, sum1).store(out + i);
+  }
+  for (; i < size; ++i) {
+    float sum = 0.f;
+    for (int rank = 0; rank < world_size; ++rank) {
+      sum += static_cast<float>(reinterpret_cast<const scalar_t*>(sources[rank])[offset + i]);
+    }
+    out[i] = static_cast<scalar_t>(sum);
+  }
+}
+
+template <typename scalar_t>
+void fused_ar_norm_kernel_impl(
+    scalar_t* __restrict__ input,
+    scalar_t* __restrict__ residual,
+    const NormParams& post,
+    const NormParams& pre,
+    int64_t row_start,
+    int64_t rows,
+    const char* const* sources,
+    int world_size) {
+  const int64_t d = post.D;
+  at::parallel_for(0, rows, 0, [&](int64_t begin, int64_t end) {
+    std::vector<scalar_t> scratch((sources ? 2 : 1) * d);
+    auto* post_norm = scratch.data();
+    for (int64_t i = begin; i < end; ++i) {
+      const int64_t offset = (row_start + i) * d;
+      const scalar_t* reduced = input + offset;
+      if (sources) {
+        auto* tmp = scratch.data() + d;
+        reduce_sum(tmp, sources, i * d, d, world_size);
+        reduced = tmp;
+      }
+      NormReduceGeneric<NormMode::RMSNorm, scalar_t, false>::apply(post_norm, reduced, nullptr, nullptr, post, d);
+      NormReduceGeneric<NormMode::RMSNorm, scalar_t, true>::apply(
+          input + offset, post_norm, nullptr, residual + offset, pre, d);
+    }
+  });
+}
+
+}  // namespace
+
+void gemma4_ar_norm_rows(
+    at::Tensor& input,
+    at::Tensor& residual,
+    const at::Tensor& post_weight,
+    const at::Tensor& pre_weight,
+    double post_eps,
+    double pre_eps,
+    int64_t row_start,
+    int64_t rows,
+    const char* const* sources,
+    int world_size) {
+  using scalar_t = at::BFloat16;
+  NormParams post{input, static_cast<float>(post_eps)};
+  post.weight = post_weight.data_ptr();
+  NormParams pre{input, static_cast<float>(pre_eps)};
+  pre.weight = pre_weight.data_ptr();
+  fused_ar_norm_kernel_impl<scalar_t>(
+      input.data_ptr<scalar_t>(), residual.data_ptr<scalar_t>(), post, pre, row_start, rows, sources, world_size);
+}
