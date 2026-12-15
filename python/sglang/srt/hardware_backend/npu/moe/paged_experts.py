@@ -13,6 +13,8 @@ from __future__ import annotations
 from dataclasses import replace
 
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.moe.expert_pool import ExpertPool, layout_key
+from sglang.srt.hardware_backend.npu.moe.expert_store import NpuPostLoad
 from sglang.srt.layers.moe.paged_experts.formats import (
     ExpertFormat,
     register_expert_format,
@@ -21,8 +23,8 @@ from sglang.srt.layers.moe.paged_experts.runners import (
     CombiningContract,
     register_runner_contract,
 )
+from sglang.srt.layers.moe.paged_experts.store import rows_like
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
-from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 
 
 class NpuMoEFormat(ExpertFormat):
@@ -58,7 +60,10 @@ class NpuMoEFormat(ExpertFormat):
 
 
 class AscendRunnerContract(CombiningContract):
+    """Contract for ``MoeRunnerBackend.ASCEND``."""
+
     drops_outside = False
+    repacks = True
 
     def runner_config(self, moe_runner_config, num_slots: int):
         config = self.combining_config(moe_runner_config, num_slots)
@@ -66,11 +71,9 @@ class AscendRunnerContract(CombiningContract):
 
     def validate(self, config) -> None:
         super().validate(config)
-
-        if not cuda_graph_fully_disabled():
+        if config.moe.paged_experts_enable_disk:
             raise RuntimeError(
-                "Paged experts on Ascend requires eager execution. Run with "
-                "--disable-decode-cuda-graph --disable-prefill-cuda-graph"
+                "Paged experts on Ascend does not support --paged-experts-enable-disk."
             )
         if not envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.get():
             raise RuntimeError(
@@ -78,6 +81,47 @@ class AscendRunnerContract(CombiningContract):
                 "the expert weights stay ND: the host store must equal the GPU rows "
                 "verbatim, which the NZ format cast breaks"
             )
+
+    def check_layer(self, layer, expert_format) -> None:
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUMXFP8MoEMethod,
+            NPUW4A4MXFP4MoEMethod,
+            NPUW4A8MXFP4MoEMethod,
+        )
+
+        mx_kernels = (NPUMXFP8MoEMethod, NPUW4A4MXFP4MoEMethod, NPUW4A8MXFP4MoEMethod)
+        is_mx = isinstance(
+            getattr(layer, "w13_kernel", None), mx_kernels
+        ) or isinstance(getattr(layer, "w2_kernel", None), mx_kernels)
+        # MX kernels consume transposed weight and scale views. Fixed slots keep
+        # those views and eager page-in uses a strided copy for the scales.
+        # Resizing recreates tables from shape alone; graph gather copies flat rows.
+        qm = layer.quant_method
+        if is_mx and (qm.auto_size or qm.graphs):
+            raise RuntimeError(
+                "Paged experts: Ascend MXFP weights and scales require an explicit "
+                "--paged-experts-num-resident and disabled prefill and decode graphs "
+                "to preserve their transposed layouts"
+            )
+        # Register this layer's layout before the first post-load sizes the shared pool.
+        rows = rows_like(layer, qm.checkpoint_params)
+        key = layout_key(qm.num_experts, rows, expert_format.scheme_types(layer))
+        ExpertPool.instance().register(key)
+
+    def make_post_load(self, layer, base_method, loads, unpaged):
+        return NpuPostLoad(
+            layer,
+            base_method,
+            loads,
+            self.repacks,
+            unpaged,
+            pool=ExpertPool.instance(),
+            layout_key=layout_key(
+                loads.num_experts,
+                loads.rows_like,
+                layer.quant_method.format.scheme_types(layer),
+            ),
+        )
 
 
 register_expert_format(NpuMoEFormat)
