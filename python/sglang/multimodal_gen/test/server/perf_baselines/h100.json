@@ -4227,6 +4227,29 @@
             "load_peak_host_anon_mb": 2028.0,
             "runtime_peak_host_anon_mb": 2028.0,
             "estimated_full_test_time_s": 130.0
+        },
+        "abot_world_iris_offline": {
+            "stages_ms": {
+                "IrisInputStage": 43.66,
+                "TextEncodingStage": 223.94,
+                "IrisFirstFrameStage": 250.98,
+                "IrisDenoisingStage": 220.13,
+                "DecodingStage": 241.29,
+                "per_frame_generation": null
+            },
+            "denoise_step_ms": {},
+            "expected_e2e_ms": 986.33,
+            "expected_load_ms": 27540.97,
+            "expected_avg_denoise_ms": 0.0,
+            "expected_median_denoise_ms": 0.0,
+            "load_peak_vram_mb": 11136.0,
+            "runtime_peak_vram_mb": 24964.0,
+            "warmup_peak_vram_mb": 24952.0,
+            "load_peak_allocated_mb": 10730.35,
+            "runtime_peak_allocated_mb": 21815.53,
+            "load_peak_host_anon_mb": 12101.42,
+            "runtime_peak_host_anon_mb": 12101.42,
+            "estimated_full_test_time_s": 42.8
         }
     }
 }
