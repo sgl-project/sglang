@@ -1,10 +1,15 @@
-"""Global top-k candidates from the target lm_head for DFLASH drafts."""
+"""Global top-k candidates from the target lm_head for DFLASH drafts.
+
+``candidate_topk`` runs three named steps, each a hook point: ``candidate_logits``
+(the head's logits on this rank's vocabulary), ``candidate_shard_topk`` (the shard's
+top-k) and ``merge_shard_candidates`` (the global top-k of every rank's candidates).
+"""
 
 from __future__ import annotations
 
 import logging
 from functools import cache
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 from torch import nn
@@ -149,6 +154,90 @@ def _fused_candidate_all_gather(
     return gathered_vals, gathered_ids
 
 
+class CandidateShard(NamedTuple):
+    """One TP rank's top-k candidates, [N, K] each."""
+
+    vals: torch.Tensor  # logits, the head's dtype
+    ids: torch.Tensor  # vocabulary ids within the rank's shard
+    lse: Optional[torch.Tensor]  # [N] fp32 shard log-sum-exp (with_partition only)
+
+
+def _whole_vocab(lm_head: nn.Module) -> bool:
+    # A head tied to a plain nn.Embedding (Gemma-4) holds the whole vocabulary on
+    # every rank, so it has no tp_size, org_vocab_size or shard_indices.
+    return isinstance(lm_head, nn.Embedding) or lm_head.tp_size == 1
+
+
+def candidate_logits(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+    """hidden [N, H] -> the target head's logits over this rank's org vocabulary."""
+    # The worker screens the head before capture, but the eager fallbacks attach
+    # whatever the target has.
+    weight = getattr(lm_head, "weight", None)
+    quant_method = getattr(lm_head, "quant_method", None)
+    use_quant_head = should_apply_lm_head_quant_method(lm_head, quant_method)
+    if not use_quant_head and not is_dense_head_weight(weight):
+        raise RuntimeError(
+            "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
+            "or a supported lm_head.quant_method."
+        )
+    replicated = isinstance(lm_head, nn.Embedding)
+    if (
+        not replicated
+        and lm_head.tp_size > 1
+        and lm_head.tp_size != get_parallel().tp_size
+    ):
+        raise RuntimeError(
+            "DFlash candidate top-k: the target lm_head is vocab-sharded over a "
+            "group other than the draft's; with dp attention, pass "
+            "--enable-dp-lm-head."
+        )
+    if replicated:
+        num_org = int(weight.shape[0])
+    elif lm_head.tp_size == 1:
+        num_org = int(lm_head.org_vocab_size)
+    else:
+        num_org = int(lm_head.shard_indices.num_org_elements)
+    return _project_candidate_logits(
+        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
+    )
+
+
+def candidate_shard_topk(
+    logits: torch.Tensor, k: int, *, with_partition: bool = False
+) -> CandidateShard:
+    """The top-k of one rank's candidate logits [N, V_shard]; with_partition also
+    returns the shard's log-sum-exp."""
+    if with_partition:
+        vals, ids, lse = lilicorr_topk_lse(logits, k)
+        return CandidateShard(vals, ids, lse)
+    # The selector's largest single cost: it reads the whole logits tensor.
+    vals, ids = radix_topk(logits, k)
+    return CandidateShard(vals, ids, None)
+
+
+def merge_shard_candidates(
+    shard: CandidateShard, lm_head: nn.Module, k: int
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Global ids / vals [N, K] (and the full-vocabulary lse) from every TP rank's
+    shard candidates: an all-gather of K logits/ids per rank, not the vocabulary."""
+    if _whole_vocab(lm_head):
+        return shard.ids.long(), shard.vals, shard.lse
+    global_ids = shard.ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
+    gathered = _fused_candidate_all_gather(lm_head.tp_group, shard.vals, global_ids)
+    if gathered is not None:
+        gathered_vals, gathered_ids = gathered
+    else:
+        gathered_vals = lm_head.tp_group.all_gather(shard.vals.float(), dim=-1)
+        gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
+    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+    lse = shard.lse
+    if lse is not None:
+        lse = torch.logsumexp(
+            lm_head.tp_group.all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
+        )
+    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+
+
 def candidate_topk(
     hidden: torch.Tensor,
     lm_head: nn.Module,
@@ -164,40 +253,12 @@ def candidate_topk(
     partition (power-of-two TP, gfx950 kernels): vals become
     ``tanh(v * multiplier / softcap) * softcap``.
     """
-    # The worker screens the head before capture, but the eager fallbacks attach
-    # whatever the target has.
-    weight = getattr(lm_head, "weight", None)
-    quant_method = getattr(lm_head, "quant_method", None)
-    use_quant_head = should_apply_lm_head_quant_method(lm_head, quant_method)
-    if not use_quant_head and not is_dense_head_weight(weight):
-        raise RuntimeError(
-            "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
-            "or a supported lm_head.quant_method."
-        )
-    # A head tied to a plain nn.Embedding (Gemma-4) holds the whole vocabulary on
-    # every rank, so it has no tp_size, org_vocab_size or shard_indices.
-    replicated = isinstance(lm_head, nn.Embedding)
+    logits = candidate_logits(hidden, lm_head)
     if (
-        not replicated
-        and lm_head.tp_size > 1
-        and lm_head.tp_size != get_parallel().tp_size
+        merged_unary_transform is not None
+        and not _whole_vocab(lm_head)
+        and not with_partition
     ):
-        raise RuntimeError(
-            "DFlash candidate top-k: the target lm_head is vocab-sharded over a "
-            "group other than the draft's; with dp attention, pass "
-            "--enable-dp-lm-head."
-        )
-    tp = replicated or lm_head.tp_size == 1
-    if replicated:
-        num_org = int(weight.shape[0])
-    elif tp:
-        num_org = int(lm_head.org_vocab_size)
-    else:
-        num_org = int(lm_head.shard_indices.num_org_elements)
-    logits = _project_candidate_logits(
-        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
-    )
-    if merged_unary_transform is not None and not tp and not with_partition:
         multiplier, softcap = merged_unary_transform
         start = int(lm_head.shard_indices.org_vocab_start_index)
         gathered = lm_head.tp_group.all_gather(topk_packed(logits, k, start), dim=-1)
@@ -205,24 +266,5 @@ def candidate_topk(
             gathered, k, multiplier=multiplier, softcap=softcap
         )
         return ids, vals, None
-    lse = None
-    if with_partition:
-        vals, ids, lse = lilicorr_topk_lse(logits, k)
-    else:
-        # The selector's largest single cost: it reads the whole logits tensor.
-        vals, ids = radix_topk(logits, k)
-    if tp:
-        return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered = _fused_candidate_all_gather(lm_head.tp_group, vals, global_ids)
-    if gathered is not None:
-        gathered_vals, gathered_ids = gathered
-    else:
-        gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
-        gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
-    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
-    if lse is not None:
-        lse = torch.logsumexp(
-            lm_head.tp_group.all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
-        )
-    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+    shard = candidate_shard_topk(logits, k, with_partition=with_partition)
+    return merge_shard_candidates(shard, lm_head, k)

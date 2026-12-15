@@ -544,7 +544,12 @@ class RMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
+        *,
+        pdl_trigger_at_start: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """``pdl_trigger_at_start`` (CUDA only): the JIT RMSNorm lets the kernel launched next
+        with PDL start when the norm starts (``kernels.ops.layernorm.norm.rmsnorm``); the
+        non-JIT CUDA paths ignore it."""
         if quant_linear is None:
             quant_linear = self._quant_linear
         if x.numel() == 0:
@@ -623,6 +628,7 @@ class RMSNorm(BaseFusedOp):
                     out,
                     self.variance_epsilon,
                     cast_x_before_out_mul=True,
+                    pdl_trigger_at_start=pdl_trigger_at_start,
                 )
             else:
                 out = self.forward_native(x, None, None)
@@ -646,6 +652,7 @@ class RMSNorm(BaseFusedOp):
                         self.weight.data,
                         self.variance_epsilon,
                         cast_x_before_out_mul=self.cast_x_before_out_mul,
+                        pdl_trigger_at_start=pdl_trigger_at_start,
                     )
                     result = x, residual
                 else:
@@ -663,7 +670,11 @@ class RMSNorm(BaseFusedOp):
                     and x.dtype == self.weight.dtype
                 ):
                     _jit_fused_add_rmsnorm(
-                        x, residual, self.weight.data, self.variance_epsilon
+                        x,
+                        residual,
+                        self.weight.data,
+                        self.variance_epsilon,
+                        pdl_trigger_at_start=pdl_trigger_at_start,
                     )
                 else:
                     fused_add_rmsnorm(
@@ -676,7 +687,13 @@ class RMSNorm(BaseFusedOp):
             and x.dtype == self.weight.dtype
         ):
             result = torch.empty_like(x)
-            _jit_rmsnorm(x, self.weight.data, result, self.variance_epsilon)
+            _jit_rmsnorm(
+                x,
+                self.weight.data,
+                result,
+                self.variance_epsilon,
+                pdl_trigger_at_start=pdl_trigger_at_start,
+            )
         else:
             result = rmsnorm(x, self.weight.data, self.variance_epsilon)
 

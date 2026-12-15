@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
@@ -200,6 +200,19 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+
+
+class ExtendAttnView(NamedTuple):
+    """``FlashAttentionBackend.extend_attention_view``: what one extend layer call attends over."""
+
+    ver: int  # the FlashAttention major version the call runs
+    page_table: torch.Tensor  # [bs, pages] int32
+    cu_seqlens_q: torch.Tensor
+    cache_seqlens: torch.Tensor  # [bs] int32
+    max_seqlen_q: int
+    cu_seqlens_k: Optional[torch.Tensor]  # None for chunked local attention
+    # The batch's preallocated output, [tokens, q_heads, v_head_dim], or None.
+    out: Optional[torch.Tensor]
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -1976,6 +1989,88 @@ class FlashAttentionBackend(AttentionBackend):
             return output.squeeze(1), lse.squeeze(-1).T, *rest
         return result
 
+    def _uses_image_mask(self, layer: RadixAttention) -> bool:
+        return self.forward_metadata.image_token_ranges is not None and (
+            not self.forward_metadata.image_mask_sliding_layers_only
+            or (
+                layer.sliding_window_size is not None and layer.sliding_window_size >= 0
+            )
+        )
+
+    def extend_attention_view(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> ExtendAttnView:
+        """The paged KV ``forward_extend`` attends ``layer``'s queries over (before a block-anchored
+        window or cross attention replaces it), from this forward's metadata."""
+        metadata = self.forward_metadata
+        is_swa_layer = (
+            layer.sliding_window_size is not None and layer.sliding_window_size > -1
+        )
+        out = (
+            forward_batch._attn_output.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+            if forward_batch._attn_output is not None
+            else None
+        )
+        cu_seqlens_k = None
+        # Get the appropriate page table based on whether we're using local attention
+        if self.local_attn_builder is not None and self.local_attn_builder.applies(
+            layer, metadata
+        ):
+            local_metadata = metadata.local_attn_metadata
+            page_table = local_metadata.local_block_table
+            cu_seqlens_q = local_metadata.local_query_start_loc
+            cache_seqlens = local_metadata.local_seqused_k
+            max_seqlen_q = local_metadata.local_max_query_len
+        elif is_swa_layer and metadata.swa_spec_metadata is not None:
+            swa_spec_metadata = metadata.swa_spec_metadata
+            page_table = swa_spec_metadata.page_table
+            cu_seqlens_q = swa_spec_metadata.cu_seqlens_q
+            cache_seqlens = swa_spec_metadata.cache_seqlens_int32
+            max_seqlen_q = swa_spec_metadata.max_seq_len_q
+            cu_seqlens_k = swa_spec_metadata.cu_seqlens_k
+        else:
+            page_table = metadata.page_table
+            if is_swa_layer and self.use_sliding_window_kv_pool:
+                if metadata.swa_page_table is not None:
+                    page_table = metadata.swa_page_table
+                else:
+                    # page_table holds page ids; translate their first token slots.
+                    page_table = (
+                        self.runner_ids.ids_in(
+                            IdSpaceKind.SLIDING_WINDOW,
+                            metadata.page_table * self.page_size,
+                        )
+                        // self.page_size
+                    ).to(torch.int32)
+            cu_seqlens_q = metadata.cu_seqlens_q
+            cache_seqlens = metadata.cache_seqlens_int32
+            max_seqlen_q = metadata.max_seq_len_q
+            cu_seqlens_k = metadata.cu_seqlens_k
+        return ExtendAttnView(
+            ver=self._ver_for(layer, needs_fa4=self._uses_image_mask(layer)),
+            page_table=page_table,
+            cu_seqlens_q=cu_seqlens_q,
+            cache_seqlens=cache_seqlens,
+            max_seqlen_q=max_seqlen_q,
+            cu_seqlens_k=cu_seqlens_k,
+            out=out,
+        )
+
+    def fused_store_and_attend(
+        self,
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """Store ``k`` / ``v`` and attend ``q`` in one step, returning ``forward_extend``'s output, or None to
+        run the separate store and attention; offered only for a plain call (KV saved to the paged cache, no MLA,
+        context parallelism, image mask, block-anchored window, cross attention, cascade verify or explicit output
+        dtype, no LSE, no rope, sink, descale, score-mod or relative-bias argument). None here."""
+        return None
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2000,12 +2095,7 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias_decode_epilogue=None,
         rel_bias_presheared: bool = False,
     ):
-        use_image_mask = self.forward_metadata.image_token_ranges is not None and (
-            not self.forward_metadata.image_mask_sliding_layers_only
-            or (
-                layer.sliding_window_size is not None and layer.sliding_window_size >= 0
-            )
-        )
+        use_image_mask = self._uses_image_mask(layer)
         ver = self._ver_for(layer, needs_fa4=use_image_mask)
         if score_mod is not None and ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
@@ -2014,10 +2104,47 @@ class FlashAttentionBackend(AttentionBackend):
         num_splits = self.num_splits if layer.num_splits is None else layer.num_splits
         extend_lse = None
         cp_active = is_cp_active(forward_batch)
-
         if k is not None:
             assert v is not None
 
+        if (
+            k is not None
+            and save_kv_cache
+            and not self.fa_skip_kv_cache
+            and not self.use_mla
+            and not cp_active
+            and not use_image_mask
+            and not layer.window_anchor_at_start
+            and not layer.is_cross_attention
+            and layer.out_dtype is None
+            and self.topk <= 1
+            and not return_lse
+            and all(
+                arg is None
+                for arg in (
+                    q_rope,
+                    k_rope,
+                    sinks,
+                    q_descale,
+                    k_descale,
+                    v_descale,
+                    score_mod,
+                    aux_tensors,
+                    rel_bias,
+                    rel_bias_event,
+                    rel_bias_decode_epilogue,
+                )
+            )
+            and not rel_bias_compact_decode
+            and not rel_bias_presheared
+        ):
+            fused_output = self.fused_store_and_attend(
+                q=q, k=k, v=v, layer=layer, forward_batch=forward_batch
+            )
+            if fused_output is not None:
+                return fused_output
+
+        if k is not None:
             if save_kv_cache and not self.fa_skip_kv_cache:
                 if self.use_mla:
                     if cp_active:
@@ -2173,11 +2300,8 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.rel_bias_prep_cache = {}
                 kwargs["rel_bias_prep_cache"] = metadata.rel_bias_prep_cache
 
-        _fa_out = (
-            forward_batch._attn_output.view(-1, layer.tp_q_head_num, layer.v_head_dim)
-            if getattr(forward_batch, "_attn_output", None) is not None
-            else None
-        )
+        view = self.extend_attention_view(layer, forward_batch)
+        _fa_out = view.out
         if layer.out_dtype is not None and not rel_bias_compact_decode:
             if ver != 4:
                 raise ValueError("Explicit attention output dtype requires FA4")
@@ -2188,38 +2312,11 @@ class FlashAttentionBackend(AttentionBackend):
                     device=q.device,
                 )
 
-        # Get the appropriate page table based on whether we're using local attention
-        if use_local_attn:
-            local_metadata = metadata.local_attn_metadata
-            page_table = local_metadata.local_block_table
-            cu_seqlens_q = local_metadata.local_query_start_loc
-            cache_seqlens = local_metadata.local_seqused_k
-            max_seqlen_q = local_metadata.local_max_query_len
-        elif is_swa_layer and metadata.swa_spec_metadata is not None:
-            swa_spec_metadata = metadata.swa_spec_metadata
-            page_table = swa_spec_metadata.page_table
-            cu_seqlens_q = swa_spec_metadata.cu_seqlens_q
-            cache_seqlens = swa_spec_metadata.cache_seqlens_int32
-            max_seqlen_q = swa_spec_metadata.max_seq_len_q
-            cu_seqlens_k = swa_spec_metadata.cu_seqlens_k
-        else:
-            page_table = metadata.page_table
-            if is_swa_layer and self.use_sliding_window_kv_pool:
-                if metadata.swa_page_table is not None:
-                    page_table = metadata.swa_page_table
-                else:
-                    # page_table holds page ids; translate their first token slots.
-                    page_table = (
-                        self.runner_ids.ids_in(
-                            IdSpaceKind.SLIDING_WINDOW,
-                            metadata.page_table * self.page_size,
-                        )
-                        // self.page_size
-                    ).to(torch.int32)
-            cu_seqlens_q = metadata.cu_seqlens_q
-            cache_seqlens = metadata.cache_seqlens_int32
-            max_seqlen_q = metadata.max_seq_len_q
-            cu_seqlens_k = metadata.cu_seqlens_k
+        page_table = view.page_table
+        cu_seqlens_q = view.cu_seqlens_q
+        cache_seqlens = view.cache_seqlens
+        max_seqlen_q = view.max_seqlen_q
+        cu_seqlens_k = view.cu_seqlens_k
 
         if layer.window_anchor_at_start:
             if (

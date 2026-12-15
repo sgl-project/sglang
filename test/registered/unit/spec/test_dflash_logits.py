@@ -55,7 +55,10 @@ def _tagged_selector_model(shift_label, observed):
         lm_head=None,
         shift_label=shift_label,
         candidate_selector=SimpleNamespace(
-            top_k=1, build_lattice=build_lattice, sample_path=sample_path
+            top_k=1,
+            early_projection=lambda hidden: None,
+            build_lattice=build_lattice,
+            sample_path=sample_path,
         ),
         compute_candidates=compute_candidates,
     )
@@ -275,6 +278,9 @@ def test_selector_projects_a_quantized_target_lm_head_through_its_quant_method(
         _transform_unary_logits=lambda logits: logits.float(),
         merge_candidates_fused=False,
     )
+    model.merge_and_transform = lambda shard: DFlash2DraftModel.merge_and_transform(
+        model, shard
+    )
     monkeypatch.setattr(
         "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
         lambda: SimpleNamespace(tp_size=draft_tp_size),
@@ -316,6 +322,9 @@ def test_selector_gathers_global_candidates_across_vocab_shards(monkeypatch):
         candidate_selector=SimpleNamespace(top_k=k),
         _transform_unary_logits=lambda logits: logits.float(),
         merge_candidates_fused=False,
+    )
+    model.merge_and_transform = lambda shard: DFlash2DraftModel.merge_and_transform(
+        model, shard
     )
 
     # Rank 0's gathered contribution, synthesized from the reference weights.
@@ -701,6 +710,7 @@ def test_disabled_selector_sampling_forces_greedy_draft():
 
     selector = SimpleNamespace(
         top_k=2,
+        early_projection=lambda hidden: None,
         build_lattice=lambda **kwargs: torch.zeros((1, 1, 2, 2)),
         sample_path=sample_path,
     )
@@ -1010,7 +1020,7 @@ def test_sparse_verify_is_eligible_only_where_the_support_matches(case, expected
     )
     eligible = _sparse_verify().eligible(
         verify=verify,
-        max_top_k=max(top_ks),
+        draft_input=SimpleNamespace(max_top_k=max(top_ks)),
         shard_width=case.get("shard_width", _SPARSE_SHARD),
     )
     assert eligible is expected

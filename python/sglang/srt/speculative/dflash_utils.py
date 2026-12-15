@@ -282,6 +282,22 @@ def _get_or_create_chain_verify_buffers(
     )
 
 
+def chain_verify_buffers(
+    *,
+    bs: int,
+    draft_token_num: int,
+    device: torch.device,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    """The chain accept's shared device buffers for ``bs`` requests of ``draft_token_num`` rows: (retrieve_index,
+    retrieve_next_token, retrieve_next_sibling, predicts, accept_index, accept_token_num), the ones the DFLASH
+    chain verify itself writes; grown (never shrunk) per device and block width."""
+    return _get_or_create_chain_verify_buffers(
+        bs=bs, draft_token_num=draft_token_num, device=device
+    )
+
+
 def build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> List[int]:
     """Select target layer indices used to build DFlash context features.
 

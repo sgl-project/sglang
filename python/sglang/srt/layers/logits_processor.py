@@ -1932,6 +1932,25 @@ class LogitsProcessor(nn.Module):
                 )
         return logits
 
+    def lm_head_matmul(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        out_dtype: Optional[torch.dtype] = None,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """The plain (unquantized, no LoRA) LM head GEMM for a subclass's ``_compute_lm_head``: ``hidden_states``
+        [tokens, hidden] in the weight's dtype times ``weight.T`` [hidden, vocab]. ``out_dtype`` None keeps the
+        weight's dtype and fills ``out`` only when it has that dtype; a given ``out_dtype`` is the GEMM's output
+        dtype and ``out`` must match it."""
+        lhs = hidden_states.to(weight.dtype)
+        if out_dtype is not None:
+            return torch.mm(lhs, weight.T, out_dtype=out_dtype, out=out)
+        if out is not None and out.dtype == weight.dtype:
+            return torch.matmul(lhs, weight.T, out=out)
+        return torch.matmul(lhs, weight.T)
+
     def _gather_dp_attn_hidden_states(
         self, hidden_states: torch.Tensor, logits_metadata: LogitsMetadata
     ) -> Tuple[torch.Tensor, torch.Tensor]:
