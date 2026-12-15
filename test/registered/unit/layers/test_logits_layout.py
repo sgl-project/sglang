@@ -11,6 +11,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_flags
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -229,6 +230,42 @@ class TestLogitsLayout(CustomTestCase):
         )
         self.assertTrue(torch.isfinite(gathered).all().item())
         self.assertTrue(torch.equal(gathered, torch.cat([s0, s1], dim=1)))
+
+
+class TestLogitsDpGatherInPrefillGraph(CustomTestCase):
+    def test_multimem_dp_row_gather_marks_the_prefill_graph(self):
+        """The multimem DP row gather replaces dp_gather_replicate, which marks a
+        prefill graph that captures it. Without the mark, MegaMoE let DP ranks replay
+        different SUM_LEN buckets (or run an idle rank eagerly), so they launched the
+        captured gather with different row counts and its per-block barriers never met."""
+        with published_topology():
+            lp = LogitsProcessor(SimpleNamespace(vocab_size=16))
+            lp.do_tensor_parallel_all_gather_dp_attn = True
+            lp._dp_row_gatherer = mock.Mock()
+            lp._dp_row_gatherer.gather.return_value = True
+            meta = SimpleNamespace(
+                compute_dp_attention_metadata=mock.Mock(),
+                gathered_buffer=torch.zeros((4, 8), dtype=torch.bfloat16),
+                global_num_tokens_for_logprob_cpu=[2, 2],
+                global_num_tokens_for_logprob_gpu=torch.tensor([2, 2]),
+                dp_local_start_pos=torch.tensor(0),
+                dp_local_num_tokens=torch.tensor(2),
+            )
+            with (
+                mock.patch(
+                    "sglang.srt.layers.logits_processor.dp_gather_replicate"
+                ) as replicate,
+                get_flags().dp.override(
+                    capturing_prefill_graph=True, prefill_graph_has_dp_gather=False
+                ),
+            ):
+                lp._gather_dp_attn_hidden_states(
+                    torch.ones((2, 8), dtype=torch.bfloat16), meta
+                )
+                noted = get_flags().dp.prefill_graph_has_dp_gather
+            lp._dp_row_gatherer.gather.assert_called_once()
+            replicate.assert_not_called()
+            self.assertTrue(noted)
 
 
 if __name__ == "__main__":

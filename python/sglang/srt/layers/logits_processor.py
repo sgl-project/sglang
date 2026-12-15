@@ -1976,6 +1976,9 @@ class LogitsProcessor(nn.Module):
                 global_shape=tuple(hidden_states.shape),
                 local_shape=tuple(local_hidden_states.shape),
             )
+            # The multimem gather exchanges rows across DP ranks without
+            # dp_gather_replicate, which notes its own exchange.
+            note_dp_exchange_in_prefill_graph()
             if world_dp_gather_enabled() or not self._dp_row_gatherer.gather(
                 hidden_states,
                 local_hidden_states,
