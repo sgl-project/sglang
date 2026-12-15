@@ -16,6 +16,10 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
 )
 from sglang.srt.speculative.spec_utils import fast_sample
+from sglang.srt.utils import is_cuda
+
+if is_cuda():
+    from flashinfer import top_k as _flashinfer_top_k
 
 _SPARSE_TOP_K_LIMIT = 128
 _FUSED_TOP_P_MASS = envs.SGLANG_OPT_SPEC_FUSED_TOP_P_MASS.get()
@@ -144,8 +148,6 @@ def _build_sparse_target_support_tensors(
     max_top_k: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build compact support using the fastest available top-k primitive."""
-    from flashinfer import top_k as _flashinfer_top_k
-
     # Runs outside torch.compile: Dynamo cannot trace FlashInfer's stream-keyed
     # scratch-buffer lookup, which calls torch._C._cuda_getCurrentRawStream since 0.7.4.
     logits = next_token_logits.contiguous()
