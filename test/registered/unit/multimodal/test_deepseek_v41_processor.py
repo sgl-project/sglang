@@ -236,6 +236,56 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
                 ):
                     self._process(prompt, images)
 
+    def test_conversation_resending_screenshots_matches_the_uncached_output(self):
+        """With the preprocess cache on, every turn of a conversation that resends
+        its screenshots gets the uncached output; a screenshot is patchified on
+        first sight and when first resent, then served from the cache."""
+        args = ServerArgs(
+            model_path="dummy",
+            image_processor_backend="pil",
+            mm_process_config={},
+            mm_preprocess_cache_size_mb=64,
+        )
+        publish(args, role="tokenizer")
+        values = dict(vars(self.config))
+        config = SimpleNamespace(**values, to_dict=lambda: values)
+        cached = DeepseekV41ImageProcessor(config, args, self.tokenizer, "default")
+        self.addCleanup(cached.shutdown)
+        patchify = cached._patchify
+        patchified = []
+
+        def record(image):
+            patchified.append(image.size)
+            return patchify(image)
+
+        cached._patchify = record
+        turns = (["wide"], ["wide", "tall"], ["wide", "tall", "square"])
+        identities = {}
+        for names in turns:
+            with self.subTest(names=names):
+                patchified.clear()
+                ids, images = self._prompt([_image(name) for name in names])
+                expected = self._process(ids, images)
+                output = asyncio.run(
+                    cached.process_mm_data_async(images, ids, request_obj=None)
+                )
+                self.assertEqual(output.input_ids, expected.input_ids)
+                for name, item, want in zip(names, output.mm_items, expected.mm_items):
+                    self.assertEqual(item.offsets, want.offsets)
+                    self.assertEqual(item.model_specific_data, want.model_specific_data)
+                    self.assertTrue(torch.equal(item.feature, want.feature))
+                    # Set here, so no scheduler rank hashes the patches.
+                    self.assertIsNotNone(item.identity)
+                    self.assertEqual(
+                        identities.setdefault(name, item.identity), item.identity
+                    )
+                self.assertEqual(
+                    patchified,
+                    {1: [SIZES["wide"]], 2: [SIZES["wide"], SIZES["tall"]]}.get(
+                        len(names), [SIZES["square"]]
+                    ),
+                )
+
     def test_empty_tokenized_prompt_rejects_images_before_loading(self):
         images = [ImageData(url=_png("wide"))]
         with self.assertRaisesRegex(
