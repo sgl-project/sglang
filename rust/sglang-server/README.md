@@ -41,7 +41,12 @@ observes the launcher's exit: 0 for a confirmed clean RPC shutdown, 75 (`EX_TEMP
 listener could not confirm quiescence or a scheduler had to be killed. An ordinary SIGTERM
 keeps its existing process-exit behavior.
 
-In supported P/D configurations the local drain gives KV transfers the configured
+Shutdown and SIGTERM share the listener drain. The additional P/D checks are opt-in
+so existing deployments keep their SIGTERM behavior and Mooncake bookkeeping.
+They require the RPC flag, gRPC port and admin key above, single-rank Mooncake
+with deferred decode KV release, and no role switching.
+
+On these listeners the local drain gives KV transfers the configured
 `SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT` after frontend work finishes,
 with a 2-second minimum so an idle scheduler can report once after drain starts.
 Allow extra termination grace for active requests, the launcher's scheduler-exit window (15 seconds)
