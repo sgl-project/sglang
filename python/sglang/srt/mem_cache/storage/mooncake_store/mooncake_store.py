@@ -44,6 +44,32 @@ DEFAULT_TENANT_ID = "default"
 logger = logging.getLogger(__name__)
 
 
+@contextlib.contextmanager
+def _bypass_tent_for_tcp_store(protocol: str, transfer_engine):
+    """Bypass process-global TENT (e.g. PD's MemFabric) when MooncakeStore
+    creates its own TCP transfer engine."""
+    prev_mc_use_tent = os.environ.get("MC_USE_TENT")
+    should_bypass = (
+        transfer_engine is None
+        and protocol.lower() == "tcp"
+        and prev_mc_use_tent is not None
+        and prev_mc_use_tent.strip().lower() not in ("", "0", "false")
+    )
+    if not should_bypass:
+        yield
+        return
+    logger.info(
+        "Temporarily setting MC_USE_TENT=0 during MooncakeStore.setup() for "
+        "dedicated TCP store engine (was MC_USE_TENT=%s).",
+        prev_mc_use_tent,
+    )
+    os.environ["MC_USE_TENT"] = "0"
+    try:
+        yield
+    finally:
+        os.environ["MC_USE_TENT"] = prev_mc_use_tent
+
+
 class MooncakeHostTensorAllocator(HostTensorAllocator):
     def __init__(self):
         super().__init__()
@@ -801,17 +827,20 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 else:
                     while True:
                         try:
-                            ret_code = self.store.setup(
-                                client_hostname,
-                                self.config.metadata_server,
-                                per_rank_global_segment_size,
-                                self.config.local_buffer_size,
-                                self.config.protocol,
-                                device_name,
-                                self.config.master_server_address,
-                                transfer_engine,
-                                **setup_kwargs,
-                            )
+                            with _bypass_tent_for_tcp_store(
+                                self.config.protocol, transfer_engine
+                            ):
+                                ret_code = self.store.setup(
+                                    client_hostname,
+                                    self.config.metadata_server,
+                                    per_rank_global_segment_size,
+                                    self.config.local_buffer_size,
+                                    self.config.protocol,
+                                    device_name,
+                                    self.config.master_server_address,
+                                    transfer_engine,
+                                    **setup_kwargs,
+                                )
                             break
                         except TypeError as e:
                             unsupported_kwargs = [
