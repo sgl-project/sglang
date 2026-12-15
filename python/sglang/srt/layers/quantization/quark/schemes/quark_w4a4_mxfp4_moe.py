@@ -30,6 +30,7 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     is_hip,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 NVFP4_BLOCK_SIZE = 16
 
@@ -47,12 +48,12 @@ _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
 # This scheme runs only on the AITER runner, so on the arches AITER has an MXFP4
 # MoE layout for, that layout is bound whatever SGLANG_USE_AITER says.
-_use_aiter = _is_hip and (
-    get_bool_env_var("SGLANG_USE_AITER") or _is_gfx95 or is_gfx1250_supported()
+_use_aiter_moe_layout = use_aiter() or (
+    _is_hip and (_is_gfx95 or is_gfx1250_supported())
 )
-_is_shuffle_moe_mxfp4 = _use_aiter and _is_gfx95
-_aiter_k3_opt = _use_aiter and get_bool_env_var("SGLANG_AITER_K3_OPT")
-if _use_aiter:
+_is_shuffle_moe_mxfp4 = _use_aiter_moe_layout and _is_gfx95
+_aiter_k3_opt = _use_aiter_moe_layout and get_bool_env_var("SGLANG_AITER_K3_OPT")
+if _use_aiter_moe_layout:
     from aiter.ops.shuffle import (
         moe_shuffle_scale,
         moe_shuffle_weight,
@@ -111,14 +112,50 @@ else:
 
 OCP_MX_BLOCK_SIZE = 32
 
-# gfx1151 (Strix Halo) has neither FP4 hardware nor an AITER FP4 MoE kernel, so
-# the AITER path cannot run there: its scales are laid out for gfx950 and its
-# kernels produce garbage. Run the MoE as W4A16 instead: keep the packed MXFP4
-# weights and upcast them inside triton_kernels' matmul, with bf16 activations.
-_use_triton_w4a16 = (
-    _is_hip and "gfx1151" in torch.cuda.get_device_properties(0).gcnArchName
-)
+# Consumer RDNA (gfx11 and gfx120, e.g. gfx1100 / gfx1151 Strix Halo / gfx1201)
+# has neither FP4 hardware nor an AITER FP4 MoE kernel, so the AITER path cannot
+# run there: its scales are laid out for gfx950 and its kernels produce garbage.
+# Run the MoE as W4A16 instead: keep the packed MXFP4 weights and upcast them
+# inside triton_kernels' matmul, with bf16 activations.
+_arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] if _is_hip else ""
+# gfx120, not gfx12: gfx1250 (MI455) also starts with gfx12 and must stay on AITER.
+_is_consumer_rdna = _arch.startswith(("gfx11", "gfx120"))
+# gfx942 (CDNA3) has no FP4 MoE kernel (FP4 instances are gfx950-only), so it
+# runs the MXFP4 MoE through the same W4A16 upcast path as consumer RDNA.
+_use_triton_w4a16 = _is_consumer_rdna or _arch == "gfx942"
 _TRITON_W4A16_NUM_WARPS = 8
+
+
+def _clamped_swiglu_oai(
+    gate_up: torch.Tensor, intermediate_size: int, alpha: float, limit: float
+) -> torch.Tensor:
+    """Clamped SwiGLU-OAI (gpt-oss / MiniMax-M3) over split gate/up halves.
+    Mirrors aiter.fused_moe.swiglu(); assumes gemm1_beta == 1."""
+    gate_up = gate_up.view(-1, 2 * intermediate_size)
+    gate = gate_up[..., :intermediate_size].clamp(max=limit)
+    up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
+    return gate * torch.sigmoid(alpha * gate) * (up + 1)
+
+
+def _swizzle_mxfp4(quant_tensor, scale, num_warps):
+    """Convert packed MXFP4 weights and their scales to the triton_kernels matmul
+    layouts. triton_kernels comes from the ROCm image, not the sglang-kernel wheel."""
+    from triton_kernels.numerics import InFlexData
+    from triton_kernels.tensor import FP4, convert_layout, wrap_torch_tensor
+    from triton_kernels.tensor_details import layout
+
+    value_layout = layout.make_default_matmul_mxfp4_w_layout(mx_axis=-2)
+    scale_layout = layout.make_default_matmul_mxfp4_w_scale_layout(
+        mx_axis=-2, num_warps=num_warps
+    )
+    # transpose the tensor so that the quantization axis is on dim1
+    quant_tensor = quant_tensor.transpose(-2, -1)
+    scale = scale.transpose(-2, -1)
+    quant_tensor = convert_layout(
+        wrap_torch_tensor(quant_tensor, dtype=FP4), value_layout
+    )
+    scale = convert_layout(wrap_torch_tensor(scale), scale_layout)
+    return quant_tensor, InFlexData(), scale
 
 
 class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
@@ -257,7 +294,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # 512 (256 packed), adding 33% zero work and preventing the native-shape
         # MXMoE tuning table from binding. The K3 FlyDSL path supports 128-wide
         # alignment in the unpacked dimension, so retain the checkpoint shape.
-        pad_for_aiter = _use_aiter and not (_aiter_k3_opt or _use_triton_w4a16)
+        pad_for_aiter = _use_aiter_moe_layout and not (
+            _aiter_k3_opt or _use_triton_w4a16
+        )
         w13_up_dim, w2_down_dim, weight_padded = get_moe_weight_sizes(
             intermediate_size_per_partition,
             is_aiter_moe=pad_for_aiter,
@@ -543,7 +582,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # count up to a multiple of 8 which could cause weight K-blocks to be
         # miscalculated, leading to scale misalignment and garbage output
         inter_pad = 0
-        if _use_aiter:
+        if _use_aiter_moe_layout:
             if prefix == "w2":  # [E, hidden, inter // 2]
                 real_inter = packed_weight.shape[-1] * 2
             else:  # w13
@@ -968,6 +1007,15 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         if _use_triton_w4a16:
             self._process_weights_triton_w4a16(layer)
             return
+        if (
+            not _use_aiter_moe_layout
+            and getattr(layer, "_gluon_moe_backend", None) is None
+        ):
+            raise RuntimeError(
+                "Quark MXFP4 MoE weight post-processing requires aiter on this "
+                "device (set SGLANG_USE_AITER=1 and install aiter). Consumer RDNA "
+                "(gfx11 / gfx120) uses the W4A16 triton path."
+            )
         if not getattr(self, "_owns_moe_weight_layout", False):
             raise RuntimeError(
                 "Quark MXFP4 weight preshuffling requires a backend that owns "
@@ -1138,6 +1186,14 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         else:
             _fused_moe_kwargs = None
 
+        swiglu_oai_limit = aiter_swiglu_oai_limit(self.moe_runner_config)
+        # The pad rows are zero-filled, so computing them is exact; declaring them
+        # makes AITER's CK-Tile SwiGLU-OAI stage 1 wrong on the separated gate/up
+        # layout (ROCm/aiter#3862).
+        intermediate_pad = (
+            0 if swiglu_oai_limit is not None else getattr(layer, "intermediate_pad", 0)
+        )
+
         quant_info = AiterMoeQuantInfo(
             w13_weight=w13_weight,
             w2_weight=w2_weight,
@@ -1146,11 +1202,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             w2_scale=layer.w2_weight_scale,
             expert_mask=layer.dispatcher.expert_mask_gpu,
             hidden_pad=getattr(layer, "hidden_pad", 0),
-            intermediate_pad=getattr(layer, "intermediate_pad", 0),
+            intermediate_pad=intermediate_pad,
             swiglu_limit=(
-                aiter_swiglu_oai_limit(self.moe_runner_config)
-                or self.moe_runner_config.swiglu_limit
-                or 0.0
+                swiglu_oai_limit or self.moe_runner_config.swiglu_limit or 0.0
             ),
             fused_moe_kwargs=_fused_moe_kwargs,
         )
@@ -1159,33 +1213,45 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
     def _process_weights_triton_w4a16(self, layer: torch.nn.Module) -> None:
         from triton_kernels.matmul import FlexCtx, PrecisionConfig
 
-        from sglang.srt.layers.quantization.mxfp4 import _swizzle_mxfp4
-
         assert (
             self.is_checkpoint_mxfp4_serialized and self.dequantization_config is None
         ), "The W4A16 triton path only supports serialized MXFP4 checkpoints."
         assert self.moe_runner_config.activation == "silu", (
             f"The W4A16 triton path only supports silu, got {self.moe_runner_config.activation}"
         )
-        # silu_and_mul below is plain SwiGLU on split gate/up halves; the clamped /
-        # alpha-scaled variants (e.g. gpt-oss, DeepSeek-V4) would be silently wrong.
         cfg = self.moe_runner_config
-        unsupported = {
-            name: value
-            for name, value in (
-                ("gemm1_alpha", cfg.gemm1_alpha),
-                ("gemm1_beta", cfg.gemm1_beta),
-                ("gemm1_clamp_limit", cfg.gemm1_clamp_limit),
-                ("swiglu_limit", cfg.swiglu_limit or None),
-            )
-            if value is not None
-        }
-        if unsupported:
+        if cfg.gemm1_beta not in (None, 1, 1.0):
             raise NotImplementedError(
-                f"The W4A16 triton path does not support SwiGLU variants: {unsupported}"
+                f"W4A16 triton path supports gemm1_beta=1, got {cfg.gemm1_beta}"
             )
+        # The W4A16 fallback consumes StandardDispatchOutput (it needs
+        # topk_output). An all-to-all backend such as DeepEP dispatches a
+        # different result with no topk_output and would fail in the forward,
+        # so reject it here, at load, instead of mid-forward.
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+        if not get_moe_a2a_backend().is_none():
+            raise NotImplementedError(
+                "Quark MXFP4 W4A16 MoE fallback only supports standard dispatch; "
+                "an all-to-all MoE backend (e.g. DeepEP) has no topk_output. "
+                "Disable --moe-a2a-backend for this path."
+            )
+        # Resolve the activation once, here, so the eager forward does no per-call
+        # work. The clamped SwiGLU-OAI (up + 1) bias is correct only for the
+        # OpenAI variant, which sets gemm1_alpha; a clamp configured without an
+        # alpha is a different mode and is not supported (it would wrongly apply
+        # the +1 bias, e.g. gate=1, up=0 -> ~0.846 instead of 0).
+        clamp_limit = float(cfg.gemm1_clamp_limit or cfg.swiglu_limit or 0.0)
+        alpha = cfg.gemm1_alpha
+        if clamp_limit and alpha is None:
+            raise NotImplementedError(
+                "W4A16 clamped MoE supports only the SwiGLU-OAI variant "
+                "(gemm1_alpha set); got a clamp with no alpha."
+            )
+        self._w4a16_clamp_limit = clamp_limit
+        self._w4a16_alpha = float(alpha) if alpha is not None else None
         logger.info_once(
-            "Quark MXFP4 MoE on gfx1151: no FP4 hardware, running the W4A4 MXFP4 "
+            "Quark MXFP4 MoE on consumer RDNA: no FP4 hardware, running the W4A4 MXFP4 "
             "checkpoint as W4A16 (bf16 activations, MXFP4 weights upcast in "
             "triton_kernels)."
         )
@@ -1220,6 +1286,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
     ) -> CombineInput:
         from sgl_kernel import silu_and_mul
         from triton_kernels.matmul import matmul
+        from triton_kernels.reduce import reduce
         from triton_kernels.tensor import make_ragged_tensor_metadata
 
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
@@ -1227,6 +1294,12 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         x = dispatch_output.hidden_states
         topk_weights, topk_ids, _ = dispatch_output.topk_output
         num_tokens, top_k = topk_ids.shape
+
+        if num_tokens == 0:
+            # Idle rank (e.g. attention-DP): with no tokens the final
+            # view(num_tokens, top_k, -1) cannot infer the hidden dim. Return the
+            # empty combine input before the grouped GEMMs. x is (0, hidden_size).
+            return StandardCombineInput(hidden_states=x)
 
         # Expert-major routing for triton_kernels: row i of the grouped GEMM is flat
         # slot combine[i] (= token * top_k + j), sorted by expert id. Everything
@@ -1251,10 +1324,20 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             gather_indx=gather,
             precision_config=self.w13_precision_config,
         )
-        act = torch.empty(
-            (gate_up.shape[0], self.intermediate_size), dtype=x.dtype, device=x.device
-        )
-        silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
+        if self._w4a16_clamp_limit:
+            act = _clamped_swiglu_oai(
+                gate_up,
+                self.intermediate_size,
+                self._w4a16_alpha,
+                self._w4a16_clamp_limit,
+            ).to(x.dtype)
+        else:
+            act = torch.empty(
+                (gate_up.shape[0], self.intermediate_size),
+                dtype=x.dtype,
+                device=x.device,
+            )
+            silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
         out = matmul(
             act,
             self.w2_triton_weight,
@@ -1265,7 +1348,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             precision_config=self.w2_precision_config,
         )
         # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
-        # rows) without reducing over top_k, so do the reduction here.
+        # rows) without reducing over top_k, so reduce here, in one kernel that
+        # skips the other ranks' slots and writes x.dtype.
         out = out.view(num_tokens, top_k, -1)
-        out = out.masked_fill(~valid.view(num_tokens, top_k, 1), 0).sum(dim=1)
-        return StandardCombineInput(hidden_states=out.to(x.dtype))
+        out = reduce(
+            out,
+            dim=1,
+            mask=valid.view(num_tokens, top_k, 1).expand(out.shape),
+            y_dtype=x.dtype,
+        )[0]
+        return StandardCombineInput(hidden_states=out)
