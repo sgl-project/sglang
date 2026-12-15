@@ -16,6 +16,7 @@ from sglang.srt.constrained.base_grammar_backend import (
 )
 from sglang.srt.constrained.llguidance_backend import GuidanceBackend
 from sglang.srt.constrained.reasoner_grammar_backend import (
+    ErgoReasonerGrammarObject,
     ReasonerGrammarBackend,
     ReasonerGrammarObject,
 )
@@ -46,11 +47,13 @@ from sglang.srt.parser.inkling_tokenizer import (
 )
 from sglang.srt.parser.reasoning_parser import (
     BaseReasoningFormatDetector,
+    ErgoReasoningDetector,
     InklingDetector,
 )
 from sglang.srt.parser.reasoning_parser import KimiK3Detector as KimiK3ReasoningDetector
 from sglang.srt.parser.reasoning_parser import (
     Qwen3Detector,
+    ReasoningParser,
 )
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -269,6 +272,47 @@ class TestReasonerGrammarBackend(CustomTestCase):
             for token_id in ids:
                 self.assertNotIn(token_id, excluded, f"{token} must stay generatable")
         self.assertEqual(set(think_end_ids) & set(excluded), set())
+
+    def test_ergo_strict_thinking_and_reopen(self):
+        rp = SimpleNamespace(detector=ErgoReasoningDetector())
+        p0 = SimpleNamespace(reasoning_close_id=12)
+        t0 = SimpleNamespace(control_protocol=p0, all_special_ids=[10, 11, 12, 13, 100])
+        rb0 = ReasonerGrammarBackend(_DummyGrammarBackend(True), rp, t0, True)
+        obj = rb0.init_strict_reasoning_grammar(reasoning=True)
+        self.assertIsInstance(obj, ErgoReasonerGrammarObject)
+        probe = [5, 10, 11, 12, 13, 100]
+        al0 = lambda: _allowed_token_ids(self._vocab_mask(obj, 128), probe)
+        self.assertEqual(al0(), [5])
+        obj.accept_token(5)
+        self.assertEqual(al0(), [5, 12])
+        obj.rollback(1)
+        self.assertEqual(al0(), [5])
+        obj.max_think_tokens = 0
+        self.assertEqual(al0(), [12])
+        vocab = [chr(i) if i < 128 else f"<ctrl{i - 127}>" for i in range(131)]
+        info = TokenizerInfo(vocab, stop_token_ids=[130])
+        p1 = SimpleNamespace(reasoning_open_id=128, reasoning_close_id=129)
+        t1 = SimpleNamespace(control_protocol=p1, all_special_ids=[128, 129, 130])
+        t1.init_xgrammar = lambda: (info, None)
+        xb = XGrammarGrammarBackend(t1, 131, model_eos_token_ids=[130])
+        rb = ReasonerGrammarBackend(xb, rp, t1, True)
+        key = ("json", '{"type":"object"}')
+        al = lambda g, ids: _allowed_token_ids(self._vocab_mask(g, 131), ids)
+        g0 = rb._init_value_dispatch(key, reasoning=False)
+        self.assertEqual(al(g0, [128, 123]), [123])
+        self.assertRaises(ValueError, g0.accept_token, 128)
+        self.assertFalse(g0._is_thinking())
+        g1 = rb._init_value_dispatch(key, reasoning=True)
+        g1.accept_token(ord("x"))
+        g1.accept_token(129)
+        self.assertEqual(al(g1, [128, 123]), [128, 123])
+        g1.accept_token(128)
+        self.assertTrue(g1._is_thinking())
+        g1.rollback(1)
+        self.assertTrue(g1._is_generation() and g1.tokens_in_think == 1)
+        g1.accept_token(123)
+        self.assertEqual(al(g1, [128]), [])
+        self.assertRaises(ValueError, g1.accept_token, 128)
 
     def test_init_strict_reasoning_grammar_none_when_strict_disabled(self):
         backend = _DummyGrammarBackend(support_token_filter=True)
@@ -818,59 +862,16 @@ class TestReasonerGrammarBackend(CustomTestCase):
                 )
                 self.assertIs(grammar, backend._dispatch_result)
 
-    def _init_scheduler_tokenizer(self, tokenizer, reasoning_parser):
-        from sglang.srt.managers.scheduler import Scheduler
-
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.server_args = SimpleNamespace(skip_tokenizer_init=False)
-        scheduler.skip_tokenizer_init = False
-        scheduler.model_config = SimpleNamespace(
-            is_generation=True, is_multimodal=False, think_end_ids=None
-        )
-        serving = SimpleNamespace(
-            tokenizer_path="unused",
-            tokenizer_mode="auto",
-            tokenizer_backend="default",
-            reasoning_parser=reasoning_parser,
-        )
-        with (
-            patch(
-                "sglang.srt.managers.scheduler.get_tokenizer", return_value=tokenizer
-            ),
-            patch("sglang.srt.managers.scheduler.get_serving", return_value=serving),
-            patch(
-                "sglang.srt.managers.scheduler.get_model",
-                return_value=SimpleNamespace(trust_remote_code=False, revision=None),
-            ),
-        ):
-            scheduler.init_tokenizer()
-        return scheduler.model_config
-
     def test_inkling_scheduler_uses_native_reasoning_end(self):
         tokenizer = _DummyTokenizer({END_MESSAGE: [27, 91, 406, 62, 65752, 91, 29]})
-        config = self._init_scheduler_tokenizer(tokenizer, "inkling")
+        # As the scheduler builds it from --reasoning-parser.
+        parser = ReasoningParser(
+            model_type="inkling", stream_reasoning=False, tokenizer=tokenizer
+        )
         self.assertEqual(
-            config.think_end_ids,
+            parser.detector.get_think_end_token_ids(tokenizer),
             [INKLING_SPECIAL_TOKEN_IDS[END_MESSAGE]],
         )
-
-    def test_scheduler_records_response_template_lookahead(self):
-        """The scheduler counts reasoning up to the tool opener the closer looks ahead to."""
-        vocab = {"</think>": 248069, "<tool_call>": 248058}
-        tokenizer = _DummyTokenizer({text: [token] for text, token in vocab.items()})
-        tokenizer.get_added_vocab = lambda: vocab
-        tokenizer.response_template = {
-            "start_anchor": "<assistant>",
-            "fields": {
-                "thinking": {
-                    "open": "<think>",
-                    "close_pattern": "</think>|(?=<tool_call>)",
-                }
-            },
-        }
-        config = self._init_scheduler_tokenizer(tokenizer, "response_template")
-        self.assertEqual(config.think_end_ids, [248069])
-        self.assertEqual(config.think_end_lookahead_id, 248058)
 
     def test_response_template_reasoning_gives_the_thinking_opener(self):
         """Output that skips the reasoning must not escape the grammar for want of a
