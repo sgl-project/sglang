@@ -403,12 +403,15 @@ def _initialize_model(
     # built with, not the one passed in: a model may drop it (LongCat NextN with
     # `mtp` unquantized) or build from a copy (Hunyuan V4 NextN).
     for module in model.modules():
+        # Not every module has a quant method, nor every method a config.
         layer_config = getattr(
             getattr(module, "quant_method", None), "quant_config", None
         )
-        reason = getattr(layer_config, "derived_weight_cache_error", None)
-        if reason is not None:
-            model._derived_weight_cache_error = reason
+        if (
+            isinstance(layer_config, QuantizationConfig)
+            and layer_config.derived_weight_cache_error is not None
+        ):
+            model._derived_weight_cache_error = layer_config.derived_weight_cache_error
             break
     return model
 
@@ -2303,7 +2306,8 @@ class PreshardedModelLoader(DefaultModelLoader):
             model_config.quantization == "w4afp8"
             and runner_backend.is_flashinfer_cutlass()
         ):
-            # FlashInfer stores FC1 up-first and SM90-interleaved at native shapes.
+            # FlashInfer stores FC1 up-first and SM90-interleaved; the structural
+            # signature only sees the pre-load shapes, which match native.
             shard_config["w4afp8_moe_layout"] = "flashinfer_sm90"
         return shard_config
 

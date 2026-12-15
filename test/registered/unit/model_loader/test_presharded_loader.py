@@ -653,11 +653,13 @@ class TestShardConfig(unittest.TestCase):
                 )
 
     def test_w4afp8_flashinfer_layout_changes_cache_key(self):
-        # FlashInfer W4AFP8 keeps native shapes but stores reordered,
-        # interleaved rows, so a native cache must not be reused.
-        from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+        # FlashInfer W4AFP8 reorders and interleaves the weights and scales after
+        # loading; the structural signature only sees the pre-load shapes, so
+        # a native cache must not be reused.
+        from sglang.srt.configs.load_config import LoadConfig
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
 
-        loader = object.__new__(PreshardedModelLoader)
+        loader = PreshardedModelLoader(LoadConfig())
         parallel = SimpleNamespace(
             tp_size=8,
             moe_ep_size=1,
@@ -721,7 +723,7 @@ class TestShardConfig(unittest.TestCase):
             loader._build_subfolder_name(native),
             loader._build_subfolder_name(flashinfer),
         )
-        # Other quantizations keep their existing cache keys.
+        # FP8 keeps its existing cache key.
         self.assertEqual(
             configs["fp8", MoeRunnerBackend.CUTLASS],
             configs["fp8", MoeRunnerBackend.FLASHINFER_CUTLASS],

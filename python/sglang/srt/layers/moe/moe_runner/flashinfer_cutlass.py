@@ -510,14 +510,8 @@ def _run_flashinfer_w4afp8(
     dispatch_output: StandardDispatchOutput,
     quant_info: FlashInferCutlassMoeQuantInfo,
     runner_config: MoeRunnerConfig,
-    *,
-    symmetric_output: bool = True,
 ) -> torch.Tensor:
     x = dispatch_output.hidden_states
-    if quant_info.quant_type != "w4afp8":
-        raise ValueError(
-            f"Expected W4AFP8 quantization payload, got {quant_info.quant_type!r}."
-        )
     if quant_info.quant_scales is None or len(quant_info.quant_scales) != 8:
         raise ValueError("FlashInfer W4AFP8 requires exactly eight quant scales.")
     if x.dtype != torch.bfloat16:
@@ -532,15 +526,15 @@ def _run_flashinfer_w4afp8(
         topk = topk.to_standard()
     fused_moe, _ = _flashinfer_cutlass_fused_moe()
     with use_symmetric_memory(
-        get_parallel().tp_group,
-        disabled=not symmetric_output or not is_allocation_symmetric(),
+        get_parallel().tp_group, disabled=not is_allocation_symmetric()
     ):
         output = torch.empty_like(x)
     fused_moe(
         input=x,
         output=output,
         token_selected_experts=topk.topk_ids.to(torch.int32),
-        token_final_scales=topk.topk_weights,
+        # cutlass_fused_moe requires fp32 router weights.
+        token_final_scales=topk.topk_weights.to(torch.float32),
         fc1_expert_weights=quant_info.w13_weight,
         fc2_expert_weights=quant_info.w2_weight,
         quant_scales=quant_info.quant_scales,
