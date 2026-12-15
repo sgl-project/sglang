@@ -1,9 +1,11 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 
+from sglang.srt.models import hunyuan_v4_nextn
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
@@ -21,20 +23,39 @@ class _OtherFamilyModel(nn.Module, DeepseekV2WeightLoaderMixin):
 
 
 def _loader(cls, params):
-    model = cls.__new__(cls)
-    nn.Module.__init__(model)
-    model.config = SimpleNamespace(
+    config = SimpleNamespace(
         n_routed_experts=1,
         num_nextn_predict_layers=1,
         num_hidden_layers=2,
         q_lora_rank=None,
         index_head_dim=_INDEX_HEAD_DIM,
         qk_rope_head_dim=64,
+        mtp_quant_algo=None,
+        rope_parameters={},
+        hidden_size=128,
+        vocab_size=256,
     )
-    model.quant_config = None
-    model.num_fused_shared_experts = 0
-    model.pp_group = SimpleNamespace(is_last_rank=True)
-    model.model = nn.Module()
+    pp_group = SimpleNamespace(is_last_rank=True)
+    if cls is HYV4ForCausalLMNextN:
+        parallel = SimpleNamespace(pp_group=pp_group, enable_dp_lm_head=False)
+        with (
+            patch.object(hunyuan_v4_nextn, "get_parallel", return_value=parallel),
+            patch.object(hunyuan_v4_nextn, "HYV4ModelNextN") as backbone,
+            patch.object(hunyuan_v4_nextn, "ParallelLMHead"),
+            patch.object(hunyuan_v4_nextn, "LogitsProcessor"),
+        ):
+            backbone.return_value = nn.Module()
+            backbone.return_value.decoder = SimpleNamespace(
+                mlp=SimpleNamespace(num_fused_shared_experts=0)
+            )
+            model = cls(config)
+    else:
+        model = cls()
+        model.config = config
+        model.quant_config = None
+        model.num_fused_shared_experts = 0
+        model.pp_group = pp_group
+        model.model = nn.Module()
     model.named_parameters = lambda: iter(params.items())
     model.post_load_weights = lambda **kwargs: None
     return model
@@ -53,20 +74,13 @@ def _fp8_wk():
 
 class TestHunyuanV4NextNWeightLoading(unittest.TestCase):
     def test_indexer_checkpoint_layout_is_permuted(self):
-        model = object.__new__(HYV4ForCausalLMNextN)
-        model.config = SimpleNamespace(
-            num_hidden_layers=80,
-            index_n_heads=2,
-            index_head_dim=4,
-            qk_rope_head_dim=2,
-        )
-        model.quant_config = None
+        model = _loader(HYV4ForCausalLMNextN, {})
+        model.config.num_hidden_layers = 80
+        model.config.index_n_heads = 2
+        model.config.index_head_dim = 4
+        model.config.qk_rope_head_dim = 2
         captured = []
-        object.__setattr__(
-            model,
-            "do_load_weights",
-            lambda weights, **kwargs: captured.extend(weights),
-        )
+        model.do_load_weights = lambda weights, **kwargs: captured.extend(weights)
         loaded_weight = torch.arange(8).reshape(8, 1)
 
         model.load_weights(

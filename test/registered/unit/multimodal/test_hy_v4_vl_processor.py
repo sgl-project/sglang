@@ -463,9 +463,16 @@ def test_processor_expands_both_placeholder_forms_and_video(mm_processor, prompt
 
 def _scheduled_mrope_positions(mm_inputs, prefix_lens, extend_lens, decode=False):
     seq_lens = torch.tensor(prefix_lens) + torch.tensor(extend_lens)
-    forward_batch = object.__new__(ForwardBatch)
-    forward_batch.forward_mode = ForwardMode.DECODE if decode else ForwardMode.EXTEND
-    forward_batch.seq_lens_cpu = forward_batch.seq_lens = seq_lens
+    forward_batch = ForwardBatch(
+        forward_mode=ForwardMode.DECODE if decode else ForwardMode.EXTEND,
+        batch_size=len(mm_inputs),
+        input_ids=torch.zeros(sum(extend_lens), dtype=torch.long),
+        req_pool_indices=torch.arange(len(mm_inputs)),
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens,
+        seq_lens_sum=int(seq_lens.sum()),
+        out_cache_loc=torch.arange(sum(extend_lens)),
+    )
     batch = SimpleNamespace(
         multimodal_inputs=mm_inputs,
         prefix_lens=prefix_lens,

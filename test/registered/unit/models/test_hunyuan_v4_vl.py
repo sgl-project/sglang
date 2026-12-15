@@ -147,7 +147,6 @@ from sglang.srt.speculative.dfly_validation import (
     validate_dfly_request,
 )
 from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
-from sglang.srt.speculative.draft_worker_common import make_draft_block_spec_info
 from sglang.srt.speculative.hy4_dfly_utils import (
     DFLY_DISCARD_SLOT,
     DFlyProducerCapture,
@@ -172,7 +171,6 @@ from sglang.srt.speculative.pp_draft_embedding import (
     resolve_draft_embed_and_head,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_tp_sync import SpecTpSync
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import parallel_scope
 from sglang.test.test_utils import publish_build_topology
@@ -1342,8 +1340,19 @@ def test_cp_extend_pairs_full_sequence_embeddings_with_mrope_columns(
     monkeypatch.setattr(model.language_model, "logits_processor", logits)
     monkeypatch.setattr(eager_runner, "cp_gather_after_forward", lambda x, *_: x)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: None)
-    runner = object.__new__(eager_runner.EagerRunner)
-    runner.model_runner = SimpleNamespace(model=model)
+    runner = eager_runner.EagerRunner(
+        SimpleNamespace(
+            model=model,
+            device="cpu",
+            server_args=SimpleNamespace(dllm_algorithm=None),
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            is_draft_worker=False,
+            max_running_requests=1,
+            max_total_num_tokens=num_tokens,
+            model_config=SimpleNamespace(is_encoder_decoder=False),
+        ),
+        run_warmup=False,
+    )
 
     init_cp_strategy(enable_prefill_cp=True, cp_size=2, cp_strategy="interleave")
     try:
@@ -4056,6 +4065,36 @@ def test_dfly_hicache_plans_no_draft_pool():
     assert BaseSpecWorker.primary_draft_kv_pool.fget(worker) is None
 
 
+def _dfly_worker(monkeypatch, runner, draft, *, target_worker=None, device="cpu"):
+    """Use the real worker with a prebuilt draft instead of starting another TP worker."""
+    if target_worker is None:
+        target_worker = SimpleNamespace()
+    target_worker.model_runner = runner
+    target_worker.device = device
+    bundle = SimpleNamespace(
+        draft_model=draft,
+        draft_worker=SimpleNamespace(alloc_memory_pool=lambda **_: None),
+        draft_model_runner=None,
+    )
+    with (
+        monkeypatch.context() as patch,
+        get_context().override_server_args(
+            speculative_num_draft_tokens=draft.spec.query_width,
+            cuda_graph_config=CudaGraphConfig(
+                prefill=PhaseConfig(backend=Backend.DISABLED)
+            ),
+        ),
+    ):
+        patch.setattr(hy4_dfly_worker_v2, "build_draft_tp_worker", lambda **_: bundle)
+        patch.setattr(
+            hy4_dfly_worker_v2,
+            "get_dp_tp_group",
+            lambda: SimpleNamespace(world_size=1, rank_in_group=0),
+        )
+        patch.setattr(HY4DFlyWorkerV2, "_share_embed_and_head", lambda self: None)
+        return HY4DFlyWorkerV2(None, gpu_id=0, nccl_port=0, target_worker=target_worker)
+
+
 def test_dfly_autotune_dummy_verify_runs_the_target_alone(
     single_rank, monkeypatch, tmp_path
 ):
@@ -4088,26 +4127,11 @@ def test_dfly_autotune_dummy_verify_runs_the_target_alone(
     before = [tensor.clone() for tensor in _dfly_state_tensors(state)]
     req_to_token = torch.arange(3 * 32, dtype=torch.int32).view(3, 32)
 
-    worker = object.__new__(HY4DFlyWorkerV2)
-    worker.draft_model, worker.spec = draft, draft.spec
-    worker._state = state
-    worker._draft_topk_planes = dfly_draft_topk_planes(draft.spec.target_index_layers)
-    worker._physical_ids = False
-    worker._max_context_len = 32
-    worker._draft_block_spec_info = make_draft_block_spec_info(
-        draft_token_num=width, device="cpu"
-    )
-    worker.device = "cpu"
-    worker.model_runner = SimpleNamespace(
-        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
-        runner_ids=SimpleNamespace(bind_own_plan=lambda forward_batch: None),
-        model=target,
-    )
-    worker._init_execution()
-    assert target.dfly_execution is worker._execution
-    candidates = worker._execution.candidates(2).clone()
-
     model_runner = SimpleNamespace(
+        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+        server_args=SimpleNamespace(),
+        max_running_requests=2,
+        max_total_num_tokens=32,
         device="cpu",
         is_generation=True,
         is_draft_worker=False,
@@ -4118,6 +4142,7 @@ def test_dfly_autotune_dummy_verify_runs_the_target_alone(
         canary_manager=None,
         token_to_kv_pool=None,
         model_config=SimpleNamespace(
+            context_len=32,
             hidden_size=text.hidden_size,
             vocab_size=text.vocab_size,
             dtype=torch.float32,
@@ -4131,12 +4156,18 @@ def test_dfly_autotune_dummy_verify_runs_the_target_alone(
         ngram_embedding_manager=SimpleNamespace(enabled=False, table=None),
         get_pp_proxy_topk_size=lambda: None,
         get_pp_proxy_residual_num_blocks=lambda: None,
-        runner_ids=SimpleNamespace(bind_runner_slots=lambda forward_batch: None),
+        runner_ids=SimpleNamespace(
+            bind_runner_slots=lambda forward_batch: None,
+            bind_own_plan=lambda forward_batch: None,
+        ),
         prepare_dummy_forward_batch=lambda forward_batch: forward_batch,
     )
-    runner = object.__new__(eager_runner.EagerRunner)
-    runner.model_runner = model_runner
-    runner._eager_max_bs = 2
+    worker = _dfly_worker(monkeypatch, model_runner, draft)
+    worker._state, worker._physical_ids = state, False
+    worker._init_execution()
+    assert target.dfly_execution is worker._execution
+    candidates = worker._execution.candidates(2).clone()
+    runner = eager_runner.EagerRunner(model_runner, run_warmup=False)
     buffers, batch_size = runner._autotune_buffers()
 
     @contextlib.contextmanager
@@ -4401,6 +4432,7 @@ def _dfly_decode_steps(
     model_runner = SimpleNamespace(
         req_to_token_pool=pool,
         token_to_kv_pool=kv,
+        model_config=SimpleNamespace(context_len=max_context_len),
         runner_ids=SimpleNamespace(bind_own_plan=lambda forward_batch: None),
         model=target,
         capture_head_hooks=[],
@@ -4591,22 +4623,10 @@ def _dfly_decode_steps(
     monkeypatch.setattr(DFlashVerifyInput, "prepare_for_verify", prepare_for_verify)
     monkeypatch.setattr(hy4_dfly_worker_v2, "assign_extend_cache_locs_func", cache_locs)
 
-    worker = object.__new__(HY4DFlyWorkerV2)
-    BaseSpecWorker.__init__(worker)
     target_worker = TargetWorker()
-    worker._target_worker = target_worker
-    worker.model_runner = model_runner
-    worker.device = "cpu"
-    worker.draft_model = draft
-    worker.spec, worker.block_size = spec, width
-    worker._tp_sync = SpecTpSync(SimpleNamespace(world_size=1, rank_in_group=0))
-    worker._producer_layers = producers
-    worker._draft_topk_planes = dfly_draft_topk_planes(spec.target_index_layers)
+    worker = _dfly_worker(monkeypatch, model_runner, draft, target_worker=target_worker)
     worker._state, worker._capture = state, capture
-    worker._draft_block_spec_info = make_draft_block_spec_info(
-        draft_token_num=width, device="cpu"
-    )
-    worker._max_context_len, worker._physical_ids = max_context_len, physical
+    worker._physical_ids = physical
     target.dfly_execution = None
     target_params = dict(target.named_parameters())
     worker._init_execution()
@@ -4753,16 +4773,22 @@ def test_dfly_verify_sanitizes_nan_before_greedy_acceptance(single_rank, monkeyp
 _GRAPH_SCHEDULE = ((0, 2, 3), (3, 1, 0, 2), (1,), (2, 3), (0, 1, 2), (3,), (1, 0))
 
 
-def test_dfly_prefill_publishes_state_before_overlap_filter_and_merge():
+def test_dfly_prefill_publishes_state_before_overlap_filter_and_merge(monkeypatch):
     pool = SimpleNamespace(
         req_to_token=torch.zeros(4, 32, dtype=torch.int32),
         req_generation=torch.zeros(4, dtype=torch.int64),
     )
-    worker = object.__new__(HY4DFlyWorkerV2)
-    BaseSpecWorker.__init__(worker)
-    worker.device = "cpu"
-    worker.model_runner = SimpleNamespace(req_to_token_pool=pool)
-    worker.draft_model = SimpleNamespace(is_mrope_enabled=False)
+    runner = SimpleNamespace(
+        model=SimpleNamespace(dfly_language_model=lambda: None),
+        model_config=SimpleNamespace(context_len=32),
+        req_to_token_pool=pool,
+    )
+    draft = SimpleNamespace(
+        is_hyv4_dfly_draft=True,
+        is_mrope_enabled=False,
+        spec=SimpleNamespace(query_width=4, target_index_layers=(0,)),
+    )
+    worker = _dfly_worker(monkeypatch, runner, draft)
     worker._state = VLDFlyRequestState(
         num_rows=4,
         hidden_size=3,
@@ -4785,7 +4811,7 @@ def test_dfly_prefill_publishes_state_before_overlap_filter_and_merge():
             next_token_ids=batch.req_pool_indices + 10,
         )
 
-    worker._target_worker = SimpleNamespace(forward_batch_generation=target_forward)
+    worker.target_worker.forward_batch_generation = target_forward
     with get_context().override_server_args(speculative_algorithm="DFLY"):
         relay = FutureMap(
             device=torch.device("cpu"),
@@ -4871,15 +4897,18 @@ def test_dfly_overlap_relay_preserves_composite_decode_state(single_rank, monkey
 
 
 @pytest.mark.parametrize("has_reserved_lengths", [False, True])
-def test_dfly_overlap_verify_without_cpu_sequence_lengths(has_reserved_lengths):
+def test_dfly_overlap_verify_without_cpu_sequence_lengths(
+    has_reserved_lengths, monkeypatch
+):
     rows = torch.tensor([1, 2])
     lengths = torch.tensor([5, 9])
     pool = SimpleNamespace(req_to_token=torch.zeros(3, 32, dtype=torch.int32))
     runner = SimpleNamespace(
         device="cpu",
         is_draft_worker=False,
+        model=SimpleNamespace(dfly_language_model=lambda: None),
         model_config=SimpleNamespace(
-            requires_mm_token_modalities=False, model_is_mrope=True
+            context_len=32, requires_mm_token_modalities=False, model_is_mrope=True
         ),
         runner_ids=SimpleNamespace(
             own_plan=lambda _: SimpleNamespace(bind=lambda *args, **kwargs: None)
@@ -4888,10 +4917,11 @@ def test_dfly_overlap_verify_without_cpu_sequence_lengths(has_reserved_lengths):
         lora_manager=None,
         decode_cuda_graph_runner=None,
     )
-    worker = object.__new__(HY4DFlyWorkerV2)
-    BaseSpecWorker.__init__(worker)
-    worker.device, worker.block_size, worker._max_context_len = "cpu", 3, 32
-    worker._target_worker = SimpleNamespace(model_runner=runner)
+    draft = SimpleNamespace(
+        is_hyv4_dfly_draft=True,
+        spec=SimpleNamespace(query_width=3, target_index_layers=(0,)),
+    )
+    worker = _dfly_worker(monkeypatch, runner, draft)
     draft_input = _make_draft_input(
         bonus_tokens=torch.tensor([10, 11]), new_seq_lens=lengths
     )
@@ -5029,20 +5059,41 @@ def test_dfly_producer_stamps_prove_each_replay():
 def test_dfly_kv_budget_charges_the_buffers_the_worker_allocates(tmp_path, monkeypatch):
     """Charge all persistent worker buffers before allocating the KV pool and
     refuse verify batches larger than the charged capacity."""
-    hf_config = ModelConfig(_dfly_model_path(tmp_path)).hf_config
-    text = hf_config.text_config
+    model_config = ModelConfig(_dfly_model_path(tmp_path))
+    text = model_config.hf_config.text_config
     max_running_requests = 5
     with get_context().override_server_args(
         speculative_algorithm="DFLY",
         speculative_num_draft_tokens=DFLY_KEYS["dfly_block_size"],
         max_running_requests=max_running_requests,
     ):
-        configurator = object.__new__(KVCacheConfigurator)
-        configurator.is_draft_worker = False
-        configurator.spec_algorithm = SpeculativeAlgorithm.DFLY
-        configurator.model_config = SimpleNamespace(hf_config=hf_config)
-        configurator.attn_dp_size = 1
-        configurator.model_dtype = torch.bfloat16
+        configurator = KVCacheConfigurator(
+            device="cpu",
+            gpu_id=0,
+            attn_dp_size=1,
+            pp_size=1,
+            pp_group=None,
+            model=None,
+            model_config=model_config,
+            server_args=None,
+            kv_cache_dtype=torch.bfloat16,
+            model_dtype=torch.bfloat16,
+            page_size=1,
+            sliding_window_size=None,
+            spec_algorithm=SpeculativeAlgorithm.DFLY,
+            is_draft_worker=False,
+            post_capture_kv_active=False,
+            spec_aux_config=None,
+            is_hybrid_swa=False,
+            is_hybrid_swa_compress=False,
+            use_mla_backend=True,
+            layer_info=SimpleNamespace(draft_owns_its_depth=False),
+            forward_stream=None,
+            req_to_token_pool=None,
+            sampling_params_pool=None,
+            token_to_kv_pool_allocator=None,
+            memory_pool_config=None,
+        )
         charged = configurator._hyv4_dfly_buffer_bytes()
 
     spec = resolve_hyv4_dfly_spec(text)
@@ -5050,22 +5101,15 @@ def test_dfly_kv_budget_charges_the_buffers_the_worker_allocates(tmp_path, monke
     pool = SimpleNamespace(
         req_to_token=torch.zeros(max_running_requests + 1, 4, dtype=torch.int32)
     )
-    worker = object.__new__(HY4DFlyWorkerV2)
-    worker._draft_worker = SimpleNamespace(alloc_memory_pool=lambda **_: None)
-    worker._target_model = SimpleNamespace(config=text)
-    worker.spec, worker.block_size = spec, spec.query_width
-    worker._producer_layers = dfly_producer_layers(spec.target_index_layers)
-    worker._draft_topk_planes = dfly_draft_topk_planes(spec.target_index_layers)
-    worker.device = "meta"
-    worker.draft_model = SimpleNamespace(spec=spec)
-    worker._draft_block_spec_info = None
-    worker._max_context_len, worker._physical_ids = 64, False
-    worker.model_runner = SimpleNamespace(
-        model=SimpleNamespace(),
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
+    runner = SimpleNamespace(
+        model=SimpleNamespace(dfly_language_model=lambda: SimpleNamespace(config=text)),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, context_len=64),
         req_to_token_pool=pool,
         runner_ids=None,
     )
+    draft = SimpleNamespace(spec=spec, is_hyv4_dfly_draft=True)
+    worker = _dfly_worker(monkeypatch, runner, draft, device="meta")
+    worker._physical_ids = False
     worker.alloc_memory_pool(
         memory_pool_config=SimpleNamespace(max_running_requests=max_running_requests),
         req_to_token_pool=pool,
