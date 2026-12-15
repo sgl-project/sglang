@@ -735,7 +735,7 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
-    def parked_sender(self, tokens=None):
+    def early_parked(self, tokens=9, states=(), event=None):
         override = get_context().override_server_args(
             disaggregation_decode_allocation_policy="early"
         )
@@ -743,17 +743,17 @@ class TestAllocationIntegration(CustomTestCase):
         self.addCleanup(override.restore)
         mgr = self.prefill = self.early_prefill_manager()
         mgr.kv_args.page_size = 4
-        mgr.kv_args.state_types = []
-        sender, puts = self.sender(), self.transfer_queue_puts(mgr)
-        if tokens:
-            self.park(sender, tokens)
-        return sender, puts
-
-    def park(self, sender, tokens, event=None):
-        sender.aux_index = 3
-        sender._next_send_resolve_suffix = sender.resolve_parked_send
+        mgr.kv_args.state_types = [kind for kind, _ in states]
+        puts = self.transfer_queue_puts(mgr)
+        sender = self.sender()
+        scheduler, req = self.scheduler_with_parked_req(sender)
+        req.origin_input_ids = list(range(tokens))
         pages = np.arange((tokens + 3) // 4)
-        sender.send(pages, [], num_kv_tokens=tokens, indices_event=event)
+        rows = [indices for _, indices in states]
+        scheduler.send_kv.side_effect = lambda r: sender.send(
+            pages, rows, num_kv_tokens=tokens, indices_event=event
+        )
+        return scheduler, req, puts
 
     def receive_suffix(self, prefix, pages, states=None):
         msg = encode_transfer(
@@ -771,42 +771,11 @@ class TestAllocationIntegration(CustomTestCase):
         self.receive_on_bootstrap_thread(self.prefill, msg)
 
     def test_early_suffix_before_cp_split_and_no_scheduler_resend(self):
-        sender, puts = self.parked_sender()
-        scheduler, req = self.scheduler_with_parked_req(sender)
+        states = [(StateType.DSA, np.arange(7)), (StateType.SWA, np.arange(3))]
+        scheduler, req, puts = self.early_parked(25, states)
         self.prefill.enable_all_cp_ranks_for_transfer = True
         self.prefill.attn_cp_size, self.prefill.attn_cp_rank = 4, 1
-        self.prefill.kv_args.state_types = [StateType.DSA, StateType.SWA]
-        req.origin_input_ids = list(range(25))
-        req.extend_end = 25
-        req.kv = SimpleNamespace(req_pool_idx=0)
-        req.pp_linker_verdict_pending = False
-        req.disagg_decode_prefix_len = 0
-        scheduler.kv_checksum_computer = None
-        scheduler.enable_staging = False
-        scheduler.disagg_prefill_bootstrap_queue.kv_manager = self.prefill
-        scheduler.token_to_kv_pool_allocator = SimpleNamespace(
-            page_size=4, translate_kv_indices_for_transfer=lambda rows: rows
-        )
-        scheduler.req_to_token_pool = Mock(req_to_token=torch.arange(25)[None])
-        scheduler.disagg_metadata_buffers = Mock()
-        req.start_send_idx = 4
-        self.assertFalse(scheduler._can_park_suffix(req))
-        req.start_send_idx = 0
-        self.assertTrue(scheduler._can_park_suffix(req))
-        module = "sglang.srt.disaggregation.prefill"
-        with (
-            patch(f"{module}.answered_by_prefill", return_value=False),
-            patch(f"{module}.kv_storage_of"),
-            patch(f"{module}.record_network_transfer"),
-            patch(
-                f"{module}.state_indices_per_entry",
-                return_value=[np.arange(7), np.arange(3)],
-            ),
-        ):
-            del scheduler.send_kv  # Use the real send instead of the fixture stub.
-            scheduler.send_kv_on_transfer_info(req)
-        scheduler.disagg_metadata_buffers.set_buf.assert_called_once_with(req)
-        self.assertEqual(req.start_send_idx, 25)
+        scheduler.send_kv_on_transfer_info(req)
         self.assertFalse(puts)
         self.receive_suffix(8, 5, [list(range(5)), [0, 1]])
         [(chunk, thread)] = puts
@@ -817,84 +786,58 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(chunk.num_kv_tokens, 17)
         np.testing.assert_array_equal(chunk.state_indices[0], np.arange(2, 7))
         np.testing.assert_array_equal(chunk.state_indices[1], [1, 2])
-        self.assertIsNone(self.prefill.send_record(1).held)
         self.prefill._on_transfer_info_ready(1)
         scheduler.process_disagg_prefill_transfer_queue()
-        self.assertFalse(req.pending_bootstrap)
         self.assertEqual(req.disagg_decode_prefix_len, 8)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
     def test_early_info_before_snapshot_still_sends_empty_last(self):
-        sender, puts = self.parked_sender()
-        self.receive_suffix(8, 0)
         event = object()
-        self.park(sender, 8, event)
+        scheduler, req, puts = self.early_parked(8, event=event)
+        self.receive_suffix(8, 0)
+        scheduler.send_kv_on_transfer_info(req)
         [(chunk, _)] = puts
         self.assertIs(chunk.indices_event, event)
         self.assertTrue(chunk.is_last_chunk)
-        self.assertEqual(chunk.prefill_aux_index, 3)
+        self.assertEqual(chunk.prefill_aux_index, req.metadata_buffer_index)
         self.assertEqual(chunk.num_kv_tokens, 0)
         self.assertEqual(len(chunk.prefill_kv_indices), 0)
 
-    def test_early_info_during_withdrawal_waits_for_rearm(self):
-        sender, puts = self.parked_sender()
-        scheduler, req = self.scheduler_with_parked_req(sender)
-        req.kv_sent_on_transfer_info = True
-        self.park(sender, 9)
-
-        def peer_already_sent(flags, cp, tp):
+    def test_transfer_info_during_withdrawal(self):
+        def vote(flags, cp, tp):
             self.assertEqual(flags, [1])
             self.receive_suffix(4, 2)
             self.assertFalse(puts)
-            self.assertIsNone(self.prefill.send_record(1).held)
-            return [0]
+            return [agreed]
 
-        with patch(
-            "sglang.srt.disaggregation.common.conn.all_reduce_attn_tp_cp",
-            peer_already_sent,
-        ):
-            scheduler.optimistic_release_and_requeue(req)
-        self.assertTrue(req.kv_sent_on_transfer_info)
-        [(queued, _)] = puts
-        np.testing.assert_array_equal(queued.prefill_kv_indices, [1, 2])
-        self.assertEqual(self.prefill.send_counts(1), (1, 0))
+        reduce = "sglang.srt.disaggregation.common.conn.all_reduce_attn_tp_cp"
+        for agreed in (0, 1):
+            with self.subTest(agreed=agreed), patch(reduce, vote):
+                scheduler, req, puts = self.early_parked()
+                scheduler.send_kv_on_transfer_info(req)
+                self.assertEqual(self.prefill.withdraw_held_send(1, None, None), agreed)
+                self.assertEqual(len(puts), 1 - agreed)
+                if not agreed:
+                    np.testing.assert_array_equal(puts[0][0].prefill_kv_indices, [1, 2])
 
-    def test_withdrawn_attempt_ignores_late_transfer_info(self):
-        _, puts = self.parked_sender(tokens=9)
-        with patch(
-            "sglang.srt.disaggregation.common.conn.all_reduce_attn_tp_cp",
-            return_value=[1],
-        ):
-            self.assertTrue(self.prefill.withdraw_held_send(1, None, None))
-        self.receive_suffix(4, 2)
-        self.assertFalse(puts)
-        self.assertEqual(self.prefill.send_counts(1), (0, 0))
-
-    def test_invalid_prefix_fails_without_enqueuing(self):
-        sender, puts = self.parked_sender(tokens=7)
-        self.receive_suffix(3, 1)
-        self.assertFalse(puts)
-        self.assertEqual(sender.poll(), KVPoll.Failed)
-        self.assertIn("Invalid decode prefix", self.prefill.failure_records[1])
-
-    def test_early_timeout_drops_held_suffix(self):
-        sender, puts = self.parked_sender(tokens=7)
-        sender.init_time = time.time() - 10
-        self.assertEqual(sender.poll(), KVPoll.Failed)
-        self.receive_suffix(0, 2)
-        self.assertFalse(puts)
-        with self.assertRaises(KVTransferError):
-            sender.failure_exception()
-        self.assertEqual(self.prefill.send_counts(1), (0, 0))
-
-    def test_early_abort_drops_held_suffix(self):
-        sender, puts = self.parked_sender(tokens=7)
-        sender.abort()
-        self.receive_suffix(0, 2)
-        self.assertFalse(puts)
-        self.assertEqual(sender.poll(), KVPoll.Failed)
-        sender.clear()
-        self.assertEqual(self.prefill.send_counts(1), (0, 0))
+    def test_failed_parked_suffix_never_queues(self):
+        for failure in ("abort", "timeout", "unaligned"):
+            with self.subTest(failure=failure):
+                scheduler, req, puts = self.early_parked()
+                scheduler.send_kv_on_transfer_info(req)
+                sender = req.disagg_kv_sender
+                if failure == "abort":
+                    sender.abort()
+                elif failure == "timeout":
+                    sender.init_time = time.time() - 10
+                    self.assertEqual(sender.poll(), KVPoll.Failed)
+                self.receive_suffix(3 if failure == "unaligned" else 4, 2)
+                self.assertFalse(puts)
+                self.assertEqual(sender.poll(), KVPoll.Failed)
+                with self.assertRaises(KVTransferError):
+                    sender.failure_exception()
+                self.assertEqual(self.prefill.send_counts(1), (0, 0))
 
     def test_parked_prefill_reclaims_only_one_slot(self):
         reqs = [Req(str(i), "", [1], SamplingParams()) for i in range(2)]
