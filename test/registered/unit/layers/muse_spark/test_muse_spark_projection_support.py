@@ -43,7 +43,7 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
         self.assertFalse(self.supported(0))
 
     def test_existing_hardware_and_small_projection_paths(self):
-        for tp in (4, 8):
+        for tp in (4, 8, 16):
             self.comm.world_size = tp
             self.assertTrue(self.supported(512, capability=(10, 3)))
             self.assertFalse(self.supported(513, capability=(10, 3)))

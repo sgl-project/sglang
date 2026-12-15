@@ -253,6 +253,33 @@ def _hopper_kernels_enabled() -> bool:
     return glue.hopper_kernels_enabled()
 
 
+_GB300_PROJECTION_TP_SIZES = (4, 8, 16)
+_FINALIZE_ALL_REDUCE_TP_SIZES = (4, 8, 16)
+
+
+def _gathers_projection(tp_size: int, device=None) -> bool:
+    # Must match gemm_ag_supported and reserve_projection_workspace.
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (10, 3):
+        return tp_size in _GB300_PROJECTION_TP_SIZES
+    return tp_size in (4, 8) and (
+        glue.sliced_projection_gpu(device) or (tp_size == 8 and capability == (10, 0))
+    )
+
+
+def _finalize_all_reduce_eligible(
+    *, tp_size: int, moe_ep_size: int, dp_attention: bool, capability: Tuple[int, int]
+) -> bool:
+    # TP16 is measured on GB300 (SM103) only.
+    return (
+        tp_size in _FINALIZE_ALL_REDUCE_TP_SIZES
+        and moe_ep_size == tp_size
+        and not dp_attention
+        and capability[0] == 10
+        and (tp_size != 16 or capability == (10, 3))
+    )
+
+
 # Measured on H200 TP8: SP sizes for async-TP GEMMs / the o_proj all-to-all
 _SP_ASYNC_TP_MIN_TOKENS = 4096
 
@@ -828,12 +855,8 @@ class MuseSpark1xMoE(nn.Module):
             self.post_expert_proj = None
         if (
             self.pre_expert_proj is not None
-            and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and (
-                glue.sliced_projection_gpu()
-                or (self.tp_size == 8 and torch.cuda.get_device_capability() == (10, 0))
-            )
+            and _gathers_projection(self.tp_size)
         ):
             reserve_projection_workspace(max(self.expert_hidden_size, self.hidden_size))
         self.pre_expert_norm = MuseSpark1xRMSNorm(
@@ -1245,16 +1268,8 @@ class MuseSpark1xMoE(nn.Module):
             return expert_input
         comm = muse_workspace()
         if (
-            self.tp_size in (4, 8)
-            and not sp_active
-            and (
-                glue.sliced_projection_gpu(hidden_states.device)
-                or (
-                    self.tp_size == 8
-                    and torch.cuda.get_device_capability(hidden_states.device)
-                    == (10, 0)
-                )
-            )
+            not sp_active
+            and _gathers_projection(self.tp_size, hidden_states.device)
             and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
         ):
             expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
@@ -1578,15 +1593,16 @@ class MuseSpark1xModel(nn.Module):
             )
 
             tp_group = get_parallel().tp_group
-            if (
-                get_parallel().tp_size not in (4, 8)
-                or get_parallel().moe_ep_size != get_parallel().tp_size
-                or is_dp_attention_enabled()
-                or torch.cuda.get_device_capability()[0] != 10
+            if not _finalize_all_reduce_eligible(
+                tp_size=get_parallel().tp_size,
+                moe_ep_size=get_parallel().moe_ep_size,
+                dp_attention=is_dp_attention_enabled(),
+                capability=torch.cuda.get_device_capability(),
             ):
                 logger.warning(
-                    "Finalize AR fusion unavailable: requires Blackwell TP4/EP4 or TP8/EP8 "
-                    "without DP attention. Using separate finalize and AR."
+                    "Finalize AR fusion unavailable: requires Blackwell TP4, TP8 or TP16 "
+                    "with EP equal to TP and without DP attention. Using separate finalize "
+                    "and AR."
                 )
             else:
                 moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
