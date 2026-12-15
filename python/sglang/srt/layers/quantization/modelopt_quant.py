@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Callable
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -300,6 +301,47 @@ def _compile_exclusion_pattern(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern.replace(".", r"\.").replace("*", r".*"))
 
 
+def _excludes_shared_expert_body(exclude_modules: List[str]) -> bool:
+    # A BF16 shared-expert body cannot share the packed FusedMoE buffers; the
+    # shared_expert_gate (kept BF16 by e.g. Qwen3-Next NVFP4) is a separate linear.
+    return any(
+        "shared_expert" in name and "shared_expert_gate" not in name
+        for name in exclude_modules
+    )
+
+
+def _routed_expert_quant_algos(quantized_layers: Dict[str, Any]) -> set[str]:
+    return {
+        str(info["quant_algo"]).upper()
+        for name, info in quantized_layers.items()
+        if ".experts" in name
+        and "shared_expert" not in name
+        and isinstance(info, dict)
+        and info.get("quant_algo")
+    }
+
+
+_BARE_LAYER_EXPERTS = re.compile(r"(?:^|\.)layers\.\d+\.experts\b")
+
+
+def _has_bare_layer_expert_names(quantized_layers: Dict[str, Any]) -> bool:
+    # Mistral Large 4's checkpoint names (layers.N.experts, no .mlp. module);
+    # the per-layer walk in can_fuse_shared_expert cannot parse them.
+    return not any(".mlp." in name for name in quantized_layers) and any(
+        _BARE_LAYER_EXPERTS.search(name) for name in quantized_layers
+    )
+
+
+def _shared_expert_algos_match_routed(quantized_layers: Dict[str, Any]) -> bool:
+    shared_algos = {
+        str(info["quant_algo"]).upper()
+        for name, info in quantized_layers.items()
+        if "shared_expert" in name and "shared_expert_gate" not in name
+    }
+    routed_algos = _routed_expert_quant_algos(quantized_layers)
+    return not (shared_algos and routed_algos and shared_algos != routed_algos)
+
+
 class ModelOptQuantConfig(QuantizationConfig):
     def __init__(
         self,
@@ -538,6 +580,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         self.quant_config = quant_config
         self.cutlass_fp8_supported = cutlass_fp8_supported()
         self.enable_flashinfer_bmm = flashinfer_per_tensor_fp8_supported()
+        self.should_use_torch_scaled_mm: Callable[[], bool] | None = None
         self.use_marlin = False
         if is_cuda():
             self.use_marlin = (
@@ -659,7 +702,12 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 input_scale=layer.input_scale,
                 bias=bias,
             )
-        if self.use_sm120_fp8:
+        use_torch_scaled_mm = (
+            self.should_use_torch_scaled_mm is not None
+            and layer.use_flashinfer_bmm
+            and self.should_use_torch_scaled_mm()
+        )
+        if self.use_sm120_fp8 and not use_torch_scaled_mm:
             from sglang.kernels.ops.gemm import try_sm120_fp8_linear
 
             output = try_sm120_fp8_linear(
@@ -679,6 +727,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 input_scale=layer.input_scale,
                 bias=bias,
                 pre_quant_output_dtype=layer.orig_dtype,
+                use_torch_scaled_mm=use_torch_scaled_mm,
             )
         return apply_fp8_linear(
             input=x,
@@ -851,6 +900,21 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     @classmethod
     def get_min_capability(cls) -> int:
         return ModelOptFp4Config.get_min_capability()
+
+    @classmethod
+    def has_nvfp4_routed_experts(
+        cls, quant_cfg: Dict[str, Any], quantization: Optional[str]
+    ) -> bool:
+        """Whether a modelopt_mixed quantization config quantizes every routed expert to NVFP4."""
+        if quantization != "modelopt_mixed":
+            return False
+        quantized_layers = quant_cfg.get("quantized_layers")
+        if quantized_layers is None:
+            # hf_quant_config.json nests the layer table under "quantization".
+            quantized_layers = (quant_cfg.get("quantization") or {}).get(
+                "quantized_layers"
+            )
+        return _routed_expert_quant_algos(quantized_layers or {}) == {"NVFP4"}
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> ModelOptMixedPrecisionConfig:
@@ -1063,6 +1127,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     def can_fuse_shared_expert(self) -> bool:
         # Fusion puts shared and routed experts in the same packed buffers.
         # MIXED_PRECISION can leave shared experts in BF16 beside NVFP4 experts.
+        if _has_bare_layer_expert_names(self.quantized_layers):
+            # The fusion gate runs before the model renames these checkpoint modules.
+            return not _excludes_shared_expert_body(
+                self.exclude_modules
+            ) and _shared_expert_algos_match_routed(self.quantized_layers)
+
         def algo(prefix: str, *, linear: bool = False) -> Optional[str]:
             if self.is_layer_excluded(prefix) or (
                 linear
@@ -1871,6 +1941,31 @@ class HybridFp8NvFp4Config(Fp8Config):
                     return super().get_quant_method(layer, prefix)
 
                 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+                # TRT-LLM's MXFP4 MoE ships SM100 cubins only. Ask this worker's
+                # GPU; the platform flags describe device 0.
+                capability = _worker_device_capability() if is_cuda() else (0, 0)
+                if capability[0] in (9, 12):
+                    from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+                        Mxfp4FlashinferCutlassMoEMethod,
+                    )
+                    from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
+                        Mxfp4MarlinMoEMethod,
+                    )
+
+                    # CUTLASS needs 128-aligned widths (e.g. not 576 at TP4 without
+                    # EP); Marlin pads its tiles. FusedMoE pads TRT-LLM-configured
+                    # widths to 128 before create_weights.
+                    width = layer.intermediate_size_per_partition
+                    if layer.use_flashinfer_trtllm_moe:
+                        width = round_up(width, 128)
+                    if width % 128 != 0:
+                        return Mxfp4MarlinMoEMethod(Fp8MoEMethod(self), prefix=prefix)
+
+                    return Mxfp4FlashinferCutlassMoEMethod(
+                        Fp8MoEMethod(self), prefix=prefix
+                    )
+
                 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                     Mxfp4FlashinferTrtllmMoEMethod,
                 )

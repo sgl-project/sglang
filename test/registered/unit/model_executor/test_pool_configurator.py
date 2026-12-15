@@ -190,6 +190,7 @@ def _make_model_runner(
         eagle_draft_num_layers=None,
         eagle_draft_swa_num_layers=None,
         dflash_draft_num_layers=None,
+        draft_model_config=None,
     )
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
@@ -521,6 +522,10 @@ class TestHybridSWAConfigurator(CustomTestCase):
         )
         mr.attn_dp_size = 1
         mr._unified_sized = None
+        mr.post_capture_kv_active = False
+        mr._post_capture_decode_graph_max_bs = lambda: (
+            KVCacheConfigurator._post_capture_decode_graph_max_bs(mr)
+        )
         mr.resolve_max_num_reqs = lambda token_capacity: (
             KVCacheConfigurator.resolve_max_num_reqs(mr, token_capacity)
         )
@@ -1817,6 +1822,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
             mr.spec_aux_config = SimpleNamespace(
                 eagle_draft_num_layers=None,
                 dflash_draft_num_layers=5,
+                draft_model_config=None,
             )
             with mock_cpu_env():
                 from sglang.srt.model_executor.pool_configurator import (

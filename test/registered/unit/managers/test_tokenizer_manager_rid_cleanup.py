@@ -143,6 +143,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.allow_auto_truncate = True
         manager.validate_total_tokens = True
         manager.is_generation = False
+        manager.is_single_token_read = False
         manager.tokenizer = object()
         manager.mm_processor = None
         manager.model_config = SimpleNamespace(
@@ -581,6 +582,20 @@ class TestRidToStateCleanupOnAbort(CustomTestCase):
             await asyncio.gather(*tm._lora_release_tasks)
             self.assertNotIn(obj.rid, tm.rid_to_state)
             self.assertEqual(tm.lora_registry._counters["adapter"].value(), 0)
+
+            tm.lora_ref_cache = {}
+            missing = GenerateReqInput(
+                text="prompt", rid="missing_lora_rid", lora_path="missing-adapter"
+            )
+            missing.normalize_batch_and_arguments()
+            tm._init_req_state(missing)
+            with self.assertRaisesRegex(ValueError, "missing-adapter"):
+                await tm._validate_and_resolve_lora(missing)
+            state = tm.rid_to_state[missing.rid]
+            self.assertIsNone(tm._release_lora_once(state))
+            tm._handle_abort_req(_make_abort_req(missing.rid))
+            self.assertNotIn(missing.rid, tm.rid_to_state)
+            self.assertFalse(tm._lora_release_tasks)
 
         asyncio.run(drive())
 
@@ -1207,7 +1222,7 @@ def _make_tm_for_generate(case, enable_lora=False) -> TokenizerManager:
     tm._lora_release_tasks = set()
     if enable_lora:
         tm.enable_lora = True
-        tm.server_args.max_loaded_loras = None
+        tm.server_args.max_host_loras = None
         tm.lora_registry = LoRARegistry(
             [LoRARef(lora_id="adapter", lora_name="adapter")]
         )
