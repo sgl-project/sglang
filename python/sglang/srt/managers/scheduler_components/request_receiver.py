@@ -26,6 +26,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     CheckpointReqInput,
+    DecodeRankBindOutput,
     FlushCacheReqInput,
     MMInputsProcessError,
     TokenizedEmbeddingReqInput,
@@ -388,6 +389,8 @@ class SchedulerRequestReceiver:
                     BatchTokenizedGenerateReqInput,
                     BatchTokenizedEmbeddingReqInput,
                     AbortReq,
+                    # Ordered with the moved request that follows it.
+                    DecodeRankBindOutput,
                 ),
             ) or (
                 isinstance(req, (FlushCacheReqInput, CheckpointReqInput))

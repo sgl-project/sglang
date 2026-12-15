@@ -106,6 +106,24 @@ class DeferredBootstrap:
             state.endpoints = state.endpoints + [endpoint]
             return self._notification(state, [endpoint])
 
+    def rebind(self, room: int, endpoint: Endpoint) -> BootstrapNotification:
+        """Move the room's decode endpoint (late decode-rank binding).
+
+        The first endpoint only waited for readiness and has dropped the room
+        without publishing destinations. The new endpoint gets the readiness
+        (or the failure) again, and the terminal status later. Only a room
+        with one decode endpoint moves. A rank that has not seen the room yet
+        records the endpoint, as register() does.
+        """
+        with self.lock:
+            state = self._room(room)
+            if state.concluded or (state.endpoints and state.fan_in != 1):
+                return [endpoint], True
+            state.fan_in = 1
+            state.endpoints = [endpoint]
+            state.ready_notified = []
+            return self._notification(state, [endpoint])
+
     def complete(self, room: int, owner: object) -> BootstrapNotification:
         with self.lock:
             state = self.rooms.get(room)
