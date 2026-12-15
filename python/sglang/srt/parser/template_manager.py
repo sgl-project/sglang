@@ -337,8 +337,10 @@ class TemplateManager:
         self, tokenizer_manager: TokenizerManager, template_path: str
     ) -> None:
         """Load a Jinja template file."""
-        with open(template_path, "r") as f:
-            chat_template = "".join(f.readlines()).strip("\n")
+        with open(template_path, encoding="utf-8") as f:
+            # Jinja drops one final newline. Qwen3-Reranker needs the other two
+            # before the model predicts the yes/no token.
+            chat_template = f.read().lstrip("\n")
         if tokenizer_manager.tokenizer is not None:
             tokenizer_manager.tokenizer.chat_template = chat_template.replace(
                 "\\n", "\n"

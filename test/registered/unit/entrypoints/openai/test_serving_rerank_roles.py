@@ -1,6 +1,7 @@
 """Unit tests for srt/entrypoints/openai/serving_rerank"""
 
 import asyncio
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -76,18 +77,27 @@ class TestServingRerankTemplateRoles(CustomTestCase):
         asyncio.run(handler._handle_non_streaming_request(adapted, request, Mock()))
         return captured
 
-    def test_qwen3_example_template_matches_checkpoint(self):
+    def _load_template(self, path):
+        tm = _DummyTokenizerManager(None, [])
+        tm.tokenizer.get_vocab.return_value = {}
+        TemplateManager().load_chat_template(tm, str(path), tm.model_config.model_path)
+        return tm.tokenizer.chat_template
+
+    def test_qwen3_reranker_templates_match_checkpoint(self):
         """The yes/no prediction must follow the two newlines after </think>."""
         path = (
             Path(__file__).resolve().parents[5]
             / "examples/chat_template/qwen3_reranker.jinja"
         )
-        tm = _DummyTokenizerManager(None, [])
-        tm.tokenizer.get_vocab.return_value = {}
-        TemplateManager().load_chat_template(tm, str(path), tm.model_config.model_path)
+        with tempfile.NamedTemporaryFile("w", suffix=".jinja") as f:
+            f.write(QWEN3_RERANKER_CHECKPOINT_TEMPLATE)
+            f.flush()
+            checkpoint_file = self._load_template(f.name)
+
         templates = {
-            "raw": path.read_text(encoding="utf-8"),
-            "loaded": tm.tokenizer.chat_template,
+            "raw example": path.read_text(encoding="utf-8"),
+            "example file": self._load_template(path),
+            "checkpoint file": checkpoint_file,
         }
 
         for instruct in (None, "Retrieve passages that answer the query."):
