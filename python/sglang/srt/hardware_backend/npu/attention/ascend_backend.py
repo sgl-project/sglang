@@ -29,6 +29,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
     AscendTorchNativeAttnBackend,
+    needs_small_page_sdpa,
 )
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
     build_mla_dcp_mtp_mask,
@@ -385,13 +386,6 @@ class AscendAttnBackend(AttentionBackend):
         self._init_dspark_ragged_verify(model_runner)
         self.model_dtype = model_runner.model_config.dtype
         self.kv_cache_dtype = model_runner.kv_cache_dtype
-        # aclnn paged attention requires a block table whose page size is a
-        # multiple of 16 within [16, 512]. Finer pages - e.g. a frame-level
-        # page_size=1 - have no fused kernel, so take the torch reference
-        # attention instead of failing inside the op's tiling.
-        self.use_native_sdpa = self.page_size % 16 != 0 or not (
-            16 <= self.page_size <= 512
-        )
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         modelslim_cache_layout = (
             model_runner.kv_cache_configurator.modelslim_cache_layout
@@ -660,6 +654,25 @@ class AscendAttnBackend(AttentionBackend):
             self.is_hybrid_swa
             and layer.sliding_window_size is not None
             and layer.sliding_window_size > -1
+        )
+
+    def _use_small_page_sdpa(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        slopes: Optional[torch.Tensor],
+    ) -> bool:
+        # Called after dispatching MLA, sparse, quantized and CP attention.
+        # Native SDPA has no ALiBi input or speculative KV length adjustment.
+        return (
+            needs_small_page_sdpa(self.page_size, self.kv_cache_dtype)
+            and not self.use_alibi
+            and slopes is None
+            and forward_batch.spec_info is None
+            and forward_batch.encoder_lens is None
+            and not layer.is_cross_attention
+            and layer.attn_type == AttentionType.DECODER
+            and not self._is_swa_layer(layer)
         )
 
     @staticmethod
@@ -2914,7 +2927,8 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            if self.use_fia:
+            small_page_sdpa = self._use_small_page_sdpa(layer, forward_batch, slopes)
+            if self.use_fia and not small_page_sdpa:
                 if self._can_use_tnd(layer):
                     """FIA supports multi-bs in the current version of CANN"""
                     q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
@@ -3010,7 +3024,7 @@ class AscendAttnBackend(AttentionBackend):
                     attn_output = attn_output.view(
                         -1, layer.tp_q_head_num * layer.v_head_dim
                     )
-            elif self.use_fa:
+            elif self.use_fa and not small_page_sdpa:
                 from flash_attn_npu_3 import flash_attn_with_kvcache
 
                 q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
@@ -3063,6 +3077,7 @@ class AscendAttnBackend(AttentionBackend):
                     and causal
                     and forward_batch.encoder_lens is None
                     and layer.logit_cap == 0
+                    and not small_page_sdpa
                     and not getattr(self, "use_native_sdpa", False)
                 ):
                     if not self.use_alibi:
@@ -4173,22 +4188,6 @@ class AscendAttnBackend(AttentionBackend):
         q_descale: Optional[torch.Tensor] = None,
     ):
         modelslim_kv_scheme = getattr(layer, "scheme", None)
-        if getattr(self, "use_native_sdpa", False):
-            # The torch reference attention reads tensor values on the host,
-            # which is illegal inside a graph capture; decode eagerly instead.
-            return self.forward_decode(
-                q,
-                k,
-                v,
-                layer,
-                forward_batch,
-                save_kv_cache=save_kv_cache,
-                q_rope=q_rope,
-                k_rope=k_rope,
-                topk_indices=None,
-                sinks=sinks,
-                q_descale=q_descale,
-            )
 
         if save_kv_cache:
             if self.use_mla:
@@ -4736,7 +4735,8 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_out
 
-            if self.use_fia:
+            small_page_sdpa = self._use_small_page_sdpa(layer, forward_batch, slopes)
+            if self.use_fia and not small_page_sdpa:
                 if self.forward_metadata.seq_lens_cpu_int is None:
                     actual_seq_len_kv = self.forward_metadata.seq_lens_cpu_list
                 else:
@@ -4779,7 +4779,7 @@ class AscendAttnBackend(AttentionBackend):
                         ],
                         dim=0,
                     )
-            elif self.use_fa:
+            elif self.use_fa and not small_page_sdpa:
                 from flash_attn_npu_3 import flash_attn_with_kvcache
 
                 q = q.view(
@@ -4804,7 +4804,7 @@ class AscendAttnBackend(AttentionBackend):
             elif (
                 forward_batch.encoder_lens is None
                 and layer.logit_cap == 0
-                and not getattr(self, "use_native_sdpa", False)
+                and not small_page_sdpa
             ):
                 query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
                 num_tokens = query.shape[0]

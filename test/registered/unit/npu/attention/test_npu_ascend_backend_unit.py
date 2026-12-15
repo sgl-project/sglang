@@ -26,10 +26,17 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (  # noqa: 
     ForwardMetadata,
     _cp_allgather_and_save_kv_npu,
 )
+from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (  # noqa: E402
+    AscendTorchNativeAttnBackend,
+    needs_small_page_sdpa,
+)
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (  # noqa: E402
     NPUDecodeContextParallelMetadata,
 )
-from sglang.srt.layers.radix_attention import RadixAttention  # noqa: E402
+from sglang.srt.layers.radix_attention import (  # noqa: E402
+    AttentionType,
+    RadixAttention,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 
@@ -46,6 +53,118 @@ def _bare(**attrs):
 
 def _meta(**overrides):
     return ForwardMetadata(**overrides)
+
+
+class TestSmallPageAttention(CustomTestCase):
+    def test_explicit_graph_request_stays_eager(self):
+        from sglang.srt.configs.model_config import AttentionArch
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            CudaGraphConfig,
+            PhaseConfig,
+        )
+        from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+            capture_decode_graph,
+            capture_prefill_graph,
+        )
+        from sglang.srt.runtime_context import get_context
+
+        model_runner = SimpleNamespace(
+            device="npu",
+            page_size=1,
+            kv_cache_dtype=torch.bfloat16,
+            model_config=SimpleNamespace(attention_arch=AttentionArch.MHA),
+            is_draft_worker=False,
+            is_generation=True,
+            spec_algorithm=SimpleNamespace(is_speculative=lambda: False),
+        )
+        graph_config = CudaGraphConfig(
+            prefill=PhaseConfig(backend=Backend.FULL),
+            decode=PhaseConfig(backend=Backend.FULL),
+        )
+        eager = object()
+        with get_context().override_server_args(
+            cuda_graph_config=graph_config,
+            enable_paged_experts=False,
+            model_impl="auto",
+        ):
+            prefill = capture_prefill_graph(
+                model_runner=model_runner, eager_runner=eager
+            )
+            decode = capture_decode_graph(model_runner=model_runner)
+        self.assertIs(prefill.runner, eager)
+        self.assertIsNone(decode.runner)
+
+    def test_regular_pages_and_quantized_kv_keep_their_backends(self):
+        for page_size in (16, 128, 512, 1024):
+            self.assertFalse(needs_small_page_sdpa(page_size, torch.bfloat16))
+        self.assertFalse(needs_small_page_sdpa(1, torch.float8_e4m3fn))
+
+    def test_extend_and_decode_with_paged_kv(self):
+        # Two requests, one cached prefix, non-contiguous token locations.
+        # Zero queries make each output the mean of the visible values.
+        slots = torch.tensor([[4, 1, 3], [2, 0, 0]])
+        values = torch.arange(10, dtype=torch.float32).view(5, 2, 1).expand(-1, -1, 128)
+        backend = _bare(
+            native_attn=AscendTorchNativeAttnBackend(),
+            req_to_token_pool=SimpleNamespace(req_to_token=slots),
+            token_to_kv_pool=SimpleNamespace(
+                get_key_buffer=lambda _: torch.zeros_like(values),
+                get_value_buffer=lambda _: values,
+            ),
+            use_mla=False,
+            use_alibi=False,
+            is_hybrid_swa=False,
+            is_dllm_model=False,
+            use_quant_flash_attn=False,
+            graph_mode=False,
+            kv_cache_dtype=values.dtype,
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=4,
+            tp_k_head_num=2,
+            tp_v_head_num=2,
+            qk_head_dim=128,
+            v_head_dim=128,
+            scaling=128**-0.5,
+            attn_type=AttentionType.DECODER,
+            is_cross_attention=False,
+            sliding_window_size=-1,
+            logit_cap=0,
+            logit_capping_method="tanh",
+        )
+        batch = SimpleNamespace(
+            req_pool_indices=torch.arange(2),
+            seq_lens=torch.tensor([3, 1]),
+            extend_prefix_lens=torch.tensor([1, 0]),
+            extend_seq_lens=torch.tensor([2, 1]),
+            attn_cp_metadata=None,
+            encoder_lens=None,
+            spec_info=None,
+        )
+        means = torch.stack(
+            [values[[4, 1]].mean(0), values[[4, 1, 3]].mean(0), values[2]]
+        )
+        for page_size, heads in ((1, 4), (8, 2), (15, 4)):
+            backend.page_size = page_size
+            layer.tp_q_head_num = heads
+            expected = means.repeat_interleave(heads // 2, dim=1).flatten(1)
+            # One trailing padding token must not expose uninitialized data.
+            expected = torch.nn.functional.pad(expected, (0, 0, 0, 1))
+            for fused in ("fia", "fa", "default"):
+                backend.use_fia = fused == "fia"
+                backend.use_fa = fused == "fa"
+                for mode, forward, reference in (
+                    (ForwardMode.EXTEND, backend.forward_extend, expected),
+                    (ForwardMode.DECODE, backend.forward_decode, expected[1:]),
+                ):
+                    with self.subTest(page_size=page_size, fused=fused, mode=mode):
+                        batch.forward_mode = mode
+                        batch.global_num_token_non_padded_cpu = len(reference) - 1
+                        q = torch.zeros_like(reference)
+                        out = forward(q, None, None, layer, batch, save_kv_cache=False)
+                        torch.testing.assert_close(out, reference)
 
 
 class TestForwardSparseDcpGathered(CustomTestCase):
