@@ -31,6 +31,28 @@ def _is_sm90(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 9
 
 
+@lru_cache(maxsize=None)
+def _is_sm12x(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 12
+
+
+def interface_flash_attn_varlen_func(device: torch.device) -> Callable:
+    """FA4's public varlen function for callers outside this wrapper.
+
+    On SM12x it is the frozen copy's, which builds main's fa4_sm120 kernels; the synced
+    interface does not call them. Elsewhere it is the synced one.
+    """
+    if _is_sm12x(device):
+        from sglang.kernels.ops.attention.flash_attn.cute_legacy import (
+            flash_attn_varlen_func,
+        )
+    else:
+        from sglang.kernels.ops.attention.flash_attn.cute import (
+            flash_attn_varlen_func,
+        )
+    return flash_attn_varlen_func
+
+
 # The old sheared-bias kernel asserts a 128 x 128 tile (SM90: 96 < head_dim <= 128; SM100:
 # head_dim == head_dim_v), an extent that is a multiple of 128, and with packed GQA
 # (the default for a group above 1) a group that divides 128.
@@ -351,6 +373,49 @@ def flash_attn_varlen_func(
             "that nvidia-cutlass-dsl and its CUDA dependencies are installed."
         ) from _flash_attn_import_error
 
+    # SM12x stays on main's route: the copy's interface serves every SM12x forward with the
+    # fa4_sm120 kernels, which the synced interface does not call.
+    if _is_sm12x(q.device):
+        from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
+            flash_attn_varlen_func as _legacy_flash_attn_varlen_func,
+        )
+
+        return _legacy_flash_attn_varlen_func(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            qv=qv,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            softcap=softcap,
+            window_size=window_size,
+            learnable_sink=learnable_sink,
+            sinks=sinks,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            sfq=sfq,
+            sfk=sfk,
+            sfv=sfv,
+            rel_bias=rel_bias,
+            rel_bias_prep_cache=rel_bias_prep_cache,
+            return_softmax_lse=return_softmax_lse,
+            mask_mod=mask_mod,
+            out=out,
+            rel_bias_presheared=rel_bias_presheared,
+        )
+
     # MXFP8 block scales, and rel_bias calls the old sheared-bias kernel takes (prefill /
     # extend; on SM90 decode too) run on the frozen pre-beta43 copy; see cute/UPSTREAM.md.
     has_block_scales = sfq is not None or sfk is not None or sfv is not None
@@ -575,6 +640,57 @@ def flash_attn_with_kvcache(
     rel_bias_presheared: bool = False,
     **_: object,
 ):
+    # SM12x stays on main's route: the copy's interface serves every SM12x forward with the
+    # fa4_sm120 kernels, which the synced interface does not call.
+    if _is_sm12x(q.device):
+        from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
+            flash_attn_with_kvcache as _legacy_flash_attn_with_kvcache,
+        )
+
+        return _legacy_flash_attn_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            k=k,
+            v=v,
+            qv=qv,
+            rotary_cos=rotary_cos,
+            rotary_sin=rotary_sin,
+            cache_seqlens=cache_seqlens,
+            cache_batch_idx=cache_batch_idx,
+            cache_leftpad=cache_leftpad,
+            page_table=page_table,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k_new=cu_seqlens_k_new,
+            max_seqlen_q=max_seqlen_q,
+            rotary_seqlens=rotary_seqlens,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            attention_chunk=attention_chunk,
+            softcap=softcap,
+            rotary_interleaved=rotary_interleaved,
+            scheduler_metadata=scheduler_metadata,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            sm_margin=sm_margin,
+            sinks=sinks,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+            sfq=sfq,
+            sfk=sfk,
+            sfv=sfv,
+            rel_bias=rel_bias,
+            rel_bias_prep_cache=rel_bias_prep_cache,
+            return_softmax_lse=return_softmax_lse,
+            mask_mod=mask_mod,
+            out=out,
+            rel_bias_presheared=rel_bias_presheared,
+        )
+
     if k is not None or v is not None:
         raise NotImplementedError("FA4 does not support updating KV cache in-place.")
     if rotary_cos is not None or rotary_sin is not None or rotary_seqlens is not None:

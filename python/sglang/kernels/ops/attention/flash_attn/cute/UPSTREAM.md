@@ -97,6 +97,8 @@ pre-sheared) a positive multiple of 128; causal, no left window, or a window of 
 extent; `pack_gqa=False` or a GQA group that divides 128 (`pack_gqa` unset packs every group
 above 1).
 
+0. SM12x (major 12), any call: the copy, unchanged (also `flash_attn_with_kvcache`); the rules
+   below apply to the other architectures.
 1. Any of `sfq / sfk / sfv`: the call goes to the copy; `max_seqlen_q` must then be a host int
    (the copy does host arithmetic on it), and a CUDA tensor raises `ValueError`. A `rel_bias`
    goes with it as the sheared bias (main's route) when the sheared kernel takes it, except where
@@ -143,6 +145,11 @@ In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 - Every other `rel_bias` call is served through `score_mod` / `aux_tensors`; pre-sheared bias
   outside the copy raises `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
-- The frozen copy imports the `fa4_sm120` bridge, as main does; the bridge runs on this
-  directory's (synced) classes. The route sends `rel_bias` to the copy on major 9 / 10 / 11
-  only, so an SM120 call reaches the copy, and through it the bridge, only with block scales.
+- The frozen copy imports the `fa4_sm120` bridge, as main does, and `fa4_sm120` imports the
+  copy's classes (the synced base classes no longer take its constructor arguments). This
+  directory's interface does not call the bridge, so on SM12x every call of the wrapper
+  (`flash_attn_varlen_func`, `flash_attn_with_kvcache`) goes to the copy,
+  `flash_attention_v4_sm120.py` calls the copy's forward, and the callers of the public varlen
+  function outside the wrapper (Inkling2 vision, the QSA fallback) take it from the wrapper's
+  `interface_flash_attn_varlen_func`, the copy's on SM12x: SM12x runs the `fa4_sm120` kernels as
+  on main.
