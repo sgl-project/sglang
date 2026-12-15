@@ -328,6 +328,36 @@ SGL_HICACHE_KERNEL void hicache_transfer_all_layer(const __grid_constant__ Hicac
   }
 }
 
+#ifndef USE_ROCM
+// Keep neighboring host writes on the same layer without sorting the indices.
+// Each warp copies a 256-byte row with one 64-bit transfer per lane.
+template <typename T, uint32_t kBlockSize>
+SGL_HICACHE_KERNEL void hicache_backup_layer_major(const __grid_constant__ HicacheKernelParams params) {
+  constexpr auto kLanes = device::kCopyGroupThreads;
+  const auto lane = threadIdx.x % kLanes;
+  const auto worker = (blockIdx.x * kBlockSize + threadIdx.x) / kLanes;
+  const auto workers = gridDim.x * kBlockSize / kLanes;
+  for (uint32_t layer = 0; layer < params.num_layers; ++layer) {
+    const auto src_k = static_cast<const void* const*>(params.k_cache_src)[layer];
+    const auto src_v = static_cast<const void* const*>(params.v_cache_src)[layer];
+    auto dst_k = static_cast<void* const*>(params.k_cache_dst)[layer];
+    auto dst_v = static_cast<void* const*>(params.v_cache_dst)[layer];
+    for (uint32_t i = worker; i < params.length; i += workers) {
+      const auto src = static_cast<const T*>(params.indices_src)[i] * params.kv_cache_src_stride;
+      const auto dst = static_cast<const T*>(params.indices_dst)[i] * params.kv_cache_dst_stride;
+      auto copy = [&](const void* from, void* to) {
+        using Word = unsigned long long;
+        const auto in = static_cast<const Word*>(pointer::offset(from, src)) + lane;
+        auto out = static_cast<Word*>(pointer::offset(to, dst)) + lane;
+        __stcg(out, __ldg(in));
+      };
+      copy(src_k, dst_k);
+      copy(src_v, dst_v);
+    }
+  }
+}
+#endif
+
 /**
  * \brief Read one layer out of page-unified host pages into a per-layer device buffer.
  *
@@ -482,7 +512,8 @@ struct HiCacheKernel {
       const tvm::ffi::TensorView v_ptr_src,
       const tvm::ffi::TensorView indices_src,
       const int64_t kv_src_stride_bytes,
-      const int64_t kv_dst_stride_bytes) {
+      const int64_t kv_dst_stride_bytes,
+      const bool layer_major) {
     using namespace host;
 
     auto N = SymbolicSize{"num_layers"};
@@ -528,6 +559,16 @@ struct HiCacheKernel {
         .length = length,
         .num_layers = static_cast<uint32_t>(N.unwrap()),
     };
+#ifndef USE_ROCM
+    if constexpr (kElementSize == device::kCopyGroupThreads * sizeof(uint64_t)) {
+      if (layer_major) {
+        const auto kernel = use_int32 ? hicache_backup_layer_major<int32_t, kBlockSize>
+                                      : hicache_backup_layer_major<int64_t, kBlockSize>;
+        LaunchKernel(num_blocks, kBlockSize, device)(kernel, params);
+        return;
+      }
+    }
+#endif
     const auto kernel = use_int32 ? kernel_all<int32_t> : kernel_all<int64_t>;
     LaunchKernel(num_blocks, kBlockSize, device)(kernel, params);
   }

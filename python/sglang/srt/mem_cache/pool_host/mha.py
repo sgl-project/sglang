@@ -193,6 +193,8 @@ def _transfer_rows(buffer: torch.Tensor, info: MHABufferInfo) -> torch.Tensor:
 
 
 class MHATokenToKVPoolHost(HostKVCache):
+    _use_layer_major_backup = False
+
     def __init__(
         self,
         buffer_info: MHABufferInfo,
@@ -696,6 +698,12 @@ class MHATokenToKVPoolHost(HostKVCache):
             if self.layout == "layer_first":
                 if self.can_use_jit:
                     jit_transfer_hicache_all_layer(
+                        layer_major=(
+                            self._use_layer_major_backup
+                            and _is_cuda
+                            and self.page_size == 1
+                            and host_indices.numel() > 4096
+                        ),
                         page_size=self.page_size,
                         k_ptr_dst=self.k_data_ptrs,
                         v_ptr_dst=self.v_data_ptrs,
@@ -1430,8 +1438,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
 class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
     """Layer-first MHA host pool with page-granular HiSparse allocation."""
 
-    # The 4K scattered case still beat per-layer backup on H100 without sorting.
-    _HOST_SORT_THRESHOLD = 4096
+    _use_layer_major_backup = True
 
     def __init__(
         self,
@@ -1494,8 +1501,7 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
             raise ValueError(
                 "MiniMax M3 HiSparse host transfers require the kernel backend."
             )
-        num_tokens = host_indices.numel()
-        if num_tokens == 0 and device_indices.numel() == 0:
+        if host_indices.numel() == 0 and device_indices.numel() == 0:
             return
         if (
             getattr(device_pool, "layer_transfer_counter", None) is None
@@ -1503,16 +1509,6 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
             and getattr(device_pool, "k_data_ptrs", None) is self.device_k_data_ptrs
             and getattr(device_pool, "v_data_ptrs", None) is self.device_v_data_ptrs
         ):
-            # Group writes to nearby host slots across all layers. Permute both
-            # index lists on the backup stream, leaving the request mapping intact.
-            if (
-                num_tokens > self._HOST_SORT_THRESHOLD
-                and self.page_size == 1
-                and _is_cuda
-                and host_indices.shape == device_indices.shape
-            ):
-                host_indices, order = host_indices.sort()
-                device_indices = device_indices.index_select(0, order)
             super().backup_from_device_all_layer(
                 device_pool, host_indices, device_indices, io_backend
             )

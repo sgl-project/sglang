@@ -299,6 +299,7 @@ def transfer_hicache_all_layer(
     unroll: int | None = None,  # can be tuned for performance
     block_quota: int | None = None,  # can be tuned for less interference
     page_size: int | None = None,
+    layer_major: bool = False,
 ) -> None:
     if element_size is None:  # assume both contiguous
         assert kv_cache_dst_stride_bytes == kv_cache_src_stride_bytes
@@ -336,6 +337,7 @@ def transfer_hicache_all_layer(
         indices_src,
         kv_cache_src_stride_bytes,
         kv_cache_dst_stride_bytes,
+        layer_major,
     )
 
 

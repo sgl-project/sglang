@@ -562,11 +562,8 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
                 batched.assert_called_once()
                 per_layer.assert_not_called()
                 _, _, dst, src, _ = batched.call_args.args
-                if n_tokens == 8192 and is_cuda():
-                    self.assertTrue(torch.equal(dst, host_idx.sort().values))
-                else:
-                    self.assertIs(dst, host_idx)
-                    self.assertIs(src, dev_idx)
+                self.assertIs(dst, host_idx)
+                self.assertIs(src, dev_idx)
                 self._assert_hisparse_backup(device_pool, host_pool, dev_idx, host_idx)
                 unselected = torch.ones(host_pool.size, dtype=torch.bool)
                 unselected[host_idx.cpu()] = False
