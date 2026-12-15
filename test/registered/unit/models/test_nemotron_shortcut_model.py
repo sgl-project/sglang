@@ -32,9 +32,11 @@ from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
 from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutGDPMixer,
+    NemotronShortcutMoE,
     NemotronShortcutWideResidualConnection,
     _check_parallel_layout,
     _fp8_linear_scale_name,
+    _reduce_scatter_dp_latent,
     gdp_in_proj_blocks,
     shard_gdp_rows,
 )
@@ -325,6 +327,106 @@ class TestIdleRank(CustomTestCase):
         )
         self.assertEqual(len(block_inputs), 1)
         self.assertEqual(out.shape, (0, 8))
+
+
+class TestReduceScatterDpLatent(CustomTestCase):
+    """The combine follows the batch's per-rank row counts (4 simulated ranks)."""
+
+    def _combine(self, sizes, rank, max_len=False):
+        width = 8
+        partial = torch.arange(sum(sizes) * width, dtype=torch.float32).view(-1, width)
+        local = torch.zeros(sizes[rank], width)
+        calls = []
+
+        def split(inp, output, sizes):
+            calls.append(("v", sizes))
+            output.copy_(inp[sum(sizes[:rank]) : sum(sizes[: rank + 1])])
+
+        def equal(out, inp):
+            calls.append(("equal", None))
+            out.copy_(inp[out.shape[0] * rank : out.shape[0] * (rank + 1)])
+
+        parallel = _parallel(
+            attn_tp_size=1,
+            attn_dp_rank=rank,
+            tp_group=SimpleNamespace(reduce_scatterv=split),
+        )
+        with (
+            patch(f"{_MODEL}.get_parallel", return_value=parallel),
+            patch(f"{_MODEL}.get_dp_global_num_tokens", return_value=sizes),
+            patch(f"{_MODEL}.is_dp_max_padding", return_value=max_len),
+            patch(f"{_MODEL}.dp_reduce_scatter_tensor", equal),
+        ):
+            _reduce_scatter_dp_latent(local, partial, None)
+        return local, partial, calls
+
+    def test_uneven_sizes_use_variable_split(self):
+        sizes = [7, 0, 3, 1]  # includes an idle (zero-row) rank
+        for rank in range(4):
+            local, partial, calls = self._combine(sizes, rank)
+            start = sum(sizes[:rank])
+            torch.testing.assert_close(local, partial[start : start + sizes[rank]])
+            self.assertEqual(calls, [("v", sizes)])
+
+    def test_equal_sizes_and_max_len_use_equal_split(self):
+        _, _, calls = self._combine([2, 2, 2, 2], 1)
+        self.assertEqual(calls, [("equal", None)])
+        _, _, calls = self._combine([2, 2, 2, 2], 1, max_len=True)
+        self.assertEqual(calls, [("equal", None)])
+
+
+class TestDpMoeReduceScatter(CustomTestCase):
+    """One simulated rank: gather + reduce-scatter matches the plain path.
+    Routing is not under test, so the routed latent skips the router."""
+
+    HIDDEN, LATENT = 16, 8
+
+    def _moe(self):
+        def linear(rows, cols, seed):
+            weight = torch.randn(
+                rows, cols, generator=torch.Generator().manual_seed(seed)
+            )
+            return lambda x: (x @ weight.t(), None)
+
+        moe = SimpleNamespace(
+            fc1_latent_proj=linear(self.LATENT, self.HIDDEN, 1),
+            experts=lambda latent, topk: latent * 2.0,
+            fc2_norm=torch.nn.LayerNorm(self.LATENT, elementwise_affine=False),
+            fc2_latent_proj=linear(self.HIDDEN, self.LATENT, 2),
+            shared_experts=lambda x: x * 0.5,
+            reduce_routed=False,
+        )
+        moe._routed_latent = lambda x: moe.experts(moe.fc1_latent_proj(x)[0], None)
+        return moe
+
+    def _run(self, rows):
+        moe = self._moe()
+        x = torch.randn(rows, self.HIDDEN)
+
+        def reduce_scatter(local, partial, forward_batch):
+            local[: partial.shape[0]].copy_(partial)
+
+        with (
+            patch(f"{_MODEL}._gather_dp_tokens", lambda t, fb: t),
+            patch(
+                f"{_MODEL}.get_local_dp_buffer",
+                lambda g, hidden_size=None: torch.zeros(8, hidden_size),
+            ),
+            patch(f"{_MODEL}._reduce_scatter_dp_latent", reduce_scatter),
+            patch(f"{_MODEL}.get_parallel", return_value=_parallel(tp_group=None)),
+        ):
+            got = NemotronShortcutMoE._forward_dp_reduce_scatter(moe, x, x, None)
+        want = NemotronShortcutMoE._forward(moe, x, x) if rows else None
+        return got, want
+
+    def test_matches_plain_path(self):
+        torch.manual_seed(0)
+        got, want = self._run(5)
+        torch.testing.assert_close(got, want)
+
+    def test_idle_rank_returns_empty(self):
+        got, _ = self._run(0)
+        self.assertEqual(tuple(got.shape), (0, self.HIDDEN))
 
 
 class TestDecayClamp(CustomTestCase):

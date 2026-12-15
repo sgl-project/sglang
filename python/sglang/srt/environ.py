@@ -1219,7 +1219,7 @@ class Envs:
     # the latent output projection and the shared expert on each rank's own rows.
     # The shared expert then shards over the attention TP group, so its weight
     # layout differs from the default path. Read at model construction; default OFF.
-    SGLANG_NEMOTRON_SHORTCUT_DP_MOE_REDUCE_SCATTER = EnvBool(False)
+    SGLANG_OPT_NEMOTRON_SHORTCUT_DP_MOE_REDUCE_SCATTER = EnvBool(False)
     # Quantize the variable-length DP-MoE gather payload (SGLANG_DP_USE_GATHERV
     # path, prefill/extend only) to fp8-e4m3 with per-token-group-128 scales:
     # halves the gathered hidden-state bytes over NCCL; the combine

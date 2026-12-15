@@ -521,12 +521,10 @@ class NemotronShortcutMoE(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("fc2_latent_proj", prefix),
         )
-        # Under attention DP, gather only the routed input and reduce-scatter the
-        # routed latent back; fc2 and the shared expert then run on each rank's own
-        # rows (the shared expert shards over the attention TP group).
+        # With the flag, the shared expert runs on local rows over attention TP.
         self.dp_reduce_scatter = (
             get_parallel().attn_dp_size > 1
-            and envs.SGLANG_NEMOTRON_SHORTCUT_DP_MOE_REDUCE_SCATTER.get()
+            and envs.SGLANG_OPT_NEMOTRON_SHORTCUT_DP_MOE_REDUCE_SCATTER.get()
         )
         self.shared_experts = NemotronShortcutMLP(
             config,
@@ -537,8 +535,9 @@ class NemotronShortcutMoE(nn.Module):
         )
         # Each rank's experts give a partial latent sum, reduced before fc2_norm.
         self.reduce_routed = get_parallel().tp_size > 1
-        # The experts and shared expert span the whole TP group, so under
-        # attention DP every DP rank's tokens are gathered around them.
+        # The experts span the whole TP group, so under attention DP every DP
+        # rank's tokens are gathered around them (only the routed input when
+        # dp_reduce_scatter is set).
         self.gather_tokens = get_parallel().attn_dp_size > 1
 
     def forward(
