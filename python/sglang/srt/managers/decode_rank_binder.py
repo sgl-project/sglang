@@ -10,18 +10,18 @@ requests that rank will be decoding when this one starts. With
    (its *home* rank) creates the receiver and waits for the prefill.
 2. When the prefill reports readiness, the home rank asks the controller
    (``DecodeRankBindReq``) before it allocates anything.
-3. The controller picks the rank with the fewest *bound* requests (running,
-   receiving, received and waiting, or ready and waiting for memory) plus the
-   binds it has sent that the rank's load report does not show yet.
+3. The controller picks the rank by the decode server's ``--load-balance-method``:
+   ``total_requests`` takes the fewest *bound* requests (running, receiving,
+   received and waiting, or ready and waiting for memory); ``total_tokens``
+   takes the fewest KV tokens in use, then the fewest bound requests. Both count
+   the binds it has sent that the rank's load report does not show yet. Any
+   other method falls back to ``total_requests``.
 4. Home is the answer: it carries on. Another rank is the answer: home drops the
    request without telling prefill, and the controller re-sends its copy of the
    request to the target, whose receiver takes the room over
    (``BOOTSTRAP_REBIND``, which the prefill must have negotiated; a request
    whose prefill has not is never asked about and stays home). Multimodal and
    session requests are never parked or asked about either: they stay home.
-
-Every decode request occupies the same number of batch rows, so the fewest
-requests is also the fewest rows.
 
 This module holds the controller-side state and rule. It does no I/O.
 """
@@ -34,7 +34,13 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_device, get_disagg, get_exec, get_parallel
+from sglang.srt.runtime_context import (
+    get_device,
+    get_disagg,
+    get_exec,
+    get_memory,
+    get_parallel,
+)
 from sglang.srt.utils.log_utils import print_warning_once
 
 # A bind the target's load report has not confirmed after this long is
@@ -91,21 +97,37 @@ def late_rank_bind_enabled() -> bool:
     return True
 
 
+def late_rank_bind_by_tokens(load_balance_method: Any) -> bool:
+    """The late bind ranks by the decode server's --load-balance-method:
+    total_tokens by KV tokens, total_requests by bound requests. Other methods
+    have no load to compare and fall back to bound requests."""
+    name = getattr(load_balance_method, "name", str(load_balance_method)).upper()
+    if name not in ("TOTAL_REQUESTS", "TOTAL_TOKENS"):
+        print_warning_once(
+            f"SGLANG_DISAGG_DECODE_LATE_RANK_BIND ranks by bound requests: "
+            f"--load-balance-method {name.lower()} has no load to compare. Use "
+            "total_requests or total_tokens to choose."
+        )
+    return name == "TOTAL_TOKENS"
+
+
 def keeps_home_rank(req: Any) -> bool:
     """Requests that never move: their state on the arrival rank cannot be
     replayed on another one. Multimodal inputs are materialized (and shared
     memory handles released) on arrival; a session continuation needs the
     session's earlier turns, which live on the arrival rank. Takes either the
     tokenized request (controller) or the scheduler's request (decode rank)."""
-    return any(
+    if any(
         getattr(req, name, None) is not None
-        for name in (
-            "mm_inputs",
-            "multimodal_inputs",
-            "session_params",
-            "session_id",
-            "session",
-        )
+        for name in ("mm_inputs", "multimodal_inputs", "session_params", "session")
+    ):
+        return True
+    # A bare session_id is only a routing label (a frontend may attach one to
+    # every turn of an agent run) unless the session radix cache keeps that
+    # session's turns on the arrival rank.
+    return (
+        getattr(req, "session_id", None) is not None
+        and get_memory().enable_session_radix_cache
     )
 
 
@@ -126,12 +148,16 @@ class DecodeRankBinder:
         *,
         stay_slack: int = 0,
         pin_cap: int = 16,
+        by_tokens: bool = False,
         inflight_ttl: float = INFLIGHT_TTL_S,
         parked_ttl: Optional[float] = None,
     ):
         self.num_ranks = num_ranks
         self.stay_slack = stay_slack
         self.pin_cap = max(1, pin_cap)
+        # total_tokens: rank by KV tokens, then bound requests. stay_slack counts
+        # requests and applies to the total_requests rule only.
+        self.by_tokens = by_tokens
         self.inflight_ttl = inflight_ttl
         if parked_ttl is None:
             parked_ttl = (
@@ -148,6 +174,8 @@ class DecodeRankBinder:
         # rank's report does not cover yet.
         self.sent = [0] * num_ranks
         self._unconfirmed: list[deque[float]] = [deque() for _ in range(num_ranks)]
+        # Prompt tokens of those binds, in the same order.
+        self._unconfirmed_tokens: list[deque[int]] = [deque() for _ in range(num_ranks)]
         self.parked: dict[str, _Parked] = {}
         self._next_sweep = 0.0
         # Counters for the log line.
@@ -219,17 +247,23 @@ class DecodeRankBinder:
 
     def _settle(self, rank: int, now: float) -> None:
         pending = self._unconfirmed[rank]
+        pending_tokens = self._unconfirmed_tokens[rank]
         # A restarted or out-of-step counter never makes the load negative.
         if self.applied[rank] > self.sent[rank]:
             self.sent[rank] = self.applied[rank]
         while len(pending) > self.sent[rank] - self.applied[rank]:
             pending.popleft()
+            pending_tokens.popleft()
         while pending and now - pending[0] > self.inflight_ttl:
             pending.popleft()
+            pending_tokens.popleft()
             self.sent[rank] -= 1
 
     def load(self, rank: int) -> int:
         return self.bound[rank] + len(self._unconfirmed[rank])
+
+    def token_load(self, rank: int) -> int:
+        return self.tokens[rank] + sum(self._unconfirmed_tokens[rank])
 
     # -- the rule ----------------------------------------------------------
 
@@ -240,23 +274,32 @@ class DecodeRankBinder:
         if home not in active:
             active.append(home)
         loads = {r: self.load(r) for r in active}
+        token_loads = {r: self.token_load(r) for r in active}
+        if self.by_tokens:
+            # Ordered like DPBudget.dispatch for total_tokens.
+            weights = {r: (token_loads[r], loads[r]) for r in active}
+        else:
+            weights = {r: (loads[r], token_loads[r]) for r in active}
         least = min(loads.values())
         if pinned:
             if loads[home] < self.pin_cap or least >= loads[home]:
+                return home
+        elif self.by_tokens:
+            if weights[home] <= min(weights.values()):
                 return home
         elif loads[home] <= least + self.stay_slack:
             return home
 
         def fits(rank: int) -> bool:
             cap = self.capacity[rank]
-            return cap <= 0 or self.tokens[rank] + tokens <= cap
+            return cap <= 0 or token_loads[rank] + tokens <= cap
 
         candidates = [r for r in active if r != home and fits(r)]
         if not candidates:
             return home
-        target = min(candidates, key=lambda r: (loads[r], self.tokens[r], r))
+        target = min(candidates, key=lambda r: (weights[r], r))
         # Moving must make the request's rank strictly lighter.
-        return target if loads[target] < loads[home] else home
+        return target if weights[target] < weights[home] else home
 
     def decide(
         self,
@@ -290,6 +333,7 @@ class DecodeRankBinder:
             )
         self.sent[target] += 1
         self._unconfirmed[target].append(now)
+        self._unconfirmed_tokens[target].append(parked.tokens if parked else 0)
         if target == home:
             self.num_stay += 1
             return home, None
