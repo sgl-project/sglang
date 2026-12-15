@@ -44,12 +44,12 @@ if _SPLITK_MIX_WIDE_MAX_ROWS > 0:
 
 _FUSED_COMBINE_MIN_ROWS = 33
 _FUSED_COMBINE_MAX_ROWS = min(envs.SGLANG_HC_FUSED_COMBINE_MAX_ROWS.get(), 128)
-# One launch per HC boundary at 33..N write-back rows (N <= 320; kernels/ops/gemm/hc_boundary_ks.py): the extend
-# write-back and the next read's norm, gate totals and mix, K-sliced over 40 CTAs per 64 rows. Not bitwise to the
-# separate kernels. 0 (default) keeps them. _FLAGS: hc_boundary_ks.FLAG_* bits (1 L2 discard, 2 tanh gate,
-# 4 always write the normalized streams).
+# One launch per HC boundary at 33..N write-back rows (N <= 320, or 640 with SGLANG_HC_BOUNDARY_K37's wide row
+# tiles; kernels/ops/gemm/hc_boundary_ks.py): the extend write-back and the next read's norm, gate totals and mix,
+# K-sliced over 40 CTAs per row tile. Not bitwise to the separate kernels. 0 (default) keeps them. _FLAGS:
+# hc_boundary_ks.FLAG_* bits (1 L2 discard, 2 tanh gate, 4 always write the normalized streams).
 _KS_BOUNDARY_MAX_ROWS = (
-    min(int(os.environ.get("SGLANG_HC_BOUNDARY_KS_MAX_ROWS", "0")), 320)
+    min(int(os.environ.get("SGLANG_HC_BOUNDARY_KS_MAX_ROWS", "0")), 640)
     if _HC_MACRO and _Q38C_EXTEND_PATH
     else 0
 )

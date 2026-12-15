@@ -7,7 +7,9 @@ CTA waits for the norm before its GEMM (the reassociation upstream #40552 and #4
 40 partials of a row tile are reduced in a fixed order through an L2 scratch buffer, then each CTA runs the mix up
 and gated mean for 64 hidden columns. The combined streams are hc_combine_extend's bits; the normalized streams,
 next gate totals and mixed input are not bitwise to the separate kernels (rounding points and K order differ).
-Every CTA must be resident at once: rows <= 320 (200 CTAs), checked against the device at launch.
+Every CTA must be resident at once: rows <= 320 (200 CTAs), checked against the device at launch. With
+SGLANG_HC_BOUNDARY_K37 set, rows past 320 (up to 640) run hc_boundary_k37's wide row tiles: the same 40 slices per
+tile, up to 128 rows per tile at M = 128, so the 5 x 40 grid stays resident; same outputs bit for bit.
 """
 
 from __future__ import annotations
@@ -49,6 +51,10 @@ _V4 = int(os.environ.get("SGLANG_HC_BOUNDARY_KS_V4", "0"))
 # atomics, 1024 32-lane normed loads, 2048 split gated-mean epilogue); wins over _V4. Outputs are bitwise the same.
 # The counters advance by a launch epoch, so the workspace must only be used by launches in one stream order.
 _K37 = int(os.environ.get("SGLANG_HC_BOUNDARY_K37", "0"))
+# K37 wide row tiles (M = 128, up to 128 rows per tile) serve rows past MAX_ROWS, and from this many rows if lower.
+WIDE_MAX_ROWS = 640
+_WIDE_ROW_TILE = 128
+_WIDE_MIN_ROWS = int(os.environ.get("SGLANG_HC_BOUNDARY_K37_WIDE_MIN_ROWS", str(MAX_ROWS + 1)))
 
 
 _V4_SOURCE = r'''#pragma once
@@ -1237,6 +1243,7 @@ struct Params {
   int rows;
   int flags;
   float eps;
+  int tile_rows;  // wide kernel: rows per row tile
 };
 
 constexpr int kFlagDiscard = 1;
@@ -2380,22 +2387,591 @@ inline CUtensorMap make_map(const void* base, uint64_t cols, uint64_t rows, uint
   return map;
 }
 
+// ---------------------------------------------------------------------------------------------- wide row tiles
+// Rows past kMaxRows: the 5 x 40 grid stays resident because a row tile holds up to 128 rows (tile_rows, a multiple
+// of 8, the rows split evenly over the tiles) and its MMAs run at M = 128. Same arithmetic and reduction orders as
+// the 64-row kernel, so every output is hc_boundary_ks's bits; only the schedule and the scratch layout differ:
+// the down operand ring holds 3 of the 4 K boxes, the partials are [row][output] (16-byte stores), phase 2 reads
+// them directly (no staging) and the t boxes share the W_up buffer's tail and the ring.
+constexpr int kRTW = 128;
+constexpr int kMaxRTW = kMaxRT;            // 5 tiles x 40 CTAs: 200 resident CTAs; also the counter range
+constexpr int kMaxRowsW = kMaxRTW * kRTW;  // 640
+constexpr int kPBlockW = kRTW * kOB;       // 1024 floats per (row tile, source slice, output block)
+constexpr int kXBoxW = kRTW * 128;         // one 64-column K box of 128 rows
+constexpr int kXSlotsW = 3;
+constexpr int kWuBytes = kKB2 * kWBox2;    // 163840: the W_up tile; t boxes start right after it
+constexpr int kNbW = ((kL - 256 + kNQ) + 15) / 16 * 16;  // 80: M = 128 takes N in steps of 16
+static_assert(kNbW - (kL - 256 + kNQ) <= kNQ, "the padded N reads at most kNQ rows past the box");
+constexpr int kQPerCtaW = (kRTW * kHC + kS - 1) / kS;    // 13
+
+struct alignas(1024) SmemW {
+  alignas(1024) uint8_t w[kWBytes];
+  alignas(1024) uint8_t x[kXSlotsW * kXBoxW];
+  float wn2[kHC][kCols2];
+  float rs[kRTW][kHC];
+  alignas(16) bf16_t tb[kRTW][kOB];
+  uint64_t w_full;
+  uint64_t d1_full;
+  uint64_t d1b_full;
+  uint64_t wu_full;
+  uint64_t d2_full;
+  uint64_t x_free;
+  uint64_t x_full[kKB1];
+  uint64_t t_full[kKB2];
+  uint64_t t_free[kKB2];
+  uint32_t taddr;
+  int bank;
+};
+constexpr int kXEndW = static_cast<int>(offsetof(SmemW, x)) + kXSlotsW * kXBoxW;
+
+// t boxes resident at once (3..5): box kb lands in slot kb % n, a slot holding [tile_rows, 64] bf16 from the end of
+// W_up; every slot lies before the misc fields, and the M = 128 MMA's 128-row read stays inside the struct.
+SGL_DEVICE int t_slots_w(int trb) {
+  const int box = trb * 128;
+  const int by_write = (kXEndW - kWuBytes) / box;
+  const int by_read = 1 + (static_cast<int>(sizeof(SmemW)) - kXBoxW - kWuBytes) / box;
+  const int n = by_write < by_read ? by_write : by_read;
+  return n < kKB2 ? n : kKB2;
+}
+
+template <bool kUsePDL, bool kNextGate, bool kWriteNormed, int kVar>
+__global__ __launch_bounds__(kThreads, 1) void hc_boundary_k37w_kernel(
+    const __grid_constant__ CUtensorMap wd_map,
+    const __grid_constant__ CUtensorMap wu_map,
+    const __grid_constant__ CUtensorMap t_map,
+    const __grid_constant__ CUtensorMap inj_map,
+    const Params __grid_constant__ p) {
+  using namespace device;
+  using Float2 = packed_t<bf16_t>;
+  constexpr bool kTanhT = (kVar & kVarTanh) != 0;
+  constexpr bool kPoll = (kVar & kVarPoll) != 0;
+  constexpr bool kFast = (kVar & kVarFast) != 0;
+  auto wait_ctr = [&](const int* c, int target) {
+    if constexpr (kPoll) {
+      wait_ge_relaxed(c, target);
+    } else {
+      wait_ge(c, target);
+    }
+  };
+  extern __shared__ __align__(1024) uint8_t hcks_smem_raw[];
+  SmemW& sm = *reinterpret_cast<SmemW*>(hcks_smem_raw + ((1024u - (smem_u32(hcks_smem_raw) & 1023u)) & 1023u));
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int G = gridDim.x;
+  const int cta = blockIdx.x;
+  const int rt = cta / kS;
+  const int s = cta % kS;
+  const int branch = s / kSPG;
+  const int k0 = s * kKS;
+  const int kh0 = k0 - branch * kH;
+  const int R = p.rows;
+  const int TRb = p.tile_rows;
+  const int row0 = rt * TRb;
+  constexpr uint32_t kW1Bytes = kKB1 * (kNextGate ? kWBox1 : kL * 128);
+
+  if (tid == 0) trace(p, 0);
+  if (warp == 0) {
+    tc_alloc(smem_u32(&sm.taddr), kTmemCols);
+    tc_relinquish();
+  } else if (warp == 1 && lane == 0) {
+    device::ptx::mbar_init(&sm.w_full, 1);
+    device::ptx::mbar_init(&sm.d1_full, 1);
+    device::ptx::mbar_init(&sm.d1b_full, 1);
+    device::ptx::mbar_init(&sm.wu_full, 1);
+    device::ptx::mbar_init(&sm.d2_full, 1);
+    device::ptx::mbar_init(&sm.x_free, 1);
+#pragma unroll
+    for (int i = 0; i < kKB1; ++i) device::ptx::mbar_init(&sm.x_full[i], kThreads / 32);
+#pragma unroll
+    for (int i = 0; i < kKB2; ++i) {
+      device::ptx::mbar_init(&sm.t_full[i], 1);
+      device::ptx::mbar_init(&sm.t_free[i], 1);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    prefetch_tensormap(&wd_map);
+    prefetch_tensormap(&wu_map);
+    prefetch_tensormap(&t_map);
+    if constexpr (kNextGate) prefetch_tensormap(&inj_map);
+    device::ptx::mbar_arrive_expect_tx(&sm.w_full, kW1Bytes);
+    for (int kb = 0; kb < kKB1; ++kb) {
+      tma_2d(smem_u32(sm.w + kb * kWBox1), &wd_map, k0 + kb * kBK, 0, &sm.w_full);
+      tma_2d(smem_u32(sm.w + kb * kWBox1 + kL * 64), &wd_map, k0 + kb * kBK, kL / 2, &sm.w_full);
+      if constexpr (kNextGate) tma_2d(smem_u32(sm.w + kb * kWBox1 + kL * 128), &inj_map, k0 + kb * kBK, 0, &sm.w_full);
+    }
+    for (int kb = 0; kb < kKB2; ++kb) prefetch_l2_2d(&wu_map, kb * kBK, s * kLog2);
+  }
+  const bf16_t* nw = static_cast<const bf16_t*>(p.norm_weight);
+  if (tid < kHC * kCols2) {
+    const int g = tid / kCols2, c = tid % kCols2;
+    sm.wn2[g][c] = 1.0f + __bfloat162float(nw[g * kH + s * kCols2 + c]);
+  }
+  const int prow = tid >> 3;
+  const int cg = tid & 7;
+  Vec8 w_vec[kKB1];
+  {
+    const auto wp = reinterpret_cast<const Vec8*>(nw + k0);
+#pragma unroll
+    for (int i = 0; i < kKB1; ++i) w_vec[i] = wp[cg + 8 * i];
+  }
+  __syncthreads();
+  const uint32_t taddr = sm.taddr;
+  device::PDLWaitPrimary<kUsePDL>();
+  if (tid == 0) trace(p, 1);
+
+  // Down MMAs of K box kb from ring slot kb % 3: [0, 256) then the rest, the per-accumulator K order of
+  // hc_boundary_ks (kb, k ascending). Columns 328..335 of the padded group are never read.
+  auto issue_box = [&](int kb) {
+    const uint64_t dx = smem_desc(smem_u32(sm.x + (kb % kXSlotsW) * kXBoxW));
+    constexpr uint32_t idesc_a = idesc_bf16(kRTW, 256);
+    constexpr uint32_t idesc_b = idesc_bf16(kRTW, kNextGate ? kNbW : kL - 256);
+    const uint64_t dw = smem_desc(smem_u32(sm.w + kb * kWBox1));
+#pragma unroll
+    for (int k = 0; k < kBK / 16; ++k) tc_mma(taddr, dx + 2 * k, dw + 2 * k, idesc_a, (kb | k) != 0);
+    if (kb == kKB1 - 1) tc_commit(&sm.d1_full);
+    const uint64_t dw2 = smem_desc(smem_u32(sm.w + kb * kWBox1 + 256 * 128));
+#pragma unroll
+    for (int k = 0; k < kBK / 16; ++k) tc_mma(taddr + 256, dx + 2 * k, dw2 + 2 * k, idesc_b, (kb | k) != 0);
+    if (kb == kKB1 - 1) tc_commit(&sm.d1b_full);
+    if (kb == 0) tc_commit(&sm.x_free);
+  };
+
+  // ---- phase 1: combine, sums of squares, down operand (rows prow and prow + 64 of the tile)
+  {
+    constexpr int64_t kHcCount = kHC;
+    int m[2];
+    bool valid[2];
+    Vec8 r_vec[2][kKB1], y_vec[2][kKB1];
+    float a[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      m[h] = row0 + prow + 64 * h;
+      valid[h] = prow + 64 * h < TRb && m[h] < R;
+      a[h] = 0.0f;
+      if (valid[h]) {
+        const auto rp = reinterpret_cast<const Vec8*>(static_cast<const bf16_t*>(p.residual) +
+                                                      static_cast<int64_t>(m[h]) * kW + k0);
+        const auto yp = reinterpret_cast<const Vec8*>(static_cast<const bf16_t*>(p.block_output) +
+                                                      static_cast<int64_t>(m[h]) * kH + kh0);
+#pragma unroll
+        for (int i = 0; i < kKB1; ++i) {
+          r_vec[h][i] = rp[cg + 8 * i];
+          y_vec[h][i] = yp[cg + 8 * i];
+        }
+      }
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      if (valid[h]) {
+        const float total = p.partials[static_cast<int64_t>(m[h]) * kHcCount + branch];
+        a[h] = 2.0f / (1.0f + math::exp(-total / kHcCount));
+      }
+    }
+    if constexpr (kFast) {
+      if (tid == 0) {
+        int e;
+        asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(e) : "l"(p.ctr + kCtrEpoch) : "memory");
+        sm.bank = e;
+      }
+    }
+    float ss[2] = {0.0f, 0.0f};
+    int issued = 0;
+    bool w_ok = false;
+#pragma unroll
+    for (int i = 0; i < kKB1; ++i) {
+      // Box 3 reuses slot 0 once box 0's MMAs are done.
+      if (i == kXSlotsW) device::ptx::mbar_wait_parity(&sm.x_free, 0);
+      uint8_t* xs = sm.x + (i % kXSlotsW) * kXBoxW;
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int lr = prow + 64 * h;
+        Vec8 xw_vec;
+        if (valid[h]) {
+          Vec8 out_vec;
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const auto [rx, ry] = cast<fp32x2_t>(r_vec[h][i][e]);
+            const auto [yx, yy] = cast<fp32x2_t>(y_vec[h][i][e]);
+            out_vec[e] = cast<Float2>(fp32x2_t{rx + a[h] * yx, ry + a[h] * yy});
+          }
+          reinterpret_cast<Vec8*>(static_cast<bf16_t*>(p.output) + static_cast<int64_t>(m[h]) * kW + k0)[cg + 8 * i] =
+              out_vec;
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const auto [x0, x1] = cast<fp32x2_t>(out_vec[e]);
+            const auto [w0, w1] = cast<fp32x2_t>(w_vec[i][e]);
+            ss[h] = __fmaf_rn(x0, x0, ss[h]);
+            ss[h] = __fmaf_rn(x1, x1, ss[h]);
+            xw_vec[e] = cast<Float2>(fp32x2_t{__fmul_rn(x0, 1.0f + w0), __fmul_rn(x1, 1.0f + w1)});
+          }
+        } else {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) xw_vec[e] = cast<Float2>(fp32x2_t{0.0f, 0.0f});
+        }
+        *reinterpret_cast<Vec8*>(xs + lr * 128 + ((cg ^ (lr & 7)) << 4)) = xw_vec;
+      }
+      fence_proxy_async_shared();
+      __syncwarp();
+      if (lane == 0) mbar_arrive1(&sm.x_full[i]);
+      if (warp == 0) {
+        if (lane == 0) {
+          if (!w_ok) w_ok = mbar_test(&sm.w_full, 0);
+          while (w_ok && issued <= i && mbar_test(&sm.x_full[issued], 0)) {
+            if (issued == 0) trace(p, 3);
+            tc_fence_after();
+            issue_box(issued);
+            ++issued;
+          }
+          if (i == kXSlotsW - 1 && issued == 0) {
+            // Box 3 waits on box 0's MMAs: issue it now.
+            device::ptx::mbar_wait_parity(&sm.w_full, 0);
+            device::ptx::mbar_wait_parity(&sm.x_full[0], 0);
+            trace(p, 3);
+            tc_fence_after();
+            issue_box(0);
+            issued = 1;
+          }
+        }
+        __syncwarp();
+      }
+    }
+    if (warp == 0) {
+      if (lane == 0) {
+        device::ptx::mbar_wait_parity(&sm.w_full, 0);
+        while (issued < kKB1) {
+          device::ptx::mbar_wait_parity(&sm.x_full[issued], 0);
+          tc_fence_after();
+          issue_box(issued);
+          ++issued;
+        }
+      }
+      __syncwarp();
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+      for (int off = 1; off < 8; off <<= 1) ss[h] += __shfl_xor_sync(0xffffffffu, ss[h], off);
+      if (cg == 0) p.ws_ss[(static_cast<int64_t>(rt) * kS + s) * kRTW + prow + 64 * h] = ss[h];
+    }
+  }
+  __syncthreads();
+  if (tid == 0) trace(p, 2);
+  const int epoch = kFast ? sm.bank : 0;
+  int* const cb = p.ctr + (kFast ? (epoch & 1) * kCtrBank : 0);
+  if constexpr (kFast) {
+    if (warp == 3 && lane == 0) {
+      const int old = atom_add_acq_rel(cb + kCtrArrive, 1);
+      if (old == G - 1) asm volatile("st.relaxed.gpu.global.b32 [%0], %1;" ::"l"(p.ctr + kCtrEpoch), "r"(epoch + 1) : "memory");
+      if (cta == 0) {
+        int* ob = p.ctr + ((epoch & 1) ^ 1) * kCtrBank;
+#pragma unroll
+        for (int i = 0; i < kMaxRT; ++i) {
+          ob[kCtrP + i] = 0;
+          ob[kCtrT + i] = 0;
+        }
+        ob[kCtrArrive] = 0;
+      }
+    }
+  }
+  if (warp == 1) {
+    if (lane == 0) {
+      // The W_down slice is consumed: the W_up tile goes in its place.
+      device::ptx::mbar_wait_parity(&sm.d1b_full, 0);
+      device::ptx::mbar_arrive_expect_tx(&sm.wu_full, kWuBytes);
+      for (int kb = 0; kb < kKB2; ++kb) tma_2d(smem_u32(sm.w + kb * kWBox2), &wu_map, kb * kBK, s * kLog2, &sm.wu_full);
+    }
+    __syncwarp();
+  }
+
+  // ---- drain 1: lane = row (M = 128); partials [row][8 outputs] per (source, output block), 16-byte stores
+  {
+    const int band = warp & 3;
+    const int quarter = warp >> 2;
+    const int row = band * 32 + lane;
+    device::ptx::mbar_wait_parity(quarter == 3 ? &sm.d1b_full : &sm.d1_full, 0);
+    if (tid == 128) trace(p, 4);
+    tc_fence_after();
+    const uint32_t tl = taddr + ((band * 32) << 16);
+    uint32_t v[80];
+    tc_ld_x32(tl + quarter * 80, v);
+    tc_ld_x32(tl + quarter * 80 + 32, v + 32);
+    tc_ld_x16(tl + quarter * 80 + 64, v + 64);
+    uint32_t qv[8];
+    if (kNextGate && quarter == 3) tc_ld_x8(tl + kL, qv);
+    tc_wait_ld();
+    if (tid == 128) trace(p, 5);
+    if (row < TRb && row0 + row < R) {
+      float* dst = p.ws_p + ((static_cast<int64_t>(rt) * kS + s) * kS + quarter * 10) * kPBlockW + row * kOB;
+#pragma unroll
+      for (int b = 0; b < 10; ++b) {
+        st_f4(dst + b * kPBlockW, v[8 * b], v[8 * b + 1], v[8 * b + 2], v[8 * b + 3]);
+        st_f4(dst + b * kPBlockW + 4, v[8 * b + 4], v[8 * b + 5], v[8 * b + 6], v[8 * b + 7]);
+      }
+      if (kNextGate && quarter == 3) {
+        *reinterpret_cast<float4*>(p.ws_q + ((static_cast<int64_t>(rt) * kS + s) * kRTW + row) * kHC) =
+            make_float4(__uint_as_float(qv[0]), __uint_as_float(qv[1]), __uint_as_float(qv[2]),
+                        __uint_as_float(qv[3]));
+      }
+    }
+    tc_fence_before();
+  }
+  __syncthreads();
+  if (tid == 0) {
+    trace(p, 6);
+    signal_add(cb + kCtrP + rt, 1);
+    trace(p, 13);
+  }
+
+  // ---- phase 2: thread (row, q) reduces outputs 2q, 2q + 1 of this CTA's block and branch q's inverse RMS
+  if (tid == 0) wait_ctr(cb + kCtrP + rt, kS);
+  __syncthreads();
+  (void)ld_acquire(cb + kCtrP + rt);
+  if (tid == 0) trace(p, 7);
+  {
+    const int row = tid >> 2;
+    const int q = tid & 3;
+    const bool live = row < TRb && row0 + row < R;
+    float2 pv[kS];
+    if (live) {
+      const float* src = p.ws_p + ((static_cast<int64_t>(rt) * kS) * kS + s) * kPBlockW + row * kOB + 2 * q;
+      constexpr int64_t kSrcStride = static_cast<int64_t>(kS) * kPBlockW;
+#pragma unroll
+      for (int j = 0; j < kS; ++j) pv[j] = __ldcg(reinterpret_cast<const float2*>(src + j * kSrcStride));
+      float sv[kSPG];
+      const float* ssrc = p.ws_ss + (static_cast<int64_t>(rt) * kS + q * kSPG) * kRTW + row;
+#pragma unroll
+      for (int j = 0; j < kSPG; ++j) sv[j] = __ldcg(ssrc + j * kRTW);
+      float tot_ss = sv[0];
+#pragma unroll
+      for (int j = 1; j < kSPG; ++j) tot_ss += sv[j];
+      constexpr int64_t kHiddenSize = kH;
+      sm.rs[row][q] = math::rsqrt(tot_ss / kHiddenSize + p.eps);
+    }
+    __syncthreads();
+    if (live) {
+#pragma unroll
+      for (int o = 0; o < 2; ++o) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int g = 0; g < kHC; ++g) {
+          float gs = o ? pv[g * kSPG].y : pv[g * kSPG].x;
+#pragma unroll
+          for (int j = 1; j < kSPG; ++j) gs = __fadd_rn(gs, o ? pv[g * kSPG + j].y : pv[g * kSPG + j].x);
+          tot = __fmaf_rn(sm.rs[row][g], gs, tot);
+        }
+        const float v = __fmul_rn(tot, 0.25f);
+        const float sig = __frcp_rn(__fadd_rn(expf(-v), 1.0f));
+        sm.tb[row][2 * q + o] = __float2bfloat16_rn(__fmul_rn(v, sig));
+      }
+    }
+  }
+  __syncthreads();
+  if (tid < TRb && row0 + tid < R) {
+    *reinterpret_cast<uint4*>(static_cast<bf16_t*>(p.ws_t) + static_cast<int64_t>(row0 + tid) * kL + s * kOB) =
+        *reinterpret_cast<const uint4*>(&sm.tb[tid][0]);
+  }
+  fence_proxy_async_global();
+  __syncthreads();
+  if (tid == 0) {
+    trace(p, 8);
+    signal_add(cb + kCtrT + rt, 1);
+    trace(p, 15);
+  }
+  if constexpr (kNextGate) {
+    const int pi = s * kQPerCtaW + tid;
+    if (tid < kQPerCtaW && pi < TRb * kHC) {
+      const int row = pi >> 2;
+      const int g2 = pi & 3;
+      const int m = row0 + row;
+      if (m < R) {
+        const float* src = p.ws_q + (static_cast<int64_t>(rt) * kS) * kRTW * kHC + row * kHC + g2;
+        float qv[kS];
+#pragma unroll
+        for (int j = 0; j < kS; ++j) qv[j] = __ldcg(src + static_cast<int64_t>(j) * kRTW * kHC);
+        float tot = 0.0f;
+#pragma unroll
+        for (int g = 0; g < kHC; ++g) {
+          float gs = qv[g * kSPG];
+#pragma unroll
+          for (int j = 1; j < kSPG; ++j) gs = __fadd_rn(gs, qv[g * kSPG + j]);
+          tot = __fmaf_rn(sm.rs[row][g], gs, tot);
+        }
+        p.next_partials[static_cast<int64_t>(m) * kHC + g2] = tot;
+      }
+    }
+  }
+  if (p.flags & kFlagDiscard) {
+    // This CTA's consumed partial blocks: 40 sources x 32 lines.
+    for (int i = tid; i < kS * (kPBlockW / 32); i += kThreads) {
+      const int j = i / (kPBlockW / 32);
+      const int l = i % (kPBlockW / 32);
+      discard_l2(p.ws_p + ((static_cast<int64_t>(rt) * kS + j) * kS + s) * kPBlockW + l * 32);
+    }
+  }
+  if (tid == 64) trace(p, 14);
+  device::PDLTriggerSecondary<kUsePDL>();
+
+  // ---- phase 3: mix up (M = 128, two N = 128 halves interleaved per K box) and gated mean
+  const int nsl = t_slots_w(TRb);
+  auto t_slot = [&](int kb) { return sm.w + kWuBytes + (kb % nsl) * (TRb * 128); };
+  if (warp == 2 && lane == 0) {
+    wait_ctr(cb + kCtrT + rt, kS);
+    trace(p, 9);
+    fence_proxy_async_global();
+    for (int kb = 0; kb < kKB2; ++kb) {
+      if (kb >= nsl) device::ptx::mbar_wait_parity(&sm.t_free[kb - nsl], 0);
+      device::ptx::mbar_arrive_expect_tx(&sm.t_full[kb], TRb * 128);
+      tma_2d(smem_u32(t_slot(kb)), &t_map, kb * kBK, row0, &sm.t_full[kb]);
+    }
+  } else if (warp == 0 && lane == 0) {
+    device::ptx::mbar_wait_parity(&sm.wu_full, 0);
+    constexpr uint32_t idesc = idesc_bf16(kRTW, kLog2 / 2);
+    for (int kb = 0; kb < kKB2; ++kb) {
+      device::ptx::mbar_wait_parity(&sm.t_full[kb], 0);
+      if (kb == 0) trace(p, 10);
+      tc_fence_after();
+      const uint64_t dt = smem_desc(smem_u32(t_slot(kb)));
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const uint64_t dw = smem_desc(smem_u32(sm.w + kb * kWBox2 + half * (kLog2 / 2) * 128));
+#pragma unroll
+        for (int k = 0; k < kBK / 16; ++k) {
+          tc_mma(taddr + half * (kLog2 / 2), dt + 2 * k, dw + 2 * k, idesc, (kb | k) != 0);
+        }
+      }
+      if (kb + nsl < kKB2) tc_commit(&sm.t_free[kb]);
+    }
+    tc_commit(&sm.d2_full);
+  }
+  __syncwarp();
+  {
+    const int band = warp & 3;
+    const int quarter = warp >> 2;
+    const int row = band * 32 + lane;
+    const int m = row0 + row;
+    const bool live = row < TRb && m < R;
+    const int jc0 = s * kCols2 + quarter * 16;
+    const bf16_t* comb = static_cast<const bf16_t*>(p.output);
+    uint4 xn[kHC][2];
+    if (live) {
+#pragma unroll
+      for (int g = 0; g < kHC; ++g) {
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+          xn[g][u] = __ldcg(reinterpret_cast<const uint4*>(comb + static_cast<int64_t>(m) * kW + g * kH + jc0 + 8 * u));
+        }
+      }
+#pragma unroll
+      for (int g = 0; g < kHC; ++g) {
+        const float nf = sm.rs[row][g];
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+          bf16_t* xb = reinterpret_cast<bf16_t*>(&xn[g][u]);
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const float ix = __bfloat162float(xb[e]);
+            xb[e] = __float2bfloat16_rn(ix * nf * sm.wn2[g][quarter * 16 + 8 * u + e]);
+          }
+          if constexpr (kWriteNormed) {
+            *reinterpret_cast<uint4*>(static_cast<bf16_t*>(p.normed_output) + static_cast<int64_t>(m) * kW + g * kH +
+                                      jc0 + 8 * u) = xn[g][u];
+          }
+        }
+      }
+    }
+    const bool use_tanh = (p.flags & kFlagTanh) != 0;
+    if (tid == 128) trace(p, 19);
+    device::ptx::mbar_wait_parity(&sm.d2_full, 0);
+    tc_fence_after();
+    if (tid == 128) trace(p, 11);
+    bf16_t* out = static_cast<bf16_t*>(p.mixed) + static_cast<int64_t>(m) * kH + jc0;
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      uint32_t v[32];
+      tc_ld_x32(taddr + ((band * 32) << 16) + quarter * 64 + 32 * u, v);
+      tc_wait_ld();
+      if (live) {
+        uint4 o;
+        bf16_t* ob = reinterpret_cast<bf16_t*>(&o);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          float sg[kHC], x[kHC];
+#pragma unroll
+          for (int g = 0; g < kHC; ++g) {
+            const float logit = round_bf16(__uint_as_float(v[4 * e + g]));
+            if constexpr (kTanhT) {
+              sg[g] = sigmoid_tanh(logit);
+            } else {
+              sg[g] = use_tanh ? sigmoid_tanh(logit) : sigmoid_triton(logit);
+            }
+            x[g] = __bfloat162float(reinterpret_cast<const bf16_t*>(&xn[g][u])[e]);
+          }
+          float total = __fadd_rn(__fmul_rn(sg[0], x[0]), __fmul_rn(sg[1], x[1]));
+          total = __fmaf_rn(sg[2], x[2], total);
+          total = __fmaf_rn(sg[3], x[3], total);
+          ob[e] = __float2bfloat16_rn(__fmul_rn(total, 0.25f));
+        }
+        *reinterpret_cast<uint4*>(out + 8 * u) = o;
+      }
+    }
+    if (tid == 128) trace(p, 17);
+    tc_fence_before();
+  }
+
+  __syncthreads();
+  if (tid == 0) trace(p, 12);
+  if (warp == 0) {
+    tc_fence_after();
+    tc_dealloc(taddr, kTmemCols);
+  }
+  if constexpr (kFast) {
+    if (tid == 0) trace(p, 20);
+  } else if (tid == 0) {
+    __threadfence();
+    const int done = atomicAdd(&p.ctr[kCtrExit], 1);
+    if (done == G - 1) {
+      __threadfence();
+      const int n_rt = (R + TRb - 1) / TRb;
+      for (int i = 0; i < n_rt; ++i) {
+        p.ctr[kCtrP + i] = 0;
+        p.ctr[kCtrT + i] = 0;
+      }
+      p.ctr[kCtrExit] = 0;
+      __threadfence();
+    }
+    trace(p, 20);
+  }
+}
+
 }  // namespace hck37
 
 template <bool kUsePDL, bool kNextGate, bool kWriteNormed, int kVar>
 struct HcBoundaryK37Kernel {
   static constexpr auto kernel = hck37::hc_boundary_k37_kernel<kUsePDL, kNextGate, kWriteNormed, kVar>;
+  static constexpr auto kernel_w = hck37::hc_boundary_k37w_kernel<kUsePDL, kNextGate, kWriteNormed, kVar>;
   static constexpr int kSmem = sizeof(hck37::Smem) + 1024;
+  static constexpr int kSmemW = sizeof(hck37::SmemW) + 1024;
   static_assert(kSmem <= hck37::kSmemCap, "shared memory");
+  static_assert(kSmemW <= hck37::kSmemCap, "shared memory (wide)");
 
+  template <bool kWide>
   static int resident_ctas() {
     static int cached = 0;
     if (cached == 0) {
-      host::RuntimeCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess,
+      const auto k = [] {
+        if constexpr (kWide) {
+          return kernel_w;
+        } else {
+          return kernel;
+        }
+      }();
+      constexpr int smem = kWide ? kSmemW : kSmem;
+      host::RuntimeCheck(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess,
                          "hc_boundary_k37: smem attribute");
       int per_sm = 0;
       host::RuntimeCheck(
-          cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, hck37::kThreads, kSmem) == cudaSuccess,
+          cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k, hck37::kThreads, smem) == cudaSuccess,
           "hc_boundary_k37: occupancy");
       int dev = 0, sms = 0;
       host::RuntimeCheck(cudaGetDevice(&dev) == cudaSuccess, "hc_boundary_k37: device");
@@ -2408,7 +2984,20 @@ struct HcBoundaryK37Kernel {
 
   static int64_t capacity(const tvm::ffi::TensorView probe) {
     (void)probe;
-    return static_cast<int64_t>(resident_ctas());
+    return static_cast<int64_t>(resident_ctas<false>());
+  }
+
+  // Rows per wide row tile: the rows split evenly over the resident tiles, rounded up to 8; 0 if they do not fit.
+  static int64_t wide_tile_rows(int64_t rows) {
+    const int64_t n_max = std::min<int64_t>(hck37::kMaxRTW, resident_ctas<true>() / hck37::kS);
+    if (n_max < 1) return 0;
+    const int64_t trb = ((rows + n_max - 1) / n_max + 7) / 8 * 8;
+    return trb <= hck37::kRTW ? trb : 0;
+  }
+
+  static int64_t capacity_wide(const tvm::ffi::TensorView probe, int64_t rows) {
+    (void)probe;
+    return wide_tile_rows(rows);
   }
 
   static void
@@ -2432,7 +3021,8 @@ struct HcBoundaryK37Kernel {
       const tvm::ffi::TensorView dbg,
       int64_t use_dbg,
       int64_t flags,
-      double eps) {
+      double eps,
+      int64_t wide_min_rows) {
     using namespace host;
     auto M = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
@@ -2451,31 +3041,36 @@ struct HcBoundaryK37Kernel {
     TensorMatcher({hck37::kL, hck37::kW}).with_dtype<bf16_t>().with_device(device).verify(w_down);
     auto LDU = SymbolicSize{"ldu"};
     TensorMatcher({hck37::kW, LDU}).with_dtype<bf16_t>().with_device(device).verify(w_up);
-    TensorMatcher({hck37::kMaxRT * hck37::kS * hck37::kS * hck37::kPBlock}).with_dtype<fp32_t>().with_device(device).verify(
+    // Sized for the wide tiles; the 64-row kernel uses their prefixes.
+    TensorMatcher({hck37::kMaxRTW * hck37::kS * hck37::kS * hck37::kPBlockW}).with_dtype<fp32_t>().with_device(device).verify(
         ws_p);
-    TensorMatcher({hck37::kMaxRT * hck37::kS * hck37::kRT}).with_dtype<fp32_t>().with_device(device).verify(ws_ss);
-    TensorMatcher({hck37::kMaxRT * hck37::kS * hck37::kRT * hck37::kHC}).with_dtype<fp32_t>().with_device(device).verify(
+    TensorMatcher({hck37::kMaxRTW * hck37::kS * hck37::kRTW}).with_dtype<fp32_t>().with_device(device).verify(ws_ss);
+    TensorMatcher({hck37::kMaxRTW * hck37::kS * hck37::kRTW * hck37::kHC}).with_dtype<fp32_t>().with_device(device).verify(
         ws_q);
-    TensorMatcher({hck37::kMaxRows, hck37::kL}).with_dtype<bf16_t>().with_device(device).verify(ws_t);
+    TensorMatcher({hck37::kMaxRowsW, hck37::kL}).with_dtype<bf16_t>().with_device(device).verify(ws_t);
     TensorMatcher({2 * hck37::kMaxRows, hck37::kL}).with_dtype<bf16_t>().with_device(device).verify(ws_tl);
     TensorMatcher({hck37::kCtrSize}).with_dtype<int32_t>().with_device(device).verify(ctr);
     const auto rows = static_cast<int64_t>(M.unwrap());
     const auto ldu = static_cast<int64_t>(LDU.unwrap());
-    RuntimeCheck(rows >= 1 && rows <= hck37::kMaxRows, "hc_boundary_k37 serves 1..320 rows");
+    RuntimeCheck(rows >= 1 && rows <= hck37::kMaxRowsW, "hc_boundary_k37 serves 1..640 rows");
     RuntimeCheck(ldu >= hck37::kL && ldu % 8 == 0, "w_up must hold >= 320 columns, 16-byte rows");
-    const int64_t n_rt = (rows + hck37::kRT - 1) / hck37::kRT;
+    const bool wide = rows > hck37::kMaxRows || rows >= wide_min_rows;
+    const int64_t trb = wide ? wide_tile_rows(rows) : hck37::kRT;
+    RuntimeCheck(trb > 0, "hc_boundary_k37: the rows do not fit the resident wide tiles");
+    const int64_t n_rt = (rows + trb - 1) / trb;
     const int64_t grid = n_rt * hck37::kS;
     if (use_dbg) {
       auto DN = SymbolicSize{"dbg_numel"};
       TensorMatcher({DN}).with_dtype<int64_t>().with_device(device).verify(dbg);
       RuntimeCheck(static_cast<int64_t>(DN.unwrap()) >= grid * hck37::kDbgSlots, "trace buffer too small");
     }
-    RuntimeCheck(grid <= resident_ctas(), "hc_boundary_k37: the grid would not be resident at once");
+    RuntimeCheck(grid <= (wide ? resident_ctas<true>() : resident_ctas<false>()),
+                 "hc_boundary_k37: the grid would not be resident at once");
     const auto dev = device.unwrap();
 
     const auto wd_map = hck37::make_map(w_down.data_ptr(), hck37::kW, hck37::kL, hck37::kW * 2, hck37::kBK, hck37::kL / 2);
     const auto wu_map = hck37::make_map(w_up.data_ptr(), ldu, hck37::kW, ldu * 2, hck37::kBK, hck37::kLog2);
-    const auto t_map = hck37::make_map(ws_t.data_ptr(), hck37::kL, rows, hck37::kL * 2, hck37::kBK, hck37::kRT);
+    const auto t_map = hck37::make_map(ws_t.data_ptr(), hck37::kL, rows, hck37::kL * 2, hck37::kBK, trb);
     const auto inj_map = hck37::make_map(kNextGate ? next_inject_weight.data_ptr() : w_down.data_ptr(), hck37::kW,
                                          hck37::kHC, hck37::kW * 2, hck37::kBK, hck37::kNQ);
     CUtensorMap ws_map{};
@@ -2509,9 +3104,15 @@ struct HcBoundaryK37Kernel {
         .rows = static_cast<int>(rows),
         .flags = static_cast<int>(flags),
         .eps = static_cast<float>(eps),
+        .tile_rows = static_cast<int>(trb),
     };
-    LaunchKernel(static_cast<uint32_t>(grid), hck37::kThreads, dev, kSmem)
-        .config({.use_pdl = kUsePDL})(kernel, wd_map, wu_map, t_map, inj_map, ws_map, params);
+    if (wide) {
+      LaunchKernel(static_cast<uint32_t>(grid), hck37::kThreads, dev, kSmemW)
+          .config({.use_pdl = kUsePDL})(kernel_w, wd_map, wu_map, t_map, inj_map, params);
+    } else {
+      LaunchKernel(static_cast<uint32_t>(grid), hck37::kThreads, dev, kSmem)
+          .config({.use_pdl = kUsePDL})(kernel, wd_map, wu_map, t_map, inj_map, ws_map, params);
+    }
   }
 };
 
@@ -2561,6 +3162,7 @@ def _jit_module() -> Module:
             for n in (True, False)
         ]
         wrappers.append(("capacity", f"HcBoundaryK37Kernel<{_b(pdl)}, true, true, {_K37}>::capacity"))
+        wrappers.append(("capacity_wide", f"HcBoundaryK37Kernel<{_b(pdl)}, true, true, {_K37}>::capacity_wide"))
     elif _V4:
         wrappers = [
             (_name(g, n), f"HcBoundaryKs4Kernel<{_b(pdl)}, {_b(g)}, {_b(n)}, {_V4}>::run")
@@ -2592,11 +3194,13 @@ def _workspace(device: torch.device):
     ws = _workspaces.get(key)
     if ws is None:
         dev = torch.device("cuda", key)
+        # K37: sized for the wide row tiles (up to 128 rows each); the 64-row kernel uses the prefixes.
+        tile = _WIDE_ROW_TILE if _K37 else _ROW_TILE
         ws = (
-            torch.empty(_MAX_ROW_TILES * _SLICES * _SLICES * _P_BLOCK, dtype=torch.float32, device=dev),
-            torch.empty(_MAX_ROW_TILES * _SLICES * _ROW_TILE, dtype=torch.float32, device=dev),
-            torch.empty(_MAX_ROW_TILES * _SLICES * _ROW_TILE * HC, dtype=torch.float32, device=dev),
-            torch.zeros((MAX_ROWS, LOWRANK), dtype=torch.bfloat16, device=dev),
+            torch.empty(_MAX_ROW_TILES * _SLICES * _SLICES * tile * (LOWRANK // _SLICES), dtype=torch.float32, device=dev),
+            torch.empty(_MAX_ROW_TILES * _SLICES * tile, dtype=torch.float32, device=dev),
+            torch.empty(_MAX_ROW_TILES * _SLICES * tile * HC, dtype=torch.float32, device=dev),
+            torch.zeros((WIDE_MAX_ROWS if _K37 else MAX_ROWS, LOWRANK), dtype=torch.bfloat16, device=dev),
             torch.zeros(64 if _K37 else _CTR_SIZE, dtype=torch.int32, device=dev),
         )
         if _K37:  # fine-grained sync t buffers (variant bit 128), sentinel 0xFFFF; the hc_boundary_k37 launcher always takes them
@@ -2611,7 +3215,14 @@ def warmup(device: Optional[torch.device] = None) -> None:
     _workspace(device if device is not None else torch.device("cuda", torch.cuda.current_device()))
 
 
-def grid_for(rows: int) -> int:
+def _wide(rows: int) -> bool:
+    return bool(_K37) and (rows > MAX_ROWS or rows >= _WIDE_MIN_ROWS)
+
+
+def grid_for(rows: int, device_index: Optional[int] = None) -> int:
+    if _wide(rows):
+        tile = wide_tile_rows(rows, torch.cuda.current_device() if device_index is None else device_index)
+        return -(-rows // tile) * _SLICES if tile else 0
     return -(-rows // _ROW_TILE) * _SLICES
 
 
@@ -2621,7 +3232,16 @@ def capacity(device_index: int) -> int:
     return int(_jit_module().capacity(probe))
 
 
+@cache_once
+def wide_tile_rows(rows: int, device_index: int) -> int:
+    """Rows per K37 wide row tile for this many rows (0: they do not fit the resident grid)."""
+    probe = torch.empty(1, device=f"cuda:{device_index}")
+    return int(_jit_module().capacity_wide(probe, rows))
+
+
 def supported(rows: int, device_index: int) -> bool:
+    if _wide(rows):
+        return MIN_ROWS <= rows <= WIDE_MAX_ROWS and wide_tile_rows(rows, device_index) > 0
     return MIN_ROWS <= rows <= MAX_ROWS and grid_for(rows) <= capacity(device_index)
 
 
@@ -2639,7 +3259,7 @@ def hc_boundary_ks(
     flags: Optional[int] = None,
     trace: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
-    """Return ``(combined, normalized, next_partials, mixed)`` for MIN_ROWS..MAX_ROWS rows.
+    """Return ``(combined, normalized, next_partials, mixed)`` for MIN_ROWS..MAX_ROWS rows (K37: ..WIDE_MAX_ROWS).
 
     ``partials`` are this read's [rows, 4] fp32 gate dot totals (the extend boundary's); ``next_partials`` is
     None without ``next_inject_weight`` and ``normalized`` None without ``write_normed``. ``w_up_permuted`` is
@@ -2650,7 +3270,9 @@ def hc_boundary_ks(
     device = residual.device
     dev_index = device.index if device.index is not None else torch.cuda.current_device()
     if not supported(rows, dev_index):
-        raise ValueError(f"hc_boundary_ks serves {MIN_ROWS}..{MAX_ROWS} rows within the resident grid, got {rows}")
+        raise ValueError(
+            f"hc_boundary_ks serves {MIN_ROWS}..{WIDE_MAX_ROWS if _K37 else MAX_ROWS} rows within the resident grid, got {rows}"
+        )
     next_gate = next_inject_weight is not None
     ws_p, ws_ss, ws_q, ws_t, ctr = _workspace(device)[:5]
     ws_tl = (_workspace(device)[5],) if _K37 else ()
@@ -2662,8 +3284,9 @@ def hc_boundary_ks(
         _logged = True
         logger.info(
             "HC boundary KS on (K37 variant %d, KS_V4 %d): rows %d..%d in one launch (K-sliced combine + tcgen05 down, fixed-order L2 "
-            "reduction, tcgen05 up/gate); first rows=%d grid=%d next_gate=%s normed=%s",
-            _K37, _V4, MIN_ROWS, MAX_ROWS, rows, grid_for(rows), next_gate, write_normed,
+            "reduction, tcgen05 up/gate; K37 wide row tiles from %d rows); first rows=%d grid=%d next_gate=%s normed=%s",
+            _K37, _V4, MIN_ROWS, WIDE_MAX_ROWS if _K37 else MAX_ROWS, min(_WIDE_MIN_ROWS, MAX_ROWS + 1) if _K37 else 0,
+            rows, grid_for(rows, dev_index), next_gate, write_normed,
         )
     if (_K37 or _V4) & 8 and not ((FLAGS_DEFAULT if flags is None else int(flags)) & FLAG_TANH):
         raise ValueError("SGLANG_HC_BOUNDARY_KS_V4 bit 8 compiles in the tanh gate sigmoid; flags must set FLAG_TANH")
@@ -2689,5 +3312,6 @@ def hc_boundary_ks(
         int(trace is not None),
         FLAGS_DEFAULT if flags is None else int(flags) & (FLAG_DISCARD | FLAG_TANH),
         float(eps),
+        *((_WIDE_MIN_ROWS,) if _K37 else ()),
     )
     return out, normed, next_partials, mixed
