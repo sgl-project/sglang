@@ -1,9 +1,8 @@
-"""KV pools carrying the QSA sparse-attention indexer caches.
+"""KV pool carrying the QSA sparse-attention indexer caches.
 
 ``QSATokenToKVPool`` (compressed, Qwen4-Exp) adds the per-request pending
 index-key/RoPE ring and the paged compressed-K cache on top of the hybrid
-full/linear KV pool. ``QwenDSATokenToKVPool`` (tokenwise,
-Qwen3Next-DSA) adds only the flat per-token index-K cache.
+full/linear KV pool.
 """
 
 from __future__ import annotations
@@ -15,7 +14,14 @@ from typing import List, Optional
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.mem_cache.device_pool_info import (
+    DevicePoolInfo,
+    IndexKeyBufferInfo,
+    IndexKeyLayout,
+)
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
+from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +51,29 @@ def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
     )
 
 
+def qsa_pending_ring_size(compress_ratio: int, max_rows_per_request: int = 1) -> int:
+    span = int(compress_ratio) + max(int(max_rows_per_request), 1) - 1
+    return 1 << (span - 1).bit_length()
+
+
 class QSATokenToKVPool(HybridLinearKVPool):
     """Hybrid KV pool with the minimal BF16 state required by simple QSA."""
+
+    def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
+        # Full KV is supplied by full_kv_pool; pending request rings stay resident.
+        return (
+            DevicePoolInfo(
+                pool_name=PoolName.INDEXER,
+                indices_from_pool=PoolName.KV,
+                layer_ids=tuple(self.full_attention_layer_id_mapping),
+                buffer_info=IndexKeyBufferInfo(
+                    page_size=self.page_size,
+                    compress_ratio=self.qsa_compress_ratio,
+                    key_layout=IndexKeyLayout.KEY_ROWS,
+                    buffers=tuple(self.qsa_compressed_k_buffer_pool),
+                ),
+            ),
+        )
 
     # Full-KV pages are a multiple of the compress ratio, so no group straddles pages;
     # ``compressed_slot = full_slot // ratio`` needs no ownership bookkeeping;
@@ -95,6 +122,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         quant_method=None,
         post_capture_active: bool = False,
         qsa_indexer_dtype: torch.dtype = torch.bfloat16,
+        qsa_max_rows_per_request: int = 1,
     ):
         if page_size <= 1 or page_size % qsa_compress_ratio != 0:
             raise ValueError(
@@ -156,21 +184,32 @@ class QSATokenToKVPool(HybridLinearKVPool):
             self.qsa_compressed_dtype,
             self.index_state_dtype,
         )
-        state_size = size + page_size
+        # KV sharding stripes the full K/V, but every rank compresses the whole
+        # chunk, so compressed keys stay replicated over the widened slot space.
+        shard_size = (
+            self.full_kv_pool.shard_size
+            if isinstance(self.full_kv_pool, PageInterleaveKVPoolMixin)
+            else 1
+        )
+        state_size = (size + page_size) * shard_size
         # Compressed slots mirror the full-KV slot space 1:ratio; the "page"
         # seen by the scoring kernels is one full-KV page's worth of groups.
         self.qsa_compressed_page_size = page_size // self.qsa_compress_ratio
         self.qsa_compressed_capacity = -(state_size // -self.qsa_compress_ratio)
         # Pre-compression index-K state is a per-request ring, not a per-token cache:
-        # only the pending group's ``ratio`` members must survive a forward,
-        # addressed as ``req_pool_idx * ratio + position % ratio``.
-        # Request slot 0 is never allocated, so rows [0, ratio) are the inert dump.
+        # only the members of groups still to be compressed must survive a
+        # forward, addressed as ``req_pool_idx * ring + position % ring``
+        # (qsa_pending_ring_size). Request slot 0 is never allocated, so rows
+        # [0, ring) are the inert dump.
         if num_request_slots <= 0:
             raise ValueError(
                 f"QSA pending ring needs request slots, got {num_request_slots}"
             )
         self.qsa_num_request_slots = int(num_request_slots)
-        ring_slots = self.qsa_num_request_slots * self.qsa_compress_ratio
+        self.qsa_ring_size = qsa_pending_ring_size(
+            self.qsa_compress_ratio, qsa_max_rows_per_request
+        )
+        ring_slots = self.qsa_num_request_slots * self.qsa_ring_size
         # These buffers participate in Mooncake PD transfer just like the base
         # KV and Mamba pools.  Keep their allocation in the same memory-saver
         # and Mooncake custom-pool regions; otherwise MNNVL cannot resolve the
@@ -283,7 +322,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         tensors = [*self.qsa_key_state_buffer_pool, self.qsa_rope_position_buffer]
         return self._get_paged_state_buf_infos(
             tensors,
-            self.qsa_compress_ratio,
+            self.qsa_ring_size,
         )
 
     def get_qsa_pending_state_layer_ids(self):

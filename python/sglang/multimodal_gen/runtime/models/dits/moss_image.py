@@ -32,7 +32,8 @@
 
 # Adapted from OpenMOSS-Team/MOSS-Image-Base, revision 355120bd6b44ff67b8df18f57e40b928fc886cd3.
 
-import msgspec
+from dataclasses import dataclass
+
 import torch
 from torch import nn
 
@@ -96,13 +97,15 @@ def validate_skip_layers(skip_layers, num_layers):
     return skip_layers
 
 
-class _ConditioningGroup(msgspec.Struct, frozen=True):
+@dataclass(frozen=True, slots=True)
+class _ConditioningGroup:
     indices: torch.Tensor | None
     text: torch.Tensor
     rope: tuple[torch.Tensor, torch.Tensor]
 
 
-class MOSSImageConditioning(msgspec.Struct, frozen=True):
+@dataclass(frozen=True, slots=True)
+class MOSSImageConditioning:
     """Refined text and RoPE owned by one request and one CFG branch."""
 
     spatial_shape: tuple[int, int]
@@ -111,6 +114,14 @@ class MOSSImageConditioning(msgspec.Struct, frozen=True):
     @property
     def batch_size(self):
         return sum(group.text.shape[0] for group in self.groups)
+
+    @property
+    def is_single_sample(self):
+        return (
+            len(self.groups) == 1
+            and self.groups[0].indices is None
+            and self.groups[0].text.shape[0] == 1
+        )
 
 
 class _RMSNorm(nn.Module):
@@ -278,6 +289,7 @@ class _Block(nn.Module):
             if model_parallel_is_initialized() and get_sp_world_size() > 1
             else LocalAttention
         )
+        # No pinned default: sm_10x then gets the platform's dynamic cuDNN SDPA.
         self.attention = attention_cls(
             num_heads=heads,
             head_size=dim // heads,
@@ -285,7 +297,6 @@ class _Block(nn.Module):
                 AttentionBackendEnum.FA,
                 AttentionBackendEnum.TORCH_SDPA,
             },
-            default_attention_backend=AttentionBackendEnum.FA,
             compute_dtype=torch.bfloat16,
         )
         self.norm1, self.norm2 = _RMSNorm(dim), _RMSNorm(dim)
@@ -299,8 +310,8 @@ class _Block(nn.Module):
         self.proj["ffn_up_gate"] = nn.Linear(dim, 2 * ffn_dim, bias=False)
         self.proj["ffn_down"] = nn.Linear(ffn_dim, dim, bias=False)
 
-    def forward(self, x, rope, modulation, attn_mask_meta=None, fuse_qkv=False):
-        shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
+    def _attention_block(self, x, rope, params, attn_mask_meta=None, fuse_qkv=False):
+        shift_a, scale_a, gate_a = params
         y = _norm_modulate(self.norm1, x, scale_a, shift_a)
         dtype = self.proj["qkv"].weight.dtype
         y = y.to(dtype)
@@ -313,7 +324,7 @@ class _Block(nn.Module):
             )
         q = _norm_rope(self.q_norm, q, rope, self.heads)
         k = _norm_rope(self.k_norm, k, rope, self.heads)
-        x = residual_gate_add(
+        return residual_gate_add(
             x,
             self.proj["o"](
                 _attention(
@@ -328,11 +339,29 @@ class _Block(nn.Module):
             ),
             gate_a[:, None],
         )
+
+    def _ffn(self, y):
+        hidden, gate = self.proj["ffn_up_gate"](y).chunk(2, -1)
+        return self.proj["ffn_down"](_situ(hidden, gate))
+
+    def forward(
+        self, x, rope, modulation, attn_mask_meta=None, fuse_qkv=False, *, uncond=None
+    ):
+        shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
+        attn_params = shift_a, scale_a, gate_a
+        x = self._attention_block(x, rope, attn_params, attn_mask_meta, fuse_qkv)
+        if uncond is not None:
+            # Attention needs each branch's own RoPE and token count. The FFN
+            # acts on independent rows with the same timestep modulation.
+            neg, neg_rope = uncond
+            neg = self._attention_block(neg, neg_rope, attn_params)
+            sizes = (x.shape[1], neg.shape[1])
+            x = torch.cat((x, neg), dim=1)
+
         y = _norm_modulate(self.norm2, x, scale_f, shift_f)
-        hidden, gate = self.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
-        return residual_gate_add(
-            x, self.proj["ffn_down"](_situ(hidden, gate)), gate_f[:, None]
-        )
+        dtype = self.proj["qkv"].weight.dtype
+        x = residual_gate_add(x, self._ffn(y.to(dtype)), gate_f[:, None])
+        return x.split(sizes, dim=1) if uncond is not None else x
 
 
 class _RoPE(nn.Module):
@@ -539,6 +568,9 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
         prepared_conditioning: MOSSImageConditioning | None = None,
         skip_layers=(),
         fuse_qkv=False,
+        *,
+        uncond_conditioning: MOSSImageConditioning | None = None,
+        uncond_skip_layers=(),
     ):
         skip_layers = validate_skip_layers(skip_layers, self.config.num_layers)
         if (
@@ -555,6 +587,21 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
         ):
             raise ValueError(
                 "Prepared conditioning must match the latent batch and size."
+            )
+        if uncond_conditioning is not None:
+            if (
+                batch != 1
+                or prepared_conditioning is None
+                or uncond_conditioning.spatial_shape != (height, width)
+                or not prepared_conditioning.is_single_sample
+                or not uncond_conditioning.is_single_sample
+                or self._sequence_parallel
+                or skip_layers
+                or fuse_qkv
+            ):
+                raise ValueError("Paired CFG requires two single-sample conditionings.")
+            uncond_skip_layers = validate_skip_layers(
+                uncond_skip_layers, self.config.num_layers
             )
         times = torch.as_tensor(
             timestep, device=hidden_states.device, dtype=torch.float32
@@ -612,6 +659,12 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
             )
             x = torch.cat((group_video, group.text), 1)
             rope = group.rope
+            neg = None
+            if uncond_conditioning is not None:
+                # Both branches start with the same latent and timestep. Keep
+                # the original B=1 shapes for modulation, embeddings and heads.
+                other = uncond_conditioning.groups[0]
+                neg = torch.cat((group_video, other.text), 1)
             layer_kwargs = {"fuse_qkv": fuse_qkv}
             if self._sequence_parallel:
                 x, shard = shard_seq(x)
@@ -620,24 +673,33 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
                     shard, x.shape[0], x.device
                 )
             for layer_index, layer in enumerate(self.layers):
-                if layer_index not in skip_layers:
+                if layer_index in skip_layers:
+                    continue
+                if neg is not None and layer_index not in uncond_skip_layers:
+                    x, neg = layer(x, rope, group_mod, uncond=(neg, other.rope))
+                else:
                     x = layer(x, rope, group_mod, **layer_kwargs)
             if self._sequence_parallel:
                 x = gather_seq(x, shard.orig_len)
-            x = self.final_norm_video(
-                x[:, : height * width].to(self.final_norm_video.weight.dtype)
-            )
-            x = x * (1 + group_head[:, 1, None]) + group_head[:, 0, None]
-            x = self.final_linear_video(x.to(self.final_linear_video.weight.dtype))
-            sample = (
-                x.transpose(1, 2)
-                .reshape(x.shape[0], -1, height, width)
-                .to(dtype=torch.float32, memory_format=torch.contiguous_format)
-            )
+            sample = self._video_head(x, group_head, height, width)
+            if neg is not None:
+                return sample, self._video_head(neg, group_head, height, width)
             if indices is None:
                 return sample
             outputs.index_copy_(0, indices, sample)
         return outputs
+
+    def _video_head(self, x, group_head, height, width):
+        x = self.final_norm_video(
+            x[:, : height * width].to(self.final_norm_video.weight.dtype)
+        )
+        x = x * (1 + group_head[:, 1, None]) + group_head[:, 0, None]
+        x = self.final_linear_video(x.to(self.final_linear_video.weight.dtype))
+        return (
+            x.transpose(1, 2)
+            .reshape(x.shape[0], -1, height, width)
+            .to(dtype=torch.float32, memory_format=torch.contiguous_format)
+        )
 
     def post_load_weights(self):
         self.rope.reset_bands()

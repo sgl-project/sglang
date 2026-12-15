@@ -17,8 +17,8 @@ from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_amd_ci(est_time=10, suite="nightly-amd-kernel-1-gpu", nightly=True)
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="Mamba transfer kernel tests require CUDA."
@@ -434,6 +434,39 @@ def test_captured_mamba_state_round_trip(layout, io_backend, kind):
         assert not torch.count_nonzero(extra[[0, 2, 3, 5]])
     finally:
         host.destroy()
+
+
+def test_slot_side_states_take_the_transfer_kernel():
+    """Side-state rows (a slot axis, no layer axis) move through the transfer kernel
+    on both legs and match a gather; 7-byte rows keep the blocking copy."""
+    states = [
+        torch.randn(6, 5, 8, device=DEVICE).bfloat16(),
+        torch.randint(0, 1 << 20, (6, 2), device=DEVICE),
+        torch.randint(0, 255, (6, 7), device=DEVICE, dtype=torch.uint8),
+    ]
+    host = MambaPoolHost.__new__(MambaPoolHost)
+    host.slot_state_device_tensors = states
+    host.slot_state_buffers = [
+        torch.zeros((8,) + tuple(s.shape[1:]), dtype=s.dtype).pin_memory()
+        for s in states
+    ]
+    host._init_slot_state_device_ptrs()
+    dev_idx, host_idx = torch.tensor([4, 1], device=DEVICE), torch.tensor([7, 0])
+    host._transfer_slot_states(host_idx, dev_idx, to_device=False)
+    torch.cuda.synchronize()
+    on_cuda = torch.version.hip is None
+    fits = [p is not None for p in host.slot_state_device_ptrs]
+    assert fits == [on_cuda, on_cuda, False]
+    for state, buf in zip(states, host.slot_state_buffers):
+        assert torch.equal(buf[[7, 0]], state[[4, 1]].cpu())
+    host.slot_state_device_tensors = [torch.zeros_like(s) for s in states]
+    host._init_slot_state_device_ptrs()
+    host._transfer_slot_states(
+        host_idx, torch.tensor([2, 5], device=DEVICE), to_device=True
+    )
+    torch.cuda.synchronize()
+    for target, state in zip(host.slot_state_device_tensors, states):
+        assert torch.equal(target[[2, 5]], state[[4, 1]])
 
 
 if __name__ == "__main__":

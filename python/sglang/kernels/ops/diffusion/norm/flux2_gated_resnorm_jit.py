@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 
 if TYPE_CHECKING:
@@ -12,17 +13,6 @@ if TYPE_CHECKING:
 
 _HIDDEN = 6144
 _ALIGNMENT = 32
-
-
-def _blackwell_or_newer(device: torch.device) -> bool:
-    # ROCm reports a capability derived from the gfx number, so gfx1250 comes
-    # back as (12, 5) and clears a bare major >= 10 test. The kernel is PTX, so
-    # require a CUDA build like rope/qwen_qkv_epilogue_jit.py does.
-    return (
-        torch.version.cuda is not None
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability(device)[0] >= 10
-    )
 
 
 def _aligned(tensor: torch.Tensor) -> bool:
@@ -67,7 +57,7 @@ def can_defer_flux2_gated_residual(
         and update.shape == residual.shape
         and update.is_contiguous()
         and _aligned(update)
-        and _blackwell_or_newer(residual.device)
+        and current_arch().is_sm_at_least(10)
     ):
         return False
     return _row_bf16(gate, residual.device) is not None
@@ -86,11 +76,11 @@ def can_use_flux2_gated_resnorm(
 
 
 @cache_once
-def _module() -> Module:
+def _module(hidden: int) -> Module:
     return load_jit(
-        "flux2_gated_resnorm",
+        f"flux2_gated_resnorm_{hidden}",
         cuda_files=["diffusion/flux2_gated_resnorm.cuh"],
-        cuda_wrappers=[("run", "flux2_gated_resnorm::Kernel::run")],
+        cuda_wrappers=[("run", f"flux2_gated_resnorm::Kernel<{hidden}>::run")],
     )
 
 
@@ -104,7 +94,7 @@ def flux2_gated_resnorm_raw(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     output = torch.empty_like(residual)
     residual_out = torch.empty_like(residual)
-    _module().run(
+    _module(_HIDDEN).run(
         output.view(-1, _HIDDEN),
         residual_out.view(-1, _HIDDEN),
         residual.view(-1, _HIDDEN),
@@ -117,8 +107,36 @@ def flux2_gated_resnorm_raw(
     return output, residual_out
 
 
+def try_anima_gated_resnorm(
+    residual: torch.Tensor,
+    update: torch.Tensor,
+    gate: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Check native BF16 tensor metadata and launch once for the 2048-wide Anima block."""
+    if not (
+        residual.is_cuda
+        and residual.dtype == torch.bfloat16
+        and residual.ndim == 3
+        and residual.shape[0] == 1
+        and residual.shape[-1] == 2048
+        and residual.shape[1] > 0
+    ):
+        return None
+    output = torch.empty_like(residual)
+    residual_out = torch.empty_like(residual)
+    if _module(2048).run(
+        output, residual_out, residual, update, gate, scale, shift, eps
+    ):
+        return output, residual_out
+    return None
+
+
 __all__ = [
     "can_defer_flux2_gated_residual",
     "can_use_flux2_gated_resnorm",
     "flux2_gated_resnorm_raw",
+    "try_anima_gated_resnorm",
 ]

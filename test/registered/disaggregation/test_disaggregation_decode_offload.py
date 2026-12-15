@@ -17,8 +17,8 @@ from sglang.test.test_utils import (
 
 # est_time covers two eval rounds.
 register_cuda_ci(
-    est_time=600,
-    stage="base-b",
+    est_time=521,
+    stage="extra-a",
     runner_config="2-gpu-large",
 )
 

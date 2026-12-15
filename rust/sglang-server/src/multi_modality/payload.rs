@@ -1,14 +1,11 @@
-//! Convert a request's ids and [`MmData`] into the typed [`MmInput`] the
-//! `sglang-mm` driver consumes — an in-process handoff, nothing serialized.
-//!
-//! Every `Err` rejects the request back to the client: `Client` when the input
-//! is malformed or merely outside the pipeline's scope (video/audio,
-//! precomputed features, …), `Server` when the API layer's prefetch and this
-//! walk disagree.
+//! Resolve a request's [`MmData`] into the encoded media bytes a multimodal
+//! processor consumes. Every `Err` rejects the request back to the client:
+//! `Client` when the input is malformed or merely outside the pipeline's
+//! scope, `Server` when the API
+//! layer's prefetch and this walk disagree.
 
 use bytes::Bytes;
 use sglang_mm::common::fetch::{ByteBudget, fetch_bytes_budgeted};
-use sglang_mm::driver::{ImageSource, MmInput};
 
 use crate::message::multimodal::{MediaHints, MmItem};
 use crate::message::request::MmData;
@@ -36,13 +33,20 @@ pub fn resolve_media_work(
     input_ids: TokenIds,
     mm: MmData,
 ) -> Result<ResolvedMediaWork, MediaError> {
-    resolve_media_work_with_budget(input_ids, mm, sglang_mm::driver::MAX_REQUEST_BYTES)
+    resolve_media_work_with_budget(input_ids, mm, None)
 }
 
-fn resolve_media_work_with_budget(
+pub(crate) fn effective_byte_limit(limit: Option<u64>) -> Result<u64, MediaError> {
+    let server_limit = sglang_mm::driver::max_request_bytes().map_err(MediaError::Server)?;
+    Ok(limit.unwrap_or(server_limit).min(server_limit))
+}
+
+/// Resolve inline and prefetched sources under the same whole-request budget.
+/// A processor may lower the server limit; `None` uses the server limit.
+pub fn resolve_media_work_with_budget(
     input_ids: TokenIds,
     mm: MmData,
-    max_request_bytes: u64,
+    max_request_bytes: Option<u64>,
 ) -> Result<ResolvedMediaWork, MediaError> {
     let MmData {
         image_data,
@@ -50,9 +54,11 @@ fn resolve_media_work_with_budget(
         audio_data,
         prefetched,
         mm_hashes: _,
+        admission: _,
+        cancellation: _,
     } = mm;
     let mut prefetched = prefetched.into_iter();
-    let budget = ByteBudget::new(max_request_bytes);
+    let budget = ByteBudget::new(effective_byte_limit(max_request_bytes)?);
     let (images, image_hints) = collect_media(image_data, &mut prefetched, "image_data", &budget)?;
     let (videos, video_hints) = collect_media(video_data, &mut prefetched, "video_data", &budget)?;
     let (audios, audio_hints) = collect_media(audio_data, &mut prefetched, "audio_data", &budget)?;
@@ -111,8 +117,8 @@ fn collect_media(
 /// on the fixed MM worker pool (see `core::prefetch`). That is every absolute
 /// path and every `scheme://` URI, so a scheme no fetcher serves is rejected
 /// there instead of being decoded as base64. `data:` and bare base64 are pure
-/// CPU and stay on the worker. Lives next to [`image_source`] so the prefetch
-/// walk and the parse walk cannot drift.
+/// CPU and stay on the worker. Lives next to [`collect_media`] so the prefetch
+/// walk and the resolve walk cannot drift.
 pub fn is_io_source(src: &str) -> bool {
     // A bounded scan of the scheme alone: an inline payload can be megabytes
     // of base64, and this runs on the async API workers.
@@ -135,60 +141,35 @@ pub fn io_sources(items: &[MmItem]) -> Vec<String> {
         .collect()
 }
 
-/// I/O-backed sources are swapped for their `mm.prefetched` bytes (in
-/// [`io_sources`] order); one left without an entry is an internal error here,
-/// never a fetch.
-pub fn to_mm_input(input_ids: TokenIds, mm: MmData) -> Result<MmInput, MediaError> {
-    let MmData {
-        image_data,
-        video_data,
-        audio_data,
-        prefetched,
-        mm_hashes: _,
-    } = mm;
-    if !video_data.is_empty() || !audio_data.is_empty() {
-        return Err(MediaError::Client(
-            "unsupported modality: video/audio input".into(),
-        ));
-    }
-    let mut prefetched = prefetched.iter();
-    let images = image_data
-        .into_iter()
-        .map(|item| image_source(item, &mut prefetched))
-        .collect::<Result<Vec<_>, _>>()?;
-    if images.is_empty() {
-        return Err(MediaError::Client(
-            "no raw image sources in mm input".into(),
-        ));
-    }
-    Ok(MmInput { input_ids, images })
-}
-
-fn image_source(
-    item: MmItem,
-    prefetched: &mut std::slice::Iter<Bytes>,
-) -> Result<ImageSource, MediaError> {
-    match item {
-        MmItem::Source(source) | MmItem::Ref { url: source, .. } => {
-            if !is_io_source(&source) {
-                return Ok(ImageSource::String(source));
-            }
-            prefetched
-                .next()
-                .map(|bytes| ImageSource::Bytes(bytes.to_vec()))
-                .ok_or_else(|| {
-                    MediaError::Server("I/O-backed image source was not prefetched".to_string())
-                })
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn src(s: &str) -> MmItem {
         MmItem::Source(s.to_owned())
+    }
+
+    #[test]
+    fn native_audio_budget_rejects_inline_bytes_before_decode() {
+        use base64::Engine as _;
+
+        const CAP: usize = 1 << 20;
+        for size in [CAP, CAP + 1] {
+            let base64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; size]);
+            let request = MmData {
+                audio_data: vec![src(&format!("data:audio/wav;base64,{base64}"))],
+                ..Default::default()
+            };
+            let result = resolve_media_work_with_budget(IDS.to_vec(), request, Some(CAP as u64));
+            if size == CAP {
+                assert_eq!(result.unwrap().audios[0].len(), CAP);
+            } else {
+                let Err(MediaError::Client(message)) = result else {
+                    panic!("oversized inline audio must be rejected");
+                };
+                assert!(message.contains("request media byte budget"), "{message}");
+            }
+        }
     }
 
     const IDS: [i64; 3] = [7, 1, 8];
@@ -200,41 +181,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn converts_source_and_ref_images() {
-        let one = to_mm_input(
-            IDS.to_vec(),
-            image_work(vec![src("data:image/png;base64,x")]),
-        )
-        .unwrap();
-        assert_eq!(one.images.len(), 1);
-        let many = to_mm_input(
-            IDS.to_vec(),
-            image_work(vec![
-                src("a"),
-                MmItem::Ref {
-                    url: "b".into(),
-                    hints: MediaHints::default(),
-                },
-            ]),
-        )
-        .unwrap();
-        assert_eq!(many.images.len(), 2);
-        assert!(matches!(&many.images[1], ImageSource::String(s) if s == "b"));
-    }
-
-    #[test]
-    fn unsupported_modalities_and_items_rejected() {
-        let video = MmData {
-            video_data: vec![src("video.mp4")],
-            ..Default::default()
-        };
-        assert!(matches!(
-            to_mm_input(IDS.to_vec(), video),
-            Err(MediaError::Client(message)) if message.contains("video/audio")
-        ));
-    }
-
     /// I/O-backed sources (URLs of any scheme, file paths) take their
     /// prefetched bytes in walk order; one left unfetched errors, so no I/O
     /// can reach an MM worker.
@@ -242,7 +188,7 @@ mod tests {
     fn io_sources_use_prefetched_bytes() {
         let image = vec![
             src("http://a/x.png"),
-            src("data:image/png;base64,x"),
+            src("data:image/png;base64,eA=="),
             MmItem::Ref {
                 url: "/mnt/nfs/y.png".into(),
                 hints: MediaHints::default(),
@@ -270,17 +216,13 @@ mod tests {
             Bytes::from_static(b"bb"),
             Bytes::from_static(b"cc"),
         ];
-        let input = to_mm_input(IDS.to_vec(), work).unwrap();
-        let as_bytes = |i: usize| match &input.images[i] {
-            ImageSource::Bytes(b) => b.as_slice(),
-            other => panic!("expected bytes, got {other:?}"),
-        };
-        assert_eq!(as_bytes(0), b"aa");
-        assert_eq!(as_bytes(2), b"bb");
-        assert_eq!(as_bytes(3), b"cc");
-        assert!(matches!(&input.images[1], ImageSource::String(_)));
+        let resolved = resolve_media_work(IDS.to_vec(), work).unwrap();
+        let images: Vec<&[u8]> = resolved.images.iter().map(|b| b.as_ref()).collect();
+        assert_eq!(images, [b"aa".as_slice(), b"x", b"bb", b"cc"]);
 
-        let err = to_mm_input(IDS.to_vec(), image_work(image)).err().unwrap();
+        let err = resolve_media_work(IDS.to_vec(), image_work(image))
+            .err()
+            .unwrap();
         assert!(
             matches!(&err, MediaError::Server(message) if message.contains("not prefetched")),
             "{err:?}"
@@ -288,11 +230,25 @@ mod tests {
     }
 
     #[test]
-    fn image_free_work_rejected() {
-        assert!(matches!(
-            to_mm_input(IDS.to_vec(), MmData::default()),
-            Err(MediaError::Client(message)) if message.contains("no raw image sources")
-        ));
+    fn public_media_budget_cannot_exceed_server_limit() {
+        let server_limit = sglang_mm::driver::max_request_bytes().unwrap();
+        if server_limit == u64::MAX {
+            return;
+        }
+
+        // Shared allocations let the request exceed the aggregate limit without
+        // allocating one buffer per item.
+        let chunk = Bytes::from(vec![0; 1 << 20]);
+        let count = usize::try_from(server_limit / chunk.len() as u64 + 1).unwrap();
+        let work = MmData {
+            audio_data: vec![src("file:///sample.wav"); count],
+            prefetched: vec![chunk; count],
+            ..Default::default()
+        };
+        let result = crate::resolve_media_work_with_budget(IDS.to_vec(), work, Some(u64::MAX));
+        assert!(
+            matches!(result, Err(MediaError::Client(message)) if message.contains("request media byte budget"))
+        );
     }
 
     #[test]
@@ -301,7 +257,7 @@ mod tests {
             image_data: vec![src("YWJjZA=="), src("ZWZnaA==")],
             ..Default::default()
         };
-        let err = resolve_media_work_with_budget(IDS.to_vec(), work, 7)
+        let err = resolve_media_work_with_budget(IDS.to_vec(), work, Some(7))
             .err()
             .unwrap();
         assert!(
@@ -314,7 +270,7 @@ mod tests {
             video_data: vec![src("ZWZnaA==")],
             ..Default::default()
         };
-        let err = resolve_media_work_with_budget(IDS.to_vec(), work, 7)
+        let err = resolve_media_work_with_budget(IDS.to_vec(), work, Some(7))
             .err()
             .unwrap();
         assert!(
@@ -333,13 +289,16 @@ mod tests {
             image_data: vec![src("/image"), src("BQY=")],
             video_data: vec![MmItem::Ref {
                 url: "https://example.test/video".into(),
-                hints: MediaHints { fps: Some(2.0) },
+                hints: MediaHints {
+                    fps: Some(2.0),
+                    ..Default::default()
+                },
             }],
             audio_data: vec![src("Bwg=")],
             prefetched: vec![image, video],
             ..Default::default()
         };
-        let resolved = resolve_media_work_with_budget(IDS.to_vec(), work, 8).unwrap();
+        let resolved = resolve_media_work_with_budget(IDS.to_vec(), work, Some(8)).unwrap();
         assert_eq!(resolved.images[0].as_ptr(), image_ptr);
         assert_eq!(resolved.videos[0].as_ptr(), video_ptr);
         assert_eq!(resolved.images[1].as_ref(), [5, 6]);
@@ -368,6 +327,6 @@ mod tests {
             prefetched: vec![Bytes::from_static(b"1234")],
             ..Default::default()
         };
-        assert!(resolve_media_work_with_budget(IDS.to_vec(), work, 5).is_err());
+        assert!(resolve_media_work_with_budget(IDS.to_vec(), work, Some(5)).is_err());
     }
 }
