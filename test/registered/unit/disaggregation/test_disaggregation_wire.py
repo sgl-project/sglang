@@ -1968,6 +1968,32 @@ class _MemcpyNixlAgent:
         return "DONE"
 
 
+class _DirectKvPrefill:
+    """Carries MooncakeKVManager's real direct TP-up KV write and its routing
+    check, over only the prefill state they read."""
+
+    _send_kv_head_slices_direct = MooncakeKVManager._send_kv_head_slices_direct
+    _writes_kv_direct_to = MooncakeKVManager._writes_kv_direct_to
+    _gathers_state_to = MooncakeKVManager._gathers_state_to
+    _send_raw_blocks = MooncakeKVManager._send_raw_blocks
+    get_mha_kv_ptrs_with_pp = MooncakeKVManager.get_mha_kv_ptrs_with_pp
+
+    def __init__(
+        self, *, src_rank, prefill_tp, total_heads, page_size, src_ptrs, src_item
+    ):
+        self.attn_tp_size = prefill_tp
+        self.pp_size = 1
+        self.kv_args = SimpleNamespace(
+            engine_rank=src_rank,
+            page_size=page_size,
+            total_kv_head_num=total_heads,
+            prefill_start_layer=0,
+            kv_layer_ids=[],
+            kv_data_ptrs=src_ptrs,
+            kv_item_lens=[src_item] * len(src_ptrs),
+        )
+
+
 class TestHeteroTpSwaStateTransfer(CustomTestCase):
     PAGE_SIZE = 2
     HEAD_BYTES = 4
@@ -2647,19 +2673,14 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
     def _direct_kv_prefill(
         self, *, src_rank, prefill_tp, total_heads, src_ptrs, src_item
     ):
-        prefill = object.__new__(MooncakeKVManager)
-        prefill.attn_tp_size = prefill_tp
-        prefill.pp_size = 1
-        prefill.kv_args = SimpleNamespace(
-            engine_rank=src_rank,
+        return _DirectKvPrefill(
+            src_rank=src_rank,
+            prefill_tp=prefill_tp,
+            total_heads=total_heads,
             page_size=self.DIRECT_PAGE,
-            total_kv_head_num=total_heads,
-            prefill_start_layer=0,
-            kv_layer_ids=[],
-            kv_data_ptrs=src_ptrs,
-            kv_item_lens=[src_item] * len(src_ptrs),
+            src_ptrs=src_ptrs,
+            src_item=src_item,
         )
-        return prefill
 
     def test_direct_tp_up_kv_write_lands_each_decode_ranks_heads(self):
         page, head_bytes, layers, num_pages = self.DIRECT_PAGE, 8, 2, 6
