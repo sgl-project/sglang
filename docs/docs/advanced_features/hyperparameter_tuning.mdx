@@ -138,9 +138,9 @@ same prompts and arrival times. Replay mixed output lengths together because
 the interval applies to the whole server. Check for **top-1 mismatches**
 across runs, since the interval can change which requests run together.
 
-**Without a trie**, we measured end-to-end latency (P50 and P99) and queue
-time (P99) in milliseconds at 32 requests/s. Throughput (Req/s) comes from
-a separate test with eight concurrent clients.
+**Without a trie**, we measured latency at 32 requests/s and throughput
+separately with eight concurrent clients. **End-to-end (E2E) latency includes
+server queue time.** We calculate queue P99 separately across requests.
 
 <div
   className="sg-bench-scroll"
@@ -149,9 +149,9 @@ a separate test with eight concurrent clients.
   role="group"
   aria-label="SID tuning results without a trie"
 >
-  <div style={{ minWidth: "24rem" }}>
+  <div style={{ minWidth: "44rem" }}>
 
-| Tokens | Interval | P50 | P99 | Queue | Req/s |
+| Tokens | Interval | E2E P50 (ms) | E2E P99 (ms) | Queue P99 (ms) | Req/s |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 3 | 0 → 2 | 27.9 → 26.0 | 79.0 → 57.6 | 0.4 → 9.4 | 85.2 → 94.7 |
 | 4 | 0 → 3 | 34.7 → 31.5 | 110.2 → 77.8 | 0.5 → 14.8 | 73.2 → 75.2 |
@@ -175,7 +175,9 @@ from `0` to `2` cut P50 from 57.6 to 55.3 ms and P99 from 147.5 to 136.3 ms.
 
   After 16 warmups per round, we measured latency from scheduled arrival
   to the full HTTP response under Poisson arrivals. For each percentile,
-  we report the median of the per-round values.
+  we report the median of the per-round values. To measure P99 excluding
+  queue time, subtract each request's queue time from its E2E latency
+  before computing the percentile.
 
   - **Without a trie**, we used `n=16` and graph capacity `6` for all four
     output lengths. Each setting ran for six latency rounds of 256 requests
