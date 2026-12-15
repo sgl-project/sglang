@@ -31,6 +31,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
 )
 from sglang.srt.utils import video_decoder
 from sglang.srt.utils.video_decoder import (
+    TorchCodecBackend,
     VideoDecoderBackend,
     VideoDecoderWrapper,
     register_video_decoder_backend,
@@ -88,18 +89,19 @@ class _FakeDecordBatch:
 
 
 class _FakeDecordReader:
-    def __init__(self, frames: np.ndarray):
+    def __init__(self, frames: np.ndarray | torch.Tensor):
         self._frames = frames
 
-    def __getitem__(self, idx):
-        return self._frames[idx]
+    def __len__(self):
+        return len(self._frames)
 
     def get_batch(self, indices):
-        return _FakeDecordBatch(self._frames[indices].copy())
+        batch = self._frames[indices]
+        return batch if isinstance(batch, torch.Tensor) else _FakeDecordBatch(batch)
 
 
 class _FramesBackend(VideoDecoderBackend):
-    """A third-party backend: only the abstract members, over in-memory frames."""
+    """A third-party backend with fixed-width metadata and strided frames."""
 
     def __init__(self, frames: np.ndarray):
         self._bgr = frames[..., ::-1].copy()
@@ -155,59 +157,51 @@ class TestVideoDecoderNoPinMemory(CustomTestCase):
             ),
         )
 
-    def test_get_frames_as_tensor_torchcodec_single_thread_no_pin(self):
-        frames = torch.from_numpy(_make_frames(6, 32, 48))
-
-        def _fake_ctor(source, **kwargs):
-            return _FakeTorchCodecDecoder(frames)
-
-        with (
-            patch.object(video_decoder, "_BACKEND", "torchcodec"),
-            patch.object(video_decoder, "VideoDecoder", _fake_ctor, create=True),
-            self._forbid_pin_memory(),
-        ):
-            wrapper = VideoDecoderWrapper(b"fake", num_decode_threads=1)
-            out = wrapper.get_frames_as_tensor([0, 2, 4])
-
-        self.assertEqual(out.device.type, "cpu")
-        self.assertFalse(out.is_pinned())
-        self.assertTrue(torch.equal(out, frames[[0, 2, 4]]))
-
-    def test_get_frames_as_tensor_torchcodec_parallel_no_pin(self):
+    def test_get_frames_as_tensor_torchcodec_no_pin(self):
         frames = torch.from_numpy(_make_frames(8, 32, 48))
+        indices = [0, 2, 4, 2, 1, 5]
 
         def _fake_ctor(source, **kwargs):
             return _FakeTorchCodecDecoder(frames)
 
-        with (
-            patch.object(video_decoder, "_BACKEND", "torchcodec"),
-            patch.object(video_decoder, "VideoDecoder", _fake_ctor, create=True),
-            self._forbid_pin_memory(),
-        ):
-            wrapper = VideoDecoderWrapper(b"fake", num_decode_threads=2)
-            out = wrapper.get_frames_as_tensor([0, 1, 2, 3, 4, 5])
-
-        self.assertEqual(out.device.type, "cpu")
-        self.assertFalse(out.is_pinned())
-        self.assertTrue(torch.equal(out, frames[[0, 1, 2, 3, 4, 5]]))
+        decoders = SimpleNamespace(VideoDecoder=_fake_ctor)
+        for name, threads in (("auto", 1), ("torchcodec", 2)):
+            with (
+                self.subTest(backend=name, threads=threads),
+                envs.SGLANG_VIDEO_DECODER_BACKEND.override(name),
+                patch.dict("sys.modules", {"torchcodec.decoders": decoders}),
+                self._forbid_pin_memory(),
+                VideoDecoderWrapper(b"fake", num_decode_threads=threads) as wrapper,
+            ):
+                out = wrapper.get_frames_as_tensor(indices)
+                self.assertEqual(out.device.type, "cpu")
+                self.assertFalse(out.is_pinned())
+                self.assertTrue(torch.equal(out, frames[indices]))
 
     def test_get_frames_as_tensor_decord_no_pin(self):
+        """Decord's torch bridge returns tensors with no asnumpy method."""
         frames = _make_frames(6, 32, 48)
-        decord = SimpleNamespace(
-            VideoReader=lambda path, ctx: _FakeDecordReader(frames), cpu=lambda i: None
-        )
-
-        with (
-            patch.object(video_decoder, "_BACKEND", "decord"),
-            patch.dict("sys.modules", {"decord": decord}),
-            self._forbid_pin_memory(),
-        ):
-            wrapper = VideoDecoderWrapper("clip.mp4")
-            out = wrapper.get_frames_as_tensor([1, 3, 5])
-
-        self.assertEqual(out.device.type, "cpu")
-        self.assertFalse(out.is_pinned())
-        np.testing.assert_array_equal(out.numpy(), frames[[1, 3, 5]])
+        for batch in (frames, torch.from_numpy(frames)):
+            decord = SimpleNamespace(
+                VideoReader=lambda path, ctx: _FakeDecordReader(batch),
+                cpu=lambda i: None,
+            )
+            with (
+                self.subTest(bridge=type(batch)),
+                envs.SGLANG_VIDEO_DECODER_BACKEND.override("decord"),
+                patch.dict("sys.modules", {"decord": decord}),
+                self._forbid_pin_memory(),
+                VideoDecoderWrapper("clip.mp4") as wrapper,
+            ):
+                np.testing.assert_array_equal(wrapper[-1], frames[-1])
+                np.testing.assert_array_equal(wrapper[::2], frames[::2])
+                np.testing.assert_array_equal(
+                    wrapper.get_frames_at([3, 1, 3]), frames[[3, 1, 3]]
+                )
+                out = wrapper.get_frames_as_tensor([1, 3, 5])
+                self.assertEqual(out.device.type, "cpu")
+                self.assertFalse(out.is_pinned())
+                np.testing.assert_array_equal(out.numpy(), frames[[1, 3, 5]])
 
     def test_preprocess_video_sync_no_pin(self):
         video = _InMemoryVideo(_make_frames(8, 56, 84), fps=4.0)
@@ -313,6 +307,66 @@ class TestVideoDecoderBackendSelection(CustomTestCase):
             ):
                 self.assertRaises(media_budget.MediaBudgetExceeded, read)
         self.assertEqual(backend.reads, [[3], [1], [0, 2]])
+
+    def test_singleton_negative_stride_is_safe_for_torch(self):
+        """A reversed singleton passes NumPy's contiguity check but fails in torch."""
+        frames = _make_frames(1, 16, 16)
+        view = frames[::-1]
+        self.assertTrue(view.flags.c_contiguous)
+        backend = _FramesBackend(frames)
+        backend.get_frames_at = lambda indices: view
+        register_video_decoder_backend("singleton", lambda source, **kwargs: backend)
+        with (
+            envs.SGLANG_VIDEO_DECODER_BACKEND.override("singleton"),
+            VideoDecoderWrapper(b"video") as video,
+        ):
+            expected = torch.from_numpy(frames)
+            self.assertTrue(torch.equal(torch.from_numpy(video[:]), expected))
+            self.assertTrue(
+                torch.equal(torch.from_numpy(video.get_frames_at([0])), expected)
+            )
+            self.assertTrue(torch.equal(video.get_frames_as_tensor([0]), expected))
+
+    def test_missing_dimensions_use_the_device_backend_read(self):
+        """A raw frame probe bypasses a device plugin's indexing guard."""
+
+        class DeviceBackend(TorchCodecBackend):
+            def _open(self):
+                return SimpleNamespace(
+                    metadata=SimpleNamespace(height=None, width=None)
+                )
+
+            def __getitem__(self, idx):
+                return frames[idx]
+
+        frames = _make_frames(1, 16, 32)
+        backend = DeviceBackend(b"video", device="cpu", num_decode_threads=1)
+        self.assertEqual(backend.frame_shape, (16, 32))
+
+    def test_close_releases_the_source_even_if_backend_cleanup_fails(self):
+        """A failing plugin must not keep the video alive or run cleanup twice."""
+        backend = _FramesBackend(_make_frames())
+        register_video_decoder_backend("broken", lambda source, **kwargs: backend)
+        with envs.SGLANG_VIDEO_DECODER_BACKEND.override("broken"):
+            video = VideoDecoderWrapper(b"video")
+        with patch.object(backend, "close", side_effect=RuntimeError) as close:
+            with self.assertRaises(RuntimeError):
+                video.close()
+            video.close()
+            close.assert_called_once()
+        self.assertIsNone(video.source_bytes)
+
+    def test_only_auto_falls_back_when_torchcodec_is_unavailable(self):
+        with patch.dict("sys.modules", {"torchcodec.decoders": None}):
+            self.assertIs(
+                video_decoder.get_video_decoder_backend("auto"),
+                video_decoder.DecordBackend,
+            )
+            with (
+                envs.SGLANG_VIDEO_DECODER_BACKEND.override("torchcodec"),
+                self.assertRaises(ImportError),
+            ):
+                load_video(b"video", use_gpu=False)
 
     def test_an_unregistered_backend_is_not_a_client_error(self):
         """load_video reports every error but ImportError as a bad payload."""

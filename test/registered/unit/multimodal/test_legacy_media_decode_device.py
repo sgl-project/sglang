@@ -18,6 +18,7 @@ import torch
 from PIL import Image
 from transformers import PreTrainedTokenizerFast
 
+from sglang.srt.environ import envs
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -35,7 +36,6 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 BASE = "sglang.srt.multimodal.processors.base_processor"
 MIXIN = "sglang.srt.multimodal.multimodal_processor_mixin"
-VIDEO = "sglang.srt.utils.video_decoder"
 
 
 class _StubProcessor(BaseMultimodalProcessor):
@@ -190,13 +190,12 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
                 frames = torch.zeros((len(indices), 2, 2, 3), dtype=torch.uint8)
                 return SimpleNamespace(data=frames)
 
-        with patch.multiple(
-            VIDEO,
-            _BACKEND="torchcodec",
-            VideoDecoder=FakeVideoDecoder,
-            _try_cuda_backend=lambda: True,
-            _is_cpu_engine=lambda: True,
-            create=True,
+        with (
+            envs.SGLANG_VIDEO_DECODER_BACKEND.override("torchcodec"),
+            patch.dict(
+                "sys.modules",
+                {"torchcodec.decoders": SimpleNamespace(VideoDecoder=FakeVideoDecoder)},
+            ),
         ):
             video = self._load(b"video", Modality.VIDEO)
             # The CPU retry after a GPU OOM keys on this; a pinned cuda:N counts.
