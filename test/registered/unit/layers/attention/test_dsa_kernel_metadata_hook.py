@@ -48,14 +48,43 @@ def test_custom_metadata_is_never_frozen_in_glue_graph(multistep):
 MULTI = dsa_backend.DeepseekSparseAttnMultiStepBackend
 
 
-def _step_backends(n, cls=DSA):
-    steps = []
-    for _ in range(n):
-        step = cls.__new__(cls)
-        step.decode_cuda_graph_metadata = {}
-        step.calls = []
-        steps.append(step)
-    return steps
+class _Step:
+    """A draft step's attention backend, as the multi-step backend drives it."""
+
+    draft_decode_len = 0
+    experimental_kpool_metadata_fusion = False
+    requires_eager_metadata = False
+
+    def __init__(self, model_runner, speculative_step_id, **kwargs):
+        self.decode_cuda_graph_metadata = {}
+        self.forward_metadata = None
+        self.calls = []
+
+    def init_forward_metadata_out_graph(self, fb, in_capture=False):
+        self.calls.append("capture")
+        self.decode_cuda_graph_metadata[fb.batch_size] = object()
+        self.forward_metadata = self.decode_cuda_graph_metadata[fb.batch_size]
+
+    def _precompute_replay_metadata(self, **kwargs):
+        return "precomputed"
+
+    def init_forward_metadata_replay_cuda_graph_from_precomputed(
+        self, *, bs, precomputed, forward_mode
+    ):
+        self.calls.append(("replay", bs, precomputed))
+        self.forward_metadata = self.decode_cuda_graph_metadata[bs]
+
+    def set_dsa_prefill_impl(self, forward_batch):
+        pass
+
+
+def _multi_step_backend(monkeypatch, enabled):
+    """Three draft steps, built through the multi-step backend's constructor."""
+    from sglang.srt.environ import envs
+
+    monkeypatch.setattr(dsa_backend, "DeepseekSparseAttnBackend", _Step)
+    with envs.SGLANG_OPT_DSA_DRAFT_SHARED_STEP_METADATA.override(enabled):
+        return MULTI(SimpleNamespace(runner_ids=None), topk=1, speculative_num_steps=4)
 
 
 def test_shared_step_metadata_is_built_and_filled_once(monkeypatch):
@@ -63,29 +92,8 @@ def test_shared_step_metadata_is_built_and_filled_once(monkeypatch):
     every draft step reads, and replay fills only that object (no per-step copy)."""
     from sglang.srt.model_executor import forward_batch_info
 
-    backend = MULTI.__new__(MULTI)
-    backend.speculative_num_steps = 4
-    backend.attn_backends = _step_backends(3)
-    backend._shares_step_metadata = True
-    built = object()
-
-    def out_graph(self, fb, in_capture=False):
-        self.calls.append("capture")
-        self.decode_cuda_graph_metadata[fb.batch_size] = built
-        self.forward_metadata = built
-
-    def replay(self, *, bs, precomputed, forward_mode):
-        self.calls.append(("replay", bs, precomputed))
-        self.forward_metadata = self.decode_cuda_graph_metadata[bs]
-
-    monkeypatch.setattr(DSA, "init_forward_metadata_out_graph", out_graph)
-    monkeypatch.setattr(DSA, "set_dsa_prefill_impl", lambda self, forward_batch: None)
-    monkeypatch.setattr(
-        DSA, "init_forward_metadata_replay_cuda_graph_from_precomputed", replay
-    )
-    monkeypatch.setattr(
-        DSA, "_precompute_replay_metadata", lambda self, **kwargs: "precomputed"
-    )
+    backend = _multi_step_backend(monkeypatch, enabled=True)
+    assert backend._shares_step_metadata
     monkeypatch.setattr(
         forward_batch_info, "build_inner_fb_view", lambda fb, **kwargs: fb
     )
@@ -94,6 +102,7 @@ def test_shared_step_metadata_is_built_and_filled_once(monkeypatch):
     )
     backend.init_forward_metadata_out_graph(batch, in_capture=True)
     steps = backend.attn_backends
+    built = steps[0].decode_cuda_graph_metadata[2]
     assert [s.calls for s in steps] == [["capture"], [], []]
     assert all(s.decode_cuda_graph_metadata[2] is built for s in steps)
     assert all(s.forward_metadata is built for s in steps)
@@ -104,36 +113,27 @@ def test_shared_step_metadata_is_built_and_filled_once(monkeypatch):
     assert all(s.forward_metadata is built for s in steps)
 
 
-class _CustomKernelMetadataDSA(DSA):
-    def init_kernel_metadata(self, forward_batch):
-        pass
-
-
 @pytest.mark.parametrize(
-    "enabled, chain, kpool, step_cls, shares",
+    "enabled, chain, kpool, eager, shares",
     [
-        (True, 0, False, DSA, True),
-        (False, 0, False, DSA, False),
-        (True, 1, False, DSA, False),
-        (True, 0, True, DSA, False),
-        (True, 0, False, _CustomKernelMetadataDSA, False),
+        (True, 0, False, False, True),
+        (False, 0, False, False, False),
+        (True, 1, False, False, False),
+        (True, 0, True, False, False),
+        (True, 0, False, True, False),
     ],
 )
 def test_shared_step_metadata_needs_identical_steps(
-    enabled, chain, kpool, step_cls, shares
+    monkeypatch, enabled, chain, kpool, eager, shares
 ):
     """Chain draft steps attend to different lengths, KPool fusion copies its own fields
-    per step and a custom kernel-metadata hook may keep per-step state: each keeps
-    per-step metadata, as does turning the flag off."""
-    from sglang.srt.environ import envs
-
-    backend = MULTI.__new__(MULTI)
-    backend.attn_backends = _step_backends(3, cls=step_cls)
-    for step in backend.attn_backends:
-        step.draft_decode_len = chain
-        step.experimental_kpool_metadata_fusion = kpool
-    with envs.SGLANG_OPT_DSA_DRAFT_SHARED_STEP_METADATA.override(enabled):
-        assert backend._decide_shared_step_metadata() is shares
+    per step and a step with eager metadata (a custom init_kernel_metadata hook) may keep
+    per-step state: each keeps per-step metadata, as does turning the flag off."""
+    monkeypatch.setattr(_Step, "draft_decode_len", chain)
+    monkeypatch.setattr(_Step, "experimental_kpool_metadata_fusion", kpool)
+    monkeypatch.setattr(_Step, "requires_eager_metadata", eager)
+    backend = _multi_step_backend(monkeypatch, enabled)
+    assert backend._shares_step_metadata is shares
 
 
 if __name__ == "__main__":
