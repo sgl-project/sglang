@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
+
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import (
@@ -458,8 +459,12 @@ class NpuEplbRuntime:
         self.p2p_group = dist.new_group(
             backend="hccl", timeout=hccl_timeout, pg_options=p2p_options
         )
-        # Warm the recorder's TP reduction before KV sizing.
-        dist.all_reduce(tp_probe, group=get_eplb_group())
+        # Snapshots are submitted between epochs, after the previous P2P
+        # work has drained and before this epoch's planner can issue P2P.
+        self.snapshot_group = self.p2p_group
+        if tp_probe is not None:
+            self.snapshot_group = get_eplb_group()
+            dist.all_reduce(tp_probe, group=self.snapshot_group)
         if warmup_buffers is not None:
             _warm_migration_group(self.p2p_group, *warmup_buffers)
 

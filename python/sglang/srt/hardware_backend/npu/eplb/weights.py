@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 
 import torch
 import torch.distributed as dist
+
 from sglang.srt.hardware_backend.npu.eplb.transport import _validate_migration_topology
 
 if TYPE_CHECKING:

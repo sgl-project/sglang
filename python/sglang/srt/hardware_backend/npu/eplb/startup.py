@@ -10,6 +10,7 @@ from datetime import timedelta
 
 import torch
 import torch.distributed as dist
+
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import (
@@ -20,12 +21,21 @@ from sglang.srt.hardware_backend.npu.eplb.coordinator import AsyncEplbCoordinato
 from sglang.srt.hardware_backend.npu.eplb.placement import PlanningSpec
 from sglang.srt.hardware_backend.npu.eplb.runtime import NpuEplbRuntime
 from sglang.srt.hardware_backend.npu.eplb.transport import (
+    EplbControl,
     _allocate_migration_warmup_buffers,
     _validate_migration_topology,
-    EplbControl,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _migration_buffer_mib(nnodes: int) -> int:
+    size = int(os.environ.get("HCCL_BUFFSIZE") or 64)
+    if size < 1:
+        raise ValueError("HCCL_BUFFSIZE must be positive")
+    # The single-host worker streams one layer at a time. Reserving the
+    # model's full collective buffers again takes memory away from KV.
+    return min(size, 32) if nnodes == 1 else size
 
 
 def _make_planning_spec(
@@ -160,9 +170,7 @@ def create_npu_async_eplb(
             decode_worker=decode_worker,
             records_source_counts=recorder.records_source_counts,
         )
-        p2p_buffer_mib = int(os.environ.get("HCCL_BUFFSIZE") or 64)
-        if p2p_buffer_mib < 1:
-            raise ValueError("HCCL_BUFFSIZE must be positive")
+        p2p_buffer_mib = _migration_buffer_mib(parallel.nnodes)
         p2p_options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
         p2p_options.hccl_config = {"hccl_buffer_size": p2p_buffer_mib}
         blocking_wait = _hccl_blocking_wait()
@@ -190,7 +198,13 @@ def create_npu_async_eplb(
         )
         initial_layout = metadata.physical_to_logical_map_cpu.contiguous()
         # Vote on local allocations before any rank posts a device collective.
-        tp_probe = torch.zeros(1, dtype=torch.int32, device=runtime.device)
+        # Per-forward metrics can overlap migration and must stay on TP.
+        warm_tp = parallel.nnodes > 1 or reports_expert_balancedness()
+        tp_probe = (
+            torch.zeros(1, dtype=torch.int32, device=runtime.device)
+            if warm_tp
+            else None
+        )
         warmup_buffers = (
             _allocate_migration_warmup_buffers(world_size) if world_size > 1 else None
         )
@@ -201,6 +215,7 @@ def create_npu_async_eplb(
             "prefill_admission": runtime.use_prefill_admission,
             "p2p_batch_size": runtime.p2p_batch_size,
             "HCCL_BUFFSIZE": p2p_buffer_mib,
+            "warm_tp": warm_tp,
             "hccl_timeout": hccl_timeout,
             "rebalance_interval": moe.eplb_rebalance_num_iterations,
             "recorder_window": moe.expert_distribution_recorder_buffer_size,
@@ -229,6 +244,8 @@ def create_npu_async_eplb(
     )
     del tp_probe, warmup_buffers
     torch.npu.empty_cache()
+    if warm_tp:
+        recorder.mark_statistics_group_warmed()
     if decode_worker and blocking_wait:
         logger.warning(
             "Async NPU EPLB decode waits for each layer's HCCL transfers with "

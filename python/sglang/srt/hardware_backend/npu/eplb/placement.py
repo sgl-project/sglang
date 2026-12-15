@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
 import torch
+
 from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
     MIN_RANK_LOAD_SAVING,
     estimate_migration_gain,
@@ -70,7 +71,7 @@ class PlanningSpec:
     algorithm: EplbAlgorithm
     dispatch_mode: Literal["unique", "random", "static"] = "unique"
     score_locality: bool = True
-    # Adds a TP reduction to the recorder snapshot.
+    # Adds a reduction to the recorder snapshot.
     collect_active_sources: bool = False
 
     @property

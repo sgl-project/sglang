@@ -7,6 +7,8 @@ from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
+from torch.profiler import record_function
+
 from sglang.srt.eplb.eplb_manager import EPLBManager
 from sglang.srt.eplb.expert_distribution import (
     _convert_global_physical_count_to_logical_count,
@@ -23,7 +25,6 @@ from sglang.srt.hardware_backend.npu.eplb.coordinator import (
 from sglang.srt.hardware_backend.npu.eplb.placement import PlanningSpec, RecordedWindow
 from sglang.srt.hardware_backend.npu.eplb.startup import create_npu_async_eplb
 from sglang.srt.runtime_context import get_exec
-from torch.profiler import record_function
 
 logger = logging.getLogger(__name__)
 
@@ -90,14 +91,16 @@ class _AsyncStatAccumulator(_StatAccumulator):
         return vote(ControlPoint.SNAPSHOT_ADMISSION, needed, failed)
 
     def _prepare_snapshot(
-        self, counts: torch.Tensor, spec: PlanningSpec, rank: int
+        self,
+        counts: torch.Tensor,
+        spec: PlanningSpec,
+        rank: int,
+        group: dist.ProcessGroup,
     ) -> RecordedWindow:
         slot_counts = torch.empty_like(counts) if rank == 0 else None
         source_totals = active_sources = None
         if source_groups := spec.source_groups:
-            ranks_per_group = (
-                dist.get_world_size(self._communication_group) // source_groups
-            )
+            ranks_per_group = dist.get_world_size(group) // source_groups
             source = rank // ranks_per_group
             source_totals = counts.new_zeros(
                 (source_groups, *counts.shape[1:]), dtype=torch.int64
@@ -113,6 +116,7 @@ class _AsyncStatAccumulator(_StatAccumulator):
         spec: PlanningSpec,
         rebalance_needed: Callable[[float], bool],
         vote: SnapshotVote,
+        group: dist.ProcessGroup,
     ) -> RecordedWindow | None:
         """Return a consumed window on all ranks, or None to skip the plan."""
         needed, admission_failed = self._vote_on_utilization(rebalance_needed, vote)
@@ -120,7 +124,6 @@ class _AsyncStatAccumulator(_StatAccumulator):
             self._finish_snapshot(vote, snapshot_failed=admission_failed)
             return None
 
-        group = self._communication_group
         rank = dist.get_rank(group)
         window = None
         prepare_failed = False
@@ -128,7 +131,7 @@ class _AsyncStatAccumulator(_StatAccumulator):
             # A completed migration resets the window before the next epoch.
             assert not self._previous_layouts
             counts = self._global_physical_count_of_buffered_step.get_all()
-            window = self._prepare_snapshot(counts, spec, rank)
+            window = self._prepare_snapshot(counts, spec, rank, group)
         except Exception:
             logger.exception("Async EPLB could not prepare a recorder snapshot")
             prepare_failed = True
@@ -140,7 +143,7 @@ class _AsyncStatAccumulator(_StatAccumulator):
             return None
 
         assert window is not None
-        # Failures inside TP collectives propagate to the serving worker.
+        # Failures inside device collectives propagate to the serving worker.
         if window.source_totals is not None:
             dist.reduce(window.source_totals, dst=0, group=group)
         if window.active_sources is not None:
@@ -216,12 +219,12 @@ class AsyncEplbRecorder(_ExpertDistributionRecorderReal):
         # NPU startup already warmed TP and emptied the allocator cache.
         self._accumulator._first_dump = False
 
-    def snapshot_for_rebalance(self, spec, rebalance_needed, vote):
+    def snapshot_for_rebalance(self, spec, rebalance_needed, vote, group):
         with record_function("npu_eplb.snapshot"):
             # Per-pass gatherers reset at the next forward. The accumulator
             # owns the recorder window and clears it after taking a snapshot.
             return self._accumulator.take_rebalance_snapshot(
-                spec, rebalance_needed, vote
+                spec, rebalance_needed, vote, group
             )
 
 
@@ -261,7 +264,6 @@ class NpuAsyncEPLBManager(EPLBManager):
         self._async_coordinator = create_npu_async_eplb(
             self._model_config, model, startup_weight_load=startup_weight_load
         )
-        get_global_expert_distribution_recorder().mark_statistics_group_warmed()
         if getattr(model, "_derived_weight_cache_error", None) is None:
             model._derived_weight_cache_error = (
                 "Online weight updates are unsupported with async EPLB: "
@@ -321,7 +323,10 @@ class NpuAsyncEPLBManager(EPLBManager):
             return
         start = time.perf_counter()
         snapshot = recorder.snapshot_for_rebalance(
-            coordinator.runtime.spec, self._check_rebalance_needed, coordinator.vote
+            coordinator.runtime.spec,
+            self._check_rebalance_needed,
+            coordinator.vote,
+            coordinator.runtime.snapshot_group,
         )
         snapshot_seconds = time.perf_counter() - start
         if snapshot is None:
