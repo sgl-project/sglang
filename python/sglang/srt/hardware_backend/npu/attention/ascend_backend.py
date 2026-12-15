@@ -2978,16 +2978,6 @@ class AscendAttnBackend(AttentionBackend):
                     and k is not None
                     and v is not None
                 ):
-                    if (
-                        not hasattr(self, "_fa_tnd_mask")
-                        or self._fa_tnd_mask.device != q.device
-                    ):
-                        self._fa_tnd_mask = torch.triu(
-                            torch.ones(
-                                (2048, 2048), dtype=torch.bool, device=q.device
-                            ),
-                            diagonal=1,
-                        )
                     q_ = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
                     metadata = self.forward_metadata
                     if metadata.fa_tnd_cu_seqlens_q is None:
@@ -3031,7 +3021,7 @@ class AscendAttnBackend(AttentionBackend):
                         v_all,
                         head_num=layer.tp_q_head_num,
                         input_layout="TND",
-                        atten_mask=self._fa_tnd_mask,
+                        atten_mask=self.fia_mask,
                         scale=layer.scaling,
                         sparse_mode=3,
                         actual_seq_qlen=metadata.fa_tnd_cu_seqlens_q,
