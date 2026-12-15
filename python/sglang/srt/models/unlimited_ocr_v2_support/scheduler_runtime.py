@@ -197,11 +197,15 @@ class UocrSchedulerRuntime:
         batch: ScheduleBatch,
         batch_result: GenerationBatchResult,
         future_indices: torch.Tensor,
+        *,
+        row_mask: Optional[torch.Tensor] = None,
     ) -> None:
         """Seed the graph relay from a result the decode graph did not publish."""
         graph_io = self._decode_graph_io()
         if graph_io is not None:
-            graph_io.relay_result(batch, batch_result, future_indices)
+            graph_io.relay_result(
+                batch, batch_result, future_indices, row_mask=row_mask
+            )
 
     def after_forward(
         self, batch: ScheduleBatch, *, chunked_req: Optional[Req]

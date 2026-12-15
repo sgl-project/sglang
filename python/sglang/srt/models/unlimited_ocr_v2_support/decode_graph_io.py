@@ -96,10 +96,15 @@ class UOCRDecodeGraphIO:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
         indices: torch.Tensor,
+        *,
+        row_mask: Optional[torch.Tensor] = None,
     ) -> None:
         """Seed the relay from a result the graph did not already publish."""
         if result.has_sampled_token_ids and not self.graph_published(batch, result):
-            self.seed(indices, result.next_token_ids)
+            tokens = result.next_token_ids
+            if row_mask is not None:
+                tokens = tokens[row_mask.to(tokens.device)]
+            self.seed(indices, tokens)
 
 
 def resolve_uocr_decode_graph_io(decode_runner: Any) -> Optional[UOCRDecodeGraphIO]:

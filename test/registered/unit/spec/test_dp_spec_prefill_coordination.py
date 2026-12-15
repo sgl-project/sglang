@@ -237,6 +237,7 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 idle.spec_info = None
                 idle.prepare_for_idle = MagicMock()
                 result = SimpleNamespace(
+                    mm_embedding_errors=None,
                     new_seq_lens=batch.seq_lens,
                     extra_keep_alive_refs=None,
                     logits_output=SimpleNamespace(
