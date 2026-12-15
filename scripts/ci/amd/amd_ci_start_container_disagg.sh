@@ -313,6 +313,7 @@ add_mount_if_exists "libmnl" "libmnl.so*"
 echo "Mount args: $MOUNT_ARGS"
 
 echo "Launching container: ci_sglang"
+# Unprivileged, so the caps and groups below are what grant kfd/dri and RDMA.
 docker run -dt --user root \
   --device=/dev/kfd \
   --device=/dev/dri \
@@ -325,7 +326,6 @@ docker run -dt --user root \
   -v /usr/lib/x86_64-linux-gnu/libibverbs:/usr/lib/x86_64-linux-gnu/libibverbs:ro \
   $MOUNT_ARGS \
   $CACHE_VOLUME \
-  --privileged \
   --network=host \
   --ipc=host \
   --ulimit memlock=-1 \
@@ -333,6 +333,7 @@ docker run -dt --user root \
   --cap-add=SYS_PTRACE \
   --security-opt seccomp=unconfined \
   --group-add video \
+  --group-add render \
   --group-add rdma \
   --shm-size 32g \
   -e HF_TOKEN="${HF_TOKEN:-}" \
