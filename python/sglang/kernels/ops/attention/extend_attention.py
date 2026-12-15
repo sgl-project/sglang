@@ -98,21 +98,27 @@ def _get_extend_attention_config(
     for short runs (speculative verify) may differ from the long-extend rows that
     ``None`` selects. Callers whose output must not depend on how a batch is
     formed (the unified kernel) pass ``None``.
+
+    On HIP ``num_stages`` is left at 1: each caller picks it with
+    ``_get_num_stages_for_extend_attention`` only on the paths that use it.
     """
     if _is_hip:
-        dm, dpe, dv, block_m, block_n, num_warps = (
-            _get_block_sizes_for_extend_attention(Lq, Lv)
-        )
         return _ExtendAttentionConfig(
-            dm,
-            dpe,
-            dv,
-            block_m,
-            block_n,
-            num_warps,
-            _get_num_stages_for_extend_attention(Lq, Lv, block_n),
+            *_get_block_sizes_for_extend_attention(Lq, Lv), num_stages=1
         )
-    return _cuda_extend_attention_config(Lq, Lv, _extend_len_bucket(max_len_extend))
+    if _is_small_smem_nvidia():
+        len_bucket = _extend_len_bucket(max_len_extend)
+    else:
+        # The other NVIDIA rows do not look at the extend length.
+        len_bucket = _EXTEND_LEN_BUCKET_CAP
+    return _cuda_extend_attention_config(Lq, Lv, len_bucket)
+
+
+@functools.cache
+def _is_small_smem_nvidia() -> bool:
+    """sm86, sm89 and sm120: 99 KB of shared memory per block, against 160 KB on sm80."""
+    arch = current_arch()
+    return arch.is_sm(12) or arch.is_sm(8, 9) or arch.is_sm(8, 6)
 
 
 def _head_dim_blocks(Lq: int, Lv: int) -> tuple[int, int, int]:
@@ -169,8 +175,7 @@ def _cuda_extend_attention_config(
     arch = current_arch()
     num_stages = 1
     num_warps = 4 if Lq <= 64 else 8
-    if arch.is_sm(12) or arch.is_sm(8, 9) or arch.is_sm(8, 6):
-        # 99 KB of shared memory per block (sm86, sm89, sm120), against 160 KB on sm80.
+    if _is_small_smem_nvidia():
         if Lq <= 128 and len_bucket <= (32 if Lq <= 64 else 64):
             # Short extends (spec verify): one query tile per head walks the
             # whole prefix, so a small tile with more programs is fastest.
@@ -1250,7 +1255,12 @@ def extend_attention_fwd(
         grid = (compact_q_tiles, head_num)
     else:
         grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
-    num_stages = config.num_stages if kimi_k3_shape or not _is_hip else 1
+    if not _is_hip:
+        num_stages = config.num_stages
+    elif kimi_k3_shape:
+        num_stages = _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N)
+    else:
+        num_stages = 1
 
     extra_kargs = {}
     if _is_hip:
@@ -2308,7 +2318,10 @@ def dense_prefill_attention_fwd(
         # matrix_instr_nonkdim=32 was measured and is ~1.4x slower here.
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16}
 
-    num_stages = config.num_stages
+    if _is_hip:
+        num_stages = _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N)
+    else:
+        num_stages = config.num_stages
     if _is_gfx95 and Lq == 192 and Lv == 128 and use_fp8:
         # The shared table is tuned for the two-stage absorbed kernel; this
         # sweep is mask-free over its interior and wants a wider KV tile.
