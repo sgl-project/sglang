@@ -205,7 +205,9 @@ least one real deployment or capability boundary. Put orthogonal runtime feature
   vendor dir for existing NEW and strip it from siblings; verify ≤1:
   `grep -rn 'tag: NEW' docs/cookbook/<category>/<Vendor>/` → at most one result. (Scan
   files; don't assume the first `docs.json` entry holds NEW.)
-- **Homepage card** — `docs/cookbook/<category>/intro.mdx`: if the org already has a
+- **Diffusion overview** — generated from the same model index as Browse. Do not add
+  a manual card. Keep checkpoint IDs and limitations in the recipe.
+- **Autoregressive homepage card** — `docs/cookbook/autoregressive/intro.mdx`: if the org already has a
   `<Card>`, update only its `href` (keep `img`). If the org is **new**, add a `<Card>`
   (title = nav-group name; keep card order aligned with `docs.json`) **and create its logo**:
   ask the user for the brand logo, then generate the conforming **icon-only 940×525 RGBA
@@ -275,7 +277,8 @@ git add docs/src/snippets/configs/<hf-org>/<slug>.jsx \
         docs/src/snippets/configs/<hf-org>/<slug>-benchmarks.jsx \
         docs/cookbook/<category>/<Vendor>/<Model>.mdx \
         docs/src/snippets/cookbook/model-index.jsx \
-        docs/docs.json docs/cookbook/<category>/intro.mdx
+        docs/docs.json
+# For autoregressive recipes only, also stage the homepage card if it changed.
 git commit -m "Add <Display-Name> cookbook"
 git push -u origin add-<model>-cookbook
 gh pr create --title "[Doc] cookbook: Add <Display-Name> cookbook" --body "..."
