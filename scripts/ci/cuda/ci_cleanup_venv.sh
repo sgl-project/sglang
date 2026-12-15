@@ -46,10 +46,20 @@ if command -v uv >/dev/null 2>&1; then
     # reach disk pressure.
     runner_cache="${cache_dir}-runners/${RUNNER_NAME:-}"
     if [ -n "${RUNNER_NAME:-}" ] && [ -d "$runner_cache" ]; then
-        runner_cache_gb="$(du -sxBG "$runner_cache" 2>/dev/null | cut -f1 | tr -dc '0-9')"
-        if [ "${prune_runner_cache:-0}" -eq 1 ] \
-            || [ "${runner_cache_gb:-0}" -gt "${SGLANG_CI_UV_RUNNER_CACHE_MAX_GB:-30}" ]; then
-            echo "Clearing this runner's uv cache ${runner_cache} (${runner_cache_gb} GB)"
+        clear_runner_cache="${prune_runner_cache:-0}"
+        # du walks the whole cache, so measure it against the cap at most
+        # once a day rather than at the end of every job.
+        size_stamp="${runner_cache}.size-checked"
+        if [ "$clear_runner_cache" -eq 0 ] \
+            && [ -z "$(find "$size_stamp" -mmin -1440 2>/dev/null)" ]; then
+            touch "$size_stamp"
+            runner_cache_gb="$(du -sxBG "$runner_cache" 2>/dev/null | cut -f1 | tr -dc '0-9')"
+            if [ "${runner_cache_gb:-0}" -gt "${SGLANG_CI_UV_RUNNER_CACHE_MAX_GB:-30}" ]; then
+                clear_runner_cache=1
+            fi
+        fi
+        if [ "$clear_runner_cache" -eq 1 ]; then
+            echo "Clearing this runner's uv cache ${runner_cache}"
             UV_CACHE_DIR="$runner_cache" uv cache clean >/dev/null 2>&1 \
                 || rm -rf "$runner_cache"
         fi
