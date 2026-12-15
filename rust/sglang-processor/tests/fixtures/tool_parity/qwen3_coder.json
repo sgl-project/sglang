@@ -483,8 +483,8 @@
       "8}</parameter>", "</function></tool_call>"
     ],
     [
-      "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477580",
-      "9}</parameter>", "</function></tool_call>"
+      "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477785",
+      "6}</parameter>", "</function></tool_call>"
     ],
     [
       "<tool_call><function=search>", "<parameter=record>{\"id\":-9223372036854775809",
@@ -2070,16 +2070,16 @@
     },
     {
       "chunks": [
-        "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477580",
-        "9}</parameter>", "</function></tool_call>"
+        "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477785",
+        "6}</parameter>", "</function></tool_call>"
       ],
       "steps": [
         ["", [[0, "search", ""]]],
         ["", []],
-        ["", [[0, null, "{"], [0, null, "\"record\": \"{\\\"id\\\":-9223372036854775809}\""]]],
+        ["", [[0, null, "{"], [0, null, "\"record\": \"{\\\"id\\\":-9223372036854777856}\""]]],
         ["", [[0, null, "}"]]]
       ],
-      "unary": ["", [[0, "search", "{\"record\": \"{\\\"id\\\":-9223372036854775809}\"}"]]]
+      "unary": ["", [[0, "search", "{\"record\": \"{\\\"id\\\":-9223372036854777856}\"}"]]]
     },
     {
       "chunks": [

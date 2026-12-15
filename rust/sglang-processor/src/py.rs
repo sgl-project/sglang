@@ -156,13 +156,13 @@ pub(crate) const MAX_INT_DIGITS: usize = 4300;
 /// which Python keeps, have no Rust `char` and also give `None`. Neither the
 /// scan nor the dump recurses, so nesting costs heap, not stack.
 pub(crate) fn python_json_reencode(text: &str) -> Option<String> {
-    let (scanner, root) = PyJsonScanner::parse(text, false)?;
+    let (scanner, root) = PyJsonScanner::parse(text)?;
     Some(scanner.dump(root))
 }
 
 /// Parse JSON for schema validation, using the scanner's nesting and number rules.
 pub(crate) fn python_json_for_validation(text: &str) -> Option<ValidationDocument> {
-    let (scanner, root) = PyJsonScanner::parse(text, true)?;
+    let (scanner, root) = PyJsonScanner::parse(text)?;
     let mut doc = ValidationDocument {
         values: vec![Value::Null; scanner.nodes.len()],
         root,
@@ -251,17 +251,14 @@ struct PyJsonScanner<'a> {
     text: &'a str,
     pos: usize,
     nodes: Vec<Node>,
-    for_validation: bool,
 }
 
 impl<'a> PyJsonScanner<'a> {
-    /// With `for_validation`, reject non-finite floats and encode integral floats as integers.
-    fn parse(text: &'a str, for_validation: bool) -> Option<(Self, usize)> {
+    fn parse(text: &'a str) -> Option<(Self, usize)> {
         let mut scanner = Self {
             text,
             pos: 0,
             nodes: Vec::new(),
-            for_validation,
         };
         let root = scanner.document()?;
         Some((scanner, root))
@@ -373,9 +370,6 @@ impl<'a> PyJsonScanner<'a> {
     fn scalar(&mut self) -> Option<String> {
         for token in ["null", "true", "false", "NaN", "Infinity", "-Infinity"] {
             if self.eat(token) {
-                if self.for_validation && matches!(token, "NaN" | "Infinity" | "-Infinity") {
-                    return None;
-                }
                 return Some(token.into());
             }
         }
@@ -477,18 +471,7 @@ impl<'a> PyJsonScanner<'a> {
             // `int("-0")` is 0.
             true if literal == "-0" => Some("0".into()),
             true => Some(literal.into()),
-            false => {
-                let float: f64 = literal.parse().ok()?;
-                if self.for_validation {
-                    if !float.is_finite() {
-                        return None;
-                    }
-                    if float.fract() == 0.0 {
-                        return Some(format!("{float:.0}"));
-                    }
-                }
-                Some(python_float(float))
-            }
+            false => Some(python_float(literal.parse().ok()?)),
         }
     }
 
