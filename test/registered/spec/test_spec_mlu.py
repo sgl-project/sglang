@@ -236,8 +236,6 @@ class TestMLUMLAMTP(_MLUMTPFixture):
     def test_eagle3_draft_weight_sharing(self):
         """Check which EAGLE3 weights are shared with the target on MLU."""
         from sglang.srt.models.kimi_k25_eagle3 import Eagle3DeepseekV2ForCausalLM
-        from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
-        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         group = SimpleNamespace(
             rank_in_group=0, world_size=1, is_first_rank=True, is_last_rank=True
@@ -249,23 +247,17 @@ class TestMLUMLAMTP(_MLUMTPFixture):
         ):
             target = Eagle3DeepseekV2ForCausalLM(self.model_config())
             embed, head = target.get_embed_and_head()
-            worker = object.__new__(EagleDraftWorker)
-            worker.speculative_algorithm = SpeculativeAlgorithm.EAGLE3
-            worker.hot_token_id = None
-            target_runner = SimpleNamespace(
-                model=target,
-                model_config=SimpleNamespace(model_path="dummy", revision=None),
-                load_config=None,
-            )
-            worker.target_worker = SimpleNamespace(model_runner=target_runner)
             for share_head in (False, True):
                 with self.subTest(share_head=share_head):
                     config = self.model_config()
                     config.draft_vocab_size = None if share_head else config.vocab_size
                     draft = Eagle3DeepseekV2ForCausalLM(config)
+                    self.assertEqual(draft.load_lm_head_from_target, share_head)
                     own_head = draft.lm_head.weight
-                    worker.draft_runner = SimpleNamespace(model=draft)
-                    worker.init_lm_head()
+                    if share_head:
+                        draft.set_embed_and_head(embed, head)
+                    else:
+                        draft.set_embed(embed)
                     self.assertIs(draft.get_input_embeddings().weight, embed)
                     self.assertIs(
                         draft.lm_head.weight, head if share_head else own_head
