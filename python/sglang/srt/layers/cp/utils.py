@@ -425,6 +425,15 @@ def cp_interleave_input_ids(input_ids: Any, forward_batch):
         return cp_shard_hidden_states(input_ids, forward_batch)
 
     physical_tokens = sum(forward_batch.attn_cp_metadata.per_rank_actual_token)
+    from sglang.srt.layers.cp.interleave import (
+        cp_sequence_to_interleave_order,
+        is_interleave_extend,
+    )
+
+    if is_interleave_extend(forward_batch):
+        return cp_sequence_to_interleave_order(
+            input_ids, forward_batch, physical_tokens
+        )
     padded_input_ids = input_ids.new_zeros(physical_tokens)
     padded_input_ids[: input_ids.shape[0]] = input_ids
     return padded_input_ids.view(-1, get_parallel().attn_cp_size).T.flatten()
