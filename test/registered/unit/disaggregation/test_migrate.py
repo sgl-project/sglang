@@ -16,6 +16,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from sglang.srt.disaggregation import migrate, role_switch
+from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.environ import envs
 from sglang.srt.managers.detokenizer_manager import DetokenizerManager
 from sglang.srt.managers.incremental_detokenize import DetokenizeStateTable
@@ -1521,6 +1522,36 @@ class EngineB(Case):
         req.pd_migrate_resumed_len = 4  # as resume_in leaves it
         migrate.clamp_cached_tokens(req)
         self.assertEqual(req.cached_tokens, len(PROMPT))
+
+    def test_a_handed_over_request_names_the_prefill_dp_rank_nobody_registered(self):
+        # The engine's own resolution, for a prefill engine with four DP ranks that are not routed by room: it
+        # registers a room's rank with its bootstrap server when a request arrives there under that room.
+        queue = object.__new__(DecodePreallocQueue)
+        queue.kv_manager = NS(
+            prefill_info_table={"p1:9000": NS(dp_size=4, follow_bootstrap_room=False)}
+        )
+        # a gateway's request: the prefill engine has it too, and its bootstrap server is asked
+        self.assertIsNone(queue._resolve_prefill_dp_rank(request("r")))
+        # A handed-over request's room is the hand-over's own, and the prefill engine hears of it only from the
+        # recompute this engine sends once it has the rank: the wait for the server's answer would not end. So
+        # the rank is named here, and the recompute is routed to it.
+        b = Engine(30001, SCRIPT)
+        req = request("m1-r", bootstrap_room=78, pd_migrate_resume_ids=SCRIPT[:3])
+        self.assertTrue(migrate.resume_in(b.s, req))
+        self.assertEqual(queue._resolve_prefill_dp_rank(req), 78 % 4)
+        asked = req.build_rebootstrap_payload()
+        self.assertEqual(
+            (asked["routed_dp_rank"], asked["disagg_prefill_dp_rank"]), (2, 2)
+        )
+        # the rank the other engine named stands
+        req = request(
+            "m1-r",
+            bootstrap_room=78,
+            disagg_prefill_dp_rank=1,
+            pd_migrate_resume_ids=SCRIPT[:3],
+        )
+        self.assertTrue(migrate.resume_in(b.s, req))
+        self.assertEqual(queue._resolve_prefill_dp_rank(req), 1)
 
 
 if __name__ == "__main__":

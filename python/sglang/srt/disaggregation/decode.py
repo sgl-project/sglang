@@ -1427,6 +1427,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         ):
             return req.bootstrap_room % prefill_info.dp_size
 
+        if migrate.enabled() and req.pd_migrate_resumed_len is not None:
+            # Handed over to this engine under a room of the hand-over's own
+            # (migrate.resume_in). The prefill engine first hears of that room
+            # from the recompute this engine sends once it has the rank, so its
+            # bootstrap server never has a rank to give. Name one; the recompute
+            # is routed to it (Req.build_rebootstrap_payload).
+            req.disagg_prefill_dp_rank = req.bootstrap_room % prefill_info.dp_size
+            return req.disagg_prefill_dp_rank
+
         return None
 
     def _create_receiver_and_enqueue(
