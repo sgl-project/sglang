@@ -1315,7 +1315,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return self.out_proj(fp8)[0]
 
         if (
-            _q38_fp8d.NORM_QUANT
+            _q38_fp8d.norm_quant_on()
             and use_strided_prefill_z
             and not forward_batch.forward_mode.is_target_verify()
         ):

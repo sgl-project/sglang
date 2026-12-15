@@ -158,7 +158,9 @@ def attach(model: torch.nn.Module) -> None:
     # Compile the GEMM and the quant JIT now, not inside the first prefill graph capture.
     for k, (wq, ws) in by_k.items():
         gemm(torch.zeros(MIN_ROWS, k, dtype=torch.bfloat16, device=wq.device), wq, ws)
-    if NORM_QUANT and gdn_norm is not None:
+    if gdn_norm is not None and (
+        norm_quant_on() or "SGLANG_Q38_GDNP_NORM_QUANT" in os.environ.get("SGLANG_TRTL16_AB_ENV", "")
+    ):
         from sglang.kernels.ops.attention.fla import gdn_gnorm_quant as gnq
 
         norm, heads = gdn_norm
@@ -184,9 +186,15 @@ def gdn_in_proj(gdn, hidden_states: torch.Tensor):
     return gemm_q(xq, xs, wq[:w], ws[:w]), gemm_q(xq, xs, wq[w:], ws[w:])
 
 
-# SGLANG_Q38_GDNP_NORM_QUANT=1 (default off; needs FP8D): the GDN prefill gated RMSNorm writes out_proj's e4m3
-# codes and per-token scales itself (gdn_gnorm_quant), bit-identical to the norm, then quant_act.
-NORM_QUANT = ENABLED and os.environ.get("SGLANG_Q38_GDNP_NORM_QUANT", "0") == "1"
+def norm_quant_on() -> bool:
+    """SGLANG_Q38_GDNP_NORM_QUANT=1 (default off; needs FP8D on and running): the GDN prefill gated RMSNorm writes
+    out_proj's e4m3 codes and per-token scales itself (gdn_gnorm_quant), bit-identical to the norm, then quant_act.
+    Read per call (prefill only), so the same-server A/B rig can flip it under prefill graph dual capture."""
+    return (
+        ENABLED
+        and os.environ.get("SGLANG_Q38_GDNP_NORM_QUANT", "0") == "1"
+        and os.environ.get("SGLANG_Q38_FP8D_RUN", "1") == "1"
+    )
 
 
 def gdn_out_norm_quant(gdn, x: torch.Tensor, z: torch.Tensor) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
