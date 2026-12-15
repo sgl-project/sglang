@@ -467,6 +467,8 @@ SNAPSHOT_REQUEST = b"snapshot"
 CURSOR_REQUEST = b"cursor"
 # Version of the snapshot reply. Bump on any incompatible change.
 SNAPSHOT_FORMAT = 1
+# Default seconds from one snapshot export to the next.
+DEFAULT_SNAPSHOT_MIN_INTERVAL = 1.0
 
 
 class SnapshotStatus(enum.IntEnum):
@@ -870,6 +872,11 @@ class ZmqEventPublisher(EventPublisher):
     bind:
         Whether to bind the PUB socket. When unset, preserve the endpoint-based
         heuristic: bind wildcard, IPC and inproc addresses; connect otherwise.
+    snapshot_min_interval:
+        Seconds from one snapshot export to the next. A request shares the
+        last export if that export is at least as new as the stream was when
+        the request arrived; otherwise it waits for the next export, which
+        the requests waiting with it share.
     """
 
     SHUTDOWN_TIMEOUT: float = 1.0
@@ -882,10 +889,13 @@ class ZmqEventPublisher(EventPublisher):
     REPLAY_IDLE_TIMEOUT = 30.0
     MAX_PENDING_SNAPSHOTS = 4
     # Past this many waiting requests, a request gets a busy reply.
-    MAX_WAITING_SNAPSHOTS = 16
+    MAX_WAITING_SNAPSHOTS = 64
     SNAPSHOT_SEND_HWM = 16
-    # (cursor, exported stores) of the last export, until the next batch.
+    # (cursor, exported stores) of the last export, while a request may share
+    # it: one that arrived when the stream was at that cursor or before.
     _exported: Optional[tuple[int, list[bytes]]] = None
+    # time.monotonic() when the last export was made.
+    _last_export: float = float("-inf")
 
     # Snapshots are off unless __init__ is given a snapshot_endpoint.
     _snapshot: Optional[zmq.Socket] = None
@@ -906,6 +916,7 @@ class ZmqEventPublisher(EventPublisher):
         max_queue_size: int = 100_000,
         topic: str = "",
         bind: Optional[bool] = None,
+        snapshot_min_interval: float = DEFAULT_SNAPSHOT_MIN_INTERVAL,
     ) -> None:
         # Storage
         self._event_queue = Queue[Optional[EventBatch]](maxsize=max_queue_size)
@@ -937,9 +948,10 @@ class ZmqEventPublisher(EventPublisher):
             None if snapshot_endpoint is None else KVCacheShadow()
         )
         self._pending_snapshots: OrderedDict[bytes, _SnapshotState] = OrderedDict()
-        # Arrival times of the snapshot requests past MAX_PENDING_SNAPSHOTS,
-        # in arrival order.
-        self._waiting_snapshots: OrderedDict[bytes, float] = OrderedDict()
+        # (arrival time, last published sequence at arrival) of the snapshot
+        # requests that wait for a slot or for the interval, in arrival order.
+        self._waiting_snapshots: OrderedDict[bytes, tuple[float, int]] = OrderedDict()
+        self._snapshot_min_interval = snapshot_min_interval
         self._last_seq = -1
         self._publisher_id: Optional[bytes] = (
             None if snapshot_endpoint is None else os.urandom(16)
@@ -1165,8 +1177,7 @@ class ZmqEventPublisher(EventPublisher):
 
                 self._buffer.append((seq, payload))
                 self._last_seq = seq
-                # An export is shared only by requests at its cursor.
-                self._exported = None
+                self._release_export()
                 self._event_queue.task_done()
 
             except Exception as e:
@@ -1211,12 +1222,17 @@ class ZmqEventPublisher(EventPublisher):
             self._waiting_snapshots
             and len(self._pending_snapshots) < self.MAX_PENDING_SNAPSHOTS
         ):
-            client_id, since = self._waiting_snapshots.popitem(last=False)
+            client_id, (since, arrived_at) = next(iter(self._waiting_snapshots.items()))
             if time.monotonic() - since >= self.REPLAY_IDLE_TIMEOUT:
                 # Its subscriber has stopped waiting for it.
+                del self._waiting_snapshots[client_id]
                 logger.warning("Snapshot request of %r expired waiting", client_id)
                 continue
-            self._start_snapshot(client_id)
+            if not self._can_start_snapshot(arrived_at):
+                # Requests wait in arrival order until the interval is over.
+                break
+            del self._waiting_snapshots[client_id]
+            self._start_snapshot(client_id=client_id, arrived_at=arrived_at)
         self._send_pending(what="Snapshot")
 
     def _receive_snapshot_request(self) -> None:
@@ -1237,8 +1253,8 @@ class ZmqEventPublisher(EventPublisher):
         if len(self._waiting_snapshots) >= self.MAX_WAITING_SNAPSHOTS:
             self._send_busy(client_id)
             return
-        # Started in arrival order once a slot is free.
-        self._waiting_snapshots[client_id] = time.monotonic()
+        # Started in arrival order once a slot is free and the interval allows.
+        self._waiting_snapshots[client_id] = (time.monotonic(), self._last_seq)
 
     def _send_busy(self, client_id: bytes) -> None:
         """Turn a request away while too many wait: one empty chunk marked
@@ -1254,10 +1270,14 @@ class ZmqEventPublisher(EventPublisher):
         except zmq.ZMQError as error:
             logger.debug("Dropping busy reply for %r: %s", client_id, error)
 
-    def _start_snapshot(self, client_id: bytes) -> None:
+    def _start_snapshot(self, client_id: bytes, arrived_at: int) -> None:
         # Taken on the publishing thread, between two batches, so the state
-        # is exactly the one after batch `_last_seq`.
+        # is exactly the one after batch `_last_seq`, unless the request
+        # shares the last export.
         cursor = self._last_seq
+        shared = self._shared_export_cursor(arrived_at)
+        if self._shadow is not None and shared is not None:
+            cursor = shared
         try:
             chunks = self._snapshot_chunks(cursor=cursor, status=self._shadow_status())
         except Exception:
@@ -1299,6 +1319,35 @@ class ZmqEventPublisher(EventPublisher):
             "topic": self._topic,
         }
 
+    def _can_start_snapshot(self, arrived_at: int) -> bool:
+        """Whether the oldest waiting request, which arrived when the stream
+        was at `arrived_at`, can start now: at once when it shares the last
+        export or gets a FAILED reply, otherwise once snapshot_min_interval
+        seconds have passed since the last export."""
+        if self._shadow is None:
+            # A FAILED reply exports nothing.
+            return True
+        if self._shared_export_cursor(arrived_at) is not None:
+            return True
+        return time.monotonic() - self._last_export >= self._snapshot_min_interval
+
+    def _shared_export_cursor(self, arrived_at: int) -> Optional[int]:
+        """The last export's cursor if a request that arrived when the stream
+        was at `arrived_at` may share it: the export then covers everything
+        published before the request, as one taken at its arrival would."""
+        if self._exported is not None and self._exported[0] >= arrived_at:
+            return self._exported[0]
+        return None
+
+    def _release_export(self) -> None:
+        """After a live batch, keep the last export only while a waiting
+        request may still share it."""
+        if self._exported is not None and not any(
+            arrived_at <= self._exported[0]
+            for _since, arrived_at in self._waiting_snapshots.values()
+        ):
+            self._exported = None
+
     def _shadow_status(self) -> SnapshotStatus:
         if self._shadow is None:
             return SnapshotStatus.FAILED
@@ -1314,6 +1363,7 @@ class ZmqEventPublisher(EventPublisher):
         if status == SnapshotStatus.OK:
             assert self._shadow is not None
             if self._exported is None or self._exported[0] != cursor:
+                self._last_export = time.monotonic()
                 self._exported = (cursor, self._shadow.export())
             pieces = self._exported[1]
         return _SnapshotChunks(
@@ -1487,6 +1537,14 @@ class KVEventsConfig(BaseModel):
     snapshot_endpoint: Optional[str] = None
     """The zmq endpoint that serves a snapshot of the current cache state."""
 
+    snapshot_min_interval: float = DEFAULT_SNAPSHOT_MIN_INTERVAL
+    """Seconds from one snapshot export to the next. A snapshot request at a
+    newer cursor waits for the next export, which the requests waiting with it
+    share, so a client that asks in a loop costs one export per interval. 0
+    exports at every new cursor. A waiting request expires after 30 seconds,
+    so the interval must be shorter.
+    """
+
     buffer_steps: int = 10_000
     """The number of steps to cache for replay endpoint. Will only save
     events from the last N steps for the replay endpoint.
@@ -1522,6 +1580,16 @@ class KVEventsConfig(BaseModel):
                 'snapshot_endpoint cannot be used with "format": "dynamo": '
                 "it adds a publisher id to every batch, which the Dynamo "
                 "decoder rejects"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_snapshot_min_interval(self) -> "KVEventsConfig":
+        timeout = ZmqEventPublisher.REPLAY_IDLE_TIMEOUT
+        if not 0 <= self.snapshot_min_interval < timeout:
+            raise ValueError(
+                f"snapshot_min_interval must be at least 0 and below {timeout:g} "
+                "seconds, how long a snapshot request may wait"
             )
         return self
 

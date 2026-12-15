@@ -21,6 +21,7 @@ import zmq
 
 from sglang.srt.disaggregation.kv_events import (
     CURSOR_REQUEST,
+    DEFAULT_SNAPSHOT_MIN_INTERVAL,
     SNAPSHOT_FORMAT,
     SNAPSHOT_REQUEST,
     AllBlocksCleared,
@@ -779,18 +780,26 @@ class TestSnapshotSocket(CustomTestCase):
         _cursor, chunks = self._request()
         self.assertIsNone(chunks)
 
-    def test_requests_at_one_cursor_share_one_export(self):
-        publisher = self._publisher(snapshot_endpoint=self.snapshot)
-        sub = self._subscribe()
-        self._first_seq(publisher=publisher, sub=sub)
+    def _count_exports(self, publisher):
+        """The time of each export from now on, as the publisher records it."""
+        times = []
         export = publisher._shadow.export
-        calls = []
 
         def counting():
-            calls.append(None)
+            times.append(publisher._last_export)
             return export()
 
         publisher._shadow.export = counting
+        return times
+
+    def test_requests_at_one_cursor_share_one_export(self):
+        # No interval, so the request at the next cursor exports at once.
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, snapshot_min_interval=0
+        )
+        sub = self._subscribe()
+        self._first_seq(publisher=publisher, sub=sub)
+        calls = self._count_exports(publisher)
         cursor, chunks = self._request()
         again, more = self._request()
         self.assertEqual(
@@ -802,6 +811,135 @@ class TestSnapshotSocket(CustomTestCase):
         self._recv(sub)
         self._request()
         self.assertEqual(len(calls), 2)
+
+    def _export_then_move_on(self, interval):
+        """A publisher with ``interval`` that exported once and published a
+        batch since; the subscriber, the export times and that batch's seq."""
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, snapshot_min_interval=interval
+        )
+        sub = self._subscribe()
+        self._first_seq(publisher=publisher, sub=sub)
+        exports = self._count_exports(publisher)
+        self._request()
+        publisher.publish(KVEventBatch(ts=0.0, events=[]))
+        seq, _ = self._recv(sub)
+        return publisher, sub, exports, seq
+
+    def test_request_at_the_last_exports_cursor_shares_it_at_once(self):
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, snapshot_min_interval=20
+        )
+        sub = self._subscribe()
+        self._first_seq(publisher=publisher, sub=sub)
+        exports = self._count_exports(publisher)
+        cursor, _chunks = self._request()
+        # Within the subscriber's 5 s receive timeout, not after 20 s.
+        again, _chunks = self._request()
+        self.assertEqual(again, cursor)
+        self.assertEqual(len(exports), 1)
+
+    def test_request_at_a_newer_cursor_waits_for_the_interval(self):
+        _publisher, _sub, exports, seq = self._export_then_move_on(interval=0.5)
+        cursor, _chunks = self._request()
+        self.assertGreaterEqual(cursor, seq)
+        self.assertEqual(len(exports), 2)
+        self.assertGreaterEqual(exports[1] - exports[0], 0.5)
+
+    def test_requests_that_wait_together_share_one_export(self):
+        _publisher, _sub, exports, seq = self._export_then_move_on(interval=0.5)
+        dealers = [self._dealer(self.snapshot) for _ in range(3)]
+        for dealer in dealers:
+            dealer.send_multipart([b"", SNAPSHOT_REQUEST])
+        cursors = set()
+        for dealer in dealers:
+            _delimiter, header, _batch = dealer.recv_multipart()
+            cursors.add(msgspec.msgpack.decode(header, type=KVSnapshotHeader).cursor)
+        self.assertEqual(cursors, {seq})
+        self.assertEqual(len(exports), 2)
+
+    def test_cursor_request_is_answered_while_a_snapshot_waits(self):
+        _publisher, _sub, _exports, seq = self._export_then_move_on(interval=20)
+        waiting = self._dealer(self.snapshot)
+        waiting.send_multipart([b"", SNAPSHOT_REQUEST])
+        header = self._cursor()
+        self.assertEqual((header.status, header.cursor), (SnapshotStatus.OK, seq))
+        self.assertFalse(waiting.poll(100, zmq.POLLIN))
+
+    def test_failed_shadow_answers_without_waiting(self):
+        publisher, sub, _exports, _seq = self._export_then_move_on(interval=20)
+        publisher.publish(KVEventBatch(ts=0.0, events=[misaligned_store()]))
+        self._recv(sub)
+        # Within the subscriber's 5 s receive timeout, not after 20 s.
+        _cursor, chunks = self._request()
+        self.assertIsNone(chunks)
+
+    def test_a_client_asking_in_a_loop_costs_one_export_per_interval(self):
+        # A router in a crash loop connects and asks again, each time at a
+        # newer cursor.
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, snapshot_min_interval=0.2
+        )
+        sub = self._subscribe()
+        self._first_seq(publisher=publisher, sub=sub)
+        exports = self._count_exports(publisher)
+        requests = 0
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            publisher.publish(KVEventBatch(ts=0.0, events=[]))
+            seq, _ = self._recv(sub)
+            cursor, _chunks = self._request()
+            self.assertGreaterEqual(cursor, seq)
+            requests += 1
+        self.assertEqual(len(exports), requests)
+        gaps = [later - earlier for earlier, later in zip(exports, exports[1:])]
+        self.assertGreaterEqual(min(gaps), 0.2)
+
+    def test_a_waiting_request_keeps_its_export_across_a_live_batch(self):
+        # A reply nobody reads holds the only slot. A request that waits for it
+        # keeps the export taken before it arrived, though a live batch
+        # follows, and gets it once the slot frees, well before the interval.
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, snapshot_min_interval=20
+        )
+        publisher.MAX_PENDING_SNAPSHOTS = 1
+        sub = self._subscribe()
+        self._first_seq(publisher=publisher, sub=sub)
+        stores = [
+            device_store(i + 1)
+            for i in range(2 * ZmqEventPublisher.SNAPSHOT_SEND_HWM + 8)
+        ]
+        with patch.object(KVCacheShadow, "EVENTS_PER_CHUNK", 1):
+            publisher.publish(KVEventBatch(ts=0.0, events=stores))
+            cursor, _ = self._recv(sub)
+            # Set before connecting, so a reply of this size stays pending.
+            stalled = self.ctx.socket(zmq.DEALER)
+            self.addCleanup(stalled.close, 0)
+            stalled.setsockopt(zmq.RCVHWM, 1)
+            stalled.connect(self.snapshot)
+            stalled.send_multipart([b"", SNAPSHOT_REQUEST])
+            self._wait_for(lambda: publisher._pending_snapshots)
+            waiting = self._dealer(self.snapshot)
+            waiting.send_multipart([b"", SNAPSHOT_REQUEST])
+            self._wait_for(lambda: publisher._waiting_snapshots)
+            publisher.publish(KVEventBatch(ts=0.0, events=[]))
+            self._recv(sub)
+            stalled.close(linger=0)
+            _delimiter, header, _batch = waiting.recv_multipart()
+        header = msgspec.msgpack.decode(header, type=KVSnapshotHeader)
+        self.assertEqual((header.status, header.cursor), (SnapshotStatus.OK, cursor))
+
+    def _wait_for(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.001)
+
+    def test_snapshot_min_interval_reaches_the_publisher(self):
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, snapshot_min_interval=1.5
+        )
+        self.assertEqual(publisher._snapshot_min_interval, 1.5)
 
     def test_status_numbers_are_fixed(self):
         # Subscribers read the status as a number.
@@ -849,14 +987,7 @@ class TestSnapshotBackpressure(CustomTestCase):
         shadow = KVCacheShadow()
         encoder = msgspec.msgpack.Encoder()
         for i in range(self.CHUNKS):
-            event = BlockStored(
-                block_hashes=[i + 1],
-                parent_block_hash=None,
-                token_ids=[i],
-                block_size=1,
-                lora_id=None,
-                medium=GPU,
-            )
+            event = device_store(i + 1)
             shadow.apply(event=event, encoded=encoder.encode(event))
         # Exercise the real socket setup and snapshot loop on the test thread.
         publisher = ZmqEventPublisher.__new__(ZmqEventPublisher)
@@ -870,6 +1001,7 @@ class TestSnapshotBackpressure(CustomTestCase):
         publisher._topic = "kv@prefill@model"
         publisher._dp_rank = 0
         publisher._pack = encoder
+        publisher._snapshot_min_interval = DEFAULT_SNAPSHOT_MIN_INTERVAL
         publisher._snapshot_socket_setup()
         self.publisher = publisher
 
@@ -982,15 +1114,15 @@ class TestSnapshotBackpressure(CustomTestCase):
 
     def test_repeated_request_while_waiting_is_ignored(self):
         _stalled, waiting = self._stall_and_wait()
-        since = self.publisher._waiting_snapshots[b"waiting"]
+        arrival = self.publisher._waiting_snapshots[b"waiting"]
         self._request(waiting)
-        # Not answered busy, and the request keeps its arrival time.
+        # Not answered busy, and the request keeps its arrival.
         self.assertFalse(waiting.poll(100, zmq.POLLIN))
-        self.assertEqual(dict(self.publisher._waiting_snapshots), {b"waiting": since})
+        self.assertEqual(dict(self.publisher._waiting_snapshots), {b"waiting": arrival})
 
     def test_request_that_waited_too_long_is_dropped(self):
         _stalled, waiting = self._stall_and_wait()
-        since = self.publisher._waiting_snapshots[b"waiting"]
+        since, _arrived_at = self.publisher._waiting_snapshots[b"waiting"]
         # One round expires the stalled reply, the next drops the request
         # that waited as long.
         logs = self._serve_past_the_idle_timeout(since=since, rounds=2)
@@ -1042,6 +1174,39 @@ class TestSnapshotBackpressure(CustomTestCase):
         self.assertIn("Snapshot expired", logs[0])
         self.assertEqual(self._collect(waiting), list(range(self.CHUNKS)))
 
+    def test_request_that_waited_for_a_slot_shares_the_export_after_a_batch(self):
+        # The second request arrived when the stream was at the export's
+        # cursor, so that export covers it: once the slot frees it gets the
+        # export, instead of waiting out an interval for a new one. A request
+        # that arrives after the batch is not covered, and waits.
+        self.publisher.MAX_PENDING_SNAPSHOTS = 1
+        self.publisher._snapshot_min_interval = 20
+        stalled = self._client(b"stalled")
+        self._request(stalled)
+        waiting = self._client(b"waiting")
+        self._request(waiting)
+        # A live batch after the export.
+        self.publisher._last_seq = 1
+        self.publisher._release_export()
+        later = self._client(b"later")
+        self._request(later)
+        self.assertEqual(self._collect(stalled), list(range(self.CHUNKS)))
+        self.assertEqual(self._collect(waiting), list(range(self.CHUNKS)))
+        self.assertEqual(self.publisher._exported[0], 0)
+        # The slot is free again: the later request would start now if it
+        # shared the older export, but it waits for the interval.
+        for _ in range(3):
+            self.publisher._service_snapshot()
+        self.assertEqual(list(self.publisher._waiting_snapshots), [b"later"])
+
+    def test_export_is_released_after_a_batch_unless_a_request_shares_it(self):
+        client = self._client(b"reader")
+        self._request(client)
+        self.assertEqual(self.publisher._exported[0], 0)
+        self.publisher._last_seq = 1
+        self.publisher._release_export()
+        self.assertIsNone(self.publisher._exported)
+
 
 class TestKVEventsConfig(CustomTestCase):
     def test_dynamo_format_refuses_a_snapshot_endpoint(self):
@@ -1050,6 +1215,17 @@ class TestKVEventsConfig(CustomTestCase):
         KVEventsConfig.from_cli(json.dumps({"publisher": "zmq", "format": "dynamo"}))
         with self.assertRaisesRegex(ValueError, "publisher id"):
             KVEventsConfig.from_cli(json.dumps({**config, "format": "dynamo"}))
+
+    def test_snapshot_min_interval_is_shorter_than_a_request_may_wait(self):
+        self.assertEqual(KVEventsConfig().snapshot_min_interval, 1.0)
+        for interval in (0, 0.5, 29.9):
+            config = KVEventsConfig.from_cli(
+                json.dumps({"snapshot_min_interval": interval})
+            )
+            self.assertEqual(config.snapshot_min_interval, interval)
+        for interval in (-1, 30):
+            with self.assertRaisesRegex(ValueError, "snapshot_min_interval"):
+                KVEventsConfig.from_cli(json.dumps({"snapshot_min_interval": interval}))
 
 
 class TestSnapshotDescriptor(CustomTestCase):
@@ -1176,6 +1352,18 @@ def random_batches(rng, steps):
 
 def decode(frame):
     return msgspec.msgpack.decode(frame, type=KVEventBatch)
+
+
+def device_store(*block_hashes):
+    """A device store of one-token blocks, each token its block's hash."""
+    return BlockStored(
+        block_hashes=list(block_hashes),
+        parent_block_hash=None,
+        token_ids=list(block_hashes),
+        block_size=1,
+        lora_id=None,
+        medium=GPU,
+    )
 
 
 def misaligned_store():
