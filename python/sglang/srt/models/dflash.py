@@ -1486,7 +1486,7 @@ class DFlashDraftModel(nn.Module):
                 )
         dt = self._embed_cast_dtype
         hidden_states = input_embeds if dt is None else input_embeds.to(dt)
-        if self.hc_mixer is not None:
+        if self.use_hc:
             hidden_states = hidden_states.repeat(1, self.hc_count)
         residual: Optional[torch.Tensor] = None
         attn_kwargs = {}
@@ -1510,7 +1510,7 @@ class DFlashDraftModel(nn.Module):
             )
 
         if hidden_states.numel() != 0:
-            if self.hc_mixer is not None:
+            if self.use_hc:
                 hidden_states, _ = self.hc_mixer.mix(hidden_states)
             elif residual is None:
                 hidden_states = self.norm(hidden_states)
