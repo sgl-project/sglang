@@ -37,7 +37,6 @@ from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     is_health_check_req,
     page_indices_for_request,
-    state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
@@ -881,6 +880,8 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_on: bool = False
     # Counters are created only when the PP prefill loop enables early send.
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
+    # Set when --disaggregation-enable-kv-checksum is on.
+    kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
     # Event of the newest forward launched before the current iteration of the PP
@@ -2232,23 +2233,6 @@ class SchedulerDisaggregationPrefillMixin:
             req
         ):
             return  # Sent when this stage's forward of it ended.
-        computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
-        if computer is not None and end_idx == len(req.origin_input_ids):
-            if is_health_check_req(req):
-                digest = signature = 0
-            else:
-                # Only the pages this prefill sends; decode digests the same
-                # range of its row, past the prefix it promised at bootstrap.
-                start_idx = req.disagg_decode_prefix_len
-                page_indices_gpu = page_indices_for_request(
-                    self, req, end_idx, start_idx=start_idx
-                )
-                state_indices = state_indices_for_request(
-                    self, req, end_idx, start_idx=start_idx
-                )
-                digest = computer.compute(page_indices_gpu, state_indices)
-                signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
-            self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
         self._send_kv(req, end_idx)
 
     def _send_kv(
@@ -2514,6 +2498,22 @@ class SchedulerDisaggregationPrefillMixin:
             # ids instead.
             ledger_state_indices = [_rows_on_device(p) for p in state_indices]
             state_indices = [_rows_on_host(p) for p in state_indices]
+            computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
+            if computer is not None:
+                if is_health_check_req(req):
+                    digest = signature = 0
+                else:
+                    # The pages past the prefix decode promised at bootstrap, and
+                    # the state rows this send ships; decode digests its own.
+                    page_indices_gpu = page_indices_for_request(
+                        self, req, end_idx, start_idx=req.disagg_decode_prefix_len
+                    )
+                    digest = computer.compute(page_indices_gpu, ledger_state_indices)
+                    signature = (
+                        self.disagg_prefill_bootstrap_queue.kv_checksum_signature
+                    )
+                # The last segment's send below carries the metadata row.
+                self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
 
         if self.enable_staging:
             # One sender.send per grid slot; the sender's cumulative page
