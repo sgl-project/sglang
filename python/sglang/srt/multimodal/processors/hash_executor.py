@@ -46,24 +46,32 @@ class MultimodalHashExecutor:
         )
         self._slots = asyncio.Semaphore(max_workers)
 
-    async def set_pad_values(self, items: list[MultimodalDataItem]) -> None:
+    async def set_host_pad_values(self, items: list[MultimodalDataItem]) -> None:
+        """Identify host-resident items once, before they fan out to every rank.
+
+        Device-resident items keep their receiver-side hash, as does everything
+        under SGLANG_MM_BUFFER_SIZE_MB, where the receiver hashes a float32 copy.
+        """
+        if envs.SGLANG_MM_BUFFER_SIZE_MB.get() <= 0:
+            await self.set_pad_values(items, host_only=True)
+
+    async def set_pad_values(
+        self, items: list[MultimodalDataItem], *, host_only: bool = False
+    ) -> None:
         cpu_items = []
         for item in items:
             if not isinstance(item, MultimodalDataItem):
                 continue
+            on_host = _is_cpu_feature(
+                (item.feature, item.precomputed_embeddings, item.model_specific_data)
+            )
             if (
                 item.identity is None
+                and on_host
                 and not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
-                and _is_cpu_feature(
-                    (
-                        item.feature,
-                        item.precomputed_embeddings,
-                        item.model_specific_data,
-                    )
-                )
             ):
                 cpu_items.append(item)
-            else:
+            elif on_host or not host_only:
                 item.set_pad_value()
 
         if not cpu_items:

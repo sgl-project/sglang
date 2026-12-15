@@ -9,6 +9,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.mm_utils import hash_feature_digest
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalDataItem
 from sglang.srt.multimodal.modality import Modality
@@ -123,6 +124,21 @@ class TestMultimodalHashExecutor(unittest.IsolatedAsyncioTestCase, CustomTestCas
         self.assertEqual(overridden.hash, 1234)
         self.assertEqual(padded.padding_values(), expected_padding)
         self.assertEqual(device_item.identity, b"d" * 32)
+
+    async def test_host_pass_leaves_receiver_hashed_items_alone(self):
+        """The default tokenizer pass skips items that main's receivers hash differently."""
+        host = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
+        device = MultimodalDataItem(
+            modality=Modality.IMAGE, feature=torch.empty(4, device="meta")
+        )
+        buffered = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
+        await self.executor.set_host_pad_values([host, device])
+        # The receiver's GPU hash buffer hashes a float32 copy instead.
+        with envs.SGLANG_MM_BUFFER_SIZE_MB.override(16):
+            await self.executor.set_host_pad_values([buffered])
+        self.assertIsNotNone(host.identity)
+        self.assertEqual((device.identity, device.pad_value), (None, None))
+        self.assertIsNone(buffered.identity)
 
     async def test_cancelled_native_reader_keeps_capacity_until_finished(self):
         """Repeated cancellation cannot admit another reader or free its input."""

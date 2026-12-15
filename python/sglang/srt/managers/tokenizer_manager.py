@@ -1843,10 +1843,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if self._can_strip_decode_mm_features(obj)
             else []
         )
+        hash_executor = self.mm_processor.hash_executor
         if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
-            await self.mm_processor.hash_executor.set_pad_values(mm_inputs.mm_items)
-        elif strippable_items:
-            await self.mm_processor.hash_executor.set_pad_values(strippable_items)
+            await hash_executor.set_pad_values(mm_inputs.mm_items)
+        else:
+            await hash_executor.set_host_pad_values(mm_inputs.mm_items)
+            if strippable_items:
+                await hash_executor.set_pad_values(strippable_items)
 
         if not strippable_items:
             return mm_inputs

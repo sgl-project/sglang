@@ -1,12 +1,15 @@
 import asyncio
+import copy
 import json
 import tempfile
 import unittest
 from array import array
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
 import torch
 import zmq
 from torch.testing import assert_close
@@ -23,6 +26,7 @@ from sglang.srt.managers import io_struct, mm_utils, req, req_types, tokenizer_m
 from sglang.srt.mem_cache import base_prefix_cache, common, radix_cache
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models import glm5_next, glm5_next_nextn, registry
+from sglang.srt.multimodal.cache import identity as identity_module
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors import base_processor, hash_executor
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy as Ipc
@@ -40,7 +44,65 @@ _OPT = type("MetadataOnly", (), {"supports_pd_decode_metadata_only_mm_inputs": T
 _SUB, _PLAIN = type("Sub", (_OPT,), {}), type("Plain", (), {})
 _PROXY, _OUT = type("_PROXY", (), {}), req_types.MultimodalProcessorOutput
 _CFG = {"disaggregation_mode": "decode", "disaggregation_transfer_backend": "mooncake"}
+_RESOLVE = "resolve_multimodal_item_identity"
 _REQ = {"video_data": ["v.mp4"], "sampling_params": {"max_new_tokens": 1}}
+
+
+def _rand(*shape, dtype=torch.bfloat16, seed=0):
+    return torch.randn(*shape, generator=torch.Generator().manual_seed(seed)).to(dtype)
+
+
+def _grid(*grid):
+    return torch.tensor([list(grid)])
+
+
+def _image(feature, offset, modality=Modality.IMAGE, **metadata):
+    Item, offsets = req_types.MultimodalDataItem, [(offset, offset + 3)]
+    item = Item(modality=modality, feature=feature, offsets=offsets)
+    item.model_specific_data = metadata
+    return item
+
+
+def _production_layouts():
+    """Item layouts that the production VLM processors hand to transport."""
+    kimi = _image(_rand(64, 588, seed=5), 1, grid_thws=_grid(1, 8, 8))
+    # Kimi-K3 hashes before its host copy (precompute_hash_before_cpu_transfer).
+    kimi.set_pad_value()
+    emb = req_types.MultimodalDataItem(
+        modality=Modality.IMAGE, format=_EMB, offsets=[(1, 4)]
+    )
+    emb.precomputed_embeddings = _rand(4, 64, seed=6)
+    emb.model_specific_data = {"image_grid_thw": _grid(1, 4, 4)}
+    return {
+        "deepseek_v41": [_image(_rand(96, 588, seed=1), 1, n_vit_h=8, n_vit_w=12)],
+        "qwen3_vl_qwen35_qwen38": [
+            _image(_rand(64, 1536, seed=3), 1, image_grid_thw=_grid(1, 8, 8)),
+            _image(
+                _rand(128, 1536, seed=2),
+                6,
+                Modality.VIDEO,
+                video_grid_thw=_grid(2, 8, 8),
+                second_per_grid_ts=[0.5],
+            ),
+        ],
+        "glm5": [
+            _image(
+                _rand(64, 1176, dtype=torch.float32, seed=4),
+                1,
+                image_grid_thw=_grid(1, 8, 8),
+            )
+        ],
+        "minimax_m3": [
+            _image(_rand(64, 1536, seed=7), 1, image_grid_thw=_grid(1, 8, 8)),
+            _image(_rand(16, 1536, seed=8), 6, image_grid_thw=_grid(1, 4, 4)),
+        ],
+        "kimi_k3": [kimi],
+        "epd_embeddings": [emb],
+        "strided_and_numpy": [
+            _image(_rand(64, 96, seed=9).t(), 1, image_sizes=[(8, 12)]),
+            _image(np.arange(4096, dtype=np.uint8).reshape(64, 64), 6),
+        ],
+    }
 
 
 class _Processor(base_processor.BaseMultimodalProcessor):
@@ -255,6 +317,44 @@ class TestPDDecodeMMFeatures(CustomTestCase):
             for attr in ("identity", "pad_value"):
                 drop = ((out := self._output()).mm_items[0], attr)
                 self.assertIsNone(getattr(run_mixed(out, 1), attr))
+
+    def test_scheduler_reuses_tokenizer_identity(self):
+        """Prefix and embedding-cache keys stay main's, and no rank hashes again.
+
+        The reference run sends no identity, as old payloads do; the receiver hashes.
+        """
+        resolve = identity_module.resolve_multimodal_item_identity
+        hasher, skip = hash_executor.MultimodalHashExecutor, AsyncMock()
+
+        def receive(items, placement):
+            out = _OUT(input_ids=list(range(12)), mm_items=copy.deepcopy(items))
+            with placement:
+                recv, _ = self._dispatch(out, disaggregation_mode="null")
+            calls = []
+
+            def counted(**kwargs):
+                calls.append(kwargs)
+                return resolve(**kwargs)
+
+            with patch.object(identity_module, _RESOLVE, counted):
+                mm = req_types.MultimodalInputs.from_processor_output(recv.mm_inputs)
+            return mm.mm_items, len(calls)
+
+        for name, items in _production_layouts().items():
+            for use_pickle in (True, False):
+                receiver_hashes = patch.object(hasher, "set_host_pad_values", skip)
+                with (
+                    self.subTest(model=name, pickle_ipc=use_pickle),
+                    patch.object(io_struct, "_USE_PICKLE_IPC", use_pickle),
+                ):
+                    ref, ref_hashes = receive(items, receiver_hashes)
+                    got, hashes = receive(items, nullcontext())
+                    unhashed = sum(it.identity is None for it in items)
+                    self.assertEqual((ref_hashes, hashes), (unhashed, 0))
+                    for it, exp in zip(got, ref, strict=True):
+                        self.assertEqual(it.processor_fingerprint, _FP)
+                        self.assertEqual(it.identity, exp.identity)
+                        self.assertEqual(it.pad_values, exp.pad_values)
 
     def test_ineligible_opt_in_and_draft_resolution(self):
         opt, po = "supports_pd_decode_metadata_only_mm_inputs", patch.object
