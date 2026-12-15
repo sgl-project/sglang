@@ -131,8 +131,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         set_graph_pool_id(self._pool)
         self._capture_stream = stream
         self._shared_output_buffer = None
-        self.begin_cuda_graph_capture()
         try:
+            self.begin_cuda_graph_capture()
             with self.replay_session():
                 yield
         finally:
@@ -140,6 +140,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 self.end_cuda_graph_capture()
             finally:
                 self._capture_stream = None
+                # A failed first warmup leaves no graph keeping the pool alive.
+                if not self._graphs:
+                    self.cleanup()
 
     def capture_one(
         self,

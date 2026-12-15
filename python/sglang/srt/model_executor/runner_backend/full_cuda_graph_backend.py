@@ -142,6 +142,9 @@ class FullCudaGraphBackend(BaseGraphBackend):
             yield
         finally:
             self._capture_stream = None
+            # A failed first warmup leaves no graph keeping the pool alive.
+            if not self._graphs:
+                self.cleanup()
 
     def capture_one(
         self,
