@@ -234,13 +234,19 @@ class SchedulerOutputStreamer:
         reqs: List[Req],
         return_logprob: bool,
         skip_req: Optional[Req] = None,
+        *,
+        force: bool = False,
     ):
-        """Stream the output to detokenizer."""
+        """Stream the output to detokenizer.
+
+        ``force`` sends a chunk for every streaming request, regardless of
+        ``stream_interval`` and stop-string prefixes.
+        """
         if self.defer_outputs:
             # The scheduler releases held requests after their work completes.
             reqs = [req for req in reqs if not req.defer_output]
         if self.is_generation:
-            self._stream_output_generation(reqs, return_logprob, skip_req)
+            self._stream_output_generation(reqs, return_logprob, skip_req, force=force)
         else:  # embedding or reward model
             self._stream_output_embedding(reqs)
 
@@ -264,6 +270,7 @@ class SchedulerOutputStreamer:
         return_logprob: bool,
         skip_req: Optional[Req] = None,
         is_idle_batch: bool = False,
+        force: bool = False,
     ):
         return_hidden_states = any(
             req.return_hidden_states for req in reqs if req is not skip_req
@@ -288,6 +295,7 @@ class SchedulerOutputStreamer:
             disaggregation_mode=current_disaggregation_mode(),
             default_stream_interval=get_serving().stream_interval,
             default_force_stream_interval=DEFAULT_FORCE_STREAM_INTERVAL,
+            force=force,
             build_request_stats=self.build_request_stats,
             is_request_level_customized_info_key=(
                 self.is_request_level_customized_info_key
@@ -460,6 +468,8 @@ class _GenerationStreamAccumulator:
     disaggregation_mode: DisaggregationMode
     default_stream_interval: int
     default_force_stream_interval: int
+    # See SchedulerOutputStreamer.stream_output.
+    force: bool = False
     build_request_stats: Callable[[Req], RequestOutputStats]
     is_request_level_customized_info_key: Callable[[str], bool]
     current_weight_version: Optional[str]
@@ -587,7 +597,9 @@ class _GenerationStreamAccumulator:
                 req.finished_len = len(req.output_ids)
             should_output = True
         else:
-            if req.stream:
+            if req.stream and self.force:
+                should_output = True
+            elif req.stream:
                 stream_interval = (
                     req.sampling_params.stream_interval or self.default_stream_interval
                 )

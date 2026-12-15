@@ -636,11 +636,9 @@ class Engine(EngineScoreMixin, EngineBase):
         generator = self.tokenizer_manager.generate_request(obj, None)
 
         if stream is True:
-            if late_bind.engine_waits_for_bind(server_args=self.server_args, obj=obj):
-                # PD prefill late binding: the caller routes the decode leg when
-                # this returns, so return once the prefill streams its bind chunk.
-                return await late_bind.hold_until_first_output(generator)
-            return generator
+            # PD prefill late binding: the caller routes the decode leg when this
+            # returns, so return once the prefill streams its bind chunk.
+            return await late_bind.maybe_hold_until_bind(obj, generator)
         else:
             return await generator.__anext__()
 

@@ -963,18 +963,18 @@ class TestPrefillResultPolling(CustomTestCase):
                 req.metadata_buffer_index = 0
                 scheduler = _Scheduler([batch, None, None], {1: _result()}, {1: 1})
                 scheduler.output_streamer = SimpleNamespace(stream_output=Mock())
-                with envs.SGLANG_PD_LATE_BIND.override(late_bind_on):
-                    _run_loop(
-                        scheduler,
-                        disaggregation_mode="prefill",
-                        optimistic_prefill_attempts=1,
-                    )
+                scheduler.disagg_prefill_late_bind = late_bind_on
+                _run_loop(
+                    scheduler,
+                    disaggregation_mode="prefill",
+                    optimistic_prefill_attempts=1,
+                )
 
                 self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
                 scheduler.send_kv.assert_not_called()
                 stream = scheduler.output_streamer.stream_output
                 if late_bind_on:
-                    stream.assert_called_once_with([req], False, None)
+                    stream.assert_called_once_with([req], False, None, force=True)
                 else:
                     stream.assert_not_called()
 

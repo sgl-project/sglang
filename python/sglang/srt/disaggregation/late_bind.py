@@ -9,7 +9,9 @@ on a PD prefill server that prefills before bootstrap
 
 * ``Engine.async_generate(stream=True)`` returns only once the scheduler has
   streamed a first ("bind") chunk for the request, so the decode engine is
-  chosen against the decode load at that moment;
+  chosen against the decode load at that moment. A caller that streams from
+  ``TokenizerManager.generate_request`` directly (Dynamo's native ``/generate``
+  handler, for example) gets the same hold from ``maybe_hold_until_bind``;
 * the scheduler streams the bind chunk once the request cannot progress without
   a decode peer: its prefill is done and its KV is parked, or it waits in the
   bootstrap queue and may not prefill before bootstrap. So no request waits for
@@ -27,28 +29,26 @@ from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_disagg
 
 
-def _late_binds(*, disaggregation_mode: str, optimistic_prefill_attempts: int) -> bool:
-    # Without optimistic prefill a request runs only after its bootstrap, which
-    # would wait for the bind chunk: late binding stays off.
-    return disaggregation_mode == "prefill" and optimistic_prefill_attempts > 0
+def late_binds() -> bool:
+    """Whether this server late-binds, from the resolved server args.
 
-
-def scheduler_late_binds() -> bool:
+    The engine and the scheduler both read this, so a request the engine holds
+    always gets its bind chunk.
+    """
     if not envs.SGLANG_PD_LATE_BIND.get():
         return False
     disagg = get_disagg()
-    return _late_binds(
-        disaggregation_mode=disagg.disaggregation_mode,
-        optimistic_prefill_attempts=disagg.optimistic_prefill_attempts,
+    # Without optimistic prefill a request runs only after its bootstrap, which
+    # would wait for the bind chunk: late binding stays off.
+    return (
+        disagg.disaggregation_mode == "prefill"
+        and disagg.optimistic_prefill_attempts > 0
     )
 
 
-def engine_waits_for_bind(*, server_args: Any, obj: Any) -> bool:
-    """Whether ``async_generate`` holds the stream of ``obj`` until its bind chunk."""
-    if not envs.SGLANG_PD_LATE_BIND.get() or not _late_binds(
-        disaggregation_mode=server_args.disaggregation_mode,
-        optimistic_prefill_attempts=server_args.optimistic_prefill_attempts,
-    ):
+def engine_waits_for_bind(obj: Any) -> bool:
+    """Whether the stream of ``obj`` is held until its bind chunk."""
+    if not late_binds():
         return False
     room, host = obj.bootstrap_room, obj.bootstrap_host
     # A batch, or a request without a real decode peer, has no decode leg to bind.
@@ -70,3 +70,16 @@ async def hold_until_first_output(generator: AsyncIterator[Any]) -> AsyncIterato
             yield item
 
     return _replay()
+
+
+async def maybe_hold_until_bind(
+    obj: Any, generator: AsyncIterator[Any]
+) -> AsyncIterator[Any]:
+    """Return the stream of ``obj`` once its bind chunk arrived, if it late-binds.
+
+    For callers that route the decode leg when this returns. ``generator`` is
+    the stream of ``TokenizerManager.generate_request(obj, ...)``.
+    """
+    if engine_waits_for_bind(obj):
+        return await hold_until_first_output(generator)
+    return generator

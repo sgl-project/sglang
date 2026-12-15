@@ -360,6 +360,8 @@ class PrefillBootstrapQueue:
 
     corrector_context: Optional[CorrectorContext] = None
     corrector_on_wire: bool = False
+    # PD prefill late binding (see late_bind.py); decided once in __init__.
+    late_bind_enabled: bool = False
 
     def __init__(
         self,
@@ -456,19 +458,22 @@ class PrefillBootstrapQueue:
             )
         else:
             self.scheduler.kv_checksum_computer = None
-        self.late_bind_send_stream = self._init_late_bind_send_stream()
+        self._init_late_bind()
 
-    def _init_late_bind_send_stream(self):
-        """The stream parked KV is sent from under late binding (see late_bind.py)."""
-        if not late_bind.scheduler_late_binds():
+    def _init_late_bind(self) -> None:
+        """Decide PD prefill late binding once (see late_bind.py)."""
+        self.late_bind_enabled = late_bind.late_binds()
+        if not self.late_bind_enabled:
             if envs.SGLANG_PD_LATE_BIND.get():
                 logger.warning(
                     "SGLANG_PD_LATE_BIND needs a PD prefill server with "
                     "--optimistic-prefill-attempts >= 1; late binding stays off"
                 )
-            return None
+            return
         logger.info("PD prefill late binding of the decode engine is on")
-        return torch.cuda.Stream() if torch.cuda.is_available() else None
+        self.scheduler.disagg_prefill_late_bind = True
+        if torch.cuda.is_available():
+            self.scheduler.disagg_prefill_late_bind_send_stream = torch.cuda.Stream()
 
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
@@ -874,7 +879,7 @@ class PrefillBootstrapQueue:
                 self.scheduler.handle_bootstrap_failure(req)
 
         move(bootstrapped_reqs, dst)
-        if blocked_reqs and late_bind.scheduler_late_binds():
+        if blocked_reqs and self.late_bind_enabled:
             # Their decode peer is chosen only after their bind chunk.
             self.scheduler.late_bind_signal(blocked_reqs)
 
@@ -903,6 +908,10 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
     # Set when --disaggregation-enable-kv-checksum is on.
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+    # Set when PD prefill late binding is on (see late_bind.py): the bind chunks
+    # go out, and parked KV is sent from the side stream when one exists.
+    disagg_prefill_late_bind: bool = False
+    disagg_prefill_late_bind_send_stream: Optional[torch.cuda.Stream] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
     # Event of the newest forward launched before the current iteration of the PP
@@ -933,22 +942,26 @@ class SchedulerDisaggregationPrefillMixin:
             return
         for req in bind_reqs:
             req.late_bind_signaled = True
-        self.output_streamer.stream_output(bind_reqs, False, None)
+        # Forced past --stream-interval and stop-string prefixes, which would
+        # hold back the chunk and leave the request waiting for its bootstrap.
+        self.output_streamer.stream_output(bind_reqs, False, None, force=True)
 
-    def _send_parked_kv(self: Scheduler, req: Req) -> None:
+    def _send_parked_kv(
+        self: Scheduler, req: Req, *, protected_len: Optional[int]
+    ) -> None:
         """Send the KV of a parked request whose bootstrap just finished.
 
         Under late binding the decode peer usually arrives while a later forward
         runs, so the send's index reads go to a side stream instead of queueing
         behind that forward. The parked request's forward was synchronized when
         its result was processed, and no forward writes its rows.
+        ``protected_len`` is the request's ``cache_protected_len`` before its
+        bootstrap was finalized. If finalizing published more of the request (the
+        first checkpoint behind a write-through cache does), it rewrote the row on
+        the current stream, so the send's reads stay there, after that write.
         """
-        stream = (
-            self.disagg_prefill_bootstrap_queue.late_bind_send_stream
-            if late_bind.scheduler_late_binds()
-            else None
-        )
-        if stream is None:
+        stream = self.disagg_prefill_late_bind_send_stream
+        if stream is None or req.kv.cache_protected_len > protected_len:
             self.send_kv(req)
             return
         with self.device_module.stream(stream):
@@ -1737,7 +1750,7 @@ class SchedulerDisaggregationPrefillMixin:
                 aborted_reqs,
                 any(req.return_logprob for req in aborted_reqs),
             )
-        if parked_reqs and late_bind.scheduler_late_binds():
+        if parked_reqs and self.disagg_prefill_late_bind:
             self.late_bind_signal(parked_reqs)
 
         can_run_cuda_graph = result.can_run_cuda_graph
@@ -1822,8 +1835,13 @@ class SchedulerDisaggregationPrefillMixin:
                 self.finish_bootstrap_after_send(req)
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
+                protected_len = (
+                    req.kv.cache_protected_len
+                    if self.disagg_prefill_late_bind_send_stream is not None
+                    else None
+                )
                 if self.handle_pending_bootstrap(req, poll):
-                    self._send_parked_kv(req)
+                    self._send_parked_kv(req, protected_len=protected_len)
                 elif (
                     poll == KVPoll.Bootstrapping
                     and get_disagg().disaggregation_decode_allocation_policy
