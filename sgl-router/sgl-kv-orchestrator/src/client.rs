@@ -10,6 +10,7 @@ use crate::{
 use bytes::BytesMut;
 use futures::StreamExt;
 use reqwest::{header::HeaderValue, Client};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -86,10 +87,6 @@ impl Capabilities {
         })
     }
 
-    pub fn cancel(reference: &Value) -> Value {
-        json!({"kind": "cancel", "ref": reference})
-    }
-
     pub fn hash_namespace(&self) -> Option<&str> {
         (self.public["hash_only_execution"] == true
             && self.public["page_hash_scheme"] == crate::protocol::PAGE_HASH_SCHEME)
@@ -114,16 +111,25 @@ impl Capabilities {
         actual == expected
     }
 
-    pub fn bind_location(&self, mut location: Value) -> Option<Value> {
-        let original = location.clone();
-        if location["tier"].as_str().is_some_and(is_storage_tier) {
-            location["backend"] = self.public["storage_backend"].clone();
-            location["backend_namespace"] = self.public["backend_namespace"].clone();
-        } else if location.is_object() {
-            location["engine_id"] = json!(self.engine_id);
+    pub fn bind_location(&self, requested: &Value, tier: &str) -> Option<Value> {
+        let mut fields = match requested {
+            Value::Null => serde_json::Map::new(),
+            Value::Object(fields) => fields.clone(),
+            _ => return None,
+        };
+        fields.insert("tier".into(), json!(tier));
+        if is_storage_tier(tier) {
+            fields.insert("backend".into(), self.public["storage_backend"].clone());
+            fields.insert(
+                "backend_namespace".into(),
+                self.public["backend_namespace"].clone(),
+            );
+        } else {
+            fields.insert("engine_id".into(), json!(self.engine_id));
         }
+        let location = Value::Object(fields);
         for key in ["engine_id", "backend", "backend_namespace"] {
-            if !original[key].is_null() && original[key] != location[key] {
+            if !requested[key].is_null() && requested[key] != location[key] {
                 return None;
             }
         }
@@ -180,6 +186,26 @@ impl Capabilities {
     }
 }
 
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Command<'a> {
+    Submit {
+        context: &'a Value,
+        envelope: Value,
+    },
+    Query {
+        context: &'a Value,
+        message_id: &'a str,
+    },
+    Claim {
+        context: &'a Value,
+        claim_id: &'a str,
+    },
+    Cancel {
+        r#ref: &'a Value,
+    },
+}
+
 #[derive(Clone)]
 pub struct EngineClient {
     client: Client,
@@ -203,7 +229,7 @@ impl EngineClient {
         })
     }
 
-    async fn request(&self, url: &str, body: Option<&Value>) -> Result<Value, String> {
+    async fn request(&self, url: &str, body: Option<&Command<'_>>) -> Result<Value, String> {
         let mut req = if let Some(body) = body {
             self.client.post(format!("{url}/v1/kv/control")).json(body)
         } else {
@@ -230,8 +256,8 @@ impl EngineClient {
             bytes.extend_from_slice(&chunk);
         }
         let mut value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let claim_lookup = body.is_some_and(|command| command["kind"] == "claim");
-        if (claim_lookup || body.is_some_and(|command| command["kind"] == "query"))
+        let claim_lookup = matches!(body, Some(Command::Claim { .. }));
+        if (claim_lookup || matches!(body, Some(Command::Query { .. })))
             && status == reqwest::StatusCode::NOT_FOUND
             && value["success"] == false
             && value["error"]["code"] == "missing"
@@ -252,7 +278,7 @@ impl EngineClient {
         Capabilities::parse(self.request(url, None).await?)
     }
 
-    pub async fn command(&self, url: &str, body: &Value) -> Result<Value, String> {
+    pub async fn command(&self, url: &str, body: &Command<'_>) -> Result<Value, String> {
         self.request(url, Some(body)).await
     }
 }
@@ -293,7 +319,9 @@ pub(crate) mod tests {
         assert_eq!(caps(unsupported).prefetch_path(None, None), None);
         let caps = caps(public);
         let context = caps.context("router");
-        let cancel = Capabilities::cancel(&json!({"context": context}));
+        let cancel = json!(Command::Cancel {
+            r#ref: &json!({"context": context})
+        });
         assert_eq!(cancel["ref"]["context"], context);
         assert!(cancel.get("context").is_none());
         let path = |source, destination| caps.prefetch_path(source, destination);

@@ -17,6 +17,91 @@ pub(crate) const MAX_TIME_MS: u64 = 86_400_000;
 pub(crate) const MAX_TTL_SECONDS: f64 = 31_536_000.0;
 pub(crate) const MAX_SCOPE_TOKENS: usize = 65_536;
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlKind {
+    Capabilities,
+    Feedback,
+    Query,
+    Cancel,
+    Submit,
+    SessionEvent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SessionEvent {
+    TaskStarted,
+    TaskFinished,
+    TaskCancelled,
+    RequestObserved,
+    RequestFinished,
+    Prepare,
+    Resume,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Action {
+    #[serde(rename = "sglang.prefetch")]
+    Prefetch,
+    #[serde(rename = "sglang.pin")]
+    Pin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PinMode {
+    Acquire,
+    Renew,
+    Release,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OperationStatus {
+    Received,
+    Queued,
+    Accepted,
+    Running,
+    Cancelling,
+    Completed,
+    Partial,
+    Deferred,
+    Missing,
+    Unsupported,
+    Rejected,
+    Failed,
+    Cancelled,
+    Unconsumed,
+}
+
+impl OperationStatus {
+    pub fn is_terminal(self) -> bool {
+        use OperationStatus::*;
+        match self {
+            Received | Queued | Accepted | Running | Cancelling => false,
+            Completed | Partial | Deferred | Missing | Unsupported | Rejected | Failed
+            | Cancelled | Unconsumed => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ClaimState {
+    Active,
+    Released,
+    Expired,
+    Invalidated,
+    Unknown,
+}
+
+// Decode only string tags, without cloning the surrounding payload.
+pub(crate) fn tag<'a, T: Deserialize<'a>>(value: &'a Value) -> Option<T> {
+    value.as_str()?;
+    T::deserialize(value).ok()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
@@ -41,7 +126,7 @@ struct Transfer {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pin {
-    pub mode: String,
+    pub mode: PinMode,
     #[serde(default)]
     pub target: Value,
     pub location: Location,
@@ -58,23 +143,19 @@ pub enum Error {
     Unsupported,
 }
 
-pub(crate) fn validate_action_payload(kind: &str, payload: &Value) -> Result<(), Error> {
-    use Error::{InvalidPayload, Unsupported};
-    if !matches!(kind, "sglang.pin" | "sglang.prefetch") {
-        return Err(Unsupported);
-    }
+pub(crate) fn validate_action_payload(action: Action, payload: &Value) -> Result<(), Error> {
+    use Error::InvalidPayload;
     let decode_error = |_| InvalidPayload;
-    if kind == "sglang.pin" {
+    if action == Action::Pin {
         let pin = Pin::deserialize(payload).map_err(decode_error)?;
-        if pin.mode == "acquire" || !pin.target.is_null() {
+        if pin.mode == PinMode::Acquire || !pin.target.is_null() {
             let prefix = validate_prefix(&pin.target)?;
             if prefix.page_hashes.is_some_and(|h| h.len() != 1) {
                 return Err(InvalidPayload);
             }
         }
         validate_location(&pin.location)?;
-        if !matches!(pin.mode.as_str(), "acquire" | "renew" | "release")
-            || !valid_text(&pin.claim_id)
+        if !valid_text(&pin.claim_id)
             || pin.revision > MAX_INTEGER
             || pin
                 .ttl_seconds
@@ -86,7 +167,7 @@ pub(crate) fn validate_action_payload(kind: &str, payload: &Value) -> Result<(),
         {
             return Err(InvalidPayload);
         }
-        if (pin.mode == "release") != (pin.ttl_seconds.is_none() && pin.priority.is_none()) {
+        if (pin.mode == PinMode::Release) != (pin.ttl_seconds.is_none() && pin.priority.is_none()) {
             return Err(InvalidPayload);
         }
         return Ok(());
@@ -222,9 +303,9 @@ mod tests {
         });
         let check = validate_action_payload;
         let invalid = Err(Error::InvalidPayload);
-        assert_eq!(check("sglang.prefetch", &transfer), Ok(()));
+        assert_eq!(check(Action::Prefetch, &transfer), Ok(()));
         transfer["source"]["engine_id"] = json!("a");
-        assert_eq!(check("sglang.prefetch", &transfer), invalid);
+        assert_eq!(check(Action::Prefetch, &transfer), invalid);
         for location in [
             json!({"tier": "gpu", "engine_id": "a"}),
             json!({"tier": "gpu", "backend": "s"}),
@@ -240,7 +321,7 @@ mod tests {
                 "ttl_seconds": 5,
             });
             assert_eq!(
-                check("sglang.pin", &pin).is_ok(),
+                check(Action::Pin, &pin).is_ok(),
                 location["engine_id"] == "a"
             );
         }

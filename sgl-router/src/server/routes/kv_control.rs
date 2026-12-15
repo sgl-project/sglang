@@ -12,9 +12,15 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
+use sgl_kv_orchestrator::protocol::ControlKind;
 use std::sync::Arc;
 
-async fn call(ctx: Arc<AppContext>, headers: HeaderMap, mut body: Value, event: bool) -> Response {
+async fn call(
+    ctx: Arc<AppContext>,
+    headers: HeaderMap,
+    mut body: Value,
+    kind: Option<ControlKind>,
+) -> Response {
     let Some(runtime) = &ctx.orchestration else {
         return (
             StatusCode::NOT_FOUND,
@@ -30,8 +36,8 @@ async fn call(ctx: Arc<AppContext>, headers: HeaderMap, mut body: Value, event: 
             .into_response();
     }
     let result = if let Some(fields) = body.as_object_mut() {
-        if event {
-            fields.insert("kind".into(), json!("session_event"));
+        if let Some(kind) = kind {
+            fields.insert("kind".into(), json!(kind));
         }
         runtime.api(body).await
     } else {
@@ -59,7 +65,7 @@ pub async fn control(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    call(ctx, headers, body, false).await
+    call(ctx, headers, body, None).await
 }
 
 pub async fn events(
@@ -67,9 +73,9 @@ pub async fn events(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    call(ctx, headers, body, true).await
+    call(ctx, headers, body, Some(ControlKind::SessionEvent)).await
 }
 
 pub async fn capabilities(State(ctx): State<Arc<AppContext>>, headers: HeaderMap) -> Response {
-    call(ctx, headers, json!({"kind": "capabilities"}), false).await
+    call(ctx, headers, json!({}), Some(ControlKind::Capabilities)).await
 }

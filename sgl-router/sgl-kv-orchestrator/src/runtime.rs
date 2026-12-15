@@ -7,8 +7,8 @@ use crate::{
     ingress::{ControlError, KvContext, Message},
     models::{PrefixTarget, SessionIdentity},
     protocol::{
-        valid_tier, validate_action_payload, MAX_INTEGER, MAX_SCOPE_TOKENS, MAX_TIME_MS,
-        MAX_TTL_SECONDS,
+        tag, valid_tier, validate_action_payload, Action, ControlKind, OperationStatus, PinMode,
+        SessionEvent, MAX_INTEGER, MAX_SCOPE_TOKENS, MAX_TIME_MS, MAX_TTL_SECONDS,
     },
     session_index::{Association, RequestIdentity, SessionIndex},
     OrchestrationConfig,
@@ -85,12 +85,13 @@ fn validate_input(value: &Value) -> Result<(), String> {
     }
     // Leave a representable successor for closing a session or releasing a PIN.
     if value["revision"].as_u64() == Some(MAX_INTEGER) {
-        let needs_finish = value["kind"] == "session_event"
+        let needs_finish = tag(&value["kind"]) == Some(ControlKind::SessionEvent)
             && !matches!(
-                value["event"].as_str(),
-                Some("task_finished" | "task_cancelled")
+                tag(&value["event"]),
+                Some(SessionEvent::TaskFinished | SessionEvent::TaskCancelled)
             );
-        let needs_release = value["action"] == "sglang.pin" && value["mode"] != "release";
+        let needs_release = tag(&value["action"]) == Some(Action::Pin)
+            && tag(&value["mode"]) != Some(PinMode::Release);
         if needs_finish || needs_release {
             return Err("revision leaves no room for cleanup".into());
         }
@@ -277,12 +278,18 @@ impl Actor {
                     }
                     return;
                 }
-                let discover = value["kind"] == "submit"
-                    || value["kind"] == "session_event"
-                        && matches!(
-                            value["event"].as_str(),
-                            Some("request_observed" | "prepare" | "resume")
-                        );
+                let discover = match tag(&value["kind"]) {
+                    Some(ControlKind::Submit) => true,
+                    Some(ControlKind::SessionEvent) => matches!(
+                        tag(&value["event"]),
+                        Some(
+                            SessionEvent::RequestObserved
+                                | SessionEvent::Prepare
+                                | SessionEvent::Resume
+                        )
+                    ),
+                    _ => false,
+                };
                 let new_intent = self.task(value).is_ok_and(|task| {
                     let id = value["message_id"]
                         .as_str()
@@ -399,7 +406,7 @@ impl Actor {
                         ),
                     };
                     let command = json!({
-                        "action": "sglang.prefetch",
+                        "action": Action::Prefetch,
                         "worker_url": worker,
                         "allow_partial": true,
                         "target": {
@@ -551,14 +558,17 @@ impl Actor {
                     {
                         owner.discovery = Some(Instant::now());
                     }
-                    if job.action == "sglang.prefetch" && job.done() {
+                    if job.action == Action::Prefetch && job.done() {
                         let update = &job.receipt["update"];
-                        match (update["status"].as_str(), update["code"].as_str()) {
-                            (Some("deferred"), Some("queue_pressure" | "capacity")) => {
+                        match (job.status, update["code"].as_str()) {
+                            (
+                                Some(OperationStatus::Deferred),
+                                Some("queue_pressure" | "capacity"),
+                            ) => {
                                 owner.prefetch_backoff_until =
                                     Some(Instant::now() + prefetch_backoff(self.config.poll_ms));
                             }
-                            (Some("completed" | "partial"), _) => {
+                            (Some(OperationStatus::Completed | OperationStatus::Partial), _) => {
                                 owner.prefetch_backoff_until = None
                             }
                             _ => {}
@@ -704,8 +714,8 @@ impl Actor {
     }
 
     fn apply(&mut self, value: &Value) -> Result<Value, ControlError> {
-        let kind = required_text(value, "kind")?;
-        if matches!(kind, "capabilities" | "feedback") {
+        let kind = tag(&value["kind"]).ok_or("unsupported Router control kind")?;
+        if matches!(kind, ControlKind::Capabilities | ControlKind::Feedback) {
             let owners: Vec<_> = self
                 .owners
                 .iter()
@@ -718,14 +728,14 @@ impl Actor {
                         "cache_generation": caps.generation,
                         "discovery_available": owner.available,
                     });
-                    if kind == "capabilities" && owner.available {
+                    if kind == ControlKind::Capabilities && owner.available {
                         entry["namespace"] = json!(caps.compatibility.namespace);
                         entry["public_protocol"] = caps.public.as_ref().clone();
                     }
                     Some(entry)
                 })
                 .collect();
-            return Ok(if kind == "feedback" {
+            return Ok(if kind == ControlKind::Feedback {
                 json!({"owners": owners})
             } else {
                 json!({
@@ -741,7 +751,7 @@ impl Actor {
         }
         let id = required_text(
             value,
-            if kind == "session_event" {
+            if kind == ControlKind::SessionEvent {
                 "event_id"
             } else {
                 "message_id"
@@ -756,7 +766,7 @@ impl Actor {
             id: id.into(),
         };
         match kind {
-            "query" | "cancel" => {
+            ControlKind::Query | ControlKind::Cancel => {
                 let intent = self.intents.get_mut(&key).ok_or_else(|| {
                     if self.index.session_revision(&key.task).is_none() {
                         "task_started required"
@@ -764,7 +774,7 @@ impl Actor {
                         "unknown intent"
                     }
                 })?;
-                if kind == "cancel" {
+                if kind == ControlKind::Cancel {
                     Self::cancel(intent);
                 } else {
                     for job in &mut intent.jobs {
@@ -773,8 +783,8 @@ impl Actor {
                 }
                 Ok(Self::intent_view(&key, intent))
             }
-            "submit" => self.submit(value, &key, None),
-            "session_event" => self.event(value, &key),
+            ControlKind::Submit => self.submit(value, &key, None),
+            ControlKind::SessionEvent => self.event(value, &key),
             _ => Err("unsupported Router control kind".into()),
         }
     }
@@ -790,13 +800,13 @@ impl Actor {
 
     fn event(&mut self, value: &Value, key: &IntentId) -> Result<Value, ControlError> {
         let task = &key.task;
-        let event = required_text(value, "event")?;
+        let event = tag(&value["event"]).ok_or("unsupported lifecycle signal")?;
         let fingerprint = digest(value);
         if let Some(receipt) = self.events.get(key) {
             if receipt.fingerprint != fingerprint {
                 return Err(ControlError::Conflict("event ID payload conflict".into()));
             }
-            if event == "task_started" && self.index.session_revision(task).is_none() {
+            if event == SessionEvent::TaskStarted && self.index.session_revision(task).is_none() {
                 return Ok(json!({"state": "inactive"}));
             }
             return Ok(receipt.data.clone().unwrap_or_else(|| {
@@ -813,8 +823,11 @@ impl Actor {
             ));
         }
         let revision = value["revision"].as_u64().ok_or("revision required")?;
-        let closing = matches!(event, "task_finished" | "task_cancelled");
-        if event != "task_started" && self.index.session_revision(task).is_none() {
+        let closing = matches!(
+            event,
+            SessionEvent::TaskFinished | SessionEvent::TaskCancelled
+        );
+        if event != SessionEvent::TaskStarted && self.index.session_revision(task).is_none() {
             return Err("task_started required".into());
         }
         let budget = self
@@ -827,7 +840,7 @@ impl Actor {
         }
         let mut creates_intent = false;
         let data = match event {
-            "task_started" => {
+            SessionEvent::TaskStarted => {
                 let parent = value
                     .get("parent")
                     .map(|p| read_task(p, &self.config.caller_id))
@@ -835,7 +848,7 @@ impl Actor {
                 self.index.start_session(task.clone(), parent, revision)?;
                 json!({"state": "active", "lifecycle": "explicit"})
             }
-            "task_finished" | "task_cancelled" => {
+            SessionEvent::TaskFinished | SessionEvent::TaskCancelled => {
                 let tasks = self
                     .index
                     .finish(task, revision, value["cascade"] == true)?;
@@ -867,7 +880,7 @@ impl Actor {
                     "quiescent": intents.is_empty(),
                 })
             }
-            "request_observed" => {
+            SessionEvent::RequestObserved => {
                 let tokens: Vec<u32> = serde_json::from_value(value["input_ids"].clone())
                     .map_err(|error| ControlError::Rejected(error.to_string()))?;
                 let context = KvContext {
@@ -893,12 +906,12 @@ impl Actor {
                 self.changed_route(task, branch, worker, Instant::now());
                 json!({"state": "associated"})
             }
-            "request_finished" => {
+            SessionEvent::RequestFinished => {
                 self.index
                     .forget_request(task, &read_request(value)?, revision)?;
                 json!({"state": "request_unbound", "task_state": "active"})
             }
-            "prepare" | "resume" => {
+            SessionEvent::Prepare | SessionEvent::Resume => {
                 if self
                     .index
                     .session_revision(task)
@@ -907,13 +920,12 @@ impl Actor {
                     return Err("stale lifecycle revision".into());
                 }
                 let mut command = value.clone();
-                command["action"] = json!("sglang.prefetch");
+                command["action"] = json!(Action::Prefetch);
                 creates_intent = true;
                 let data = self.submit(&command, key, None)?;
                 self.index.advance_revision(task, revision)?;
                 data
             }
-            _ => return Err("unsupported lifecycle signal".into()),
         };
         if self.events.len() >= budget {
             if let Some((oldest, _)) = self
@@ -967,12 +979,10 @@ impl Actor {
         if self.intents.len() >= self.config.max_operations {
             return Err(ControlError::Capacity("operation capacity".into()));
         }
-        let action = required_text(value, "action")?;
-        let pin = action == "sglang.pin";
-        if !pin && action != "sglang.prefetch" {
-            return Err("unsupported action".into());
-        }
+        let action = tag(&value["action"]).ok_or("unsupported action")?;
+        let pin = action == Action::Pin;
         if pin {
+            tag::<PinMode>(&value["mode"]).ok_or("invalid PIN mode")?;
             let claim = required_text(value, "claim_id")?;
             if claim.is_empty() || claim.len() > self.config.limits.max_identifier_bytes {
                 return Err("invalid PIN claim".into());
@@ -1103,7 +1113,7 @@ impl Actor {
                 .map_err(|error| ControlError::Rejected(format!("{error:?}")))?;
             self.job_counter += 1;
             let id = format!("router-{}-{}", self.instance, self.job_counter);
-            let mut job = Job::new(id, url, caps, action.into(), payload, deadline);
+            let mut job = Job::new(id, url, caps, action, payload, deadline);
             job.branch = scope.branch;
             intent.jobs.push(job);
         }
@@ -1125,11 +1135,6 @@ impl Actor {
         claim: Option<&str>,
         pinned_tier: Option<&str>,
     ) -> Option<Value> {
-        let location = |field: &str, tier: &str| {
-            let mut location = value[field].clone();
-            location["tier"] = json!(tier);
-            caps.bind_location(location)
-        };
         if let Some(claim_id) = claim {
             let requested = value["location"]["tier"].as_str();
             if requested
@@ -1147,13 +1152,13 @@ impl Actor {
                 ],
             )?;
             let mut payload = json!({
-                "location": location("location", tier)?,
+                "location": caps.bind_location(&value["location"], tier)?,
                 "mode": value["mode"],
                 "claim_id": claim_id,
                 "revision": value["revision"],
                 "ttl_seconds": value["ttl_seconds"],
             });
-            if value["mode"] == "acquire" || caps.hash_namespace().is_none() {
+            if tag(&value["mode"]) == Some(PinMode::Acquire) || caps.hash_namespace().is_none() {
                 payload["target"] = json!(prefix);
             }
             for field in ["priority", "required_protection"] {
@@ -1169,8 +1174,8 @@ impl Actor {
             )?;
             Some(json!({
                 "target": prefix,
-                "source": location("source", source)?,
-                "destination": location("destination", destination)?,
+                "source": caps.bind_location(&value["source"], source)?,
+                "destination": caps.bind_location(&value["destination"], destination)?,
                 "allow_partial": value["allow_partial"].as_bool().unwrap_or(false),
                 "timeout_ms": self.config.operation_ttl_ms,
             }))

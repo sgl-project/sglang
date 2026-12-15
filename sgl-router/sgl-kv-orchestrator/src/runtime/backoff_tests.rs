@@ -59,13 +59,30 @@ fn reply(actor: &mut Actor, status: &str, code: &str) {
         .find(|(_, intent)| !intent.jobs[0].done())
         .unwrap();
     let mut job = intent.jobs[0].clone();
-    assert_eq!(job.action, READ);
-    job.receipt = json!({
+    assert_eq!(job.action, Action::Prefetch);
+    job.set_receipt(json!({
         "ref": {"message_id": job.id},
         "update": {"status": status, "quiescent": true, "code": code},
-    })
-    .into();
+    }));
     actor.complete(Poll::Action(id.clone(), Box::new(job)));
+}
+
+#[test]
+fn completion_updates_only_the_matching_child() {
+    let mut actor = test_actor();
+    let (id, intent) = actor.intents.iter_mut().next().unwrap();
+    let mut second = intent.jobs[0].clone();
+    second.id.push_str("-second");
+    intent.jobs.push(second.clone());
+    second.set_receipt(json!({
+        "ref": {"message_id": second.id},
+        "update": {"status": "completed", "quiescent": true},
+    }));
+    let id = id.clone();
+    actor.complete(Poll::Action(id.clone(), Box::new(second)));
+    let jobs = &actor.intents[&id].jobs;
+    assert!(!jobs[0].done());
+    assert!(jobs[1].done());
 }
 
 #[test]
@@ -150,11 +167,10 @@ fn route_change_requests_release_of_previous_workers_pin() {
         .clone();
     let job = &mut actor.intents.get_mut(&id).unwrap().jobs[0];
     job.claim = json!({"active": true, "revision": 1}).into();
-    job.receipt = json!({
+    job.set_receipt(json!({
         "ref": {"message_id": job.id},
         "update": {"status": "completed", "quiescent": true},
-    })
-    .into();
+    }));
 
     actor.changed_route(&id.task, "side".into(), "b", Instant::now());
     assert!(!actor.intents[&id].jobs[0].cancel_requested);
