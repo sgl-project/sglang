@@ -30,6 +30,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
     get_parallel,
+    get_schedule,
     get_spec,
 )
 
@@ -51,6 +52,10 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
     speculative_algorithm: Optional[str] = None
     speculative_eagle_topk: Optional[int] = None
     enable_multi_layer_eagle: bool = False
+    # The token check (SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT), and the
+    # chunk size it meets (-1: whole prompts).
+    verify_token_check: bool = False
+    chunked_prefill_size: Optional[int] = None
     disaggregation_mode: str = "null"
     decode_retraction_backup: Optional[str] = None
     decode_host_receive_threshold: float = 1.0
@@ -72,6 +77,8 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
             speculative_algorithm=spec.speculative_algorithm,
             speculative_eagle_topk=spec.speculative_eagle_topk,
             enable_multi_layer_eagle=spec.enable_multi_layer_eagle,
+            verify_token_check=canary.enable_verify_token_assert,
+            chunked_prefill_size=get_schedule().chunked_prefill_size,
             disaggregation_mode=disagg.disaggregation_mode,
             decode_retraction_backup=disagg.disaggregation_decode_retraction_backup,
             decode_host_receive_threshold=disagg.disaggregation_decode_host_receive_threshold,
@@ -139,6 +146,15 @@ def _spec_refusals(config: CanaryGateConfig) -> list[str]:
         )
     if config.enable_multi_layer_eagle:
         reasons += _untested_with("multi-layer EAGLE", config=config, pd=True, pp=True)
+        if config.verify_token_check and (config.chunked_prefill_size or 1) > 0:
+            # sglang's own bug, which the token check reports: EAGLE reads the
+            # prompt past a non-final chunk (#26329), multi-layer EAGLE not yet.
+            reasons.append(
+                "the token check (SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT) "
+                "with multi-layer EAGLE and chunked prefill: the draft's last rows "
+                "of a non-final chunk hold the target's sample and the draft's "
+                "guesses where the prompt goes on; pass --chunked-prefill-size -1"
+            )
     if (config.speculative_eagle_topk or 1) > 1:
         reasons.append(
             "--speculative-eagle-topk > 1: tree drafting moves accepted KV "

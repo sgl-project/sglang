@@ -71,8 +71,9 @@ class TestE2ESpeculativeMtp(CustomTestCase):
         request's tokens: step k's row p holds token p + k + 1, except the
         draft's own guesses at each window's end, which no forward writes
         again and whose labels record the token unknown. Prompts of 2,048
-        tokens split into chunks of 1,024, whose last rows read the prompt
-        past their end (as EAGLE's since #26329)."""
+        tokens prefill whole: with chunked prefill the gate refuses the token
+        check, since multi-layer EAGLE's last draft rows of a non-final chunk
+        do not read the prompt past it yet (EAGLE's do since #26329)."""
         result = run_mock_model_bench_server_traffic(
             model_path=MOCK_MTP_MODEL_PATH,
             extra_server_args=[
@@ -82,7 +83,7 @@ class TestE2ESpeculativeMtp(CustomTestCase):
                 *_MTP_POOL_CAP,
                 "--disable-decode-cuda-graph",
                 "--chunked-prefill-size",
-                "1024",
+                "-1",
             ],
             input_check_enabled=False,
             token_check_enabled=True,

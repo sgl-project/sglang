@@ -139,6 +139,17 @@ class TestInstallGate(CustomTestCase):
                     speculative_algorithm="EAGLE", speculative_eagle_topk=1
                 ),
             ),
+            # The token check on multi-layer EAGLE, with whole prompts.
+            (
+                _window_pool(full=_mha_pool(), window=_mha_pool()),
+                CanaryGateConfig(
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=1,
+                    enable_multi_layer_eagle=True,
+                    verify_token_check=True,
+                    chunked_prefill_size=-1,
+                ),
+            ),
         ):
             with self.subTest(pool=type(pool).__name__, config=config):
                 refuse_unsupported_at_install(pool=pool, config=config)
@@ -157,6 +168,16 @@ class TestInstallGate(CustomTestCase):
             (
                 dict(speculative_algorithm="EAGLE", speculative_eagle_topk=4),
                 "--speculative-eagle-topk",
+            ),
+            (
+                dict(
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=1,
+                    enable_multi_layer_eagle=True,
+                    verify_token_check=True,
+                    chunked_prefill_size=1024,
+                ),
+                "with multi-layer EAGLE and chunked prefill",
             ),
             (
                 dict(speculative_algorithm="EAGLE", disaggregation_mode="decode"),
