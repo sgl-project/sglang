@@ -32,8 +32,8 @@ before creating files.
 ## 2. Pick the smallest change
 
 Follow "Start With the Smallest Change" in the guide. Compare the model with
-the families in `docs/docs/sglang-diffusion/compatibility_matrix.mdx` and with
-`runtime/pipelines/` before adding anything:
+the existing registrations in `configs/pipeline_configs/` and implementations
+in `runtime/pipelines/` before adding anything:
 
 - a new checkpoint of an existing family is a config variant, not a new
   pipeline class; FireRed-Image-Edit, for example, is registered on the

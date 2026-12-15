@@ -77,7 +77,7 @@ from sglang.srt.models.utils import (
 )
 from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
-    run_dp_sharded_mrope_vision_model,
+    run_dp_sharded_vision_model_on_items,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
@@ -86,6 +86,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
     CudaIpcTensorTransportProxy,
 )
+from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
@@ -1317,8 +1318,10 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 vision_quant_config.apply_weight_name_mapper(
                     Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
                 )
+            # MoE and Qwen3.5 keep only the text config in self.config.
+            self.vision_config = config.vision_config
             self.visual = Qwen3VLMoeVisionModel(
-                config.vision_config,
+                self.vision_config,
                 # NOTE: Qwen3-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
                 # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
                 quant_config=vision_quant_config,
@@ -1431,6 +1434,15 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             _require_vision(self)
         return pad_mm_tokens(input_ids, mm_inputs)
 
+    def vision_warmup_items(self, *, num_images: int) -> List[MultimodalDataItem]:
+        if self.visual is None or not self.pp_group.is_first_rank:
+            return []
+        return qwen_vl_warmup_items(
+            vision_config=self.vision_config,
+            num_images=num_images,
+            device=self.visual.device,
+        )
+
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         _require_vision(self)
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
@@ -1446,9 +1458,9 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     ) -> torch.Tensor:
         assert grid_thw.dim() == 2, grid_thw.dim()
         if self.use_data_parallel:
-            return run_dp_sharded_mrope_vision_model(
+            return run_dp_sharded_vision_model_on_items(
+                items,
                 self.visual,
-                None,
                 grid_thw.tolist(),
                 rope_type="rope_3d",
                 load_local_pixel_values=partial(self._materialize_visual_items, items),
