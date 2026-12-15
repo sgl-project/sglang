@@ -85,26 +85,17 @@ template <typename scalar_t>
 inline void sqrt_softplus(float* __restrict__ out, const scalar_t* __restrict__ input, int64_t size) {
   using fVec = at::vec::Vectorized<float>;
   constexpr int64_t kFVec = fVec::size();
+  constexpr int64_t kVecSize = 2 * kFVec;
   const fVec zero_v(0.0f);
 
   int64_t d = 0;
-  if constexpr (std::is_same_v<scalar_t, float>) {
 #pragma GCC unroll 4
-    for (; d + kFVec <= size; d += kFVec) {
-      fVec x = fVec::loadu(input + d);
-      fVec w = (at::vec::maximum(x, zero_v) + x.abs().neg().exp().log1p()).sqrt();
-      w.store(out + d);
-    }
-  } else if constexpr (is_reduced_floating_point_v<scalar_t>) {
-    constexpr int64_t kBVec = 2 * kFVec;
-#pragma GCC unroll 4
-    for (; d + kBVec <= size; d += kBVec) {
-      auto [x0, x1] = load_float_vec2(input + d);
-      fVec w0 = (at::vec::maximum(x0, zero_v) + x0.abs().neg().exp().log1p()).sqrt();
-      fVec w1 = (at::vec::maximum(x1, zero_v) + x1.abs().neg().exp().log1p()).sqrt();
-      w0.store(out + d);
-      w1.store(out + d + kFVec);
-    }
+  for (; d + kVecSize <= size; d += kVecSize) {
+    auto [x0, x1] = load_float_vec2(input + d);
+    fVec w0 = (at::vec::maximum(x0, zero_v) + x0.abs().neg().exp().log1p()).sqrt();
+    fVec w1 = (at::vec::maximum(x1, zero_v) + x1.abs().neg().exp().log1p()).sqrt();
+    w0.store(out + d);
+    w1.store(out + d + kFVec);
   }
   for (; d < size; ++d) {
     const float x = static_cast<float>(input[d]);
@@ -989,7 +980,7 @@ std::tuple<at::Tensor, at::Tensor> topk_sqrtsoftplus_cpu(
     correction_bias_ptr = correction_bias_f.const_data_ptr<float>();
   }
 
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kBFloat16, at::kHalf, gating_output.scalar_type(), "topk_sqrtsoftplus_cpu", [&] {
+  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, gating_output.scalar_type(), "topk_sqrtsoftplus_cpu", [&] {
     topk_sqrtsoftplus_kernel_impl<scalar_t>(
         topk_weights.data_ptr<float>(),
         topk_ids.data_ptr<int32_t>(),
