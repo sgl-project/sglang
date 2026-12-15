@@ -4,7 +4,6 @@ import base64
 import io
 import os
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from PIL import Image
@@ -24,6 +23,8 @@ def generate(ids, count):
         input_ids=ids,
         sampling_params={"max_new_tokens": count, "temperature": 0, "ignore_eos": True},
     )
+    if isinstance(result, list):
+        return [item["output_ids"] for item in result]
     return result["output_ids"]
 
 
@@ -40,8 +41,7 @@ class TestMobiusServer(unittest.TestCase):
             self.assertEqual(len(output), 8)
             for step in (1, 4, 7):
                 self.assertEqual(generate(ids + output[:step], 1), [output[step]])
-        with ThreadPoolExecutor(2) as pool:
-            repeated = list(pool.map(generate, reversed(prefixes), [8, 8]))
+        repeated = generate(prefixes[::-1], 8)
         self.assertEqual(repeated, outputs[::-1])
 
     def test_vision(self):

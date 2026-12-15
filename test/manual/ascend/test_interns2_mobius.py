@@ -14,7 +14,12 @@ class TestMobiusRouting(unittest.TestCase):
         layer = nn.Module()
         rng = torch.Generator().manual_seed(1464)
         weights = torch.randn(2560, 32, 64, generator=rng).bfloat16()
-        for ids in ([0, 1023, 1024, 1024, 2047, 2048, 2559], [1, 2559], []):
+        for ids in (
+            [0, 1023, 1024, 1024, 2047, 2048, 2559],
+            [1, 2559],
+            [1024, 2047],
+            [],
+        ):
             x = torch.randn(len(ids), 32, generator=rng).bfloat16()
             expected = torch.bmm(x.float()[:, None], weights[ids].float()).squeeze(1)
             counts = torch.bincount(torch.tensor(ids, dtype=torch.long), minlength=2560)

@@ -78,7 +78,7 @@ class GroupedMatmul(BaseMatmul):
                 return hidden_states.new_empty(
                     (0, weight.shape[2 if transposed else 1]), dtype=output_dtype
                 )
-            return torch.cat(outputs)
+            return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
         return torch.ops.npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=[weight] if transposed else [weight.transpose(1, 2)],
