@@ -273,6 +273,13 @@ class Parallel(msgspec.Struct):
         bool,
         "Shard dense MLP weights across the attention TP group under DP attention.",
     ] = False
+    kda_o_proj_tp_size: A[
+        Optional[int],
+        "Set to 1 to replicate the GLM-5.3-Flash KDA output projection. "
+        "Requires interleave prefill CP with CP equal to TP. During CP prefill, "
+        "an all-to-all assembles all heads for each rank's own token rows before "
+        "o_proj. By default o_proj is sharded with the KDA heads.",
+    ] = None
     dense_dwdp_size: A[
         Optional[int],
         "DWDP group size for the dense weights (attention projections, shared "

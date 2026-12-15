@@ -631,6 +631,7 @@ class Glm5NextLinearAttention(nn.Module):
         rms_norm_eps: float = 1e-5,
         prefix: str = "",
         reduce_results: bool = False,
+        replicate_o_proj: bool = False,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -651,6 +652,7 @@ class Glm5NextLinearAttention(nn.Module):
         self.local_num_heads = divide(self.num_heads, head_shard_size)
 
         projection_size = self.head_dim * self.num_heads
+        self.replicate_o_proj = replicate_o_proj
         self.conv_size = config.linear_attn_config["short_conv_kernel_size"]
 
         self.do_fuse_qkvbfg = self._can_fuse_proj(
@@ -829,7 +831,7 @@ class Glm5NextLinearAttention(nn.Module):
             ),
             prefix=f"{prefix}.o_proj",
             reduce_results=reduce_results,
-            parallel_group=head_parallel_group,
+            parallel_group="replicated" if replicate_o_proj else head_parallel_group,
         )
 
         conv_weights = self.qkv_conv1d.weight.squeeze(1)
@@ -956,8 +958,10 @@ class Glm5NextLinearAttention(nn.Module):
             return hidden_states
 
         from sglang.srt.layers.cp.interleave import (
+            cp_interleave_heads_all_to_all,
             cp_interleave_to_sequence_order,
             cp_sequence_to_interleave_order,
+            is_interleave_extend,
         )
 
         gathered_rows = hidden_states.shape[0]
@@ -1002,6 +1006,19 @@ class Glm5NextLinearAttention(nn.Module):
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
 
+        if self.replicate_o_proj:
+            if is_interleave_extend(forward_batch):
+                rank_major_heads = cp_sequence_to_interleave_order(
+                    core_attn_out, forward_batch, gathered_rows
+                )
+                core_attn_out = cp_interleave_heads_all_to_all(rank_major_heads)
+            elif core_attn_out.shape[0]:
+                # Ordinary batches hold the same token rows on every TP rank.
+                core_attn_out = get_parallel().tp_group.all_gather(core_attn_out)
+            else:
+                return hidden_states
+            return self.o_proj(core_attn_out)[0]
+
         return cp_sequence_to_interleave_order(
             self.o_proj(core_attn_out)[0], forward_batch, gathered_rows
         )
@@ -1041,6 +1058,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 prefix=f"{prefix}.self_attn",
                 rms_norm_eps=config.rms_norm_eps,
                 reduce_results=False,
+                replicate_o_proj=not is_nextn
+                and get_parallel().kda_o_proj_tp_size == 1,
             )
         else:
             self.self_attn = DeepseekV2AttentionMLA(
@@ -1179,6 +1198,7 @@ class Glm5NextDecoderLayer(nn.Module):
             residual = MHCState.facts() if mhc is None else mhc
         else:
             residual = PLAIN_RESIDUAL_OPS
+        is_kda = config.is_kda_layer(layer_id)
         sparse = cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
         row_transport = None
         if cp_moe_fp8_transport and sparse:
@@ -1190,9 +1210,11 @@ class Glm5NextDecoderLayer(nn.Module):
                 read=residual.attn_readout,
                 update=residual.attn_update,
                 tp_group=SumGroup.TP
-                if config.is_kda_layer(layer_id)
-                and linear_attn_parallel_group() == "tp"
+                if is_kda and linear_attn_parallel_group() == "tp"
                 else SumGroup.ATTN_TP,
+                output_on_cp_shards=is_kda
+                and not is_nextn
+                and get_parallel().kda_o_proj_tp_size == 1,
             ),
             declare_ffn(
                 sparse=sparse,
