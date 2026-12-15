@@ -1,0 +1,143 @@
+"""FP8D (Qwen3.8-FN on Rubin): W8A8 FP8 attention, indexer and GDN projections in prefill.
+
+Precedent: amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 serves "*linear_attn.*" and "*self_attn.*" with
+e4m3 weights per output channel and e4m3 activations per token (dynamic). Weights are quantized here at load
+with that checkpoint's exact formula, so they are bit-equal to AMD's (q38fn-rubin-solis/k-fp8d/precedent_check.py).
+
+The BF16 weights stay for decode, verify and the MTP draft (their fused kernels take BF16). Rows >= MIN_ROWS
+(prefill chunks; c256 verify has at most 1024 rows) take the FP8 copy. SGLANG_Q38_FP8D=1 turns it on.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Optional, Tuple
+
+import torch
+
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+ENABLED = os.environ.get("SGLANG_Q38_FP8D", "0") == "1"
+MIN_ROWS = int(os.environ.get("SGLANG_Q38_FP8D_MIN_ROWS", "1025"))
+# prims: FlashInfer PrimsTS CuTe DSL GEMM (per-token x per-channel, SM100/103/107); torch: _scaled_mm rowwise.
+GEMM = os.environ.get("SGLANG_Q38_FP8D_GEMM", "prims")
+# split: GDN in_proj as two GEMMs (qkvz, ba) into contiguous outputs, as the BF16 path does above 1024 rows;
+# fused: one N = 16480 GEMM, returned as row-strided views (the layout of the BF16 path at <= 1024 rows).
+INPROJ = os.environ.get("SGLANG_Q38_FP8D_INPROJ", "split")
+
+_FP8 = torch.float8_e4m3fn
+_FP8_MAX = 448.0
+
+
+def quantize_weight_amd_exact(w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """[N, K] bf16 -> ([N, K] e4m3, [N] f32 scale). AMD Quark's export: scale = amax * f32(1/448) is stored,
+    and the codes are e4m3(bf16(w / bf16(scale))). All-zero rows get scale 0 and zero codes."""
+    assert w.dim() == 2 and w.dtype == torch.bfloat16
+    amax = w.abs().amax(dim=1, keepdim=True).float()
+    scale = amax * (1.0 / _FP8_MAX)
+    div = torch.where(scale > 0, scale, torch.ones_like(scale)).to(w.dtype)
+    q = (w / div).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8)
+    return q.contiguous(), scale.view(-1).contiguous()
+
+
+def rows_ok(x) -> bool:
+    return (
+        isinstance(x, torch.Tensor)
+        and x.dim() == 2
+        and x.shape[0] >= MIN_ROWS
+        and x.dtype == torch.bfloat16
+        and x.is_cuda
+    )
+
+
+def quant_act(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Dynamic per-token e4m3: ([M, K] e4m3, [M] f32), scale = amax / 448."""
+    from sglang.kernels.ops.quantization.per_token_quant_fp8 import per_token_quant_fp8
+
+    x = x.contiguous()
+    q = torch.empty(x.shape, dtype=_FP8, device=x.device)
+    s = torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device)
+    per_token_quant_fp8(x, q, s)
+    return q, s.view(-1)
+
+
+def gemm_q(xq, xs, wq, ws, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """bf16 [M, N] = (xq * xs[:, None]) @ (wq * ws[:, None]).T, FP32 accumulation."""
+    if GEMM == "prims":
+        from flashinfer.gemm import fp8_linear
+
+        return fp8_linear(xq, wq, xs, ws, out_dtype=torch.bfloat16, out=out)
+    y = torch._scaled_mm(
+        xq, wq.t(), scale_a=xs.view(-1, 1), scale_b=ws.view(1, -1), out_dtype=torch.bfloat16
+    )
+    if out is not None:
+        out.copy_(y)
+        return out
+    return y
+
+
+def gemm(x: torch.Tensor, wq: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
+    xq, xs = quant_act(x)
+    return gemm_q(xq, xs, wq, ws)
+
+
+class Fp8dLinearMethod(UnquantizedLinearMethod):
+    """UnquantizedLinearMethod (isinstance gates keep holding) whose apply takes the layer's FP8 copy for
+    prefill-sized inputs. Layers without a copy, and smaller inputs, run the BF16 path unchanged."""
+
+    def apply(self, layer, x, bias=None):
+        fp8d = layer.__dict__.get("_q38_fp8d")
+        if fp8d is not None and bias is None and rows_ok(x):
+            return gemm(x, *fp8d)
+        return super().apply(layer, x, bias)
+
+
+def _attach_linear(linear, weight: Optional[torch.Tensor] = None) -> int:
+    if type(linear.quant_method) is UnquantizedLinearMethod:
+        linear.quant_method.__class__ = Fp8dLinearMethod
+    assert isinstance(linear.quant_method, Fp8dLinearMethod), type(linear.quant_method)
+    w = linear.weight if weight is None else weight
+    linear._q38_fp8d = quantize_weight_amd_exact(w.data)
+    return linear._q38_fp8d[0].numel()
+
+
+def attach(model: torch.nn.Module) -> None:
+    """After load: FP8 copies for every target-model GDN in_proj / out_proj and QSA qkv / index_qk / o_proj.
+    The MTP draft layers stay BF16 (draft served as shipped)."""
+    if not ENABLED:
+        return
+    from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet
+    from sglang.srt.utils import logger
+
+    nbytes, layers = 0, 0
+    for module in model.modules():
+        if getattr(module, "_q38_mtp_is_nextn", False) or getattr(module, "is_nextn", False):
+            continue
+        if isinstance(module, Qwen3_5GatedDeltaNet):
+            assert module.attn_tp_size == 1, "FP8D supports attention TP1 only"
+            w = torch.cat([module.in_proj_qkvz.weight.data, module.in_proj_ba.weight.data], 0)
+            module._q38_fp8d_inproj = quantize_weight_amd_exact(w)
+            module._q38_fp8d_qkvz_width = module.in_proj_qkvz.weight.shape[0]
+            nbytes += w.numel() + _attach_linear(module.out_proj)
+            layers += 1
+        elif getattr(module, "is_qsa", False) and hasattr(module, "qkv_proj"):
+            nbytes += _attach_linear(module.qkv_proj)
+            nbytes += _attach_linear(module.indexer.index_qk_proj)
+            nbytes += _attach_linear(module.o_proj)
+            layers += 1
+    torch.cuda.empty_cache()
+    logger.info(
+        "Q38_FP8D attached layers=%d fp8_bytes=%.2f GB min_rows=%d gemm=%s inproj=%s",
+        layers, nbytes / 1e9, MIN_ROWS, GEMM, INPROJ,
+    )
+
+
+def gdn_in_proj(gdn, hidden_states: torch.Tensor):
+    """GDN (qkvz, ba) for a prefill-sized input: one activation quant, FP8 GEMM(s)."""
+    wq, ws = gdn._q38_fp8d_inproj
+    w = gdn._q38_fp8d_qkvz_width
+    xq, xs = quant_act(hidden_states)
+    if INPROJ == "fused":
+        out = gemm_q(xq, xs, wq, ws)
+        return out[:, :w], out[:, w:]
+    return gemm_q(xq, xs, wq[:w], ws[:w]), gemm_q(xq, xs, wq[w:], ws[w:])

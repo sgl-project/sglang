@@ -3960,6 +3960,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+        from sglang.srt.layers.quantization import q38_fp8d
+
+        q38_fp8d.attach(self)
 
         if _l71_meta is not None:
             object.__setattr__(_l71_meta, "_load_l2p", None)

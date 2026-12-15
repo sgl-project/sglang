@@ -100,6 +100,7 @@ from sglang.srt.layers.parameter import (
     PerTensorScaleParameter,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization import q38_fp8d as _q38_fp8d
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     bf16_gemm_dispatch,
@@ -457,6 +458,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._fused_in_proj_ba_width = 0
         self._fused_in_proj_scale: Optional[torch.Tensor] = None
         self._fused_in_proj_sources = None
+        self._q38_fp8d_inproj = None  # FP8D: (e4m3 [qkvz; ba], scale) for prefill rows
         self._derived_weight_cache_error = None
         self._fused_input_proj_cpu_enabled = LazyValue(
             lambda: (
@@ -852,6 +854,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
     def _forward_input_proj(self, hidden_states: torch.Tensor):
+        if self._q38_fp8d_inproj is not None and _q38_fp8d.rows_ok(hidden_states):
+            return _q38_fp8d.gdn_in_proj(self, hidden_states)
         if _use_aiter and self._fused_in_proj_weight is not None:
             # Unquantized BF16 projections consume the bf16 side of the fused
             # AR+RMSNorm tuple; one aiter GEMM replaces the two separate
