@@ -91,6 +91,33 @@ class TestPi05Int8SM80(CustomTestCase):
             graph.replay()
             check(y)
 
+    @torch.no_grad()
+    def test_adarms_quant(self):
+        from sglang.kernels.ops.diffusion import pi05_adarms_quant
+        from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+
+        gen = torch.Generator(device="cuda").manual_seed(783)
+        for magnitude in (0.0, 1e-5, 1.0, 1000.0):
+            x = (
+                torch.randn(
+                    1, 50, 1024, device="cuda", dtype=torch.bfloat16, generator=gen
+                )
+                * magnitude
+            )
+            modulation = torch.randn(1, 3072, device="cuda", generator=gen)
+            if magnitude == 0:
+                modulation.zero_()
+            scale, shift, gate = modulation.unsqueeze(1).chunk(3, -1)
+            r = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+            y = (x * r * (1 + scale) + shift).bfloat16()
+            ref_q, ref_s = per_token_quant_int8(y.view(50, -1))
+            q, s, g = pi05_adarms_quant(x, modulation, 1e-6)
+            self.assertTrue(torch.equal(q, ref_q))
+            self.assertTrue(torch.equal(s, ref_s))
+            self.assertTrue(torch.equal(g, gate.bfloat16()))
+        with self.assertRaises(ValueError):
+            pi05_adarms_quant(x[:, :49], modulation, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ quantized checkpoint is needed. The projection set is the one the ModelOpt FP8 p
 from __future__ import annotations
 
 from functools import cache
+from typing import NamedTuple
 
 import torch
 from torch import nn
@@ -78,6 +79,12 @@ def _int8_scaled_mm_for_device(device: torch.device):
     return int8_scaled_mm
 
 
+class Pi05QuantizedInput(NamedTuple):
+    values: torch.Tensor
+    scales: torch.Tensor
+    shape: torch.Size
+
+
 class Pi05Int8Linear(nn.Module):
     """Drop-in for a Pi0.5 projection: keeps the caller's tensor or (output, bias) interface."""
 
@@ -128,9 +135,14 @@ class Pi05Int8Linear(nn.Module):
             and torch.cuda.get_device_capability(x.device) == (8, 0)
         )
 
-    def forward(self, x: torch.Tensor, *, fuse_gelu_mul: bool = False):
+    def forward(
+        self, x: torch.Tensor | Pi05QuantizedInput, *, fuse_gelu_mul: bool = False
+    ):
         leading = x.shape[:-1]
-        if fuse_gelu_mul:
+        if isinstance(x, Pi05QuantizedInput):
+            x_q, x_scale = x.values, x.scales
+            x = x_q
+        elif fuse_gelu_mul:
             from sglang.kernels.ops.diffusion import pi05_gelu_quant
 
             x_q, x_scale = pi05_gelu_quant(x.view(-1, 2 * self.in_features))

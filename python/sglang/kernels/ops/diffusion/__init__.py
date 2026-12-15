@@ -77,6 +77,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA_SM80_ONLY,
     ),
     (
+        "diffusion.pi05_adarms_quant",
+        KernelBackend.TRITON,
+        "pi05_adarms_quant",
+        _CUDA_SM80_ONLY,
+    ),
+    (
         "diffusion.lingbot_vla_rmsnorm",
         KernelBackend.TRITON,
         "lingbot_vla_rmsnorm",
@@ -710,6 +716,7 @@ _EXPORTS: dict[str, str] = {
     "pi05_split_k": "gemm.pi05_split_k_triton",
     "pi05_gelu_quant": "activation.pi05_gelu_quant_triton",
     "pi05_append_kv": "layout.pi05_append_kv_triton",
+    "pi05_adarms_quant": "norm.pi05_adarms_quant_triton",
     "can_use_fused_packed_swiglu_fp8_rowwise": "quantization.swiglu_fp8_rowwise_triton",
     "fused_packed_swiglu_fp8_rowwise": "quantization.swiglu_fp8_rowwise_triton",
     "apply_matrix_rope": "rope.matrix_rope",
