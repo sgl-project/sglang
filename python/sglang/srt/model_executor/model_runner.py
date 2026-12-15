@@ -1376,7 +1376,7 @@ class ModelRunner:
             m._derived_weight_cache_error = (
                 "Online weight updates are not supported with --dcp-replicate-q-proj: "
                 "replicated q_b_proj/w_kc/w_vc caches and captured CUDA graphs would "
-                "retain old weights. Restart without --dcp-replicate-q-proj to update "
+                "retain old weights. Restart with --no-dcp-replicate-q-proj to update "
                 "weights."
             )
             n_prepared += 1
