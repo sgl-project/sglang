@@ -92,12 +92,19 @@ class SchedulerLoadInquirer:
         return num_pending_tokens
 
     def get_num_waiting_uncached_tokens(self) -> int:
-        """Estimate input tokens waiting for prefill compute."""
-        if current_disaggregation_mode() == DisaggregationMode.DECODE:
+        """Estimate input tokens waiting for prefill compute: the waiting queue,
+        a prefill server's bootstrap queue, and the rest of a chunked prefill."""
+        mode = current_disaggregation_mode()
+        if mode == DisaggregationMode.DECODE:
             return 0
         waiting_queue_prefix_matched = self.waiting_queue_prefix_matched()
         cache_miss_rate = 1.0 - self.get_recent_cache_hit_rate()
         num_tokens = 0
+        if mode == DisaggregationMode.PREFILL:
+            # Ranking only touches a bootstrap request's prefixes, never
+            # matches them, so its prompt is scaled like an unmatched one.
+            for req in self.get_request_lists()[ListKind.PD_BOOTSTRAP]:
+                num_tokens += int(req.seqlen * cache_miss_rate)
         for req in self.get_waiting_queue():
             if waiting_queue_prefix_matched:
                 span = None

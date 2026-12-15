@@ -233,6 +233,22 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                 if not prefix_matched:
                     inquirer.get_waiting_storage_span.assert_not_called()
 
+    def test_prefill_waiting_tokens_count_the_bootstrap_queue(self):
+        """A prefill server's uncached-token load must include requests still
+        waiting for their decode peer's handshake: num_waiting_reqs counts them,
+        so a load that leaves them out reads a backed-up bootstrap queue as idle."""
+        inquirer = replace(
+            self.make_inquirer(disaggregation_mode=DisaggregationMode.PREFILL),
+            get_request_lists=lambda: {
+                ListKind.PD_BOOTSTRAP: [FakeReq(seqlen=200), FakeReq(seqlen=300)]
+            },
+        )
+        # 80 matched waiting + 40 chunked + (200 + 300) * 0.25 miss rate.
+        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 245)
+        inquirer.get_waiting_storage_span.assert_called_once_with(
+            CacheRequestHandle("waiting", 0)
+        )
+
     def test_storage_exclusion_does_not_change_decode(self):
         for prefix_matched in (False, True):
             with self.subTest(prefix_matched=prefix_matched):
