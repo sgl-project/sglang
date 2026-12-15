@@ -28,7 +28,13 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.inkling_detector import (
     InklingDetector as InklingToolDetector,
 )
-from sglang.srt.function_call.kimik3_format import THINK_CLOSE, TOOLS_OPEN
+from sglang.srt.function_call.kimik3_format import (
+    RESPONSE_CLOSE,
+    RESPONSE_OPEN,
+    THINK_CLOSE,
+    TOOLS_CLOSE,
+    TOOLS_OPEN,
+)
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_INVOKE_TOOL_JSON,
     CONTENT_MODEL_END_SAMPLING,
@@ -238,6 +244,9 @@ class TestReasonerGrammarBackend(CustomTestCase):
             {
                 THINK_CLOSE: think_end_ids,
                 TOOLS_OPEN: [1, 15, 3],
+                TOOLS_CLOSE: [2, 15, 3],
+                RESPONSE_OPEN: [1, 10, 3],
+                RESPONSE_CLOSE: [2, 10, 3],
                 "response": [10],
                 "message": [11],
                 "<|end_of_msg|>": [12],
@@ -1312,6 +1321,48 @@ class TestImplicitToolStartOnRealBackends(CustomTestCase):
                         parsed.normal_text,
                         "".join(text[token] for token in constrained),
                     )
+
+    def test_mandatory_grammar_blocks_early_eos_while_thinking(self):
+        """When the inner grammar cannot terminate empty, EOS is blocked during
+        thinking even with strict thinking off; a permissive grammar still allows it."""
+        from sglang.srt.constrained.outlines_backend import OutlinesGrammarBackend
+
+        eos_id = self.hf_tokenizer.eos_token_id
+        backends = (
+            ("xgrammar", lambda: XGrammarGrammarBackend(self.hf_tokenizer, 5)),
+            (
+                "llguidance",
+                lambda: GuidanceBackend(
+                    self.hf_tokenizer, n_vocab=5, eos_token_ids=[eos_id]
+                ),
+            ),
+            (
+                "outlines",
+                lambda: OutlinesGrammarBackend(
+                    self.hf_tokenizer, whitespace_pattern=None
+                ),
+            ),
+        )
+        for name, make_backend in backends:
+            for regex, expect_eos_allowed in ((r"\{", False), (r".*", True)):
+                with self.subTest(backend=name, regex=regex):
+                    reasoner = ReasonerGrammarBackend(
+                        make_backend(),
+                        SimpleNamespace(detector=Qwen3Detector(force_reasoning=True)),
+                        self.hf_tokenizer,
+                        enable_strict_thinking=False,
+                        eos_token_ids={eos_id},
+                    )
+                    wrapper = reasoner._init_value_dispatch(("regex", regex), True)
+                    mask = wrapper.allocate_vocab_mask(5, 1, "cpu")
+                    wrapper.fill_vocab_mask(mask, 0)
+                    if mask.dtype == torch.bool:
+                        eos_allowed = not bool(mask[0, eos_id].item())
+                    else:
+                        eos_allowed = bool(
+                            (int(mask[0, eos_id // 32]) >> (eos_id % 32)) & 1
+                        )
+                    self.assertEqual(eos_allowed, expect_eos_allowed)
 
 
 class TestReasonerGrammarObjectRollback(CustomTestCase):

@@ -368,6 +368,7 @@ class FunctionCallParser:
         tool_choice: Union[ToolChoice, Literal["auto", "required"]],
         parallel_tool_calls: bool = True,
         thinking_mode: bool = False,
+        prefilled_response: Optional[bool] = None,
     ) -> Optional[ToolCallConstraint]:
         """
         Returns the appropriate structure constraint for tool calls based on the tool_choice.
@@ -437,12 +438,15 @@ class FunctionCallParser:
                     return ("structural_tag", structural_tag)
 
             if is_required or should_constrain_auto:
-                structural_tag = self.detector.get_structural_tag(
-                    tools=structural_tag_tools,
-                    thinking_mode=thinking_mode,
-                    tool_choice=tool_choice,
-                    parallel_tool_calls=parallel_tool_calls,
-                )
+                tag_kwargs = {
+                    "tools": structural_tag_tools,
+                    "thinking_mode": thinking_mode,
+                    "tool_choice": tool_choice,
+                    "parallel_tool_calls": parallel_tool_calls,
+                }
+                if isinstance(self.detector, KimiK3Detector):
+                    tag_kwargs["prefilled_response"] = prefilled_response
+                structural_tag = self.detector.get_structural_tag(**tag_kwargs)
                 if structural_tag is not None:
                     return ("structural_tag", structural_tag)
 

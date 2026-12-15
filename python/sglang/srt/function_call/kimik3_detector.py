@@ -114,12 +114,14 @@ class KimiK3Detector(BaseFormatDetector):
         tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = "auto",
         thinking_mode: bool = False,
         parallel_tool_calls: bool = True,
+        prefilled_response: Optional[bool] = None,
     ) -> StructuralTag:
         return get_kimik3_structural_tag(
             tools=tools or [],
             tool_choice=tool_choice,
             thinking_mode=thinking_mode,
             parallel_tool_calls=parallel_tool_calls,
+            prefilled_response=prefilled_response,
         )
 
     def _decode_call(self, attrs: str, body: str) -> dict | None:

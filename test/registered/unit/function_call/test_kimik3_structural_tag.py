@@ -374,6 +374,10 @@ def test_named_tool_choice_allows_empty_prefilled_response_close_only():
         named_thinking,
         "plan" + THINK_CLOSE + "Hi" + RESPONSE_CLOSE + _tools_section(forecast_call),
     )
+    assert not _accepts(
+        named_thinking,
+        "plan" + THINK_CLOSE + RESPONSE_CLOSE + _tools_section(forecast_call),
+    )
 
 
 def _make_kimi_k3_serving_reasoner(enable_strict_thinking=True):
@@ -440,17 +444,24 @@ def _make_kimi_k3_serving_reasoner(enable_strict_thinking=True):
     return reasoner, encode, decode, len(vocab), eos_id
 
 
-def _reasoner_allows_and_completes(grammar_obj, token_ids, vocab_size, eos_id):
-    def token_allowed(token_id):
+def _reasoner_allows_sequence(grammar_obj, token_ids, vocab_size):
+    for token_id in token_ids:
         mask = torch.full((1, (vocab_size + 31) // 32), -1, dtype=torch.int32)
         grammar_obj.fill_vocab_mask(mask, 0)
-        return bool((int(mask[0, token_id // 32].item()) >> (token_id % 32)) & 1)
-
-    for token_id in token_ids:
-        if not token_allowed(token_id):
+        if not bool((int(mask[0, token_id // 32].item()) >> (token_id % 32)) & 1):
             return False
         grammar_obj.accept_token(token_id)
-    return grammar_obj._is_generation() and token_allowed(eos_id)
+    return True
+
+
+def _reasoner_allows_and_completes(grammar_obj, token_ids, vocab_size, eos_id):
+    if not _reasoner_allows_sequence(grammar_obj, token_ids, vocab_size):
+        return False
+    mask = torch.full((1, (vocab_size + 31) // 32), -1, dtype=torch.int32)
+    grammar_obj.fill_vocab_mask(mask, 0)
+    return grammar_obj._is_generation() and bool(
+        (int(mask[0, eos_id // 32].item()) >> (eos_id % 32)) & 1
+    )
 
 
 def _stream_kimi_k3(chunks, tools, *, force_reasoning):
@@ -493,13 +504,29 @@ def test_named_tool_choice_through_reasoner_grammar_wrapper_and_streaming_parser
 ):
     tools = [_tool(), _tool("forecast")]
     choice = ToolChoice(function=ToolChoiceFuncName(name="forecast"))
-    constraint = FunctionCallParser(tools, "kimi_k3").get_structure_constraint(
+    thinking_constraint = FunctionCallParser(tools, "kimi_k3").get_structure_constraint(
         choice,
         parallel_tool_calls=True,
         thinking_mode=False,
+        prefilled_response=False,
     )
-    assert constraint is not None
-    key = (constraint[0], constraint[1].model_dump_json())
+    non_thinking_constraint = FunctionCallParser(
+        tools, "kimi_k3"
+    ).get_structure_constraint(
+        choice,
+        parallel_tool_calls=True,
+        thinking_mode=False,
+        prefilled_response=True,
+    )
+    assert thinking_constraint is not None and non_thinking_constraint is not None
+    thinking_key = (
+        thinking_constraint[0],
+        thinking_constraint[1].model_dump_json(),
+    )
+    non_thinking_key = (
+        non_thinking_constraint[0],
+        non_thinking_constraint[1].model_dump_json(),
+    )
 
     reasoner, encode, decode, vocab_size, eos_id = _make_kimi_k3_serving_reasoner(
         enable_strict_thinking=enable_strict_thinking
@@ -519,6 +546,7 @@ def test_named_tool_choice_through_reasoner_grammar_wrapper_and_streaming_parser
     response_prose = RESPONSE_OPEN + "Hi" + RESPONSE_CLOSE
 
     def make_wrapper(reasoning):
+        key = thinking_key if reasoning else non_thinking_key
         wrapper = reasoner._init_value_dispatch(key, reasoning=reasoning)
         assert isinstance(wrapper, ReasonerGrammarObject)
         return wrapper
@@ -555,13 +583,104 @@ def test_named_tool_choice_through_reasoner_grammar_wrapper_and_streaming_parser
         vocab_size,
         eos_id,
     )
-    if enable_strict_thinking:
-        # Strict thinking also blocks jumping out via a bare response close before THINK_CLOSE.
-        assert not _reasoner_allows_and_completes(
-            make_wrapper(True),
-            encode("Hi" + RESPONSE_CLOSE + _tools_section(forecast_call)),
+    # Even with enable_strict_thinking=False (default), thinking cannot escape
+    # via <|open|>response<|sep|>, bare <|close|>response<|sep|>, <|close|>tools<|sep|>,
+    # or early EOS / end-of-message before the mandatory named tool call.
+    for escape_output in (
+        "plan" + response_prose + MESSAGE_CLOSE + "<|end_of_msg|>",
+        "plan"
+        + response_prose
+        + _tools_section(forecast_call)
+        + MESSAGE_CLOSE
+        + "<|end_of_msg|>",
+        "plan" + THINK_CLOSE + RESPONSE_CLOSE + _tools_section(forecast_call),
+        "Hi" + RESPONSE_CLOSE + _tools_section(forecast_call),
+        "plan" + TOOLS_CLOSE,
+        "plan" + MESSAGE_CLOSE + "<|end_of_msg|>",
+        "plan<|end_of_msg|>",
+        "plan[EOS]",
+    ):
+        assert not _reasoner_allows_sequence(
+            make_wrapper(True), encode(escape_output), vocab_size
+        ), f"named tool_choice must reject escape: {escape_output!r}"
+    # ASCII-spelled <|open|>/<|close|> delimiters cannot smuggle a distractor or
+    # empty tools section past the named constraint.
+    ascii_open = list(b"<|open|>")
+    ascii_close = list(b"<|close|>")
+    for ascii_escape in (
+        encode("plan")
+        + ascii_open
+        + encode("tools<|sep|>" + _valid_weather_call())
+        + ascii_close
+        + encode("tools<|sep|>" + _tools_section(forecast_call) + MESSAGE_CLOSE),
+        encode("plan")
+        + ascii_open
+        + encode("tools<|sep|>")
+        + ascii_close
+        + encode("tools<|sep|>"),
+    ):
+        assert not _reasoner_allows_sequence(
+            make_wrapper(True), ascii_escape, vocab_size
+        )
+
+    # Required still allows prose via <|open|>response<|sep|> before a tool call
+    # while rejecting zero-tool escapes; tool_choice="none" preserves skipped-think
+    # responses; auto remains unconstrained on prose/EOS.
+    required_constraint = FunctionCallParser(tools, "kimi_k3").get_structure_constraint(
+        "required", parallel_tool_calls=True, thinking_mode=False
+    )
+    required_key = (required_constraint[0], required_constraint[1].model_dump_json())
+    auto_constraint = FunctionCallParser(tools, "kimi_k3").get_structure_constraint(
+        "auto", parallel_tool_calls=True, thinking_mode=False
+    )
+    auto_key = (auto_constraint[0], auto_constraint[1].model_dump_json())
+    none_tag = KimiK3Detector().get_structural_tag(
+        tools, tool_choice="none", thinking_mode=False
+    )
+    none_key = ("structural_tag", none_tag.model_dump_json())
+    if not enable_strict_thinking:
+        assert _reasoner_allows_and_completes(
+            reasoner._init_value_dispatch(required_key, reasoning=True),
+            encode(
+                "plan" + response_prose + _tools_section(forecast_call) + MESSAGE_CLOSE
+            ),
             vocab_size,
             eos_id,
+        )
+        assert not _reasoner_allows_sequence(
+            reasoner._init_value_dispatch(required_key, reasoning=True),
+            encode("plan" + response_prose + MESSAGE_CLOSE + "<|end_of_msg|>"),
+            vocab_size,
+        )
+        assert _reasoner_allows_sequence(
+            reasoner._init_value_dispatch(none_key, reasoning=True),
+            encode("Hi" + RESPONSE_CLOSE + MESSAGE_CLOSE + "<|end_of_msg|>"),
+            vocab_size,
+        )
+        assert _reasoner_allows_sequence(
+            reasoner._init_value_dispatch(none_key, reasoning=True),
+            encode("🙂" + RESPONSE_CLOSE + MESSAGE_CLOSE + "<|end_of_msg|>"),
+            vocab_size,
+        )
+        assert not _reasoner_allows_sequence(
+            reasoner._init_value_dispatch(none_key, reasoning=True),
+            encode(
+                "<|open|>think<|sep|>"
+                + RESPONSE_CLOSE
+                + MESSAGE_CLOSE
+                + "<|end_of_msg|>"
+            ),
+            vocab_size,
+        )
+        assert _reasoner_allows_sequence(
+            reasoner._init_value_dispatch(auto_key, reasoning=True),
+            encode("plan" + response_prose + MESSAGE_CLOSE + "<|end_of_msg|>"),
+            vocab_size,
+        )
+        assert _reasoner_allows_sequence(
+            reasoner._init_value_dispatch(auto_key, reasoning=True),
+            encode("plan<|end_of_msg|>"),
+            vocab_size,
         )
 
     # Implicit transition directly from thinking into <|open|>tools<|sep|> replays

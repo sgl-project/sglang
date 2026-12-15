@@ -1875,10 +1875,15 @@ class OpenAIServingChat(OpenAIServingBase):
                     self.tool_call_parser,
                     tokenizer=self.tokenizer_manager.tokenizer,
                 )
+                constraint_kwargs = {
+                    "parallel_tool_calls": request.parallel_tool_calls,
+                    "thinking_mode": xgrammar_reasoning,
+                }
+                if isinstance(parser.detector, KimiK3Detector):
+                    constraint_kwargs["prefilled_response"] = not thinking_mode
                 tool_call_constraint = parser.get_structure_constraint(
                     request.tool_choice,
-                    parallel_tool_calls=request.parallel_tool_calls,
-                    thinking_mode=xgrammar_reasoning,
+                    **constraint_kwargs,
                 )
                 if (
                     tool_call_constraint is not None

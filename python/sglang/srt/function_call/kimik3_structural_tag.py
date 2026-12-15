@@ -634,6 +634,7 @@ def get_kimik3_structural_tag(
     tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = "auto",
     thinking_mode: bool = False,
     parallel_tool_calls: bool = True,
+    prefilled_response: Optional[bool] = None,
 ) -> StructuralTag:
     if tool_choice == "none":
         # The K3 prompt still lists the tools, so forbid the tools section
@@ -646,12 +647,17 @@ def get_kimik3_structural_tag(
         raise ValueError("Kimi K3 structural tags require at least one tool")
 
     is_named = isinstance(tool_choice, ToolChoice)
+    if prefilled_response is None:
+        prefilled_response = not thinking_mode
     call_tags = [_tool_call_tag(tool) for tool in selected_tools]
     tools_tag = _tool_calls_tag(call_tags, parallel_tool_calls)
     if is_named:
-        suffix: Format = SequenceFormat(
-            elements=[_OPTIONAL_RESPONSE_CLOSE, tools_tag, _OPTIONAL_MESSAGE_CLOSE]
+        elements: List[Format] = (
+            [_OPTIONAL_RESPONSE_CLOSE, tools_tag, _OPTIONAL_MESSAGE_CLOSE]
+            if prefilled_response
+            else [tools_tag, _OPTIONAL_MESSAGE_CLOSE]
         )
+        suffix: Format = SequenceFormat(elements=elements)
     elif at_least_one:
         suffix = SequenceFormat(
             elements=[

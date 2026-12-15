@@ -16,6 +16,7 @@ from sglang.srt.function_call.kimik3_format import (
     RESPONSE_OPEN,
     THINK_CLOSE,
     THINK_OPEN,
+    TOOLS_CLOSE,
     TOOLS_OPEN,
     partial_suffix_len,
     strip_partial_marker_suffix,
@@ -144,6 +145,19 @@ class BaseReasoningFormatDetector:
 
     def get_answer_frame(self) -> Optional[AnswerFrame]:
         return None
+
+    def get_implicit_end_tokens(self) -> Tuple[str, ...]:
+        """Markers that end reasoning and belong to the post-reasoning output."""
+        if self.tool_start_token and not self.tool_start_at_line_start:
+            return (self.tool_start_token,)
+        return ()
+
+    def get_framed_boundary_markers(
+        self,
+    ) -> Tuple[Tuple[str, str, str, str], ...]:
+        """Optional ``(open_tok, body, close_tok, kind)`` markers whose body
+        between single-token delimiters may split across BPE sub-tokens."""
+        return ()
 
     def _maybe_apply_force_nonempty_content(
         self, ret: StreamingParseResult
@@ -946,6 +960,22 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         self._streamed_reasoning: list[str] = []
         self.replayed_reasoning_chars = 0
         self._discard_delayed_think_close = False
+
+    def get_implicit_end_tokens(self) -> Tuple[str, ...]:
+        return (TOOLS_OPEN, RESPONSE_OPEN, RESPONSE_CLOSE, TOOLS_CLOSE)
+
+    def get_framed_boundary_markers(
+        self,
+    ) -> Tuple[Tuple[str, str, str, str], ...]:
+        return (
+            ("<|close|>", "think", "<|sep|>", "think_end"),
+            ("<|open|>", "tools", "<|sep|>", "implicit"),
+            ("<|open|>", "response", "<|sep|>", "implicit"),
+            ("<|close|>", "response", "<|sep|>", "content_close"),
+            ("<|close|>", "tools", "<|sep|>", "implicit"),
+            ("<|open|>", "think", "<|sep|>", "control"),
+            ("<|close|>", "message", "<|sep|>", "control"),
+        )
 
     def _clean_content(self, text: str) -> str:
         tools_idx = text.find(TOOLS_OPEN)
