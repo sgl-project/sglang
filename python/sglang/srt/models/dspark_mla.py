@@ -1082,7 +1082,9 @@ class MistralLarge4DSparkModel(MLADSparkModel):
 
     def _build_fp8_weight_copies(self) -> None:
         for layer in self.layers:
-            layer.self_attn.build_fp8_weight_copies()
+            # prune_to_ctx_kv_injection drops o_proj and the MLP; fc and KV-a still inject context.
+            if layer.self_attn.o_proj is not None:
+                layer.self_attn.build_fp8_weight_copies()
             if isinstance(layer.mlp, _MistralLarge4DSparkMLP):
                 layer.mlp.build_fp8_weight_copies()
         self._stacked_kv_a_fp8 = (

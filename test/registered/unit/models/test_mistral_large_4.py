@@ -470,6 +470,49 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
         torch.testing.assert_close(w_sp, new_w[:, :8])
         torch.testing.assert_close(w_h, new_w[:, 8:])
 
+    def test_direct_update_on_a_pruned_draft_repacks_the_context_projections(self):
+        """A PD prefill worker prunes the draft to context-KV injection (no o_proj or MLP);
+        a direct update must still repack fc and the stacked KV-a weight, not raise."""
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+
+        model = object.__new__(MistralLarge4DSparkModel)
+        nn.Module.__init__(model)
+        model.markov_head = MistralLarge4RNNHead(
+            vocab_size=16, markov_rank=4, hidden_size=8
+        )
+        model.confidence_head = None
+        attn = object.__new__(dspark_mla_mod._MistralLarge4DSparkMLAAttention)
+        nn.Module.__init__(attn)
+        attn._q_kv_a_weight = attn._q_kv_a_fp8 = attn._o_proj_fp8 = None
+        attn.o_proj = nn.Linear(4, 4, bias=False)
+        layer = nn.Module()
+        layer.self_attn, layer.mlp = attn, nn.Identity()
+        model.layers = nn.ModuleList([layer])
+        fc = object.__new__(linear_mod.ReplicatedLinear)
+        nn.Module.__init__(fc)
+        fc.quant_method = UnquantizedLinearMethod()
+        fc.weight = nn.Parameter(torch.zeros(8, 16), requires_grad=False)
+        fc.bias = None
+        model.fc = fc
+        model._stacked_kv_a_weight = torch.randn(8, 16)
+        model._stacked_kv_a_fp8 = model._fc_fp8 = None
+        model.prune_to_ctx_kv_injection()
+
+        new_w = torch.randn(8, 16)
+        with (
+            patch.object(MistralLarge4DSparkModel, "_build_stacked_kv_a_weight"),
+            patch.object(
+                dspark_mla_mod._Fp8BlockDraftWeight, "maybe_pack", return_value=None
+            ) as pack,
+        ):
+            weight_updater._model_load_weights_direct(model, [("fc.weight", new_w)])
+
+        packed = [c.args[0] for c in pack.call_args_list]
+        self.assertEqual(len(packed), 2)
+        self.assertIs(packed[0], model._stacked_kv_a_weight)
+        self.assertIs(packed[1], model.fc.weight)
+        torch.testing.assert_close(model.fc.weight, new_w)
+
     def test_dspark_lm_head_dtype_none_keeps_native_on_sm100_ml4(self):
         from sglang.srt.arg_groups import speculative_hook
         from sglang.srt.arg_groups.model_override_base import resolving_view
