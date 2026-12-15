@@ -4113,9 +4113,11 @@ class TestPrefillOnlyDisableKvCache(unittest.TestCase):
             self._validate_prefill_only_args(enable_hisparse=True)
 
     def test_rejects_fp4_kv_cache(self):
-        for kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
+        for kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
             with self.subTest(kv_cache_dtype=kv_cache_dtype):
-                with self.assertRaisesRegex(ValueError, "nvfp4.*fp4_mx_block16"):
+                with self.assertRaisesRegex(
+                    ValueError, f"={kv_cache_dtype} .*FP4 pool"
+                ):
                     self._validate_prefill_only_args(kv_cache_dtype=kv_cache_dtype)
 
     def test_rejects_platform_registered_kv_cache_dtype(self):
@@ -4366,6 +4368,35 @@ class TestPrefillTokenBudget(CustomTestCase):
         decisions = len(args._resolved_overrides)
         finalize_prefill_token_budget(args)
         self.assertEqual(len(args._resolved_overrides), decisions)
+
+
+class TestMlaPrefillCudaGraphDefault(CustomTestCase):
+    def _resolve_prefill_max_bs(self, post_capture):
+        args = ServerArgs(
+            model_path="dummy",
+            mem_fraction_static=0.8,
+            chunked_prefill_size=16384,
+            cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig()),
+        )
+        with (
+            patch(
+                "sglang.srt.arg_groups.memory_hook.use_mla_backend",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=180 * 1024,
+            ),
+            envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.override(post_capture),
+        ):
+            handle_gpu_memory_settings(args)
+        return resolution_result(args, "cuda_graph_config").prefill.max_bs
+
+    def test_mla_prefill_graph_caps_at_8192(self):
+        self.assertEqual(self._resolve_prefill_max_bs(False), 8192)
+
+    def test_post_capture_sizing_graphs_the_whole_chunk(self):
+        self.assertEqual(self._resolve_prefill_max_bs(True), 16384)
 
 
 class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
@@ -4714,11 +4745,11 @@ class TestDeepEPv2Args(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "instance connector"):
             handle_a2a_moe(args)
 
-    def test_direct_mode_rejected_across_nodes(self):
-        # direct is NVLink-only; multi-node must ask for hybrid up front.
+    def test_direct_mode_warns_across_nodes(self):
         args = self._args(moe_runner_backend="deep_gemm", nnodes=2)
-        with self.assertRaisesRegex(ValueError, "--deepep-v2-mode hybrid"):
+        with self.assertLogs("sglang.srt.arg_groups.moe_hook", level="WARNING") as logs:
             handle_a2a_moe(args)
+        self.assertTrue(any("one NVLink domain" in message for message in logs.output))
         handle_a2a_moe(
             self._args(
                 moe_runner_backend="deep_gemm", nnodes=2, deepep_v2_mode="hybrid"

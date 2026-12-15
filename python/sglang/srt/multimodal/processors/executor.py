@@ -111,6 +111,7 @@ class MultimodalProcessorExecutor:
         max_workers: int,
         *,
         initializer: Optional[Callable[[], None]] = None,
+        prepare_task: Optional[Callable[[], None]] = None,
     ):
         # Resolved per clone rather than captured here: a subclass keeps
         # customizing `_processor` after `super().__init__()` has already built
@@ -123,6 +124,7 @@ class MultimodalProcessorExecutor:
             max_workers=max_workers,
             thread_name_prefix="sglang-mm-processor",
             initializer=initializer,
+            prepare_task=prepare_task,
         )
         self._worker_state = _WorkerState()
         self._clone_lock = threading.Lock()

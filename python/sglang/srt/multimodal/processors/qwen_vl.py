@@ -52,6 +52,8 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     MAX_PIXELS,
     MIN_PIXELS,
     _get_processor_video_config,
+    is_qwen4_vl_processor,
+    normalize_qwen_chat_messages,
     preprocess_video_sync,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
@@ -206,21 +208,27 @@ def _chunk_by_byte_budget(
 # process video, qwen-specific
 
 
-async def preprocess_video(videos, io_executor, *, video_config):
+async def preprocess_video(
+    videos, io_executor, *, video_config, retry_on_cpu_after_gpu_oom: bool = False
+):
     def select_executor(video):
-        if isinstance(video, VideoDecoderWrapper) and not video.uses_gpu:
+        if isinstance(video, VideoDecoderWrapper) and not video.decodes_on_cuda:
             return get_resources().cpu_video_executor
         return io_executor
 
     def select_admission_executor(video):
         if (
             isinstance(video, VideoDecoderWrapper)
-            and not video.uses_gpu
+            and not video.decodes_on_cuda
             and io_executor._max_workers == 1
         ):
             return get_resources().cpu_video_admission_executor
 
-    preprocess = partial(preprocess_video_sync, video_config=video_config)
+    preprocess = partial(
+        preprocess_video_sync,
+        video_config=video_config,
+        retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
+    )
     return await run_media_batch(
         io_executor,
         preprocess,
@@ -294,9 +302,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             self._processor = with_exact_gpu_image_preprocess(_processor)
 
         # Qwen4VLProcessor expands the media placeholders of the ids it is given.
-        self._hf_processor_takes_input_ids = (
-            type(_processor).__name__ == "Qwen4VLProcessor"
-        )
+        self._hf_processor_takes_input_ids = is_qwen4_vl_processor(_processor)
         self.IM_START_TOKEN_ID = hf_config.vision_start_token_id
         self.IM_END_TOKEN_ID = hf_config.vision_end_token_id
         self.IM_TOKEN_ID = hf_config.image_token_id
@@ -324,6 +330,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
+
+    def normalize_chat_messages(self, messages, template_kwargs):
+        return normalize_qwen_chat_messages(self._processor, messages, template_kwargs)
 
     @property
     def spatial_merge_size(self):
@@ -1093,7 +1102,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         video_metadata = None
         if base_output.videos and not isinstance(base_output.videos[0], dict):
             videos_processed = await preprocess_video(
-                base_output.videos, self.io_executor, video_config=self.video_config
+                base_output.videos,
+                self.io_executor,
+                video_config=self.video_config,
+                retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
             )
             base_output.videos, video_metadata = map(list, zip(*videos_processed))
 

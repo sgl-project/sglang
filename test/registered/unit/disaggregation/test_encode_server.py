@@ -129,16 +129,20 @@ class TestVideoDecoderCleanup(CustomTestCase):
             started = asyncio.Queue()
             release = threading.Event()
 
-            def decode(reader, *, video_config):
+            def decode(reader, *, video_config, retry_on_cpu_after_gpu_oom):
                 loop.call_soon_threadsafe(started.put_nowait, reader.name)
                 if not release.wait(timeout=5):
                     raise TimeoutError("timed out waiting to release fake decoder")
                 return reader.name
 
             narrow = [
-                SimpleNamespace(name=f"narrow-{i}", uses_gpu=False) for i in range(2)
+                SimpleNamespace(name=f"narrow-{i}", decodes_on_cuda=False)
+                for i in range(2)
             ]
-            wide = [SimpleNamespace(name=f"wide-{i}", uses_gpu=False) for i in range(2)]
+            wide = [
+                SimpleNamespace(name=f"wide-{i}", decodes_on_cuda=False)
+                for i in range(2)
+            ]
             with (
                 patch.object(qwen_vl, "VideoDecoderWrapper", SimpleNamespace),
                 patch.object(qwen_vl, "preprocess_video_sync", decode),
@@ -190,13 +194,15 @@ class TestVideoDecoderCleanup(CustomTestCase):
             started = asyncio.Queue()
             release = threading.Event()
 
-            def decode(reader, *, video_config):
+            def decode(reader, *, video_config, retry_on_cpu_after_gpu_oom):
                 loop.call_soon_threadsafe(started.put_nowait, reader.index)
                 if not release.wait(timeout=5):
                     raise TimeoutError("timed out waiting to release fake decoder")
                 return reader.index
 
-            readers = [SimpleNamespace(index=i, uses_gpu=False) for i in range(2)]
+            readers = [
+                SimpleNamespace(index=i, decodes_on_cuda=False) for i in range(2)
+            ]
             with (
                 patch.object(qwen_vl, "VideoDecoderWrapper", SimpleNamespace),
                 patch.object(qwen_vl, "preprocess_video_sync", decode),
@@ -228,13 +234,15 @@ class TestVideoDecoderCleanup(CustomTestCase):
             started = asyncio.Queue()
             release = threading.Event()
 
-            def decode(reader, *, video_config):
+            def decode(reader, *, video_config, retry_on_cpu_after_gpu_oom):
                 loop.call_soon_threadsafe(started.put_nowait, reader.index)
                 if not release.wait(timeout=5):
                     raise TimeoutError("timed out waiting to release fake decoder")
                 return reader.index
 
-            readers = [SimpleNamespace(index=i, uses_gpu=False) for i in range(6)]
+            readers = [
+                SimpleNamespace(index=i, decodes_on_cuda=False) for i in range(6)
+            ]
             with (
                 patch.object(qwen_vl, "VideoDecoderWrapper", SimpleNamespace),
                 patch.object(qwen_vl, "preprocess_video_sync", decode),
