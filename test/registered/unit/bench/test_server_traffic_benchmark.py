@@ -15,7 +15,7 @@ from sglang.benchmark import traffic_requests
 from sglang.benchmark.datasets.common import DatasetRow
 from sglang.benchmark.server_traffic import benchmark
 from sglang.benchmark.traffic_args import TrafficArgs
-from sglang.benchmark.traffic_requests import set_global_args
+from sglang.benchmark.traffic_requests import server_accept_length, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -156,6 +156,18 @@ class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
         with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
             records = [json.loads(line) for line in f]
         self.assertEqual(records[-1]["steady_state"], steady_state)
+
+
+class TestServerAcceptLength(CustomTestCase):
+    def test_mean_over_reporting_ranks_and_over_decode_workers(self):
+        def worker(*lengths):
+            states = [{"avg_spec_accept_length": length} for length in lengths]
+            return {"internal_states": states + [{}]}
+
+        self.assertEqual(server_accept_length(worker(2.0, 3.0)), 2.5)
+        router = {"prefill": [worker(9.0)], "decode": [worker(2.0), worker(4.0)]}
+        self.assertEqual(server_accept_length(router), 3.0)
+        self.assertIsNone(server_accept_length(worker()))
 
 
 class TestTrafficArgs(CustomTestCase):
