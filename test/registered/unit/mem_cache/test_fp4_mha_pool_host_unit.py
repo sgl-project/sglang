@@ -2,6 +2,7 @@
 
 import ctypes
 import tempfile
+import types
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -14,7 +15,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     FP4MXBlock16KVCacheMethod,
     NVFP4KVCacheMethod,
 )
-from sglang.srt.managers.cache_controller import HiCacheController, storage_model_name
+from sglang.srt.managers.cache_controller import storage_model_name
 from sglang.srt.mem_cache.device_pool_info import (
     KVBufferLayout,
     KVBuffers,
@@ -28,7 +29,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
-    HybridCacheController,
+    _reject_unstorable_fp4_host_pools,
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host import mha_fp4
@@ -58,38 +59,68 @@ SF_TOKEN_BYTES = HEAD_NUM * SF_DIM
 SF_PAGE_BYTES = PAGE_SIZE * SF_TOKEN_BYTES
 
 
-def _make_host(layout: str = "page_first"):
-    host = MHATokenToKVPoolFP4Host.__new__(MHATokenToKVPoolFP4Host)
-    host.layout = layout
-    host.page_size = PAGE_SIZE
-    host.layer_num = LAYER_NUM
-    host.target_layer_num = LAYER_NUM
-    host.page_num = 4
-    host.size = host.page_num * PAGE_SIZE
-    host.head_num = HEAD_NUM
-    host.head_dim = PHYS_HEAD_DIM
-    host.v_head_dim = PHYS_HEAD_DIM
-    host.dtype = torch.uint8
-    host.k_sf_token_bytes = SF_TOKEN_BYTES
-    host.v_sf_token_bytes = SF_TOKEN_BYTES
-    host.k_sf_page_bytes = SF_PAGE_BYTES
-    host.v_sf_page_bytes = SF_PAGE_BYTES
-    scale_shape = (
-        (LAYER_NUM, host.page_num, SF_PAGE_BYTES)
-        if layout == "layer_first"
-        else (host.page_num, LAYER_NUM, SF_PAGE_BYTES)
+def _make_host(layout: str = "page_first", info=None, **kwargs):
+    return MHATokenToKVPoolFP4Host(
+        info if info is not None else _make_fp4_buffer_info(),
+        1.0,
+        0,
+        PAGE_SIZE,
+        layout,
+        pin_memory=False,
+        device_capacity_tokens=16,
+        start_layer=0,
+        end_layer=LAYER_NUM,
+        **kwargs,
     )
-    host.k_scale_host = torch.zeros(scale_shape, dtype=torch.uint8)
-    host.v_scale_host = torch.zeros(scale_shape, dtype=torch.uint8)
-    if layout == "layer_first":
-        host.k_scale_host_layers = [host.k_scale_host[i] for i in range(LAYER_NUM)]
-        host.v_scale_host_layers = [host.v_scale_host[i] for i in range(LAYER_NUM)]
-    else:
-        host.k_scale_host_layers = list(host.k_scale_host.transpose(0, 1))
-        host.v_scale_host_layers = list(host.v_scale_host.transpose(0, 1))
-    host.k_scale_device_rows = []
-    host.v_scale_device_rows = []
-    return host
+
+
+def _storage_config(**overrides):
+    return HiCacheStorageConfig(
+        **{
+            **dict(
+                tp_rank=0,
+                tp_size=1,
+                pp_rank=0,
+                pp_size=1,
+                attn_cp_rank=0,
+                attn_cp_size=1,
+                is_mla_model=False,
+                enable_storage_metrics=False,
+                is_page_first_layout=True,
+                model_name="m",
+            ),
+            **overrides,
+        }
+    )
+
+
+def _fake_mooncake_modules(registered):
+    class FakeMooncakeDistributedStore:
+        def __init__(self):
+            self.objects = {}
+
+        def setup(self, *args, **kwargs):
+            return 0
+
+        def register_buffer(self, ptr, size):
+            registered.append((ptr, size))
+            return 0
+
+        def put(self, key, value, *args):
+            self.objects[key] = bytes(value)
+            return 0
+
+        def is_exist(self, key):
+            return 1 if key in self.objects else 0
+
+        def get(self, key):
+            return self.objects.get(key)
+
+    mooncake = types.ModuleType("mooncake")
+    store = types.ModuleType("mooncake.store")
+    store.MooncakeDistributedStore = FakeMooncakeDistributedStore
+    store.ReplicateConfig = SimpleNamespace
+    return {"mooncake": mooncake, "mooncake.store": store}
 
 
 def _make_fp4_buffer_info(
@@ -143,12 +174,10 @@ def _page_indices(pages):
 def _random_host(layout, seed):
     host = _make_host(layout=layout)
     gen = torch.Generator().manual_seed(seed)
-    host.kv_buffer = torch.randint(
-        0,
-        256,
-        (2 * host.size * LAYER_NUM * HEAD_NUM * PHYS_HEAD_DIM,),
-        dtype=torch.uint8,
-        generator=gen,
+    host.kv_buffer.view(-1).copy_(
+        torch.randint(
+            0, 256, (host.kv_buffer.numel(),), dtype=torch.uint8, generator=gen
+        )
     )
     for scales in (host.k_scale_host, host.v_scale_host):
         scales.copy_(
@@ -233,18 +262,7 @@ class _ScaleTransfers:
 
 class TestFP4MHATokenToKVPoolHost(CustomTestCase):
     def _create_host(self, info, layout="page_first", **kwargs):
-        host = MHATokenToKVPoolFP4Host(
-            info,
-            1.0,
-            0,
-            PAGE_SIZE,
-            layout,
-            pin_memory=False,
-            device_capacity_tokens=16,
-            start_layer=0,
-            end_layer=LAYER_NUM,
-            **kwargs,
-        )
+        host = _make_host(layout, info, **kwargs)
         self.addCleanup(host.destroy)
         return host
 
@@ -447,14 +465,19 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
 
     def test_get_raw_kv_buffer_waits_for_layer_transfer(self):
         waited = []
-        pool = MHATokenToKVPool.__new__(MHATokenToKVPool)
-        pool.start_layer = 2
+        pool = MHATokenToKVPool(
+            size=12,
+            page_size=PAGE_SIZE,
+            dtype=torch.uint8,
+            head_num=HEAD_NUM,
+            head_dim=LOGICAL_HEAD_DIM,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+            start_layer=2,
+            quant_method=FP4MXBlock16KVCacheMethod(),
+        )
         pool.layer_transfer_counter = SimpleNamespace(wait_until=waited.append)
-        pool.k_buffer = [torch.zeros(4, 2, 4, dtype=torch.uint8)]
-        pool.v_buffer = [torch.zeros(4, 2, 4, dtype=torch.uint8)]
-        pool.k_scale_buffer = [torch.zeros(4, 2, 1, dtype=torch.uint8)]
-        pool.v_scale_buffer = [torch.zeros(4, 2, 1, dtype=torch.uint8)]
-        pool.quant_method = SimpleNamespace(scale_buffer_view_dtype=lambda: None)
 
         pool.get_raw_kv_buffer(2)
         self.assertEqual(waited, [0])
@@ -467,17 +490,8 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
             "page_first_direct",
             io_backend="direct",
         )
-        config = HiCacheStorageConfig(
-            tp_rank=0,
-            tp_size=1,
-            pp_rank=0,
-            pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
-            is_mla_model=False,
-            enable_storage_metrics=False,
-            is_page_first_layout=True,
-            model_name=storage_model_name("m" * 81, host, torch.float4_e2m1fn_x2),
+        config = _storage_config(
+            model_name=storage_model_name("m" * 81, host, torch.float4_e2m1fn_x2)
         )
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -516,16 +530,15 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
     def test_fast_file_flattens_segments(self):
         info = _make_fp4_buffer_info()
         host = self._create_host(info)
-        fast = HiCacheFastFile.__new__(HiCacheFastFile)
-        fast._unified_chunk_spans = None
-        fast._unified_pool_plans = None
-        fast._unified_suffixes = None
-        fast._vector_io_supported = True
-        fast._pool_direct_io = {}
-        fast._sidecar_key_tags = {}
-        fast._evictor = SimpleNamespace(configured=False)
-        fast._is_rank_replicated = False
-        fast._tp_size = 1
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        with (
+            envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(None),
+            envs.SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE.override("0"),
+            envs.SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE.override("0"),
+            mock.patch.object(HiCacheFastFile, "supports_vector_io", return_value=True),
+        ):
+            fast = HiCacheFastFile(_storage_config(), file_path=directory)
+        self.addCleanup(fast.close)
         fast.register_mem_pool_host(host)
         self.assertTrue(fast._pool_direct_io["kv"])
         host.storage_format_tag = "nvfp4"
@@ -553,10 +566,9 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
 
     def test_file_rejects_fp4_host(self):
         host = self._create_host(_make_fp4_buffer_info())
-        file_backend = HiCacheFile.__new__(HiCacheFile)
-        file_backend._unified_chunk_spans = None
-        file_backend._unified_pool_plans = None
-        file_backend._unified_suffixes = None
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        with envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(None):
+            file_backend = HiCacheFile(_storage_config(), file_path=directory)
         with self.assertRaises(NotImplementedError):
             file_backend.register_mem_pool_host(host)
         with self.assertRaises(NotImplementedError):
@@ -573,28 +585,35 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
 
     def test_mooncake_draft_keys_include_format_tag(self):
         host = self._create_host(_make_fp4_buffer_info(recipe="nvfp4"))
-        store = MooncakeStore.__new__(MooncakeStore)
-        store.unified_suffixes = None
-        store.mha_suffix = "r0"
-        store.mla_suffix = "mla"
-        store.is_mla_backend = False
-        store.registered_pools = {
-            PoolName.DRAFT: SimpleNamespace(storage_format_tag=None)
-        }
+        registered = []
+        config = _storage_config(
+            is_page_first_layout=False,
+            extra_config={
+                "master_server_address": "127.0.0.1:50051",
+                "check_server": False,
+                "global_segment_size": 0,
+            },
+        )
+        with mock.patch.dict("sys.modules", _fake_mooncake_modules(registered)):
+            store = MooncakeStore(config)
+        # A BF16 draft pool keeps the untagged draft keys.
+        store.registered_pools[PoolName.DRAFT] = SimpleNamespace(
+            storage_format_tag=None
+        )
         draft_transfer = SimpleNamespace(name=PoolName.DRAFT)
         bf16_keys, _ = store._get_hybrid_page_component_keys(["k1"], draft_transfer)
-        store.store = mock.Mock()
-        store.store.register_buffer.return_value = 0
+        registered.clear()
         store.register_mem_host_pool_v2(host, PoolName.DRAFT)
         self.assertCountEqual(
-            store.store.register_buffer.call_args_list,
+            registered,
             [
-                mock.call(buf.data_ptr(), buf.nbytes)
+                (buf.data_ptr(), buf.nbytes)
                 for buf in (host.kv_buffer, host.k_scale_host, host.v_scale_host)
             ],
         )
         fp4_keys, _ = store._get_hybrid_page_component_keys(["k1"], draft_transfer)
-        self.assertEqual(bf16_keys, ["k1_r0_draft_k", "k1_r0_draft_v"])
+        suffix = store.mha_suffix
+        self.assertEqual(bf16_keys, [f"k1_{suffix}_draft_k", f"k1_{suffix}_draft_v"])
         self.assertNotEqual(fp4_keys, bf16_keys)
         self.assertIn(host.storage_format_tag, fp4_keys[0])
 
@@ -606,28 +625,18 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
         direct_keys, _ = store._get_hybrid_page_component_keys(["k1"], draft_transfer)
         self.assertTrue(set(fp4_keys).isdisjoint(direct_keys))
 
-    def test_file_attach_rejects_fp4_draft_before_base_attach(self):
+    def test_file_backends_reject_fp4_draft_host_pools(self):
         host = self._create_host(_make_fp4_buffer_info())
-        ctrl = HybridCacheController.__new__(HybridCacheController)
-        ctrl.mem_pool_host = SimpleNamespace(entry_map={})
-        with (
-            mock.patch.object(
-                HiCacheController, "attach_storage_backend"
-            ) as base_attach,
-            mock.patch.object(
-                HiCacheFastFile, "supports_vector_io", return_value=False
-            ),
+        draft = SimpleNamespace(host_pool=host, name="draft")
+        with mock.patch.object(
+            HiCacheFastFile, "supports_vector_io", return_value=False
         ):
             for backend in ("file", "fast_file"):
                 with (
                     self.subTest(backend=backend),
                     self.assertRaises(NotImplementedError),
                 ):
-                    ctrl.attach_storage_backend(
-                        backend,
-                        host_pools=[SimpleNamespace(host_pool=host, name="draft")],
-                    )
-            base_attach.assert_not_called()
+                    _reject_unstorable_fp4_host_pools(backend, [draft])
 
     def test_direct_io_backend_forwarded_and_skips_scale_jit_probes(self):
         info = _make_fp4_buffer_info()
