@@ -18,6 +18,7 @@ from sgl_kernel_npu.operators.norm import can_use_qsa_rmsnorm_mrope, qsa_rmsnorm
 
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.qsa.metadata import compressed_decode_view
+from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout, qsa_all_to_all
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QSAMTPSharedSparseIndices,
 )
@@ -411,8 +412,46 @@ def prepare_qsa_metadata(backend, indexer_metadata, batch, mode, spec_info):
         selection.prepare_prefill(
             indexer_metadata, sizes, ends, pages, visible, profile, layout=layout
         )
+        layout = selection.prefill_layout
+        lengths = indexer_metadata.prefill_sequence_lengths_cpu
+        gbsa_sizes = [
+            size if length - size >= _GBSA_PREFILL_MIN_PREFIX_TOKENS else 0
+            for size, length in zip(sizes, lengths)
+        ]
+        num_gbsa = sum(gbsa_sizes)
+        if layout is not None and num_gbsa < ends[-1]:
+            # FIA consumes every query on each rank, even with a sharded indexer.
+            selection.gather_all_blocks = True
+            if num_gbsa and layout.ranks_per_kv_group > 1:
+                # Pack GBSA queries together. FIA keeps the original row offsets.
+                indices = torch.arange(ends[-1], device=pages.device)
+                spans = zip(gbsa_sizes, ends, ends[1:])
+                rows = torch.cat([indices[start:end] for n, start, end in spans if n])
+                rank = get_parallel().attn_tp_rank
+                shard = QSAPrefillTPLayout.build(
+                    num_gbsa, attn_tp_size, rank, layout.num_kv_groups
+                )
+                gbsa = NPUQSAAttentionMetadata(page_size, visible[rows])
+                gbsa.prepare_prefill(
+                    indexer_metadata,
+                    gbsa_sizes,
+                    list(accumulate(gbsa_sizes, initial=0)),
+                    pages,
+                    heads,
+                    profile,
+                    layout=shard,
+                )
+                attention_plan.mixed_gbsa = rows, gbsa
+                sizes = [size - gbsa_size for size, gbsa_size in zip(sizes, gbsa_sizes)]
+            layout = None
         attention_plan.prepare_prefill(
-            indexer_metadata, sizes, ends, pages, heads, profile
+            indexer_metadata,
+            sizes,
+            ends,
+            pages,
+            heads,
+            profile,
+            layout=layout,
         )
     return selection, attention_plan
 
@@ -435,6 +474,7 @@ class NPUQSAIndexerMetadata:
         self.width = 1
         self.prefill_layout = None
         self.num_prefill_rows = 0
+        self.gather_all_blocks = False
 
     def prepare_prefill(
         self, indexer_metadata, sizes, ends, pages, visible, profile, *, layout=None
@@ -549,20 +589,25 @@ class NPUQSAIndexerMetadata:
         if layout is None:
             return blocks
 
-        width = layout.rows_per_rank
-        if blocks.size(0) != width:
-            blocks = F.pad(
-                blocks, (0, 0, 0, width - blocks.size(0)), value=_INVALID_BLOCK_ID
+        if self.gather_all_blocks:
+            width = layout.rows_per_rank
+            padding = width - blocks.size(0)
+            if padding:
+                blocks = F.pad(blocks, (0, 0, 0, padding), value=_INVALID_BLOCK_ID)
+            group = get_parallel().attn_tp_group
+            gathered = group.all_gather(blocks.contiguous(), dim=0)
+            # TP ranks are grouped by KV head. Restore the original query order.
+            return (
+                gathered.view(layout.num_kv_groups, -1, width, blocks.size(1))
+                .transpose(0, 1)
+                .reshape(-1, blocks.size(1))[: self.num_prefill_rows]
             )
-        group = get_parallel().attn_tp_group
-        gathered = blocks.new_empty((group.world_size * width, blocks.size(1)))
-        group.all_gather_into_tensor(gathered, blocks.contiguous())
-        # The collective orders ranks by KV-head group. Restore query order.
-        return (
-            gathered.view(layout.num_kv_groups, -1, width, blocks.size(1))
-            .transpose(0, 1)
-            .reshape(-1, blocks.size(1))[: self.num_prefill_rows]
+
+        rows = layout.attention_slice
+        num_rows = min(self.num_prefill_rows, rows.stop) - min(
+            self.num_prefill_rows, rows.start
         )
+        return layout.exchange_blocks(blocks, num_rows)
 
 
 class NPUQSAAttentionMetadata:
@@ -572,18 +617,32 @@ class NPUQSAAttentionMetadata:
         self.page_size = page_size
         self.visible = visible
         self.per_query_gbsa_metadata = None
+        self.prefill_layout = None
         self.prefill = []
+        self.mixed_gbsa = None
 
-    def prepare_prefill(self, indexer_metadata, sizes, ends, pages, heads, profile):
-        """Group long cached prefixes for GBSA and keep short prefixes on FIA."""
+    def prepare_prefill(
+        self, indexer_metadata, sizes, ends, pages, heads, profile, *, layout=None
+    ):
+        """Prepare FIA/GBSA for the queries attended by this rank."""
         lengths = indexer_metadata.prefill_sequence_lengths_cpu
+        # Choose the kernel from the original cached prefix, before slicing queries.
+        long_prefix = [
+            length - size >= _GBSA_PREFILL_MIN_PREFIX_TOKENS
+            for size, length in zip(sizes, lengths)
+        ]
+        if layout is not None and layout.ranks_per_kv_group > 1:
+            self.prefill_layout = layout
+            rows = layout.attention_slice
+            sizes, lengths = _slice_prefill_requests(sizes, lengths, rows)
+            ends = list(accumulate(sizes, initial=0))
+            self.visible = self.visible[rows]
+            heads = (heads[0] * layout.ranks_per_kv_group, *heads[1:])
+
         live = (i for i, size in enumerate(sizes) if size)
-        # Follow vLLM: choose by the cached prefix before this prefill chunk.
-        for long_prefix, group in groupby(
-            live, lambda i: lengths[i] - sizes[i] >= _GBSA_PREFILL_MIN_PREFIX_TOKENS
-        ):
+        for use_gbsa, group in groupby(live, key=long_prefix.__getitem__):
             group = list(group)
-            if long_prefix:
+            if use_gbsa:
                 rows = slice(ends[group[0]], ends[group[-1] + 1])
                 req = torch.tensor(group, device=pages.device)
                 cu_q = torch.tensor(
@@ -591,10 +650,14 @@ class NPUQSAAttentionMetadata:
                     device=pages.device,
                     dtype=torch.int64,
                 )
+                if self.prefill_layout is None:
+                    key_lengths = indexer_metadata.sequence_lengths.index_select(0, req)
+                else:
+                    key_lengths = pages.new_tensor([lengths[i] for i in group])
                 plan = GBSAMetadata(
                     pages.index_select(0, req),
                     cu_q,
-                    indexer_metadata.sequence_lengths.index_select(0, req),
+                    key_lengths,
                     self.visible[rows],
                     heads,
                     max(sizes[i] for i in group),
@@ -619,6 +682,16 @@ class NPUQSAAttentionMetadata:
         v = v.view(-1, self.page_size, *v.shape[-2:])
         if self.per_query_gbsa_metadata is not None:
             return self.per_query_gbsa_metadata.attend(q, k, v, blocks, scale)
+        layout = self.prefill_layout
+        if layout is not None:
+            local_rows = layout.num_kv_groups * layout.rows_per_rank
+            _, heads, dim = q.shape
+            # The forward all-to-all packs by sender. Group heads by query row.
+            q = (
+                q.view(-1, local_rows, heads, dim)
+                .transpose(0, 1)
+                .reshape(local_rows, -1, dim)[: self.visible.numel()]
+            )
         out = torch.empty_like(q, memory_format=torch.contiguous_format)
         for rows, pages, length, plan in self.prefill:
             if plan is None:
@@ -635,6 +708,27 @@ class NPUQSAAttentionMetadata:
                 )
             else:
                 out[rows] = plan.attend(q[rows], k, v, blocks[rows], scale)
+        if self.mixed_gbsa is not None:
+            rows, gbsa = self.mixed_gbsa
+            splits = gbsa.prefill_layout.attention_splits
+            packed = q.index_select(0, rows)
+            padding = sum(splits) - rows.numel()
+            if padding:
+                packed = F.pad(packed, (0, 0, 0, 0, 0, padding))
+            local = rows[gbsa.prefill_layout.attention_slice]
+            local_blocks = blocks.index_select(0, local)
+            local_q = qsa_all_to_all(packed, splits)
+            result = gbsa.attend(local_q, k, v, local_blocks, scale)
+            out.index_copy_(0, rows, qsa_all_to_all(result, splits)[: rows.numel()])
+        if layout is not None:
+            if out.size(0) < local_rows:
+                out = F.pad(out, (0, 0, 0, 0, 0, local_rows - out.size(0)))
+            # Restore sender order for the reverse all-to-all.
+            out = (
+                out.view(local_rows, -1, heads, dim)
+                .transpose(0, 1)
+                .reshape(-1, heads, dim)
+            )
         return out
 
 

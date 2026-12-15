@@ -24,7 +24,6 @@ from sglang.srt.layers.attention.qsa.mqa import (
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
 )
-from sglang.srt.layers.attention.qsa.tp_shard import qsa_all_to_all
 from sglang.srt.layers.cp.utils import (
     ContextParallelStrategyKind,
     cp_materialize_global_token_order,
@@ -626,33 +625,14 @@ class QSAIndexer(MultiPlatformOp):
         self, local_blocks, logical_positions, request_ids, lengths, layout
     ):
         """Exchange compact block IDs, then expand the rows consumed by SFA."""
-        shard_rows = layout.rows_per_rank
-        peer_blocks = None
-        if layout.num_kv_groups > 1:
-            if local_blocks.shape[0] != shard_rows:
-                padded = local_blocks.new_full((shard_rows, self.block_topk), -1)
-                padded[: local_blocks.shape[0]].copy_(local_blocks)
-                local_blocks = padded
-            send_blocks = (
-                local_blocks.expand(layout.num_kv_groups - 1, -1, -1)
-                .flatten(0, 1)
-                .contiguous()
-            )
-            peer_blocks = qsa_all_to_all(send_blocks, layout.peer_splits)
         attn_rows = layout.attention_slice
         request_ids = request_ids[attn_rows]
         logical_positions = logical_positions[attn_rows]
+        blocks = layout.exchange_blocks(local_blocks, request_ids.numel())
         if not request_ids.numel():
-            return local_blocks.new_empty(
-                (0, self.token_topk + self.compress_ratio - 1)
-            )
-        if peer_blocks is not None:
-            # A2A returns peer shards in KV-group order with the local group omitted.
-            peers = peer_blocks.split(shard_rows)
-            group = layout.kv_group
-            local_blocks = torch.cat(peers[:group] + (local_blocks,) + peers[group:])
+            return blocks.new_empty((0, self.token_topk + self.compress_ratio - 1))
         return expand_qsa_block_indices(
-            local_blocks[: request_ids.numel()],
+            blocks,
             logical_positions,
             lengths.index_select(0, request_ids.long()),
             compress_ratio=self.compress_ratio,
