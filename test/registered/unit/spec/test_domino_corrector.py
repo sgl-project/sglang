@@ -242,6 +242,38 @@ class TestRolloutKernelDispatch(unittest.TestCase):
             0,
         )
 
+    def test_only_gfx950_can_fuse_the_dense_steps(self):
+        hidden = SimpleNamespace(
+            device=torch.device("cuda:0"),
+            is_cuda=True,
+            dtype=torch.bfloat16,
+            shape=(8, 4, 256),
+        )
+        with patch.object(dc, "current_arch") as arch:
+            for gfx in (None, "gfx942", "gfx951", "gfx1250"):
+                with self.subTest(gfx=gfx):
+                    arch.return_value.hip = gfx and SimpleNamespace(gcn_arch=gfx)
+                    self.assertFalse(dc._fused_rollout(hidden, hidden, head_dim=64))
+
+    def test_rocm_skips_the_cuda_cluster_kernel(self):
+        model, *_ = _corrector_case()
+        hidden = SimpleNamespace(
+            device=torch.device("cuda:0"),
+            is_cuda=True,
+            dtype=torch.bfloat16,
+            shape=(1, 3, 6),
+        )
+        with (
+            patch.object(dc, "is_cuda", return_value=False),
+            patch.object(torch.cuda, "get_device_capability") as capability,
+        ):
+            self.assertFalse(
+                dc._rollout_kernel_serves(
+                    hidden, model, num_unary_slots=1, pool=8, emb_dim=5
+                )
+            )
+        capability.assert_not_called()
+
     def test_serving_decision_is_made_once_per_shape(self):
         model, _, _, hidden, *_ = _corrector_case()
         shape = dict(num_unary_slots=1, pool=8, emb_dim=5)
@@ -253,6 +285,57 @@ class TestRolloutKernelDispatch(unittest.TestCase):
             self.assertEqual(decides.call_count, 1)
             dc._rollout_kernel_serves(hidden, model, **{**shape, "pool": 4})
             self.assertEqual(decides.call_count, 2)
+
+
+class TestWideHead(unittest.TestCase):
+    def test_weight_update_rewrites_the_cached_copy_in_place(self):
+        model, *_ = _corrector_case()
+        weight = nn.Parameter(torch.randn(5, 10, dtype=torch.bfloat16))
+        self.assertIsNone(model._direct_weight_update_error)
+        wide = model._wide_head(weight, 6, torch.float32)
+        torch.testing.assert_close(wide, weight[:, :6].float())
+        self.assertIs(model._wide_head(weight, 6, torch.float32), wide)
+        # direct updates skip post_load_weights, so they are refused once a copy exists
+        self.assertIsNotNone(model._direct_weight_update_error)
+        # loaders write through .data, which leaves the version counter unchanged
+        weight.data.mul_(2)
+        # what a loader's post_load_weights does; captured graphs keep reading ``wide``
+        model.refresh_derived_weights()
+        torch.testing.assert_close(wide, weight[:, :6].float())
+        self.assertIs(model._wide_head(weight, 6, torch.float32), wide)
+
+
+class TestOneLaunchInputs(unittest.TestCase):
+    def _inputs(self, model, hidden_products):
+        hidden = torch.randn(2, 3, 6)
+        embed_proj = nn.Sequential(
+            nn.Linear(14, 5, bias=False), nn.SiLU(), nn.Linear(5, 13, bias=False)
+        )
+        with patch.object(dc, "_rollout_kernel_serves", return_value=True):
+            return model.one_launch_inputs(
+                hidden=hidden,
+                anchors=torch.tensor([1, 3]),
+                context_kv=torch.randn(2, 3, 2, 16),
+                context_mask=torch.ones(2, 3, dtype=torch.bool),
+                token_inputs=torch.randn(13, 8),
+                embed_proj=embed_proj,
+                num_unary_slots=1,
+                pool=4,
+                sampling=None,
+                hidden_products=hidden_products,
+                hidden_rows=hidden.reshape(-1, 6),
+            )
+
+    def test_hidden_products_replace_the_two_products(self):
+        model = _corrector_case()[0].float()
+        part, query = torch.randn(2, 3, 5), torch.randn(2, 3, 8)
+        prepared = self._inputs(model, lambda rows: (part, query))
+        self.assertIs(prepared.hidden_part, part)
+        torch.testing.assert_close(prepared.hidden_query, query)
+        # a runtime that does not serve the batch returns None: computed here
+        prepared = self._inputs(model, lambda rows: None)
+        self.assertEqual(tuple(prepared.hidden_part.shape), (2, 3, 5))
+        self.assertEqual(tuple(prepared.hidden_query.shape), (2, 3, 8))
 
 
 class TestCorrectorContext(unittest.TestCase):
