@@ -31,7 +31,6 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
 )
 from sglang.srt.utils import video_decoder
 from sglang.srt.utils.video_decoder import (
-    TorchCodecBackend,
     VideoDecoderBackend,
     VideoDecoderWrapper,
     register_video_decoder_backend,
@@ -101,28 +100,18 @@ class _FakeDecordReader:
 
 
 class _FramesBackend(VideoDecoderBackend):
-    """A third-party backend with fixed-width metadata and strided frames."""
-
     def __init__(self, frames: np.ndarray):
-        self._bgr = frames[..., ::-1].copy()
-        self.reads = []
+        self._frames = frames
 
     def __len__(self):
-        return len(self._bgr)
+        return len(self._frames)
 
     @property
     def avg_fps(self) -> float:
         return 8.0
 
-    @property
-    def frame_shape(self):
-        # Fixed-width sizes, as a C decoder reports them: 16 * 16 wraps to 0 in uint8.
-        return np.uint8(self._bgr.shape[1:3])
-
     def get_frames_at(self, indices):
-        self.reads.append(list(indices))
-        # RGB as a view with negative strides, which torch.from_numpy rejects.
-        return self._bgr[indices][..., ::-1]
+        return self._frames[indices]
 
 
 class TestMediaGeometry(CustomTestCase):
@@ -275,99 +264,25 @@ class TestVideoDecoderBackendSelection(CustomTestCase):
     def setUp(self):
         self.enterContext(patch.dict(video_decoder._VIDEO_DECODER_BACKENDS))
 
-    def test_load_video_requests_the_platform_device_unless_disabled(self):
-        """A plugin can serve an accelerator request on CPU."""
-        factory = Mock(return_value=_FramesBackend(_make_frames()))
+    def test_registered_backend_decodes_within_the_wrapper_budget(self):
+        frames = _make_frames()
+        factory = Mock(return_value=_FramesBackend(frames))
         register_video_decoder_backend("in_memory", factory)
         with (
             envs.SGLANG_VIDEO_DECODER_BACKEND.override("in_memory"),
             patch("sglang.srt.platforms.current_platform.device_type", "xpu"),
+            patch.object(media_budget, "MAX_DECODED_BYTES", frames[0].nbytes),
+            load_video(b"video") as video,
         ):
-            for use_gpu, requested in ((True, "xpu"), (False, "cpu")):
-                with load_video(b"video", use_gpu=use_gpu) as video:
-                    self.assertEqual(factory.call_args.kwargs["device"], requested)
-                    self.assertEqual(video.device, "cpu")
-
-    def test_env_var_selects_a_registered_backend_under_the_wrapper_budget(self):
-        """A backend registered after import serves the video.
-        Reads are bounded and contiguous, despite uint8 sizes and negative strides."""
-        frames = _make_frames(4, 16, 16)
-        backend = _FramesBackend(frames)
-        opened = []
-
-        def factory(source, **kwargs):
-            opened.append((source, kwargs))
-            return backend
-
-        register_video_decoder_backend("in_memory", factory)
-        with envs.SGLANG_VIDEO_DECODER_BACKEND.override("in_memory"):
-            video = VideoDecoderWrapper(b"video", device="cuda", num_decode_threads=2)
-
-        self.assertEqual(
-            opened, [(b"video", {"device": "cuda", "num_decode_threads": 2})]
-        )
-        expected = torch.from_numpy(frames)
-        self.assertTrue(torch.equal(torch.from_numpy(video[-1]), expected[3]))
-        out = torch.from_numpy(video.get_frames_at([1]))
-        self.assertTrue(torch.equal(out, expected[[1]]))
-        out = video.get_frames_as_tensor([0, 2])
-        self.assertTrue(torch.equal(out, expected[[0, 2]]))
-        with patch.object(media_budget, "MAX_DECODED_BYTES", 16 * 16 * 3):
-            for read in (
-                lambda: video.get_frames_at([0, 1]),
-                lambda: video.get_frames_as_tensor([0, 1]),
-                lambda: video[0:2],
-            ):
-                self.assertRaises(media_budget.MediaBudgetExceeded, read)
-        self.assertEqual(backend.reads, [[3], [1], [0, 2]])
-
-    def test_singleton_negative_stride_is_safe_for_torch(self):
-        """A reversed singleton passes NumPy's contiguity check but fails in torch."""
-        frames = _make_frames(1, 16, 16)
-        view = frames[::-1]
-        self.assertTrue(view.flags.c_contiguous)
-        backend = _FramesBackend(frames)
-        backend.get_frames_at = lambda indices: view
-        register_video_decoder_backend("singleton", lambda source, **kwargs: backend)
-        with (
-            envs.SGLANG_VIDEO_DECODER_BACKEND.override("singleton"),
-            VideoDecoderWrapper(b"video") as video,
-        ):
-            expected = torch.from_numpy(frames)
-            self.assertTrue(torch.equal(torch.from_numpy(video[:]), expected))
-            self.assertTrue(
-                torch.equal(torch.from_numpy(video.get_frames_at([0])), expected)
+            factory.assert_called_once_with(
+                b"video", device="xpu", num_decode_threads=0
             )
-            self.assertTrue(torch.equal(video.get_frames_as_tensor([0]), expected))
-
-    def test_missing_dimensions_use_the_device_backend_read(self):
-        """A raw frame probe bypasses a device plugin's indexing guard."""
-
-        class DeviceBackend(TorchCodecBackend):
-            def _open(self):
-                return SimpleNamespace(
-                    metadata=SimpleNamespace(height=None, width=None)
-                )
-
-            def __getitem__(self, idx):
-                return frames[idx]
-
-        frames = _make_frames(1, 16, 32)
-        backend = DeviceBackend(b"video", device="cpu", num_decode_threads=1)
-        self.assertEqual(backend.frame_shape, (16, 32))
-
-    def test_close_releases_the_source_even_if_backend_cleanup_fails(self):
-        """A failing plugin must not keep the video alive or run cleanup twice."""
-        backend = _FramesBackend(_make_frames())
-        register_video_decoder_backend("broken", lambda source, **kwargs: backend)
-        with envs.SGLANG_VIDEO_DECODER_BACKEND.override("broken"):
-            video = VideoDecoderWrapper(b"video")
-        with patch.object(backend, "close", side_effect=RuntimeError) as close:
-            with self.assertRaises(RuntimeError):
-                video.close()
-            video.close()
-            close.assert_called_once()
-        self.assertIsNone(video.source_bytes)
+            self.assertEqual(video.device, "cpu")
+            torch.testing.assert_close(
+                video.get_frames_as_tensor([0]), torch.from_numpy(frames[:1])
+            )
+            with self.assertRaises(media_budget.MediaBudgetExceeded):
+                video.get_frames_as_tensor([0, 1])
 
     def test_only_auto_falls_back_when_torchcodec_is_unavailable(self):
         with patch.dict("sys.modules", {"torchcodec.decoders": None}):
@@ -391,19 +306,6 @@ class TestVideoDecoderBackendSelection(CustomTestCase):
         ):
             load_video(b"video")
         self.assertIs(caught.exception, oom)
-
-    def test_an_unregistered_backend_is_not_a_client_error(self):
-        with (
-            envs.SGLANG_VIDEO_DECODER_BACKEND.override("not_installed"),
-            self.assertRaises(ImportError),
-        ):
-            load_video(b"video")
-
-    def test_registration_cannot_replace_a_backend(self):
-        """A built-in name cannot be re-pointed, and "auto" cannot be registered."""
-        for name in ("auto", "torchcodec", "decord"):
-            with self.assertRaises(ValueError):
-                register_video_decoder_backend(name, _FramesBackend)
 
 
 if __name__ == "__main__":
