@@ -1998,22 +1998,18 @@ class SchedulerDisaggregationPrefillMixin:
 
     def _can_park_suffix(self: Scheduler, req: Req) -> bool:
         sender = req.disagg_kv_sender
-        # Only a complete, unsent prompt has one prefix-independent snapshot.
-        # Staging grids and checksums need the prefix on the scheduler.
+        # The final result already owns a metadata row. A Mooncake scheduler
+        # can still use a fake sender for requests without a decode peer.
+        supported = getattr(type(sender), "parkable_states", None)
         return (
-            hasattr(type(sender), "resolve_parked_send")
+            supported is not None
             and self.transfer_backend == TransferBackend.MOONCAKE
+            and supported.issuperset(sender.kv_mgr.kv_args.state_types)
             and self._can_send_kv_on_transfer_info()
             and not self.enable_staging
             and self.kv_checksum_computer is None
-            and req.metadata_buffer_index >= 0
             and req.extend_end >= len(req.origin_input_ids)
-            and not req.start_send_idx
-            and not req.disagg_decode_prefix_len
-            and not sender.curr_idx
-            and not req.kv_sent_on_transfer_info
-            and not req.pp_linker_verdict_pending
-            and set(sender.kv_mgr.kv_args.state_types) <= sender.parkable_states
+            and req.start_send_idx == 0
         )
 
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
