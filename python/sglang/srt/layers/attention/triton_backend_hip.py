@@ -391,8 +391,13 @@ def forward_split_decode(
     backend, *, q, o, layer, kv_indptr, kv_indices, rel_bias, gate_sink
 ):
     """Inkling2's gated decode attention on the split-KV kernel; returns o. Global
-    layers take the 3-wave launch (GLOBAL_* in inkling2_decode_split_hip), window
-    layers 64-key blocks and 2 stages."""
+    layers take the 3-wave launch (GLOBAL_* in inkling2_decode_split_hip) with its
+    bf16 partials in the gfx950 HIP kernel, the entry point picked by partials_kernel;
+    window layers keep 64-key blocks, 2 stages and the Triton partials: the pick is
+    built on the global layers' split plan."""
+    from sglang.kernels.ops.attention.inkling2_decode_split_gfx950 import (
+        partials_kernel,
+    )
     from sglang.kernels.ops.attention.inkling2_decode_split_hip import (
         GLOBAL_BLOCK_N,
         GLOBAL_NUM_STAGES,
@@ -419,6 +424,11 @@ def forward_split_decode(
         extent=rel_bias.shape[2],
         num_cus=backend.device_core_count,
     )
+    if not is_window:
+        launch["hip_partials"] = partials_kernel(
+            num_programs=num_splits * layer.tp_k_head_num * tokens,
+            num_cus=backend.device_core_count,
+        )
     split_decode_attention(
         q=q.view(tokens, layer.tp_q_head_num, layer.qk_head_dim),
         k_buf=backend.kv_layers.read(layer.layer_id).key(),

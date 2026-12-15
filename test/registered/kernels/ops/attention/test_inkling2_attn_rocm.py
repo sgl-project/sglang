@@ -836,5 +836,217 @@ def test_split_decode_pipelined_matches(kv_lens, num_splits):
     assert torch.equal(two, _split_decode(*args, num_splits=num_splits, num_stages=2))
 
 
+# ===== gfx950 HIP partials (inkling2_decode_split_gfx950) =====
+
+HIP_PARTIALS = [
+    "inkling2_split_partials_w8",
+    "inkling2_split_partials_w4",
+    "inkling2_split_partials_w2",
+]
+# (kv_lens, heads, kv_heads, num_splits): Inkling-2's per-rank shape over the global
+# launch's key counts, with 1 split (a request's blocks in one program) and 17 (a few
+# blocks each, the rest empty); 128 only for a request of more than 128 key blocks, and
+# the one-key list with 1 only: more splits only add empty ones. Then query groups of
+# 3, 8 and 16 over several KV heads.
+HIP_PARTIALS_CASES = [
+    (kv_lens, H, HKV, num_splits)
+    for kv_lens, splits in (
+        ((1,), (1,)),
+        ((5, 63, 64, 65), (1, 17)),
+        ((1024, 700, 3, 1024), (1, 17)),
+        ((3000, 1, 2048, 9000), (1, 17, 128)),
+        ((31, 32, 33), (1, 17)),
+    )
+    for num_splits in splits
+]
+GQA_KV_LENS = [(5, 64, 300, 1500)[i % 4] for i in range(16)]
+HIP_PARTIALS_CASES += [
+    (GQA_KV_LENS, heads, kv_heads, num_splits)
+    for heads, kv_heads in ((12, 4), (64, 8), (16, 1))
+    for num_splits in (1, 13)
+]
+
+
+@pytest.fixture
+def gfx950():
+    from sglang.kernels.arch import current_arch
+
+    hip = current_arch().hip
+    if hip is None or hip.gcn_arch != "gfx950":
+        pytest.skip("Requires gfx950")
+
+
+def _forward_split_decode_launches(kv_lens, window, dtype, heads=H, kv_heads=HKV):
+    """Two profiled eager calls of the backend entry on one layer (Inkling-2's per-rank
+    shape unless heads and kv_heads say otherwise): the count of GPU launches whose
+    name holds a string, and the output's rel error against the float64 reference."""
+    from types import SimpleNamespace
+
+    from torch.profiler import ProfilerActivity, profile
+
+    from sglang.srt.layers.attention.triton_backend_hip import forward_split_decode
+
+    q, k_buf, v_buf, kvp, kvi, bias, gate, sinks = (
+        t.to(dtype) if t.is_floating_point() else t
+        for t in _split_decode_problem(
+            kv_lens, seed=len(kv_lens), heads=heads, kv_heads=kv_heads
+        )
+    )
+    kv = SimpleNamespace(key=lambda: k_buf, value=lambda: v_buf)
+    backend = SimpleNamespace(
+        kv_layers=SimpleNamespace(read=lambda layer_id: kv),
+        device_core_count=torch.cuda.get_device_properties(0).multi_processor_count,
+    )
+    layer = SimpleNamespace(
+        layer_id=0,
+        sliding_window_size=window,
+        tp_q_head_num=heads,
+        tp_k_head_num=kv_heads,
+        qk_head_dim=D,
+        v_head_dim=D,
+        scaling=D**-0.5,
+    )
+    o = torch.empty(len(kv_lens), heads * D, device="cuda", dtype=dtype)
+
+    def run():
+        return forward_split_decode(
+            backend,
+            q=q.view(-1, heads * D),
+            o=o,
+            layer=layer,
+            kv_indptr=kvp,
+            kv_indices=kvi,
+            rel_bias=bias,
+            gate_sink=(gate, sinks),
+        )
+
+    run()  # builds the HIP kernels and compiles the Triton launches
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        run()
+        run()
+        torch.cuda.synchronize()
+    events = prof.key_averages()
+    ref = _split_decode_reference(q, k_buf, v_buf, kvp, kvi, bias, gate, sinks)
+
+    def launches(name):
+        return sum(e.count for e in events if name in e.key)
+
+    return launches, _rel(o.view(-1, heads, D), ref)
+
+
+@pytest.mark.usefixtures("gfx950")
+@pytest.mark.parametrize(
+    "bs, heads, kv_heads", [(2, H, HKV), (3, H, HKV), (5, H, HKV), (2, 12, 2)]
+)
+def test_forward_split_decode_global_layers_take_hip_partials(bs, heads, kv_heads):
+    """A global layer's partials run in the HIP entry point that its launch's programs
+    (splits x KV heads x requests) pick on the device's CUs; the combine runs once per
+    call and every output matches the float64 reference."""
+    kv_lens = [(1, 1500, 64, 9000, 63)[i % 5] for i in range(bs)]
+    launches, err = _forward_split_decode_launches(
+        kv_lens, None, torch.bfloat16, heads=heads, kv_heads=kv_heads
+    )
+    # one launch of each kernel per call, over two calls
+    assert launches("inkling2_split_partials") == 2
+    assert launches("_split_decode_kernel") == 0
+    assert launches("_split_combine_kernel") == 2
+    assert err < 5e-3
+    # imported only now, so that at the base the launch counts above fail first
+    from sglang.kernels.ops.attention.inkling2_decode_split_gfx950 import (
+        partials_kernel,
+    )
+    from sglang.kernels.ops.attention.inkling2_decode_split_hip import plan_splits
+
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    splits = plan_splits(
+        is_window=False, batch=bs, kv_heads=kv_heads, extent=EXT, num_cus=cus
+    )
+    pick = partials_kernel(num_programs=splits * kv_heads * bs, num_cus=cus)
+    assert launches(pick) == 2
+
+
+@pytest.mark.usefixtures("gfx950")
+@pytest.mark.parametrize(
+    "window, dtype", [(512, torch.bfloat16), (None, torch.float16)]
+)
+def test_forward_split_decode_other_layers_keep_triton_partials(window, dtype):
+    """A window layer and an fp16 global layer keep the Triton partials: no HIP launch,
+    the combine once per call, and the output within the float64 bound."""
+    launches, err = _forward_split_decode_launches([1, 1500], window, dtype)
+    assert launches("inkling2_split_partials") == 0
+    assert launches("_split_decode_kernel") == 2
+    assert launches("_split_combine_kernel") == 2
+    assert err < 5e-3
+
+
+@pytest.mark.usefixtures("gfx950")
+@pytest.mark.parametrize("kernel", HIP_PARTIALS)
+@pytest.mark.parametrize("kv_lens, heads, kv_heads, num_splits", HIP_PARTIALS_CASES)
+def test_split_decode_hip_partials_matches(
+    kernel, kv_lens, heads, kv_heads, num_splits
+):
+    """Each HIP entry point's partials, merged by the Triton combine, against the
+    float64 reference and the global launch on the Triton partials, over key counts
+    around the 32-key block and the bias extent, empty splits and query groups of
+    3, 8 and 16; run to run."""
+    from sglang.kernels.ops.attention.inkling2_decode_split_gfx950 import supports
+    from sglang.kernels.ops.attention.inkling2_decode_split_hip import (
+        GLOBAL_BLOCK_N,
+        GLOBAL_NUM_STAGES,
+        GLOBAL_WAVES_PER_EU,
+    )
+
+    launch = dict(
+        num_stages=GLOBAL_NUM_STAGES,
+        block_n=GLOBAL_BLOCK_N,
+        waves_per_eu=GLOBAL_WAVES_PER_EU,
+    )
+    args = _split_decode_problem(
+        kv_lens, seed=len(kv_lens) + num_splits, heads=heads, kv_heads=kv_heads
+    )
+    # q, k_buf, v_buf, kv_indptr, kv_indices, rel_bias: a build failure or a fallback
+    # to Triton cannot pass this test
+    assert supports(*args[:6])
+
+    def run(**extra):
+        return _split_decode(*args, num_splits=num_splits, **launch, **extra)
+
+    out = run(hip_partials=kernel)
+    tri = run()
+    assert not out.isnan().any()
+    assert _rel(out, _split_decode_reference(*args)) < 5e-3
+    # within 1 bf16 ulp at the output's scale of the Triton partials, which round P
+    # to bf16 in another order
+    assert (out.float() - tri.float()).abs().max() <= 2**-7 * tri.float().abs().max()
+    assert torch.equal(out, run(hip_partials=kernel))
+
+
+def test_hip_partials_kernel_rule():
+    """The entry point has the most waves per program whose programs all fit on the
+    CUs at once, else the fewest: at 256 CUs and one KV head per rank, batches 1-2
+    take 8 waves, 3-4 take 4 and 5-8 take 2."""
+    from sglang.kernels.ops.attention.inkling2_decode_split_gfx950 import (
+        partials_kernel,
+    )
+    from sglang.kernels.ops.attention.inkling2_decode_split_hip import plan_splits
+
+    w8, w4, w2 = HIP_PARTIALS
+    programs = (256, 257, 512, 513, 5000)
+    picks = [partials_kernel(num_programs=p, num_cus=256) for p in programs]
+    assert picks == [w8, w4, w4, w2, w2]
+
+    def pick(batch, kv_heads):
+        splits = plan_splits(
+            is_window=False, batch=batch, kv_heads=kv_heads, extent=EXT, num_cus=256
+        )
+        return partials_kernel(num_programs=splits * kv_heads * batch, num_cus=256)
+
+    expected = [w8, w8, w4, w4, w2, w2]
+    assert [pick(b, kv_heads=1) for b in (1, 2, 3, 4, 5, 8)] == expected
+    # the programs are splits x KV heads x requests
+    assert [pick(b, kv_heads=2) for b in (1, 2)] == [w8, w4]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

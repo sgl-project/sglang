@@ -895,12 +895,21 @@ for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
 del _name
 
 # Inkling2's gated decode on gfx950: the Triton backend dispatches it at every decode
-# batch on global and window layers (a serving A/B).
+# batch on global and window layers (a serving A/B); the global layers' bf16 partials
+# run in HIP, the kernel registered after it.
 register_kernel(
     KernelSpec(
         op="attention.inkling2_split_decode_attention",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.attention.inkling2_decode_split_hip:split_decode_attention",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.inkling2_split_decode_partials_gfx950",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.inkling2_decode_split_gfx950:partials",
         capabilities=frozenset({CapabilityRequirement.HIP}),
     )
 )

@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention import inkling2_decode_split_gfx950 as _gfx950
 from sglang.kernels.ops.attention.inkling2_attn import _sigmoid
 
 BLOCK_N = 64
@@ -219,6 +220,7 @@ def split_decode_attention(
     num_stages=1,
     block_n=BLOCK_N,
     waves_per_eu=0,
+    hip_partials=None,
 ):
     """o (tokens, heads, d) = Inkling2's gated decode attention of one query per
     request. q (tokens, heads, d); k_buf / v_buf (slots, kv_heads, d); kv_indptr /
@@ -228,7 +230,9 @@ def split_decode_attention(
     loop (-9 to -11% per call at 16-64 requests on MI350X; the backend uses 2 on
     window layers). block_n keys per block (a power of two, at least 16);
     waves_per_eu, when not 0, the waves per SIMD the compiler budgets registers for.
-    The backend launches global layers with the GLOBAL_* settings.
+    The backend launches global layers with the GLOBAL_* settings. hip_partials, an
+    entry point of inkling2_decode_split_gfx950, computes the partials there where
+    that module supports the call; other calls keep the Triton kernel.
 
     Rejects (asserts): q / k / v of different dtypes or other than 16-bit (no scales
     are read); head dims that differ between q, k, v and o or are not a power of two;
@@ -255,36 +259,61 @@ def split_decode_attention(
     block_m = max(16, triton.next_power_of_2(group))
     # waves_per_eu only when set: the window layers' launch keeps its exact options.
     occupancy = {"waves_per_eu": waves_per_eu} if waves_per_eu else {}
-    _split_decode_kernel[(num_splits, kv_heads, tokens)](
-        q,
-        k_buf,
-        v_buf,
-        rel_bias,
-        o_part,
-        lse_part,
-        kv_indptr,
-        kv_indices,
-        sm_scale * _LOG2E,
-        tokens,
-        q.stride(0),
-        q.stride(1),
-        k_buf.stride(-3),
-        k_buf.stride(-2),
-        v_buf.stride(-3),
-        v_buf.stride(-2),
-        rel_bias.stride(0),
-        rel_bias.stride(1),
-        lse_part.stride(0),
-        H=heads,
-        GROUP=group,
-        D=d,
-        EXTENT=rel_bias.shape[2],
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        num_warps=4,
-        num_stages=num_stages,
-        **occupancy,
-    )
+    # Two partials kernels of one contract: HIP where supports() admits the call
+    # (gfx950, bf16, head dim 128), Triton for the rest: the only one for an fp16 cache
+    # and other architectures, and for window layers, which pass no hip_partials.
+    if hip_partials is not None and _gfx950.supports(
+        q=q,
+        k_buf=k_buf,
+        v_buf=v_buf,
+        kv_indptr=kv_indptr,
+        kv_indices=kv_indices,
+        rel_bias=rel_bias,
+    ):
+        _gfx950.partials(
+            q=q,
+            k_buf=k_buf,
+            v_buf=v_buf,
+            kv_indptr=kv_indptr,
+            kv_indices=kv_indices,
+            rel_bias=rel_bias,
+            sm_scale=sm_scale,
+            num_splits=num_splits,
+            o_part=o_part,
+            lse_part=lse_part,
+            kernel=hip_partials,
+        )
+    else:
+        _split_decode_kernel[(num_splits, kv_heads, tokens)](
+            q,
+            k_buf,
+            v_buf,
+            rel_bias,
+            o_part,
+            lse_part,
+            kv_indptr,
+            kv_indices,
+            sm_scale * _LOG2E,
+            tokens,
+            q.stride(0),
+            q.stride(1),
+            k_buf.stride(-3),
+            k_buf.stride(-2),
+            v_buf.stride(-3),
+            v_buf.stride(-2),
+            rel_bias.stride(0),
+            rel_bias.stride(1),
+            lse_part.stride(0),
+            H=heads,
+            GROUP=group,
+            D=d,
+            EXTENT=rel_bias.shape[2],
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=4,
+            num_stages=num_stages,
+            **occupancy,
+        )
     _split_combine_kernel[(tokens, heads)](
         o_part,
         lse_part,
