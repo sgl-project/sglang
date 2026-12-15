@@ -15,6 +15,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
+    BatchRemoveResult,
     HiCacheStorage,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
@@ -40,6 +41,8 @@ from sglang.srt.runtime_context import get_schedule
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600  # 10min
 DEFAULT_TENANT_ID = "default"
+# Mooncake ErrorCode::OBJECT_HAS_LEASE: a reader holds the object.
+MOONCAKE_OBJECT_HAS_LEASE = -706
 
 logger = logging.getLogger(__name__)
 
@@ -653,6 +656,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "requires the file backend."
             )
         MooncakeBaseStore.__init__(self)
+        # Set by register_mem_pool_host and register_mem_host_pool_v2.
+        self.mem_pool_host = None
+        self.registered_pools = {}
         self.dcp_size = storage_config.dcp_size
         MooncakeDistributedStore = self._import_mooncake_store()
         self._replicate_config_cls, self._supports_group_ids = (
@@ -2145,6 +2151,94 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
     def _batch_exist(self, key_strs: List[str]) -> List[int]:
         return self.store.batch_is_exist(key_strs)
+
+    def _pool_page_object_keys(self, pool_name, page_hashes) -> List[str]:
+        """The Mooncake object keys this rank writes for ``page_hashes`` of
+        ``pool_name`` (the builders batch_set / batch_exists use)."""
+        if pool_name == PoolName.KV:
+            host_pool = self.mem_pool_host
+            if host_pool is not None and host_pool.kv_buffer is None:
+                return []  # logical anchor: no physical KV object
+            keys = self._tag_keys(list(page_hashes))
+            if self.unified_suffixes is not None:
+                return self._unified_object_keys(keys)
+            if self.is_mla_backend:
+                return [f"{k}_{self.mla_suffix}_k" for k in keys]
+            out = []
+            if self.should_split_heads:
+                for k in keys:
+                    for suffix in self.mha_suffix:
+                        out.append(f"{k}_{suffix}_k")
+                        out.append(f"{k}_{suffix}_v")
+            else:
+                for k in keys:
+                    out.append(f"{k}_{self.mha_suffix}_k")
+                    out.append(f"{k}_{self.mha_suffix}_v")
+            return out
+        comp, _ = self._get_hybrid_page_component_keys(
+            list(page_hashes), PoolTransfer(name=pool_name)
+        )
+        return self._tag_keys(comp)
+
+    def _page_object_keys(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]],
+        include_kv: bool,
+    ) -> List[str]:
+        """Object keys of ``keys`` in KV (if ``include_kv``) and in each
+        registered pool of ``pool_transfers``; an unregistered pool names none."""
+        object_keys = (
+            self._pool_page_object_keys(PoolName.KV, keys) if include_kv else []
+        )
+        for transfer in pool_transfers or []:
+            if (
+                transfer.name == PoolName.KV
+                or transfer.name not in self.registered_pools
+            ):
+                continue
+            object_keys.extend(self._pool_page_object_keys(transfer.name, keys))
+        return object_keys
+
+    def _with_request_context(self, extra_info, fn, object_keys):
+        context = self._request_context_from_extra_info(extra_info)
+        if not context:
+            return fn(object_keys)
+        with self.request_context(**context):
+            return fn(object_keys)
+
+    def supports_batch_remove(self) -> bool:
+        # Older Mooncake clients have no batch_remove.
+        return hasattr(self.store, "batch_remove")
+
+    def batch_remove_v2(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        *,
+        include_kv: bool = True,
+    ) -> BatchRemoveResult:
+        owners, object_keys = [], []
+        for key in keys:
+            names = self._page_object_keys([key], pool_transfers, include_kv)
+            owners.extend([key] * len(names))
+            object_keys.extend(names)
+        result = BatchRemoveResult()
+        if not object_keys:
+            return result
+        # Not forced: an object under a live read lease stays.
+        codes = self._with_request_context(
+            extra_info, lambda ks: self.store.batch_remove(ks, False), object_keys
+        )
+        held = {}
+        for owner, code in zip(owners, codes):
+            if code == MOONCAKE_OBJECT_HAS_LEASE:
+                held[owner] = None
+            elif code != 0:
+                result.misses += 1
+        result.held = list(held)
+        return result
 
     def _batch_exist_pool_pages(
         self, keys: List[str], prepared: list, kv_pages: int, probe: bool

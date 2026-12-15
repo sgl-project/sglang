@@ -427,6 +427,9 @@ class HiCacheController:
         # Buffer mode: wired by the tree cache after attach; the load rate
         # limiter subtracts write staging from actual pool usage.
         self.host_write_staged_tokens_fn: Optional[Callable[[], int]] = None
+        # Set by the tree cache when it removes pages from storage: runs on
+        # the backup thread before each storage write.
+        self.storage_write_fence: Optional[Callable[[StorageOperation], None]] = None
 
         # Default storage page IO functions (may be overridden by attach).
         self.page_get_func = self._generic_page_get
@@ -1829,6 +1832,8 @@ class HiCacheController:
 
     def _page_backup_or_log(self, operation):
         try:
+            if self.storage_write_fence is not None:
+                self.storage_write_fence(operation)
             self._page_backup(operation)
         except Exception:
             logger.exception(

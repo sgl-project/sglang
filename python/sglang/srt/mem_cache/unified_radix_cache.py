@@ -92,6 +92,7 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
+from sglang.srt.mem_cache.storage_maintenance import StorageMaintenance
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -119,6 +120,9 @@ from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
 )
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
+from sglang.srt.mem_cache.unified_cache.swa_storage_retention import (
+    build_swa_storage_window_retention,
+)
 from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     create_tree_core,
     select_tree_core_backend,
@@ -325,6 +329,20 @@ class UnifiedRadixCache(BasePrefixCache):
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
     linker: Optional[UnifiedCacheLinkerWrapper] = None
+    _storage_maintenance: Optional[StorageMaintenance] = None
+
+    @property
+    def storage_maintenance(self) -> StorageMaintenance:
+        """Background removal of stored pages; started on first use."""
+        if self._storage_maintenance is None:
+            self._storage_maintenance = StorageMaintenance(
+                lambda: (
+                    None
+                    if self.cache_controller is None
+                    else self.cache_controller.storage_backend
+                )
+            )
+        return self._storage_maintenance
 
     def __init__(
         self,
@@ -667,6 +685,46 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.tree_core.kv_events.record_all_cleared()
 
+    def _init_storage_retention(self) -> None:
+        windows_per_path = envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.get()
+        if windows_per_path > 0 and self.buffer_pipeline is not None:
+            retention = build_swa_storage_window_retention(
+                windows_per_path,
+                self.storage_maintenance,
+                self.buffer_pipeline.removed_window_pages,
+                has_window_component=bool(self.window_slots()),
+                removes_pool=self._writes_storage_pool,
+            )
+            self.buffer_pipeline.swa_window_retention = retention
+            if retention is not None:
+                if self.cache_controller is not None:
+                    self.cache_controller.storage_write_fence = (
+                        self._fence_storage_write
+                    )
+                logger.info(
+                    "HiCache SWA storage window retention: newest %d windows per path",
+                    windows_per_path,
+                )
+
+    def _writes_storage_pool(self, pool: PoolName) -> bool:
+        """Whether this rank writes ``pool``'s storage objects (TP ranks can
+        share one, written by one of them)."""
+        return self.cache_controller.should_backup(PoolTransfer(name=pool))
+
+    def _fence_storage_write(self, operation) -> None:
+        """Backup thread: hold a storage write while a removal of its pages
+        decided before it was staged is still running."""
+        controller = self.cache_controller
+        self.storage_maintenance.wait_for_removals(
+            [(PoolName.KV, operation.hash_value or ())]
+            + [
+                (transfer.name, transfer.keys)
+                for transfer in operation.pool_transfers or ()
+                if transfer.keys
+            ],
+            controller.storage_stop_event.is_set,
+        )
+
     def init_hicache(self, server_args: ServerArgs, params: CacheInitParams) -> None:
         """Initialize HiCache infrastructure."""
         self.host_memory_mode = get_memory().hicache_host_memory_mode
@@ -766,6 +824,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 # drop-newest and punch storage holes.
                 write_backlog_cap=2 * self.token_to_kv_pool_allocator.size_full,
             )
+        self._init_storage_retention()
         # State initialization
         if self.buffer_pipeline is not None:
             self.cache_controller.host_write_staged_tokens_fn = lambda: (
@@ -4918,34 +4977,71 @@ class UnifiedRadixCache(BasePrefixCache):
                 "HiCache is not initialized; launch with "
                 "--enable-hierarchical-cache to attach a storage backend.",
             )
-        return self._storage_attachment.attach(
+        ok, message = self._storage_attachment.attach(
             storage_backend=storage_backend,
             storage_backend_extra_config_json=storage_backend_extra_config_json,
             served_model_name=served_model_name,
             hicache_storage_prefetch_policy=hicache_storage_prefetch_policy,
             hicache_write_policy=hicache_write_policy,
         )
+        if ok:
+            self._resume_storage_maintenance()
+        return ok, message
 
     def detach_storage_backend(self) -> tuple[bool, str]:
         """Detach (disable) the HiCache storage backend at runtime."""
         if self._storage_attachment is None:
             return False, "HiCache storage backend is not initialized."
-        return self._storage_attachment.detach()
+        if not self._pause_storage_maintenance():
+            self._storage_maintenance.resume()
+            return False, (
+                "A HiCache storage removal is still running; retry the detach."
+            )
+        ok, message = self._storage_attachment.detach()
+        if ok:
+            self._forget_swa_window_retention()
+        else:  # still attached
+            self._resume_storage_maintenance()
+        return ok, message
 
     def shutdown(self) -> None:
         """Best-effort auto-detach of the storage backend on process shutdown."""
         if self._storage_attachment is not None:
-            self._storage_attachment.shutdown()
+            # A backend call still running past the bound: leave the backend
+            # open rather than close it under that call.
+            if self._pause_storage_maintenance():
+                self._storage_attachment.shutdown()
 
     def clear_storage_backend(self) -> bool:
         if self._storage_attachment is None:
             return False
+        # A removal queued before the clear must not delete a page written after.
+        # One still running past the bound can, which only costs reuse: clear
+        # anyway, as the caller asked.
+        if self._storage_maintenance is not None:
+            self._storage_maintenance.drop_pending()
         ok = self._storage_attachment.clear()
         if ok:
             # L3 is empty now: every storage-presence belief is stale, and a
             # retained positive would skip that page's backup forever.
             self.storage_existence_cache.clear()
+            self._forget_swa_window_retention()
         return ok
+
+    def _forget_swa_window_retention(self) -> None:
+        if self.buffer_pipeline is not None:
+            retention = self.buffer_pipeline.swa_window_retention
+            if retention is not None:
+                retention.clear()
+
+    def _pause_storage_maintenance(self) -> bool:
+        # Before the detach drains the acks, which would queue removals against
+        # the closing backend; queued work must not reach a later backend either.
+        return self._storage_maintenance is None or self._storage_maintenance.pause()
+
+    def _resume_storage_maintenance(self) -> None:
+        if self._storage_maintenance is not None:
+            self._storage_maintenance.resume()
 
     # ---- HiCache: Async Event Management ----
 

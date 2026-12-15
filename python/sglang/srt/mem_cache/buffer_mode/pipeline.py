@@ -63,6 +63,11 @@ from sglang.srt.mem_cache.unified_cache.components import (
     CacheTransferPhase,
     ComponentType,
 )
+from sglang.srt.mem_cache.unified_cache.swa_storage_retention import (
+    RemovedWindowPages,
+    SwaStorageWindowRetention,
+    window_pages,
+)
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupSnapshot,
     BufferBackupState,
@@ -351,6 +356,16 @@ class BufferModePipeline:
     # Opt-in: a backup stores only the SWA window ending at its node, the one
     # a prefetch ending there restores, instead of the node's every SWA page.
     _swa_tail_only: bool = False
+    # SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH, installed by the cache. Storage
+    # outlives a cache reset, so neither this nor the removed pages reset.
+    swa_window_retention: Optional[SwaStorageWindowRetention] = None
+    _removed_window_pages: Optional[RemovedWindowPages] = None
+
+    @property
+    def removed_window_pages(self) -> RemovedWindowPages:
+        if self._removed_window_pages is None:
+            self._removed_window_pages = RemovedWindowPages()
+        return self._removed_window_pages
 
     def reset(self) -> None:
         # Load pipeline: hits awaiting a staging grant (park-and-retry),
@@ -565,7 +580,12 @@ class BufferModePipeline:
     def _pool_covered(self, pool: PoolName, keys: list[str]) -> bool:
         """Beliefs plus content past a D2H launch (republished content must
         not re-write while the original write drains)."""
-        return self._cache.storage_existence_cache.pool(pool).covered(keys)
+        beliefs = self._cache.storage_existence_cache.pool(pool)
+        if beliefs.covered(keys):
+            return True
+        # Window pages removed from storage on purpose count as covered.
+        removed = self._removed_window_pages
+        return removed is not None and removed.covers(pool, keys, beliefs)
 
     def _transfer_keys(
         self, transfer: PoolTransfer, hash_values: list[str]
@@ -1153,6 +1173,10 @@ class BufferModePipeline:
         beliefs = cache.storage_existence_cache
         for pool, keys in keys_by_pool.items():
             beliefs.pool(pool).track_inflight(keys)
+        retention = self.swa_window_retention
+        if retention is not None:
+            for pool, keys in keys_by_pool.items():
+                retention.on_rewrite(pool, keys)
         # NOTE: no commit_backup — the node must never appear
         # host-resident in buffer mode; staging slots live in the entry.
         lock_params = cache.inc_lock_ref(snapshot.node_id).to_dec_params()
@@ -1274,6 +1298,25 @@ class BufferModePipeline:
             )
         return list(merged.values())
 
+    def _retain_swa_windows(self, entry, written_pages, beliefs) -> None:
+        pool = entry.intent.pool
+        component = next(
+            (c for c in self._swa_components() if c.pool_name == pool), None
+        )
+        if component is None:
+            return
+        written = entry.keys_by_pool.get(pool) or []
+        if written_pages is not None:
+            written = written[:written_pages]
+        self.swa_window_retention.on_window_written(
+            pool,
+            entry.intent.snapshot,
+            written,
+            window_pages(component, self._cache.page_size),
+            self._cache.tree_core,
+            beliefs,
+        )
+
     def finish_storage_write_ack(
         self, operation_id: int, written_pages: Optional[int] = None
     ) -> None:
@@ -1292,6 +1335,11 @@ class BufferModePipeline:
             pool_beliefs = beliefs.pool(pool)
             pool_beliefs.add(keys if written_pages is None else keys[:written_pages])
             pool_beliefs.untrack_inflight(keys)
+        if self.swa_window_retention is not None:
+            try:
+                self._retain_swa_windows(entry, written_pages, beliefs)
+            except Exception:  # never break the ack path
+                logger.exception("SWA storage window retention failed")
         self._free_staging_now(entry.host_indices, entry.aux_xfers)
         self.write_staged_tokens_ -= entry.occupied_units
         self._finish_inflight(entry.intent.snapshot.node_id, entry.intent.pool)
