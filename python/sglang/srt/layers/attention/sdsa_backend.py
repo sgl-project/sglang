@@ -52,9 +52,11 @@ if TYPE_CHECKING:
 
 # Bound on the FP32 score matrix of one sparse-prefill chunk; arbitrary.
 _SCORE_CHUNK_BYTES = 1 << 30
-# Rows per NVFP4 gather + attention launch pair, and the gather's launch shape;
-# not tuned for this model. The FP8 workspace is 1 MiB per row at top-2048.
-_NVFP4_GATHER_ROWS = 32
+# Rows per NVFP4 gather + attention launch pair. Measured on GB300 (top-2048):
+# 32 rows halved prefill throughput, 1024 is within 5% of a BF16 KV cache.
+# The FP8 workspace is 1 MiB per row at top-2048.
+_NVFP4_GATHER_ROWS = 1024
+# The gather's launch shape; not tuned for this model.
 _NVFP4_GATHER_TOKENS_PER_PROGRAM = 16
 _NVFP4_GATHER_WARPS = 4
 # The gathered FP8 values are NVFP4 values over E2M1's max, 6 (see the gather).
