@@ -149,7 +149,7 @@ class SchedulePlanner:
                 return HrrnRanker()
             elif p == SchedulePolicy.SHORTEST_PREFILL_FIRST:
                 return ShortestPrefillFirstRanker(
-                    tree_cache, shortest_prefill_aging_factor
+                    tree_cache, shortest_prefill_aging_factor, priority_sign
                 )
             elif p == SchedulePolicy.UNIBOOST:
                 return UniBoostRanker(
