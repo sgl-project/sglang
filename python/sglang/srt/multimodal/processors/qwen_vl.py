@@ -86,6 +86,9 @@ class QwenVLImagePreprocessArtifact:
     feature_hash: int
     feature: Optional[torch.Tensor]
     model_specific_data: dict[str, Any]
+    # Host copy of a CUDA feature, made by the preprocessing worker for a
+    # retained input; the request itself keeps the CUDA feature.
+    cache_feature: Optional[torch.Tensor] = None
 
     @property
     def has_feature(self) -> bool:
@@ -95,7 +98,7 @@ class QwenVLImagePreprocessArtifact:
         """Keep CPU processor outputs but never retain a CUDA tensor."""
         if self.feature is None or self.feature.device.type == "cpu":
             return self
-        return replace(self, feature=None)
+        return replace(self, feature=self.cache_feature, cache_feature=None)
 
     def cache_size_items(self) -> tuple:
         return (
@@ -845,8 +848,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def _chunk_output_offload(self):
         if (
-            self.mm_preprocess_cache.enabled
-            or not self.keep_mm_features_on_device
+            not self.keep_mm_features_on_device
             or self.precompute_hash_before_cpu_transfer
         ):
             return _each_to_cpu
@@ -874,9 +876,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     def _maybe_offload_features(self, features):
         if (
             isinstance(features, torch.Tensor)
-            and (
-                self.mm_preprocess_cache.enabled or not self.keep_mm_features_on_device
-            )
+            and not self.keep_mm_features_on_device
             and not self.precompute_hash_before_cpu_transfer
         ):
             return copy_to_host(features)
@@ -921,6 +921,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     feature_hash=feature_hash,
                     feature=feature,
                     model_specific_data={"image_grid_thw": grid.unsqueeze(0)},
+                    cache_feature=(
+                        copy_to_host(feature)
+                        if entry.retain and feature.device.type == "cuda"
+                        else None
+                    ),
                 )
             )
         return artifacts
