@@ -325,8 +325,10 @@ class TestKVCRDirectLinker(CustomTestCase):
             self.client.complete(handle)
         eventually(lambda: self.linker.num_completed_loads() == 1)
         self.assertEqual(self.linker.pop_completed_load(), ["a", "b"])
-        self.assertEqual(
-            {call[4] for call in self.client.calls}, {self.linker._thread.ident}
+        # The owner, or the scheduler thread while it starts a restore.
+        self.assertLessEqual(
+            {call[4] for call in self.client.calls},
+            {self.linker._thread.ident, threading.get_ident()},
         )
         self.assertTrue(all(call[1] == "deliver" for call in self.client.calls))
 
@@ -933,6 +935,64 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.assertEqual(len(self.client.calls), 4)
         self.assertFalse(self.linker.finish_layer_wise_loading(index))
 
+    def test_layer_waits_drive_a_restore_on_the_forward_thread(self):
+        self.linker.load("a", self.transfer(["a"]))
+        index = self.linker.start_layer_wise_loading()
+        # Started and submitted on this thread, not by an owner round trip.
+        self.assertEqual(len(self.client.calls), 3)
+        self.assertEqual({call[4] for call in self.client.calls}, {threading.get_ident()})
+        polls = []
+        poll = self.client.poll_completed
+
+        def record():
+            polls.append(threading.get_ident())
+            return poll()
+
+        self.client.poll_completed = record
+        counter = self.linker.layer_done_counter
+        counter.set_consumer(index)
+        for layer in range(3):
+            self.client.complete(layer + 1)
+            counter.wait_until(layer)
+        self.assertIn(threading.get_ident(), polls)
+        self.assertFalse(any(batch.driven for batch in self.linker._batches))
+        self.assertTrue(self.linker.finish_layer_wise_loading(index))
+
+    def test_driven_restore_failure_fails_its_layers(self):
+        self.linker.load("a", self.transfer(["a"]))
+        index = self.linker.start_layer_wise_loading()
+        self.client.fail_poll = True
+        counter = self.linker.layer_done_counter
+        counter.set_consumer(index)
+        # A failed poll fails the layers instead of blocking the forward,
+        # and is reported like an owner failure.
+        for layer in range(3):
+            counter.wait_until(layer)
+        self.assertIsNotNone(self.linker._fatal)
+        with self.assertRaisesRegex(RuntimeError, "owner poll failed"):
+            self.linker.finish_layer_wise_loading(index)
+
+    def test_offload_during_a_driven_restore(self):
+        self.linker.load("a", self.transfer(["a"]))
+        index = self.linker.start_layer_wise_loading()
+        self.linker.offload(self.transfer(["b"]))
+        counter = self.linker.layer_done_counter
+        counter.set_consumer(index)
+        for layer in range(3):
+            self.client.complete(layer + 1)
+            counter.wait_until(layer)
+        eventually(lambda: len(self.client.calls) == 4)
+        self.assertEqual(self.client.calls[3][1], "deposit")
+        self.client.complete(4)
+        eventually(lambda: self.linker.num_completed_offloads() == 1)
+        self.assertTrue(self.linker.pop_completed_offload())
+        self.assertTrue(self.linker.finish_layer_wise_loading(index))
+
+    def test_start_without_queued_loads_drives_nothing(self):
+        self.assertEqual(self.linker.start_layer_wise_loading(), -1)
+        self.assertEqual(self.client.calls, [])
+        self.assertFalse(self.linker._batches)
+
     def test_reset_quiesces_and_preserves_registered_counter(self):
         counter = self.linker.layer_done_counter
         self.linker.load("a", self.transfer(["a"]))
@@ -1001,7 +1061,12 @@ class TestKVCRDirectLinker(CustomTestCase):
         )
 
         def batch(**fields):
-            state = {"gather_pending": True, "gather_done": None, "error": None}
+            state = {
+                "gather_pending": True,
+                "gather_done": None,
+                "error": None,
+                "driven": False,
+            }
             state.update(fields)
             return SimpleNamespace(**state)
 
@@ -1011,6 +1076,9 @@ class TestKVCRDirectLinker(CustomTestCase):
 
         self.assertEqual(timeout(), 0.001)
         self.assertEqual(timeout(batch(), batch()), _FORWARD_WAIT_SECONDS)
+        # A restore driven by its layer waits needs no owner polling either.
+        driven = batch(gather_pending=False, driven=True)
+        self.assertEqual(timeout(driven, batch()), _FORWARD_WAIT_SECONDS)
         # Anything the owner must drain or report keeps the short poll.
         for other in (
             batch(gather_pending=False),

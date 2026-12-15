@@ -73,6 +73,9 @@ class _Batch:
     # Split loading: recorded on the forward stream after the last layer's gather.
     gather_pending: bool = False
     gather_done: object = None
+    # Restore whose layer waits poll completions on the forward thread; the
+    # owner leaves it alone until its last layer.
+    driven: bool = False
 
 
 @dataclass
@@ -112,6 +115,9 @@ _FORWARD_WAIT_SECONDS = 0.02
 # between completion polls while they are in flight.
 _DELIVERY_WINDOW = 64
 _ACTIVE_WAIT_SECONDS = 0.001
+# Poll interval of a layer wait that drives a restore; arbitrary, below the
+# owner's active wait.
+_DRIVE_POLL_SECONDS = 50e-6
 
 
 class _SplitLayerGather:
@@ -241,6 +247,20 @@ def _is_ready(owner) -> bool:
     # Completed events stay complete; stop querying them on every owner pass.
     owner.ready = None
     return True
+
+
+class _DrivenLoadCounter(LayerWiseLoadCounter):
+    """Layer waits that first poll the linker for a restore they drive."""
+
+    def __init__(self, num_layers, on_layer_ready, drive):
+        super().__init__(num_layers, on_layer_ready)
+        self._drive = drive
+
+    def wait_until(self, threshold):
+        futures = self.futures.get(self.consumer_index)
+        if futures is not None:
+            self._drive(self.consumer_index, threshold, futures[threshold])
+        super().wait_until(threshold)
 
 
 class KVCRDirectLinker(UnifiedCacheLinker):
@@ -384,14 +404,18 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             raise ValueError("KVCR shard_replicated requires --enable-linker-mla-dedup")
         # Each rank also stores only the pages it owns: one copy per TP group.
         self._shard = shard and self._gather is not None
-        self.layer_done_counter = LayerWiseLoadCounter(
+        self.layer_done_counter = _DrivenLoadCounter(
             self.pool_group.num_layers,
             self._gather_loaded_layers if self._gather is not None else None,
+            self._drive_layer,
         )
         self.pools = self.pool_group.entry_map
         self._batch_results = {}
         self._commands = Queue()
         self._command_lock = threading.Lock()
+        # Held by the owner while it runs a command or a progress pass, and by
+        # the scheduler thread while it starts or drives a restore.
+        self._state_lock = threading.Lock()
         self._completed_loads = Queue()
         self._completed_offloads = Queue()
         self._loads = {}
@@ -470,7 +494,10 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             # awaits its forward (gather/drain) would otherwise contend with it.
             active = self._fatal is None and (
                 self._offloads
-                or any(not b.exhausted or b.active for b in self._batches)
+                or any(
+                    (not b.exhausted or b.active) and not b.driven
+                    for b in self._batches
+                )
             )
             try:
                 # A short blocking wait releases the GIL to the forward thread;
@@ -479,37 +506,42 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                     timeout=_ACTIVE_WAIT_SECONDS if active else self._idle_timeout()
                 )
             except Empty:
-                pass
-            else:
-                try:
-                    if self._fatal is not None and function != self._close:
-                        raise self._fatal
-                    future.set_result(function(*args))
-                except BaseException as error:
-                    if function in (self._close, self._reset):
-                        if hasattr(error, "kvcr_runtime"):
-                            self._runtime = error.kvcr_runtime
-                        self._fatal = error
-                        for batch in self._batches:
-                            self._fail_batch(batch, error, fatal=True)
-                    future.set_exception(error)
-            if self._fatal is None and not self._closed:
-                try:
-                    self._progress()
+                function = None
+            with self._state_lock:
+                if function is not None:
+                    self._run_command(function, args, future)
+                if self._fatal is None and not self._closed:
+                    self._progress_or_fail("KVCR owner failed")
                     self._runtime.log_stats()
-                except BaseException as error:
-                    self._fatal = error
-                    for batch in self._batches:
-                        self._fail_batch(batch, error, fatal=True)
-                    logger.exception(
-                        "KVCR owner failed; retaining transfer ownership until close"
-                    )
         while True:
             try:
                 _, _, future = self._commands.get_nowait()
             except Empty:
                 break
             future.set_exception(RuntimeError("KVCR linker is closed"))
+
+    def _run_command(self, function, args, future):
+        try:
+            if self._fatal is not None and function != self._close:
+                raise self._fatal
+            future.set_result(function(*args))
+        except BaseException as error:
+            if function in (self._close, self._reset):
+                if hasattr(error, "kvcr_runtime"):
+                    self._runtime = error.kvcr_runtime
+                self._fatal = error
+                for batch in self._batches:
+                    self._fail_batch(batch, error, fatal=True)
+            future.set_exception(error)
+
+    def _progress_or_fail(self, message):
+        try:
+            self._progress()
+        except BaseException as error:
+            self._fatal = error
+            for batch in self._batches:
+                self._fail_batch(batch, error, fatal=True)
+            logger.exception("%s; retaining transfer ownership until close", message)
 
     def set_request_context(self, handle, kv_hints):
         hints = (
@@ -793,6 +825,10 @@ class KVCRDirectLinker(UnifiedCacheLinker):
     def finish_layer_wise_loading(self, counter_index):
         if counter_index < 0:
             return True
+        with self._state_lock:
+            for batch in self._batches:
+                if batch.index == counter_index:
+                    batch.driven = False
         # Layer readiness alone is not terminal native ownership: wait for the
         # whole batch to drain, including failed operations and source claims.
         completion = self._call(self._batch_results.pop, counter_index)
@@ -826,7 +862,15 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         gather = self._prepare_gather() if self._gather is not None else None
         self._freeze_gc_once()
         ready = self.record_transfer_ready()
-        index = self._call(self._start, ready, gather is not None)
+        # Start and submit on this thread: an owner round trip followed by its
+        # submission pass holds the GIL at a different point on every rank.
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("KVCR linker is closed")
+            if self._fatal is not None:
+                raise self._fatal
+            index = self._start(ready, gather is not None, driven=True)
+            self._progress_or_fail("KVCR restore start failed")
         if gather is not None:
             self._gather_loads[index] = [0, gather, ready]
         return index
@@ -865,7 +909,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             {name: torch.cat(parts) for name, parts in slots.items()}, owners
         )
 
-    def _start(self, ready, split=False):
+    def _start(self, ready, split=False, driven=False):
         if not self._queued:
             return -1
         loads, self._queued = tuple(self._queued), []
@@ -877,6 +921,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             self._layer_work(self._owned(loads) if split else loads),
             [1] * self.pool_group.num_layers,
             gather_pending=split,
+            driven=driven,
         )
         self._batch_results[index] = batch.completion
         self._batches.append(batch)
@@ -909,6 +954,26 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                     )
             owned.append(replace(load, transfers=tuple(transfers)))
         return owned
+
+    def _drive_layer(self, index, threshold, future):
+        """Poll completions on the forward thread while it waits for a driven restore.
+
+        The owner only wakes for commands or every _FORWARD_WAIT_SECONDS meanwhile,
+        so its passes do not take the GIL from the kernel launches.
+        """
+        with self._state_lock:
+            batch = next((b for b in self._batches if b.index == index), None)
+        if batch is None or not batch.driven:
+            return
+        while not future.done():
+            with self._state_lock:
+                if self._fatal is not None or self._closed:
+                    break
+                self._progress_or_fail("KVCR restore driver failed")
+            if not future.done():
+                time.sleep(_DRIVE_POLL_SECONDS)
+        if threshold == self.pool_group.num_layers - 1:
+            batch.driven = False
 
     def _gather_loaded_layers(self, index, threshold):
         state = self._gather_loads.get(index)
@@ -1048,7 +1113,8 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         if not self._batches:
             return 0.001
         if all(
-            batch.gather_pending and batch.gather_done is None and batch.error is None
+            batch.error is None
+            and (batch.driven or (batch.gather_pending and batch.gather_done is None))
             for batch in self._batches
         ):
             # Polling here only takes the GIL and the CUDA driver lock from the
