@@ -129,6 +129,71 @@ def _make_backend_and_batch(
 
 
 class TestQSAPagedPrefillDispatch(CustomTestCase):
+    def test_idle_padded_forward_returns_zeros(self):
+        backend = QwenSparseAttnBackend()
+        q = torch.randn(3, 64, dtype=torch.bfloat16)
+        layer = SimpleNamespace(tp_q_head_num=4, v_head_dim=16)
+        with patch.object(
+            qsa_backend_module.AttentionBackend,
+            "forward",
+            side_effect=AssertionError("IDLE rows must not dispatch attention"),
+        ):
+            for mode in (ForwardMode.EXTEND, ForwardMode.DECODE):
+                with self.subTest(mode=mode):
+                    batch = SimpleNamespace(
+                        forward_mode=mode, _original_forward_mode=ForwardMode.IDLE
+                    )
+                    out = backend.forward(q, q, q, layer, batch, output_gate=q)
+                    torch.testing.assert_close(out, torch.zeros_like(q))
+
+    def test_non_idle_forward_preserves_gate_and_sparse_indices(self):
+        backend = QwenSparseAttnBackend()
+        q = torch.randn(3, 64, dtype=torch.bfloat16)
+        layer = SimpleNamespace(tp_q_head_num=4, v_head_dim=16)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, _original_forward_mode=None
+        )
+        indices = torch.zeros(3, 8, dtype=torch.int32)
+        expected = torch.ones_like(q)
+        with patch.object(
+            qsa_backend_module.AttentionBackend,
+            "forward",
+            autospec=True,
+            return_value=expected,
+        ) as dispatch:
+            out = backend.forward(
+                q,
+                q,
+                q,
+                layer,
+                batch,
+                False,
+                topk_indices=indices,
+                output_gate=q,
+            )
+        self.assertIs(out, expected)
+        dispatch.assert_called_once_with(
+            backend, q, q, q, layer, batch, False, topk_indices=indices, output_gate=q
+        )
+
+    def test_output_gate_finishing_preserves_upstream_contract(self):
+        output = torch.randn(3, 64, dtype=torch.float32)
+        torch.testing.assert_close(
+            QwenSparseAttnBackend._finish_output(output, torch.bfloat16, None),
+            output.to(torch.bfloat16),
+        )
+        gate = torch.zeros(3, 64, dtype=torch.bfloat16)
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                with patch.object(
+                    qsa_backend_module, "fused_sigmoid_mul", return_value=gate
+                ) as fused:
+                    out = QwenSparseAttnBackend._finish_output(output, dtype, gate)
+                self.assertIs(out, gate)
+                fused.assert_called_once_with(
+                    output, gate, inplace=output.dtype == dtype
+                )
+
     def test_cached_prefix_uses_paged_prefill_and_reuses_metadata_slot_table(self):
         case = _make_backend_and_batch(with_metadata=True, sharded=False)
         captured = {}

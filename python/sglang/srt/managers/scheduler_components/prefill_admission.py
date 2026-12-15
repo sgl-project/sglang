@@ -426,6 +426,29 @@ class PrefillAdder:
     def cur_rem_tokens(self):
         return self.memory_budget.remaining_current
 
+    def _credited_window_tokens(
+        self, req: Req, prefix_len: int
+    ) -> Optional[Dict[str, int]]:
+        """Of ``prefix_len``, the window rows a request holds already, by
+        window; None for all of them. A streaming turn whose checkpoints stay
+        in the session holds only its record's rows past each window's cursor:
+        the session's tree lock stays where it is."""
+        session = getattr(self.tree_cache, "session", None)
+        windows = getattr(self.memory_budget, "windows", ())
+        if (
+            not windows
+            or session is None
+            or session.borrowed_slot(req) is None
+            or session.checkpoints_into_tree(req)
+        ):
+            return None
+        kv = req.kv
+        dead_lo = kv.window_dead_lo(self.memory_budget.page_size)
+        return {
+            name: max(0, prefix_len - max(dead_lo, kv.get_evicted_seqlen(name)))
+            for name, _ in windows
+        }
+
     def _swa_new_tokens(self, req: Req) -> int:
         """Tokens a request may still decode, for SWA headroom sizing.
         Remaining, then clipped: clip-then-subtract would zero out a request
@@ -475,6 +498,9 @@ class PrefillAdder:
                     else 0
                 ),
                 decode_projection=decode_projection,
+                credited_window_tokens=self._credited_window_tokens(
+                    req, len(req.full_untruncated_fill_ids) - extend_input_len
+                ),
             )
 
         if not (self._exact_length(req) and self.memory_budget.projects_decodes):
@@ -600,6 +626,7 @@ class PrefillAdder:
         deferred_max_new_tokens: int = 0,
         admitted_chunk_limit: Optional[int] = None,
         cached_tokens: Optional[int] = None,
+        credited_window_tokens: Optional[Dict[str, int]] = None,
         reuses_kv: bool = False,
         commit_unfinished: bool = False,
     ):
@@ -646,6 +673,7 @@ class PrefillAdder:
             # prefix before the chunk cached (``prefix_len`` by default).
             admitted_chunk_limit=admitted_chunk_limit,
             cached_tokens=prefix_len if cached_tokens is None else cached_tokens,
+            credited_window_tokens=credited_window_tokens,
             commit_unfinished=commit_unfinished,
             raw_extend_input_len=0 if reuses_kv else raw_extend_input_len,
         )
@@ -1016,6 +1044,7 @@ class PrefillAdder:
             chunk_limit=self.rem_chunk_tokens,
             admitted_chunk_limit=_rem_tokens,
             cached_tokens=req.prefix_len,
+            credited_window_tokens=self._credited_window_tokens(req, req.prefix_len),
         ):
             return req
         # The continuing chunk must fit. Keep reservation outside assert for -O.
@@ -1038,6 +1067,7 @@ class PrefillAdder:
             # Its window rows behind the chunk are held, as its shape check
             # credits them.
             cached_tokens=req.prefix_len,
+            credited_window_tokens=self._credited_window_tokens(req, req.prefix_len),
             unfinished_input_len=cand_extend_input_len - new_len,
             deferred_max_new_tokens=(
                 self._admitted_decode_tokens(req) if truncated else 0
@@ -1564,6 +1594,7 @@ class PrefillAdder:
                 window_host_hit_lengths=window_host_hit_lengths,
                 admitted_chunk_limit=chunk_tokens_limit,
                 cached_tokens=prefix_len,
+                credited_window_tokens=self._credited_window_tokens(req, prefix_len),
             )
         ):
             return AddReqResult.NO_TOKEN
@@ -1605,6 +1636,9 @@ class PrefillAdder:
                 req, extend_input_len=admission.extend_len
             ),
             replay_len=admission.replay_len,
+            credited_window_tokens=self._credited_window_tokens(
+                req, admission.prefix_len
+            ),
             unfinished_input_len=(
                 len(req.full_untruncated_fill_ids)
                 - admission.prefix_len
