@@ -35,12 +35,13 @@ logger = logging.getLogger(__name__)
 
 import os
 import random
+import time
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Set, Union
 
 import torch
 
@@ -200,9 +201,13 @@ class SchedulePolicy:
         self._spf_match_every = envs.SGLANG_PERFPF_SPF_MATCH_EVERY.get()
         # Match on the request's maintained fill ids (== origin + output) instead of a fresh copy.
         self._s17_fill_ids = os.environ.get("SGLANG_S17_SPF_FILL_IDS", "0") == "1"
-        # rids matched by calc_priority(prepass=True) one scheduler pass ago;
-        # the next calc_priority call reuses those matches for its sort.
-        self._s17_pre: Optional[Set[str]] = None
+        # rid -> in-batch key (None when the device prefix is long) of the requests matched by
+        # calc_priority(prepass=True) one scheduler pass ago; the next call reuses them for its sort.
+        self._s17_pre: Optional[Dict[str, Optional[Sequence[int]]]] = None
+        # "2": short-prefix requests reuse the prepass too, and the prepass stops when asked.
+        self._s17_pre_short = os.environ.get("SGLANG_S17_SPF_PREPASS", "0") == "2"
+        self._s17_pre_stopped = 0
+        self._s17_plan_match_ns = self._s17_plan_dedupe_ns = self._s17_pre_ns = 0
         self._s17_fill_calls = self._s17_fill_matches = 0
         self._s17_pre_runs = self._s17_pre_used = 0
         self._s17_pre_reused = self._s17_pre_rematched = 0
@@ -224,6 +229,7 @@ class SchedulePolicy:
         processed_tokens: int = 0,
         bootstrap_queue: List[Req] = [],
         prepass: bool = False,
+        prepass_stop: Optional[Callable[[], bool]] = None,
     ) -> None:
         policy = self._determine_active_policy(waiting_queue)
         if prepass and policy != CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
@@ -246,7 +252,7 @@ class SchedulePolicy:
                 )
         elif isinstance(policy, CacheAwarePolicy):
             temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, policy, prepass=prepass
+                waiting_queue, policy, prepass=prepass, prepass_stop=prepass_stop
             )
             if prepass:
                 # Matching only: the sort and its round counters belong to batch formation.
@@ -372,7 +378,11 @@ class SchedulePolicy:
                 raise ValueError(f"Unknown schedule_policy: {policy=}")
 
     def _compute_prefix_matches(
-        self, waiting_queue: List[Req], policy: CacheAwarePolicy, prepass: bool = False
+        self,
+        waiting_queue: List[Req],
+        policy: CacheAwarePolicy,
+        prepass: bool = False,
+        prepass_stop: Optional[Callable[[], bool]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
         pre = self._s17_pre
@@ -380,8 +390,11 @@ class SchedulePolicy:
             self._s17_pre = None
             if prepass:
                 pre = None
+        pre_short = self._s17_pre_short
+        pre_keys: Dict[str, Optional[Sequence[int]]] = {}
         fill_ids = self._s17_fill_ids
         n_fill = n_reuse = n_redo = 0
+        t_start = time.perf_counter_ns()
         self.waiting_queue_radix_tree.reset()
         every = (
             self._spf_match_every
@@ -397,15 +410,21 @@ class SchedulePolicy:
         candidates = []
         for r in waiting_queue:
             if pre is not None:
-                if (
-                    r.rid in pre
-                    and r.prefix_len > IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
-                ):
-                    # Matched one scheduler pass ago (prepass); the sort only needs an estimate and
-                    # admission re-matches every request it considers (init_next_round_input).
-                    n_reuse += 1
-                    continue
+                # Matched one scheduler pass ago (prepass); the sort only needs an estimate and
+                # admission re-matches every request it considers (init_next_round_input).
+                if r.rid in pre:
+                    if r.prefix_len > IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                        n_reuse += 1
+                        continue
+                    pre_key = pre[r.rid]
+                    if pre_short and pre_key is not None:
+                        candidates.append((r, pre_key))
+                        n_reuse += 1
+                        continue
                 n_redo += 1
+            elif prepass_stop is not None and prepass_stop():
+                self._s17_pre_stopped += 1
+                break
             if every > 1:
                 seen = last.get(r.rid)
                 # The sort only needs an estimate: admission re-matches every
@@ -429,6 +448,18 @@ class SchedulePolicy:
                 # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.
                 key_ids = prefix_ids[:IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD]
                 candidates.append((r, key_ids))
+                pre_keys[r.rid] = key_ids
+            else:
+                pre_keys[r.rid] = None
+
+        t_matched = time.perf_counter_ns()
+        if prepass and pre_short:
+            # The in-batch grouping below belongs to batch formation.
+            self._s17_pre = pre_keys
+            self._s17_pre_runs += 1
+            self._s17_pre_ns += t_matched - t_start
+            self._s17_log_prepass()
+            return temporary_deprioritized
 
         if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
             # The first of a shared-prefix group runs: make it the shortest, or a
@@ -468,32 +499,45 @@ class SchedulePolicy:
                         value=torch.empty(len(key_ids), dtype=torch.bool),
                     )
                 )
+        t_end = time.perf_counter_ns()
+        if prepass:
+            self._s17_pre_ns += t_end - t_start
+        else:
+            self._s17_plan_match_ns += t_matched - t_start
+            self._s17_plan_dedupe_ns += t_end - t_matched
         if fill_ids:
             self._s17_fill_calls += 1
             self._s17_fill_matches += n_fill
             if self._s17_fill_calls % 1000 == 0:
                 logger.info(
-                    "S17 SPF_FILL_IDS: calls=%d fill_id_matches=%d",
+                    "S17 SPF_FILL_IDS: calls=%d fill_id_matches=%d plan_match_ms=%d plan_group_ms=%d",
                     self._s17_fill_calls,
                     self._s17_fill_matches,
+                    self._s17_plan_match_ns // 1_000_000,
+                    self._s17_plan_dedupe_ns // 1_000_000,
                 )
         if prepass:
-            self._s17_pre = {r.rid for r in waiting_queue}
+            self._s17_pre = pre_keys
             self._s17_pre_runs += 1
-            if self._s17_pre_runs % 1000 == 0:
-                # runs - used = prepasses dropped unused; rematched = arrived later or short prefix
-                logger.info(
-                    "S17 SPF_PREPASS: runs=%d used=%d reused=%d rematched=%d",
-                    self._s17_pre_runs,
-                    self._s17_pre_used,
-                    self._s17_pre_reused,
-                    self._s17_pre_rematched,
-                )
+            self._s17_log_prepass()
         elif pre is not None:
             self._s17_pre_used += 1
             self._s17_pre_reused += n_reuse
             self._s17_pre_rematched += n_redo
         return temporary_deprioritized
+
+    def _s17_log_prepass(self) -> None:
+        if self._s17_pre_runs % 1000 == 0:
+            # runs - used = prepasses dropped unused; rematched = arrived later, not reached, or short prefix
+            logger.info(
+                "S17 SPF_PREPASS: runs=%d used=%d reused=%d rematched=%d stopped=%d prepass_ms=%d",
+                self._s17_pre_runs,
+                self._s17_pre_used,
+                self._s17_pre_reused,
+                self._s17_pre_rematched,
+                self._s17_pre_stopped,
+                self._s17_pre_ns // 1_000_000,
+            )
 
     @staticmethod
     def _shortest_prefill_work(r: Req) -> int:

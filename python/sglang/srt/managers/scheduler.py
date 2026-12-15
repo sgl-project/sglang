@@ -1395,10 +1395,14 @@ class Scheduler(
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
         self._prefill_decode_interval_remaining = 0
-        self._s17_spf_prepass = os.environ.get("SGLANG_S17_SPF_PREPASS", "0") == "1"
+        s17_prepass = os.environ.get("SGLANG_S17_SPF_PREPASS", "0")
+        self._s17_spf_prepass = s17_prepass in ("1", "2")
+        # "2": the prepass ends when the previous decode's result is ready.
+        self._s17_spf_prepass_until_ready = s17_prepass == "2"
         if self._s17_spf_prepass:
             logger.info(
-                "S17 SPF_PREPASS on: SPF matching runs during the decode result wait"
+                "S17 SPF_PREPASS on (mode %s): SPF matching runs during the decode result wait",
+                s17_prepass,
             )
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
@@ -1471,11 +1475,17 @@ class Scheduler(
             or self.running_batch.batch_size() < self.prefill_decode_interval_min_bs
         ):
             return
+        prepass_stop = None
+        if self._s17_spf_prepass_until_ready and len(self.result_queue) > 1:
+            prev_done = self.result_queue[0][1].copy_done
+            if prev_done is not None:
+                prepass_stop = prev_done.query
         self.policy.calc_priority(
             self.waiting_queue,
             self.running_batch,
             processed_tokens=self.processed_tokens_counter,
             prepass=True,
+            prepass_stop=prepass_stop,
         )
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
