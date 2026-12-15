@@ -230,12 +230,12 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
         batch.decoding_reqs = ["tail0", "tail1"] if mixed else None
         return batch
 
-    def _fold(self, pool, batch=None, folds_every_commit=False):
+    def _fold(self, pool, batch=None, temporal_dtype=torch.float32, flushes=False):
         from sglang.srt.speculative.spec_utils import (
             fold_pending_replayssm_before_extend,
         )
 
-        state = SimpleNamespace(temporal=torch.zeros(1, dtype=torch.float32))
+        state = SimpleNamespace(temporal=torch.zeros(1, dtype=temporal_dtype))
         pool.get_speculative_mamba2_params_all_layers = lambda: state
         with (
             patch(
@@ -243,8 +243,8 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
                 return_value={"some": "config"},
             ),
             patch(
-                "sglang.srt.speculative.spec_utils._gdn_ring_folds_every_commit",
-                side_effect=lambda dtype: folds_every_commit,
+                "sglang.srt.speculative.spec_utils._gdn_ring_flushes_every_commit",
+                return_value=flushes,
             ),
             patch(f"{_KERNELS}.fold_gdn_replayssm_pending") as fold,
         ):
@@ -263,8 +263,9 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
         self.assertIs(kwargs["write_pos"], pool.replayssm_spec_write_pos)
 
     def test_rings_without_a_lazy_checkpoint_are_left_alone(self):
-        # A ring that folds every commit has nothing pending.
-        self._fold(_gdn_pool(), folds_every_commit=True).assert_not_called()
+        # Rings that fold or flush every commit have nothing pending.
+        self._fold(_gdn_pool(), temporal_dtype=torch.bfloat16).assert_not_called()
+        self._fold(_gdn_pool(), flushes=True).assert_not_called()
         # A pure prefill has no decode tails with ring history.
         self._fold(_gdn_pool(), self._batch(mixed=False)).assert_not_called()
         not_mixed = self._batch()
@@ -329,33 +330,27 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
         self.assertEqual(calls, ["fold", "target"])
 
 
-class TestGDNReplaySSMCommitFoldPolicy(CustomTestCase):
-    def test_lazy_fp32_ring_only_where_nothing_reads_temporal_unfolded(self):
-        """Mixed steps fold their tails first, but no_buffer radix donates
-        `temporal` at finish, so it must fold every commit."""
+class TestGDNReplaySSMRingFlushRule(CustomTestCase):
+    def test_fixed_draft_of_half_the_ring_flushes_every_commit(self):
+        """The cursor rule flushes when new_wp + 2 * draft > ring; with at least one
+        accepted token that holds on every commit once 2 * draft >= ring."""
         from sglang.srt.speculative import spec_utils
 
-        def folds(dtype, *, radix_off=False, extra_buffer=False):
-            with (
-                patch.object(
-                    spec_utils,
-                    "get_memory",
-                    return_value=SimpleNamespace(disable_radix_cache=radix_off),
-                ),
-                patch.object(
-                    spec_utils,
-                    "get_exec",
-                    return_value=SimpleNamespace(
-                        mamba=SimpleNamespace(enable_mamba_extra_buffer=extra_buffer)
-                    ),
-                ),
-            ):
-                return spec_utils._gdn_ring_folds_every_commit(dtype)
+        ring = 16
+        state = SimpleNamespace(replayssm_d=torch.zeros(1, 1, 1, ring, 1))
 
-        self.assertTrue(folds(torch.bfloat16, extra_buffer=True))
-        self.assertFalse(folds(torch.float32, extra_buffer=True))
-        self.assertFalse(folds(torch.float32, radix_off=True))
-        self.assertTrue(folds(torch.float32))
+        def flushes(num_draft, adaptive=False):
+            spec = SimpleNamespace(
+                speculative_num_draft_tokens=num_draft, speculative_adaptive=adaptive
+            )
+            with patch.object(spec_utils, "get_spec", return_value=spec):
+                return spec_utils._gdn_ring_flushes_every_commit(state)
+
+        self.assertTrue(flushes(ring // 2))
+        self.assertFalse(flushes(ring // 2 - 1))
+        # An adaptive width can drop below half the ring between steps.
+        self.assertFalse(flushes(ring // 2, adaptive=True))
+        self.assertFalse(flushes(None))
 
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):

@@ -1798,7 +1798,8 @@ def fold_gdn_replayssm_pending(
         write_pos=write_pos,
         cache_base=cache_base,
         is_flush=is_flush,
-        accept_lens=torch.zeros_like(replay_indices),
+        # Read only by track rows, which this fold has none of.
+        accept_lens=replay_indices,
         null_block_id=null_block_id,
     )
 

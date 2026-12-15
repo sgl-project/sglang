@@ -168,10 +168,6 @@ class TestPPReplaySSMVerifySourceRows(CustomTestCase):
                 return_value=True,
             ),
             patch(
-                "sglang.srt.speculative.spec_utils._gdn_ring_folds_every_commit",
-                return_value=False,
-            ),
-            patch(
                 "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode."
                 "commit_gdn_replayssm_spec"
             ),

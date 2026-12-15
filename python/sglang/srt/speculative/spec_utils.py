@@ -41,7 +41,6 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.runtime_context import (
     get_exec,
-    get_memory,
     get_parallel,
     get_spec,
     mamba_track_grid,
@@ -1211,7 +1210,7 @@ def commit_mamba_states_after_verify(
             accept_lens=accept_lens,
             last_correct_step_indices=last_correct_step_indices,
             max_spec_len=draft_token_num,
-            fold_every_commit=_gdn_ring_folds_every_commit(spec_state.temporal.dtype),
+            fold_every_commit=spec_state.temporal.dtype != torch.float32,
             mamba_track_indices=replay_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
@@ -1275,15 +1274,15 @@ def commit_mamba_states_after_verify(
         )
 
 
-def _gdn_ring_folds_every_commit(temporal_dtype: torch.dtype) -> bool:
-    """Whether the circular GDN ring commit keeps `temporal` current. A lazy fp32
-    ring is safe where only verify reads `temporal` and mixed steps fold first;
-    no_buffer radix donates `temporal` at finish without folding the ring."""
-    if temporal_dtype != torch.float32:
-        return True
+def _gdn_ring_flushes_every_commit(spec_state) -> bool:
+    """Whether the lazy cursor rule already empties the ring on every commit: with
+    a fixed draft width at least half the ring, each nonempty commit flushes."""
+    spec = get_spec()
+    num_draft = spec.speculative_num_draft_tokens
     return (
-        not get_memory().disable_radix_cache
-        and not get_exec().mamba.enable_mamba_extra_buffer
+        not spec.speculative_adaptive
+        and num_draft is not None
+        and 2 * num_draft >= spec_state.replayssm_d.shape[-2]
     )
 
 
@@ -1292,12 +1291,12 @@ def fold_pending_replayssm_before_extend(
 ) -> None:
     """Fold pending GDN ring history into `temporal` before an extend-class forward;
     a lazy fp32 commit leaves accepted tokens in the ring, which extend never reads."""
-    model_runner = target_worker.model_runner
-    if mambaish_config(model_runner.model_config) is None:
-        return
     # Only a mixed step's decode tails have ring history; mix_with_running
     # appends them after the prefill rows.
     if not batch.forward_mode.is_mixed() or not batch.decoding_reqs:
+        return
+    model_runner = target_worker.model_runner
+    if mambaish_config(model_runner.model_config) is None:
         return
     mamba_pool = model_runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
     if (
@@ -1308,8 +1307,10 @@ def fold_pending_replayssm_before_extend(
     ):
         return
     spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
-    # A ring that folds every commit has no pending history to fold here.
-    if _gdn_ring_folds_every_commit(spec_state.temporal.dtype):
+    # A ring that folds or flushes every commit has no pending history here.
+    if spec_state.temporal.dtype != torch.float32 or _gdn_ring_flushes_every_commit(
+        spec_state
+    ):
         return
     from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
         fold_gdn_replayssm_pending,
