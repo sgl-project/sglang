@@ -127,12 +127,19 @@ class _HostTier:
         entry = self.index.get(key)
         if entry is None:
             return None
-        start, n, dtype, shape, _, event = entry
+        start, n, dtype, shape, device, event = entry
         if event is not None:
             event.synchronize()
         # The ring address will be reused by a later spill, so the caller must
         # not retain a view into it.
-        return self.buf[start : start + n].view(dtype).view(shape).clone()
+        tensor = self.buf[start : start + n].view(dtype).view(shape).clone()
+        try:
+            # Preserve asynchronous H2D copies on the readback path. Some
+            # runtimes cannot pin memory, so keep a pageable fallback.
+            with torch.cuda.device(device):
+                return tensor.pin_memory()
+        except (RuntimeError, AttributeError):
+            return tensor
 
     def discard(self, key: Hashable) -> bool:
         return self.index.pop(key, None) is not None
@@ -190,6 +197,8 @@ class MultiModalStaticCache(MultimodalCache):
         if mm_hash in self.mm_cache:
             self.mm_cache.move_to_end(mm_hash)
             return True
+        if self.host_tier is not None and mm_hash in self.host_tier.index:
+            return True
         tensor = embedding.embedding
         storage_size = _get_tensor_size(tensor)
         data_size = min(storage_size, tensor.element_size() * tensor.numel())
@@ -217,13 +226,20 @@ class MultiModalStaticCache(MultimodalCache):
         self.current_size += data_size
         return True
 
-    def get_single(self, mm_hash: Hashable) -> Optional[EmbeddingResult]:
-        """Get a single cached embedding by its hash (no combine_hashes)."""
+    def get_single(
+        self, mm_hash: Hashable, *, allow_host: bool = True
+    ) -> Optional[EmbeddingResult]:
+        """Get a single cached embedding by its hash (no combine_hashes).
+
+        ``allow_host=False`` is for immediate post-``set`` use, where the
+        caller already holds the device tensor and must not pay for a host
+        readback.
+        """
         embedding = self.mm_cache.get(mm_hash)
         if embedding is not None:
             self.mm_cache.move_to_end(mm_hash)
             return embedding
-        if self.host_tier is None:
+        if not allow_host or self.host_tier is None:
             return None
         host_embedding = self.host_tier.get(mm_hash)
         return (
@@ -240,11 +256,14 @@ class MultiModalStaticCache(MultimodalCache):
     def free(
         self, mm_hash: Hashable, mm_embedding_allocator: BaseTokenToKVPoolAllocator
     ) -> bool:
+        removed = False
         if mm_hash in self.mm_cache:
             old_embedding = self.mm_cache.pop(mm_hash)
             self.current_size -= _get_tensor_size(old_embedding.embedding)
-            return True
-        return self.host_tier is not None and self.host_tier.discard(mm_hash)
+            removed = True
+        if self.host_tier is not None:
+            removed = self.host_tier.discard(mm_hash) or removed
+        return removed
 
     def clear(self):
         self.mm_cache.clear()
@@ -253,7 +272,8 @@ class MultiModalStaticCache(MultimodalCache):
             self.host_tier.clear()
 
     def __len__(self):
-        return len(self.mm_cache)
+        host_entries = len(self.host_tier.index) if self.host_tier is not None else 0
+        return len(self.mm_cache) + host_entries
 
     def available_size(self):
         return self.__len__()

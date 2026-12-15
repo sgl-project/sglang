@@ -35,28 +35,29 @@ class EmbeddingCapacityView:
         budget_mib = self.budget_bytes / _MIB
         prefix = f"{model_name}: " if model_name else ""
         if self.bytes_per_token is None:
-            return [
+            lines = [
                 f"{prefix}multimodal embedding cache budget is {budget_mib:.0f} MiB "
                 f"(per-visual-token width unknown before the first request)"
             ]
-        tokens = self.tokens_that_fit
-        lines = [
-            f"{prefix}multimodal embedding cache budget is {budget_mib:.0f} MiB "
-            f"= {tokens} visual tokens at {self.bytes_per_token} bytes/token"
-        ]
+        else:
+            tokens = self.tokens_that_fit
+            lines = [
+                f"{prefix}multimodal embedding cache budget is {budget_mib:.0f} MiB "
+                f"= {tokens} visual tokens at {self.bytes_per_token} bytes/token"
+            ]
+            if self.host_budget_bytes <= 0:
+                lines.append(
+                    f"{prefix}images larger than {tokens} visual tokens are not cached "
+                    f"in device memory and are re-encoded for every prefill chunk; "
+                    f"raise SGLANG_VLM_CACHE_SIZE_MB to admit them, or set "
+                    f"SGLANG_VLM_HOST_CACHE_SIZE_MB to keep them in host RAM "
+                    f"(the device cache budget is reserved out of the KV cache)"
+                )
         if self.host_budget_bytes > 0:
             lines.append(
                 f"{prefix}host-RAM spill tier is {self.host_budget_bytes / _MIB:.0f} MiB "
                 f"(SGLANG_VLM_HOST_CACHE_SIZE_MB): entries the device cache cannot "
                 f"hold are copied to host RAM instead of being re-encoded"
-            )
-        else:
-            lines.append(
-                f"{prefix}images larger than {tokens} visual tokens are not cached "
-                f"in device memory and are re-encoded for every prefill chunk; raise "
-                f"SGLANG_VLM_CACHE_SIZE_MB to admit them, or set "
-                f"SGLANG_VLM_HOST_CACHE_SIZE_MB to keep them in host RAM "
-                f"(the device cache budget is reserved out of the KV cache)"
             )
         return lines
 

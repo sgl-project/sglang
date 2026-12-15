@@ -183,6 +183,7 @@ def test_host_readback_returns_a_compact_cpu_copy():
     restored = tier.get(b"key")
     assert restored is not None
     assert restored.device.type == "cpu"
+    assert restored.is_pinned()
     assert restored.shape == entry.embedding.shape
     assert restored.dtype == entry.embedding.dtype
     assert (
@@ -223,19 +224,104 @@ def test_oversized_device_entry_spills_directly_to_host():
 
 
 @cuda
+def test_resetting_host_key_does_not_create_device_duplicate():
+    cache = MultiModalStaticCache(1024, 4 << 20)
+    large = _emb((129, 4608), torch.bfloat16, 5)
+    small = _emb((4, 4), torch.bfloat16, 6)
+    assert cache.set(b"key", large)
+    assert cache.set(b"key", small)
+    assert b"key" in cache.host_tier.index
+    assert b"key" not in cache.mm_cache
+
+
+@cuda
+def test_free_removes_both_tiers_even_if_both_are_present():
+    cache = MultiModalStaticCache(4096, 4 << 20)
+    large = _emb((129, 4608), torch.bfloat16, 7)
+    small = _emb((4, 4), torch.bfloat16, 8)
+    assert cache.set(b"key", large)
+    cache.mm_cache[b"key"] = small
+    cache.current_size += small.embedding.untyped_storage().nbytes()
+    assert b"key" in cache.mm_cache
+    assert b"key" in cache.host_tier.index
+
+    assert cache.free(b"key", None)
+    assert b"key" not in cache.mm_cache
+    assert b"key" not in cache.host_tier.index
+
+
+@cuda
+def test_oversized_set_does_not_read_back_for_immediate_use(monkeypatch):
+    cache = MultiModalStaticCache(1024, 4 << 20)
+    entry = _emb((129, 4608), torch.bfloat16, 9)
+
+    def fail_get(_key):
+        raise AssertionError("immediate use must keep the original device tensor")
+
+    monkeypatch.setattr(cache.host_tier, "get", fail_get)
+    assert cache.set(b"large", entry)
+    assert cache.get_single(b"large", allow_host=False) is None
+
+
+@cuda
+def test_host_ring_too_small_rejects_oversized_entry():
+    entry = _emb((129, 4608), torch.bfloat16, 10)
+    cache = MultiModalStaticCache(1024, 1024)
+    assert not cache.set(b"large", entry)
+    assert not cache.has(b"large")
+
+
+@cuda
+def test_combined_hash_reads_back_from_host():
+    entry = _emb((129, 4608), torch.bfloat16, 11)
+    cache = MultiModalStaticCache(1024, 4 << 20)
+    combined = cache.combine_hashes([b"a", b"b"])
+    assert cache.set(combined, entry)
+    restored = cache.get([b"a", b"b"])
+    assert restored is not None
+    assert restored.embedding.device.type == "cpu"
+    assert torch.equal(_bytes(restored.embedding), _bytes(entry.embedding))
+
+
+@cuda
+def test_clear_discards_pending_spill():
+    cache = MultiModalStaticCache(1024, 4 << 20)
+    entry = _emb((129, 4608), torch.bfloat16, 12)
+    assert cache.set(b"large", entry)
+    cache.clear()
+    torch.cuda.synchronize()
+    assert not cache.host_tier.index
+    assert cache.get_single(b"large") is None
+
+
+@cuda
+def test_non_cuda_or_noncontiguous_oversized_entry_is_rejected():
+    cpu_cache = MultiModalStaticCache(1024, 4 << 20)
+    cpu_entry = EmbeddingResult(embedding=torch.ones(1024, 1024))
+    assert not cpu_cache.set(b"cpu", cpu_entry)
+
+    cuda_cache = MultiModalStaticCache(64, 4 << 20)
+    strided = EmbeddingResult(embedding=torch.ones(8, 4, device="cuda").T)
+    assert not cuda_cache.set(b"strided", strided)
+
+
+@cuda
 def test_host_entries_participate_in_has_free_and_clear():
     cache = MultiModalStaticCache(1024, 4 << 20)
     entry = _emb((129, 4608), torch.bfloat16, 4)
     assert cache.set(b"large", entry)
     assert cache.has(b"large")
+    assert len(cache) == 1
     assert cache.free(b"large", None)
     assert not cache.has(b"large")
+    assert len(cache) == 0
     assert cache.get_single(b"large") is None
 
     assert cache.set(b"large", entry)
     cache.clear()
     assert not cache.has(b"large")
     assert not cache.host_tier.index
+    assert len(cache) == 0
 
 
 if __name__ == "__main__":

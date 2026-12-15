@@ -58,6 +58,18 @@ class TestCapacityView(CustomTestCase):
         self.assertIsNone(view.tokens_that_fit)
         self.assertIn("unknown before the first request", view.format_lines()[0])
 
+    def test_unknown_width_still_reports_the_host_tier(self):
+        view = EmbeddingCapacityView(
+            budget_bytes=100 * MIB,
+            bytes_per_token=None,
+            host_budget_bytes=512 * MIB,
+        )
+        lines = view.format_lines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("unknown before the first request", lines[0])
+        self.assertIn("host-RAM spill tier is 512 MiB", lines[1])
+        self.assertIn("SGLANG_VLM_HOST_CACHE_SIZE_MB", lines[1])
+
     def test_estimate_reads_the_deepstack_expanded_width(self):
         class Visual:
             out_hidden_size = WIDTH

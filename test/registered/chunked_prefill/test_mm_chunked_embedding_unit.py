@@ -398,6 +398,39 @@ def test_chunked_prefill_normalizes_mixed_embedding_devices(monkeypatch):
     assert returned_input_ids is input_ids
 
 
+def test_batch_encode_keeps_device_tensor_after_host_only_set(monkeypatch):
+    """A host-only admission must not trigger an immediate host readback."""
+    item = MultimodalDataItem(
+        modality=Modality.IMAGE,
+        hash=4242,
+        feature=torch.zeros(1),
+        offsets=[(0, 3)],
+    )
+    request = mm_schedule.PerImageRequestInfo(
+        req_idx=0,
+        items=[item],
+        items_offset=[(0, 3)],
+        extend_prefix_len=0,
+        extend_seq_len=4,
+    )
+    encoded = torch.arange(4 * HIDDEN, dtype=torch.float32).reshape(4, HIDDEN)
+
+    class HostOnlyCache:
+        def get_single(self, _key, *, allow_host=True):
+            return None
+
+        def set(self, _key, _entry):
+            return True
+
+    monkeypatch.setattr(mm_schedule, "embedding_cache", HostOnlyCache())
+    encoder = Mock(return_value=encoded)
+    result = mm_schedule._batch_encode_per_image_misses(encoder, [request], _CPU)
+
+    assert torch.equal(result[(item.cache_key, 4)], encoded)
+    assert result[(item.cache_key, 4)].data_ptr() == encoded.data_ptr()
+    encoder.assert_called_once()
+
+
 @pytest.mark.parametrize(
     "prefix, length, rows", [(3, 12, [1, 2, 3, 4, 5, 6]), (0, 0, []), (16, 4, [])]
 )

@@ -479,8 +479,11 @@ def _batch_encode_per_image_misses(
             split_embeddings = torch.split(all_miss_embedding, token_counts, dim=0)
         for cache_key, emb in zip(ordered_cache_keys, split_embeddings):
             if embedding_cache.set(cache_key[0], EmbeddingResult(embedding=emb)):
-                cached = embedding_cache.get_single(cache_key[0])
-                if _embedding_token_count(cached.embedding) == cache_key[1]:
+                cached = embedding_cache.get_single(cache_key[0], allow_host=False)
+                if (
+                    cached is not None
+                    and _embedding_token_count(cached.embedding) == cache_key[1]
+                ):
                     emb = cached.embedding
             # Keep a local ref (no extra GPU memory) so assembly never fails due to LRU eviction.
             hash_to_embedding[cache_key] = emb
@@ -563,8 +566,11 @@ def _get_chunked_embedding_by_item(
 
         for (idx, item, expected_token_count), emb in zip(miss_items, split_embeddings):
             if embedding_cache.set(item.cache_key, EmbeddingResult(embedding=emb)):
-                cached = embedding_cache.get_single(item.cache_key)
-                if _embedding_token_count(cached.embedding) == expected_token_count:
+                cached = embedding_cache.get_single(item.cache_key, allow_host=False)
+                if (
+                    cached is not None
+                    and _embedding_token_count(cached.embedding) == expected_token_count
+                ):
                     emb = cached.embedding
             cached_embeddings[idx] = emb
 

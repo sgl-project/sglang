@@ -46,8 +46,8 @@ from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
-from sglang.srt.mem_cache.mm_cache_capacity import log_embedding_cache_capacity
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.mm_cache_capacity import log_embedding_cache_capacity
 from sglang.srt.mem_cache.pool_host.base import (
     fixed_host_token_capacity,
     prepare_page_unified_write_back_staging,
