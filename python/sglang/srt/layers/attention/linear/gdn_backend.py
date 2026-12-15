@@ -1,5 +1,5 @@
 import time
-from typing import Optional, Tuple, Union
+from typing import Callable, Optional, Tuple, Union
 
 import msgspec
 import torch
@@ -659,6 +659,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
     supports_request_scratch: bool = True
     # TritonGDNKernel binds the XPU kernels on XPU.
     request_scratch_refused_on_xpu: bool = True
+    # Set once this process has compiled both block-table conv specializations.
+    conv_block_table_compiled: bool = False
 
     def _arena_verify_indices(
         self,
@@ -1404,6 +1406,79 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         return metadata.prefill_state_staging
 
+    def compile_conv_block_table(
+        self,
+        conv_fn: Callable[..., torch.Tensor],
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        conv_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+    ) -> None:
+        """Compile the block-table conv for both total_tokens specializations.
+
+        Triton specializes total_tokens on divisibility by 16, so the block-table
+        launch compiles twice. Only a ragged prefill uses the table, and the first
+        one may arrive long after startup, where its compile stalls the whole
+        forward on every rank. Launching both here, from the first eager prefill
+        (the startup warmup or a prefill CUDA-graph capture break), moves both
+        compiles to startup. The launches take the real call's strides and dtypes
+        so they compile the same specializations, and write only scratch state rows.
+        """
+        device = mixed_qkv.device
+        # Totals 16 and 15: one 12- or 11-token sequence beside four one-token rows.
+        for long_tokens in (12, 11):
+            seq_lens = [long_tokens, 1, 1, 1, 1]
+            token_count = sum(seq_lens)
+            scratch_qkv = torch.empty_strided(
+                (token_count, mixed_qkv.shape[1]),
+                mixed_qkv.stride(),
+                dtype=mixed_qkv.dtype,
+                device=device,
+            ).zero_()
+            scratch_states = torch.empty_strided(
+                (len(seq_lens), *conv_states.shape[1:]),
+                conv_states.stride(),
+                dtype=conv_states.dtype,
+                device=device,
+            ).zero_()
+            block_counts = [
+                (length + CAUSAL_CONV1D_FWD_BLOCK_M - 1) // CAUSAL_CONV1D_FWD_BLOCK_M
+                for length in seq_lens
+            ]
+            block_table = torch.tensor(
+                [
+                    (seq, block)
+                    for seq, count in enumerate(block_counts)
+                    for block in range(count)
+                ],
+                dtype=torch.int32,
+                device=device,
+            )
+            starts = [0]
+            for length in seq_lens:
+                starts.append(starts[-1] + length)
+            query_start_loc = torch.tensor(
+                starts,
+                dtype=self.forward_metadata.query_start_loc.dtype,
+                device=device,
+            )
+            conv_fn(
+                scratch_qkv.transpose(0, 1),
+                layer.conv_weights,
+                layer.bias,
+                activation=layer.activation,
+                conv_states=scratch_states,
+                has_initial_state=torch.zeros(
+                    len(seq_lens), dtype=torch.bool, device=device
+                ),
+                cache_indices=torch.arange(
+                    len(seq_lens), dtype=cache_indices.dtype, device=device
+                ),
+                query_start_loc=query_start_loc,
+                seq_lens_cpu=seq_lens,
+                block_table=block_table,
+            )
+
     def _convolve_prefill(
         self,
         layer: RadixLinearAttention,
@@ -1420,6 +1495,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if not conv_states.is_contiguous() and not is_cpu()
             else causal_conv1d_fn
         )
+        if (
+            not self.conv_block_table_compiled
+            and is_cuda()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            self.conv_block_table_compiled = True
+            self.compile_conv_block_table(
+                conv_fn, layer, mixed_qkv, conv_states, cache_indices
+            )
+        else:
+            pass
         return conv_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,

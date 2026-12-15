@@ -158,6 +158,54 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                     backend._init_prefill_conv_block_table(SimpleNamespace(**fields))
                 self.assertIsNone(backend.forward_metadata.conv_block_table)
 
+    def test_first_prefill_conv_compiles_both_block_table_specializations(self):
+        backend = object.__new__(GDNAttnBackend)
+        backend.device = "cpu"
+        backend.mis_metadata = None
+        backend.forward_metadata = ForwardMetadata(
+            query_start_loc=torch.tensor([0, 17, 18], dtype=torch.int32),
+            mamba_cache_indices=torch.arange(2),
+        )
+        layer = SimpleNamespace(
+            conv_weights=torch.zeros(8, 4), bias=None, activation="silu"
+        )
+        batch = SimpleNamespace(
+            extend_prefix_lens=torch.zeros(2, dtype=torch.int32),
+            extend_seq_lens_cpu=[17, 1],
+        )
+        mixed_qkv = torch.zeros(18, 8)
+        conv_states = torch.zeros(4, 8, 3)
+        cache_indices = torch.arange(2, dtype=torch.int32)
+        conv = MagicMock(side_effect=lambda x, *args, **kwargs: x)
+        # The first prefill runs inside a CUDA-graph capture, so the compile waits
+        # for the second; the third finds it done.
+        capturing = MagicMock(side_effect=[True, False])
+        with (
+            patch.object(gdn_backend, "is_cuda", return_value=True),
+            patch.object(gdn_backend, "causal_conv1d_fn", conv),
+            patch.object(torch.cuda, "is_current_stream_capturing", capturing),
+        ):
+            for _ in range(3):
+                backend._convolve_prefill(
+                    layer, batch, mixed_qkv, conv_states, cache_indices
+                )
+
+        table_calls = [c for c in conv.call_args_list if "block_table" in c.kwargs]
+        # One real launch per prefill plus the two block-table launches, once.
+        self.assertEqual(conv.call_count, 5)
+        # Triton specializes total_tokens on divisibility by 16.
+        self.assertEqual([c.args[0].shape[1] for c in table_calls], [16, 15])
+        for call in table_calls:
+            # The compile key follows the real launch's strides and dtypes.
+            self.assertEqual(call.args[0].stride(), mixed_qkv.transpose(0, 1).stride())
+            self.assertEqual(call.kwargs["block_table"].dtype, torch.int32)
+            self.assertEqual(call.kwargs["query_start_loc"].dtype, torch.int32)
+            self.assertEqual(call.kwargs["cache_indices"].dtype, cache_indices.dtype)
+            self.assertEqual(call.kwargs["has_initial_state"].dtype, torch.bool)
+            # The launches write scratch rows, never the live state pool.
+            self.assertIsNot(call.kwargs["conv_states"], conv_states)
+            self.assertEqual(call.kwargs["conv_states"].stride(), conv_states.stride())
+
     @staticmethod
     def make_target_verify_routing_backend():
         backend = object.__new__(GDNAttnBackend)
