@@ -1,6 +1,8 @@
 """CPU unit tests for read-only Mamba SSM borrow on prefill-only bidir question batches."""
 
 import unittest
+from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -63,16 +65,13 @@ def _batch(
     track_mask=None,
     track_mask_cpu=None,
 ):
-    b = ScheduleBatch.__new__(ScheduleBatch)
-    b.forward_mode = forward_mode
-    b.has_bidir_reqs = has_bidir_reqs
-    b.mamba_track_mask = track_mask
-    b.mamba_prefill_track_mask_cpu = track_mask_cpu
-    b.mamba_cow_src_indices = None
-    b.mamba_cow_dst_indices = None
-    b.mamba_readonly_ssm_indices = None
-    b.mamba_clear_indices = None
-    return b
+    return ScheduleBatch(
+        reqs=[],
+        forward_mode=forward_mode,
+        has_bidir_reqs=has_bidir_reqs,
+        mamba_track_mask=track_mask,
+        mamba_prefill_track_mask_cpu=track_mask_cpu,
+    )
 
 
 class TestBidirReadonlyMambaSSM(CustomTestCase):
@@ -126,11 +125,22 @@ class TestBidirReadonlyMambaSSM(CustomTestCase):
 
         sentinel_fb = object()
         seen = []
-        wrapper = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
-        wrapper.full_attn_backend = SimpleNamespace(supports_ragged_verify_graph=True)
-        wrapper.linear_attn_backend = SimpleNamespace(
-            supports_ragged_verify_graph=False,
-            supports_readonly_ssm_extend=lambda fb: seen.append(fb) or True,
+        wrapper = HybridLinearAttnBackend(
+            full_attn_backend=SimpleNamespace(
+                token_to_kv_pool=None,
+                req_to_token_pool=None,
+                runner_ids=None,
+                needs_cpu_seq_lens=False,
+                use_captured_forward_metadata_for_breakable_cuda_graph=False,
+                supports_ragged_verify_graph=True,
+            ),
+            linear_attn_backend=SimpleNamespace(
+                needs_cpu_seq_lens=False,
+                supports_prefill_graph_extend=lambda: False,
+                supports_ragged_verify_graph=False,
+                supports_readonly_ssm_extend=lambda fb: seen.append(fb) or True,
+            ),
+            full_attn_layers=[],
         )
         # getattr must return a bound method (not evaluate a @property) and pass fb.
         fn = getattr(wrapper, "supports_readonly_ssm_extend", None)
@@ -210,17 +220,6 @@ class TestBidirReadonlyMambaSSM(CustomTestCase):
     def test_model_runner_disables_readonly_ssm_when_prefill_graph_replays(self):
         for can_run_graph in (True, False):
             with self.subTest(can_run_graph=can_run_graph):
-                mr = ModelRunner.__new__(ModelRunner)
-                mr.device = "cpu"
-                mr.is_draft_worker = False
-                mr.model = SimpleNamespace()
-                mr.decode_cuda_graph_runner = None
-                mr.hisparse_coordinator = None
-                mr.uocr_greedy_graph = None
-                mr.device_timer = None
-                mr.pp_group = SimpleNamespace(is_last_rank=True)
-                mr._prepare_eager_forward_batch = MagicMock()
-                mr._extend_forward_kwargs = MagicMock(return_value={})
                 state = SimpleNamespace(
                     ckpt_pool=None,
                     supports_copy_conv=True,
@@ -228,25 +227,41 @@ class TestBidirReadonlyMambaSSM(CustomTestCase):
                     copy=MagicMock(),
                     copy_conv=MagicMock(),
                 )
-                mr.token_to_kv_pool_allocator = SimpleNamespace(state=state)
-                mr.req_to_token_pool = SimpleNamespace(
-                    holds_state_slots=True, state_sub_pool="mamba"
+                mr = SimpleNamespace(
+                    device="cpu",
+                    is_draft_worker=False,
+                    model=SimpleNamespace(),
+                    model_context=nullcontext,
+                    decode_cuda_graph_runner=None,
+                    hisparse_coordinator=None,
+                    uocr_greedy_graph=None,
+                    device_timer=None,
+                    pp_group=SimpleNamespace(is_last_rank=True),
+                    _prepare_eager_forward_batch=MagicMock(),
+                    _extend_forward_kwargs=MagicMock(return_value={}),
+                    token_to_kv_pool_allocator=SimpleNamespace(state=state),
+                    req_to_token_pool=SimpleNamespace(
+                        holds_state_slots=True, state_sub_pool="mamba"
+                    ),
+                    runner_ids=SimpleNamespace(
+                        state_ids=lambda _sub: SimpleNamespace(ids=lambda x: x)
+                    ),
+                    token_to_kv_pool=SimpleNamespace(
+                        layer_router=SimpleNamespace(wait_for_part=MagicMock())
+                    ),
+                    attn_backend=SimpleNamespace(
+                        supports_readonly_ssm_extend=lambda _fb: True
+                    ),
+                    prefill_cuda_graph_runner=SimpleNamespace(
+                        can_run_graph=lambda _fb: can_run_graph,
+                        execute=MagicMock(return_value="graph_out"),
+                    ),
+                    eager_runner=SimpleNamespace(
+                        execute=MagicMock(return_value="eager_out")
+                    ),
                 )
-                mr.runner_ids = SimpleNamespace(
-                    state_ids=lambda _sub: SimpleNamespace(ids=lambda x: x)
-                )
-                mr.token_to_kv_pool = SimpleNamespace(
-                    layer_router=SimpleNamespace(wait_for_part=MagicMock())
-                )
-                mr.attn_backend = SimpleNamespace(
-                    supports_readonly_ssm_extend=lambda _fb: True
-                )
-                mr.prefill_cuda_graph_runner = SimpleNamespace(
-                    can_run_graph=lambda _fb: can_run_graph,
-                    execute=MagicMock(return_value="graph_out"),
-                )
-                mr.eager_runner = SimpleNamespace(
-                    execute=MagicMock(return_value="eager_out")
+                mr._maybe_execute_deferred_mamba_cow_and_clear = partial(
+                    ModelRunner._maybe_execute_deferred_mamba_cow_and_clear, mr
                 )
 
                 fb = SimpleNamespace(
@@ -270,7 +285,7 @@ class TestBidirReadonlyMambaSSM(CustomTestCase):
                         return_value=True,
                     ),
                 ):
-                    out = mr._forward_raw(fb, pp_proxy_tensors=None)
+                    out = ModelRunner._forward_raw(mr, fb, pp_proxy_tensors=None)
 
                 if can_run_graph:
                     self.assertTrue(out.can_run_graph)
