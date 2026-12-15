@@ -32,7 +32,6 @@ import tempfile
 import threading
 import time
 import traceback
-import uuid
 import weakref
 from contextlib import asynccontextmanager
 from functools import partial
@@ -80,7 +79,6 @@ from uvicorn.supervisors.multiprocess import Multiprocess
 
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
@@ -815,9 +813,8 @@ async def health_generate(request: Request) -> Response:
         return Response(status_code=200)
 
     sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
-    # uuid keeps rids unique across tokenizer workers (a bare time.time() can
-    # collide, and colliding rids overwrite each other's detokenize state).
-    rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+    # The manager admits the health-check prefix only on a rid it minted.
+    rid = _global_state.tokenizer_manager.create_health_check_rid()
 
     if _global_state.tokenizer_manager.is_generation:
         gri = GenerateReqInput(
@@ -846,7 +843,7 @@ async def health_generate(request: Request) -> Response:
         await asyncio.sleep(1)
         if _global_state.tokenizer_manager.last_receive_tstamp > tic:
             task.cancel()
-            _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+            _global_state.tokenizer_manager.finish_health_check(rid)
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
             return Response(status_code=200)
 
@@ -860,7 +857,7 @@ async def health_generate(request: Request) -> Response:
         f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
         f"last_heartbeat time: {last_receive_time}"
     )
-    _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+    _global_state.tokenizer_manager.finish_health_check(rid)
     _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
     return Response(status_code=503)
 
