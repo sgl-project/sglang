@@ -36,13 +36,14 @@ class SenderWrapper:
 
 
 # An in-process consumer of the scheduler's outputs (see `Scheduler.__init__`).
-OutputSink = Callable[[Union[BaseReq, BaseBatchReq]], None]
+# Not `output_streamer.OutputSink`, which says which process the payload is built for.
+SchedulerOutputCallback = Callable[[Union[BaseReq, BaseBatchReq]], None]
 
 
 class CallbackSender:
     """Hands each output to an in-process callback instead of a socket."""
 
-    def __init__(self, sink: OutputSink):
+    def __init__(self, sink: SchedulerOutputCallback):
         self.sink = sink
 
     def send_output(

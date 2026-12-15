@@ -5,7 +5,7 @@ import zmq
 
 from sglang.srt.managers.scheduler_components.output_sender import (
     CallbackSender,
-    OutputSink,
+    SchedulerOutputCallback,
     SenderWrapper,
 )
 from sglang.srt.server_args import PortArgs
@@ -33,7 +33,7 @@ class SchedulerIpcChannels:
         skip_tokenizer_init: bool,
         metrics_enabled: bool,
         enable_scripted_runtime: bool,
-        output_sink: Optional[OutputSink] = None,
+        output_sink: Optional[SchedulerOutputCallback] = None,
     ) -> "SchedulerIpcChannels":
         context = zmq.Context(2)
 

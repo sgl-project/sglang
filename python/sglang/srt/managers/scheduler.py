@@ -331,7 +331,9 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
-from sglang.srt.managers.scheduler_components.output_sender import OutputSink
+from sglang.srt.managers.scheduler_components.output_sender import (
+    SchedulerOutputCallback,
+)
 from sglang.srt.managers.scheduler_components.output_streamer import (
     SchedulerOutputStreamer,
 )
@@ -575,13 +577,16 @@ class Scheduler(
         server_args: ServerArgs,
         port_args: PortArgs,
         *,
-        output_sink: Optional[OutputSink] = None,
+        output_sink: Optional[SchedulerOutputCallback] = None,
     ):
         """
         Args:
             output_sink: If given, called with each scheduler output (token outputs,
                 aborts, control replies) instead of sending it to the tokenizer or
-                detokenizer over ZMQ, on every rank it is passed to.
+                detokenizer over ZMQ, on every rank it is passed to. Outputs are
+                not detokenized: token outputs arrive as `BatchTokenIDOutput`.
+                The callback runs on the scheduler thread inside the event loop,
+                so it must return quickly.
         """
         # NOTE: KEEP THE FOLLOWING CODE STYLE for this function:
         # Keep __init__ as an orchestrator: sequence init_* and maybe_init_* calls
@@ -951,7 +956,7 @@ class Scheduler(
         self.metrics_collector = self.metrics_collector_context.collector
 
     def init_ipc_channels(
-        self, port_args: PortArgs, output_sink: Optional[OutputSink] = None
+        self, port_args: PortArgs, output_sink: Optional[SchedulerOutputCallback] = None
     ):
         is_rank_zero = is_scheduler_io_rank()
         self.ipc_channels = SchedulerIpcChannels.create(

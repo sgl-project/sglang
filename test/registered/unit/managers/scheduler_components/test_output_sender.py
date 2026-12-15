@@ -7,7 +7,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.io_struct import AbortReq
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.ipc_channels import SchedulerIpcChannels
 from sglang.srt.sampling.sampling_params import SamplingParams
 
@@ -24,7 +24,7 @@ def _make_scheduler_req(http_worker_ipc: str) -> Req:
     )
 
 
-class TestOutputSink(CustomTestCase):
+class TestSchedulerOutputCallback(CustomTestCase):
     @patch("sglang.srt.managers.scheduler_components.ipc_channels.get_zmq_socket")
     def test_output_sink_replaces_both_senders_on_every_rank(self, _):
         for is_rank_zero in (True, False):
