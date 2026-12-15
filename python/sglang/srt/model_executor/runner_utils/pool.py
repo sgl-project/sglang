@@ -20,10 +20,10 @@ Serial capture passes also share one stream to reuse allocator scratch.
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from functools import cache
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, Protocol
 
 import torch
 
@@ -38,6 +38,20 @@ _MIB = 1 << 20
 _CAPTURE_STREAM_NAME = "cuda_graph_capture"
 
 
+class GraphPoolBorrowBackend(Protocol):
+    """Allocator-native backend that owns all graph-pool borrows on one pool."""
+
+    def borrow(self, user: str) -> AbstractContextManager[None]: ...
+
+    def check_no_live_borrows(self, event: str) -> None: ...
+
+    def sync_before_graph(self) -> None: ...
+
+    def record_graph_exit(self) -> None: ...
+
+    def reset(self) -> None: ...
+
+
 @dataclass(eq=False)
 class GraphPoolBorrowState:
     """Mutable borrowing state and free-run cache for one runtime."""
@@ -50,6 +64,7 @@ class GraphPoolBorrowState:
     static_runs: Optional[list[tuple[int, int]]] = None
     check_pending: bool = False
     extents_total: int = 0
+    backend: Optional[GraphPoolBorrowBackend] = None
     largest_logged_borrow: int = 0
     snapshot_free_runs: Any = field(
         default_factory=lambda: cache(find_free_graph_pool_runs), init=False, repr=False
@@ -75,9 +90,35 @@ def _log_graph_pool_borrow_capacity(runs: list[tuple[int, int]]) -> None:
     )
 
 
+def set_graph_pool_borrow_backend(
+    backend: Optional[GraphPoolBorrowBackend],
+) -> None:
+    """Install (or clear) an allocator-native graph-pool borrow backend.
+
+    When installed, every ``borrow_graph_pool`` call routes through ``backend``
+    instead of building a separate bump-arena ``MemPool`` over raw free runs,
+    so nested and sequential borrowers share one allocator with zero aliasing.
+    """
+    state = _get_graph_pool_borrow_state()
+    if state.backend is backend:
+        return
+    if state.backend is not None:
+        state.backend.reset()
+    _teardown_borrow_pool()
+    state.backend = backend
+
+
+def get_graph_pool_borrow_backend() -> Optional[GraphPoolBorrowBackend]:
+    return _get_graph_pool_borrow_state().backend
+
+
 def disable_graph_pool_borrow(reason: str) -> None:
     """Disable borrowing when graph storage is managed outside the shared pool."""
-    _get_graph_pool_borrow_state().disabled_reason = reason
+    state = _get_graph_pool_borrow_state()
+    state.disabled_reason = reason
+    if state.backend is not None:
+        state.backend.reset()
+        state.backend = None
     _teardown_borrow_pool()
     logger.info("Graph pool borrow disabled: %s", reason)
 
@@ -93,6 +134,9 @@ def set_graph_pool_borrow_runs(runs: list[tuple[int, int]]) -> None:
     static_runs = sorted(runs, key=lambda run: run[1], reverse=True)[
         : BumpArenaStub.MAX_EXTENTS
     ]
+    if state.backend is not None:
+        state.backend.reset()
+        state.backend = None
     _teardown_borrow_pool()
     state.static_runs = static_runs
     _log_graph_pool_borrow_capacity(state.static_runs)
@@ -206,9 +250,20 @@ def graph_pool_replay_scope() -> Iterator[None]:
         yield
         return
     with graph_pool_user_scope("CUDA graph"):
-        if _get_graph_pool_borrow_state().check_pending:
-            _raise_on_live_borrows("graph replay")
-        yield
+        state = _get_graph_pool_borrow_state()
+        if state.check_pending:
+            if state.backend is not None:
+                state.backend.check_no_live_borrows("graph replay")
+                state.check_pending = False
+            else:
+                _raise_on_live_borrows("graph replay")
+        if state.backend is not None:
+            state.backend.sync_before_graph()
+        try:
+            yield
+        finally:
+            if state.backend is not None:
+                state.backend.record_graph_exit()
 
 
 @contextmanager
@@ -217,10 +272,19 @@ def graph_pool_capture_scope() -> Iterator[None]:
         yield
         return
     with graph_pool_user_scope("CUDA graph"):
+        state = _get_graph_pool_borrow_state()
+        if state.backend is not None:
+            state.backend.check_no_live_borrows("graph capture")
+            state.check_pending = False
+            state.backend.sync_before_graph()
         # Capture re-carves the pool's free space: the borrow extents go stale,
         # so retire the borrow pool before capturing.
         _teardown_borrow_pool()
-        yield
+        try:
+            yield
+        finally:
+            if state.backend is not None:
+                state.backend.record_graph_exit()
 
 
 def find_free_graph_pool_runs(pool_id: Any) -> list[tuple[int, int]]:
@@ -324,6 +388,10 @@ def borrow_graph_pool(user: str) -> Iterator[None]:
     state = _get_graph_pool_borrow_state()
     if not graph_pool_borrow_enabled():
         yield
+        return
+    if state.backend is not None:
+        with state.backend.borrow(user):
+            yield
         return
     with graph_pool_user_scope(user):
         stream = torch.cuda.current_stream()
