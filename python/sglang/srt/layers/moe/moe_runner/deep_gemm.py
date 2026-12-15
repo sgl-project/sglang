@@ -448,7 +448,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             assert hooks.after_down is None
             hooks = None
         if hooks is not None:
-            self._check_lora_hooks_supported(weight_dtype, running_state)
+            self._check_lora_hooks_supported(running_state)
         with deep_gemm_wrapper.contiguous_layout_alignment_scope(alignment):
             if not runner_input.use_masked_gemm:
                 if weight_dtype == torch.bfloat16:
@@ -470,19 +470,24 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     )
         return DeepGemmRunnerOutput(hidden_states=hidden_states)
 
-    def _check_lora_hooks_supported(
-        self, weight_dtype: torch.dtype, running_state: dict
+    @staticmethod
+    def check_lora_supported(
+        config: MoeRunnerConfig, weight_dtype: torch.dtype
     ) -> None:
-        if self.config.is_gated or weight_dtype == torch.bfloat16:
+        """Called when the LoRA wrapper is built, so these setups fail at startup."""
+        if config.is_gated or weight_dtype == torch.bfloat16:
             raise NotImplementedError(
                 "DeepGEMM MoE LoRA supports non-gated ReLU2 experts with FP8 "
                 "weights only"
             )
-        if self.config.inplace:
+        if config.inplace:
             raise NotImplementedError(
                 "DeepGEMM MoE LoRA reads the BF16 input rows, which an inplace "
                 "MoE disposes during pre-permute"
             )
+
+    @staticmethod
+    def _check_lora_hooks_supported(running_state: dict) -> None:
         if "src2dst" not in running_state:
             raise NotImplementedError(
                 "DeepGEMM MoE LoRA requires the Standard dispatcher's route map"

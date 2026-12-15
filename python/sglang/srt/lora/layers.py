@@ -1254,6 +1254,14 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             self._quant_info = base_layer.quant_method.get_moe_quant_info(
                 base_layer, runner_backend
             )
+            if runner_backend.is_deep_gemm():
+                from sglang.srt.layers.moe.moe_runner.deep_gemm import (
+                    DeepGemmRunnerCore,
+                )
+
+                DeepGemmRunnerCore.check_lora_supported(
+                    base_layer.moe_runner_config, self._quant_info.w13_weight.dtype
+                )
 
     def set_lora_info(
         self,
