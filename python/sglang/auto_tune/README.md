@@ -209,7 +209,7 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --sglang-dir /sgl-workspace/sglang/python \
   --modes graph \
   --n-rounds 3 \
-  --n-iter 64 \
+  --n-iter 128 \
   --allow-lossy \
   --output-dir /workspace/tune_tp8_graph
 ```

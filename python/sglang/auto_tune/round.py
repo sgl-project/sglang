@@ -185,7 +185,8 @@ def write_results(
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    if not re.fullmatch(r"[\w.\-]+", backend):
+    # A class name, and ``@`` for a class that competes at two regimes (``backend_plan``).
+    if not re.fullmatch(r"[\w.\-@]+", backend):
         raise ValueError(
             f"backend {backend!r} is not a class name that can name a directory"
         )
