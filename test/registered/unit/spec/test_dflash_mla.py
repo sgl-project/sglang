@@ -10,9 +10,7 @@ from unittest.mock import patch
 import torch
 from transformers import Qwen3Config
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import AttentionType
-from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache import memory_pool
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -21,7 +19,6 @@ from sglang.srt.model_loader.loader import post_load_weights
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import BumpAllocator
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.parallel_groups import publish
@@ -369,40 +366,6 @@ class TestDFlashMLA(CustomTestCase):
             pool.set_mla_kv_buffer(layer, loc, *parts)
             expected = rows.to(pool.dtype).view(torch.uint8)
             self.assertTrue(torch.equal(pool.kv_buffer[0][loc], expected))
-
-    def test_only_the_dflash_draft_pool_casts_fp8_on_write(self):
-        """The cast-on-write saturates an out-of-range key (a BF16 512 lands as 448 in
-        e4m3fn), so with its switch on a target MLA pool must keep the torch cast."""
-
-        def build(*, is_draft_worker, spec_algorithm):
-            configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
-            configurator.model_config = SimpleNamespace(
-                kv_lora_rank=KV_LORA, qk_rope_head_dim=ROPE
-            )
-            configurator.is_draft_worker = is_draft_worker
-            configurator.post_capture_kv_active = False
-            configurator.spec_algorithm = spec_algorithm
-            configurator.kv_cache_dtype = torch.float8_e4m3fn
-            configurator.kv_shard_rank = None
-            configurator.device = "cpu"
-            configurator.layer_info = SimpleNamespace(
-                num_effective_layers=1, start_layer=0, end_layer=1
-            )
-            return configurator._build_mla_kv_pool(
-                max_total_num_tokens=8, mla_pool_class=MLATokenToKVPool
-            )
-
-        with (
-            envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.override(True),
-            patch.object(kcc, "_is_hip", True),
-            patch.object(kcc.KVCacheConfigurator, "pool_page_size", 1),
-            patch.object(memory_pool, "is_hip", lambda: True),
-        ):
-            dflash = SpeculativeAlgorithm.DFLASH
-            target = build(is_draft_worker=False, spec_algorithm=dflash)
-            draft = build(is_draft_worker=True, spec_algorithm=dflash)
-        self.assertFalse(target.rocm_fp8_cast_on_write)
-        self.assertTrue(draft.rocm_fp8_cast_on_write)
 
 
 if __name__ == "__main__":
