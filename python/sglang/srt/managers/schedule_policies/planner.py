@@ -502,6 +502,7 @@ class SchedulePlanner:
         page_size: int,
         *,
         processed_tokens: int,
+        mamba_chunk_grid: int = 1,
     ) -> Optional[int]:
         """Cap the active prefill chunk to reserve tokens for waiting requests
         that rank ahead of it under shortest-prefill-first or UniBoost."""
@@ -511,6 +512,12 @@ class SchedulePlanner:
         chunked_rank = self.ranker.prefill_rank(
             chunked_req, remaining, processed_tokens
         )
+        # When one checkpoint fits, admission keeps at least that much of
+        # the continuation (or its final tail). A waiter that cannot fit
+        # beside it would go unserved and leave its reservation idle.
+        minimum = page_size
+        if budget >= mamba_chunk_grid > page_size:
+            minimum = ceil_div(min(remaining, mamba_chunk_grid), page_size) * page_size
         reserved = 0
         for req in waiting_queue:
             work = prefill_work(self.tree_cache, req)
@@ -522,7 +529,7 @@ class SchedulePlanner:
             charge += PrefillAdder._replay_len(req, cached)
             if (
                 self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
-                or reserved + charge > budget - page_size
+                or reserved + charge > budget - minimum
             ):
                 break
             reserved += charge

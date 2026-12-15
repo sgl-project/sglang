@@ -345,6 +345,60 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(req.extend_len, want)
                 self.assertEqual(adder.rem_chunk_tokens, budget - want)
 
+    def test_reserve_only_whole_waiters_beside_a_checkpoint(self):
+        """A waiting request too large to coexist with one continuation
+        checkpoint must not waste the rest of that prefill pass."""
+        planner = SchedulePlanner(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        self.create_shortest_prefill_adder()
+        self.mock_token_allocator.available_size.return_value = 65536
+        for sizes, expected in (
+            ([16352], [16384]),
+            ([8192, 8160], [8192, 8192]),
+            ([16320], [64, 16320]),
+            ([8192, 8128], [64, 8192, 8128]),
+        ):
+            with self.subTest(sizes=sizes):
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    page_size=8,
+                    rem_input_tokens=32768,
+                    rem_chunk_tokens=16384,
+                )
+                adder.mamba_chunk_grid = 64
+                req = self.create_shared_req("continuation")
+                req.full_untruncated_fill_ids = list(range(32768))
+                req.prefix_len = 64
+                waiting = []
+                for i, size in enumerate(sizes):
+                    short = self.create_shared_req(str(i))
+                    short.origin_input_ids = list(range(size))
+                    short.full_untruncated_fill_ids = short.origin_input_ids
+                    short.num_matched_prefix_tokens = 0
+                    waiting.append(short)
+                adder.chunked_req_limit = planner.chunked_req_limit(
+                    req,
+                    waiting,
+                    adder.rem_chunk_tokens,
+                    adder.page_size,
+                    mamba_chunk_grid=adder.mamba_chunk_grid,
+                    processed_tokens=0,
+                )
+                self.assertIs(adder.add_chunked_req(req), req)
+                for short in waiting:
+                    if adder.rem_chunk_tokens == 0:
+                        break
+                    adder.add_one_req(
+                        short, has_chunked_req=True, truncation_align_size=None
+                    )
+                self.assertEqual([r.extend_len for r in adder.can_run_list], expected)
+                self.assertEqual(adder.rem_chunk_tokens, 0)
+
     def test_shortest_prefill_limit_leaves_room_for_waiting_requests(self):
         """The continuation's chunk limit leaves room for the shorter waiting
         requests, encoder replay rows of a hit included, so each is admitted

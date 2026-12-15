@@ -314,6 +314,27 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         planner.ranker.sort(queue, set(), processed_tokens=3000)
         self.assertEqual(queue, [old_long, new_short])
 
+    def test_chunk_reservation_uses_the_continuation_grid_when_it_fits(self):
+        for remaining, budget, waiter, want in (
+            (1000, 64, 8, None),
+            (1000, 72, 8, 64),
+            (1000, 48, 40, 8),
+            (1000, 127, 64, None),
+            (1000, 128, 64, 64),
+            (43, 80, 32, 48),
+            (43, 79, 32, None),
+        ):
+            with self.subTest(remaining=remaining, budget=budget, waiter=waiter):
+                cap = self.planner.chunked_req_limit(
+                    self.make_req("continuation", remaining),
+                    [self.make_req("waiting", waiter)],
+                    budget,
+                    8,
+                    processed_tokens=0,
+                    mamba_chunk_grid=64,
+                )
+                self.assertEqual(cap, want)
+
     def test_chunk_limit_reserves_whole_pages_only_for_requests_ranked_ahead(self):
         page = 256
         continuation = self.make_req("continuation", 16384)
