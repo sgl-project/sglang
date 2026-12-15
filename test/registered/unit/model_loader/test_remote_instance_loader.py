@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 import sglang.srt.connector.remote_instance as connector_mod
+import sglang.srt.model_executor.model_runner_components.remote_instance_weight_transporter as transporter_mod
 import sglang.srt.model_executor.model_runner_components.weight_exporter as exporter_mod
 import sglang.srt.model_loader.loader as loader_mod
 import sglang.srt.model_loader.remote_instance_weight_loader_utils as rfork_utils
@@ -191,6 +192,57 @@ class TestRemoteInstanceTransferEngineRegistration(CustomTestCase):
         registered = [c.args for c in engine.register_memory.call_args_list]
         self.assertEqual(registered, [(a, 96), (c, 8)])
         self.assertEqual(set(info), {"a", "b", "c"})
+
+
+def _publish_after_load(*, start_seed, registered_while_loading):
+    """Run the post-load publish step; returns (registered now, published)."""
+    with (
+        patch.object(transporter_mod, "get_parallel"),
+        patch.object(transporter_mod, "get_model") as get_model,
+        patch.object(
+            transporter_mod,
+            "remote_instance_transfer_engine_enabled",
+            return_value=True,
+        ),
+        patch.object(
+            transporter_mod, "register_memory_region", return_value={"w": (1, 1, 1)}
+        ) as register,
+    ):
+        get_model.return_value.remote_instance_weight_loader_backend = "transfer_engine"
+        get_model.return_value.remote_instance_weight_loader_start_seed_via_transfer_engine = start_seed
+        transporter = transporter_mod.RemoteInstanceWeightTransporter(
+            get_model=lambda: MagicMock(), gpu_id=0, engine=MagicMock()
+        )
+        if registered_while_loading:
+            transporter.weight_info = {"w": (1, 1, 1)}
+        with patch.object(
+            transporter_mod.RemoteInstanceWeightTransporter,
+            "_register_to_engine_info_bootstrap",
+        ) as publish:
+            transporter.maybe_register_and_publish_weight_info()
+    return register.called, publish.called
+
+
+class TestRemoteInstanceTransferEnginePublish(CustomTestCase):
+    def test_client_started_as_seed_publishes_its_weights(self):
+        """A transfer_engine client started as a seed never published the weights
+        it registered while loading, so a client of that client found no info."""
+        self.assertEqual(
+            _publish_after_load(start_seed=True, registered_while_loading=True),
+            (False, True),
+        )
+
+    def test_only_seeds_publish(self):
+        """A plain client has no bootstrap server of its own; publishing would
+        overwrite the entry of the seed it forked from on the same node."""
+        self.assertEqual(
+            _publish_after_load(start_seed=False, registered_while_loading=True),
+            (False, False),
+        )
+        self.assertEqual(
+            _publish_after_load(start_seed=True, registered_while_loading=False),
+            (True, True),
+        )
 
 
 def _seed_exporter(*, tp_size):

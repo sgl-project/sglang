@@ -64,11 +64,13 @@ class RemoteInstanceWeightTransporter:
             and get_model().remote_instance_weight_loader_backend
             != RemoteInstanceWeightLoaderBackend.MODELEXPRESS
             and self.engine is not None
-            and self.weight_info is None
         ):
-            # Register memory and upstream the transfer engine info to the bootstrap server
-            self.weight_info = register_memory_region(self.model, self.engine)
-            self._register_to_engine_info_bootstrap()
+            if self.weight_info is None:
+                self.weight_info = register_memory_region(self.model, self.engine)
+            # Only a seed runs a bootstrap server; a plain client publishing here
+            # would overwrite the entry of a seed on the same node and port.
+            if get_model().remote_instance_weight_loader_start_seed_via_transfer_engine:
+                self._register_to_engine_info_bootstrap()
 
     def _register_to_engine_info_bootstrap(self: RemoteInstanceWeightTransporter):
         """Register transfer engine info with the EngineInfoBootstrapServer via HTTP PUT.

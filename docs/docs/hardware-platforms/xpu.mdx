@@ -502,7 +502,8 @@ For `transfer_engine`, set `MC_USE_TENT=1` on both servers and pass
 `--remote-instance-weight-loader-start-seed-via-transfer-engine` to both. Pass
 `--remote-instance-weight-loader-backend transfer_engine` to the client, and give it
 its own `--engine-info-bootstrap-port`. Seed and client must use the same model and
-TP size.
+TP size. Because the client also gets the seed flag, it can serve further clients once
+it has loaded: point the next client at its service port.
 
 With `--enable-memory-saver`:
 
