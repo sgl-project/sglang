@@ -52,7 +52,7 @@ docker run --gpus all \
 
 **AMD GPUs (ROCm)**
 
-AMD uses the daily-updated `lmsysorg/sglang-rocm` images. You can find the latest images on [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang-rocm/tags). We recommend the ROCm 7.2 version.
+AMD uses the daily-updated `lmsysorg/sglang-rocm-nightly` images. You can find the latest images on [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang-rocm-nightly/tags); the dated tags below predate the repository split and stay in `lmsysorg/sglang-rocm`. We recommend the ROCm 7.2 version.
 
 For example:
 - **MI355X** → `lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261028`

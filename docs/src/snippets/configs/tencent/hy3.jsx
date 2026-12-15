@@ -109,11 +109,11 @@ sgl-eval run aime26 \\
   dockerImages: {
     // The dev image bundles the HYV3 model code + the suffix-aware `hunyuan`
     // parser. Switch to `:latest` once a tagged release picks it up.
-    h200:  "lmsysorg/sglang:dev",
-    b200:  "lmsysorg/sglang:dev",
-    b300:  "lmsysorg/sglang:dev",
-    gb200: "lmsysorg/sglang:dev",
-    gb300: "lmsysorg/sglang:dev",
+    h200:  "lmsysorg/sglang-nightly:dev",
+    b200:  "lmsysorg/sglang-nightly:dev",
+    b300:  "lmsysorg/sglang-nightly:dev",
+    gb200: "lmsysorg/sglang-nightly:dev",
+    gb300: "lmsysorg/sglang-nightly:dev",
     a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051",
   },
 
