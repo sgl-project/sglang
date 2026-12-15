@@ -240,7 +240,7 @@ class DisaggCluster:
         self._logs["server"] = log
         # Match the literal hostname advertised by the workers.
         mode_args = (
-            ["--stage-deployment", str(self.deployment_path)]
+            ["--stage-deployment", str(self.deployment_path), "--strict-ports"]
             if self.stage_groups
             else ["--disagg-role", "server"]
         )

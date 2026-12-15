@@ -274,6 +274,7 @@ class TestSchedulerEndpoints(unittest.TestCase):
         for name, value in (
             ("disagg_role", RoleType.SERVER),
             ("disagg_mode", True),
+            ("stage_deployment", "deployment.json"),
             ("nnodes", 2),
         ):
             with self.subTest(name=name), patch.object(args, name, value):

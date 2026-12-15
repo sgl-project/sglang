@@ -1643,6 +1643,7 @@ class ServerArgs(DisaggServerArgsMixin):
             not self.is_arg_explicitly_set("scheduler_port")
             and self.disagg_role == RoleType.MONOLITHIC
             and not self.disagg_mode
+            and self.stage_deployment is None
             and self.nnodes == 1
         )
 
