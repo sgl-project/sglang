@@ -283,7 +283,8 @@ pub struct RoutingArgs {
     #[arg(long)]
     pub dp_aware: bool,
 
-    /// How --dp-aware picks a rank that no routing key or cached prefix decides.
+    /// How --dp-aware picks a rank. least_prefill balances new sessions by
+    /// pending prompt tokens and keeps rank affinity local to this router.
     /// Defaults to least_in_flight; least_tokens needs the engine's
     /// --load-publish-endpoint feed. In PD mode this is the prefill rank; the
     /// decode rank follows --decode-dp-rank-policy.
@@ -291,7 +292,8 @@ pub struct RoutingArgs {
     pub dp_rank_policy: Option<DpRankPolicy>,
 
     /// How --dp-aware picks the PD decode rank, which no routing key or cached
-    /// prefix ever decides. Defaults to --dp-rank-policy.
+    /// prefix ever decides. Defaults to --dp-rank-policy, except least_prefill
+    /// uses least_in_flight for decode.
     #[arg(long, value_enum, requires = "dp_aware")]
     pub decode_dp_rank_policy: Option<DpRankPolicy>,
 
@@ -562,6 +564,9 @@ pub struct AffinityArgs {
 impl Cli {
     /// Resolve CLI options and validate the resulting configuration.
     pub fn into_config(mut self) -> Result<Config> {
+        if self.routing.decode_dp_rank_policy == Some(DpRankPolicy::LeastPrefill) {
+            bail!("least_prefill is only valid for --dp-rank-policy");
+        }
         let reorg = self.routing.chat_routing == ChatRoutingKind::Reorg;
         if reorg {
             ensure!(
@@ -3327,6 +3332,18 @@ mod tests {
             DpRankPolicy::LeastTokens
         );
         assert!(cfg_of("--policy power_of_two --dp-rank-policy least_tokens").is_err());
+    }
+
+    #[test]
+    fn least_prefill_is_prompt_only() {
+        let args = "--policy session_aware --dp-aware --dp-rank-policy least_prefill";
+        let model = cfg_of(args).unwrap().model;
+        assert_eq!(model.dp_rank_policy, DpRankPolicy::LeastPrefill);
+        assert_eq!(model.decode_dp_rank_policy(), DpRankPolicy::LeastInFlight);
+        assert!(
+            cfg_of("--policy power_of_two --dp-aware --decode-dp-rank-policy least_prefill")
+                .is_err()
+        );
     }
 
     #[test]

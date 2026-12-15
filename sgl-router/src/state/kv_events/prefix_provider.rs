@@ -209,6 +209,10 @@ impl RadixTreePrefixProvider {
         }
     }
 
+    pub(crate) fn tokens_per_block(&self) -> Option<usize> {
+        usize::try_from(self.block_size_oracle.get()?).ok()
+    }
+
     /// The ranks of `worker_url` holding the prompt (see [`RankDepths`]).
     pub fn rank_depths(
         &self,

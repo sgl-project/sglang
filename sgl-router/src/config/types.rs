@@ -183,6 +183,9 @@ pub enum DpRankPolicy {
     /// `least_in_flight`.
     #[value(name = "least_tokens")]
     LeastTokens,
+    /// Balance prompt work on first contact, then pin the session locally.
+    #[value(name = "least_prefill")]
+    LeastPrefill,
 }
 
 /// Role served by a static bucket.
@@ -449,9 +452,13 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    /// The PD decode rank policy: `--decode-dp-rank-policy`, else `--dp-rank-policy`.
+    /// Decode inherits the prompt policy, with least_in_flight for prompt-only least_prefill.
     pub fn decode_dp_rank_policy(&self) -> DpRankPolicy {
-        self.decode_dp_rank_policy.unwrap_or(self.dp_rank_policy)
+        self.decode_dp_rank_policy
+            .unwrap_or(match self.dp_rank_policy {
+                DpRankPolicy::LeastPrefill => DpRankPolicy::LeastInFlight,
+                other => other,
+            })
     }
 }
 

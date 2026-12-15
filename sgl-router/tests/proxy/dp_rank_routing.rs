@@ -141,6 +141,135 @@ async fn send(app: &axum::Router, worker: &MockWorker, headers: &[(&str, &str)])
     worker.captured.lock().unwrap().headers.get(RANK).cloned()
 }
 
+async fn submit_pending(
+    app: &axum::Router,
+    worker: &MockWorker,
+    long: bool,
+    sticky: bool,
+) -> String {
+    worker.captured.lock().unwrap().headers.clear();
+    let app = app.clone();
+    let mut prompt = body();
+    if long {
+        prompt["messages"][0]["content"] = json!("hi ".repeat(2000));
+    }
+    tokio::spawn(async move {
+        let mut req =
+            Request::post("/v1/chat/completions").header("content-type", "application/json");
+        if sticky {
+            req = req.header(KEY, "session-42");
+        }
+        let _ = app
+            .oneshot(req.body(Body::from(prompt.to_string())).unwrap())
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(rank) = worker.captured.lock().unwrap().headers.get(RANK).cloned() {
+                return rank;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn least_prefill_streaming_prompt() {
+    use futures::StreamExt;
+    let chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    let w = MockWorker::start_slow_stream(vec![chunk; 30], Duration::from_millis(100)).await;
+    let mut cfg = config();
+    cfg.model.dp_aware = true;
+    cfg.model.policy = PolicyKind::PowerOfTwo;
+    cfg.model.cache_aware = None;
+    cfg.model.dp_rank_policy = DpRankPolicy::LeastPrefill;
+    let app = router(cfg, &[(&w, WorkerMode::Plain, 2)], Default::default());
+    let mut prompt = body();
+    prompt["stream"] = json!(true);
+    prompt["messages"][0]["content"] = json!("hi ".repeat(2000));
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(prompt.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert!(response.status().is_success());
+    let mut stream = response.into_body().into_data_stream();
+    let token = stream.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&token).contains("hi"));
+    let long = w.captured.lock().unwrap().headers[RANK].clone();
+    let short = submit_pending(&app, &w, false, false).await;
+    assert_ne!(short, long);
+    let next = submit_pending(&app, &w, false, false).await;
+    assert_eq!(
+        next, long,
+        "already decoding={long}, short={short}, next={next}"
+    );
+    drop(stream);
+}
+
+#[tokio::test]
+async fn least_prefill_sticky_prompt_cost() {
+    let w = MockWorker::start_hanging(Duration::from_secs(20)).await;
+    let mut cfg = sticky_config();
+    cfg.model.dp_rank_policy = DpRankPolicy::LeastPrefill;
+    let app = router(cfg, &[(&w, WorkerMode::Plain, 2)], Default::default());
+    let long = submit_pending(&app, &w, true, true).await;
+    let short = submit_pending(&app, &w, false, false).await;
+    assert_ne!(long, short);
+    let next = submit_pending(&app, &w, false, false).await;
+    assert_eq!(
+        next, short,
+        "sticky long={long}, short={short}, next={next}"
+    );
+}
+
+#[tokio::test]
+async fn least_prefill_pd_bootstrap() {
+    use sgl_router::state::load_monitor::engine_reported_load::NativeCacheRankLoad;
+    let prefill = MockWorker::start_hanging(Duration::from_secs(20)).await;
+    let decode = MockWorker::start_hanging(Duration::from_secs(20)).await;
+    let mut cfg = config();
+    cfg.model.dp_aware = true;
+    cfg.model.policy = PolicyKind::PowerOfTwo;
+    cfg.model.cache_aware = None;
+    cfg.model.dp_rank_policy = DpRankPolicy::LeastPrefill;
+    let load = EngineReportedLoadTable::new();
+    let workers = [
+        (&prefill, WorkerMode::Prefill, 2),
+        (&decode, WorkerMode::Decode, 1),
+    ];
+    let app = router_with_load(cfg, &workers, Default::default(), Arc::clone(&load));
+    let first = submit_pending(&app, &prefill, true, false).await;
+    assert_eq!(first, "0");
+    let publish = |rank, queued, total| {
+        let stat = LoadStat {
+            telemetry: None,
+            num_running_reqs: 0,
+            num_waiting_reqs: if rank == 0 && queued > 0 { 2 } else { 1 },
+            num_tokens: 0,
+            max_total_num_tokens: 65536,
+            native_cache: Some(NativeCacheRankLoad {
+                num_waiting_uncached_tokens: queued,
+                num_total_tokens: total,
+                max_running_requests: 32,
+                total_prefill_uncached_tokens: 0,
+                total_prefill_busy_us: 0,
+            }),
+        };
+        load.set(&prefill.url, rank, stat, Instant::now());
+    };
+    publish(1, 50, 50);
+    // The old publisher omits the long bootstrap request, with or without
+    // an ordinary waiting request on the same rank.
+    for queued in [0, 10] {
+        publish(0, queued, 2000 + queued);
+        let next = submit_pending(&app, &prefill, false, false).await;
+        assert_eq!(next, "1", "bootstrap={first}, next={next}");
+    }
+}
+
 #[tokio::test]
 async fn sticky_key_pins_a_rank_and_overrides_the_client() {
     let worker = MockWorker::start(vec![]).await;

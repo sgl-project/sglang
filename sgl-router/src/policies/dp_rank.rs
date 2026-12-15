@@ -3,16 +3,238 @@
 
 //! DP-rank selection inside an already selected worker (`--dp-aware`).
 //!
-//! First match wins: a sticky/session key hashes to a fixed rank, so router
+//! Under `least_prefill`, sticky keys still hash to a rank, but a session's
+//! first prompt picks by pending work and subsequent prompts reuse that rank.
+//! Otherwise, a sticky/session key hashes to a fixed rank, so router
 //! replicas agree without shared state; else the rank with the deepest cached
 //! prefix; else [`DpRankPolicy`] picks: the fewest router in-flight requests,
 //! the fewest KV tokens the rank is expected to hold by the engine's load
 //! feed, or the worker's ranks in turn.
 
 use crate::config::DpRankPolicy;
+use crate::discovery::WorkerMode;
 use crate::state::load_monitor::engine_reported_load::RankLoad;
-use crate::workers::Worker;
+use crate::workers::{DpRankGuard, Worker};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+type Session = [u8; 32];
+
+#[derive(Default)]
+pub(crate) struct PrefillBalance {
+    state: Arc<parking_lot::Mutex<PrefillState>>,
+}
+
+#[derive(Default)]
+struct PrefillState {
+    ranks: Vec<RankWork>,
+    sessions: HashMap<Session, Binding>,
+    idle: BTreeSet<(Instant, Session)>,
+}
+
+/// Keep the total for feed outages. Each dispatch leaves `recent` only once,
+/// either when a snapshot covers it or when its prompt finishes.
+#[derive(Default)]
+struct RankWork {
+    total: u64,
+    unreported: u64,
+    recent: BTreeMap<Instant, u64>,
+    snapshot: Option<RankLoad>,
+}
+
+impl RankWork {
+    fn observe(&mut self, load: RankLoad) {
+        // Concurrent selectors may arrive with an older reading.
+        if self.snapshot.is_some_and(|last| last.at >= load.at) {
+            return;
+        }
+        self.snapshot = Some(load);
+        while self
+            .recent
+            .first_key_value()
+            .is_some_and(|(&t, _)| t < load.at)
+        {
+            self.unreported -= self.recent.pop_first().unwrap().1;
+        }
+    }
+
+    fn pending(&self, complete: bool, pd: bool) -> u64 {
+        let Some(load) = self.snapshot.filter(|_| complete) else {
+            return self.total;
+        };
+        let waiting = load.waiting_uncached.unwrap();
+        let pending = waiting.saturating_add(self.unreported);
+        // A legacy queue can omit bootstrap prompts. Even a current publisher
+        // may send an idle reading while a dispatch is still in transit.
+        if pd && (!load.includes_bootstrap || waiting == 0) {
+            pending.max(self.total)
+        } else {
+            pending
+        }
+    }
+}
+
+struct Binding {
+    rank: u32,
+    active: usize,
+    last: Instant,
+}
+
+pub(crate) struct Reservation {
+    state: Arc<parking_lot::Mutex<PrefillState>>,
+    session: Option<Session>,
+    pub(crate) prompt: Option<PromptGuard>,
+}
+
+pub(crate) struct PromptGuard {
+    state: Arc<parking_lot::Mutex<PrefillState>>,
+    rank: usize,
+    at: Instant,
+    tokens: u64,
+}
+
+impl Drop for PromptGuard {
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        let work = &mut state.ranks[self.rank];
+        work.total -= self.tokens;
+        // Multiple dispatches can share a clock tick.
+        if let Some(tokens) = work.recent.get_mut(&self.at) {
+            *tokens -= self.tokens;
+            if *tokens == 0 {
+                work.recent.remove(&self.at);
+            }
+            work.unreported -= self.tokens;
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(key) = self.session {
+            let mut state = self.state.lock();
+            let binding = state.sessions.get_mut(&key).unwrap();
+            binding.active -= 1;
+            if binding.active == 0 {
+                let now = Instant::now();
+                binding.last = now;
+                state.idle.insert((now, key));
+            }
+        }
+    }
+}
+
+pub(crate) enum PrefillKey<'a> {
+    Sticky(&'a str),
+    Session(&'a str),
+}
+
+impl PrefillBalance {
+    /// A snapshot replaces local reservations up to its receipt time. Without
+    /// a complete native feed, compare local work on every rank consistently.
+    pub(crate) fn reserve(
+        &self,
+        worker: &Worker,
+        key: Option<PrefillKey<'_>>,
+        idle_timeout: Duration,
+        loads: &[RankLoad],
+        uncached: &[u64],
+        preferred: Option<u32>,
+    ) -> (u32, DpRankGuard) {
+        let ranks = worker.dp_ranks();
+        let (pinned, key) = match key {
+            Some(PrefillKey::Sticky(s)) => (Some(hashed_rank(s, ranks)), None),
+            Some(PrefillKey::Session(s)) => {
+                (None, Some(Session::from(Sha256::digest(s.as_bytes()))))
+            }
+            None => (None, None),
+        };
+        let mut state = self.state.lock();
+        state.ranks.resize_with(ranks as usize, RankWork::default);
+        let now = Instant::now();
+        // Bound cleanup after a quiet period. Always expire the requested key.
+        for _ in 0..8 {
+            let Some(&(last, id)) = state.idle.first() else {
+                break;
+            };
+            if now.duration_since(last) < idle_timeout {
+                break;
+            }
+            state.idle.pop_first();
+            state.sessions.remove(&id);
+        }
+        let bound = key
+            .and_then(|id| state.sessions.get(&id))
+            .filter(|b| b.active > 0 || now.duration_since(b.last) < idle_timeout)
+            .map(|b| b.rank);
+        let rank = pinned.or(bound).unwrap_or_else(|| {
+            // fresh_rank_loads returns readings in rank order.
+            let complete = loads.len() == ranks as usize
+                && loads
+                    .iter()
+                    .enumerate()
+                    .all(|(i, load)| load.rank as usize == i && load.waiting_uncached.is_some());
+            if complete {
+                for (work, load) in state.ranks.iter_mut().zip(loads) {
+                    work.observe(*load);
+                }
+            }
+            let start = key.map_or_else(
+                || worker.next_dp_rank_turn() % ranks as usize,
+                |id| (u64::from_be_bytes(id[..8].try_into().unwrap()) % u64::from(ranks)) as usize,
+            );
+            let pd = worker.mode() == WorkerMode::Prefill;
+            (0..ranks)
+                .min_by_key(|&r| {
+                    let i = r as usize;
+                    let pending = state.ranks[i].pending(complete, pd);
+                    (
+                        pending.saturating_add(uncached[i]),
+                        worker.dp_rank_inflight(r),
+                        preferred != Some(r),
+                        (i + ranks as usize - start) % ranks as usize,
+                    )
+                })
+                .unwrap()
+        });
+        if let Some(id) = key {
+            let binding = state.sessions.entry(id).or_insert(Binding {
+                rank,
+                active: 0,
+                last: now,
+            });
+            binding.rank = rank;
+            binding.active += 1;
+            let last = binding.last;
+            state.idle.remove(&(last, id));
+        }
+        let tokens = uncached[rank as usize];
+        let work = &mut state.ranks[rank as usize];
+        work.total += tokens;
+        work.unreported += tokens;
+        *work.recent.entry(now).or_default() += tokens;
+        let mut guard = worker.dp_rank_guard(rank);
+        guard.prefill = Some(Box::new(Reservation {
+            state: self.state.clone(),
+            session: key,
+            prompt: Some(PromptGuard {
+                state: self.state.clone(),
+                rank: rank as usize,
+                at: now,
+                tokens,
+            }),
+        }));
+        (rank, guard)
+    }
+}
+
+fn hashed_rank(key: &str, ranks: u32) -> u32 {
+    let digest = Sha256::digest(key.as_bytes());
+    let hash = u64::from_be_bytes(digest[..8].try_into().unwrap());
+    (hash % u64::from(ranks)) as u32
+}
 
 /// `rank_tokens` for [`select_dp_rank`]: the KV each rank is expected to
 /// hold, its committed tokens plus every request it holds, and every stamped
@@ -82,9 +304,7 @@ pub fn select_dp_rank(
         return None;
     }
     if let Some(key) = affinity_key {
-        let digest = Sha256::digest(key.as_bytes());
-        let hash = u64::from_be_bytes(digest[..8].try_into().unwrap());
-        return Some((hash % u64::from(ranks)) as u32);
+        return Some(hashed_rank(key, ranks));
     }
     let cached: Vec<_> = prefix_depths
         .iter()
@@ -160,6 +380,86 @@ mod tests {
 
     const LEAST: DpRankPolicy = DpRankPolicy::LeastInFlight;
     const TOKENS: DpRankPolicy = DpRankPolicy::LeastTokens;
+
+    #[test]
+    fn prefill_balances_tokens_keeps_sessions_and_releases_work() {
+        let w = worker(2);
+        let pick = |key: Option<&str>, tokens| {
+            w.prefill_balance.reserve(
+                &w,
+                key.map(PrefillKey::Session),
+                Duration::from_secs(60),
+                &[],
+                &[tokens; 2],
+                None,
+            )
+        };
+        let (long, a) = pick(Some("a"), 32000);
+        let (short, b) = pick(Some("b"), 1000);
+        assert_ne!(long, short);
+        assert_eq!(pick(None, 500).0, short);
+        assert_eq!(pick(Some("a"), 500).0, long);
+        drop(a);
+        assert_eq!(pick(None, 500).0, long);
+        drop(b);
+        assert_eq!(pick(Some("b"), 500).0, short);
+        assert!(w
+            .prefill_balance
+            .state
+            .lock()
+            .ranks
+            .iter()
+            .all(|r| r.total == 0 && r.unreported == 0 && r.recent.is_empty()));
+        assert_eq!(w.dp_rank_inflight(long), 0);
+    }
+
+    #[test]
+    fn prefill_reconciles_queue_snapshots_and_prefix_cost() {
+        let w = worker(2);
+        let pick = |loads: &[RankLoad], cost: &[u64]| {
+            w.prefill_balance
+                .reserve(&w, None, Duration::ZERO, loads, cost, None)
+        };
+        let reading = |rank, waiting_uncached| RankLoad {
+            rank,
+            waiting_uncached,
+            includes_bootstrap: true,
+            num_tokens: 0,
+            num_reqs: 0,
+            at: Instant::now(),
+        };
+        let (rank, _long) = pick(&[], &[9000, 10000]);
+        assert_eq!(rank, 0);
+        let loads = [reading(0, Some(0)), reading(1, Some(500))];
+        assert_eq!(pick(&loads, &[100, 100]).0, 0);
+        assert_eq!(pick(&loads, &[1000, 100]).0, 1);
+        let (_, _new) = pick(&loads, &[2000, 2000]);
+        assert_eq!(pick(&loads, &[100, 100]).0, 1);
+        let partial = [reading(0, None), reading(1, Some(50000))];
+        assert_eq!(pick(&partial, &[100, 100]).0, 1);
+    }
+
+    #[test]
+    fn prefill_keeps_active_binding_until_idle() {
+        let w = worker(2);
+        let pick = |cost: &[u64]| {
+            w.prefill_balance.reserve(
+                &w,
+                Some(PrefillKey::Session("s")),
+                Duration::ZERO,
+                &[],
+                cost,
+                None,
+            )
+        };
+        let (_, a) = pick(&[10, 100]);
+        let (r, b) = pick(&[100, 10]);
+        assert_eq!(r, 0);
+        drop(a);
+        assert_eq!(pick(&[100, 10]).0, 0);
+        drop(b);
+        assert_eq!(pick(&[100, 10]).0, 1);
+    }
 
     #[test]
     fn affinity_then_prefix_then_load() {
@@ -246,6 +546,8 @@ mod tests {
     fn expected_tokens_charge_every_request_at_the_median_request() {
         let w = worker(2);
         let reading = |rank, num_tokens, num_reqs, at| RankLoad {
+            waiting_uncached: None,
+            includes_bootstrap: false,
             rank,
             num_tokens,
             num_reqs,
