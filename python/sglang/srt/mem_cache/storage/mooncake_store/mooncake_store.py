@@ -3,6 +3,7 @@ import ctypes
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -446,6 +447,9 @@ class MooncakeBaseStore:
         self.store = None
         self.config = None
         self.hbm_segment = None
+        self._reg_lock = threading.RLock()
+        self._registered_buffer_ptrs: set[int] = set()
+        self._buffer_sizes: dict[int, int] = {}
 
     def _import_mooncake_store(self):
         try:
@@ -490,19 +494,55 @@ class MooncakeBaseStore:
         )
 
     def register_buffer(self, tensor: torch.Tensor):
-        if self.store is None:
-            raise RuntimeError("Mooncake store is not initialized.")
-        ptr = tensor.data_ptr()
         size = tensor.numel() * tensor.element_size()
         if size == 0:
             # conv-only models have a 0-element ssm state; nothing to register
             return
-        ret_code = self.store.register_buffer(ptr, size)
-        if ret_code != 0:
-            logger.error(f"Failed to register buffer, error code: {ret_code}")
-            raise RuntimeError(
-                f"Failed to register buffer to Mooncake Store, error code: {ret_code}"
-            )
+        self.register_memory(tensor.data_ptr(), size)
+
+    def unregister_buffer(self, tensor: torch.Tensor) -> None:
+        size = tensor.numel() * tensor.element_size()
+        if size == 0:
+            return
+        self.unregister_memory(tensor.data_ptr())
+
+    def register_memory(self, ptr: int, size: int) -> None:
+        with self._reg_lock:
+            if self.store is None:
+                raise RuntimeError("Mooncake store is not initialized.")
+            if ptr in self._buffer_sizes and self._buffer_sizes[ptr] != size:
+                raise ValueError(
+                    f"Mooncake buffer {ptr:#x} is already tracked with a different size"
+                )
+            if ptr in self._registered_buffer_ptrs:
+                return
+            ret_code = self.store.register_buffer(ptr, size)
+            if ret_code != 0:
+                logger.error(f"Failed to register buffer, error code: {ret_code}")
+                raise RuntimeError(
+                    f"Failed to register buffer to Mooncake Store, error code: {ret_code}"
+                )
+            self._buffer_sizes[ptr] = size
+            self._registered_buffer_ptrs.add(ptr)
+
+    def unregister_memory(self, ptr: int) -> None:
+        with self._reg_lock:
+            if ptr in self._registered_buffer_ptrs:
+                if self.store is not None and hasattr(self.store, "unregister_buffer"):
+                    ret_code = self.store.unregister_buffer(ptr)
+                    if ret_code not in (0, None):
+                        logger.warning(
+                            f"Mooncake unregister_buffer({ptr:#x}) returned {ret_code}"
+                        )
+                self._registered_buffer_ptrs.remove(ptr)
+            self._buffer_sizes.pop(ptr, None)
+
+    def _unregister_buffers(self, keep_ptrs: Optional[set[int]] = None) -> None:
+        with self._reg_lock:
+            for ptr in tuple(self._registered_buffer_ptrs):
+                if keep_ptrs is not None and ptr in keep_ptrs:
+                    continue
+                self.unregister_memory(ptr)
 
     @cached_property
     def _has_request_context_support(self) -> bool:

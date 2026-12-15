@@ -137,6 +137,10 @@ from sglang.srt.entrypoints.openai.serving_tokenize import (
 from sglang.srt.entrypoints.openai.serving_transcription import (
     OpenAIServingTranscription,
 )
+from sglang.srt.entrypoints.openai.sse_utils import (
+    maybe_raise_prestream_503,
+    prepull_sse_stream,
+)
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.entrypoints.server_utils import (
     add_prometheus_middleware,
@@ -1019,10 +1023,22 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             # when it normalizes obj, before the first output; one that
             # normalizes a copy leaves it unset, which reads as a batch.
             done_sent = False
+            stream_started = False
             try:
                 async for out in _global_state.tokenizer_manager.generate_request(
                     obj, request
                 ):
+                    maybe_raise_prestream_503(
+                        out,
+                        stream_started=stream_started,
+                        tokenizer_manager=_global_state.tokenizer_manager,
+                        rid=obj.rid,
+                        abort_siblings=(
+                            not getattr(obj, "is_single", True)
+                            or (getattr(obj, "parallel_sample_num", 1) or 1) > 1
+                        ),
+                    )
+                    stream_started = True
                     event = b"data: " + dumps_json(out) + b"\n\n"
                     if (
                         getattr(obj, "is_single", False)
@@ -1054,7 +1070,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                 yield b"data: [DONE]\n\n"
 
         return StreamingResponse(
-            stream_results(),
+            await prepull_sse_stream(stream_results()),
             media_type="text/event-stream",
             background=_global_state.tokenizer_manager.create_abort_task(obj),
         )

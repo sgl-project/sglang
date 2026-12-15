@@ -29,7 +29,10 @@ from sglang.srt.managers.io_struct import (
     CheckpointReqType,
     FlushCacheReqInput,
 )
-from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
+from sglang.srt.managers.mm_utils import (
+    strip_epd_stage0_metadata_for_next_pp_stage,
+    strip_mm_features_for_pp_relay,
+)
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -295,6 +298,16 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    if (
+                        self.pp_group.is_first_rank
+                        and not get_parallel().attn_dp_enabled
+                        and getattr(self.request_receiver, "recv_skipper", None) is None
+                        and getattr(
+                            self.request_receiver, "scripted_scheduler_hook", None
+                        )
+                        is None
+                    ):
+                        self._prefetch_pp0_requests()
                 if not exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -591,6 +604,16 @@ class SchedulerPPMixin:
                         self._pp_pd_early_send_last_chunks(
                             cur_batch, result, self.launch_event
                         )
+                    if (
+                        self.pp_group.is_first_rank
+                        and not get_parallel().attn_dp_enabled
+                        and getattr(self.request_receiver, "recv_skipper", None) is None
+                        and getattr(
+                            self.request_receiver, "scripted_scheduler_hook", None
+                        )
+                        is None
+                    ):
+                        self._prefetch_pp0_requests()
                 if early_send:
                     self._pp_pd_flush_early_sends()
                 if get_parallel().pp_async_batch_depth == 0:
@@ -980,6 +1003,7 @@ class SchedulerPPMixin:
         self.send_output_work = []
         self.send_proxy_requires_forward_fence = False
         self.launch_event = None
+        self._pp_prefetched_reqs = None
         self.pp_proxy_recv_event = None
         self.pp_send_done_event = None
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
@@ -1197,6 +1221,8 @@ class SchedulerPPMixin:
     ):
         p2p_work = []
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
+            if self.pp_group.is_first_rank and isinstance(data, list) and data:
+                data = strip_epd_stage0_metadata_for_next_pp_stage(data)
             dp_offset = (
                 get_parallel().attn_dp_rank
                 * get_parallel().attn_cp_size

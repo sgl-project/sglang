@@ -55,6 +55,9 @@ class EmbeddingStore(abc.ABC):
     def register_buffer(self, tensor: torch.Tensor) -> None:
         pass
 
+    def unregister_buffer(self, tensor: torch.Tensor) -> None:
+        pass
+
     def get_key(self, mm_hash: str) -> str:
         return f"emb_{mm_hash}"
 

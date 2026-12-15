@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from typing import List, Optional, Union
+from http import HTTPStatus
+from typing import Any, AsyncIterator, List, Optional, TypeVar, Union
 
 import msgspec
+from fastapi import HTTPException
+
+_TChunk = TypeVar("_TChunk")
 
 _SSE_DATA_B = b"data: "
 _SSE_NL_B = b"\n\n"
@@ -113,3 +117,64 @@ def build_sse_content(
         usage=usage,
     )
     return (_SSE_DATA_B + _stream_encoder.encode(chunk) + _SSE_NL_B).decode()
+
+
+def maybe_raise_prestream_503(
+    out_or_items: Any,
+    *,
+    stream_started: bool,
+    tokenizer_manager: Any,
+    rid: Any,
+    abort_siblings: bool = False,
+) -> None:
+    """Raise genuine HTTP 503 before the first SSE chunk if scheduler aborted with 503."""
+    if stream_started:
+        return
+    items = out_or_items if isinstance(out_or_items, list) else [out_or_items]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        meta_info = item.get("meta_info") or {}
+        finish_reason = meta_info.get("finish_reason")
+        if (
+            isinstance(finish_reason, dict)
+            and finish_reason.get("type") == "abort"
+            and finish_reason.get("status_code") == HTTPStatus.SERVICE_UNAVAILABLE
+            and meta_info.get("completion_tokens", 0) == 0
+        ):
+            if abort_siblings or isinstance(rid, list):
+                rids = rid if isinstance(rid, list) else [rid]
+                for r in rids:
+                    if r:
+                        tokenizer_manager.abort_request(r)
+            raise HTTPException(
+                status_code=int(HTTPStatus.SERVICE_UNAVAILABLE),
+                detail=finish_reason.get("message", "Generation aborted."),
+            )
+
+
+async def prepull_sse_stream(
+    stream_gen: AsyncIterator[_TChunk],
+) -> AsyncIterator[_TChunk]:
+    """Pull the first chunk before returning StreamingResponse so pre-stream errors raise HTTP status."""
+    try:
+        first_chunk = await stream_gen.__anext__()
+    except StopAsyncIteration:
+
+        async def _empty_stream() -> AsyncIterator[_TChunk]:
+            if False:
+                yield first_chunk  # pragma: no cover
+
+        return _empty_stream()
+
+    async def _prepend_first_chunk() -> AsyncIterator[_TChunk]:
+        try:
+            yield first_chunk
+            async for chunk in stream_gen:
+                yield chunk
+        finally:
+            aclose = getattr(stream_gen, "aclose", None)
+            if aclose is not None:
+                await aclose()
+
+    return _prepend_first_chunk()

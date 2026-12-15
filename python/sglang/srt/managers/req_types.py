@@ -755,6 +755,9 @@ class MultimodalInputs:
 
     def release_features(self):
         """Release feature tensors to free GPU memory."""
+        from sglang.srt.disaggregation.encoder.receiver import release_epd_slots
+
+        release_epd_slots(self)
         for item in self.mm_items:
             try:
                 # Release both deferred features that were never used and

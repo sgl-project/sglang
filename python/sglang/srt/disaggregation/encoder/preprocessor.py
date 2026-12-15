@@ -157,11 +157,21 @@ class EncoderPreprocessor:
         self.model_audio_sr = self._resolve_audio_sr()
         logger.info(f"Resolved model audio sample rate: {self.model_audio_sr} Hz")
 
+        preproc_workers = (
+            envs.SGLANG_ENCODER_PREPROC_WORKERS.get()
+            if envs.SGLANG_ENCODER_PREPROC_WORKERS.is_set()
+            else 12
+        )
+        mm_load_workers = (
+            envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get()
+            if envs.SGLANG_ENCODER_MM_LOAD_WORKERS.is_set()
+            else 16
+        )
         self.preproc_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=envs.SGLANG_ENCODER_PREPROC_WORKERS.get()
+            max_workers=preproc_workers
         )
         self.io_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get()
+            max_workers=mm_load_workers
         )
 
     # ------------------------------------------------------------------

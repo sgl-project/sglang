@@ -1780,8 +1780,15 @@ class SchedulerBatchResultProcessor:
         self, req: Req, *, release_ops: Optional[List[Callable[[], None]]] = None
     ) -> None:
         """Release a request whose step committed no output."""
-        if req.multimodal_inputs is not None and req.session is None:
-            req.multimodal_inputs.release_features()
+        if req.multimodal_inputs is not None:
+            if req.session is None:
+                req.multimodal_inputs.release_features()
+            else:
+                from sglang.srt.disaggregation.encoder.receiver import (
+                    release_epd_slots,
+                )
+
+                release_epd_slots(req.multimodal_inputs)
         release = partial(self._release_finished_req, req, cache=False)
         if release_ops is None:
             release()
@@ -1875,8 +1882,15 @@ class SchedulerBatchResultProcessor:
                 )
 
             # delete feature to save memory
-            if req.multimodal_inputs is not None and req.session is None:
-                req.multimodal_inputs.release_features()
+            if req.multimodal_inputs is not None:
+                if req.session is None:
+                    req.multimodal_inputs.release_features()
+                else:
+                    from sglang.srt.disaggregation.encoder.receiver import (
+                        release_epd_slots,
+                    )
+
+                    release_epd_slots(req.multimodal_inputs)
             self._maybe_collect_routed_experts(req)
             self._maybe_collect_indexer_topk(req)
 

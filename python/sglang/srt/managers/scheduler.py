@@ -184,6 +184,7 @@ from sglang.srt.managers.io_struct import (
     DumperControlReqInput,
     DumperControlReqOutput,
     EndWeightUpdateReqInput,
+    EPDPullStatusReq,
     ExpertDistributionReq,
     ExpertDistributionReqOutput,
     ExpertDistributionReqType,
@@ -246,7 +247,10 @@ from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
 )
-from sglang.srt.managers.mm_schedule import clear_mm_embedding_cache
+from sglang.srt.managers.mm_schedule import (
+    clear_mm_embedding_cache,
+    is_epd_segmented_item,
+)
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
@@ -2224,6 +2228,7 @@ class Scheduler(
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
+                (EPDPullStatusReq, self.handle_epd_pull_status),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (ReleaseUocrDocReqInput, self.release_uocr_doc),
@@ -2378,6 +2383,11 @@ class Scheduler(
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:
             self.hisparse_coordinator.destroy()
+        pull_mgr = getattr(
+            getattr(self, "mm_receiver", None), "_pull_cache_manager", None
+        )
+        if pull_mgr is not None:
+            pull_mgr.close()
         self.tree_cache.release_host_resources()
         if self.decode_offload_manager is not None:
             self.decode_offload_manager.release_host_resources()
@@ -2643,17 +2653,22 @@ class Scheduler(
             released = self.uocr_runtime.released
             for req in list(released):
                 self._add_request_to_queue(req)
-        local_reqs = []
-        # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
-        if (
-            not self.pause_state.holds_inputs()
-            and get_parallel().pp_rank == 0
-            and get_parallel().attn_tp_rank == 0
-            and get_parallel().attn_cp_rank == 0
-        ):
-            local_reqs = self._poll_timeout_aborts()
-        recv_start_ns = time.monotonic_ns()
-        received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+        prefetched = getattr(self, "_pp_prefetched_reqs", None)
+        if prefetched is not None:
+            self._pp_prefetched_reqs = None
+            received_reqs, recv_start_ns = prefetched
+        else:
+            local_reqs = []
+            # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
+            if (
+                not self.pause_state.holds_inputs()
+                and get_parallel().pp_rank == 0
+                and get_parallel().attn_tp_rank == 0
+                and get_parallel().attn_cp_rank == 0
+            ):
+                local_reqs = self._poll_timeout_aborts()
+            recv_start_ns = time.monotonic_ns()
+            received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
         recv_reqs = self.pause_state.take_inputs(
             received_reqs, stop_at_pause=stop_at_pause
         )
@@ -2663,6 +2678,23 @@ class Scheduler(
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
         self.process_input_requests(recv_reqs)
         return received_reqs
+
+    def _prefetch_pp0_requests(self) -> None:
+        if (
+            getattr(self, "_pp_prefetched_reqs", None) is not None
+            or self.pause_state.holds_inputs()
+        ):
+            return
+        local_reqs = []
+        if (
+            get_parallel().pp_rank == 0
+            and get_parallel().attn_tp_rank == 0
+            and get_parallel().attn_cp_rank == 0
+        ):
+            local_reqs = self._poll_timeout_aborts()
+        recv_start_ns = time.monotonic_ns()
+        reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+        self._pp_prefetched_reqs = (reqs, recv_start_ns)
 
     def _process_input_request(self, recv_req) -> None:
         # Before any early exit, so every request releases its CUDA IPC pool slot.
@@ -3718,26 +3750,41 @@ class Scheduler(
     @staticmethod
     def _try_apply_padded_mm_input_ids(recv_req, req, image_inputs) -> bool:
         """setup origin_input_ids with trying to reuse existing MultimodalInputs.padded_input_ids first,
-        if absent, call pad_input_ids_func"""
-        padded_input_ids = image_inputs.padded_input_ids
-        if padded_input_ids is None or recv_req.input_ids is None:
+        or reconstruct padded ids in-place for pre-expanded EPD segmented items."""
+        if recv_req.input_ids is None:
             return False
 
         recv_input_len = len(recv_req.input_ids)
-        if len(padded_input_ids) != recv_input_len:
-            return False
-
         prefix_len = len(req.origin_input_ids) - recv_input_len
         if prefix_len < 0:
             return False
 
-        padded_input_ids = array("q", padded_input_ids)
+        padded_input_ids = image_inputs.padded_input_ids
+        if padded_input_ids is None:
+            mm_items = image_inputs.mm_items
+            if not mm_items or not all(is_epd_segmented_item(it) for it in mm_items):
+                return False
+            turn_arr = array("q", recv_req.input_ids)
+            for item in mm_items:
+                for start, end in item.offsets or ():
+                    span = end - start + 1
+                    if not (0 <= start and end < recv_input_len and span > 0):
+                        return False
+                    turn_arr[start : end + 1] = array("q", item.padding_sequence(span))
+            padded_arr = turn_arr
+        else:
+            if len(padded_input_ids) != recv_input_len:
+                return False
+            padded_arr = array("q", padded_input_ids)
+
         if prefix_len == 0:
-            req.origin_input_ids = padded_input_ids
+            req.origin_input_ids = padded_arr
         else:
             req.origin_input_ids = join_padded_mm_turn(
-                req.origin_input_ids[:prefix_len], padded_input_ids, image_inputs
+                req.origin_input_ids[:prefix_len], padded_arr, image_inputs
             )
+        if isinstance(req, Req) and req.full_untruncated_fill_ids:
+            req.full_untruncated_fill_ids = array("q")
         return True
 
     def _maybe_compute_mrope_positions(self, req) -> None:
@@ -4214,6 +4261,8 @@ class Scheduler(
             # the request now owns cleanup, including rejection after padding
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
+            if recv_req.epd_pull_pending and not req.finished():
+                req.epd_mm_ready = False
 
         # initialize before returning
         self.init_req_max_new_tokens(req)
@@ -5536,6 +5585,8 @@ class Scheduler(
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
         for req in candidates:
+            if not getattr(req, "epd_mm_ready", True):
+                continue
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
             # A spent pass budget admits no one, even before the first
@@ -7427,6 +7478,31 @@ class Scheduler(
             # Polling can run intake before the newest queued batch becomes last_batch.
             inflight_batches.extend(step.batch for step in self.inflight_steps)
         return inflight_batches
+
+    def handle_epd_pull_status(self, recv_req: EPDPullStatusReq) -> None:
+        ready_set = set(recv_req.ready_rids)
+        abort_map = {rid: (msg, code) for rid, msg, code in recv_req.abort_items}
+        if not (ready_set or abort_map):
+            return
+        to_abort: List[Tuple[Req, str, int]] = []
+        for req in self.waiting_queue:
+            ab = abort_map.get(req.rid)
+            if ab is not None:
+                to_abort.append((req, ab[0], ab[1]))
+            elif req.rid in ready_set:
+                req.epd_mm_ready = True
+        is_decode = self.disaggregation_mode == DisaggregationMode.DECODE
+        is_prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
+        for req, err_msg, err_code in to_abort:
+            reason = FINISH_ABORT(err_msg, HTTPStatus(int(err_code)))
+            if is_prefill:
+                self.release_prefill_sender(req, abort_sender=True)
+            self.request_retirer.abort(
+                req,
+                reason=reason,
+                finished_reason=reason.to_json(),
+                checkpoint=is_decode,
+            )
 
     def _abort_waiting(self, recv_req: AbortReq) -> None:
         is_decode = self.disaggregation_mode == DisaggregationMode.DECODE

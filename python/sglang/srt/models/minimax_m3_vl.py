@@ -47,7 +47,7 @@ from sglang.srt.models.minimax_vl_common import (
     merge_vit_qkv_weights,
 )
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel
 from sglang.srt.utils import (
     get_device_sm,
     is_cuda,
@@ -111,10 +111,23 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         assert text_hidden_size is not None, "text_hidden_size is required"
         projector_hidden_size = getattr(config, "projector_hidden_size", None)
 
-        self.vision_tower = None
-        if not self.language_model_only:
-            # Vision model skips quantization: CLIP dimensions (head_dim=80) are not
-            # compatible with MXFP8 kernel alignment requirements (128).
+        # EPD roles: encoder_only builds ViT without LLM; language_only skips
+        # building and loading the vision tower unless adaptive local fallback is enabled.
+        self.encoder_only = bool(getattr(config, "encoder_only", False))
+        self.language_only = bool(getattr(config, "language_only", False))
+        try:
+            adaptive_dispatch = bool(get_disagg().enable_adaptive_dispatch_to_encoder)
+        except Exception:
+            adaptive_dispatch = False
+        skip_vision_tower = self.language_model_only or (
+            self.language_only and not adaptive_dispatch
+        )
+
+        # Vision model skips quantization: CLIP dimensions (head_dim=80) are not
+        # compatible with MXFP8 kernel alignment requirements (128).
+        if skip_vision_tower:
+            self.vision_tower = None
+        else:
             self.vision_tower = MiniMaxVLVisionModel(
                 config=vision_config,
                 text_hidden_size=text_hidden_size,
@@ -128,13 +141,15 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
             )
 
         self.encoder_processor = None
-        if config.encoder_only:
+        if self.encoder_only:
             from sglang.srt.managers.tokenizer_manager import get_processor_wrapper
 
             self.encoder_processor = get_processor_wrapper()
             self.model = None
             self.lm_head = None
             self.logits_processor = None
+            self.is_mrope_enabled = False
+            self.capture_aux_hidden_states = False
             return
 
         text_config = config.text_config
@@ -243,10 +258,20 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
             mm_process_config=get_mm().mm_process_config,
         )
 
+    def _require_vision_tower(self) -> None:
+        if self.vision_tower is None:
+            raise RuntimeError(
+                "MiniMax M3 VL is running --language-only: the vision tower is "
+                "not built here, so every image/video embedding must arrive "
+                "precomputed from the encoder server."
+            )
+
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        self._require_vision_tower()
         return get_image_feature(self.vision_tower, items, self.use_data_parallel)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        self._require_vision_tower()
         return get_video_feature(self.vision_tower, items, self.use_data_parallel)
 
     def get_input_embeddings(self):
@@ -387,7 +412,14 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 continue
 
             if name.startswith("language_model."):
-                if self.config.encoder_only:
+                if (
+                    getattr(
+                        self,
+                        "encoder_only",
+                        getattr(self.config, "encoder_only", False),
+                    )
+                    or self.model is None
+                ):
                     continue
                 self._load_llm_weight(
                     name[len("language_model.") :],
@@ -398,7 +430,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 )
                 continue
 
-            if self.language_model_only:
+            if getattr(self, "language_model_only", False) or self.vision_tower is None:
                 # No tower to fill, and the qkv shards would otherwise be held in
                 # host memory until the merge below.
                 continue
@@ -407,9 +439,14 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 name, loaded_weight, params_dict, vit_qkv_weights, vit_qkv_biases
             )
 
-        merge_vit_qkv_weights(vit_qkv_weights, vit_qkv_biases, params_dict)
+        if (
+            not getattr(self, "language_model_only", False)
+            and self.vision_tower is not None
+        ):
+            merge_vit_qkv_weights(vit_qkv_weights, vit_qkv_biases, params_dict)
 
-        build_minimax_fused_qkv_index(self)
+        if self.model is not None:
+            build_minimax_fused_qkv_index(self)
 
     def _load_llm_weight(
         self,

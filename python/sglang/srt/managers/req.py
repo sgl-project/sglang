@@ -532,6 +532,7 @@ class Req(ReqDllmMixin):
         self.mm_audio_tokens: int = 0
         self.mm_video_tokens: int = 0
         self.mm_token_counts_ready: bool = False
+        self.epd_mm_ready: bool = True
 
         # Prefix info
         # Tokens [0, prefix_len) are already in the row, or, before allocation,
@@ -1075,6 +1076,10 @@ class Req(ReqDllmMixin):
 
     def release_mm_inputs_on_abort(self) -> None:
         """Release this turn's media without invalidating session history."""
+        if self.multimodal_inputs is not None:
+            from sglang.srt.disaggregation.encoder.receiver import release_epd_slots
+
+            release_epd_slots(self.multimodal_inputs)
         if self.session is None:
             if self.multimodal_inputs is not None:
                 self.multimodal_inputs.release_features()
@@ -1083,6 +1088,16 @@ class Req(ReqDllmMixin):
                 item.release_transport_proxies()
                 item.feature = None
             self._session_mm_items.clear()
+        self.multimodal_inputs = None
+
+    def release_multimodal_inputs(self, *, keep_for_session: bool = False) -> None:
+        if self.multimodal_inputs is not None:
+            from sglang.srt.disaggregation.encoder.receiver import release_epd_slots
+
+            release_epd_slots(self.multimodal_inputs)
+        if keep_for_session or self.multimodal_inputs is None:
+            return
+        self.multimodal_inputs.release_features()
         self.multimodal_inputs = None
 
     def finished(self) -> bool:
@@ -1720,6 +1735,7 @@ class Req(ReqDllmMixin):
         self.return_logprob = False
         self.logprob_start_len = -1
         self.routed_experts_start_len = 0
+        self.epd_mm_ready = True
         self.request_finish(FINISH_ABORT(error_msg, status_code, err_type))
 
     def update_reasoning_tokens(

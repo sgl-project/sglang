@@ -11,6 +11,9 @@ GPU_MEMORY_ALL_TYPES = [
     GPU_MEMORY_TYPE_CUDA_GRAPH,
 ]
 
+# Host / disaggregated multimodal embedding cache tag (released on RL sleep)
+MEMORY_TYPE_MM_CACHE = "mm_cache"
+
 HEALTH_CHECK_RID_PREFIX = "HEALTH_CHECK"
 
 # Request header carrying the routing key; must equal ROUTING_KEY_HEADER in
