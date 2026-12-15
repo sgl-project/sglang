@@ -19,6 +19,9 @@ pub enum MmDirFamily {
     /// Inkling and Inkling-Small (`inkling_mm_model`), which `InklingMultimodalProcessor`
     /// serves with PIL Lanczos whatever image processor SGLang loaded.
     Inkling,
+    /// Inkling 2 (`inkling2`, `inkling2_loop`), which `Inkling2MultimodalProcessor`
+    /// serves with SGLang's own fixed `Inkling2ImageProcessor`.
+    Inkling2,
     /// Nemotron 3.5 Super VL (`nemotron_h_omni`), which
     /// `NanoNemotronVLImageProcessor` serves with these server and config values.
     NemotronVl {
@@ -75,6 +78,17 @@ pub fn spec_from_model_dir(
             },
         }),
         MmDirFamily::Gemma4 => json!({"resample": resample}),
+        // `Inkling2ImageProcessor` hard-codes these and never reads processor_config.json;
+        // -101 is the renderer's placeholder (`inkling_tokenizer.IMAGE_TOKEN_ID`).
+        MmDirFamily::Inkling2 => json!({
+            "image_token_id": -101,
+            "patch_height": 40,
+            "patch_width": 40,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.2613026, 0.2757771],
+            "bfloat16": true,
+            "temporal_patch_size": 2,
+        }),
         // Python resizes these with one kernel under every `--image-processor-backend`,
         // so `resample` does not apply.
         MmDirFamily::Inkling
@@ -124,6 +138,7 @@ pub fn spec_from_model_dir(
         }
         (MmDirFamily::Gemma4, ProcessorSpec::Gemma4(_))
         | (MmDirFamily::Inkling, ProcessorSpec::Inkling(_))
+        | (MmDirFamily::Inkling2, ProcessorSpec::Inkling2(_))
         | (MmDirFamily::MuseSpark, ProcessorSpec::MuseSpark(_))
         | (MmDirFamily::KimiK25, ProcessorSpec::KimiK25(_))
         | (MmDirFamily::Llama4, ProcessorSpec::Llama4(_)) => None,
@@ -192,6 +207,11 @@ pub(super) fn binding(spec: &ProcessorSpec) -> Binding {
         ProcessorSpec::Gemma4(_) => Some(&[
             ("pixel_position_ids", &["image_position_ids"]),
             ("pixel_values", &["pixel_values"]),
+        ]),
+        ProcessorSpec::Inkling2(_) => Some(&[
+            ("vision_grid_thw", &["vision_grid_thw"]),
+            ("vision_original_thw", &["vision_original_thw"]),
+            ("vision_pixels", &["vision_pixels"]),
         ]),
         ProcessorSpec::MuseSpark(_) | ProcessorSpec::MuseSparkOmni(_) => None,
         // An empty map keeps every field: Nemotron's only one is its feature.

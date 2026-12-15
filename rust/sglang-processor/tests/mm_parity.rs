@@ -122,6 +122,7 @@ fn check_media_case(
         | ProcessorSpec::KimiK25(_)
         | ProcessorSpec::Gemma4(_)
         | ProcessorSpec::Inkling(_)
+        | ProcessorSpec::Inkling2(_)
         | ProcessorSpec::MuseSpark(_)
         | ProcessorSpec::MuseSparkOmni(_)
         | ProcessorSpec::Llama4(_) => rope1d_summary,
@@ -162,6 +163,7 @@ fn model_dir_spec(dir: &Path, gate: &Value) -> (ProcessorSpec, Option<VideoPolic
     let family = match gate["family"].as_str() {
         Some("gemma4") => MmDirFamily::Gemma4,
         Some("inkling") => MmDirFamily::Inkling,
+        Some("inkling2") => MmDirFamily::Inkling2,
         Some("llama4") => MmDirFamily::Llama4,
         Some("muse_spark") => MmDirFamily::MuseSpark,
         family => panic!("no model-dir family {family:?}"),
