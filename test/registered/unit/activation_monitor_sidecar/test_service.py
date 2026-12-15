@@ -23,6 +23,7 @@ from sglang_activation_monitor_sidecar.contract import (
 from sglang_activation_monitor_sidecar.delivery import Scores
 from sglang_activation_monitor_sidecar.service import Sidecar, create_app
 from sglang_activation_monitor_sidecar.store import PrefixStore
+from test_covariance import make_covariance_checkpoint
 from test_features import make_checkpoint, make_mlp_checkpoint
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -1267,11 +1268,16 @@ def test_lost_start_is_explicitly_unavailable_and_readmission_can_recover(servic
     assert scores(service, "client") == [[6.0]]
 
 
-@pytest.mark.parametrize("architecture", ["mingru", "local_attention_mingru"])
+@pytest.mark.parametrize(
+    "architecture", ["mingru", "local_attention_mingru", "covariance"]
+)
 def test_real_scorer_store_resume_matches_dense_history(tmp_path, architecture):
     from sglang_activation_monitor_sidecar.scorers import build_scorer
 
-    make_checkpoint(tmp_path, architecture, pool_window=3)
+    if architecture == "covariance":
+        make_covariance_checkpoint(tmp_path, rank=2)
+    else:
+        make_checkpoint(tmp_path, architecture, pool_window=3)
     scorer = build_scorer(tmp_path)
     service = Sidecar({"probe": scorer})
     features = torch.sin(torch.arange(44).reshape(11, 4) / 5)

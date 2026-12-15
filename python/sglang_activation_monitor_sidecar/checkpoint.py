@@ -10,9 +10,11 @@ from typing import Literal
 
 import msgspec
 import torch
-from sglang_activation_monitor_core.checkpoint import load_checkpoint as load_artifact
 from sglang_activation_monitor_core.checkpoint import (
     covariance_tensor_shapes,
+)
+from sglang_activation_monitor_core.checkpoint import load_checkpoint as load_artifact
+from sglang_activation_monitor_core.checkpoint import (
     mlp_tensor_shapes,
     validate_tensors,
 )

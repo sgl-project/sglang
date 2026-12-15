@@ -24,6 +24,11 @@ class TestCapacity(unittest.TestCase):
                 "values": ((2, 3), torch.bfloat16),
                 "memory": ((13,), torch.float32),
             },
+            {
+                "sum_u": ((3,), torch.float64),
+                "sum_v": ((3,), torch.float64),
+                "sum_uv": ((3, 3), torch.float64),
+            },
         ]
         for fraction in (0.0, 0.5, 1.0):
             for shapes in ([s] for s in layouts):

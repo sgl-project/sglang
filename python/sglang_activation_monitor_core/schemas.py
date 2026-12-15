@@ -99,15 +99,15 @@ class CovarianceCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
     hidden_size: int
     rank: int
     normalization: RMSNormalization | None = None
-    compute_dtype: Literal["float32", "float16", "bfloat16"] = "float32"
+    # [u, v] features cross the sidecar wire in this dtype;
+    # FeatureArray has no float16, so a float16 probe would load and never be scored.
+    compute_dtype: Literal["float32", "bfloat16"] = "float32"
     weights_dtype: Literal["float32"] = "float32"
     weights_sha256: str | None = None
 
     def __post_init__(self):
         validate_monitor_specs(self.tap_ids, self.outputs)
         if len(self.tap_ids) != 1 or min(self.hidden_size, self.rank) <= 0:
-            raise ValueError(
-                "Covariance monitor needs one tap and positive dimensions"
-            )
+            raise ValueError("Covariance monitor needs one tap and positive dimensions")
         if Path(self.weights).is_absolute():
             raise ValueError("Monitor weights must be relative to the checkpoint")
