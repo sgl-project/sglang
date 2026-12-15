@@ -121,7 +121,11 @@ class TestRustSchedulerIpcContract(unittest.TestCase):
             token_ids_logprob=None,
             stream=True,
             session_params=SessionParams(
-                id="session", rid="previous", offset=7, drop_previous_output=True
+                id="session",
+                rid="previous",
+                offset=7,
+                drop_previous_output=True,
+                share_history=True,
             ),
             bootstrap_host="prefill",
             bootstrap_port=9001,

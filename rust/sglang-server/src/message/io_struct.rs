@@ -1106,6 +1106,7 @@ mod tests {
                 rid: Some("previous".into()),
                 offset: Some(7),
                 drop_previous_output: Some(true),
+                share_history: Some(true),
                 ..Default::default()
             }),
             bootstrap_host: Some("prefill".into()),

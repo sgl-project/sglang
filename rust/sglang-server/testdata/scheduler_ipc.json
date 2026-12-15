@@ -42,8 +42,8 @@
     "UpdateWeightsFromTensorReqInput": ["rid", "http_worker_ipc", "serialized_named_tensors", "load_format", "flush_cache", "abort_all_requests", "weight_version", "selector", "torch_empty_cache"]
   },
   "vectors": {
-    "generate": "3AAvuVRva2VuaXplZEdlbmVyYXRlUmVxSW5wdXSjZ2VuwKVoZWxsb8DAwMDcACEFkaRkb25lwMDLP+gAAAAAAADLP/AAAAAAAADOQAAAAMsAAAAAAAAAAMsAAAAAAAAAAMsAAAAAAAAAAMs/8AAAAAAAAAABwMDAwMDCw8PCwMDAwMCRpGRvbmWQAADDwsP/A8DDwsLCwgDCwJWnc2Vzc2lvbqhwcmV2aW91cwfAw8DAwKdwcmVmaWxszSMpKsDAwMDAwwnAwsLCwMDAwMDApHNhbHTA",
+    "generate": "3AAvuVRva2VuaXplZEdlbmVyYXRlUmVxSW5wdXSjZ2VuwKVoZWxsb8DAwMDcACEFkaRkb25lwMDLP+gAAAAAAADLP/AAAAAAAADOQAAAAMsAAAAAAAAAAMsAAAAAAAAAAMsAAAAAAAAAAMs/8AAAAAAAAAABwMDAwMDCw8PCwMDAwMCRpGRvbmWQAADDwsP/A8DDwsLCwgDCwJanc2Vzc2lvbqhwcmV2aW91cwfAw8PAwMCncHJlZmlsbM0jKSrAwMDAwMMJwMLCwsDAwMDAwKRzYWx0wA==",
     "abort_rust": "lqhBYm9ydFJlcaZjYW5jZWzAw8DA",
-    "abort_python": "mKhBYm9ydFJlcaZjYW5jZWzAw8DAwMA="
+    "abort_python": "mahBYm9ydFJlcaZjYW5jZWzAw8DAwMDC"
   }
 }
