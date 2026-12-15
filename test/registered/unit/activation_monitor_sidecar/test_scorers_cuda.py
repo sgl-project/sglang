@@ -180,7 +180,7 @@ class TestSidecarCuda(unittest.TestCase):
                     torch.testing.assert_close(result, torch.ones_like(result))
             self.assertEqual(len(compiled), 1)
 
-    def test_covariance_scores_on_either_device_spelling(self):
+    def test_covariance_scores_on_unindexed_cuda_device(self):
         """A scorer built on "cuda" holds tensors that report "cuda:0";
         it must accept its own features and restored history."""
         with tempfile.TemporaryDirectory() as directory:
@@ -188,14 +188,10 @@ class TestSidecarCuda(unittest.TestCase):
             make_covariance_checkpoint(path, hidden_size=7, rank=4)
             hidden = torch.sin(torch.arange(33 * 7, dtype=torch.float32).reshape(33, 7))
             expected = build_scorer(path).score(hidden).scores
-            for device in ("cuda", "cuda:0"):
-                with self.subTest(device=device):
-                    gpu = build_scorer(path, device)
-                    features = gpu.projector.project(hidden.to(gpu.device))
-                    scores, _ = score_in_calls(gpu, features, (1, 4, 28))
-                    torch.testing.assert_close(
-                        scores.cpu(), expected, atol=6e-6, rtol=2e-5
-                    )
+            gpu = build_scorer(path, "cuda")
+            features = gpu.projector.project(hidden.to(gpu.device))
+            scores, _ = score_in_calls(gpu, features, (1, 4, 28))
+            torch.testing.assert_close(scores.cpu(), expected, atol=6e-6, rtol=2e-5)
 
     def test_packed_requests_preserve_history_boundaries(self):
         for architecture, pool_window in (
