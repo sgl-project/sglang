@@ -4150,7 +4150,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     continue
                 entry = cc.mem_pool_host.entry_map.get(transfer.name)
                 pool_page_size = (
-                    entry.host_pool.page_size if entry is not None else self.page_size
+                    entry.host_pool.logical_page_size if entry is not None else self.page_size
                 )
                 num_tokens = min(len(transfer.keys or ()), hit_pages) * pool_page_size
                 if num_tokens == 0:

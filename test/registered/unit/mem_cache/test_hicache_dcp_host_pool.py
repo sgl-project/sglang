@@ -12,6 +12,8 @@ kernels.
 
 import threading
 import unittest
+from array import array
+from queue import Queue
 from types import SimpleNamespace
 from unittest import mock
 
@@ -19,6 +21,7 @@ import torch
 
 from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.managers.cache_controller import (
+    HICACHE_LOAD_POOL_USAGE_FRACTION,
     HiCacheController,
     check_dcp_l3_extra_pool,
 )
@@ -150,7 +153,7 @@ class TestDcpKernelIndices(CustomTestCase):
 
 class TestHostPoolSizingUnderDcp(CustomTestCase):
     @staticmethod
-    def _attach_storage(pool, mode="cache"):
+    def _attach_storage(pool, mode="cache", backend="file"):
         cc = HiCacheController.__new__(HiCacheController)
         cc.mem_pool_host = cc.storage_host_pool = pool
         cc.page_size = pool.logical_page_size
@@ -174,7 +177,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                 "sglang.srt.mem_cache.storage.StorageBackendFactory.create_backend"
             ),
         ):
-            cc.attach_storage_backend("file")
+            cc.attach_storage_backend(backend)
         return cc
 
     def test_unified_mla_dcp_keeps_native_l3_host_layout(self):
@@ -307,12 +310,193 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                     )
                 )
 
-    def test_runtime_attach_rejects_dcp_buffer_only(self):
-        for dcp_size in (2, 8):
+    def test_runtime_attach_accepts_dcp_buffer_only(self):
+        for dcp_size in (2, 4, 8):
+            for backend in ("file", "mooncake"):
+                with self.subTest(dcp_size=dcp_size, backend=backend):
+                    pool = _make_host_pool(
+                        0, dcp_size=dcp_size, layout="page_first"
+                    )
+                    self.addCleanup(pool.destroy)
+                    cc = self._attach_storage(
+                        pool, mode="buffer_only", backend=backend
+                    )
+                    self.assertTrue(cc.enable_storage)
+                    self.assertEqual(
+                        cc.prefetch_capacity_limit,
+                        int(HICACHE_LOAD_POOL_USAGE_FRACTION * pool.logical_size),
+                    )
+                    if backend == "mooncake":
+                        self.assertEqual(cc.page_get_func, cc._page_get_zero_copy)
+                        self.assertEqual(cc.page_set_func, cc._page_set_zero_copy)
+
+    def test_buffer_only_prefetch_throttles_on_logical_capacity(self):
+        for dcp_size in (1, 2, 4, 8):
             with self.subTest(dcp_size=dcp_size):
                 pool = _make_host_pool(0, dcp_size=dcp_size)
-                with self.assertRaisesRegex(NotImplementedError, "buffer_only"):
-                    self._attach_storage(pool, mode="buffer_only")
+                self.addCleanup(pool.destroy)
+                cc = self._attach_storage(pool, mode="buffer_only")
+                cc.host_write_staged_tokens_fn = None
+
+                page = pool.logical_page_size
+                below_pages = (cc.prefetch_capacity_limit - 1) // page
+                indices = pool.alloc(below_pages * page)
+                self.assertIsNotNone(indices)
+                self.assertFalse(cc.prefetch_rate_limited())
+
+                # Crossing the logical load ceiling triggers rate limiting.
+                extra = pool.alloc(page)
+                self.assertIsNotNone(extra)
+                self.assertTrue(cc.prefetch_rate_limited())
+
+                # Write-staged tokens belong to the write budget, not loads.
+                cc.host_write_staged_tokens_fn = lambda: page
+                self.assertFalse(cc.prefetch_rate_limited())
+
+    def test_append_host_mem_release_splits_by_logical_page_size(self):
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+        from sglang.srt.mem_cache.pool_host.group import HostPoolGroup, PoolEntry
+
+        for dcp_size in (1, 2, 4, 8):
+            with self.subTest(dcp_size=dcp_size):
+                pool = _make_host_pool(0, dcp_size=dcp_size)
+                self.addCleanup(pool.destroy)
+                page = pool.logical_page_size
+                indices = pool.alloc(2 * page)
+                self.assertIsNotNone(indices)
+
+                cc = HiCacheController.__new__(HiCacheController)
+                cc.mem_pool_host = pool
+                cc.host_mem_release_queue = Queue()
+                cc.append_host_mem_release(indices)
+                self.assertEqual(cc.host_mem_release_queue.qsize(), 2)
+                for _ in range(2):
+                    self.assertEqual(cc.host_mem_release_queue.get().numel(), page)
+
+                group = HostPoolGroup(
+                    [
+                        PoolEntry(
+                            name=PoolName.KV,
+                            host_pool=pool,
+                            device_pool=None,
+                            layer_mapper=lambda layer: layer,
+                            is_primary_index_anchor=True,
+                        )
+                    ]
+                )
+                self.assertEqual(group.logical_page_size, page)
+                hcc = HybridCacheController.__new__(HybridCacheController)
+                hcc.mem_pool_host = group
+                hcc.host_mem_release_queue = Queue()
+                hcc.extra_host_mem_release_queues = {}
+                hcc.append_host_mem_release(host_indices=indices)
+                self.assertEqual(hcc.host_mem_release_queue.qsize(), 2)
+                for _ in range(2):
+                    self.assertEqual(hcc.host_mem_release_queue.get().numel(), page)
+
+    def test_buffer_only_write_budget_uses_logical_capacity(self):
+        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+        from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
+            StorageExistenceCache,
+        )
+        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+        from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+        from sglang.srt.mem_cache.pool_host.group import HostPoolGroup, PoolEntry
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
+            BufferBackupSnapshot,
+            BufferBackupState,
+        )
+
+        for dcp_size in (2, 4, 8):
+            with self.subTest(dcp_size=dcp_size):
+                pool = _make_host_pool(0, device_size=256, dcp_size=dcp_size)
+                self.addCleanup(pool.destroy)
+                group = HostPoolGroup(
+                    [
+                        PoolEntry(
+                            name=PoolName.KV,
+                            host_pool=pool,
+                            device_pool=None,
+                            layer_mapper=lambda layer: layer,
+                            is_primary_index_anchor=True,
+                        )
+                    ]
+                )
+                page = pool.logical_page_size
+                # Span exceeds physical pool.size but fits in logical_size.
+                span_pages = pool.size // page + 2
+                span_tokens = span_pages * page
+                self.assertGreater(span_tokens, pool.size)
+                self.assertLessEqual(span_tokens, pool.logical_size)
+
+                kv_cache = SimpleNamespace(size=256)
+                kv_cache.layer_router = PlainPoolRouter(kv_cache, IdSpaceKind.FULL)
+                allocator = SimpleNamespace(
+                    size_full=256 * dcp_size, get_kvcache=lambda: kv_cache
+                )
+                cc = SimpleNamespace(
+                    mem_pool_host=group,
+                    prefetch_tokens_occupied=pool.size,
+                    write=mock.Mock(side_effect=lambda dev, **_: pool.alloc(len(dev))),
+                    start_writing=mock.Mock(),
+                )
+                snapshot = BufferBackupSnapshot(
+                    node_id=1,
+                    parent_node_id=0,
+                    parent_is_root=True,
+                    parent_last_hash=None,
+                    hash_values=[f"h{i}" for i in range(span_pages)],
+                    key=RadixKey(array("q", range(span_tokens))),
+                    prefix_keys=None,
+                )
+                tree_core = SimpleNamespace(
+                    snapshot_buffer_backup=lambda *_: snapshot,
+                    validate_buffer_backup=lambda *_: BufferBackupState(
+                        parent_node_id=0, parent_is_root=True, parent_last_hash=None
+                    ),
+                    buffer_backup_pool_keys=lambda *_: {},
+                    get_component_device_value=lambda *_: torch.arange(span_tokens),
+                    build_hicache_transfers=lambda *_: [],
+                )
+                cache = SimpleNamespace(
+                    page_size=page,
+                    enable_storage=True,
+                    enable_storage_metrics=False,
+                    storage_metrics_collector=None,
+                    hicache_storage_pass_prefix_keys=False,
+                    builds_storage_kv_event_metadata=False,
+                    components={},
+                    sidecar_pool_specs=[],
+                    storage_existence_cache=StorageExistenceCache(),
+                    token_to_kv_pool_allocator=allocator,
+                    cache_controller=cc,
+                    tree_core=tree_core,
+                    inc_lock_ref=lambda *_: SimpleNamespace(to_dec_params=lambda: None),
+                    _build_backup_sidecar=lambda *_: [],
+                )
+                # context_length > physical kv_cache.size (256), but < logical size_full
+                pipeline = BufferModePipeline(
+                    cache,
+                    swa_component=None,
+                    write_backlog_cap=2 * allocator.size_full,
+                    context_length=320,
+                )
+                self.assertEqual(
+                    pipeline.anchor_lock_cap_tokens,
+                    min(int(0.5 * allocator.size_full), allocator.size_full - 320),
+                )
+                self.assertFalse(pipeline._backup_oversize(pool.logical_size, []))
+                self.assertTrue(pipeline._backup_oversize(pool.logical_size + page, []))
+
+                pipeline.enqueue_backup_intent(1)
+                self.assertEqual(len(pipeline.pending_write_queue), 1)
+                pipeline.flush_pending_writes()
+                self.assertEqual(len(pipeline.pending_write_queue), 0)
+                self.assertEqual(pipeline.write_staged_tokens_, span_tokens)
+                cc.start_writing.assert_called_once()
 
     def test_alloc_is_widened_page_granular(self):
         pool = _make_host_pool(dcp_rank=0)

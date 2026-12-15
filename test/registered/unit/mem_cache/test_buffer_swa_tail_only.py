@@ -40,12 +40,13 @@ def _pipeline(*, tail_only: bool, window: int = 2, swa_page_size: int = 2):
     cache.page_size = 2
     cache.enable_storage = True
     cache.cache_controller.mem_pool_host.entry_map = {
-        pool: SimpleNamespace(host_pool=SimpleNamespace(page_size=swa_page_size))
+        pool: SimpleNamespace(host_pool=SimpleNamespace(page_size=swa_page_size, logical_page_size=swa_page_size))
         for pool in (PoolName.SWA, "window_16")
     }
     kv_cache = SimpleNamespace(size=128, start_layer=0, layer_num=1)
     kv_cache.layer_router = PlainPoolRouter(kv_cache, IdSpaceKind.FULL)
     cache.token_to_kv_pool_allocator.get_kvcache.return_value = kv_cache
+    cache.token_to_kv_pool_allocator.size_full = kv_cache.size
     cache.sidecar_pool_specs = [
         SidecarPoolSpec(
             pool_name=SIDECAR,

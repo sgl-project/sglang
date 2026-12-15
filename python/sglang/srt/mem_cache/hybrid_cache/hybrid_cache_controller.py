@@ -707,7 +707,7 @@ class HybridCacheController(BaseHiCacheController):
             self._append_host_mem_release_pages(
                 self.host_mem_release_queue,
                 host_indices,
-                self.mem_pool_host.page_size,
+                self.mem_pool_host.logical_page_size,
             )
         for transfer in extra_pools or []:
             if transfer.host_indices is None or transfer.host_indices.numel() == 0:
@@ -723,7 +723,7 @@ class HybridCacheController(BaseHiCacheController):
             if release_queue is None:
                 continue
             self._append_host_mem_release_pages(
-                release_queue, transfer.host_indices, entry.host_pool.page_size
+                release_queue, transfer.host_indices, entry.host_pool.logical_page_size
             )
 
     def reset(self):
@@ -985,7 +985,7 @@ class HybridCacheController(BaseHiCacheController):
                 # One buffer page per complete block of the hit.
                 block = max(1, int(transfer.block_pages))
                 num_pages = min(num_pages, sidecar_hit_pages // block)
-            requests.append((transfer.name, num_pages * entry.host_pool.page_size))
+            requests.append((transfer.name, num_pages * entry.host_pool.logical_page_size))
             independent_transfers.append(transfer)
         return requests, independent_transfers
 
@@ -1485,7 +1485,7 @@ class HybridCacheController(BaseHiCacheController):
         ) -> Optional[torch.Tensor]:
             try:
                 if size == 0 and num_pages:
-                    size = num_pages * self.mem_pool_host.get_pool(name).page_size
+                    size = num_pages * self.mem_pool_host.get_pool(name).logical_page_size
                 indices = self.mem_pool_host.alloc(size, pool=name)
             except Exception:
                 for pool, owned in reversed(allocated):
@@ -2285,7 +2285,7 @@ class HybridCacheController(BaseHiCacheController):
                 continue
             entry = self.mem_pool_host.entry_map.get(transfer.name)
             pool_page_size = (
-                entry.host_pool.page_size if entry is not None else self.page_size
+                entry.host_pool.logical_page_size if entry is not None else self.page_size
             )
             needed = len(transfer.keys) * pool_page_size
             if transfer.host_indices.numel() > needed:

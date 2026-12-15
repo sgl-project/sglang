@@ -83,6 +83,7 @@ def _fake_pool(name: str) -> SimpleNamespace:
         name=name,
         layout="page_first",
         page_size=PAGE,
+        logical_page_size=PAGE,
         device="cpu",
         size=128,
         logical_size=128,

@@ -148,7 +148,7 @@ class TestPPPrefetchTicket(CustomTestCase):
         c.storage_stop_event = threading.Event()
         c.prefetch_io_aux_thread = None
         c.prefetch_tokens_occupied = 0
-        c.mem_pool_host = Mock(page_size=4, entry_map={PoolName.KV: Mock()})
+        c.mem_pool_host = Mock(page_size=4, logical_page_size=4, entry_map={PoolName.KV: Mock()})
         c.mem_pool_host.available_size.return_value = 1 << 20
         c.mem_pool_host.layout_lease.side_effect = nullcontext
         c.mem_pool_host.alloc.side_effect = lambda size, **_: torch.arange(size)
@@ -606,7 +606,8 @@ class TestPPPrefetchTicket(CustomTestCase):
         stored_pages, free_pages = 8, 2
         c.mem_pool_host.available_size.return_value = free_pages * 4
         c.mem_pool_host.get_pool.side_effect = lambda name: Mock(
-            page_size=4 if name == PoolName.KV else 1
+            page_size=4 if name == PoolName.KV else 1,
+            logical_page_size=4 if name == PoolName.KV else 1,
         )
 
         def query(operation):
@@ -878,7 +879,8 @@ class TestPPPrefetchTicket(CustomTestCase):
     def test_lazy_sidecars_use_hit_pages_and_pool_page_size(self):
         c = self.c
         c.mem_pool_host.get_pool.side_effect = lambda name: Mock(
-            page_size=1 if name == PoolName.MAMBA else 4
+            page_size=1 if name == PoolName.MAMBA else 4,
+            logical_page_size=1 if name == PoolName.MAMBA else 4,
         )
         self.submit(
             pools=[

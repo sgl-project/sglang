@@ -60,7 +60,7 @@ class TestBlockGroupPrefetch(CustomTestCase):
             mem_pool_host=SimpleNamespace(
                 anchor_entry=SimpleNamespace(name=PoolName.KV),
                 entry_map={
-                    self.pool: SimpleNamespace(host_pool=SimpleNamespace(page_size=16))
+                    self.pool: SimpleNamespace(host_pool=SimpleNamespace(page_size=16, logical_page_size=16))
                 },
             ),
             append_host_mem_release=MagicMock(),
