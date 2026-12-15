@@ -199,8 +199,9 @@ def decide_request_auth(
 def add_api_key_middleware(app, *, get_keys: Callable[[], tuple]):
     """Enforce the endpoint auth levels; `get_keys` returns `(api_key, admin_api_key)` per request."""
     # Import lazily so `decide_request_auth()` can be unit-tested without FastAPI installed.
-    from fastapi.responses import ORJSONResponse
     from starlette.datastructures import Headers
+
+    from sglang.srt.utils.json_response import ORJSONResponse
 
     class _ApiKeyASGIMiddleware:
         """ASGI-native middleware to preserve client disconnect events."""

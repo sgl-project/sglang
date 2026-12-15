@@ -90,6 +90,13 @@ register_kernel(
         target="sglang.kernels.ops.speculative.pack_verify_mask:pack_verify_mask_into",
     )
 )
+register_kernel(
+    KernelSpec(
+        op="speculative.top_p_for_top_k_support",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.top_p_mass:top_p_for_top_k_support",
+    )
+)
 
 for _fn in (
     "corrector_history_attention",
@@ -105,6 +112,18 @@ for _fn in (
         )
     )
 del _fn
+
+# Checked bitwise against the stock tree sampler on SM 10.x only.
+register_kernel(
+    KernelSpec(
+        op="speculative.multi_cta_verify_sampling",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.speculative.multi_cta_verify_sampling:tree_speculative_sampling_target_only",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
+        ),
+    )
+)
 
 # Exactly SM90: an int8 wgmma kernel launched as a cooperative grid, tuned on
 # H100.
@@ -126,6 +145,13 @@ register_kernel(
         capabilities=frozenset(
             {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))}
         ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="speculative.resolve_draft_params_by_slot_triton",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dspark.draft_params:resolve_draft_params_by_slot_triton",
     )
 )
 
