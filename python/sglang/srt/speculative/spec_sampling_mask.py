@@ -4,7 +4,9 @@ from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
-
+from sglang.kernels.ops.speculative.verify_sampling import (
+    SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import SamplingMaskOutput, SamplingMaskStatus
 from sglang.srt.runtime_context import get_spec
@@ -12,10 +14,17 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
     is_dflash_sampling_verify_available,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+
+def supports_ascend_eagle_sampling_mask(spec_algorithm: SpeculativeAlgorithm) -> bool:
+    return SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE and spec_algorithm in (
+        SpeculativeAlgorithm.EAGLE,
+        SpeculativeAlgorithm.EAGLE3,
+    )
 
 
 def validate_spec_sampling_mask_request(
@@ -23,7 +32,8 @@ def validate_spec_sampling_mask_request(
 ) -> Optional[str]:
     """Reject configurations whose committed tokens are not exact samples from
     the captured target distribution."""
-    if not spec_algorithm.is_dflash_family():
+    ascend_eagle = supports_ascend_eagle_sampling_mask(spec_algorithm)
+    if not (spec_algorithm.is_dflash_family() or ascend_eagle):
         return "return_sampling_mask is not supported with speculative decoding."
 
     if req.sampling_params.min_p > 0:
@@ -35,15 +45,25 @@ def validate_spec_sampling_mask_request(
             "acceptance."
         )
 
-    if spec_algorithm.is_dflash():
+    if ascend_eagle or spec_algorithm.is_dflash():
+        cfg = get_spec()
+        if ascend_eagle:
+            if cfg.speculative_use_rejection_sampling:
+                return "Ascend EAGLE sampling masks require target-only verification."
+            if cfg.enable_multi_layer_eagle and cfg.speculative_eagle_topk > 1:
+                return "Ascend multi-layer EAGLE sampling masks require chain drafting."
+            if envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get():
+                return (
+                    "Ascend EAGLE sampling masks require full-vocabulary verification."
+                )
         if (
-            get_spec().speculative_accept_threshold_single != 1.0
-            or get_spec().speculative_accept_threshold_acc != 1.0
+            cfg.speculative_accept_threshold_single != 1.0
+            or cfg.speculative_accept_threshold_acc != 1.0
         ):
-            return (
-                "return_sampling_mask with DFlash requires acceptance thresholds "
-                "of 1.0."
-            )
+            verifier = "Ascend EAGLE" if ascend_eagle else "DFlash"
+            return f"return_sampling_mask with {verifier} requires acceptance thresholds of 1.0."
+
+    if spec_algorithm.is_dflash():
         # Without the kernel DFlash verifies non-greedy rows by greedy argmax.
         if req.sampling_params.top_k > 1 and not is_dflash_sampling_verify_available():
             return (
@@ -99,6 +119,7 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
         *,
         accept_tokens: torch.Tensor,
         accept_lens: torch.Tensor,
+        accept_index: torch.Tensor | None = None,
     ) -> SamplingMaskOutput:
         batch_indices = self.batch_indices
         output_tokens = accept_tokens.index_select(0, batch_indices).clone()
@@ -124,7 +145,11 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
                 raise ValueError(
                     "Sampling-mask capture requires a positive finite top_k."
                 )
-            target_probs = self.target_probs.index_select(0, batch_indices)
+            if accept_index is None:
+                target_probs = self.target_probs.index_select(0, batch_indices)
+            else:
+                rows = accept_index.index_select(0, batch_indices)
+                target_probs = self.target_probs.flatten(0, 1)[rows]
             support_probs, support_tokens = torch.topk(
                 target_probs, k=max_top_k, dim=-1
             )
@@ -176,3 +201,32 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
             statuses=statuses,
             num_accept_tokens=num_accept_tokens,
         )
+
+
+def build_ascend_tree_sampling_mask(
+    sampling_info, target_probs, predict, accept_index, accept_lens, max_tokens
+) -> SamplingMaskOutput:
+    # Padding slots use -1 and are dropped using accept_lens.
+    rows = accept_index.clamp_min(0)
+    # One extra column detects support truncated at the configured capacity.
+    capture = SpeculativeSamplingMaskCapture(
+        target_probs=target_probs,
+        batch_indices=sampling_info.sampling_mask_batch_indices,
+        max_top_k=max_tokens + 1,
+        support_capture_indices=sampling_info.sampling_support_logprobs_capture_indices,
+    )
+    output = capture.build_output(
+        accept_tokens=predict[rows].long(), accept_lens=accept_lens, accept_index=rows
+    )
+    if output.token_ids.shape[-1] > max_tokens:
+        output.statuses.masked_fill_(
+            (output.statuses == SamplingMaskStatus.OK) & (output.lengths > max_tokens),
+            SamplingMaskStatus.OVERFLOW,
+        )
+        output.lengths.clamp_max_(max_tokens)
+        output.token_ids = output.token_ids[..., :max_tokens].contiguous()
+        if output.support_logprobs is not None:
+            output.support_logprobs = output.support_logprobs[
+                ..., :max_tokens
+            ].contiguous()
+    return output
