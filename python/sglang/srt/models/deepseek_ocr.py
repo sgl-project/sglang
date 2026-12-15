@@ -407,11 +407,15 @@ class MLPBlock(nn.Module):
 
 
 _REL_POS_CACHE: dict = {}
+# Interpolated absolute position tables depend only on (weights, dtype, target
+# size), so every page after the first can reuse them.
+_ABS_POS_CACHE: dict = {}
 
 
 def clear_sam_rel_pos_cache() -> None:
     # sampled tables contain weight values, so in-place checkpoint reloads invalidate them
     _REL_POS_CACHE.clear()
+    _ABS_POS_CACHE.clear()
 
 
 def _cached_rel_pos(q_size: int, k_size: int, rel_pos: torch.Tensor) -> torch.Tensor:
@@ -421,6 +425,41 @@ def _cached_rel_pos(q_size: int, k_size: int, rel_pos: torch.Tensor) -> torch.Te
     if hit is None:
         hit = get_rel_pos(q_size, k_size, rel_pos)
         _REL_POS_CACHE[key] = hit
+    return hit
+
+
+def _cached_abs_pos_sam(abs_pos: torch.Tensor, tgt_size: int) -> torch.Tensor:
+    """Bicubic interpolation of ``pos_embed`` to ``tgt_size``, cached per shape."""
+    if abs_pos.size(1) == tgt_size:
+        return abs_pos
+    key = (
+        abs_pos.data_ptr(),
+        tuple(abs_pos.shape),
+        abs_pos.dtype,
+        abs_pos.device,
+        tgt_size,
+    )
+    hit = _ABS_POS_CACHE.get(key)
+    if hit is None:
+        hit = get_abs_pos_sam(abs_pos, tgt_size)
+        _ABS_POS_CACHE[key] = hit
+    return hit
+
+
+def _cached_clip_abs_pos(position_embedding: nn.Embedding, position_ids, size: int):
+    """Cached CLIP absolute positions for ``size`` tokens."""
+    weight = position_embedding.weight
+    key = (
+        weight.data_ptr(),
+        position_ids.data_ptr(),
+        weight.dtype,
+        weight.device,
+        size,
+    )
+    hit = _ABS_POS_CACHE.get(key)
+    if hit is None:
+        hit = get_abs_pos(position_embedding(position_ids), size)
+        _ABS_POS_CACHE[key] = hit
     return hit
 
 
@@ -539,8 +578,9 @@ class Attention(nn.Module):
         return x
 
     # A batch-8 1024px bias is 3 GiB; past this cap the query axis is chunked.
-    # 64 MiB keeps the peak allocation low on long multi-page batches.
-    _REL_POS_BIAS_MAX_BYTES = 64 * 1024 * 1024
+    # A3 measurements favor fewer large FIA calls; the 256-row floor still
+    # bounds the batch-8 chunk count and peak allocation.
+    _REL_POS_BIAS_MAX_BYTES = 512 * 1024 * 1024
     # Do not go below this many query rows per chunk; launch overhead dominates.
     _REL_POS_MIN_Q_CHUNK = 256
 
@@ -894,7 +934,7 @@ class ImageEncoderViT(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.patch_embed(x)
         if self.pos_embed is not None:
-            x = x + get_abs_pos_sam(self.pos_embed, x.size(1))
+            x = x + _cached_abs_pos_sam(self.pos_embed, x.size(1))
 
         for blk in self.blocks:
             x = blk(x)
@@ -990,8 +1030,8 @@ class CLIPVisionEmbeddings(nn.Module):
         class_embeds = self.class_embedding.expand(batch_size, 1, -1)
         embeddings = torch.cat([class_embeds, patch_embeds], dim=1)
 
-        embeddings = embeddings + get_abs_pos(
-            self.position_embedding(self.position_ids), embeddings.size(1)
+        embeddings = embeddings + _cached_clip_abs_pos(
+            self.position_embedding, self.position_ids, embeddings.size(1)
         )
         return embeddings
 
@@ -1024,7 +1064,24 @@ class NoTPAttention(torch.nn.Module):
         xqkv = self.qkv_proj(x)
         xqkv = xqkv.view(bsz, seqlen, 3, self.num_heads, self.head_dim)
 
-        if self.use_flash_attention:
+        if x.device.type == "npu":
+            # Token-major BSND is the QKV projection's natural layout. FIA also
+            # returns BSND, so the output goes directly to out_proj without a
+            # BNSD round trip. Numerics match SDPA on the OCR CLIP shapes.
+            import torch_npu
+
+            xq, xk, xv = xqkv.unbind(2)
+            output = torch_npu.npu_fusion_attention(
+                xq,
+                xk,
+                xv,
+                self.num_heads,
+                "BSND",
+                scale=self.head_dim**-0.5,
+                keep_prob=1.0,
+            )[0]
+            output = output.reshape(bsz, seqlen, -1)
+        elif self.use_flash_attention:
             xq, xk, xv = torch.split(xqkv, 1, dim=2)
             xq = xq.squeeze(2)
             xk = xk.squeeze(2)

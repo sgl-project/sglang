@@ -575,9 +575,11 @@ def _dash_sparse_attn_prefill_ref(
 ) -> None:
     """Block-driven DASH prefill for Ascend.
 
-    Queries are processed in tiles; each tile gathers the union of the pages its
-    queries selected plus the local window, so one gather and one matmul cover
-    hundreds of queries that previously ran one program each.
+    Queries are processed in tiles. Each tile gathers the dense logical block
+    prefix through its last causal block, so one gather and one matmul cover
+    hundreds of queries that previously ran one program each. Extra blocks are
+    hidden by the original top-k/local/causal mask; the dense form avoids a
+    sorted ``unique`` union and ``searchsorted`` on every tile.
 
     Everything stays in the ``[H, C, U*bs]`` layout the key matmul produces: the
     value matmul is then a batch-of-H bmm instead of a batch-of-C*H one, and the
@@ -590,12 +592,10 @@ def _dash_sparse_attn_prefill_ref(
     # The checkpoint is MHA; the layout below has no separate query-head axis.
     assert Hq == H, f"NPU DASH prefill needs MHA, got {Hq} q heads / {H} kv heads"
     bs = sparse_block_size
-    n_loc = local_blocks + 1
     dev = q.device
     has_bias = blk_bias is not None
     dt = q.dtype
     off_bs = torch.arange(bs, device=dev)
-    off_loc = torch.arange(n_loc, device=dev)
     # Both are batch host lists when the backend can supply them; tolist() here
     # would sync the device once per layer.
     cu_cpu = (
@@ -621,29 +621,26 @@ def _dash_sparse_attn_prefill_ref(
             kv_len = qp + 1
             qb = qp // bs
 
+            # The causal blocks form a dense logical prefix. The old exact union
+            # sorted top-k and local block ids on every tile, although its working
+            # set is already close to this prefix on the target page shapes. Keep
+            # the same visibility mask, but address the dense columns directly.
+            U = min(int(bt.shape[0]), (base + c1 - 1 - a0) // bs + 1)
+            logical = torch.arange(U, device=dev)
             ids = idx_all[c0:c1]
-            valid = ids >= 0
-            safe = ids.clamp(min=0)
-            loc_ids = (qb[:, None] - off_loc[None, :]).clamp(min=0)
+            valid = (ids >= 0) & (ids < U)
+            safe = ids.clamp(min=0, max=U - 1)
 
-            union = torch.unique(torch.cat([safe.flatten(), loc_ids.flatten()]))
-            rem_r = torch.searchsorted(union, safe)
-            rem_l = torch.searchsorted(union, loc_ids)
-            U = union.numel()
-
-            # Selected / local blocks, one entry per (query, block). Padding
-            # slots (-1) resolve to block 0; a plain 2-D scatter lets them clear
-            # a real slot's flag for that block, so write valid slots only.
+            # Padding slots (-1) resolve to block 0; write valid remote slots
+            # only so they cannot select block 0 accidentally.
             keep = valid.flatten()
             flat_sel = torch.arange(C * ids.shape[1], device=dev)
-            dst = (flat_sel // ids.shape[1] * U + rem_r.flatten())[keep]
+            dst = (flat_sel // ids.shape[1] * U + safe.flatten())[keep]
             sel = torch.zeros(C * U, dtype=torch.bool, device=dev)
             sel.scatter_(0, dst, True)
             sel = sel.view(C, U)
-            loc = torch.zeros(C, U, dtype=torch.bool, device=dev)
-            loc.scatter_(1, rem_l, True)
 
-            pages = bt.index_select(0, union)
+            pages = bt[:U]
             k_u = (
                 k_cache.index_select(0, pages).permute(2, 0, 1, 3).reshape(H, U * bs, D)
             )
@@ -654,7 +651,7 @@ def _dash_sparse_attn_prefill_ref(
             qh = q[c0:c1].permute(1, 0, 2).contiguous()
             lg = torch.bmm(qh, k_u.transpose(1, 2)).float().mul_(sm_scale)  # [H, C, N]
 
-            pos_u = (union[:, None] * bs + off_bs[None, :]).view(1, 1, U, bs)
+            pos_u = (logical[:, None] * bs + off_bs[None, :]).view(1, 1, U, bs)
             ls4 = ls.view(1, C, 1, 1)
             kvl4 = kv_len.view(1, C, 1, 1)
             qp4 = qp.view(1, C, 1, 1)
@@ -662,9 +659,7 @@ def _dash_sparse_attn_prefill_ref(
             before_local = pos_u < ls4
             if has_bias:
                 bias_flat = torch.zeros(C * U, dtype=torch.float32, device=dev)
-                bias_flat.scatter_(
-                    0, dst, bias_all[c0:c1].float().flatten()[keep]
-                )
+                bias_flat.scatter_(0, dst, bias_all[c0:c1].float().flatten()[keep])
                 # Train parity: the local window contributes without bias, so a
                 # selected block carries its bias only strictly below ls.
                 lg = lg.view(H, C, U, bs) + bias_flat.view(1, C, U, 1) * (
@@ -674,8 +669,7 @@ def _dash_sparse_attn_prefill_ref(
                 lg = lg.view(H, C, U, bs)
 
             allow = (
-                sel.view(1, C, U, 1) & before_local
-                | loc.view(1, C, U, 1) & (pos_u >= ls4) & (pos_u <= qp4)
+                sel.view(1, C, U, 1) & before_local | (pos_u >= ls4) & (pos_u <= qp4)
             ) & tail
             empty = ~allow.any(dim=-1).any(dim=-1)  # [1, C]
             lg = lg.masked_fill(~allow, float("-inf"))
