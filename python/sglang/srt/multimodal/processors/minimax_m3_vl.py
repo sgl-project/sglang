@@ -5,6 +5,7 @@
 import asyncio
 import itertools
 import math
+from contextlib import nullcontext
 from functools import cached_property, partial
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -559,6 +560,7 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
             video_token=self.VIDEO_TOKEN,
             video_token_id=self.VIDEO_TOKEN_ID,
         ).build(_processor)
+        self._init_media_decode_slots()
 
     preserve_processor_input_ids = True
 
@@ -701,36 +703,48 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         )
 
         images_resized, video_metadata = False, None
-        if base_output.images or base_output.videos:
-            resize = partial(
-                self._resize_loaded_media,
-                images=base_output.images,
-                videos=base_output.videos,
-                image_data=image_data,
-                video_data=video_data,
-            )
-            # On the event loop this per-image work stalls the other requests;
-            # a lone request skips the worker round trip, which costs it latency.
-            if self._requests_in_flight > 1:
-                resized = await asyncio.get_running_loop().run_in_executor(
-                    self.io_executor, resize
+        decodes_videos = bool(base_output.videos)
+        async with self.media_decode_slots if decodes_videos else nullcontext():
+            if base_output.images or base_output.videos:
+                resize = partial(
+                    self._resize_loaded_media,
+                    images=base_output.images,
+                    videos=base_output.videos,
+                    image_data=image_data,
+                    video_data=video_data,
                 )
-            else:
-                resized = resize()
-            (
-                base_output.images,
-                images_resized,
-                base_output.videos,
-                video_metadata,
-            ) = resized
+                # On the event loop this per-image work stalls the other requests;
+                # a lone request skips the worker round trip, which costs it latency.
+                if self._requests_in_flight > 1:
+                    # one video request decodes at a time, as on the event loop
+                    resized = await asyncio.get_running_loop().run_in_executor(
+                        (
+                            self.video_preprocess_executor
+                            if decodes_videos
+                            else self.io_executor
+                        ),
+                        resize,
+                    )
+                else:
+                    resized = resize()
+                (
+                    base_output.images,
+                    images_resized,
+                    base_output.videos,
+                    video_metadata,
+                ) = resized
+                del resize, resized
 
-        mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
-            base_output=base_output,
-            mm_tokens=self.mm_tokens,
-            video_metadata=video_metadata,
-            **({"images_resized": True} if images_resized else {}),
-            **({"input_ids": input_text} if isinstance(input_text, list) else {}),
-        )
+            mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
+                base_output=base_output,
+                mm_tokens=self.mm_tokens,
+                video_metadata=video_metadata,
+                **({"images_resized": True} if images_resized else {}),
+                **({"input_ids": input_text} if isinstance(input_text, list) else {}),
+            )
+            if decodes_videos:
+                # the slot bounds the decoded frames, so they go before it is released
+                base_output.videos = None
 
         return MultimodalProcessorOutput(
             input_ids=input_ids.tolist() if hasattr(input_ids, "tolist") else input_ids,
