@@ -1,14 +1,15 @@
-// Single-export interactive directory for /cookbook/browse/by-modality and
-// /cookbook/browse/by-use-case. Mintlify isolates each snippet export at
-// hydration and forbids cross-snippet imports, so helpers live inside this
-// component and cookbookModelIndex arrives via the `index` prop.
+// Shared by the cookbook browse pages and section overviews.
+// Mintlify isolates exports at hydration, so helpers live here and the
+// generated cookbookModelIndex arrives via the `index` prop.
 
-export const ModelDirectory = ({ index, mode = "modalities" }) => {
-  const models = (index && index.models) || [];
+export const ModelDirectory = ({ index, mode = "modalities", section }) => {
+  const allModels = index?.models || [];
+  const models = section ? allModels.filter((m) => m.section === section) : allModels;
   const vocab = (index && index.vocabulary) || {};
   const modLabels = vocab.modalities || {};
   const useCaseLabels = vocab.use_cases || {};
   const isUseCases = mode === "use-cases";
+  const tagPage = section ? "" : "/cookbook/browse/by-modality";
 
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
   const textPreviewLimit = 24;
@@ -16,11 +17,10 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   const modKeys = [
     ...modOrderBase.filter((k) => hasOwn(modLabels, k)),
     ...Object.keys(modLabels).filter((k) => !modOrderBase.includes(k)),
-  ];
+  ].filter((k) => !section || models.some((m) => m.modalities.includes(k)));
   const useCaseKeys = Object.keys(useCaseLabels);
 
-  const [selected, setSelected] = useState(null);
-  const [roleModality, setRoleModality] = useState(null);
+  const [hash, setHash] = useState("");
   const [query, setQuery] = useState("");
   const [filters, setFilters] = useState([]);
   const [suggestOpen, setSuggestOpen] = useState(false);
@@ -40,52 +40,11 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       if (hasOwn(useCaseLabels, slug)) return { selected: slug, roleModality: null };
       return { selected: null, roleModality: null };
     }
-    if (hasOwn(modLabels, slug)) return { selected: slug, roleModality: null };
+    if (modKeys.includes(slug)) return { selected: slug, roleModality: null };
     return { selected: null, roleModality: null };
   };
 
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const syncFromHash = () => {
-      const next = parseHash(window.location.hash);
-      setSelected(next.selected);
-      setRoleModality(next.roleModality);
-    };
-    syncFromHash();
-    window.addEventListener("hashchange", syncFromHash);
-    window.addEventListener("popstate", syncFromHash);
-    return () => {
-      window.removeEventListener("hashchange", syncFromHash);
-      window.removeEventListener("popstate", syncFromHash);
-    };
-  }, [isUseCases]);
-
-  const writeHash = (nextSelected) => {
-    if (typeof window === "undefined") return;
-    const hash = nextSelected ? `#${nextSelected}` : "";
-    const base = `${window.location.pathname}${window.location.search}`;
-    const target = hash ? `${base}${hash}` : base;
-    if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== target) {
-      window.history.pushState(window.history.state, "", target);
-    }
-  };
-
-  const toggleTag = (tag) => {
-    const next = selected === tag && !roleModality ? null : tag;
-    setSelected(next);
-    setRoleModality(null);
-    writeHash(next);
-  };
-
-  const resetAll = () => {
-    setSelected(null);
-    setRoleModality(null);
-    setQuery("");
-    setFilters([]);
-    setSuggestOpen(false);
-    writeHash(null);
-  };
-
+  const { selected, roleModality } = parseHash(hash);
   const cleanText = (raw) => {
     if (!raw || typeof raw !== "string") return "";
     return raw
@@ -115,6 +74,56 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       id, terms: [useCaseLabels[id], ...(id === "reranking" ? ["reranker"] : [])], field: "use_cases",
     })),
   ];
+  // Keep the existing modality, use-case and robotics deep links. Repeated
+  // tag parameters narrow the result set without taking over the fragment.
+  useEffect(() => {
+    const sync = () => {
+      const url = new URL(window.location.href);
+      const ids = new Set(url.searchParams.getAll("tag"));
+      setHash(url.hash);
+      setFilters([...ids].map((id) => tags.find((t) => t.id === id)).filter(Boolean));
+    };
+    sync();
+    window.addEventListener("hashchange", sync);
+    window.addEventListener("popstate", sync);
+    return () => {
+      window.removeEventListener("hashchange", sync);
+      window.removeEventListener("popstate", sync);
+    };
+  }, [isUseCases, index]);
+
+  const navigate = (nextHash, nextFilters) => {
+    const url = new URL(window.location.href);
+    url.hash = nextHash;
+    url.searchParams.delete("tag");
+    for (const tag of nextFilters) url.searchParams.append("tag", tag.id);
+    if (url.href !== window.location.href) window.history.pushState(window.history.state, "", url);
+    setHash(url.hash);
+    setFilters(nextFilters);
+  };
+  const toggleTag = (id) => navigate(selected === id && !roleModality ? "" : id, filters);
+  const clearSearch = () => {
+    setQuery("");
+    setSuggestOpen(false);
+    setCursor(0);
+  };
+  const resetAll = () => {
+    navigate("", []);
+    clearSearch();
+  };
+  // Card tags link to all matches. A fragment-only or same-URL navigation
+  // can leave the current component mounted with the old search still active.
+  const onTagClick = (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    clearSearch();
+    if (section) {
+      event.preventDefault();
+      const { hash, searchParams } = new URL(event.currentTarget.href);
+      const id = searchParams.get("tag");
+      navigate(hash, hash ? [] : tags.filter((tag) => tag.id === id));
+    }
+  };
+
   const hasTag = (m, tag) => (m[tag.field] || []).includes(tag.id);
   const exactTag = tags.find((tag) => tag.terms.some((term) => normalize(term) === trimmedQuery));
   // In a mixed query ("vlm Chroma"), the umbrella preset's label isn't
@@ -182,10 +191,8 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       return;
     }
     if (item.tag.field === facetField) toggleTag(item.tag.id);
-    else setFilters((prev) => [...prev, item.tag]);
-    setQuery("");
-    setSuggestOpen(false);
-    setCursor(0);
+    else navigate(hash, [...filters, item.tag]);
+    clearSearch();
   };
 
   const renderModalityBlurb = (tag) => {
@@ -240,26 +247,29 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
           const desc = cleanText(m.description);
           return (
             <div key={m.href} className="sgc-model-item" role="listitem">
-              <a className="sgc-model-card" href={m.href}>
-                <span className="sgc-model-card-vendor">{m.vendor}</span>
-                <span className="sgc-model-card-title">{m.title}</span>
-                {desc && !compact ? (
-                  <span className="sgc-model-card-description" title={desc}>
-                    {desc}
-                  </span>
-                ) : null}
-                <span className="sgc-model-card-tags">
-                  {(m.modalities || []).map((tag) => (
-                    <span
-                      key={tag}
-                      className="sgc-model-tag"
-                      data-current={tag === highlightTag ? "true" : undefined}
-                    >
-                      {modLabels[tag] || tag}
-                    </span>
+              <div className="sgc-model-card">
+                <a className="sgc-model-card-link" href={m.href}>
+                  <span className="sgc-model-card-vendor">{m.vendor}</span>
+                  <span className="sgc-model-card-title">{m.title}</span>
+                  {desc && !compact ? (
+                    <span className="sgc-model-card-description" title={desc}>{desc}</span>
+                  ) : null}
+                </a>
+                <div className="sgc-model-card-tags">
+                  {m.modalities.map((id) => (
+                    <a key={id} className="sgc-model-tag" href={`${tagPage}#${id}`} onClick={onTagClick}
+                      data-current={id === highlightTag ? "true" : undefined}>
+                      {modLabels[id]}
+                    </a>
                   ))}
-                </span>
-              </a>
+                  {[...(m.capabilities || []), ...m.use_cases.filter((id) => vocab.tasks?.includes(id))].map((id) => (
+                    <a key={id} className="sgc-model-tag" href={`${tagPage}?tag=${id}`} onClick={onTagClick}
+                      data-current={filters.some((f) => f.id === id) ? "true" : undefined}>
+                      {capabilities[id]?.[0] || useCaseLabels[id]}
+                    </a>
+                  ))}
+                </div>
+              </div>
             </div>
           );
         })}
@@ -314,7 +324,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
 
   const useCaseBlurbs = {
     "vlm-mllm": "Language models with visual or other non-text inputs. Supported inputs can vary by checkpoint and serving configuration.",
-    dllm: "Diffusion language models that generate text through parallel block or canvas denoising.",
+    dllm: "Diffusion and hybrid language models. Check each recipe for supported decoding modes; some serve only the autoregressive path.",
     ocr: "Dedicated optical character recognition and document-parsing models for multi-page text, tables, formulas, and charts.",
     embeddings: "Encode each input as a vector for similarity search or retrieval.",
     reranking: "Score candidate documents against a query to reorder search results.",
@@ -607,7 +617,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
           <div className="sgc-dir-pills" role="group" aria-label="Selected tags">
             {filters.map((tag) => (
               <button key={tag.id} type="button" className="sgc-pill" aria-label={`Remove ${tag.terms[0]} filter`}
-                onClick={() => setFilters((prev) => prev.filter((f) => f.id !== tag.id))}>
+                onClick={() => navigate(hash, filters.filter((f) => f.id !== tag.id))}>
                 {tag.terms[0]} <span aria-hidden="true">&times;</span>
               </button>
             ))}
@@ -622,11 +632,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
               className="sgc-pill"
               aria-pressed={selected === null && roleModality === null ? "true" : "false"}
               data-active={selected === null && roleModality === null ? "true" : undefined}
-              onClick={() => {
-                setSelected(null);
-                setRoleModality(null);
-                writeHash(null);
-              }}
+              onClick={() => navigate("", filters)}
             >
               <span>{isUseCases ? "All use cases" : "All"}</span>
               {!isUseCases ? <span className="sgc-pill-count">{matches.length}</span> : null}
