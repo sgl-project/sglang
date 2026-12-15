@@ -292,6 +292,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         Call before CUDA graph capture: captured graphs keep the old addresses."""
         relocate_local_expert_parameters(self, stacks)
 
+    def pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
+        """Public for plugins; the BF16 weight the fused norm + FP4 quantization reads."""
+        return self._pre_norm_weight(pre_expert_norm)
+
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
         weight = pre_expert_norm._get_effective_weight()
         cached = getattr(self, "_pre_norm_weight_cache", (None, None))
@@ -366,6 +370,24 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=torch.bfloat16,
         )
         return FlashinferCombineInput(combine_payload)
+
+    def finalize_deferred_output(
+        self,
+        deferred_output,
+        *,
+        num_tokens: int,
+        post_expert_norm: Optional[nn.Module],
+        out_dtype: torch.dtype,
+        ar_workspace: FinalizePushWorkspace | None = None,
+    ) -> torch.Tensor:
+        """Public for plugins; fused with the TP all-reduce when ``ar_workspace`` is set."""
+        return self._finalize_deferred_output(
+            deferred_output,
+            num_tokens=num_tokens,
+            post_expert_norm=post_expert_norm,
+            out_dtype=out_dtype,
+            ar_workspace=ar_workspace,
+        )
 
     def _finalize_deferred_output(
         self,
