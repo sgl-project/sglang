@@ -61,7 +61,17 @@ class GPTQXPULinearKernel:
         scales = layer.scales.data  # [K // gs, N]
         codes = unpack_gptq_qweight(layer.qweight.data, bits=weight_bits)  # [K, N]
         zp = self._zero_points(layer.qzeros.data, weight_bits=weight_bits)
-        g_idx = layer.g_idx.data.to(torch.int64)  # [K], also covers desc_act
+        if self.quant_config.desc_act:
+            # Act-order scales are not sharded, so the global g_idx indexes them.
+            g_idx = layer.g_idx.data.to(torch.int64)  # [K]
+        else:
+            # Row-parallel layers shard scales to this rank's K;
+            # the loaded g_idx keeps global ids, so index groups locally.
+            group_size = self.quant_config.group_size
+            k = codes.shape[0]
+            g_idx = torch.arange(k, device=codes.device) // (
+                group_size if group_size != -1 else k
+            )
         weight = (codes - zp[g_idx]).to(scales.dtype) * scales[g_idx]  # [K, N]
 
         replace_parameter(layer, "qweight", weight.t().contiguous())  # [N, K]

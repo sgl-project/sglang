@@ -192,8 +192,29 @@ class TestXPUInt4DenseKernel(CustomTestCase):
                     8, 256, 128, 32, torch.bfloat16, False, "", bits=bits, sym=True
                 )
 
+    def test_gptq_non_int4_row_parallel_shard(self):
+        """A row-parallel 8-bit layer on TP rank > 0 holds this rank's scales but the
+        checkpoint's global g_idx; it must index this rank's groups, not past them.
+        """
+        for rank in (1, 3):
+            with self.subTest(rank=rank):
+                self._run_gptq(
+                    8, 256, 128, 32, torch.bfloat16, False, "", bits=8, g_idx_rank=rank
+                )
+
     def _run_gptq(
-        self, m, k, n, gs, dtype, desc_act, fmt, tp_size=1, bits=4, sym=False
+        self,
+        m,
+        k,
+        n,
+        gs,
+        dtype,
+        desc_act,
+        fmt,
+        tp_size=1,
+        bits=4,
+        sym=False,
+        g_idx_rank=0,
     ):
         from sglang.srt.hardware_backend.xpu.quantization.gptq_kernels import (
             GPTQXPULinearKernel,
@@ -232,7 +253,8 @@ class TestXPUInt4DenseKernel(CustomTestCase):
             _gptq_pack_qzeros(zc, bits), requires_grad=False
         )
         layer.scales = torch.nn.Parameter(scales, requires_grad=False)
-        layer.g_idx = torch.nn.Parameter(g_idx, requires_grad=False)
+        # A row-parallel shard's g_idx is narrowed from the full K: ids start at rank * ng.
+        layer.g_idx = torch.nn.Parameter(g_idx + g_idx_rank * ng, requires_grad=False)
 
         kernel = GPTQXPULinearKernel(_gptq_config(gs, desc_act, fmt, bits, sym))
         layer.tp_group = SimpleNamespace(world_size=tp_size)
