@@ -1763,6 +1763,7 @@ class TestXPUGraphMetadata(CustomTestCase):
             self.assertEqual(wr_out.shape, wr_in.shape)
             self.assertEqual(wr_out.stride(), wr_in.stride())
             self.assertEqual(wr_out.dtype, wr_in.dtype)
+            self.assertIs(wr_out._base, wr_in)
 
             mla_out = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)
             q_nope = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)

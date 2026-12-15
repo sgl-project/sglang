@@ -109,7 +109,11 @@ def register_fake_ops() -> None:
     all_op_names = set(torch._C._dispatch_get_all_op_names())
 
     def register_fake(
-        op_name: str, fake_impl, *, require_void_return: bool = False
+        op_name: str,
+        fake_impl,
+        *,
+        require_void_return: bool = False,
+        warn_on_error: bool = False,
     ) -> None:
         qual_name = f"sgl_kernel::{op_name}"
         op = getattr(getattr(torch.ops, "sgl_kernel", None), op_name, None)
@@ -127,13 +131,14 @@ def register_fake_ops() -> None:
             return
         try:
             torch.library.register_fake(qual_name)(fake_impl)
-        except (RuntimeError, AttributeError, ValueError):
-            logger.debug("XPU graph fake is unavailable for %s", op_name)
+        except (RuntimeError, AttributeError, ValueError) as e:
+            log = logger.warning if warn_on_error else logger.debug
+            log("XPU graph fake is unavailable for %s: %s", op_name, e)
 
     def fake_inplace(*args, **kwargs):
         return None
 
-    register_fake("fwd", fake_fwd)
+    register_fake("fwd", fake_fwd, warn_on_error=True)
 
     # Automatically discover and register fake_inplace for all void-return sgl_kernel ops
     sgl_op_names = {
@@ -146,9 +151,8 @@ def register_fake_ops() -> None:
 
     register_fake(
         "weak_ref_tensor",
-        lambda tensor: torch.empty_strided(
-            tensor.shape, tensor.stride(), dtype=tensor.dtype, device=tensor.device
-        ),
+        lambda tensor: tensor.view_as(tensor),
+        warn_on_error=True,
     )
     if any(n.startswith("sgl_kernel::") for n in all_op_names):
         _fake_ops_registered = True
