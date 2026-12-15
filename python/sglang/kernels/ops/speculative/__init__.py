@@ -61,6 +61,15 @@ del _mod, _fn
 
 register_kernel(
     KernelSpec(
+        op="speculative.mark_copy_lengths",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.qsa_primts:mark_copy_lengths",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="speculative.simulated_accept",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.speculative.simulated_accept:simulated_accept",

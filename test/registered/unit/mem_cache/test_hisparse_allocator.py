@@ -1,5 +1,6 @@
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -78,6 +79,48 @@ class TestHiSparseDecodeRemap(CustomTestCase):
                     allocator.full_to_hisparse_device_index_mapping[out_loc],
                     coordinator.req_to_device_buffer[:, 2],
                 )
+
+
+class TestQSAFP4HiSparseCapacity(CustomTestCase):
+    def test_signed_lru_slot_capacity(self):
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP4E4M3Block16KVCacheMethod,
+        )
+        from sglang.srt.managers import hisparse_coordinator
+        from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
+        allocator = MagicMock(spec=HiSparseTokenToKVPoolAllocator, compress_ratio=1)
+        allocator.get_kvcache.return_value = MagicMock(
+            spec=QSATokenToKVPool,
+            qsa_token_topk=2048,
+            qsa_compress_ratio=4,
+            full_attention_layer_id_mapping={3: 0},
+        )
+        device_pool = allocator.get_hisparse_kvcache.return_value
+        device_pool.page_size = 64
+        device_pool.layer_num = 1
+        device_pool.quant_method = FP4E4M3Block16KVCacheMethod()
+        req_pool = SimpleNamespace(
+            req_to_token=torch.empty((1, 64), dtype=torch.int32), row_width=64
+        )
+
+        def coordinator(capacity):
+            return hisparse_coordinator.HiSparseCoordinator(
+                req_pool, allocator, 2048, capacity, "cpu", None
+            )
+
+        with (
+            patch.object(hisparse_coordinator, "HiSparseFP4TokenToKVPoolHost"),
+            patch.object(hisparse_coordinator, "device_module", torch.cpu),
+            patch.object(torch.distributed, "get_world_size", return_value=1),
+        ):
+            for capacity in (2112, 32768):
+                with self.subTest(capacity=capacity):
+                    lru = coordinator(capacity).lru_slots[0, 0]
+                    self.assertEqual(lru.dtype, torch.int16)
+                    self.assertEqual(lru[-1].item(), capacity - 1)
+            with self.assertRaisesRegex(ValueError, "32768.*int16"):
+                coordinator(32832)
 
 
 class TestDeepSeekV4HiSparseAllocator(CustomTestCase):

@@ -494,6 +494,7 @@ def _resolve_fused_scale(
 class ReqToTokenPool:
     """A memory pool that maps a request to its token locations."""
 
+    primts_faults: Optional[torch.Tensor] = None
     enable_mamba_extra_buffer_lazy: bool = False
     # Static rows bind no request sub-pool units (`RequestTable.binds_row_units`).
     binds_row_units: bool = False
