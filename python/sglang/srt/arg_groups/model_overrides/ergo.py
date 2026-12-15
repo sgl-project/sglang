@@ -53,10 +53,13 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         # runner would dequantize all 1.1T expert parameters to BF16.
         if not platform.is_gfx95:
             raise ValueError("Ergo on ROCm requires gfx950 (MI350X/MI355X).")
-        if quant != "mxfp4":
+        # The checkpoint itself must be MXFP4: --quantization mxfp4 on a BF16 or FP8
+        # checkpoint would build the gated online-quant MoE and fail late in the load.
+        ckpt_quant = get_quantization_config(hf_config)
+        if ckpt_quant != "mxfp4" or cfg.quantization not in (None, "mxfp4"):
             raise ValueError(
-                "Ergo on ROCm supports the MXFP4 checkpoint only; "
-                f"got quantization {quant!r}."
+                "Ergo on ROCm supports the MXFP4 checkpoint only; got checkpoint "
+                f"quantization {ckpt_quant!r} and --quantization {cfg.quantization!r}."
             )
         if cfg.moe_runner_backend not in ("auto", "aiter"):
             raise ValueError(

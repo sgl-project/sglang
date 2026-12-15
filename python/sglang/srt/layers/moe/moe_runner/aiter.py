@@ -184,7 +184,11 @@ class AiterRunnerCore(MoeRunnerCore):
         running_state: dict,
         hooks: Optional[Any] = None,
     ) -> AiterRunnerOutput:
-        if self.config.activation == "relu2" and not self.config.is_gated:
+        if (
+            self.config.activation == "relu2"
+            and not self.config.is_gated
+            and quant_info.quant_type == AiterQuantType.PER_1X32
+        ):
             return self._run_relu2_routes(runner_input, quant_info)
 
         if self.config.no_combine and not _aiter_fused_moe_supports_no_combine():
