@@ -13,10 +13,36 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
+def _make_backend():
+    runner = Mock(device="cpu", model=torch.nn.Identity(), page_size=1)
+    runner.req_to_token_pool.size = 1
+    runner.req_to_token_pool.row_width = 4
+    runner.model_config.qk_rope_head_dim = 0
+    # Exercise the backend constructor without FlashInfer or pinned CPU memory.
+    zeros = torch.zeros
+    with (
+        patch.object(mla, "get_buffer", return_value=torch.empty(0)),
+        patch.object(mla, "get_cuda_graph_max_batch_size", return_value=1),
+        patch.object(mla, "get_schedule") as schedule,
+        patch.object(mla, "get_disagg"),
+        patch.object(mla, "get_platform"),
+        patch.object(mla, "BatchPrefillWithRaggedKVCacheWrapper", create=True),
+        patch.object(mla, "BatchMLAPagedAttentionWrapper", create=True),
+        patch.object(mla, "FlashInferMLAIndicesUpdaterDecode"),
+        patch.object(mla, "FlashInferMLAIndicesUpdaterPrefill"),
+        patch.object(
+            torch,
+            "zeros",
+            side_effect=lambda *args, **kw: zeros(*args, **dict(kw, pin_memory=False)),
+        ),
+    ):
+        schedule.return_value.disable_chunked_prefix_cache = True
+        return mla.FlashInferMLAAttnBackend(runner)
+
+
 class TestFlashInferMLAZeroRope(CustomTestCase):
     def test_paged_query_shapes(self):
-        backend = mla.FlashInferMLAAttnBackend.__new__(mla.FlashInferMLAAttnBackend)
-        backend.token_to_kv_pool = Mock()
+        backend = _make_backend()
         batch = SimpleNamespace(attn_attend_prefix_cache=None, attn_dcp_metadata=None)
         heads, width = 8, 128
         for tokens, rope in [(4, 0), (0, 0), (4, 64)]:
@@ -58,9 +84,7 @@ class TestFlashInferMLAZeroRope(CustomTestCase):
                         torch.testing.assert_close(out, q.flatten(1))
 
     def test_nope_prefill_uses_paged_wrapper(self):
-        backend = mla.FlashInferMLAAttnBackend.__new__(mla.FlashInferMLAAttnBackend)
-        backend.prefill_wrapper_paged = object()
-        backend.indices_updater_prefill = Mock()
+        backend = _make_backend()
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             spec_info=None,
