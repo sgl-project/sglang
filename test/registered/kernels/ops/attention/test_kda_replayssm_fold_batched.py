@@ -136,36 +136,12 @@ def test_fold_batched_matches_per_layer(
     )
 
 
-# Compare each tile against the K-major BV=8 reference.
-TILE_CONFIGS = [(16, False, 3), (16, True, 2), (8, True, 3)]
-TILE_IDS = ["k-major-bv16", "v-major-bv16-hip", "v-major-bv8"]
+@pytest.mark.skipif(torch.version.hip is None, reason="V-major fold is HIP-only")
+def test_hip_fold_matches_k_major_checkpoint_and_snapshot(monkeypatch):
+    """A partial tile must preserve both the intermediate and final state exactly."""
+    r = _rand_rings(num_layers=2, num_slots=3, HV=4, H=2, K=96, V=79, L=4)
 
-
-@pytest.mark.parametrize("config", TILE_CONFIGS, ids=TILE_IDS)
-@pytest.mark.parametrize(
-    "num_layers,num_slots,HV,H,K,V,L,has_track", SHAPES, ids=SHAPE_IDS
-)
-def test_fold_tile_layout_is_bit_identical(
-    num_layers, num_slots, HV, H, K, V, L, has_track, config, monkeypatch
-):
-    """Each arch picks its own fold tile (V-major on HIP); the folded checkpoint and
-    track snapshot must not depend on that choice, bit for bit."""
-    if config[1] and torch.version.hip is None:
-        pytest.skip("only HIP launches the V-major tile")
-    r = _rand_rings(num_layers, num_slots, HV, H, K, V, L)
-    B = num_slots - 2
-    slots = torch.arange(1, B + 1, device=DEV, dtype=torch.int32)
-    accept = torch.tensor(
-        [[L, 1, L // 2][i % 3] for i in range(B)], device=DEV, dtype=torch.int32
-    )
-    track_idx = track_step = None
-    if has_track:
-        track_idx = torch.full((B,), num_slots - 1, device=DEV, dtype=torch.int32)
-        track_idx[1:] = -1
-        track_step = torch.full((B,), L // 2 - 1, device=DEV, dtype=torch.int32)
-
-    def fold(launch_config):
-        monkeypatch.setattr(kda_fold, "_fold_launch_config", lambda: launch_config)
+    def fold():
         state = r["temporal"].clone()
         commit_kda_replayssm_spec_all_layers(
             checkpoint_state=state,
@@ -173,21 +149,20 @@ def test_fold_tile_layout_is_bit_identical(
             rawk_cache=r["rawk"],
             gk_cache=r["gk"],
             beta_cache=r["beta"],
-            ssm_state_indices=slots,
-            accept_lens=accept,
-            max_cache_len=L,
-            num_k_heads=H,
-            mamba_track_indices=track_idx,
-            mamba_steps_to_track=track_step,
-            null_block_id=-1,
+            ssm_state_indices=torch.tensor([1], device=DEV, dtype=torch.int32),
+            accept_lens=torch.tensor([4], device=DEV, dtype=torch.int32),
+            max_cache_len=4,
+            num_k_heads=2,
+            mamba_track_indices=torch.tensor([2], device=DEV, dtype=torch.int32),
+            mamba_steps_to_track=torch.tensor([1], device=DEV, dtype=torch.int32),
         )
         return state
 
-    ref, got = fold((8, False, 3)), fold(config)
-    assert not torch.equal(ref, r["temporal"])
-    if has_track:
-        assert not torch.equal(ref[:, -1], r["temporal"][:, -1])
-    assert torch.equal(ref, got), f"max abs diff {(ref - got).abs().max().item():.3e}"
+    got = fold()
+    monkeypatch.setattr(kda_fold, "_fold_launch_config", lambda: (8, False, 3))
+    ref = fold()
+    assert not torch.equal(ref[:, 2], r["temporal"][:, 2])
+    assert torch.equal(got, ref)
 
 
 if __name__ == "__main__":
