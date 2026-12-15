@@ -127,10 +127,11 @@ def _mega_moe_mma_type(experts) -> str:
     return "fp8xfp8" if experts.w13_weight.dtype == torch.float8_e4m3fn else "fp8xfp4"
 
 
-# Each concurrent KV host/device copy stream on SM100+ launches 4 exclusive-SM
-# CTAs (HiCache TMA uses TMA_BLOCK_QUOTA=4 per stream across H2D load and D2H
-# backup; HiSparse uses _prefetch_copy_blocks=4 on prefetch_stream and 4-CTA
-# kernel backup on write_staging_stream in non-PD serving). Reserving 4 SMs per
+# Default sizing heuristic for concurrent KV host/device copy streams on SM100+:
+# HiCache TMA defaults to TMA_BLOCK_QUOTA=4 per stream across H2D load and D2H
+# backup, and HiSparse uses _prefetch_copy_blocks=4 on prefetch_stream alongside
+# write_staging_stream kernel backup in non-PD serving (actual CTA count can
+# vary with fallback/model kernels or quota overrides). Reserving 4 SMs per
 # active stream (capped at 8) lets concurrent IO overlap persistent MegaMoE
 # without stalling its whole-grid software barrier.
 _CONCURRENT_IO_STREAM_RESERVED_SMS = 4
@@ -155,22 +156,40 @@ def _concurrent_io_reserved_num_sms() -> int:
         return 0
     if memory.enable_hierarchical_cache and memory.hicache_io_backend == "kernel":
         return _CONCURRENT_IO_MAX_RESERVED_SMS
-    if not memory.enable_hisparse:
-        return 0
-    reserved = 0
-    if _hisparse_has_shared_index_prefetch:
-        reserved += _CONCURRENT_IO_STREAM_RESERVED_SMS
     try:
-        disagg_mode = get_disagg().disaggregation_mode
+        disagg = get_disagg()
+        disagg_mode = disagg.disaggregation_mode
+        role_switch = bool(getattr(disagg, "enable_pd_role_switch", False))
+        decode_offload = bool(
+            getattr(disagg, "disaggregation_decode_enable_offload_kvcache", False)
+        )
     except ValueError:
         disagg_mode = "null"
-    if disagg_mode == "null":
-        # Non-PD serving admits prefilled requests via admit_request_into_staging
-        # (overlapping write_staging_stream kernel backup with subsequent steps).
-        # PD decode skips staging (admit_request_direct) and ModelRunner waits
-        # for decode_backup_stream before replay, so PD decode without
-        # shared-index prefetch keeps the default 2-SM margin.
+        role_switch = False
+        decode_offload = False
+    reserved = 0
+    if (
+        decode_offload
+        and disagg_mode == "decode"
+        and memory.hicache_io_backend == "kernel"
+    ):
+        # DecodeKVCacheOffloadManager submits async D2H copies on its own
+        # HiCacheController without a forward-stream fence.
         reserved += _CONCURRENT_IO_STREAM_RESERVED_SMS
+    if memory.enable_hisparse and not (disagg_mode == "prefill" and not role_switch):
+        # Steady-state PD prefill only translates KV locations (does not run
+        # decode/verify swap-in prefetch) and skips admit_request_into_staging,
+        # so neither HiSparse copy stream overlaps MegaMoE.
+        if _hisparse_has_shared_index_prefetch:
+            reserved += _CONCURRENT_IO_STREAM_RESERVED_SMS
+        if disagg_mode == "null":
+            # Non-PD serving admits prefilled requests via
+            # admit_request_into_staging (overlapping write_staging_stream
+            # kernel backup with subsequent steps). PD decode skips staging
+            # (admit_request_direct) and ModelRunner waits for
+            # decode_backup_stream before replay, so PD decode without
+            # shared-index prefetch keeps the default 2-SM margin.
+            reserved += _CONCURRENT_IO_STREAM_RESERVED_SMS
     return min(reserved, _CONCURRENT_IO_MAX_RESERVED_SMS)
 
 
@@ -489,7 +508,8 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
 def allocate_mega_moe_buffers(
     model: torch.nn.Module,
     *,
-    hf_text_config=None,
+    model_config=None,
+    layer_info=None,
     is_draft_worker: bool = False,
 ) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
@@ -500,15 +520,26 @@ def allocate_mega_moe_buffers(
             enable_hisparse = get_memory().enable_hisparse
         except ValueError:
             enable_hisparse = False
-        if enable_hisparse and hf_text_config is not None:
+        if enable_hisparse and model_config is not None:
             from sglang.srt.managers.hisparse_coordinator import (
+                resolve_hisparse_kv_pool_layer_num,
                 resolve_shared_index_layers,
             )
 
-            has_prefetch = (
-                resolve_shared_index_layers(hf_text_config=hf_text_config, log=False)
-                is not None
-            )
+            hf_text_config = getattr(model_config, "hf_text_config", None)
+            if hf_text_config is not None:
+                kv_pool_layer_num = resolve_hisparse_kv_pool_layer_num(
+                    model_config=model_config,
+                    layer_info=layer_info,
+                )
+                has_prefetch = (
+                    resolve_shared_index_layers(
+                        hf_text_config=hf_text_config,
+                        layer_num=kv_pool_layer_num,
+                        log=False,
+                    )
+                    is not None
+                )
         configure_mega_moe_hisparse_prefetch(has_prefetch)
     a2a_backend = get_moe_a2a_backend()
     if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):

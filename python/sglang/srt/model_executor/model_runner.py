@@ -910,7 +910,8 @@ class ModelRunner:
         )
         allocate_mega_moe_buffers(
             self.model,
-            hf_text_config=self.model_config.hf_text_config,
+            model_config=self.model_config,
+            layer_info=self.layer_info,
             is_draft_worker=self.is_draft_worker,
         )
 

@@ -102,6 +102,7 @@ class HiSparseTokenStats(NamedTuple):
 def resolve_shared_index_layers(
     *,
     hf_text_config,
+    layer_num: Optional[int] = None,
     log: bool = True,
 ) -> Optional[List[bool]]:
     """Per-layer "reuses the previous layer's top-k index" pattern, or None.
@@ -149,7 +150,63 @@ def resolve_shared_index_layers(
                 "SGLANG_DISABLE_HISPARSE_PREFETCH; using synchronous swap-in."
             )
         return None
+    if layer_num is not None and len(pattern) != layer_num:
+        if log:
+            logger.warning(
+                "HiSparse shared-index prefetch disabled: pattern length %d != "
+                "KV pool layer_num %d; using synchronous swap-in.",
+                len(pattern),
+                layer_num,
+            )
+        return None
     return pattern
+
+
+def resolve_hisparse_kv_pool_layer_num(
+    *,
+    model_config,
+    layer_info=None,
+) -> Optional[int]:
+    """Return the HiSparse device KV pool's ``layer_num`` before pool creation.
+
+    Mirrors KVCacheConfigurator's pool-layer sizing so callers that run before
+    KV pool allocation (e.g. MegaMoE buffer sizing) apply the same
+    ``len(pattern) == layer_num`` check as ``_init_shared_index_prefetch``.
+    """
+    from sglang.srt.configs.hybrid_arch import mambaish_config
+
+    if model_config is None:
+        return None
+    if getattr(model_config, "is_hybrid_swa", False):
+        full_ids = (
+            getattr(layer_info, "full_attention_layer_ids", None)
+            if layer_info is not None
+            else getattr(model_config, "full_attention_layer_ids", None)
+        )
+        if full_ids is not None:
+            return len(full_ids)
+    mambaish = mambaish_config(model_config)
+    if mambaish is not None:
+        full_ids = getattr(mambaish, "full_attention_layer_ids", None)
+        if full_ids is not None:
+            start = getattr(layer_info, "start_layer", 0)
+            end = getattr(
+                layer_info,
+                "end_layer",
+                getattr(model_config, "num_hidden_layers", None),
+            )
+            if end is not None:
+                return sum(1 for i in full_ids if start <= i < end)
+            return len(full_ids)
+    if (
+        layer_info is not None
+        and getattr(layer_info, "num_effective_layers", None) is not None
+    ):
+        return layer_info.num_effective_layers
+    num_attn = getattr(model_config, "num_attention_layers", None)
+    if num_attn is not None:
+        return num_attn
+    return getattr(model_config, "num_hidden_layers", None)
 
 
 def _resolve_pool_layer_index(

@@ -185,7 +185,8 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         False,
                         146,
                     ),
-                    # HiCache kernel backend (4-CTA TMA load + backup) reserves 8 SMs.
+                    # HiCache kernel backend (4-CTA TMA load + backup) reserves 8 SMs,
+                    # including on PD prefill.
                     (
                         {
                             "enable_hierarchical_cache": True,
@@ -193,6 +194,36 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         },
                         False,
                         140,
+                    ),
+                    (
+                        {
+                            "enable_hierarchical_cache": True,
+                            "hicache_io_backend": "kernel",
+                            "disaggregation_mode": "prefill",
+                        },
+                        False,
+                        140,
+                    ),
+                    # PD decode async KV offload without hierarchical cache runs one
+                    # unfenced D2H stream on HiCacheController -> 4 SMs for kernel IO,
+                    # 2-SM margin for direct DMA.
+                    (
+                        {
+                            "disaggregation_mode": "decode",
+                            "disaggregation_decode_enable_offload_kvcache": True,
+                            "hicache_io_backend": "kernel",
+                        },
+                        False,
+                        144,
+                    ),
+                    (
+                        {
+                            "disaggregation_mode": "decode",
+                            "disaggregation_decode_enable_offload_kvcache": True,
+                            "hicache_io_backend": "direct",
+                        },
+                        False,
+                        146,
                     ),
                     # DeepSeek-V4 / non-shared-index PD decode HiSparse: no prefetch,
                     # direct-to-host skips staging, ModelRunner waits for backup ->
@@ -206,7 +237,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         False,
                         146,
                     ),
-                    # PD prefill HiSparse has no concurrent staging/prefetch -> 2 SMs.
+                    # PD prefill HiSparse skips both staging and decode/verify
+                    # swap-in prefetch, keeping the 2-SM margin even with shared
+                    # indices unless runtime PD role switching is enabled.
                     (
                         {
                             "enable_hisparse": True,
@@ -214,6 +247,25 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         },
                         False,
                         146,
+                    ),
+                    (
+                        {
+                            "enable_hisparse": True,
+                            "disaggregation_mode": "prefill",
+                        },
+                        True,
+                        146,
+                    ),
+                    # Defensive policy for hypothetical MegaMoE + PD role switch:
+                    # keep the 4-SM shared-index prefetch reservation across a flip.
+                    (
+                        {
+                            "enable_hisparse": True,
+                            "disaggregation_mode": "prefill",
+                            "enable_pd_role_switch": True,
+                        },
+                        True,
+                        144,
                     ),
                     # Shared-index PD decode HiSparse overlaps 4-CTA prefetch_stream -> 4 SMs.
                     (
@@ -295,17 +347,90 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 self.assertEqual(mock_is_set.call_count, 1)
                 self.assertEqual(mock_get_memory.call_count, 1)
 
-            # allocate_mega_moe_buffers resolves target shared-index prefetch and
-            # does not let a subsequent draft worker clobber the target setting.
-            shared_index_cfg = SimpleNamespace(
-                architectures=["Glm5NextForConditionalGeneration"],
-                index_topk=2048,
-                index_topk_freq=2,
+            # allocate_mega_moe_buffers resolves target shared-index prefetch with
+            # the HiSparse KV pool layer-count check and does not let a subsequent
+            # draft worker clobber the target setting.
+            from sglang.srt.configs.glm5_next import Glm5NextConfig
+            from sglang.srt.model_executor.model_runner_components.layer_setup import (
+                ModelLayerInfo,
+            )
+
+            def _make_model_config(
+                hf_cfg,
+                *,
+                num_hidden_layers: int,
+                num_attention_layers: int | None = None,
+                is_hybrid_swa: bool = False,
+                full_attention_layer_ids=None,
+            ):
+                hf_text_cfg = (
+                    hf_cfg.get_text_config()
+                    if hasattr(hf_cfg, "get_text_config")
+                    else hf_cfg
+                )
+                return SimpleNamespace(
+                    hf_config=hf_cfg,
+                    hf_text_config=hf_text_cfg,
+                    is_draft_model=False,
+                    is_hybrid_swa=is_hybrid_swa,
+                    full_attention_layer_ids=full_attention_layer_ids,
+                    num_hidden_layers=num_hidden_layers,
+                    num_attention_layers=(
+                        num_hidden_layers
+                        if num_attention_layers is None
+                        else num_attention_layers
+                    ),
+                    linear_attn_registry_result=None,
+                )
+
+            def _plain_hf_cfg(**kwargs):
+                cfg = SimpleNamespace(**kwargs)
+                cfg.get_text_config = lambda: cfg
+                return cfg
+
+            dense_shared_index_mc = _make_model_config(
+                _plain_hf_cfg(
+                    architectures=["GlmMoeDsaForCausalLM"],
+                    index_topk=2048,
+                    index_topk_freq=2,
+                    num_hidden_layers=4,
+                ),
                 num_hidden_layers=4,
             )
-            dsv4_cfg = SimpleNamespace(
-                architectures=["DeepseekV4ForCausalLM"],
-                index_topk=512,
+            dense_layer_info = ModelLayerInfo(
+                start_layer=0, end_layer=4, num_effective_layers=4
+            )
+            glm5_next_mc = _make_model_config(
+                Glm5NextConfig(
+                    architectures=["Glm5NextForConditionalGeneration"],
+                    num_hidden_layers=8,
+                    index_topk=2048,
+                    index_topk_freq=2,
+                ),
+                num_hidden_layers=8,
+            )
+            glm5_next_layer_info = ModelLayerInfo(
+                start_layer=0, end_layer=8, num_effective_layers=8
+            )
+            longcat_mc = _make_model_config(
+                _plain_hf_cfg(
+                    architectures=["LongcatFlashForCausalLM"],
+                    index_topk=2048,
+                    index_topk_freq=2,
+                    num_hidden_layers=4,
+                ),
+                num_hidden_layers=4,
+                num_attention_layers=8,
+            )
+            longcat_layer_info = ModelLayerInfo(
+                start_layer=0, end_layer=8, num_effective_layers=8
+            )
+            dsv4_mc = _make_model_config(
+                _plain_hf_cfg(
+                    architectures=["DeepseekV4ForCausalLM"],
+                    index_topk=512,
+                    num_hidden_layers=4,
+                ),
                 num_hidden_layers=4,
             )
             empty_model = torch.nn.Module()
@@ -323,24 +448,81 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     "get_moe_a2a_backend",
                     return_value=MoeA2ABackend.NONE,
                 ),
+                patch.object(
+                    envs.SGLANG_DISABLE_HISPARSE_PREFETCH,
+                    "get",
+                    return_value=False,
+                ),
                 get_context().override_server_args(
                     model_path="dummy",
                     enable_hisparse=True,
                     disaggregation_mode="decode",
                 ),
             ):
+                # Dense DSA with shared indices: pattern len (4) == pool layer_num (4) -> 144.
                 mega_moe.allocate_mega_moe_buffers(
-                    empty_model, hf_text_config=shared_index_cfg, is_draft_worker=False
+                    empty_model,
+                    model_config=dense_shared_index_mc,
+                    layer_info=dense_layer_info,
+                    is_draft_worker=False,
                 )
                 self.assertEqual(mega_moe._mega_moe_max_num_sms(), 144)
                 # Draft worker without shared-index config must not reset target cap.
                 mega_moe.allocate_mega_moe_buffers(
-                    empty_model, hf_text_config=dsv4_cfg, is_draft_worker=True
+                    empty_model,
+                    model_config=dsv4_mc,
+                    layer_info=dense_layer_info,
+                    is_draft_worker=True,
                 )
                 self.assertEqual(mega_moe._mega_moe_max_num_sms(), 144)
+                # layer_info.num_effective_layers takes precedence over model_config
+                # counts (e.g. looped models whose effective pool depth exceeds hidden layers).
+                mega_moe.allocate_mega_moe_buffers(
+                    empty_model,
+                    model_config=dense_shared_index_mc,
+                    layer_info=ModelLayerInfo(
+                        start_layer=0, end_layer=4, num_effective_layers=8
+                    ),
+                    is_draft_worker=False,
+                )
+                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 146)
+                # Kill switch disables shared-index prefetch and restores the 2-SM margin.
+                with patch.object(
+                    envs.SGLANG_DISABLE_HISPARSE_PREFETCH,
+                    "get",
+                    return_value=True,
+                ):
+                    mega_moe.allocate_mega_moe_buffers(
+                        empty_model,
+                        model_config=dense_shared_index_mc,
+                        layer_info=dense_layer_info,
+                        is_draft_worker=False,
+                    )
+                    self.assertEqual(mega_moe._mega_moe_max_num_sms(), 146)
+                # Hybrid GLM-5 Next: pattern covers all 8 hidden layers, but the
+                # HiSparse pool holds only the 2 full-attention layers -> prefetch
+                # is dropped and PD decode keeps the 2-SM margin (146).
+                mega_moe.allocate_mega_moe_buffers(
+                    empty_model,
+                    model_config=glm5_next_mc,
+                    layer_info=glm5_next_layer_info,
+                    is_draft_worker=False,
+                )
+                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 146)
+                # Doubled-attention DSA (Longcat): pattern len (4) != pool layer_num (8) -> 146.
+                mega_moe.allocate_mega_moe_buffers(
+                    empty_model,
+                    model_config=longcat_mc,
+                    layer_info=longcat_layer_info,
+                    is_draft_worker=False,
+                )
+                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 146)
                 # Target without shared-index prefetch (DeepSeek-V4 PD decode) -> 146.
                 mega_moe.allocate_mega_moe_buffers(
-                    empty_model, hf_text_config=dsv4_cfg, is_draft_worker=False
+                    empty_model,
+                    model_config=dsv4_mc,
+                    layer_info=dense_layer_info,
+                    is_draft_worker=False,
                 )
                 self.assertEqual(mega_moe._mega_moe_max_num_sms(), 146)
 
