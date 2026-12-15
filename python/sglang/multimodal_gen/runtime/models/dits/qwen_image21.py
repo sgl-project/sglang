@@ -27,6 +27,7 @@ from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_kv_triton import (
 from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_triton import (
     qknorm_complex_rope,
 )
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
     get_current_replay_token,
@@ -43,6 +44,7 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_part
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_parallel_rank,
+    get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention, USPAttention
 from sglang.multimodal_gen.runtime.layers.linear import (
@@ -55,7 +57,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitche
     ConvRotInt8ComfyKitchenLinearMethod,
     comfy_kitchen_swiglu_mlp,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context,
+    get_forward_context_or_none,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -864,9 +869,66 @@ class QwenImage21Attention(nn.Module):
                 )
         return out, prefix_output
 
+    def _can_overlap_target_projections(self, x):
+        if (
+            not _is_cuda
+            or get_sp_world_size() != 2
+            or torch.compiler.is_compiling()
+            or torch.is_grad_enabled()
+            or get_ulysses_parallel_world_size() != 2
+            or get_tp_world_size() != 1
+        ):
+            return False
+
+        # Leave the head-group pipeline and peer transports in control when enabled.
+        if (
+            envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS != 0
+            or envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+            or envs.SGLANG_DIFFUSION_IPC_A2A
+            or envs.SGLANG_DIFFUSION_IPC_A2A_MULTI is not False
+        ):
+            return False
+
+        return (
+            not self.target_attn.skip_sequence_parallel
+            and self.target_attn.sp_attention_mode == "ulysses"
+            and self.heads % 2 == 0
+            and x.is_cuda
+            and torch.cuda.get_device_capability(x.device) == (12, 0)
+            and all(
+                can_project_into(layer, x)
+                for layer in (self.to_q, self.to_k, self.to_v)
+            )
+        )
+
     def forward(
         self, x, ropes, prefixes, layouts, caches, prefix_pad, project_out=True
     ):
+        if (
+            x.shape[0] == 1
+            and len(layouts) == 1
+            and prefix_pad is None
+            and caches[0]
+            and self._can_overlap_target_projections(x)
+        ):
+            cache = caches[0]
+            shape = (self.heads, self.head_dim)
+            q = self.to_q(x)[0].unflatten(-1, shape)
+
+            def project_k():
+                k = self.to_k(x)[0].unflatten(-1, shape)
+                return apply_qk_norm_rope(k, self.norm_k, ropes[0])
+
+            out = self.target_attn.forward_ulysses_kv_prefix(
+                apply_qk_norm_rope(q, self.norm_q, ropes[0]),
+                cache["key"],
+                cache["value"],
+                project_k,
+                lambda: self.to_v(x)[0].unflatten(-1, shape),
+                get_forward_context().attn_metadata,
+            ).flatten(2)
+            return (self.to_out[0](out)[0] if project_out else out), [None]
+
         # batch target projections while retaining each sample's unpadded prefix
         packed = self._project_qkv_packed(x, layouts, caches)
         qkv = None
@@ -1047,6 +1109,12 @@ def _split_fused_gate_up_lora(adapter, *, ffn_dim):
 
 
 class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
+    # PrefixPad reads the row count only at eager attention breaks.
+    _bcg_host_inputs = ("prefix_pad",)
+    # The padder owns one immutable pack per request, CFG branch and bucket.
+    # All graph segments read it without writing to it. Only repeated replays
+    # of the same pack into the same graph can omit the input copy.
+    _bcg_readonly_inputs = ("prefix_kv",)
     _supported_attention_backends = {
         AttentionBackendEnum.FA,
         AttentionBackendEnum.SAGE_ATTN,
@@ -1068,6 +1136,25 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         "norm_out.",
         "proj_out.",
     )
+
+    @staticmethod
+    def _bcg_owns_input(tensor: torch.Tensor) -> bool:
+        # Direct callers may pass arbitrary aliases as prefix_kv. Only the
+        # current branch's private pack has the immutable-after-prefill contract.
+        context = get_forward_context_or_none()
+        batch = context.forward_batch if context else None
+        if not getattr(batch, "extra", None):
+            return False
+        branch = (
+            "qwen21_negative"
+            if getattr(batch, "is_cfg_negative", False)
+            else "qwen21_positive"
+        )
+        caches = batch.extra.get(branch, {}).get("prefix_caches")
+        if not caches or len(caches) != 1 or not caches[0]:
+            return False
+        packed = caches[0][0].get("bcg_prefix")
+        return packed is not None and packed[1] is tensor
 
     def __init__(self, config, hf_config, quant_config=None, **kwargs):
         super().__init__(config, hf_config=hf_config, **kwargs)
@@ -1135,7 +1222,7 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         if isinstance(encoder_hidden_states, list):
             encoder_hidden_states = encoder_hidden_states[0]
         if prefix_kv is not None:
-            # BCG stacks every layer's padded prefix K/V so a replay copies one input
+            # The per-layer views alias the BCG input and must stay read-only.
             prefix_caches = [
                 [
                     {"key": key, "value": value}

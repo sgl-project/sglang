@@ -6,6 +6,8 @@ modalities: [text]
 use_cases: [decision-making]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=decision-making">Decision Scoring</a></div>
+
 ## Deployment
 
 Install SGLang using the [installation guide](/docs/get-started/install). Until a release includes Nemotron Decision support, use a [nightly build](/docs/get-started/install#nightly-builds) after [#51364](https://github.com/sgl-project/sglang/pull/51364) merges. The Docker tab uses `lmsysorg/sglang:dev`.
