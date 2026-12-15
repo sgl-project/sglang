@@ -104,6 +104,8 @@ class InsertParams:
     mamba_host_src: Optional[torch.Tensor] = None
     # Both mamba values stay empty and the leaf already holds the checkpoint.
     allow_missing_mamba: bool = False
+    # A finish reuses the device state. Ordinary KV-only inserts leave it cold.
+    refresh_existing_mamba: bool = dataclasses.field(default=False, kw_only=True)
     # The ping-pong slot prepare picked; cleanup keeps that same slot.
     mamba_keep_idx: Optional[int] = None
     # Prepare held the running request's state back from the tree; the request
