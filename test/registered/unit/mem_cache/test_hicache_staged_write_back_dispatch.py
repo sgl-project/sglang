@@ -56,6 +56,21 @@ MLA_POOL_HOST_MODULE = "sglang.srt.mem_cache.pool_host.mla"
 MAMBA_POOL_HOST_MODULE = "sglang.srt.mem_cache.pool_host.mamba"
 
 
+def _cpu_mamba_host(*, num_layers: int) -> MambaPoolHost:
+    """A page_first host pool over 8 CPU slots; strided conv slots load through staging."""
+    return MambaPoolHost(
+        MambaStateBufferInfo(
+            temporal=torch.zeros(num_layers, 8, 4),
+            conv=(torch.zeros(num_layers, 8, 2, 4)[:, :, 0],),
+        ),
+        host_to_device_ratio=1,
+        host_size=0,
+        device_capacity=8,
+        layout="page_first",
+        pin_memory=False,
+    )
+
+
 def _indices(start: int, end: int) -> torch.Tensor:
     return torch.arange(start, end, dtype=torch.int64)
 
@@ -603,8 +618,10 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         construction; anything else keeps the stock kernel."""
         quota_env = envs.SGLANG_HICACHE_MAMBA_LOAD_BLOCK_QUOTA
 
+        host = _cpu_mamba_host(num_layers=1)
+        self.addCleanup(host.destroy)
+
         def resolve(*, quota, layout="page_first", cuda=True):
-            host = MambaPoolHost.__new__(MambaPoolHost)
             host.layout = layout
             with (
                 quota_env.override(quota),
@@ -636,17 +653,8 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         the op gets no block_quota argument (the XPU op has none)."""
         num_layers = 2
         for load_block_quota in (6, None):
-            host = MambaPoolHost.__new__(MambaPoolHost)
-            host.buffer_info = SimpleNamespace(
-                temporal=torch.zeros(num_layers, 8, 4),
-                # strided slots: the load goes through contiguous staging
-                conv=(torch.zeros(num_layers, 8, 2, 4)[:, :, 0],),
-            )
-            host.num_mamba_layers = num_layers
-            host.temporal_state_elem_size = 4
-            host.temporal_buffer = torch.zeros(8, num_layers, 4)
-            host.conv_state_shapes = [(4,)]
-            host.conv_buffer = [torch.zeros(8, num_layers, 4)]
+            host = _cpu_mamba_host(num_layers=num_layers)
+            self.addCleanup(host.destroy)
             host.load_block_quota = load_block_quota
             with mock.patch(
                 f"{MAMBA_POOL_HOST_MODULE}.transfer_kv_mamba_pf_lf", create=True
