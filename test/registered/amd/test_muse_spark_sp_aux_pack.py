@@ -1,8 +1,9 @@
 """Muse Spark sequence-parallel prefill: packed DFlash aux captures and the draft's context projector.
 
-The real ``MuseSpark1xModel.forward`` runs on CPU with stub decoder layers and a TP group simulated by one thread per
-rank (the real ``sp_shard`` / ``sp_gather`` run unchanged)."""
+The real ``MuseSpark1xModel`` (built through its constructor, with stub decoder layers) runs its ``forward`` on CPU
+with a TP group simulated by one thread per rank (the real ``sp_shard`` / ``sp_gather`` run unchanged)."""
 
+import os
 import threading
 import types
 import unittest
@@ -10,12 +11,15 @@ from unittest import mock
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
+from sglang.srt.configs.muse_spark import MuseSparkTextConfig
 from sglang.srt.models.dflash import DFlash2DraftModel
 from sglang.srt.rocm_muse_spark import model as muse_model
 from sglang.srt.rocm_muse_spark import sequence_parallel
 from sglang.srt.rocm_muse_spark.sequence_parallel import SPShape
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.test_utils import published_topology
 
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 
@@ -75,38 +79,43 @@ class _ThreadGroup:
 
 
 def _decoder():
-    model = muse_model.MuseSpark1xModel.__new__(muse_model.MuseSpark1xModel)
-    nn.Module.__init__(model)
-    model.residual_dtype = torch.float32
-    model.config = types.SimpleNamespace(hidden_size=_HIDDEN)
-    model.embed_tokens = None
-    model.embed_norm = None
-    model.layers = nn.ModuleList([_Layer(i) for i in range(_LAYERS)])
+    """The Muse Spark decoder with stub layers, whose forward stands in for the FFN boundaries."""
+    config = MuseSparkTextConfig(
+        hidden_size=_HIDDEN, num_hidden_layers=_LAYERS, vocab_size=64
+    )
+    with (
+        mock.patch.object(
+            muse_model,
+            "MuseSpark1xDecoderLayer",
+            lambda config, layer_idx, *args: _Layer(layer_idx),
+        ),
+        mock.patch.object(muse_model, "_install_pre_attn_norm", lambda *args: None),
+        mock.patch.dict(os.environ, {"MUSE_FUSE_FFN_BOUNDARY": "0"}),
+    ):
+        model = muse_model.MuseSpark1xModel(config, None, "")
     model._ffn_boundaries = [None] * _LAYERS
     model.layers_to_capture = list(_CAPTURE)
-    model.dflash_context_projector = None
     return model
 
 
-def _target():
-    """A Muse Spark target around the stub decoder, with one parameter of its own."""
-    target = muse_model.MuseSparkTextForCausalLM.__new__(
-        muse_model.MuseSparkTextForCausalLM
-    )
-    nn.Module.__init__(target)
-    target.model = nn.Module()
-    target.model.language_model = _decoder()
-    target.lm_head = nn.Linear(_HIDDEN, 8, bias=False)
-    return target
-
-
 def _draft():
+    """Muse Spark's DFlash2 draft (one stub layer) with a BF16 context fc over the five captures."""
     torch.manual_seed(0)
-    draft = DFlash2DraftModel.__new__(DFlash2DraftModel)
-    nn.Module.__init__(draft)
-    draft.fc = nn.Linear(len(_CAPTURE) * _HIDDEN, _HIDDEN, bias=False).to(
-        torch.bfloat16
+    config = PretrainedConfig(
+        hidden_size=_HIDDEN,
+        num_hidden_layers=1,
+        vocab_size=16,
+        rms_norm_eps=1e-6,
+        dflash_config=dict(
+            selector_rank=2, selector_top_k=2, target_layer_ids=list(_CAPTURE)
+        ),
     )
+    with mock.patch.object(DFlash2DraftModel, "decoder_layer_cls") as layer_cls:
+        layer_cls.return_value = nn.Module()
+        layer_cls.return_value.self_attn = nn.Identity()
+        draft = DFlash2DraftModel(config)
+    draft.fc.to(torch.bfloat16)
+    # Single process here; the TP gate is what the simulated ranks would pass.
     draft.token_shards_context_fc = True
     return draft
 
@@ -168,6 +177,9 @@ def _bits(t):
 
 
 class TestMuseSpAuxPack(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(published_topology())
+
     def test_packed_gather_is_byte_identical_to_the_unsharded_captures(self):
         for world_size, tokens in [(4, 64), (4, 61), (8, 61), (4, 3), (2, 37)]:
             with self.subTest(world_size=world_size, tokens=tokens):
@@ -184,16 +196,14 @@ class TestMuseSpAuxPack(unittest.TestCase):
                     self.assertTrue(torch.equal(_bits(hidden), _bits(ref_hidden)))
 
     def test_draft_projector_rows_are_gathered_without_registering_the_draft(self):
-        """The target holds the draft's projector, not the draft: its parameters stay out of the target's
+        """The decoder holds the draft's projector, not the draft: its parameters stay out of the target's
         state_dict (weight updates, RL weight sync and memory accounting walk it)."""
-        target, draft = _target(), _draft()
-        keys = set(target.state_dict())
-        target.set_dflash_context_projector(draft.project_context_shard)
-        self.assertEqual(set(target.state_dict()), keys)
-        self.assertEqual(
-            {name for name, _ in target.named_parameters()}, {"lm_head.weight"}
-        )
-        decoder = target.model.language_model
+        decoder, draft = _decoder(), _draft()
+        keys = set(decoder.state_dict())
+        params = {name for name, _ in decoder.named_parameters()}
+        decoder.dflash_context_projector = draft.project_context_shard
+        self.assertEqual(set(decoder.state_dict()), keys)
+        self.assertEqual({name for name, _ in decoder.named_parameters()}, params)
         embeds = _embeds(61)
         _, ref_aux = _run(_decoder(), embeds, world_size=4, use_sp=False)[0]
         expected = draft.fc(torch.cat(ref_aux, dim=1))

@@ -3,12 +3,12 @@ its own token rows (``project_context_shard`` + ``sp_gather``) against the draft
 captures (``project_target_hidden``, the fc split over output features)."""
 
 import os
-import types
 from unittest import mock
 
 import pytest
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 from sglang.srt.distributed.parallel_state import (
     destroy_distributed_environment,
@@ -17,8 +17,8 @@ from sglang.srt.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
-from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
@@ -79,38 +79,54 @@ class _Layer(nn.Module):
 
 
 def _decoder():
-    from sglang.srt.rocm_muse_spark.model import MuseSpark1xModel
+    """The Muse Spark decoder with stub layers, whose forward stands in for the FFN boundaries."""
+    from sglang.srt.configs.muse_spark import MuseSparkTextConfig
+    from sglang.srt.rocm_muse_spark import model as muse_model
 
-    model = MuseSpark1xModel.__new__(MuseSpark1xModel)
-    nn.Module.__init__(model)
-    model.residual_dtype = torch.float32
-    model.config = types.SimpleNamespace(hidden_size=_HIDDEN)
-    model.embed_tokens = None
-    model.embed_norm = None
-    model.layers = nn.ModuleList([_Layer(i) for i in range(_LAYERS)])
+    config = MuseSparkTextConfig(
+        hidden_size=_HIDDEN, num_hidden_layers=_LAYERS, vocab_size=64
+    )
+    with (
+        mock.patch.object(
+            muse_model,
+            "MuseSpark1xDecoderLayer",
+            lambda config, layer_idx, *args: _Layer(layer_idx),
+        ),
+        mock.patch.object(muse_model, "_install_pre_attn_norm", lambda *args: None),
+        mock.patch.dict(os.environ, {"MUSE_FUSE_FFN_BOUNDARY": "0"}),
+    ):
+        model = muse_model.MuseSpark1xModel(config, None, "")
     model._ffn_boundaries = [None] * _LAYERS
     model.layers_to_capture = list(_CAPTURE)
-    model.dflash_context_projector = None
     return model
 
 
 def _draft():
-    """Muse Spark's DFlash2 context projection: fc [8192, 5 x 8192] BF16 and the hidden norm."""
+    """Muse Spark's DFlash2 context projection: fc [8192, 5 x 8192] BF16 and the hidden norm (one stub layer)."""
     from sglang.srt.models.dflash import DFlash2DraftModel
 
     torch.manual_seed(0)  # the same fc on every rank
-    draft = DFlash2DraftModel.__new__(DFlash2DraftModel)
-    nn.Module.__init__(draft)
-    draft.config = types.SimpleNamespace(hidden_size=_HIDDEN)
-    draft.num_context_features = len(_CAPTURE)
-    draft.quantizable = False
-    draft.fc_tp_columns = None
-    draft.fc = nn.Linear(len(_CAPTURE) * _HIDDEN, _HIDDEN, bias=False)
+    config = PretrainedConfig(
+        hidden_size=_HIDDEN,
+        num_hidden_layers=1,
+        vocab_size=16,
+        rms_norm_eps=1e-6,
+        dflash_config=dict(
+            selector_rank=2, selector_top_k=2, target_layer_ids=list(_CAPTURE)
+        ),
+    )
+    with (
+        mock.patch.object(DFlash2DraftModel, "decoder_layer_cls") as layer_cls,
+        # the whole fc on every rank, which project_context_shard needs
+        envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(False),
+    ):
+        layer_cls.return_value = nn.Module()
+        layer_cls.return_value.self_attn = nn.Identity()
+        draft = DFlash2DraftModel(config)
+    assert draft.token_shards_context_fc
     draft.fc.weight.data.normal_(std=(len(_CAPTURE) * _HIDDEN) ** -0.5)
-    draft.hidden_norm = RMSNorm(_HIDDEN, eps=1e-6)
     draft.hidden_norm.weight.data.uniform_(0.5, 1.5)
     draft.to(device="cuda", dtype=torch.bfloat16)
-    draft.token_shards_context_fc = True
     draft.context_projected_by_target = True
     return draft
 
