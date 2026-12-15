@@ -38,9 +38,8 @@ from sglang.srt.mem_cache.kv.alloc.chain import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.pricing import FLUSH_ENDS, plan
+from sglang.srt.mem_cache.kv.decl import StateGeometry
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
@@ -66,7 +65,7 @@ from sglang.test.unified_allocator_fixtures import (
 
 # Hermetic convention of this directory's pool tests: plain unittest.TestCase,
 # only ci_register imported (no heavy sglang.test.test_utils chain).
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _DEV = "cpu"
 
@@ -828,7 +827,7 @@ class TestTriFactorySizing(_PoolTestCase):
     def test_streaming_session_lazy_checkpoint_cleanup(self):
         from types import SimpleNamespace
 
-        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
         from sglang.srt.runtime_context import get_parallel
         from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
@@ -973,7 +972,7 @@ class TestTriFactorySizing(_PoolTestCase):
                                 "get_schedule",
                                 return_value=SimpleNamespace(
                                     max_mamba_cache_size=20,
-                                    disable_overlap_schedule=False,
+                                    launches_before_result=True,
                                     mamba_full_memory_ratio=None,
                                 ),
                             ),
@@ -1070,10 +1069,8 @@ class TestTriFactorySizing(_PoolTestCase):
     def test_ping_pong_mapping_mirrors_the_request_buffers(self):
         from types import SimpleNamespace
 
-        from sglang.srt.managers.schedule_batch import (
-            ReqKvInfo,
-            _gather_mamba_track_indices,
-        )
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.managers.schedule_batch import _gather_mamba_track_indices
         from sglang.srt.runtime_context import get_parallel
 
         for lazy in (True,):
@@ -1131,7 +1128,7 @@ class TestTriFactorySizing(_PoolTestCase):
     def test_a_short_prefill_hands_out_no_slot(self):
         """Slots for one request and a half: the second request's shortfall
         leaves every slot and row where it was, the first request's included."""
-        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.kv.state_storage import StateSlotsExhausted
 
         pool, allocator = self._state_pool(lazy=False, slots=16)
@@ -1185,17 +1182,14 @@ class TestTriFactorySizing(_PoolTestCase):
         self.assertEqual(outcomes[True], outcomes[False])
 
     def _state_placement(self):
-        region = DraftStateRegion(
-            lane_num=2,
-            state=DraftStateGeometry(
-                conv_state_shapes=((3, 8),),
-                conv_dtype=torch.bfloat16,
-                temporal_state_shape=(0, 0, 0),
-                temporal_dtype=torch.float32,
-            ),
+        state = StateGeometry(
+            conv_state_shapes=((3, 8),),
+            conv_dtype=torch.bfloat16,
+            temporal_state_shape=(0, 0, 0),
+            temporal_dtype=torch.float32,
         )
         return FusedDraftPlacement.from_counts(
-            counts={"mamba": [1, 1]}, regions={"mamba": region}
+            counts={"mamba": [1, 1]}, geometries={"mamba": state}
         )
 
     def test_bs1_floor_fails_loud_before_construction(self):
