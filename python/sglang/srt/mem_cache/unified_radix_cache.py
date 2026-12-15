@@ -977,6 +977,10 @@ class UnifiedRadixCache(BasePrefixCache):
         backend = self.cache_controller.storage_backend
         if self._exclusive_l3 is None:
             reason = "needs --enable-hicache-exclusive-l3 engaged"
+        elif self._uses_sharded_storage():
+            # Each rank writes only the pages it owns, so a removal from every
+            # rank is not ordered behind the owner's rewrite of a page.
+            reason = "KV-sharded storage"
         elif not backend.supports_batch_remove():
             reason = f"{type(backend).__name__} cannot remove pages"
         else:
