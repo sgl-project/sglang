@@ -180,7 +180,9 @@ class TestNativeRoutedExperts(CustomTestCase):
         manager.max_lora_rank = 8
         manager.lora_use_virtual_experts = False
         with patch.object(
-            manager, "set_lora_module", side_effect=lambda name, *_, **__: name
+            manager,
+            "set_lora_module",
+            side_effect=lambda name, *_, **__: SimpleNamespace(name=name),
         ):
             manager.init_lora_modules()
         return manager
@@ -209,13 +211,12 @@ class TestNativeRoutedExperts(CustomTestCase):
             ]
         )
         self.assertEqual(sink.lora_backends, [manager.lora_backend])
+        modules = manager.lora_modules[0]
         self.assertEqual(
-            manager.lora_modules[0],
-            {
-                "model.layers.0.mlp.shared_fused": "model.layers.0.mlp.shared_fused",
-                "model.layers.0.mlp.shared_experts": sink,
-            },
+            set(modules),
+            {"model.layers.0.mlp.shared_fused", "model.layers.0.mlp.shared_experts"},
         )
+        self.assertIs(modules["model.layers.0.mlp.shared_experts"], sink)
 
 
 class TestAttentionGateTargets(CustomTestCase):
