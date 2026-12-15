@@ -393,6 +393,25 @@ class TestDecodeReadinessHandBack(CustomTestCase):
                     [(enabled, not enabled)] + [(False, True)] * 3,
                 )
 
+    def test_only_a_placement_skips_bootstrap(self):
+        """Prefill bound a placed request's room at readiness. A rebootstrap after a
+        retraction registers the room again before prefill recomputes it, so decode
+        waits for readiness instead of reserving at once."""
+        late = DecodeLatePlacement(
+            address="tcp://127.0.0.1:1", dp_rank=0, is_sender=False
+        )
+        for placed, rebootstrap, skips in (
+            (True, False, True),
+            (True, True, False),
+            (False, False, False),
+            (False, True, False),
+        ):
+            with self.subTest(placed=placed, rebootstrap=rebootstrap):
+                req = SimpleNamespace(decode_late_placed=placed)
+                self.assertEqual(
+                    late.skips_bootstrap(req, is_rebootstrap=rebootstrap), skips
+                )
+
     def test_hand_back_releases_locally_without_device_work(self):
         """No ABORT reaches prefill (the room stays bound for the placed rank),
         the request owes no output here, and the hook does no device work."""

@@ -1503,7 +1503,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _init_receiver(self, decode_req: DecodeRequest, prefill_dp_rank: int) -> None:
         decode_req.awaiting_prefill_dp_rank = False
-        if self.late_placement is not None and decode_req.req.decode_late_placed:
+        if self.late_placement is not None and self.late_placement.skips_bootstrap(
+            decode_req.req, is_rebootstrap=decode_req.is_rebootstrap
+        ):
             self.late_placement.note_placed_here(decode_req.req.bootstrap_room)
             decode_req.kv_receiver.init(prefill_dp_rank, skip_bootstrap=True)
         else:
