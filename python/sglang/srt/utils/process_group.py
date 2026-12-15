@@ -43,7 +43,7 @@ def monkey_patch_p2p_access_check():
 
     setattr(tgt, "gpu_p2p_access_check", lambda *arg, **kwargs: True)
 
-    # Suppress the warnings from this delete function when using sglang.benchmark.one_batch
+    # Suppress the warnings from this delete function when using sglang.benchmark.model_batch
     from sglang.srt.distributed.device_communicators.custom_all_reduce import (
         CustomAllreduce,
     )
@@ -127,10 +127,10 @@ def point_to_point_pyobj(
     tag: int = 0,
 ):
     """Send data from src to dst in group."""
-    from sglang.srt.distributed.parallel_state import P2PWork
+    from sglang.srt.distributed.parallel_state import P2PWork, isend_outside_profiler
 
     if async_send:
-        send_func = dist.isend
+        send_func = isend_outside_profiler
     else:
         send_func = dist.send
     if rank == src:
@@ -244,16 +244,35 @@ def init_custom_process_group(
     pg_options_param_name = (
         "backend_options" if torch_release >= (2, 6) else "pg_options"
     )
-    pg, _ = _new_process_group_helper(
-        world_size,
-        rank,
-        [],
-        backend,
-        store,
-        group_name=group_name,
-        **{pg_options_param_name: pg_options},
-        timeout=timeout,
-        device_id=device_id,
+    # Torch splits a new group from the default group when that group is bound to
+    # a device, and a split cannot reach the ranks of another launch. Hide the
+    # binding while creating the group, but keep its device, which NCCL2 would
+    # otherwise guess from the group rank.
+    default_pg = _world.default_pg
+    saved_bound_device_id = (
+        default_pg.bound_device_id if default_pg is not None else None
+    )
+    if saved_bound_device_id is not None:
+        default_pg.bound_device_id = None
+        if device_id is None:
+            device_id = saved_bound_device_id
+    try:
+        pg, _ = _new_process_group_helper(
+            world_size,
+            rank,
+            [],
+            backend,
+            store,
+            group_name=group_name,
+            **{pg_options_param_name: pg_options},
+            timeout=timeout,
+            device_id=device_id,
+        )
+    finally:
+        if saved_bound_device_id is not None:
+            default_pg.bound_device_id = saved_bound_device_id
+    assert pg is not dist.GroupMember.NON_GROUP_MEMBER, (
+        f"rank={rank} is not a member of the custom process group {group_name!r}"
     )
 
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
