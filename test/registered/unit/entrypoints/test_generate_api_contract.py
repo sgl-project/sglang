@@ -429,6 +429,100 @@ class TestGenerateFinishReasonStr(CustomTestCase):
         finally:
             http_server._global_state = prior_state
 
+    def test_projection_leaves_the_source_output_untouched(self):
+        """The tokenizer manager schedules `write_record(obj, out)` on the same
+        `out` it yields, so the projection must not mutate that dict in place --
+        otherwise `--export-metrics-to-file` would record the projected shape and
+        the extra finish_reason_detail key for opted-in requests only."""
+        source = {
+            "text": "ok",
+            "meta_info": {"id": "r", "finish_reason": dict(self.LENGTH)},
+        }
+        original_meta = source["meta_info"]
+        projected = http_server._project_finish_reason_str(source)
+        self.assertEqual(projected["meta_info"]["finish_reason"], "length")
+        self.assertEqual(projected["meta_info"]["finish_reason_detail"], self.LENGTH)
+        # The source object the metrics exporter reads is unchanged.
+        self.assertIs(source["meta_info"], original_meta)
+        self.assertEqual(source["meta_info"]["finish_reason"], self.LENGTH)
+        self.assertNotIn("finish_reason_detail", source["meta_info"])
+        self.assertIsNot(projected, source)
+        self.assertIsNot(projected["meta_info"], source["meta_info"])
+
+    def test_projection_leaves_batch_source_rows_untouched(self):
+        stop = {"type": "stop", "matched": 2}
+        rows = [
+            {"text": "a", "meta_info": {"finish_reason": dict(self.LENGTH)}},
+            {"text": "b", "meta_info": {"finish_reason": dict(stop)}},
+        ]
+        projected = http_server._project_finish_reason_str(rows)
+        self.assertEqual(projected[0]["meta_info"]["finish_reason"], "length")
+        self.assertEqual(projected[1]["meta_info"]["finish_reason"], "stop")
+        self.assertEqual(rows[0]["meta_info"]["finish_reason"], self.LENGTH)
+        self.assertEqual(rows[1]["meta_info"]["finish_reason"], stop)
+        self.assertNotIn("finish_reason_detail", rows[0]["meta_info"])
+        self.assertIsNot(projected, rows)
+
+    def test_metrics_export_sees_the_native_finish_reason(self):
+        """Seam-level regression for the review flag: the tokenizer manager
+        schedules write_record(obj, out) on the same `out` it yields
+        (tokenizer_manager.py:3308-3322). The projection must leave that dict
+        native so --export-metrics-to-file records the object, not the string."""
+        source = {
+            "text": "ok",
+            "meta_info": {"id": "r", "finish_reason": dict(self.LENGTH)},
+        }
+        recorded = {}
+
+        async def write_record(obj, out):
+            recorded.update(out["meta_info"])
+
+        class TokenizerManager:
+            async def generate_request(self, obj, request):
+                asyncio.create_task(write_record(obj, source))
+                yield source
+
+        class Request:
+            headers = {}
+
+            async def is_disconnected(self):
+                return False
+
+        async def run():
+            resp = await http_server.serve_generate_request(
+                GenerateReqInput(**{"text": "hi", "finish_reason_str": True}),
+                Request(),
+            )
+            await asyncio.sleep(0)  # let the scheduled write_record task run
+            return resp.body
+
+        prior_state = http_server.get_global_state()
+        try:
+            http_server.set_global_state(
+                SimpleNamespace(tokenizer_manager=TokenizerManager())
+            )
+            doc = json.loads(asyncio.run(run()))
+        finally:
+            http_server._global_state = prior_state
+        self.assertEqual(doc["meta_info"]["finish_reason"], "length")
+        self.assertEqual(doc["meta_info"]["finish_reason_detail"], self.LENGTH)
+        self.assertEqual(recorded["finish_reason"], self.LENGTH)
+        self.assertNotIn("finish_reason_detail", recorded)
+
+    def test_projection_is_idempotent_and_type_missing_safe(self):
+        already = {
+            "meta_info": {
+                "finish_reason": "length",
+                "finish_reason_detail": dict(self.LENGTH),
+            }
+        }
+        self.assertIs(http_server._project_finish_reason_str(already), already)
+        no_type = {"meta_info": {"finish_reason": {"length": 16}}}
+        out = http_server._project_finish_reason_str(no_type)
+        self.assertIsNone(out["meta_info"]["finish_reason"])
+        self.assertEqual(out["meta_info"]["finish_reason_detail"], {"length": 16})
+        self.assertEqual(no_type["meta_info"]["finish_reason"], {"length": 16})
+
 
 if __name__ == "__main__":
     unittest.main()

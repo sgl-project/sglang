@@ -1002,32 +1002,35 @@ async def generate_request(obj: GenerateReqInput, request: Request):
     return await serve_generate_request(obj, request)
 
 
-def _apply_finish_reason_str(
+def _project_finish_reason_str(
     output: Union[Dict[str, Any], List[Any]],
-) -> None:
-    """Project `meta_info.finish_reason` to the OpenAI-style string form.
+) -> Union[Dict[str, Any], List[Any]]:
+    """Return `output` with meta_info.finish_reason projected to the OpenAI-style
+    "type" string, the native object preserved under finish_reason_detail.
 
-    A serialized finish object ({"type": "length", "length": 16,
-    "ignored_stop": null}) becomes its "type" string ("stop" / "length" /
-    "abort") -- the projection the /v1/* endpoints apply -- and is preserved
-    verbatim under `meta_info.finish_reason_detail`. Null (interim chunks) and
-    strings pass through untouched, so the call is idempotent; batch lists are
-    projected per row. A streamed abort is a yielded dict and projects to
-    "abort"; the non-stream path raises before this seam.
+    Built on shallow copies (cf. dump_requests) so the source dict is untouched:
+    the tokenizer manager schedules write_record(obj, out) on the same `out` it
+    yields, so an in-place rewrite would leak the projected shape into the
+    metrics export. Null/string finish_reasons and non-dict rows pass through.
     """
     if isinstance(output, list):
-        for item in output:
-            _apply_finish_reason_str(item)
-        return
+        return [_project_finish_reason_str(item) for item in output]
     if not isinstance(output, dict):
-        return
+        return output
     meta_info = output.get("meta_info")
     if not isinstance(meta_info, dict):
-        return
+        return output
     finish_reason = meta_info.get("finish_reason")
-    if isinstance(finish_reason, dict):
-        meta_info["finish_reason_detail"] = finish_reason
-        meta_info["finish_reason"] = finish_reason.get("type")
+    if not isinstance(finish_reason, dict):
+        return output
+    return {
+        **output,
+        "meta_info": {
+            **meta_info,
+            "finish_reason": finish_reason.get("type"),
+            "finish_reason_detail": finish_reason,
+        },
+    }
 
 
 async def serve_generate_request(obj: GenerateReqInput, request: Request):
@@ -1052,7 +1055,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                     obj, request
                 ):
                     if obj.finish_reason_str:
-                        _apply_finish_reason_str(out)
+                        out = _project_finish_reason_str(out)
                     event = b"data: " + dumps_json(out) + b"\n\n"
                     if (
                         getattr(obj, "is_single", False)
@@ -1094,7 +1097,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                 obj, request
             ).__anext__()
             if obj.finish_reason_str:
-                _apply_finish_reason_str(ret)
+                ret = _project_finish_reason_str(ret)
             return orjson_response(ret)
         except ValueError as e:
             logger.error(f"[http_server] Error: {e}")
