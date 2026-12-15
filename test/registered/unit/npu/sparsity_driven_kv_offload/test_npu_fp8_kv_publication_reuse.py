@@ -14,11 +14,10 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload import (
 )
 from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import plan_dsa_token_shard
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.test.ascend.fp8_kv_fixtures import PACKED_ROW_BYTES, fp8_kv_manager
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=1, suite="extra-a-test-npu")
-
-PACKED_ROW_BYTES = 656
 
 
 def _load_fused_attention():
@@ -115,23 +114,8 @@ def test_publication_rows_are_built_once_per_target_forward():
     manager.lim_adapter.commit_forward.assert_called_once()
 
 
-@pytest.fixture(scope="module")
-def fp8_manager_module():
-    with patch.dict(
-        sys.modules,
-        {
-            "sgl_kernel_npu.sparsity_driven_kv_offload": SimpleNamespace(
-                unidex_copy_inplace=Mock()
-            )
-        },
-    ):
-        yield importlib.import_module(
-            "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager"
-        )
-
-
 @pytest.fixture
-def fp8_prefill(monkeypatch, fp8_manager_module):
+def fp8_prefill():
     def copy_fp8_kv_rows_impl(
         source, destination, source_rows, destination_rows, valid
     ):
@@ -140,35 +124,32 @@ def fp8_prefill(monkeypatch, fp8_manager_module):
         valid = valid.bool()
         destination[destination_rows[valid]] = source[source_rows[valid]]
 
-    copy_fp8_kv_rows = Mock(side_effect=copy_fp8_kv_rows_impl)
-    monkeypatch.setattr(fp8_manager_module, "copy_fp8_kv_rows", copy_fp8_kv_rows)
-
-    host_rows = 6 * 128
-    layer_0 = torch.zeros((host_rows, PACKED_ROW_BYTES), dtype=torch.int8)
-    layer_1 = torch.zeros((host_rows, PACKED_ROW_BYTES), dtype=torch.int8)
-    row_ids = torch.arange(host_rows, dtype=torch.int64)
-    layer_0[:, 0] = (row_ids % 100).to(torch.int8)
-    layer_1[:, 0] = -(row_ids % 100).to(torch.int8) - 1
-    manager = object.__new__(fp8_manager_module.FP8SparseKVCacheManager)
-    manager.device = torch.device("cpu")
-    manager.page_size = 128
-    manager.budget = SimpleNamespace(kv_bytes_per_token=PACKED_ROW_BYTES)
-    manager.start_layer = 0
-    manager.sparse_topk = 3
-    manager.host_kv_buffer = [layer_0, layer_1]
-    backend = SimpleNamespace(
-        graph_mode=False,
-        sparse_kv_manager=manager,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        forward_metadata=SimpleNamespace(
-            actual_seq_lengths_q=torch.tensor([1, 2, 999]),
-            block_tables=torch.tensor([[5, -1], [3, 1]], dtype=torch.int32),
-            sparse_kv_fused_prefill_plan=None,
-        ),
-        _forward_fp8_sparse=Mock(side_effect=lambda q_nope, *_args, **_kwargs: q_nope),
-    )
-    return backend, copy_fp8_kv_rows
+    with (
+        fp8_kv_manager(page_size=128) as manager,
+        patch(
+            "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager.copy_fp8_kv_rows",
+            side_effect=copy_fp8_kv_rows_impl,
+        ) as copy_fp8_kv_rows,
+    ):
+        layer_0, layer_1 = manager.host_kv_buffer
+        row_ids = torch.arange(layer_0.shape[0], dtype=torch.int64)
+        layer_0[:, 0] = (row_ids % 100).to(torch.int8)
+        layer_1[:, 0] = -(row_ids % 100).to(torch.int8) - 1
+        backend = SimpleNamespace(
+            graph_mode=False,
+            sparse_kv_manager=manager,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            forward_metadata=SimpleNamespace(
+                actual_seq_lengths_q=torch.tensor([1, 2, 999]),
+                block_tables=torch.tensor([[5, -1], [3, 1]], dtype=torch.int32),
+                sparse_kv_fused_prefill_plan=None,
+            ),
+            _forward_fp8_sparse=Mock(
+                side_effect=lambda q_nope, *_args, **_kwargs: q_nope
+            ),
+        )
+        yield backend, copy_fp8_kv_rows
 
 
 @pytest.mark.parametrize("heads", [4, 8, 48])

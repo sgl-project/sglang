@@ -934,11 +934,12 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
                 self.assertIs(quant_attn.call_args.kwargs["block_table"], block_table)
 
     def test_prefill_reader_uses_plan_pages_and_native_query_heads(self):
-        backend = object.__new__(AscendAttnBackend)
-        backend.qk_rope_head_dim = QK_ROPE_HEAD_DIM
-        backend.token_to_kv_pool = SimpleNamespace(quant_block_size=64)
-        backend.forward_metadata = ForwardMetadata(
-            block_tables=torch.tensor([[7], [8]], dtype=torch.int32)
+        backend = SimpleNamespace(
+            qk_rope_head_dim=QK_ROPE_HEAD_DIM,
+            token_to_kv_pool=SimpleNamespace(quant_block_size=64),
+            forward_metadata=ForwardMetadata(
+                block_tables=torch.tensor([[7], [8]], dtype=torch.int32)
+            ),
         )
         plan_table = torch.tensor([[0], [1]], dtype=torch.int32)
         query = torch.ones(2, 4, KV_LORA_RANK, dtype=torch.bfloat16)
@@ -951,7 +952,8 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
             "kv_quant_sparse_flash_attention_torch_npu",
             return_value=kernel_output,
         ) as quant_attn:
-            output = backend._forward_fp8_sparse(
+            output = AscendAttnBackend._forward_fp8_sparse(
+                backend,
                 query,
                 query_rope,
                 packed_kv,
