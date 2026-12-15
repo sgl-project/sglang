@@ -31,6 +31,7 @@ than restating.
 ### 1. File hygiene
 - A cookbook PR should only touch: `docs/src/snippets/configs/<vendor>/*.jsx`
   (config + benchmarks), `docs/cookbook/**/*.mdx`, `docs/docs.json`,
+  `docs/src/snippets/cookbook/model-index.jsx` (generated),
   `docs/cookbook/<category>/intro.mdx` (vendor card), `docs/cards/logos/<vendor>.png`
   (new vendor only). Flag stray files (`settings.local.json`, lockfiles, IDE configs).
 - Pages must be `.mdx`, not `.md`. Files end with a trailing newline. Check commit history
@@ -54,6 +55,9 @@ than restating.
   moved or renamed MDX page, restarts the ratings of every recipe it touches (ids are
   the rating keys — `ratingKey` in `_deployment.jsx`). New pages and new ids are fine;
   for a rename on an existing page, ask the PR body to name the reset recipes.
+  On a page with a `## Community notes` section (`<CommunityNotes />`), a moved or
+  renamed page orphans its notes (ask for the `page_path` migration to be planned),
+  and a renamed id stops older notes tagged with it from matching "This setup".
 - `modelNames` covers every cell (by `hw|variant|quant` triple or `variant|quant` pair).
 - `strategies` count matches the page's operating points — 1 recipe → a single `balanced`;
   2 → `low-latency` + `high-throughput`; 3 → the full trio. Tiers apply per
@@ -174,9 +178,9 @@ than restating.
 - Every new MDX page has `title:` and a **top-level** `description:` (a real one-line value
   prop, not copied from another vendor) — NOT `metatags.description` (non-canonical; the
   top-level field is what renders as the subtitle and SEO meta — see mintlify-authoring).
-- Every model page has `modalities: [...]` (what the model outputs, not its inputs) and,
-  where it applies, `use_cases: [...]`; the browse pages list models from these tags, and
-  `docs/src/snippets/cookbook/model-index.jsx` must be regenerated in the same PR.
+- Verify output `modalities`, applicable `use_cases`, and `capabilities` against the recipe.
+  `highlights` are non-clickable details. Run `node docs/scripts/gen_cookbook_model_index.mjs --check`
+  to verify the generated tag rows and directory index match the frontmatter.
 - **No `mode: wide` on a model page** — it hides the right-hand "On this page" ToC that every
   other model page has. Leave `mode` unset (the Deploy/Playground panels self-cap at 900px, so
   the default column holds them fine). `mode: wide` belongs only on category `intro.mdx` grids.
