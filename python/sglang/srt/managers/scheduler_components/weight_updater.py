@@ -71,7 +71,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -142,7 +142,14 @@ def gather_pp_weight_update_rejection(
 
     The TP peers of one stage answer the same request, so they agree first: a
     pipeline group holds one TP position, so its peer would wait at the barrier.
+
+    A bare-fault elastic-EP joiner stays out with its own reason: it attaches to
+    the live group, whose serving ranks gathered at their own startup and never
+    enter this collective again. A scale or offset-recover cohort starts together
+    in a group of its own, so it keeps the consensus.
     """
+    if get_exec().moe.is_ep_joiner and not get_exec().moe.is_ep_offset_joiner:
+        return local_reason
     if tp_group is not None and tp_group.world_size > 1:
         reasons = tp_group.all_gather_object(local_reason)
         local_reason = next((reason for reason in reasons if reason is not None), None)
