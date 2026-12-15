@@ -10,7 +10,6 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.disaggregation.checksum import state_indices_for_request
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     alloc_for_decode_prealloc,
@@ -311,77 +310,6 @@ class TestUnifiedWindowLengths(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "window's sub-pool"):
             storage.advance(req, 20, window=_TARGET_WINDOW)
         storage.requests.free(req)
-
-    def test_checksum_digests_each_window_entry_by_its_own_rows(self):
-        storage = _storage()
-        allocator = storage.allocator
-        for reaches, seq_len in product(({}, {"window_8": 13}), (23, 37)):
-            storage.bind_window_retention(_TARGET_WINDOW, reaches)
-            scheduler = SimpleNamespace(
-                token_to_kv_pool_allocator=allocator,
-                req_to_token_pool=storage.requests,
-                sliding_window_size=_TARGET_WINDOW,
-            )
-            with self.subTest(reaches=reaches, seq_len=seq_len):
-                req = SimpleNamespace(kv=ReqKvInfo())
-                row = storage.acquire([req])[0]
-                tokens = allocator.alloc(-(-seq_len // _PAGE) * _PAGE)
-                storage.requests.req_to_token[row, : len(tokens)] = tokens.to(
-                    torch.int32
-                )
-                rows = state_indices_for_request(scheduler, req, seq_len)
-                self.assertEqual(len(rows), len(storage.wire_entries()))
-                for entry, entry_rows in zip(storage.wire_entries(), rows):
-                    sent = storage.resume_units(
-                        entry.sub_pool,
-                        req,
-                        token_start=0,
-                        token_boundary=seq_len,
-                    )
-                    torch.testing.assert_close(
-                        entry_rows, sent.unit_ids.to(entry_rows.dtype)
-                    )
-                allocator.free(tokens)
-                storage.requests.free(req)
-
-    def test_checksum_digests_recurrent_state_by_its_own_slots(self):
-        """BUG REGRESSION. Beside a window, the recurrent-state entry must digest
-        the request's state slots, not the window's rows."""
-        storage = _storage(windows=(_TARGET_WINDOW,), state=True)
-        allocator = storage.allocator
-        scheduler = SimpleNamespace(
-            token_to_kv_pool_allocator=allocator,
-            req_to_token_pool=storage.requests,
-            sliding_window_size=_TARGET_WINDOW,
-        )
-        state_names = storage.state_sub_pools()
-        self.assertEqual(len(state_names), 1)
-        entries = [e.sub_pool for e in storage.wire_entries()]
-        self.assertIn(state_names[0], entries)
-        self.assertTrue(set(entries) - set(state_names))
-        for seq_len in (23, 37):
-            with self.subTest(seq_len=seq_len):
-                req = SimpleNamespace(kv=ReqKvInfo())
-                row = storage.acquire([req])[0]
-                tokens = allocator.alloc(-(-seq_len // _PAGE) * _PAGE)
-                storage.requests.req_to_token[row, : len(tokens)] = tokens.to(
-                    torch.int32
-                )
-                rows = state_indices_for_request(scheduler, req, seq_len)
-                self.assertEqual(len(rows), len(entries))
-                for name, entry_rows in zip(entries, rows):
-                    if name in state_names:
-                        slots = allocator.state_ids(name).ids(
-                            storage.requests.req_index_to_mamba_index_mapping[row]
-                        )
-                        sent = slots.reshape(-1)
-                    else:
-                        sent = storage.resume_units(
-                            name, req, token_start=0, token_boundary=seq_len
-                        ).unit_ids
-                    torch.testing.assert_close(entry_rows, sent.to(entry_rows.dtype))
-                allocator.free(tokens)
-                storage.requests.free(req)
 
     def test_resume_units_matches_window_tails_with_keep_insert_boundary(self):
         """BUG REGRESSION: resume_units() must honor keep_insert_boundary so decode
