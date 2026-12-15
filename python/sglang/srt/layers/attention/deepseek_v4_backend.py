@@ -1321,6 +1321,9 @@ class _GraphBucket(enum.Enum):
 class DeepseekV4AttnBackend(
     AttentionBackend, C4IndexerBackendMixin, CompressorBackendMixin
 ):
+    # The prefill metadata kernel builds a [256, next_power_of_2(batch_size)]
+    # Triton tensor; pack the same token budget into req-pool-sized batches.
+    extend_dummy_seqs_capped_by_req_pool: bool = True
     pre_kv_store_hook = None
     builds_verify_metadata_early = False
     draft_metadata_glued = False
