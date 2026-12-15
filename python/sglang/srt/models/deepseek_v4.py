@@ -4792,7 +4792,15 @@ class DeepseekV4Model(nn.Module):
                     hidden_states.shape[0], self.hc_mult, self.hidden_size
                 )
 
-        if get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none():
+        if (
+            _is_npu
+            and get_disagg().afd_config is not None
+            and not self.hc_pre_from_prev_sublayer
+        ):
+            # AFD sends local attention rows, including the matching hash IDs.
+            # No layer consumes a gathered copy or a second TP slice of it.
+            input_ids_global = None
+        elif get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none():
             input_ids_global = torch.empty(
                 (get_global_dp_buffer_len(), 1),
                 dtype=input_ids.dtype,

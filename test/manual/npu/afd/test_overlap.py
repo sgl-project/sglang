@@ -22,6 +22,26 @@ def child(lens, span, prefixes=None):
 
 
 class TestDispatchOrder(unittest.TestCase):
+    def test_tp_rows_with_padding(self):
+        from sglang.srt.models.deepseek_common import moe_transport
+
+        for n in (1, 3, 4, 5, 6, 7, 8):
+            x = torch.arange(n * 2).reshape(n, 2)
+            chunks = x.tensor_split(4)
+            rows = [len(t) for t in chunks]
+            padded = x.new_full((4, max(rows), 2), -1)
+            for i, t in enumerate(chunks):
+                padded[i, : len(t)] = t
+
+            def gather(out, local):
+                out.copy_(padded.flatten(0, 1))
+
+            with patch.object(moe_transport, "attn_tp_all_gather_into_tensor", gather):
+                result = moe_transport._attn_tp_all_gather_chunks(
+                    chunks[-1], rows, afd=True
+                )
+            torch.testing.assert_close(result, x)
+
     def test_sync_before_header(self):
         events = []
 

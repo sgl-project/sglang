@@ -85,7 +85,7 @@ def _mask_dp_pad_rows(local_hidden_states, forward_batch) -> None:
 
 
 def _attn_tp_all_gather_chunks(
-    local: torch.Tensor, chunk_rows: list[int]
+    local: torch.Tensor, chunk_rows: list[int], *, afd: bool = False
 ) -> torch.Tensor:
     # Tensor all_gather stays on aiter AG / pynccl under graph capture; the list
     # all_gather falls back to ProcessGroupNCCL, which invalidates HIP capture.
@@ -98,6 +98,10 @@ def _attn_tp_all_gather_chunks(
     attn_tp_all_gather_into_tensor(gathered, padded.contiguous())
     if all(rows == max_rows for rows in chunk_rows):
         return gathered
+    # tensor_split puts the longest chunks first. A single row per rank
+    # or one short final chunk leaves only trailing padding.
+    if afd and (max_rows == 1 or chunk_rows[-2] == max_rows):
+        return gathered[: sum(chunk_rows)]
     return torch.cat(
         [
             gathered[i * max_rows : i * max_rows + rows]
@@ -289,7 +293,9 @@ class MoeRowTransport(ComputeTransport):
             assert _a2a_scatter_chunks is not None
             if _is_hip or self._afd:
                 hidden_states = _attn_tp_all_gather_chunks(
-                    hidden_states, chunk_rows=[t.shape[0] for t in _a2a_scatter_chunks]
+                    hidden_states,
+                    chunk_rows=[t.shape[0] for t in _a2a_scatter_chunks],
+                    afd=self._afd,
                 )
             else:
                 gathered = [torch.empty_like(t) for t in _a2a_scatter_chunks]
