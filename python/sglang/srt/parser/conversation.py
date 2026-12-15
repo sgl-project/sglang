@@ -1132,7 +1132,6 @@ MODEL_TYPE_TO_TEMPLATE = {
     "deepseek_vl_v2": "deepseek-vl2",
     "multi_modality": "janus-pro",
     "phi4mm": "phi-4-mm",
-    "minicpmo": "minicpmo",
     "moss_vl": "moss-vl",
     "deepseek-ocr": "deepseek-ocr",
     "unlimited-ocr": "unlimited-ocr",
@@ -1221,9 +1220,16 @@ def match_minicpm(model_path: str):
     model_type = config.get("model_type")
     if model_type in ("minicpmv4_6", "minicpmv4_7"):
         return None
+    # MiniCPM-o5 shares model_type "minicpmo" with 2.6/4.5 but ships the
+    # Qwen3.5-style chat_template.jinja (enable_thinking, <|image_pad|>).
+    if model_type == "minicpmo" and (
+        config.get("text_model_type") == "qwen3_5_moe_text"
+        or str(config.get("version")) in ("4.6", "4.7")
+    ):
+        return None
     # For HF-hub paths (where config.json isn't on local disk yet), fall back
     # to a path-version check: exclude 4.6 and later, match only legacy 2.x/4.0/4.5.
-    if re.search(r"minicpm-(v|o)-4[._][67]", model_path, re.IGNORECASE):
+    if re.search(r"minicpm-(v|o)-(4[._][67]|5)", model_path, re.IGNORECASE):
         return None
     # 4.5 shares model_type "minicpmv" with 2.6 and 4.0; its config says version 4.5.
     if (model_type == "minicpmv" and str(config.get("version")) == "4.5") or re.search(
@@ -1235,6 +1241,8 @@ def match_minicpm(model_path: str):
         return f"minicpm{match.group(1).lower()}"
     if model_type == "minicpmv":
         return "minicpmv"
+    if model_type == "minicpmo":
+        return "minicpmo"
     return MODEL_TYPE_TO_TEMPLATE.get(model_type)
 
 
