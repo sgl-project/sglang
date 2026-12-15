@@ -100,11 +100,26 @@ def set_graph_pool_borrow_runs(runs: list[tuple[int, int]]) -> None:
 
 
 def get_global_graph_memory_pool() -> Optional[Any]:
-    return get_resources().graph_memory_pool
+    resources = get_resources()
+    holders = resources.graph_memory_pool_holders
+    # A borrower can be the first reader after the last backend was collected.
+    if holders is not None and not holders:
+        set_global_graph_memory_pool(None)
+    return resources.graph_memory_pool
 
 
 def set_global_graph_memory_pool(val: Any) -> None:
     resources = get_resources()
+    if resources.graph_memory_pool == val:
+        return
+    # Dynamic borrows alias the outgoing pool. Static runs have a separate owner.
+    state = resources.graph_pool_borrow
+    if (
+        resources.graph_memory_pool is not None
+        and state is not None
+        and state.static_runs is None
+    ):
+        _teardown_borrow_pool()
     resources.graph_memory_pool = val
     resources.graph_memory_pool_holders = None
 
@@ -132,15 +147,14 @@ def get_or_create_global_graph_memory_pool(
     counts as having graphs in the pool until it calls
     ``release_global_graph_memory_pool``; without one, and on other devices,
     the pool is never released."""
-    resources = get_resources()
-    holders = resources.graph_memory_pool_holders
-    # Holders all collected without cleanup() can have left the pool drained.
-    if resources.graph_memory_pool is None or (holders is not None and not holders):
-        set_global_graph_memory_pool(device_module.graph_pool_handle())
+    pool = get_global_graph_memory_pool()
+    if pool is None:
+        pool = device_module.graph_pool_handle()
+        set_global_graph_memory_pool(pool)
     if holder is None or not is_cuda_alike():
         holder = _PERMANENT_HOLDER
     _graph_memory_pool_holders().add(holder)
-    return resources.graph_memory_pool
+    return pool
 
 
 def release_global_graph_memory_pool(pool: Any, *, holder: object) -> None:

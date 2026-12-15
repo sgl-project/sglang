@@ -87,10 +87,34 @@ class TestSharedGraphMemoryPoolRelease(CustomTestCase):
         del collected
         gc.collect()
 
+        # Borrowers can read the pool before another backend captures.
+        self.assertIsNone(get_global_graph_memory_pool())
         self.assertEqual(
             get_or_create_global_graph_memory_pool(device_module, holder=_Backend()),
             (2, 2),
         )
+
+    def test_last_release_retires_only_borrows_backed_by_the_graph_pool(self):
+        device_module = _device_module((0, 1), (0, 2))
+        decode, prefill = _Backend(), _Backend()
+        for static_runs in (None, [(4096, 8192)]):
+            state = pool.GraphPoolBorrowState(static_runs=static_runs)
+            with (
+                self.subTest(static_runs=static_runs),
+                pool.get_resources().override(graph_pool_borrow=state),
+                mock.patch.object(pool.torch.cuda, "synchronize"),
+                mock.patch.object(pool.torch, "empty"),
+            ):
+                handle = get_or_create_global_graph_memory_pool(
+                    device_module, holder=decode
+                )
+                get_or_create_global_graph_memory_pool(device_module, holder=prefill)
+                arena = state.mem_pool = mock.Mock()
+
+                release_global_graph_memory_pool(handle, holder=prefill)
+                self.assertIs(state.mem_pool, arena)
+                release_global_graph_memory_pool(handle, holder=decode)
+                self.assertIs(state.mem_pool, None if static_runs is None else arena)
 
 
 if __name__ == "__main__":
