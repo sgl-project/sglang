@@ -566,15 +566,42 @@ def test_a_transformer_override_decides_the_recipe(
 
 @pytest.mark.usefixtures("flux_resolution")
 @pytest.mark.parametrize(
-    "override",
-    ["black-forest-labs/FLUX.1-dev/transformer", "black-forest-labs/FLUX.1-dev"],
+    "base_repo, base_embeds, override, expected",
+    [
+        # A Hub override is not readable locally without a download, so its repo id decides:
+        # a dev one is dev's recipe, a schnell one is schnell's, any other id keeps dev's.
+        (
+            SCHNELL_REPOS[0],
+            False,
+            "black-forest-labs/FLUX.1-dev/transformer",
+            ("FluxSamplingParams", 50, 3.5),
+        ),
+        (
+            SCHNELL_REPOS[0],
+            False,
+            "black-forest-labs/FLUX.1-dev",
+            ("FluxSamplingParams", 50, 3.5),
+        ),
+        (
+            "black-forest-labs/FLUX.1-dev",
+            True,
+            "unsloth/FLUX.1-schnell/transformer",
+            ("FluxSchnellSamplingParams", 4, 0.0),
+        ),
+        (
+            SCHNELL_REPOS[0],
+            False,
+            "acme/FLUX.1-turbo/transformer",
+            ("FluxSamplingParams", 50, 3.5),
+        ),
+    ],
 )
-def test_a_hub_id_transformer_override_keeps_the_bases_recipe(
-    tmp_path, override
+def test_a_hub_id_transformer_override_decides_by_its_own_repo(
+    tmp_path, base_repo, base_embeds, override, expected
 ) -> None:
-    """An override given as a Hub id has no local config to read, so the base checkpoint's
-    own rule decides, as before the override existed."""
-    base = _flux_checkpoint(tmp_path / "base", SCHNELL_REPOS[0], guidance_embeds=False)
+    """An override that is a Hub id decides by the repo id it names, without a download; a
+    local override still reads its own config, and no override keeps the base's rule."""
+    base = _flux_checkpoint(tmp_path / "base", base_repo, guidance_embeds=base_embeds)
     sampling_cls, request = _launch_flux(
         ["--model-path", base, f"--component-paths.transformer={override}"]
     )
@@ -582,7 +609,7 @@ def test_a_hub_id_transformer_override_keeps_the_bases_recipe(
         sampling_cls.__name__,
         request.num_inference_steps,
         request.guidance_scale,
-    ) == ("FluxSchnellSamplingParams", 4, 0.0)
+    ) == expected
 
 
 def _local_repo_dir(tmp_path, spelling: str, index: dict | None) -> str:

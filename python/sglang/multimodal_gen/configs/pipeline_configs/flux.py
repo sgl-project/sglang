@@ -951,25 +951,37 @@ def _transformer_config_disables_guidance(model_path: str) -> bool:
     )
 
 
+def _hub_component_repo_id(component_path: str) -> str | None:
+    """The repo id a component path names on the Hub, or None when it is a local path.
+
+    Reading that config here would mean downloading it, so a Hub override decides by name."""
+    if os.path.isabs(component_path) or os.path.exists(component_path):
+        return None
+    return "/".join(component_path.replace("\\", "/").split("/")[:2])
+
+
 def effective_transformer_is_flux1_schnell(
     model_path: str, transformer_path: str | None = None
 ) -> bool:
     """Whether the transformer this launch loads is FLUX.1-schnell's: a local
     ``--component-paths.transformer`` directory's own config decides when it is readable,
-    and otherwise the base checkpoint, whose Hub id or local directory name has to be one
-    of the two repo ids (or the cache triple) and whose transformer config has to set
-    guidance_embeds to false. An override that is a Hub id, or whose config cannot be
-    read, leaves the decision to the base checkpoint, as without one; the caller
-    establishes that the pipeline class is FLUX.1's.
+    a Hub override by the repo id it names (the two schnell ids, or not schnell), and
+    otherwise the base checkpoint, whose Hub id or local directory name has to be one of
+    the two repo ids (or the cache triple) and whose transformer config has to set
+    guidance_embeds to false. A local override whose config cannot be read leaves the
+    decision to the base checkpoint, as without one; the caller establishes that the
+    pipeline class is FLUX.1's.
 
     The name is normalized; the config is read from the path as given, so a symlink
     followed by ``..`` reads the checkpoint the loader reads."""
     if transformer_path is not None:
-        override_embeds = _transformer_guidance_embeds(
-            os.path.expanduser(transformer_path)
-        )
+        override = os.path.expanduser(transformer_path)
+        override_embeds = _transformer_guidance_embeds(override)
         if override_embeds is not None:
             return override_embeds is False
+        repo_id = _hub_component_repo_id(override)
+        if repo_id is not None:
+            return repo_id.lower() in _FLUX1_SCHNELL_HF_IDS
     path = os.path.expanduser(model_path)
     lowered = os.path.normpath(model_path.replace("\\", "/")).lower()
     if not os.path.exists(path):
