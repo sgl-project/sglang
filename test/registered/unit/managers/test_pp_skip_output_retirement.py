@@ -7,7 +7,7 @@ the received outputs follow it), and a prebuilt step's inner idle forward.
 
 import contextlib
 import functools
-import threading
+import time
 import unittest
 from collections import deque
 from types import SimpleNamespace
@@ -19,6 +19,7 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import pp_local_result_key
 from sglang.srt.distributed.utils import get_last_pp_stage_layers
 from sglang.srt.environ import envs
@@ -496,6 +497,56 @@ class TestLocalResult(CustomTestCase):
                         last_stage,
                     )
 
+    def test_startup_vote_turns_it_on_only_when_every_stage_votes_for_it(self):
+        """The local-result votes ride the early-send votes' collective. With mixed
+        votes every stage keeps the ring and the KV manager gets no layers."""
+        for votes in ((True, True), (False, True), (True, False), (False, False)):
+            for pp_rank, local_vote in enumerate(votes):
+                with self.subTest(votes=votes, pp_rank=pp_rank):
+                    stage = _LoopStage()
+                    stage.model_config.num_hidden_layers = 8
+                    stage.model_config.hf_config = SimpleNamespace()
+                    kv_manager = SimpleNamespace(pp_local_result_last_stage_layers=None)
+                    stage.disagg_prefill_bootstrap_queue.kv_manager = kv_manager
+                    stage.pp_group = SimpleNamespace(
+                        is_last_rank=bool(pp_rank), cpu_group=object()
+                    )
+                    stage._pp_pd_local_result_on = False
+                    stage.disagg_prefill_early_send_on = False
+                    # Here each stage's early-send vote is the opposite of its
+                    # local-result vote.
+                    stage._pp_pd_early_send_enabled.return_value = not local_vote
+                    stage._pp_pd_local_result_enabled.return_value = local_vote
+                    stage.pp_loop_size = 1
+                    stage.increment_scheduler_iterations.side_effect = StopIteration
+
+                    def gather(gathered, vote, *, group):
+                        self.assertEqual(vote, (not local_vote, local_vote))
+                        self.assertIs(group, stage.pp_group.cpu_group)
+                        self.assertEqual(gathered, [None, None])
+                        gathered[:] = [(not local, local) for local in votes]
+
+                    with (
+                        mock.patch.object(
+                            scheduler_pp_mixin,
+                            "get_parallel",
+                            return_value=SimpleNamespace(pp_rank=pp_rank, pp_size=2),
+                        ),
+                        mock.patch(
+                            "torch.distributed.all_gather_object", side_effect=gather
+                        ) as all_gather,
+                        self.assertRaises(StopIteration),
+                    ):
+                        stage.event_loop_pp_disagg_prefill()
+
+                    all_gather.assert_called_once()
+                    self.assertIs(stage._pp_pd_local_result_on, all(votes))
+                    self.assertEqual(
+                        kv_manager.pp_local_result_last_stage_layers,
+                        range(4, 8) if all(votes) else None,
+                    )
+                    self.assertIs(stage.disagg_prefill_early_send_on, not any(votes))
+
     def test_stage_votes_against_it_where_an_earlier_stage_needs_the_ring(self):
         defaults = dict(
             env=True,
@@ -656,12 +707,25 @@ class TestLocalResult(CustomTestCase):
         self.assertFalse(stage._pp_pd_local_result(_local_batch()))
 
 
+class _PrefillStage(SchedulerDisaggregationPrefillMixin, _Stage):
+    """A PD prefill stage: the prefill and PP mixins, without a scheduler."""
+
+
+class _BroadcastGroup:
+    """PP0's ``broadcast_object``, which the stores built after it receive."""
+
+    def broadcast_object(self, obj, src=0):
+        if obj is not None:
+            self.obj = obj
+        return self.obj
+
+
 class TestLocalResultBootstrap(CustomTestCase):
     def test_admission_uses_consensus_for_local_result_or_parked_requests(self):
         for enabled in (False, True):
             for policy in ("immediate", "prefill_complete"):
                 with self.subTest(enabled=enabled, policy=policy):
-                    stage = Scheduler.__new__(Scheduler)
+                    stage = _Stage()
                     stage._pp_pd_local_result_on = enabled
                     stage.waiting_queue = []
                     stage.disagg_prefill_bootstrap_queue = mock.Mock()
@@ -684,12 +748,23 @@ class TestLocalResultBootstrap(CustomTestCase):
                     )
 
     def _decisions(self, votes, *, pending=False, tp_cp_vote=True, enabled=True):
-        store = PPConsensusStore.__new__(PPConsensusStore)
-        store._pp_size, store._pp_rank = len(votes), 0
-        store._cache_lock = threading.Lock()
+        """Each stage's choice for room 7, whose vote on PP stage i is votes[i]
+        (None: that stage has no decode registration yet)."""
+        group = _BroadcastGroup()
+        stores = [
+            PPConsensusStore(len(votes), rank, group) for rank in range(len(votes))
+        ]
+        for store in stores:
+            self.addCleanup(store.close)
         key = pp_local_result_key(7)
-        store._local_map = {key: votes[0]}
-        store._peer_map = {i: {key: vote} for i, vote in enumerate(votes) if i}
+        for store, vote in zip(stores, votes):
+            if vote is not None:
+                store[key] = int(vote)
+        expected = [None if vote is None else int(vote) for vote in votes]
+        deadline = time.monotonic() + 30
+        while stores[0].collect(key) != expected:
+            self.assertLess(time.monotonic(), deadline, "votes never reached PP0")
+            time.sleep(0.01)
         wire = []
         decisions = []
         reductions = []
@@ -699,7 +774,7 @@ class TestLocalResultBootstrap(CustomTestCase):
             return values[:-1] + [values[-1] and tp_cp_vote] if enabled else values
 
         for rank in range(len(votes)):
-            stage = Scheduler.__new__(Scheduler)
+            stage = _PrefillStage()
             stage.scheduler_stage_metrics = None
             stage._pp_pd_local_result_on = enabled
             stage.waiting_queue = stage.disagg_prefill_transfer_queue = []
@@ -723,7 +798,7 @@ class TestLocalResultBootstrap(CustomTestCase):
                 queue=[req],
                 pp_rank=rank,
                 pp_size=len(votes),
-                kv_manager=SimpleNamespace(request_status=store),
+                kv_manager=SimpleNamespace(request_status=stores[rank]),
                 admit_room_waiters=lambda: None,
                 move_bootstrapped=admit,
                 pp_poll_send_window=mock.Mock(),
@@ -755,7 +830,10 @@ class TestLocalResultBootstrap(CustomTestCase):
         self.assertEqual(self._decisions([None, True, True]), [False] * 3)
 
     def test_decode_registration_must_prove_it_pulls_last_stage(self):
-        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager = mock.Mock(spec=MooncakeKVManager)
+        pulls_last = functools.partial(
+            MooncakeKVManager.decode_pulls_last_pp_stage, manager
+        )
         manager.is_mla_backend = False
         manager.decode_kv_args_table = {
             "decode": SimpleNamespace(dst_kv_layer_ids=list(range(8)))
@@ -765,13 +843,13 @@ class TestLocalResultBootstrap(CustomTestCase):
         # nor aux from this one; it is skipped before its registration is read.
         dummy = SimpleNamespace(is_dummy=True, mooncake_session_id="other")
         manager.transfer_infos = {7: {"decode": info, "other": dummy}}
-        self.assertTrue(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
+        self.assertTrue(pulls_last(7, range(4, 8)))
         manager.decode_kv_args_table["decode"].dst_kv_layer_ids = list(range(4))
-        self.assertFalse(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
+        self.assertFalse(pulls_last(7, range(4, 8)))
         manager.decode_kv_args_table.clear()
-        self.assertFalse(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
+        self.assertFalse(pulls_last(7, range(4, 8)))
         manager.transfer_infos.clear()
-        self.assertFalse(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
+        self.assertFalse(pulls_last(7, range(4, 8)))
 
     def test_pending_admission_keeps_ring(self):
         self.assertEqual(self._decisions([True, True], pending=True), [False] * 2)
@@ -785,7 +863,8 @@ class TestLocalResultBootstrap(CustomTestCase):
     def test_registration_publishes_vote_before_ready(self):
         for rank, pulls_last, expected in ((0, True, 1), (0, False, 0), (1, False, 1)):
             with self.subTest(rank=rank, pulls_last=pulls_last):
-                manager = MooncakeKVManager.__new__(MooncakeKVManager)
+                # A spec mock passes the isinstance check of zero-argument super().
+                manager = mock.Mock(spec=MooncakeKVManager)
                 manager.pp_local_result_last_stage_layers = range(4, 8)
                 manager.pp_rank, manager.pp_size = rank, 2
                 manager.request_status = {}
@@ -800,16 +879,22 @@ class TestLocalResultBootstrap(CustomTestCase):
                 with mock.patch.object(
                     CommonKVManager, "_on_transfer_info_ready", side_effect=ready
                 ):
-                    self.assertEqual(manager._on_transfer_info_ready(7), 0)
+                    self.assertEqual(
+                        MooncakeKVManager._on_transfer_info_ready(manager, 7), 0
+                    )
                 self.assertEqual(manager.decode_pulls_last_pp_stage.called, rank == 0)
 
     def test_disabled_gate_publishes_no_vote(self):
-        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager = mock.Mock(spec=MooncakeKVManager)
+        # A spec mock answers every class attribute; keep the class default.
+        manager.pp_local_result_last_stage_layers = (
+            MooncakeKVManager.pp_local_result_last_stage_layers
+        )
         manager.request_status = {}
         with mock.patch.object(
             CommonKVManager, "_on_transfer_info_ready", return_value=0
         ):
-            manager._on_transfer_info_ready(7)
+            MooncakeKVManager._on_transfer_info_ready(manager, 7)
         self.assertEqual(manager.request_status, {})
 
 
