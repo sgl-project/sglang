@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -30,6 +31,7 @@ from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
     build_gdp_track_plan,
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
+from sglang.srt.managers.req_types import MultimodalDataItem  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutGDPMixer,
     NemotronShortcutWideResidualConnection,
@@ -41,8 +43,12 @@ from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
 from sglang.srt.models.nemotron_shortcut_mtp import (  # noqa: E402
     NemotronShortcutMTPLayer,
 )
+from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.processors.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutMMProcessor,
+    VideoSampling,
+    sample_training_frames,
+    video_prompt_ids,
 )
 
 _MODEL = "sglang.srt.models.nemotron_shortcut"
@@ -444,6 +450,91 @@ class TestImageRows(CustomTestCase):
         self.assertEqual(
             processor._get_image_nrows(images), list(CHECKPOINT_ROWS.values())
         )
+
+
+class _Video:
+    """Stand-in for the decoder: frame i is filled with the value i."""
+
+    def __init__(self, num_frames, fps):
+        self.num_frames, self.avg_fps = num_frames, fps
+
+    def __len__(self):
+        return self.num_frames
+
+    def get_frames_at(self, indices):
+        return np.stack([np.full((30, 40, 3), i, np.uint8) for i in indices])
+
+
+class _Tokenizer:
+    """One token per text segment, so spans are easy to count."""
+
+    def encode(self, text, add_special_tokens=False):
+        return [1000 + len(text)]
+
+
+class TestVideo(CustomTestCase):
+    def test_frames_follow_the_training_rule(self):
+        # Values of the checkpoint's sample_video_frames.
+        indices, times = sample_training_frames(
+            num_frames=300, fps=30.0, sampling=VideoSampling()
+        )
+        self.assertEqual(len(indices), 20)
+        self.assertEqual(indices[:3], [6, 20, 33])
+        self.assertEqual([f"{t:.2f}" for t in times[:3]], ["0.22", "0.67", "1.12"])
+        short, _ = sample_training_frames(
+            num_frames=3, fps=30.0, sampling=VideoSampling()
+        )
+        self.assertEqual(len(short), 3)
+        long, _ = sample_training_frames(
+            num_frames=18000, fps=30.0, sampling=VideoSampling()
+        )
+        self.assertEqual(len(long), 64)
+
+    def test_prompt_has_one_grid_per_frame(self):
+        ids, rows = video_prompt_ids(
+            encode=_Tokenizer().encode,
+            times=[0.25, 0.75],
+            grid_rows=2,
+            grid_cols=3,
+            image_token_id=18,
+            break_token_id=20,
+            end_token_id=19,
+        )
+        grid = [18, 18, 18, 20, 18, 18, 18, 19]
+        header = 1000 + len("This is a video:\nFrame 1 sampled at 0.25 seconds: ")
+        middle = 1000 + len("\nFrame 2 sampled at 0.75 seconds: ")
+        self.assertEqual(ids, [header, *grid, middle, *grid, 1001])
+        self.assertEqual(rows, [(1, 3), (5, 7), (10, 12), (14, 16)])
+
+    def test_videos_are_spliced_and_images_move(self):
+        processor = NemotronShortcutMMProcessor.__new__(NemotronShortcutMMProcessor)
+        processor.IM_TOKEN_ID, processor.VIDEO_TOKEN_ID = 18, 30
+        processor.video_token = "<nemo:video>"
+        processor._img_break_id, processor._img_end_id = 20, 19
+        processor._video_side, processor._video_grid = 56, 2
+        processor._video_sampling = VideoSampling()
+        processor._processor = SimpleNamespace(
+            tokenizer=_Tokenizer(),
+            image_processor=SimpleNamespace(
+                rescale_factor=1 / 255, image_mean=[0.5] * 3, image_std=[0.5] * 3
+            ),
+        )
+        image = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(4, 5)])
+        items = [image]
+        # 3 frames at 30 fps: fewer than min_frames, so every frame is kept.
+        out = processor._splice_videos(
+            [1, 30, 2, 3, 18, 18, 4], [_Video(3, 30.0)], items
+        )
+        video = items[1]
+        self.assertEqual(video.modality, Modality.VIDEO)
+        self.assertEqual(tuple(video.feature.shape), (3, 3, 56, 56))
+        self.assertEqual(len(video.offsets), 3 * 2)
+        for start, end in video.offsets:
+            self.assertEqual(out[start : end + 1], [18, 18])
+        self.assertEqual(out[image.offsets[0][0] : image.offsets[0][1] + 1], [18, 18])
+        self.assertEqual(out[:1], [1])
+        self.assertEqual(out[-1], 4)
+        self.assertEqual(sum(t == 18 for t in out), 3 * 4 + 2)
 
 
 if __name__ == "__main__":
