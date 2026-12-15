@@ -19,6 +19,8 @@ from sglang.kernels.ops.sampling.top_p_renorm_multi_cta import (
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+# test_applies and test_cuda_graph_replay run only on SM 10.x
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 # A GLM-5-class vocabulary: 4-float aligned rows, 152 stripes of 1024.
 VOCAB = 154_880
