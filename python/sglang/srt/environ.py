@@ -2290,8 +2290,8 @@ class Envs:
     # Quantize the SWA fp8 KV cache from bf16-rounded values (matches
     # trainer-side QAT and the DSA-CP path) instead of fp32 registers.
     SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE = EnvBool(False)
-    # ROCm gfx950, pure TP: each rank keeps 1/tp of a prefill's tokens through the
-    # replicated per-token work; attention heads and experts stay TP-sharded.
+    # ROCm gfx950 / gfx942, pure TP: each rank keeps 1/tp of a prefill's tokens through
+    # the replicated per-token work; attention heads and experts stay TP-sharded.
     SGLANG_DSV4_TOKEN_PARALLEL_PREFILL = EnvBool(False)
     # ... only for extend batches of at least this many tokens.
     SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS = EnvInt(2048)

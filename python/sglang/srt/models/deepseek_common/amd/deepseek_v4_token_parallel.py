@@ -1,7 +1,7 @@
-"""Token-parallel prefill for DeepSeek-V4.1 on ROCm gfx950 (opt-in).
+"""Token-parallel prefill for DeepSeek-V4.1 on ROCm gfx950 and gfx942 (opt-in).
 
 Under pure TP every rank repeats the per-token work of a layer for all T prefill
-rows: the Mega-mHC seams, the input projections (wqkv_a, the compressors' wkv /
+rows: the mHC seams, the input projections (wqkv_a, the compressors' wkv /
 wkv_gate, the indexer weights_proj), the router, top-k and the MoE-input quant,
 and the Engram wkv GEMM. Token-parallel prefill keeps 1/tp of the
 [T, hc_mult, hidden] residual on each rank and runs that work on the local rows.
@@ -25,9 +25,19 @@ Attention heads and MoE experts stay TP-sharded and run on all rows:
   only the tail rows of the mHC state are gathered.
 
 Only the two reduce-scatters per layer are lossy (INT4); every gather is exact.
+
+gfx942 runs the same region on its own off-path kernels. It has no Mega-mHC, so
+the seams are the plain mHC ops on the local rows, and its q norm puts nothing on
+an fp8 grid, so the latent gather moves the bf16 normed q and kv latent. The MoE
+input is gathered in bf16, as where a gfx950 seam declines MXFP8, and a separate
+(unfused) shared expert runs on the gathered rows next to the experts. Both
+reduce-scatters are unquantized bf16 sums (GroupCoordinator.reduce_scatter_tensor)
+like the all-reduces they replace, so gfx942 has no lossy collective and needs no
+AITER change.
+
 Scope: eager EXTEND batches of at least SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS
-rows on the plain HIP layer loop with Mega-mHC prefill. Decode, verify, draft,
-monokernel, asm layers and prefill CUDA graphs never enter.
+rows on the plain HIP layer loop, with Mega-mHC prefill on gfx950. Decode,
+verify, draft, monokernel, asm layers and prefill CUDA graphs never enter.
 
 Torch and the standard library are the only module-level imports, so the layout
 and collective logic can be tested on CPU without SGLang.
@@ -46,6 +56,7 @@ logger = logging.getLogger(__name__)
 
 LOG_PREFIX = "[dsv4-token-parallel]"
 # #7444's reduce-scatter takes whole 32 KiB tiles per rank: 16 rows of 5120 bf16.
+# gfx942's RCCL reduce-scatter does not need it; both archs keep one layout.
 ROW_ALIGN = 16
 # Byte alignment of every piece in a packed gather row (AITER's custom all-gather
 # copies 16-byte vectors).
@@ -263,9 +274,32 @@ class SglangCollectives(Collectives):
         self._engine.reduce_scatter(inp, out)
 
 
+class ExactCollectives(Collectives):
+    """gfx942: SGLang's TP group for both primitives, neither of them quantized. The
+    all-gather is SglangCollectives'; the reduce-scatter is
+    GroupCoordinator.reduce_scatter_tensor (RCCL, or AITER's custom bf16
+    reduce-scatter under SGLANG_DP_USE_REDUCE_SCATTER), a bf16 sum like the
+    all-reduce it replaces. Needs no ROCm/aiter#7444."""
+
+    name = "exact"
+
+    def __init__(self, group):
+        self.group = group
+        self.world = group.world_size
+        self.rank = group.rank_in_group
+
+    def all_gather(self, out: torch.Tensor, inp: torch.Tensor) -> None:
+        self.group.all_gather_into_tensor(
+            output=gather_view(out), input=gather_view(inp.contiguous())
+        )
+
+    def reduce_scatter(self, out: torch.Tensor, inp: torch.Tensor) -> None:
+        self.group.reduce_scatter_tensor(output=out, input=inp)
+
+
 def require_int4_reduce_scatter() -> None:
     """Fail at start-up when the installed AITER lacks the INT4 reduce-scatter
-    the switch needs."""
+    the switch needs on gfx950 (gfx942 takes ExactCollectives)."""
     try:
         from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduce
 
@@ -321,6 +355,7 @@ class TokenParallelState:
         comm: Collectives,
         *,
         end_layer: int,
+        bf16_kv_source: bool = False,
     ):
         self.comm = comm
         self.layout = RowLayout(num_tokens, comm.world, comm.rank)
@@ -329,6 +364,8 @@ class TokenParallelState:
         self.local = self.layout.local
         self.lo, self.hi = self.layout.lo, self.layout.hi
         self.end_layer = end_layer
+        # SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE, for forward_prepare's KV store
+        self.bf16_kv_source = bf16_kv_source
         self.forward_batch = None
         self.input_ids = input_ids
         self._ids_local = None
@@ -447,6 +484,8 @@ class TokenParallelConfig(NamedTuple):
     enabled: bool
     min_tokens: int
     dspark: bool
+    # SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE: how forward_prepare stores the SWA KV
+    bf16_kv_source: bool
 
 
 def _config(model) -> TokenParallelConfig:
@@ -458,6 +497,7 @@ def _config(model) -> TokenParallelConfig:
             enabled=envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.get(),
             min_tokens=envs.SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS.get(),
             dspark=envs.SGLANG_DSV4_TOKEN_PARALLEL_DSPARK.get(),
+            bf16_kv_source=envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get(),
         )
         model.__dict__["_dsv4_tp_config"] = config
     return config
@@ -478,10 +518,11 @@ def _static_ineligible(model) -> Optional[str]:
 
 
 def _static_check(model) -> Optional[str]:
-    from sglang.srt.utils import is_gfx95_supported, is_hip
+    from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
 
-    if not (is_hip() and is_gfx95_supported()):
-        return "needs ROCm gfx950"
+    gfx950 = is_hip() and is_gfx95_supported()
+    if not (gfx950 or is_gfx942_supported()):
+        return "needs ROCm gfx950 or gfx942"
     if model.config.model_type not in ("deepseek_v41", "deepseek_v41_text"):
         return f"model_type {model.config.model_type}"
     if not model.hc_pre_from_prev_sublayer:
@@ -507,7 +548,9 @@ def _static_check(model) -> Optional[str]:
         if i == model.late_layer_start:
             break
         mlp = layer.mlp
-        if mlp.shared_experts is not None:
+        # gfx950's MXFP8 MoE input reaches the experts only; gfx942 gathers bf16
+        # rows, which a separate shared expert takes too (run_moe).
+        if mlp.shared_experts is not None and gfx950:
             return (
                 f"layer {i}: shared expert not fused (--enforce-shared-experts-fusion)"
             )
@@ -547,6 +590,7 @@ def _dynamic_ineligible(
     )
     from sglang.srt.models.deepseek_common.amd import deepseek_v4_hip as _hip
     from sglang.srt.runtime_context import get_forward, get_parallel
+    from sglang.srt.utils import is_gfx95_supported
 
     if forward_batch.forward_mode != ForwardMode.EXTEND:
         return "not a plain extend"
@@ -579,12 +623,17 @@ def _dynamic_ineligible(
         return "CP tail"
     if capture_dspark and not config.dspark:
         return "DSpark capture without SGLANG_DSV4_TOKEN_PARALLEL_DSPARK"
-    if _hip.fused_boundary_this_step(forward_batch):
+    # gfx950's region seams are Mega-mHC launches. gfx942 has no Mega-mHC: its
+    # region runs the plain mHC ops in forward_layer, never the fused boundary.
+    gfx950 = is_gfx95_supported()
+    if gfx950 and _hip.fused_boundary_this_step(forward_batch):
         return "fused HIP boundary step (needs SGLANG_OPT_DSV41_MEGA_MHC_PREFILL=1)"
-    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
+    if gfx950 and not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
         return "needs Mega-mHC prefill"
-    if is_unified_kv_triton() or envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get():
-        return "unified / bf16-source KV store"
+    # SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE needs no refusal: its two readers,
+    # compute_q_b and forward_prepare's KV store, take the gathered latent.
+    if is_unified_kv_triton():
+        return "unified KV store"
     if envs.SGLANG_OPT_MOE_QUANT_ONCE.get():
         return "SGLANG_OPT_MOE_QUANT_ONCE (the MoE takes a pre-quantized bf16 input)"
     if forward_batch.extend_seq_lens_cpu is None or forward_batch.seq_lens_cpu is None:
@@ -657,7 +706,11 @@ def enter_token_parallel(
     if comm is None:
         return None
     state = TokenParallelState(
-        num_tokens, input_ids, comm, end_layer=model.late_layer_start
+        num_tokens,
+        input_ids,
+        comm,
+        end_layer=model.late_layer_start,
+        bf16_kv_source=config.bf16_kv_source,
     )
     state.forward_batch = forward_batch
     _ACTIVE = state
@@ -687,11 +740,17 @@ def _collectives() -> Optional[Collectives]:
     import torch.distributed as dist
 
     from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.utils import is_gfx95_supported
 
     group = get_parallel().tp_group
     comm, ok = None, 1.0
     try:
-        comm = SglangCollectives(group)
+        # gfx950 reduce-scatters in INT4 (ROCm/aiter#7444), gfx942 unquantized
+        comm = (
+            SglangCollectives(group)
+            if is_gfx95_supported()
+            else ExactCollectives(group)
+        )
     except Exception:  # noqa: BLE001
         ok = 0.0
         logger.exception("%s reduce-scatter engine failed to build", LOG_PREFIX)
@@ -928,7 +987,8 @@ def forward_prepare(
     attn, x, positions, forward_batch, attn_backend, q_out, state: TokenParallelState
 ):
     """MQALayer._forward_prepare under token-parallel prefill: the HIP prefill branch
-    (not unified, not CP) with the gathered latent in place of wqkv_a(x)."""
+    (not unified, not CP) with the gathered latent in place of wqkv_a(x), and the KV
+    store _compute_kv_to_cache picks."""
     from sglang.kernels.ops.attention.dsv4.opus_sparse_prefill_hip import OpusPackedQ
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
     from sglang.srt.models.deepseek_common.amd import deepseek_v4_hip as _hip
@@ -949,16 +1009,33 @@ def forward_prepare(
         attn_backend,
     )
     q_rope = (q.q_rope if isinstance(q, OpusPackedQ) else q) if fuse_q_rope else None
-    get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
-        layer_id=attn.layer_id,
-        swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
-        kv=kv,
-        kv_weight=attn.kv_norm.weight.data,
-        eps=attn.eps,
-        freqs_cis=attn.freqs_cis,
-        positions=positions,
-        **({} if q_rope is None else {"q": q_rope}),
-    )
+    if not state.bf16_kv_source:
+        get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
+            layer_id=attn.layer_id,
+            swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+            kv=kv,
+            kv_weight=attn.kv_norm.weight.data,
+            eps=attn.eps,
+            freqs_cis=attn.freqs_cis,
+            positions=positions,
+            **({} if q_rope is None else {"q": q_rope}),
+        )
+    else:
+        from sglang.kernels.ops.attention.dsv4 import fused_norm_rope_inplace
+
+        # SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE (compute_q_b then ropes q itself): the
+        # cache is quantized from the bf16 norm + RoPE, as _compute_kv_bf16 makes it.
+        kv = kv.contiguous()
+        fused_norm_rope_inplace(
+            kv=kv,
+            weight=attn.kv_norm.weight.data,
+            eps=attn.eps,
+            freq_cis=attn.freqs_cis,
+            positions=positions,
+        )
+        attn_backend.store_cache(
+            layer_id=attn.layer_id, swa_k=kv, forward_batch=forward_batch
+        )
     if attn.compress_ratio in (1, 2) and (
         attn.compressor is not None or attn.indexer is not None
     ):
@@ -1065,7 +1142,7 @@ def forward_layer(
     tp_state: TokenParallelState,
 ):
     """NonCudaDecoderMixin.forward_hc_pre_from_prev on the local rows (Mega-mHC
-    prefill; no stats stream on extend)."""
+    prefill on gfx950, the plain mHC ops on gfx942; no stats stream on extend)."""
     from sglang.srt.models import deepseek_v4_mhc as mhc
 
     layer._init_boundaries()
@@ -1075,7 +1152,11 @@ def forward_layer(
         else (layer.local_boundary, layer.next_boundary)
     )
 
-    state = mhc.mega_closed_seam(layer.attn_hc, state, extend=local_boundary.extend)
+    # where the off path runs it: gfx950 with Mega-mHC prefill
+    if layer._mega_closed_seam:
+        state = mhc.mega_closed_seam(
+            hc=layer.attn_hc, state=state, extend=local_boundary.extend
+        )
     residual = state.residual
     x = mhc.combine(layer.attn_hc, state)
     precomputed = state.stats
@@ -1140,8 +1221,9 @@ def run_moe(
     moe, x_local: torch.Tensor, pair, forward_batch, state: TokenParallelState
 ) -> torch.Tensor:
     """The MoE block of this rank's rows: route the local rows, gather the expert
-    input and the top-k bit-exactly, run the experts (and the fused shared expert)
-    on all rows without their all-reduce, and reduce-scatter the partial sums."""
+    input and the top-k bit-exactly, run the experts and the shared expert (fused,
+    or separate on gfx942) on all rows without their all-reduce, and reduce-scatter
+    the partial sums."""
     from sglang.srt.layers.moe.token_dispatcher.standard import GatheredMxfp8Scale
     from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutputChecker
     from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_moe as _hip_moe
@@ -1202,6 +1284,11 @@ def run_moe(
         router_logits[:1].expand(state.padded, -1),
     )
     with get_forward().scoped(mlp_reduce_scatter=True, defer_moe_finalize=False):
+        # gfx942's separate shared expert is TP-sharded like the experts and takes the
+        # same bf16 rows, before the experts, which may write their output in place.
+        shared = (
+            None if moe.shared_experts is None else moe._forward_shared_experts(hidden)
+        )
         out = moe.experts(
             hidden,
             topk_full,
@@ -1209,6 +1296,18 @@ def run_moe(
         )
     if _routed_scale_needed(moe):
         out *= moe.routed_scaling_factor
+    if shared is not None:
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            maybe_fuse_routed_scale_and_shared_add,
+        )
+
+        # forward_normal's shared add, on the partial sums
+        out = maybe_fuse_routed_scale_and_shared_add(
+            experts=moe.experts,
+            routed=out,
+            shared=shared,
+            routed_scaling_factor=moe.routed_scaling_factor,
+        )
     return state.reduce_scatter(out)
 
 
