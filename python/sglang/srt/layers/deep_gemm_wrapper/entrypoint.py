@@ -201,8 +201,10 @@ def grouped_gemm_nt_bf16_contig(
         deep_gemm.m_grouped_bf16_gemm_nt_contiguous(a, b, d, m_indices)
 
 
-def get_contiguous_layout_alignment(expected_m: int, num_groups: int) -> int:
-    alignment = compile_utils.contiguous_m_alignment()
+def get_contiguous_layout_alignment(
+    expected_m: int, num_groups: int, base_alignment: Optional[int] = None
+) -> int:
+    alignment = base_alignment or compile_utils.contiguous_m_alignment()
 
     theoretical_alignment = getattr(
         deep_gemm, "get_theoretical_mk_alignment_for_contiguous_layout", None
@@ -223,6 +225,18 @@ def get_contiguous_layout_alignment(expected_m: int, num_groups: int) -> int:
     return candidate if 0 < candidate <= alignment else alignment
 
 
+# Alignment each active scope replaced, outermost first.
+_replaced_alignments = []
+
+
+def base_contiguous_layout_alignment() -> int:
+    """The alignment outside every active scope: the one
+    get_contiguous_layout_alignment starts from when the MoE runner calls it."""
+    if _replaced_alignments:
+        return _replaced_alignments[0]
+    return compile_utils.contiguous_m_alignment()
+
+
 @contextmanager
 def contiguous_layout_alignment_scope(alignment: Optional[int]):
     if alignment is None:
@@ -238,11 +252,13 @@ def contiguous_layout_alignment_scope(alignment: Optional[int]):
     previous = getter()
     if isinstance(previous, tuple):
         previous = previous[0]
+    _replaced_alignments.append(previous)
     setter(alignment)
     try:
         yield
     finally:
         setter(previous)
+        _replaced_alignments.pop()
 
 
 def gemm_nt_f8f8bf16(

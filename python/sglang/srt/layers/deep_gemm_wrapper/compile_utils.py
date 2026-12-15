@@ -594,14 +594,43 @@ class _GroupedFP8WarmupExecutor(_BaseWarmupExecutor):
         return _empty_block_fp8((num_groups, n, k))
 
 
+def _runner_contiguous_alignments(num_groups: int) -> List[int]:
+    """Layout alignments the MoE runner can pick for ``num_groups`` experts.
+
+    The runner aligns each batch to get_contiguous_layout_alignment of its
+    assignments, and DeepGEMM compiles one kernel per alignment (its BLOCK_M).
+    The alignment depends only on the rows per expert, and from the base
+    alignment up it is the base, so rows 1..base reach every one.
+    """
+    from sglang.srt.layers.deep_gemm_wrapper import entrypoint
+
+    if getattr(entrypoint, "deep_gemm", None) is None:
+        return []
+    base = entrypoint.base_contiguous_layout_alignment()
+    return sorted(
+        {
+            entrypoint.get_contiguous_layout_alignment(
+                rows * num_groups, num_groups, base
+            )
+            for rows in range(1, base + 1)
+        }
+    )
+
+
 class _GroupedContWarmupExecutor(_GroupedFP8WarmupExecutor):
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
+        from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
+            contiguous_layout_alignment_scope,
+        )
+
         self.lhs_q, self.lhs_s = _empty_token_fp8((max_m, k), self._lhs_block_size())
         self.rhs_q, self.rhs_s = self._rhs_or_stand_in(num_groups, n, k)
         self.m_indices = torch.zeros((max_m,), device="cuda", dtype=torch.int32)
         self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        self.runner_alignments = _runner_contiguous_alignments(num_groups)
+        self.alignment_scope = contiguous_layout_alignment_scope
 
-    def execute(self, m):
+    def _run(self, m):
         deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
             (self.lhs_q[:m], self.lhs_s[:m]),
             (self.rhs_q, self.rhs_s),
@@ -609,6 +638,15 @@ class _GroupedContWarmupExecutor(_GroupedFP8WarmupExecutor):
             self.m_indices[:m],
             **self.recipes,
         )
+
+    def execute(self, m):
+        self._run(m)
+        # Warmup runs at the alignment of the call that triggered it; the first
+        # M to reach each other alignment warms that kernel at M = alignment.
+        while self.runner_alignments and self.runner_alignments[0] <= m:
+            alignment = self.runner_alignments.pop(0)
+            with self.alignment_scope(alignment):
+                self._run(alignment)
 
 
 class _BF16GroupedContWarmupExecutor(_BaseWarmupExecutor):
