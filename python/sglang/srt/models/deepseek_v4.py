@@ -5726,6 +5726,8 @@ class DeepseekV4ForCausalLM(
                 num_experts=self.config.n_routed_experts
             )
 
+        fast_lw = os.environ.get("SGLANG_FAST_LOAD_WEIGHTS") == "1" 
+
         cache_compressor_weight = {}
         COMPRESSOR_PART = ".compressor.w"
 
