@@ -194,7 +194,7 @@ def test_prepare_batch_neutralizes_static_tail_segments():
 
     with get_context().override_server_args(max_lora_chunk_size=16) as server_args:
         backend = ChunkedSgmvLoRABackend(
-            max_loras_per_batch=NUM_LORAS,
+            max_device_loras=NUM_LORAS,
             device=torch.device("cuda"),
             server_args=server_args,
         )
@@ -242,7 +242,7 @@ def test_segment_grid_size_covers_replays_with_smaller_chunks():
 
     with get_context().override_server_args(max_lora_chunk_size=32) as server_args:
         backend = ChunkedSgmvLoRABackend(
-            max_loras_per_batch=NUM_LORAS,
+            max_device_loras=NUM_LORAS,
             device=torch.device("cuda"),
             server_args=server_args,
         )
