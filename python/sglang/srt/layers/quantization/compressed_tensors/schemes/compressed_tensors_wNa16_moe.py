@@ -697,6 +697,13 @@ class XPUCompressedTensorsWNA16MoE(CompressedTensorsWNA16TritonMoE):
         layer.w2_weight_packed.data.bitwise_xor_(0x88)
         layer.is_xpu_int4_converted = True
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "is_xpu_int4_converted", False):
+            layer.w13_weight_packed.data.bitwise_xor_(0x88)
+            layer.w2_weight_packed.data.bitwise_xor_(0x88)
+            layer.is_xpu_int4_converted = False
+        super().restore_weights_before_loading(layer)
+
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):

@@ -389,6 +389,55 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
                     torch.equal(_signed_nibbles(packed), codes.transpose(1, 2) - 8)
                 )
 
+    def test_xpu_reload_converts_the_newly_loaded_weights(self):
+        """Weights loaded in place after restore_weights_before_loading kept the checkpoint encoding."""
+        experts, hidden, intermediate, group_size = 2, 64, 32, 32
+        scheme = self._xpu_moe_scheme(MoeRunnerBackend.AUTO, group_size=group_size)
+        triton_scheme = self._xpu_moe_scheme(
+            MoeRunnerBackend.TRITON, group_size=group_size
+        )
+        scheme.create_moe_runner(torch.nn.Module(), MoeRunnerConfig(top_k=2))
+        layers, new_codes = [], {}
+        for each_scheme in (scheme, triton_scheme):
+            layer = torch.nn.Module()
+            for name, shape in (
+                ("w13", (experts, hidden, 2 * intermediate)),
+                ("w2", (experts, intermediate, hidden)),
+            ):
+                codes = torch.randint(0, 16, shape)
+                new_codes[name] = codes
+                setattr(layer, f"{name}_weight_packed", _pack_int32_along_k(codes))
+                setattr(
+                    layer,
+                    f"{name}_weight_scale",
+                    torch.nn.Parameter(
+                        torch.ones(
+                            experts,
+                            shape[1] // group_size,
+                            shape[2],
+                            dtype=torch.bfloat16,
+                        ),
+                        requires_grad=False,
+                    ),
+                )
+            each_scheme.process_weights_after_loading(layer)
+            layers.append(layer)
+        reloaded, checkpoint_layout = layers
+
+        scheme.restore_weights_before_loading(reloaded)
+        for name in ("w13_weight_packed", "w2_weight_packed"):
+            getattr(reloaded, name).data.copy_(getattr(checkpoint_layout, name).data)
+        scheme.process_weights_after_loading(reloaded)
+
+        for name, codes in new_codes.items():
+            with self.subTest(weight=name):
+                self.assertTrue(
+                    torch.equal(
+                        _signed_nibbles(getattr(reloaded, f"{name}_weight_packed")),
+                        codes.transpose(1, 2) - 8,
+                    )
+                )
+
     def test_xpu_clamp_set_after_selection_uses_the_triton_packing(self):
         """A model that sets gemm1_clamp_limit after building FusedMoE got an unclamped native SiLU."""
         experts, hidden, intermediate, group_size = 2, 64, 32, 32
