@@ -198,7 +198,9 @@ class DFlyWorkerV2(BaseSpecWorker):
         draft_input = batch.spec_info
         if not isinstance(draft_input, DFlashDraftInputV2):
             raise RuntimeError("DFLY expects DFlashDraftInputV2 on the running batch")
-        batch.seq_lens.record_stream(torch.cuda.current_stream())
+        batch.seq_lens.record_stream(
+            torch.get_device_module(self.device).current_stream()
+        )
         bs = len(batch.seq_lens)
         width = self.block_size
         prefix_lens = batch.seq_lens

@@ -48,6 +48,11 @@ def build_draft_topk(
     out_rows: torch.Tensor,
     out_counts: torch.Tensor,
 ) -> None:
+    if state_topk.device.type == "npu":
+        _build_draft_topk_torch(
+            state_topk, req_pool_indices, verify_slots, out_rows, out_counts
+        )
+        return
     bs, width = verify_slots.shape
     layers, _, target_topk = state_topk.shape
     rows = out_rows[:, : bs * width]
@@ -66,6 +71,41 @@ def build_draft_topk(
         WIDTH=width,
         TARGET_TOPK=target_topk,
         BLOCK_WIDTH=triton.next_power_of_2(width),
+    )
+
+
+def _build_draft_topk_torch(
+    state_topk: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    verify_slots: torch.Tensor,
+    out_rows: torch.Tensor,
+    out_counts: torch.Tensor,
+) -> None:
+    bs, width = verify_slots.shape
+    history = state_topk.index_select(1, req_pool_indices.to(torch.int64))
+    valid = history >= 0
+    ranks = valid.cumsum(-1)
+    num_valid = ranks[..., -1]
+    columns = torch.arange(history.shape[-1], device=history.device)
+    # Pack valid entries in their original order, then place every invalid
+    # entry in a distinct suffix position so scatter destinations never race.
+    packed_columns = torch.where(
+        valid, ranks - 1, num_valid[..., None] + columns - ranks
+    )
+    packed = torch.empty_like(history).scatter_(
+        -1, packed_columns, history.masked_fill(~valid, -1)
+    )
+
+    rows = out_rows[:, : bs * width].unflatten(1, (bs, width))
+    rows.fill_(-1)
+    rows[..., : history.shape[-1]].copy_(packed.unsqueeze(2))
+    steps = torch.arange(width, device=history.device)
+    destinations = (num_valid[..., None, None] + steps).expand(-1, -1, width, -1)
+    slots = verify_slots.to(out_rows.dtype).unsqueeze(1).expand(-1, width, -1)
+    slots = slots.masked_fill(steps[None, :] > steps[:, None], -1)
+    rows.scatter_(-1, destinations, slots.unsqueeze(0).expand_as(destinations))
+    out_counts[: bs * width].copy_(
+        (num_valid.max(dim=0).values[:, None] + steps + 1).flatten()
     )
 
 
