@@ -43,14 +43,21 @@ def main():
     p.add_argument("--out-dir", default="/tmp/live_update_cuda_graph_demo")
     args = p.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
-    h = args.intermediate_size // args.tp_size  # per rank
-    shapes = [[8, 2 * h], [256, 2 * h]]
     llm = sgl.Engine(
         model_path=args.model_path,
         tp_size=args.tp_size,
         disable_flashinfer_autotune=True,
         **json.loads(args.engine_kwargs),
     )
+    try:
+        run_demo(llm, args)
+    finally:
+        llm.shutdown()
+
+
+def run_demo(llm, args):
+    h = args.intermediate_size // args.tp_size  # per rank
+    shapes = [[8, 2 * h], [256, 2 * h]]
     log = {}
 
     def generate():
@@ -74,6 +81,9 @@ def main():
                 time.sleep(0.05)
         with open(path) as f:
             log[name] = json.load(f)
+        if kw["op"] in ("swap", "edit") and not log[name]["applied"]:
+            reasons = log[name]["plan"]["reasons"]
+            raise SystemExit(f"{name} not applied; plan.reasons: {reasons}")
         return log[name]
 
     def same(a, b):
@@ -120,7 +130,6 @@ def main():
         stages=["fwd"],
     )
     final = generate()
-    llm.shutdown()
 
     n = len(PROMPTS)
     checks = {

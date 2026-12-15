@@ -14,7 +14,7 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
     gelu_tanh_and_mul,
     silu_and_mul,
 )
-from sglang.srt.live_update.cuda_graph import driver, rpc  # noqa: E402
+from sglang.srt.live_update.cuda_graph import driver, rank, rpc  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     ReplayCheck,
     probe,
@@ -25,17 +25,19 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     verify_region_swap,
     verify_swap,
 )
-from sglang.srt.live_update.cuda_graph.rank import GraphStep, graph_swaps  # noqa: E402
+from sglang.srt.live_update.cuda_graph.rank import graph_swaps  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphAction,
     GraphPlan,
+    GraphRollbackError,
     GraphUpdateRefused,
     KernelCommunication,
     OpSwap,
     RegionSwap,
     is_random,
 )
+from sglang.srt.live_update.cuda_graph.step import GraphStep  # noqa: E402
 from sglang.srt.live_update.kernels import KernelBuild  # noqa: E402
 from sglang.test.ci.ci_register import register_cuda_ci  # noqa: E402
 from sglang.test.test_utils import CustomTestCase  # noqa: E402
@@ -47,6 +49,136 @@ PARAMS = dict(
     old=ACT + "silu_and_mul", new=ACT + "gelu_tanh_and_mul", shapes=[[1, 128]]
 )
 PLAN = rpc._kernel_plan(PARAMS)
+
+
+class TestGraphCoordination(CustomTestCase):
+    def test_bench_details_cover_only_sampled_graphs(self):
+        step = GraphStep(Mock())
+        step.updater.registry.entries.return_value = [
+            Mock(tag="prefill", installed=1),
+            Mock(tag="decode", installed=0),
+            Mock(tag="decode", installed=2),
+            Mock(tag="decode", installed=3),
+        ]
+        params = dict(graphs=2, repeats=1, iters=1)
+        with patch.object(torch.cuda, "Event") as event:
+            event.return_value.elapsed_time.side_effect = [0.01, 0.02] * 2
+            basic = rpc._bench(step, params)
+            detailed = rpc._bench(step, dict(params, details=True))
+        self.assertEqual(basic, dict(tag="decode", us=[10, 20], installed=2))
+        self.assertEqual(
+            detailed.pop("details"),
+            [
+                dict(index=0, us=10, replaced=False),
+                dict(index=1, us=20, replaced=True),
+            ],
+        )
+        self.assertEqual(detailed, basic)
+
+    def test_single_rank_skips_transport_but_cannot_approve_collectives(self):
+        with (
+            patch.object(torch.distributed, "is_initialized", return_value=False),
+            patch.object(
+                torch.distributed, "all_gather_object", side_effect=AssertionError
+            ),
+            patch.object(torch.distributed, "barrier", side_effect=AssertionError),
+        ):
+            self.assertEqual(rank.gather("local"), ["local"])
+            self.assertEqual(rank.control_gather("local"), ["local"])
+            self.assertFalse(rank.collective_agree(True))
+            rank.barrier()
+
+    def test_rpc_votes_without_sharing_local_handles(self):
+        step = GraphStep(Mock())
+        local = GraphPlan(action=GraphAction.PATCH, source_modules=(42,))
+        step.updater.plan.return_value = local
+        with patch.object(
+            rpc, "_gather", return_value=[(None, None), ((), None)]
+        ) as vote:
+            agreed = rpc._decide(step, PARAMS, dict)
+        vote.assert_called_once_with((None, None))
+        self.assertIs(agreed, step.graph_plan)
+        self.assertTrue(agreed.release_graphs)
+        self.assertEqual(agreed.reasons, ("another rank recaptures",))
+
+        with patch.object(
+            rpc, "_gather", return_value=[(None, None), (None, "peer error")]
+        ):
+            with self.assertRaisesRegex(RuntimeError, "peer error"):
+                rpc._decide(step, PARAMS, dict)
+        self.assertIsNone(step.graph_plan)
+
+    def test_failed_apply_preserves_earlier_receipts(self):
+        step = GraphStep(Mock())
+        step.graph_plan = GraphPlan(action=GraphAction.PATCH)
+        previous = step.rebuild()
+        step.updater.apply.return_value = Mock()
+        with patch.object(
+            rpc, "_gather", side_effect=[[None, "peer failed"], [None, None]]
+        ):
+            with self.assertRaisesRegex(RuntimeError, "peer failed"):
+                rpc._commit(step, step.graph_plan, {})
+        step.updater.undo.assert_called_once_with(step.updater.apply.return_value)
+        self.assertEqual(step.pending, 1)
+        self.assertIs(step.undo(), previous)
+
+    def test_compact_failure_preserves_swap_on_both_ranks(self):
+        for local_failure in (False, True):
+            step = GraphStep(Mock())
+            step.graph_plan = GraphPlan(action=GraphAction.PATCH)
+            previous = step.rebuild()
+            if local_failure:
+                step.updater.compact.side_effect = RuntimeError("install failed")
+            peer = iter([None if local_failure else "peer install failed", None, None])
+            with (
+                patch.object(rpc, "_SITES", [None]),
+                patch.object(
+                    rpc, "_gather", side_effect=lambda x: [x, next(peer)]
+                ) as vote,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "commit undone"):
+                    rpc._compact(step, {})
+                self.assertEqual(vote.call_count, 2)
+                self.assertEqual((step.pending, len(rpc._SITES)), (1, 1))
+                self.assertEqual(step.updater.undo.call_count, int(not local_failure))
+                step.updater.compact.side_effect = None
+                rpc._compact(step, {})
+                self.assertEqual((step.pending, len(rpc._SITES)), (2, 2))
+                rpc._undo(step, {})
+                step.updater.undo.assert_called_with(step.updater.compact.return_value)
+                rpc._undo(step, {})
+                step.updater.undo.assert_called_with(previous)
+                self.assertEqual((step.pending, len(rpc._SITES)), (0, 0))
+
+    def test_compact_cleanup_failure_requires_recapture_everywhere(self):
+        for failure in ("internal", "peer", "undo"):
+            step = GraphStep(Mock())
+            if failure == "internal":
+                step.updater.compact.side_effect = GraphRollbackError("restore failed")
+            elif failure == "undo":
+                step.updater.undo.side_effect = RuntimeError("restore failed")
+            else:
+                step.updater.compact.side_effect = RuntimeError("install failed")
+            with (
+                patch.object(rpc, "_STEP", step),
+                patch.object(rpc, "_SITES", []),
+                patch.object(rpc.registry, "enabled", return_value=True),
+                patch.object(rpc, "_gather") as vote,
+            ):
+                peer = iter(
+                    [
+                        "install failed" if failure == "undo" else None,
+                        "restore failed" if failure == "peer" else None,
+                    ]
+                )
+                vote.side_effect = lambda x: [x, next(peer)]
+                with self.assertRaisesRegex(GraphRollbackError, "restore failed"):
+                    rpc.handle({"op": "compact"})
+                self.assertTrue(step.graph_plan.release_graphs)
+                self.assertFalse(rpc._SITES)
+                with self.assertRaisesRegex(GraphRollbackError, "recapture required"):
+                    rpc.handle({"op": "undo"})
+                self.assertEqual(vote.call_count, 2)
 
 
 class TestGraphSafety(CustomTestCase):

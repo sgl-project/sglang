@@ -15,7 +15,7 @@ from typing import Any, Callable, Optional, Sequence
 import msgspec
 import torch
 
-from sglang.srt.live_update.cuda_graph import arguments, driver, topology
+from sglang.srt.live_update.cuda_graph import arguments, driver, rank, topology
 from sglang.srt.live_update.cuda_graph.registry import (
     OpSite,
     TensorMeta,
@@ -766,10 +766,7 @@ class ReplayCheck:
     def verify(self, graph: torch.cuda.CUDAGraph, template) -> None:
         # A local check must never issue collectives or advance a live RNG stream.
         _require_local(self.communication)
-        if (
-            torch.distributed.is_initialized()
-            and torch.distributed.get_world_size() > 1
-        ):
+        if rank.world_size() > 1:
             raise GraphUpdateRefused("whole-graph check requires a single rank")
         for node in driver.nodes(template):
             kind = driver.node_kind(node)
@@ -830,7 +827,7 @@ def verify_schedule_swap(
         or swap.scratch_bytes
     ):
         raise GraphUpdateRefused("schedule verification needs local host-only samples")
-    if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
+    if rank.world_size() != 1:
         raise GraphUpdateRefused("schedule verification requires a single rank")
 
     def capture(fn, args):
@@ -1290,7 +1287,7 @@ def verify_op_swap(
 
 def _verify_op_swap(swap, old_fn, new_fn, samples, labels, *, collective, group=None):
     def agree(value):
-        return _dist_agree(value, group) if collective else bool(value)
+        return rank.collective_agree(value, group) if collective else bool(value)
 
     def clone_inputs(args, kwargs):
         return _clone_value(args), {k: _clone_value(v) for k, v in kwargs.items()}
@@ -1313,7 +1310,7 @@ def _verify_op_swap(swap, old_fn, new_fn, samples, labels, *, collective, group=
         label = labels[i] if i < len(labels) else str(i)
         w_args, w_kwargs = clone_inputs(args, kwargs)
         if collective:
-            _dist_barrier(group)
+            rank.barrier(group)
         w_ret = new_fn(*w_args, **w_kwargs)
         torch.cuda.synchronize()
         want = pick_out(w_args, w_kwargs, w_ret).clone()
@@ -1321,7 +1318,7 @@ def _verify_op_swap(swap, old_fn, new_fn, samples, labels, *, collective, group=
         # Warm up on separate clones so in-place inputs stay clean.
         t_args, t_kwargs = clone_inputs(args, kwargs)
         if collective:
-            _dist_barrier(group)
+            rank.barrier(group)
         old_fn(*t_args, **t_kwargs)
         torch.cuda.synchronize()
         try:
@@ -1363,7 +1360,7 @@ def _verify_op_swap(swap, old_fn, new_fn, samples, labels, *, collective, group=
                 bad.append(label)
                 continue
             if collective:
-                _dist_barrier(group)
+                rank.barrier(group)
             driver.launch(graph_exec, torch.cuda.current_stream().cuda_stream)
             torch.cuda.synchronize()
             local_ok = torch.equal(pick_out(o_args, o_kwargs, o_ret), want)
@@ -1380,29 +1377,12 @@ def _verify_op_swap(swap, old_fn, new_fn, samples, labels, *, collective, group=
     )
 
 
-def _dist_barrier(group=None) -> None:
-    if torch.distributed.is_initialized():
-        torch.distributed.barrier(group=group)
-
-
-def _dist_agree(value: bool | int, group=None) -> bool:
-    """All ranks must report success or the same positive sample count."""
-    if not torch.distributed.is_initialized():
-        return False
-    world = torch.distributed.get_world_size(group=group)
-    if world < 2:
-        return False
-    gathered = [None] * world
-    torch.distributed.all_gather_object(gathered, value, group=group)
-    return bool(value) and all(v == value for v in gathered)
-
-
 def probe_collective(
     fn: Callable[[], object], *, communication=KernelCommunication.UNKNOWN, group=None
 ) -> list[tuple[KernelRef, Launch]]:
     """Like ``probe(fn)``, but synchronizes all ranks in ``group`` before the eager warmup so collective kernels
     (custom all-reduce, NVLink multicast, etc.) advance their peer flags in lockstep and never hang."""
-    if not _dist_agree(
+    if not rank.collective_agree(
         communication is KernelCommunication.COLLECTIVE and _allows(communication, fn),
         group,
     ):
@@ -1411,7 +1391,7 @@ def probe_collective(
         launches = _probe(fn)
     except (GraphUpdateRefused, ValueError, RuntimeError):
         launches = []
-    if not _dist_agree(
+    if not rank.collective_agree(
         len(launches)
         if all(communication.allows(ref.name) for ref, _ in launches)
         else 0,
@@ -1437,7 +1417,7 @@ def verify_collective_swap(
         swap.communication, swap.old.name, swap.new.name, *old_calls, *new_calls
     )
     count = len(old_calls) if supported and len(old_calls) == len(new_calls) else 0
-    if not _dist_agree(count, group):
+    if not rank.collective_agree(count, group):
         return msgspec.structs.replace(
             swap,
             canary_verified=False,
@@ -1447,7 +1427,7 @@ def verify_collective_swap(
     bad = []
     for i, (old_fn, new_fn) in enumerate(zip(old_calls, new_calls, strict=True)):
         label = labels[i] if i < len(labels) else str(i)
-        _dist_barrier(group)
+        rank.barrier(group)
         want = new_fn().clone()
         torch.cuda.synchronize()
         # Capture old_fn without executing kernels on the GPU (no flag/barrier skew).
@@ -1477,18 +1457,18 @@ def verify_collective_swap(
         except (GraphUpdateRefused, ValueError, RuntimeError):
             graph_exec = 0
         try:
-            if not _dist_agree(bool(graph_exec), group):
+            if not rank.collective_agree(bool(graph_exec), group):
                 bad.append(label)
                 continue
             got.zero_()
-            _dist_barrier(group)
+            rank.barrier(group)
             driver.launch(graph_exec, torch.cuda.current_stream().cuda_stream)
             torch.cuda.synchronize()
             local_ok = torch.equal(got, want)
         finally:
             if graph_exec:
                 driver.destroy_exec(graph_exec)
-        if not _dist_agree(local_ok, group):
+        if not rank.collective_agree(local_ok, group):
             bad.append(label)
     return msgspec.structs.replace(
         swap,

@@ -28,7 +28,6 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     canary,
     swap_from_probes,
 )
-from sglang.srt.live_update.cuda_graph.rank import GraphStep  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphAction,
@@ -37,6 +36,7 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     KernelCommunication,
     LaunchOverride,
 )
+from sglang.srt.live_update.cuda_graph.step import GraphStep  # noqa: E402
 from sglang.srt.live_update.kernels import KernelBuild  # noqa: E402
 from sglang.srt.live_update.plan import Level, Plan  # noqa: E402
 from sglang.srt.live_update.recorder import Stage  # noqa: E402

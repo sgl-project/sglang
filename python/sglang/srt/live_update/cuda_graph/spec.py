@@ -541,3 +541,7 @@ class GraphUpdateRefused(Exception):
 
 class GraphDispatchRefused(GraphUpdateRefused):
     """Dispatch preflight failed before editing any graph. Re-vote before recapture."""
+
+
+class GraphRollbackError(RuntimeError):
+    """A failed graph mutation could not be undone. Do not reuse the graph history."""

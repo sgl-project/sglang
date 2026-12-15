@@ -25,7 +25,7 @@ from typing import Any, Callable, Iterable, Optional
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.live_update.cuda_graph import arguments, driver, topology
+from sglang.srt.live_update.cuda_graph import arguments, driver, rank, topology
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphInventory,
     is_collective,
@@ -272,7 +272,7 @@ def region_nodes(graph, nodes: tuple, *, incident=None) -> tuple:
 
 def schedule_trace(graph, site: OpSite) -> tuple:
     """Fingerprint the actual DAG and the same launches without the extra waits."""
-    if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
+    if rank.world_size() != 1:
         raise ValueError("schedule verification requires a single rank")
     ordered, chain, extra = topology.ordered_schedule(graph, site.nodes)
     positions = {int(node): i for i, node in enumerate(ordered)}

@@ -51,6 +51,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphDispatchRefused,
     GraphInventory,
     GraphPlan,
+    GraphRollbackError,
     GraphSwap,
     GraphUpdateRefused,
     KernelRef,
@@ -96,7 +97,7 @@ class _Patched:
                     raise RuntimeError(f"cuGraphExecUpdate {why}")
         except Exception as exc:
             self.entry.stale = f"undo failed ({exc}); recapture it"
-            raise
+            raise GraphRollbackError(self.entry.stale) from exc
         finally:
             self.release_backup()
 
@@ -792,7 +793,7 @@ class CudaGraphUpdater:
                     replay_checks[graph].verify(graph, entry.template)
         except Exception:
             tmp_graphs.clear()
-            self.undo(receipt)
+            self._rollback_failed_update(receipt)
             raise
         logger.info("live update CUDA graphs: %s", receipt.summary())
         return receipt
@@ -809,11 +810,19 @@ class CudaGraphUpdater:
                 self._install(e, e.template, receipt)
                 receipt.graphs += 1
         except Exception:
-            self.undo(receipt)
+            self._rollback_failed_update(receipt)
             raise
         self._updated.clear()
         receipt.apply_ms = (time.perf_counter() - t1) * 1e3
         return receipt
+
+    def _rollback_failed_update(self, receipt: GraphReceipt) -> None:
+        # The caller never receives this receipt. Distinguish a failed local
+        # rollback from a clean refusal when peers vote on the transaction.
+        try:
+            self.undo(receipt)
+        except Exception as exc:
+            raise GraphRollbackError(str(exc)) from exc
 
     def undo(self, receipt: GraphReceipt) -> None:
         """Return the graphs to their state before ``receipt``; receipts are undone last first."""

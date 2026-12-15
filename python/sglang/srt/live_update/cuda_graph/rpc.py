@@ -15,6 +15,7 @@ Ops: inventory, plan, swap, edit, compact, undo, bench, retire, references, rele
 With tensor parallelism every rank runs each op. ``swap`` and ``edit`` keep the ranks consistent: after each rank
 decides, the ranks agree (all recapture if any must, since a recapture runs collectives), and after each rank
 applies, a failure on any rank makes the others undo, so no rank keeps a change the others do not have.
+``compact`` uses the same commit vote. If rollback fails, restart the engine before issuing further RPCs.
 ``mismatch_on_rank``, ``fail_decide_on_rank`` and ``fail_apply_on_rank`` inject a canary mismatch, a failure before
 deciding, or an apply failure on one rank, for tests. The KV cache is flushed after every op that changes what
 the graphs compute, as the Model Forward level does.
@@ -32,7 +33,7 @@ from typing import Callable, Optional
 import msgspec
 import torch
 
-from sglang.srt.live_update.cuda_graph import driver, registry
+from sglang.srt.live_update.cuda_graph import driver, rank, registry
 from sglang.srt.live_update.cuda_graph.probe import (
     activation_pdl_canary,
     activation_site,
@@ -40,17 +41,19 @@ from sglang.srt.live_update.cuda_graph.probe import (
     probe,
     swap_from_probes,
 )
-from sglang.srt.live_update.cuda_graph.rank import GraphStep
+from sglang.srt.live_update.cuda_graph.rank import control_gather as _gather
+from sglang.srt.live_update.cuda_graph.rank import rank_id as _rank
 from sglang.srt.live_update.cuda_graph.spec import (
     EditKind,
-    GraphAction,
     GraphPlan,
+    GraphRollbackError,
     GraphUpdateRefused,
     KernelCommunication,
     KernelSwap,
     LaunchOverride,
     TopologyEdit,
 )
+from sglang.srt.live_update.cuda_graph.step import GraphStep
 from sglang.srt.live_update.plan import FunctionPlan, Level, Plan
 from sglang.srt.live_update.recorder import Stage
 
@@ -108,37 +111,12 @@ def _activation_calls(p: dict, rows: int, cols: int):
     return x, old, new
 
 
-def _rank() -> int:
-    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-
-
-def _gather(obj) -> list:
-    """``obj`` from every rank running this rpc, in rank order: the group the scheduler gathers rpc errors in."""
-    if not torch.distributed.is_initialized():
-        return [obj]
-    from sglang.srt.distributed.communication_op import (
-        control_request_all_gather_object,
-    )
-
-    return control_request_all_gather_object(obj)
-
-
 def _decide(step: GraphStep, p: dict, inputs: Callable[[], dict]) -> GraphPlan:
-    """This rank's plan from ``inputs()`` (probes, canary), agreed with the other ranks: every rank recaptures if
-    any rank must. Every rank reaches the gather, so a rank that fails before deciding cannot hang the others."""
-    plan, error = None, None
-    try:
-        plan = msgspec.to_builtins(step.decide(plan=_kernel_plan(p), **inputs()))
-    except GraphUpdateRefused as exc:
-        step.graph_plan = GraphPlan(action=GraphAction.RECAPTURE, reasons=(str(exc),))
-        plan = msgspec.to_builtins(step.graph_plan)
-    except Exception as exc:
-        error = f"rank {_rank()}: {exc}"
-    gathered = _gather((plan, error))
-    errors = [e for _, e in gathered if e]
-    if errors:
-        raise RuntimeError("no rank changed anything: " + "; ".join(errors))
-    return step.agree([msgspec.convert(x, GraphPlan) for x, _ in gathered])
+    return rank.agree_graph_plans(
+        step,
+        lambda: step.decide(plan=_kernel_plan(p), **inputs()),
+        gather=_gather,
+    )
 
 
 def _kernel_plan(p: dict) -> Plan:
@@ -166,18 +144,13 @@ def _commit(
     out = dict(plan=msgspec.to_builtins(gp), applied=False)
     if gp.release_graphs:
         return out  # the prototype stops here; RankUpdater would release and recapture
-    receipt, error = None, None
-    try:
+
+    def apply():
         if _rank() == p.get("fail_apply_on_rank", -1):
             raise GraphUpdateRefused("forced apply failure (fail_apply_on_rank)")
-        receipt = step.rebuild()
-    except Exception as exc:  # each rank's apply is all-or-nothing; this makes the commit so across ranks
-        error = f"rank {_rank()}: {exc}"
-    errors = [e for e in _gather(error) if e]
-    if errors:
-        if receipt is not None:
-            step.undo()
-        raise RuntimeError("commit undone on every rank: " + "; ".join(errors))
+        return step.rebuild()
+
+    receipt = rank.agree_apply_results(step, apply, gather=_gather)
     if site and site[0]:
         module, attr = _resolve(site[0])
         new_module, new_attr = _resolve(site[1])
@@ -335,7 +308,7 @@ def _plan(step: GraphStep, p: dict) -> dict:
 
 
 def _compact(step: GraphStep, p: dict) -> dict:
-    receipt = step.compact()
+    receipt = rank.agree_apply_results(step, step.compact, gather=_gather)
     _SITES.append(None)
     return dict(receipt=receipt.summary())
 
@@ -376,19 +349,23 @@ def _bench(step: GraphStep, p: dict) -> dict:
             end.synchronize()
             samples.append(start.elapsed_time(end) * 1e3 / p.get("iters", 50))
         times.append(round(statistics.median(samples), 2))
-    return dict(
+    result = dict(
         tag=p.get("tag", "decode"),
         us=times,
         installed=sum(1 for e in entries if e.installed),
     )
+    if p.get("details"):
+        result["details"] = [
+            dict(index=i, us=us, replaced=bool(entries[i].installed))
+            for i, us in enumerate(times)
+        ]
+    return result
 
 
 def _retire(step: GraphStep, p: dict) -> dict:
     """Make all but the newest ``keep`` commits permanent; their call sites stay switched."""
     keep = p.get("keep", 0)
-    states = _gather((step.pending, len(_SITES), keep))
-    if step.pending != len(_SITES) or any(state != states[0] for state in states):
-        raise GraphUpdateRefused("ranks disagree on graph rollback history")
+    rank.check_rollback_history(step.pending, len(_SITES), keep, gather=_gather)
     # The demo switches Python call sites, not KernelAdapter builds. Its
     # libraries still require explicit release; never infer ownership from a symbol.
     result = step.finalize(adapters=(), loaded={}, active=(), keep=keep)
@@ -456,6 +433,10 @@ def handle(
     if is_idle is not None and not is_idle():
         raise RuntimeError("the engine is not idle")
     _STEP = _STEP or GraphStep()
+    if _STEP.rollback_error:
+        # A new plan must not overwrite a failed rollback. This development
+        # endpoint cannot perform the coordinated recapture itself.
+        raise GraphRollbackError(_STEP.rollback_error)
     result = _OPS[params["op"]](_STEP, params)
     if params["op"] not in _READ_ONLY and flush_cache is not None:
         flush_cache()

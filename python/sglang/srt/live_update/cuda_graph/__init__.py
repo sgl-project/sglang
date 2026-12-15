@@ -23,7 +23,8 @@ Modules:
     topology.py  node ordering, dependency edits and replacement of linear node chains
     updater.py   CudaGraphUpdater: apply, verify, compact and undo a GraphPlan on the registered graphs
     probe.py     operator-specific argument decoding and verification with throwaway captures
-    rank.py      GraphStep: what RankUpdater calls in SWAP_AND_FLUSH, REBUILD_AND_VERIFY and UNDO
+    step.py      GraphStep: local plans, adapter coverage, rollback history and build release
+    rank.py      cross-rank preflight, collective synchronization, plan votes and apply rollback
     rpc.py       the development entry through Engine.collective_rpc until the /live_update route lands
 
 Where it meets SGLang:
@@ -31,10 +32,12 @@ Where it meets SGLang:
 - ``cuda_graph_setup.py`` decorates the capture functions with ``registry.registered(tag)``. With
   ``SGLANG_LIVE_UPDATE_CUDA_GRAPH=1`` the first capture arms a torch capture-end hook; from then on every captured
   graph of the process keeps a template copy, including graphs captured again later.
-- ``RankUpdater`` calls ``GraphStep.decide`` before the code swap; ``GraphPlan.release_graphs`` is the
-  ``release_graphs`` argument of ``stages.teardown_before_swap``. After the swap and kernel activation it calls
-  ``stages.rebuild`` with ``GraphStep.stage_rerun(plan)`` and then ``GraphStep.rebuild``. A failure before any graph
-  was released is undone in place with ``GraphStep.undo``, so it needs no warm restart.
+- Before the code swap, run ``GraphStep.decide`` inside ``rank.agree_graph_plans``. Pass the agreed
+  ``GraphPlan.release_graphs`` to ``stages.teardown_before_swap``. After activation, ``stages.rebuild``
+  runs ``GraphStep.stage_rerun(plan)``. For in-place updates, ``rank.agree_apply_results`` wraps
+  ``GraphStep.rebuild`` and undoes successful peers if any rank failed. Both votes need the same gather:
+  ``rank.control_gather`` for scheduler requests, ``rank.gather`` bound to the participating group otherwise.
+  The development RPC reports RECAPTURE without running the stage rebuild itself.
 - Pass ``swaps=`` to ``GraphStep.decide`` for all three GraphSwap strategies. KernelSwap reuses arguments,
   OpSwap relaunches recorded calls, and RegionSwap replaces isolated subgraphs. Stages and regions still
   require isolated plans. Supply local launchers by name in ``rebuild(op_impls=...)``, not in the plan.

@@ -33,6 +33,23 @@ engine, with trusted launchers and no concurrent requests.
 | `REINSTANTIATE` | Install a replacement executable from an edited template. |
 | `RECAPTURE` | Do not apply the edit. The development RPC reports this decision; the caller must arrange recapture or restart. |
 
+For a kernel sweep, check `applied` before timing or undoing a swap or edit.
+If false, the demo exits with `plan.reasons` and shuts down the engine.
+`plan.action` describes the **plan**, not the outcome. A `PATCH` can install a
+new executable if an op needs a splice or the driver refuses an in-place update.
+`receipt.installed` counts replacements made by that operation. Neither a
+splice nor a new executable implies a full recapture.
+
+Use `op="bench", graphs=1, details=True` to inspect individual replay times.
+`us` covers only the sample, but `installed` counts **all** currently replaced
+executables with the requested tag. Each `details` item reports the zero-based
+`index` within that tag's current registry order, median `us` and `replaced`
+status. Indices are not stable across recaptures.
+
+Compaction commits only when all ranks succeed. A failed attempt rolls back
+that compaction, not the previous swap. If rollback itself fails, stop using
+the engine and restart it: the development RPC cannot recapture the graphs.
+
 The dense activation RPC checks distinct captured input sizes in addition to the
 explicit probe shapes. It reads `ActivationParams` from the old launch, not just
 the grid dimensions. It cannot infer shapes for arbitrary kernel ABIs. A changed
@@ -65,8 +82,8 @@ operators. Return a tuple even for one output. For example, given a captured gra
 
 ```python
 from sglang.srt.live_update.cuda_graph.probe import ReplayCheck
-from sglang.srt.live_update.cuda_graph.rank import GraphStep
 from sglang.srt.live_update.cuda_graph.spec import GraphAction
+from sglang.srt.live_update.cuda_graph.step import GraphStep
 
 step = GraphStep()
 decision = step.decide(plan=plan, swaps=[swap])

@@ -10,7 +10,7 @@ import argparse
 import os
 import socket
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
@@ -27,20 +27,26 @@ from sglang.srt.distributed import parallel_state as ps
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
+from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.probe import (
     probe_collective,
     swap_from_probes,
     verify_collective_op_swap,
     verify_collective_swap,
 )
-from sglang.srt.live_update.cuda_graph.rank import GraphStep, graph_swaps
+from sglang.srt.live_update.cuda_graph.rank import (
+    agree_apply_results,
+    agree_graph_plans,
+    gather,
+    graph_swaps,
+)
 from sglang.srt.live_update.cuda_graph.registry import get_registry
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
-    GraphPlan,
     KernelCommunication,
     OpSwap,
 )
+from sglang.srt.live_update.cuda_graph.step import GraphStep
 from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater
 from sglang.srt.live_update.kernels import KernelBuild
 from sglang.srt.live_update.plan import Level, Plan
@@ -52,12 +58,6 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
-
-
-def _all_gather(obj, group=None) -> list:
-    out = [None] * dist.get_world_size(group=group)
-    dist.all_gather_object(out, obj, group=group)
-    return out
 
 
 def _as_tensor(res) -> torch.Tensor:
@@ -178,17 +178,27 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         assert not rejected.canary_verified and not rejected.collective_verified
 
         # Plan and agree across all ranks -> PATCH without recapture!
-        local_gp = step.decide(plan=plan, swaps=[swap])
-        agreed = step.agree(
-            [
-                msgspec.convert(x, GraphPlan)
-                for x in _all_gather(msgspec.to_builtins(local_gp))
-            ]
+        agreed = agree_graph_plans(
+            step, lambda: step.decide(plan=plan, swaps=[swap]), gather=gather
         )
         assert agreed.action is GraphAction.PATCH, agreed
 
+        # The failing rank has no new receipt. Successful peers must undo just theirs.
+        def fail_one():
+            if rank == 1:
+                raise RuntimeError("injected apply failure")
+            return step.rebuild()
+
+        try:
+            agree_apply_results(step, fail_one, gather=gather)
+        except RuntimeError as exc:
+            assert "injected apply failure" in str(exc), exc
+        else:
+            raise AssertionError("missed a peer's apply failure")
+        assert not step.pending
+
         # Apply on all ranks, verify all succeeded, then replay in lockstep.
-        receipt = step.rebuild()
+        receipt = agree_apply_results(step, step.rebuild, gather=gather)
         assert receipt.graphs == len(graphs) and receipt.nodes == len(graphs), receipt
         for g, o in zip(graphs, outs):
             o.zero_()
@@ -197,6 +207,34 @@ def _worker(rank: int, world_size: int, port: int) -> None:
             torch.cuda.synchronize()
             want = torch.full_like(o, expected_sum)
             assert torch.equal(o, want), f"rank {rank}: mismatch after PATCH"
+
+        # Fail after publishing the first graph on one rank. Both the local
+        # partial install and successful peers must roll back to the swap.
+        instantiate = driver.instantiate
+        handles = [e.exec() for e in reg.entries()]
+        for failed_rank in (0, 1):
+            calls = 0
+
+            def fail_second(template):
+                nonlocal calls
+                calls += 1
+                if rank == failed_rank and calls == 2:
+                    raise RuntimeError("injected compact failure")
+                return instantiate(template)
+
+            with patch.object(driver, "instantiate", side_effect=fail_second):
+                try:
+                    agree_apply_results(step, step.compact, gather=gather)
+                except RuntimeError as exc:
+                    assert "injected compact failure" in str(exc), exc
+                else:
+                    raise AssertionError("missed a peer's compaction failure")
+            assert step.pending == 1
+            assert [e.exec() for e in reg.entries()] == handles
+            compacted = agree_apply_results(step, step.compact, gather=gather)
+            assert compacted.installed == len(graphs)
+            undone = step.undo()
+            assert undone is compacted
 
         # Undo on all ranks and verify replay still matches bit-identically.
         step.undo()

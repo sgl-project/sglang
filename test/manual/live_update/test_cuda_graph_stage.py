@@ -24,7 +24,6 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     probe,
     verify_stage_swap,
 )
-from sglang.srt.live_update.cuda_graph.rank import GraphStep  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
     get_registry,
     recorded_op,
@@ -35,6 +34,7 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     KernelCommunication,
     OpSwap,
 )
+from sglang.srt.live_update.cuda_graph.step import GraphStep  # noqa: E402
 from sglang.srt.live_update.plan import FunctionPlan, Level, Plan  # noqa: E402
 from sglang.srt.live_update.recorder import Stage  # noqa: E402
 
