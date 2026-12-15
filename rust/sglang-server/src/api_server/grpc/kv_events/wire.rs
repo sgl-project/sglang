@@ -17,7 +17,6 @@ pub(super) fn decode_batch(
         ts,
         events,
         attn_dp_rank,
-        ..
     } = rmp_serde::from_slice(payload)?;
     Ok(pb::KvEventBatch {
         sequence_number,
@@ -27,17 +26,44 @@ pub(super) fn decode_batch(
     })
 }
 
-/// `EventBatch`, the positional array `[ts, events, attn_dp_rank]`, plus
-/// `publisher_id` when the publisher has a snapshot endpoint.
-#[derive(Deserialize)]
+/// `EventBatch`, the positional array `[ts, events, attn_dp_rank]`. The
+/// publisher extends it by appending elements, so any after these are ignored.
 struct EventBatch {
     ts: f64,
     events: Vec<Event>,
-    #[serde(default)]
     attn_dp_rank: Option<u32>,
-    // Not relayed.
-    #[serde(default)]
-    _publisher_id: Option<IgnoredAny>,
+}
+
+impl<'de> Deserialize<'de> for EventBatch {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EventBatchVisitor;
+
+        impl<'de> Visitor<'de> for EventBatchVisitor {
+            type Value = EventBatch;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a KV event batch array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<EventBatch, A::Error> {
+                let ts = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let events = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let attn_dp_rank = seq.next_element::<Option<u32>>()?.flatten();
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(EventBatch {
+                    ts,
+                    events,
+                    attn_dp_rank,
+                })
+            }
+        }
+
+        deserializer.deserialize_seq(EventBatchVisitor)
+    }
 }
 
 /// `KVCacheEvent`, a map tagged with its Python class name.
@@ -273,22 +299,19 @@ mod tests {
         assert!(decode_batch(0, &payload).is_err());
     }
 
-    /// A publisher with a snapshot endpoint appends 16 random bytes, its id,
-    /// to each batch; the batch must still decode.
+    /// Elements the publisher appends to a batch, such as a 16-byte id, are
+    /// skipped; they must not make the relay drop every batch.
     #[test]
-    fn a_batch_with_a_publisher_id_is_decoded() {
-        let event = serde_json::json!({"type": "BlockRemoved", "block_hashes": [1]});
-        let publisher_id = rmpv::Value::Binary(vec![1; 16]);
-        let payload = rmp_serde::to_vec(&(1.5, [event], 2, publisher_id)).unwrap();
-        let batch = decode_batch(7, &payload).unwrap();
-        assert_eq!(
-            (
-                batch.sequence_number,
-                batch.attn_dp_rank,
-                batch.events.len()
-            ),
-            (7, Some(2), 1)
-        );
+    fn elements_appended_to_a_batch_are_ignored() {
+        let event = || serde_json::json!({"type": "BlockRemoved", "block_hashes": [1]});
+        let id = || rmpv::Value::Binary(vec![1; 16]);
+        for payload in [
+            rmp_serde::to_vec(&(1.5, [event()], 2, id())).unwrap(),
+            rmp_serde::to_vec(&(1.5, [event()], 2, id(), "next")).unwrap(),
+        ] {
+            let batch = decode_batch(7, &payload).unwrap();
+            assert_eq!((batch.attn_dp_rank, batch.events.len()), (Some(2), 1));
+        }
     }
 
     /// An omitted `request_cache_salt` falls back to `cache_salt`; an explicit
