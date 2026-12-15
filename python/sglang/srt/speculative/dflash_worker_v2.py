@@ -206,6 +206,33 @@ def _get_fused_kv_materialize_helper():
     return _FusedKVMaterializeHelper
 
 
+def _can_gather_bf16_for_top_p(dtype, batch, layout, selector_sample) -> bool:
+    """Only the uniform gfx950 fused top-p verifier consumes BF16 directly."""
+    if (
+        layout is not None
+        or selector_sample is not None
+        or dtype != torch.bfloat16
+        or not is_gfx95_supported()
+        or not envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        or batch.return_logprob
+    ):
+        return False
+    sampling = batch.sampling_info
+    facts = sampling.facts
+    if (
+        not facts.need_top_p
+        or facts.edits_logits
+        or facts.need_top_k
+        or facts.need_min_p
+        or sampling.sampling_mask_batch_indices is not None
+    ):
+        return False
+
+    from sglang.kernels.ops.sampling.top_p_renorm_hip import has_fused_softmax_top_p_hip
+
+    return has_fused_softmax_top_p_hip(torch.bfloat16)
+
+
 def _unit_scale_on_hip(scale):
     """ROCm: a missing draft KV scale becomes 1.0, which takes the fused fp8 write (bit-exact
     with the eager saturating cast it replaces); other platforms keep None."""
@@ -4446,29 +4473,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
             )
             if not (argmax_on_shard or sparse_on_shard):
-                # The K3.1 gfx950 sampling kernel consumes BF16 directly.
-                # Keep all fallback and logit-edit paths on the FP32 gather.
-                keep_bf16 = False
-                if (
-                    is_gfx95_supported()
-                    and logits_output.next_token_logits.dtype == torch.bfloat16
-                    and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
-                    and not verify.batch.return_logprob
-                ):
-                    sampling = verify.batch.sampling_info
-                    facts = sampling.facts
-                    if (
-                        facts.need_top_p
-                        and not facts.edits_logits
-                        and not facts.need_top_k
-                        and not facts.need_min_p
-                        and sampling.sampling_mask_batch_indices is None
-                    ):
-                        from sglang.kernels.ops.sampling.top_p_renorm_hip import (
-                            has_fused_softmax_top_p_hip,
-                        )
-
-                        keep_bf16 = has_fused_softmax_top_p_hip(torch.bfloat16)
+                keep_bf16 = _can_gather_bf16_for_top_p(
+                    logits_output.next_token_logits.dtype,
+                    verify.batch,
+                    layout,
+                    self._selector_sample,
+                )
                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
                     logits_output.next_token_logits,
                     keep_dtype=keep_bf16,
