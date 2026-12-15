@@ -70,6 +70,7 @@ pub struct TreePathNodeInfo {
     pub full_value_len: Option<usize>,
     /// Number of immediate children at the time of the snapshot.
     pub num_children: usize,
+    pub full_lock_ref: u32,
 }
 
 /// Receipt returned by `inc_lock_ref` and replayed by `dec_lock_ref`.
@@ -781,6 +782,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                             .has_device_value(FULL)
                             .then(|| node.device_value_len(FULL)),
                         num_children: node.children.len(),
+                        full_lock_ref: node.device_lock_ref(FULL),
                     });
                     current = parent;
                 }

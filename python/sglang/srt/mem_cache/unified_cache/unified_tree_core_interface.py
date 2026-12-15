@@ -120,6 +120,7 @@ class TreePathNodeInfo(msgspec.Struct, frozen=True):
     # Logical FULL device indices; None when the value is absent.
     full_value_len: Optional[int]
     num_children: int
+    full_lock_ref: int
 
 
 class InsertStepResult(msgspec.Struct, frozen=True):
@@ -156,9 +157,7 @@ if TYPE_CHECKING:
         CacheAction,
         ComponentAction,
     )
-    from sglang.srt.mem_cache.unified_cache.components import (
-        CacheTransferPhase,
-    )
+    from sglang.srt.mem_cache.unified_cache.components import CacheTransferPhase
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
         StorageBackupSpec,
         UnifiedTreeNode,

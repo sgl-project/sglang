@@ -808,15 +808,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             start = 0
             for node in reversed(chain):
                 end = start + len(node.key)
-                value = node.component_data[BASE_COMPONENT_TYPE].value
+                full = node.component_data[BASE_COMPONENT_TYPE]
                 path.append(
                     TreePathNodeInfo(
                         node.id,
                         node.parent.id,
                         start,
                         end,
-                        None if value is None else len(value),
+                        None if full.value is None else len(full.value),
                         len(node.children),
+                        full.lock_ref,
                     )
                 )
                 start = end

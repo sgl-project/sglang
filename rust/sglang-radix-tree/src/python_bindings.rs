@@ -1061,7 +1061,7 @@ impl HostEvictionResultBinding {
     }
 }
 
-type TreePathNodeInfoTuple = (NodeId, NodeId, usize, usize, Option<usize>, usize);
+type TreePathNodeInfoTuple = (NodeId, NodeId, usize, usize, Option<usize>, usize, u32);
 
 /// The generic UnifiedTreeCore adapter the per-key-type pyclasses delegate to;
 /// the Mutex makes the Send-only core satisfy pyclass's Sync bound.
@@ -1480,6 +1480,7 @@ macro_rules! tree_core_methods {
                                     node.path_end,
                                     node.full_value_len,
                                     node.num_children,
+                                    node.full_lock_ref,
                                 )
                             })
                             .collect()
