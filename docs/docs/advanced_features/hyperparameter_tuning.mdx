@@ -133,12 +133,14 @@ Start with **output tokens minus one**. Compare it with interval `0` and
 shorter intervals using the same prompts and arrival times. The setting
 applies to the whole server, so replay mixed output lengths together.
 
-**Without a trie**, we measured latency at 32 requests/s and throughput
-separately with eight concurrent clients. For three tokens, interval `2`
-cut end-to-end P99 by **27%** and raised throughput by **11%**. For five
-and six tokens, throughput changed by less than 1%.
+**Without a trie**, interval `2` cut end-to-end P99 by **27%** and raised
+throughput by **11%** for three output tokens. For five and six tokens,
+throughput changed by less than 1%.
 
-| Output tokens | Interval | End-to-end P99 (ms) | Queue P99 (ms) | Requests/s |
+**Total** and **Queue** show end-to-end and queue P99 in milliseconds at
+32 requests/s. We measured **Req/s** separately with eight concurrent clients.
+
+| Tokens | Interval | Total | Queue | Req/s |
 | ---: | ---: | ---: | ---: | ---: |
 | 3 | 0 → 2 | 79.0 → 57.6 | 0.4 → 9.4 | 85.2 → 94.7 |
 | 4 | 0 → 3 | 110.2 → 77.8 | 0.5 → 14.8 | 73.2 → 75.2 |
