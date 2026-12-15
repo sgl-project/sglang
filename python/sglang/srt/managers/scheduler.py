@@ -549,6 +549,18 @@ _is_npu = is_npu()
 _is_hip = is_hip()
 
 
+def prefill_depends_on_chunk_ends(hf_config) -> bool:
+    """Whether a prompt's prefill output depends on where it is split into chunks:
+    deterministic inference on a DSA model whose indexer keys are pooled (k-pool)."""
+    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
+
+    return (
+        get_exec().deterministic.enable_deterministic_inference
+        and is_deepseek_dsa(hf_config)
+        and get_dsa_index_kpool(hf_config) > 1
+    )
+
+
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
@@ -2162,17 +2174,8 @@ class Scheduler(
         every other alignment, so the grid is a multiple of all of them and of the
         page. The chunk size becomes the grid too, so continuing chunks, which are
         cut at the chunk size, also end on it."""
-        from sglang.srt.configs.model_config import (
-            get_dsa_index_kpool,
-            is_deepseek_dsa,
-        )
-
         self.deterministic_chunk_grid = None
-        if not (
-            get_exec().deterministic.enable_deterministic_inference
-            and is_deepseek_dsa(self.model_config.hf_config)
-            and get_dsa_index_kpool(self.model_config.hf_config) > 1
-        ):
+        if not prefill_depends_on_chunk_ends(self.model_config.hf_config):
             return
         grid = chunk_grid(
             chunk_size=self.chunked_prefill_size,
