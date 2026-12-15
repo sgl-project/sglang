@@ -1315,6 +1315,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return self.out_proj(fp8)[0]
 
         if (
+            _q38_fp8d.NORM_QUANT
+            and use_strided_prefill_z
+            and not forward_batch.forward_mode.is_target_verify()
+        ):
+            fused = _q38_fp8d.gdn_out_norm_quant(self, core_attn_out, z)
+            if fused is not None:
+                return self.out_proj(fused)[0]
+
+        if (
             GDN_VERIFY_NORM_CFG is not None
             and use_strided_prefill_z
             and forward_batch.forward_mode.is_target_verify()

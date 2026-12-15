@@ -109,6 +109,10 @@ class Fp8dLinearMethod(UnquantizedLinearMethod):
 
     def apply(self, layer, x, bias=None):
         fp8d = layer.__dict__.get("_q38_fp8d")
+        if isinstance(x, tuple):
+            # (e4m3 codes, per-token scales) from a producer with the quant fused (gdn_out_norm_quant)
+            assert fp8d is not None and bias is None
+            return gemm_q(x[0], x[1], *fp8d)
         if fp8d is not None and bias is None and rows_ok(x):
             _log_first_forward("linear", x.shape[0])
             return gemm(x, *fp8d)
@@ -132,12 +136,13 @@ def attach(model: torch.nn.Module) -> None:
     from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet
     from sglang.srt.utils import logger
 
-    nbytes, layers, by_k = 0, 0, {}
+    nbytes, layers, by_k, gdn_norm = 0, 0, {}, None
     for module in model.modules():
         if getattr(module, "_q38_mtp_is_nextn", False) or getattr(module, "is_nextn", False):
             continue
         if isinstance(module, Qwen3_5GatedDeltaNet):
             assert module.attn_tp_size == 1, "FP8D supports attention TP1 only"
+            gdn_norm = gdn_norm or (module.norm, module.num_v_heads)
             w = torch.cat([module.in_proj_qkvz.weight.data, module.in_proj_ba.weight.data], 0)
             module._q38_fp8d_inproj = quantize_weight_amd_exact(w)
             module._q38_fp8d_qkvz_width = module.in_proj_qkvz.weight.shape[0]
@@ -153,6 +158,12 @@ def attach(model: torch.nn.Module) -> None:
     # Compile the GEMM and the quant JIT now, not inside the first prefill graph capture.
     for k, (wq, ws) in by_k.items():
         gemm(torch.zeros(MIN_ROWS, k, dtype=torch.bfloat16, device=wq.device), wq, ws)
+    if NORM_QUANT and gdn_norm is not None:
+        from sglang.kernels.ops.attention.fla import gdn_gnorm_quant as gnq
+
+        norm, heads = gdn_norm
+        z = torch.zeros(MIN_ROWS, heads, norm.weight.numel(), dtype=torch.bfloat16, device=norm.weight.device)
+        gnq.gated_rmsnorm_sigmoid_quant_fp8(z.view(-1, z.shape[-1]), norm.weight, z, norm.eps)
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
     logger.info(
@@ -171,3 +182,28 @@ def gdn_in_proj(gdn, hidden_states: torch.Tensor):
         out = gemm_q(xq, xs, wq, ws)
         return out[:, :w], out[:, w:]
     return gemm_q(xq, xs, wq[:w], ws[:w]), gemm_q(xq, xs, wq[w:], ws[w:])
+
+
+# SGLANG_Q38_GDNP_NORM_QUANT=1 (default off; needs FP8D): the GDN prefill gated RMSNorm writes out_proj's e4m3
+# codes and per-token scales itself (gdn_gnorm_quant), bit-identical to the norm, then quant_act.
+NORM_QUANT = ENABLED and os.environ.get("SGLANG_Q38_GDNP_NORM_QUANT", "0") == "1"
+
+
+def gdn_out_norm_quant(gdn, x: torch.Tensor, z: torch.Tensor) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """(codes, scales) for gdn.out_proj = quant_act(gdn.norm(x, z)) in one launch, or None when out_proj would
+    not take the FP8 path for these rows (x [T * H, 128], z the strided [T, H, 128] prefill view)."""
+    norm = gdn.norm
+    if (
+        gdn.out_proj.__dict__.get("_q38_fp8d") is None
+        or z.dim() != 3
+        or z.shape[0] < MIN_ROWS
+        or not (norm.activation == "sigmoid" and norm.norm_before_gate and norm.group_size is None)
+        or norm.bias is not None
+    ):
+        return None
+    from sglang.kernels.ops.attention.fla import gdn_gnorm_quant as gnq
+
+    if not gnq.supported(x, norm.weight, z):
+        return None
+    _log_first_forward("GDN norm+quant -> out_proj", z.shape[0])
+    return gnq.gated_rmsnorm_sigmoid_quant_fp8(x, norm.weight, z, norm.eps)
