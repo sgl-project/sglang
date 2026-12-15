@@ -19,6 +19,7 @@ from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.forward_pass_metrics import (
     ScheduledRequestMetrics,
     WelfordAccumulator,
@@ -49,9 +50,9 @@ from sglang.srt.utils.device_timer import DeviceTimer
 from sglang.srt.utils.scheduler_status_logger import SchedulerStatusLogger
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
-    from sglang.srt.managers.schedule_policy import PrefillAdder
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
     from sglang.srt.managers.utils import EmbeddingBatchResult
 
 
@@ -65,6 +66,7 @@ _SPEC_DECODE_SNAPSHOT_ALGORITHMS = (
     SpeculativeAlgorithm.EAGLE3,
     SpeculativeAlgorithm.DFLASH,
     SpeculativeAlgorithm.DSPARK,
+    SpeculativeAlgorithm.STANDALONE,
 )
 ENABLE_METRICS_DEVICE_TIMER = envs.SGLANG_ENABLE_METRICS_DEVICE_TIMER.get()
 CACHE_HIT_RATE_WINDOW_SECONDS = envs.SGLANG_CACHE_HIT_RATE_WINDOW_SECONDS.get()
@@ -241,9 +243,6 @@ class SchedulerMetricsReporter:
         )
         self.current_scheduler_metrics_enabled = (
             self.metrics_collector_context.current_scheduler_metrics_enabled
-        )
-        self.enable_kv_cache_events = (
-            self.metrics_collector_context.enable_kv_cache_events
         )
         parallel = get_parallel()
         # The max/mean token ratio is engine-wide; one scheduler reports it.
@@ -443,10 +442,16 @@ class SchedulerMetricsReporter:
         sum_prefill_kv_tokens = 0
         prefill_lengths = WelfordAccumulator()
 
+        # convert_decode_to_extend (DP attention) leaves a decode batch in EXTEND
+        # mode with every request in decoding_reqs; it still only decodes.
+        is_decode_viewed_as_extend = batch.forward_mode == ForwardMode.EXTEND and bool(
+            batch.decoding_reqs
+        )
+
         if batch.forward_mode.is_mixed():
             decode_req_ids = {id(req) for req in batch.decoding_reqs or []}
             prefill_reqs = [req for req in batch.reqs if id(req) not in decode_req_ids]
-        elif batch.forward_mode.is_extend():
+        elif batch.forward_mode.is_extend() and not is_decode_viewed_as_extend:
             prefill_reqs = batch.reqs
         else:
             prefill_reqs = []
@@ -465,9 +470,14 @@ class SchedulerMetricsReporter:
         if batch.forward_mode.is_mixed():
             for req in batch.decoding_reqs or []:
                 decode_kv.add(req.seqlen)
-        elif batch.forward_mode.is_decode():
-            for sl in batch.seq_lens_cpu:
-                decode_kv.add(int(sl))
+        elif batch.forward_mode.is_decode() or is_decode_viewed_as_extend:
+            # Sync-free spec-v2 lens leave decode batches without a host mirror.
+            if batch.seq_lens_cpu is None:
+                for req in batch.reqs:
+                    decode_kv.add(req.seqlen)
+            else:
+                for sl in batch.seq_lens_cpu:
+                    decode_kv.add(int(sl))
 
         return ScheduledRequestMetrics(
             num_prefill_requests=num_prefill_requests,
@@ -902,6 +912,10 @@ class SchedulerMetricsReporter:
                 decode_tokens=decode_tokens,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+            if not batch.spec_algorithm.is_none():
+                self.metrics_collector.increment_realtime_spec_verify_calls(
+                    batch.batch_size()
+                )
             if self.enable_mfu_metrics:
                 flops, read_bytes, write_bytes = self._estimate_decode_perf(
                     batch, decode_tokens
@@ -1190,6 +1204,7 @@ class SchedulerMetricsReporter:
             wall_time=0.0,
             scheduled_requests=self._build_scheduled_request_metrics(batch, result),
             queued_requests=self._build_queued_request_metrics(),
+            iteration_id=batch.dp_step_id,
         )
         timing.publish_when_ready(fpm, self.scheduler._fpm_publisher)
 
@@ -1207,9 +1222,7 @@ class SchedulerMetricsReporter:
         if not self.scheduler.enable_hierarchical_cache:
             return
 
-        host_pool = getattr(
-            self.scheduler.tree_cache, "token_to_kv_pool_host", None
-        ) or getattr(self.scheduler.tree_cache, "full_kv_pool_host", None)
+        host_pool = getattr(self.scheduler.tree_cache, "full_kv_pool_host", None)
         assert host_pool is not None, "Host pool not found"
         host_total = host_pool.logical_size
         self.stats.hicache_host_used_tokens = host_total - host_pool.available_size()
@@ -1275,18 +1288,15 @@ class SchedulerMetricsReporter:
             logger.warning(f"Failed to update LoRA metrics: {e}")
 
     def _calculate_utilization(self):
+        max_running_requests = self.scheduler.get_max_running_requests()
+        self.stats.max_running_requests = max_running_requests
         if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
             self.stats.utilization = -1
         else:
-            # TODO: max_running_requests_under_SLO has no setter — sglang:utilization stuck at 0 (regressed #22713).
-            max_under_slo = getattr(
-                self.scheduler, "max_running_requests_under_SLO", None
+            self.stats.utilization = max(
+                self.stats.num_running_reqs.total / max_running_requests,
+                self.stats.token_usage / 0.9,
             )
-            if max_under_slo is not None and max_under_slo > 0:
-                self.stats.utilization = max(
-                    self.stats.num_running_reqs.total / max_under_slo,
-                    self.stats.token_usage / 0.9,
-                )
 
     def forward_occupancy_log_string(self) -> str:
         now_ns = time.monotonic_ns()
@@ -1467,6 +1477,10 @@ class SchedulerMetricsReporter:
         self.stats.num_decode_host_receive_queue_reqs = QueueCount.from_reqs(
             host_reqs, priority_enabled
         )
+        self.stats.pending_prealloc_token_usage = (
+            self.scheduler.disagg_decode_prealloc_queue.num_tokens_pending_prealloc
+            / self.scheduler.max_total_num_tokens
+        )
         pool_stats = self.scheduler.pool_stats_observer.get_pool_stats()
         full_tokens, window_tokens = (
             self.scheduler.disagg_decode_prealloc_queue.pre_allocated_token_counts(
@@ -1503,6 +1517,10 @@ class SchedulerMetricsReporter:
         self._reset_device_timer_window()
         if not self.current_scheduler_metrics_enabled:
             return
+        if self.scheduler_status_logger is not None:
+            self.scheduler_status_logger.maybe_dump(
+                self.scheduler.running_batch, self.scheduler.waiting_queue
+            )
         # The running-reqs gauge holds the last batch report until the next
         # one (on PD prefill that is the last forward-batch snapshot, which
         # no later report zeroes). If it disagrees with running_batch -- the
@@ -1532,6 +1550,8 @@ class SchedulerMetricsReporter:
             self.scheduler.running_batch.reqs, priority_enabled
         )
         self.stats.gen_throughput = 0
+        # The cap can change while idle, through /set_internal_state.
+        self._calculate_utilization()
         self._update_queue_stats(priority_enabled)
         if self.scheduler.disaggregation_mode == DisaggregationMode.DECODE:
             self._update_decode_queue_stats(priority_enabled)

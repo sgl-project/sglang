@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, List, Optional, Union
 
-import orjson
+import meteorjson
 
 from sglang.srt.configs.modelopt_config import ModelOptConfig
 from sglang.srt.utils import is_hip
@@ -124,17 +124,17 @@ class LoadConfig:
     # Weight cache daemon options
     weight_cache_mode: str = "off"  # "off", "daemon", "client"
     weight_cache_socket: Optional[str] = None  # Path to daemon socket (for client mode)
+    weight_cache_transport: str = "auto"  # "auto", "torch_ipc", "vmm_fd"
     fallback_load_format: Union[str, "LoadFormat"] = LoadFormat.AUTO
 
-    # Runtime-only load group, currently used by InstantTensor; None disables
-    # collective loading. Other distributed loaders, such as fastsafetensors
-    # and runai_model_streamer, could also benefit from honoring this group.
+    # Runtime-only load group for InstantTensor and RunAI; None disables
+    # collective loading. RunAI streams independently for stage-local groups.
     load_group: LoadGroup = field(default=_DEFAULT_LOAD_GROUP, repr=False)
 
     def __post_init__(self):
         model_loader_extra_config = self.model_loader_extra_config or {}
         if isinstance(model_loader_extra_config, str):
-            self.model_loader_extra_config = orjson.loads(model_loader_extra_config)
+            self.model_loader_extra_config = meteorjson.loads(model_loader_extra_config)
         self._verify_load_format()
 
         if self.ignore_patterns is not None and len(self.ignore_patterns) > 0:

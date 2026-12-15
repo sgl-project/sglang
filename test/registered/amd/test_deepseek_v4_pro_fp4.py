@@ -3,11 +3,11 @@
 Combined accuracy + performance test for DeepSeek-V4-Pro (1.6T) FP4 on
 MI35x ROCm 7.2.
 - Accuracy: GSM8K few-shot eval
-- Performance: bench_one_batch_server with input_len=8192, output_len=1024 (bs=1)
+- Performance: server_batch with input_len=8192, output_len=1024 (bs=1)
 
 Both tests share a single launched server.
 
-Registry: nightly-amd-8-gpu-mi35x-deepseek-v4-pro suite
+Registry: nightly-test-8-gpu-amd-mi35x-deepseek-v4-pro suite
 """
 
 import json
@@ -28,7 +28,7 @@ from sglang.test.test_utils import (
 )
 
 register_amd_ci(
-    est_time=14400, suite="nightly-amd-8-gpu-mi35x-deepseek-v4-pro", nightly=True
+    est_time=14400, suite="nightly-test-8-gpu-amd-mi35x-deepseek-v4-pro", nightly=True
 )
 
 DEEPSEEK_V4_PRO_FP4_MODEL_PATH = os.environ.get(
@@ -134,9 +134,7 @@ class TestDeepseekV4ProFp4(CustomTestCase):
         cmd = [
             "python3",
             "-m",
-            "sglang.benchmark.one_batch_server",
-            "--model",
-            "None",
+            "sglang.benchmark.server_batch",
             "--base-url",
             self.base_url,
             "--batch-size",
@@ -155,7 +153,7 @@ class TestDeepseekV4ProFp4(CustomTestCase):
         print(result.stdout)
         if result.returncode != 0:
             print(f"STDERR: {result.stderr}")
-            self.fail(f"bench_one_batch_server failed (rc={result.returncode})")
+            self.fail(f"server_batch failed (rc={result.returncode})")
 
         self.assertTrue(
             os.path.exists(json_output),
