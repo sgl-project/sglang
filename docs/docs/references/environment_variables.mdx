@@ -429,7 +429,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` | Plan the next step on a separate stream to overlap with the current step (Overlap Spec V2). | `false` |
 | `SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND` | Skip draft_extend while adaptive spec is at steps=0; saves a draft forward but the draft KV goes stale. | `false` |
 | `SGLANG_SANITIZE_NAN_LOGITS` | Sanitize NaN logits before sampling kernels and emit a throttled warning. | `false` |
-| `SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH` | EAGLE draft extend with topk 1 and no rejection sampling, on CUDA graphs without pipeline parallelism: the draft-extend graph writes the top-1 draft proposal (argmax of the selected rows' logits, probability 1) and, when the DSA indexer seeds the next draft, the seed rows of the selected positions, so no eager argmax, fill or gather runs after each replay. Same values as the eager path. Set to `false` to run those ops eagerly again. | `true` |
+| `SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH` | EAGLE draft extend with topk 1 and no rejection sampling, on CUDA graphs without pipeline parallelism: the draft-extend graph writes the top-1 draft proposal (argmax of the selected rows' logits, probability 1) and, when the DSA indexer seeds the next draft, the seed rows of the selected positions, so no eager argmax, fill or gather runs after each replay. Same tokens and seed rows as the eager path for finite logits. Set to `false` to run those ops eagerly again. | `true` |
 
 ## EPLB (Expert Parallel Load Balancing)
 

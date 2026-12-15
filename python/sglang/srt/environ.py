@@ -2013,7 +2013,7 @@ class Envs:
     )
     # Top-1 EAGLE draft extend under CUDA graphs: the graph writes the top-1 proposal and the
     # DSA seed rows of the selected positions, instead of eager argmax / ones / gather after
-    # replay; bit-identical. False restores the eager ops.
+    # replay; the same tokens and seed rows for finite logits. False restores the eager ops.
     SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH = EnvBool(True)
     # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
     # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
