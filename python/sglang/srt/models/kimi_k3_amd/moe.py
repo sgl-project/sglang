@@ -464,6 +464,8 @@ class KimiK3MoEHip:
         shared = moe.shared_experts
         if not (
             envs.SGLANG_ENABLE_ROCM_K3_REPLICATED_PREFILL_SHARED_EXPERTS.get()
+            and moe.layer_idx
+            >= envs.SGLANG_ROCM_K3_PREFILL_SHARED_EXPERTS_START_LAYER.get()
             and self._row_front_on
             and shared is not None
             and shared.gate_up_proj.weight.dtype == torch.bfloat16

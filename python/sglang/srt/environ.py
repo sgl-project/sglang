@@ -1203,9 +1203,11 @@ class Envs:
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_O_PROJ = EnvBool(False)
     # Kimi-K3 gfx950 prefill: overlap o_proj GEMM and reduce-scatter across N row chunks (0/1 disables)
     SGLANG_ROCM_K3_O_PROJ_RS_CHUNKS = EnvInt(3)
-    # Kimi-K3 gfx950 prefill: replicate BF16 shared experts per rank for prefill only (+19.6 GiB/rank),
-    # eliminating normed-input all-gather and shared-expert reduce-scatter while keeping TP8 decode slice
+    # Replicate BF16 shared experts for Kimi-K3 prefill on gfx950. Decode
+    # keeps its TP slice. Replicas avoid two collectives and use extra memory.
     SGLANG_ENABLE_ROCM_K3_REPLICATED_PREFILL_SHARED_EXPERTS = EnvBool(False)
+    # First eligible layer (zero-based). Set the same value on every TP rank.
+    SGLANG_ROCM_K3_PREFILL_SHARED_EXPERTS_START_LAYER = EnvInt(0)
     # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none)
     SGLANG_ROCM_RUNTIME_RESERVE_GB = EnvFloat(0.0)
     # Run the gfx950 TP4 quick all-reduce on the JIT build (quick_all_reduce_hip) instead of
