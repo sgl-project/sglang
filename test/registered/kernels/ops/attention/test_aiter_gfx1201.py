@@ -382,5 +382,85 @@ def test_packed_projection_views(backend, monkeypatch, fp8, causal):
         )
 
 
+@torch.no_grad()
+def test_size_limits_fall_back(backend, monkeypatch, fp8):
+    # FP8 past its limits uses FlyDSL BF16; BF16 past its limits uses generic AITER.
+    torch.manual_seed(42)
+    q, k, v = (
+        torch.randn(1, 129, 2, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    impl = backend.AITerImpl(2, 128, 0.07)
+    kernel = backend._aiter_flash_attn_gfx1201
+    calls = []
+
+    def traced_kernel(*args, **kwargs):
+        calls.append(args[0].dtype)
+        return kernel(*args, **kwargs)
+
+    def unexpected_quant(*args, **kwargs):
+        pytest.fail("Input past the FP8 size limits reached the FlyDSL quantizer")
+
+    def unsupported_launch(*args, **kwargs):
+        pytest.fail("Input past the BF16 size limits reached gfx1201 FlyDSL")
+
+    monkeypatch.setattr(backend, "_aiter_fp8_quant_gfx1201", unexpected_quant)
+    monkeypatch.setattr(
+        backend, "_flydsl_gfx1201_fits", lambda q, k, v, *, fp8: not fp8
+    )
+    monkeypatch.setattr(backend, "_aiter_flash_attn_gfx1201", traced_kernel)
+    out = impl.forward(q, k, v)
+    assert calls == [torch.bfloat16]
+    torch.testing.assert_close(
+        out.float(), _reference(q, k, v, 0.07), atol=0.008, rtol=0.02
+    )
+
+    monkeypatch.setattr(backend, "_flydsl_gfx1201_fits", lambda q, k, v, *, fp8: False)
+    monkeypatch.setattr(backend, "_aiter_flash_attn_gfx1201", unsupported_launch)
+    out = impl.forward(q, k, v)
+    torch.testing.assert_close(
+        out.float(), _reference(q, k, v, 0.07), atol=0.008, rtol=0.02
+    )
+
+
+@torch.no_grad()
+def test_non_gfx1201_device_uses_generic_aiter(backend, monkeypatch, fp8):
+    torch.manual_seed(42)
+    q, k, v = (
+        torch.randn(1, 33, 2, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    impl = backend.AITerImpl(2, 128, 0.07)
+
+    def unsupported_launch(*args, **kwargs):
+        pytest.fail("Input on a non-gfx1201 device reached gfx1201 FlyDSL")
+
+    monkeypatch.setattr(backend, "_is_gfx1201_device", lambda device_index: False)
+    monkeypatch.setattr(backend, "_aiter_flash_attn_gfx1201", unsupported_launch)
+    monkeypatch.setattr(backend, "_aiter_fp8_quant_gfx1201", unsupported_launch)
+    out = impl.forward(q, k, v)
+    torch.testing.assert_close(
+        out.float(), _reference(q, k, v, 0.07), atol=0.008, rtol=0.02
+    )
+
+
+@torch.no_grad()
+def test_flydsl_checks_the_query_device(backend, monkeypatch):
+    q, k, v = (
+        torch.randn(1, 33, 2, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    impl = backend.AITerImpl(2, 128, 0.07)
+    checked = []
+
+    def is_gfx1201_device(device_index):
+        checked.append(device_index)
+        return True
+
+    monkeypatch.setattr(backend, "_is_gfx1201_device", is_gfx1201_device)
+    impl.forward(q, k, v)
+    assert checked and set(checked) == {q.device.index}
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
