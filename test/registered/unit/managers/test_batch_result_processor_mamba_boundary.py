@@ -35,6 +35,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
@@ -269,7 +270,7 @@ class TestMambaFreedTrackIndicesCPU(unittest.TestCase):
         self.assertEqual(batch.mamba_track_indices.tolist(), [8, 0])
 
 
-class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
+class TestMambaLazyBoundaryWithoutSlot(CustomTestCase):
     """A lazy boundary evicts for its second slot first; if it still gets none
     it skips its snapshot and the keep slot is never written."""
 
@@ -297,10 +298,11 @@ class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
         return req, batch
 
     @staticmethod
-    def _prepare_decode(batch: ScheduleBatch) -> None:
+    def _prepare_decode(batch: ScheduleBatch, policy: str = "both") -> None:
         with (
             get_context().override_server_args(
                 mamba_radix_cache_strategy="extra_buffer_lazy",
+                hybrid_cache_checkpoint_policy=policy,
                 mamba_track_interval=TRACK_INTERVAL,
                 _mamba_cache_chunk_size=TRACK_INTERVAL,
             ),
@@ -314,6 +316,16 @@ class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
             patch.object(torch.Tensor, "pin_memory", lambda tensor: tensor),
         ):
             batch.prepare_for_decode()
+
+    def test_prefill_policy_keeps_the_prompt_at_a_lazy_decode_boundary(self):
+        """A decode snapshot that cannot be published must not evict the prompt."""
+        req, batch = self._make_lazy_batch(took=False)
+        batch.tree_cache.supports_mamba = lambda: True
+        batch.tree_cache.evict_for_alloc = MagicMock()
+        self._prepare_decode(batch, policy="prefill")
+        batch.tree_cache.evict_for_alloc.assert_not_called()
+        self.assertIsNone(batch.mamba_track_mask)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, TRACK_INTERVAL)
 
     def test_decode_boundary_clears_its_track_mask_bit(self):
         for took in (True, False):

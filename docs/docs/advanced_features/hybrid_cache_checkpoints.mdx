@@ -36,7 +36,7 @@ A chat template can omit reasoning tokens when it includes an earlier answer in 
 
 For example, a request with 11 input tokens may track states at positions 8 and 16. With `both`, a next turn sharing 13 tokens can reuse position 8. A turn sharing 18 can reuse position 16. A turn sharing only 7 needs an earlier state. If decoding never reaches 16, the two checkpoints coincide at 8.
 
-Keeping two distinct states can consume an additional state slot and incur extra host or storage writes. Scarce slots, eviction and explicit path caps can prevent retaining both. The policy controls cache publication. It leaves internal tracking, speculative rollback, branch points and level 3 unchanged. A disaggregated prefill worker always publishes the prompt when possible.
+Keeping two distinct states can consume an additional state slot and incur extra host or storage writes. Scarce slots, eviction and explicit path caps can prevent retaining both. At level 2, `prefill` skips decode snapshots so a later boundary cannot overwrite a pending prompt checkpoint. Branch points and level 3 are unchanged. A disaggregated prefill worker always publishes the prompt when possible.
 
 ## Measured
 

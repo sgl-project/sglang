@@ -1159,7 +1159,9 @@ class TestMegakernelOwnState(CustomTestCase):
             mamba_track_indices=torch.tensor([7]),
             mamba_track_mask=torch.tensor([True]),
         )
-        mamba = SimpleNamespace(enable_mamba_extra_buffer=True)
+        mamba = SimpleNamespace(
+            enable_mamba_extra_buffer=True, enable_mamba_decode_tracking=True
+        )
         with patch.object(
             spec_utils, "get_exec", return_value=SimpleNamespace(mamba=mamba)
         ):

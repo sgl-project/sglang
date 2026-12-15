@@ -2214,6 +2214,9 @@ class NoDecodeTrackingResultProcessor(SchedulerBatchResultProcessor):
 
 
 def get_batch_result_processor_class() -> type[SchedulerBatchResultProcessor]:
-    if get_exec().mamba.disable_mamba_decode_tracking:
+    mamba = get_exec().mamba
+    if mamba.disable_mamba_decode_tracking or (
+        mamba.enable_mamba_extra_buffer and not mamba.enable_mamba_decode_tracking
+    ):
         return NoDecodeTrackingResultProcessor
     return SchedulerBatchResultProcessor

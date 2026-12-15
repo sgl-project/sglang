@@ -64,6 +64,12 @@ class _BoundedMambaAllocator:
 
 class _RatioCache:
     tree_components = (ComponentType.FULL, ComponentType.MAMBA)
+    is_eagle = False
+    page_size = 1
+
+    def match_full_device_prefix(self, key):
+        # The peak uses distinct prefixes.
+        return 0, self.root_node.id, 0
 
     def __init__(self, pool_size: int):
         self.root_node = UnifiedTreeNode(self.tree_components)
@@ -339,16 +345,16 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
                 component.checkpoints_level = level
                 component.publishes_prompt_end = prompt_end
                 cache.enable_mamba_extra_buffer = extra_buffer
-                req = SimpleNamespace(
-                    kv=SimpleNamespace(
-                        mamba_last_track_seqlen=8, mamba_pool_idx=owned[0]
-                    ),
-                    lock=None,
-                    shares_history=False,
-                    bidir_prefix_len=-1,
-                    mamba_branching_seqlen=None,
-                    origin_input_ids=list(range(8)),
+                req = Req(
+                    rid="peak",
+                    origin_input_text="",
+                    origin_input_ids=array("q", range(8)),
+                    sampling_params=SamplingParams(max_new_tokens=1),
                 )
+                req.refresh_fill_ids()
+                req.extend_end = 8
+                req.kv.mamba_last_track_seqlen = 8
+                req.kv.mamba_pool_idx = owned[0]
                 params = InsertParams()
 
                 with (

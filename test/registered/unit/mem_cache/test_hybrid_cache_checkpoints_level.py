@@ -13,7 +13,7 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
-    SchedulerBatchResultProcessor,
+    get_batch_result_processor_class,
 )
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -21,14 +21,14 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceSlot
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_context, get_disagg
+from sglang.srt.runtime_context import get_context, get_disagg, get_exec, get_serving
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_utils import (
     _verify_commit_step_indices,
@@ -51,6 +51,7 @@ def _build(
     page_size=4,
     enable_mamba_extra_buffer=True,
     tree_core_backend=None,
+    enable_session_radix_cache=False,
     **kwargs,
 ):
     cfg = CacheConfig(
@@ -68,7 +69,10 @@ def _build(
         return_value="cpu",
     ):
         return build_fixture(
-            cfg, mamba_cache_chunk_size=4, tree_core_backend=tree_core_backend
+            cfg,
+            mamba_cache_chunk_size=4,
+            tree_core_backend=tree_core_backend,
+            enable_session_radix_cache=enable_session_radix_cache,
         )
 
 
@@ -337,6 +341,75 @@ class TestRequestEndCheckpoints(CustomTestCase):
         self.assertEqual(req.prefix_len, len(PROMPT))
         cache.sanity_check()
 
+    def test_prompt_only_resume_does_not_publish_a_later_live_state(self):
+        """A resumed decode row already includes output that the prompt key omits."""
+        cache, allocator, pool = _build(2, page_size=1, enable_mamba_extra_buffer=False)
+        req = _running_req(cache, allocator, pool, up_to=24)
+        req.output_ids.extend(range(100, 109))
+        req.refresh_fill_ids()
+        pool.write((req.kv.req_pool_idx, slice(16, 24)), allocator.alloc(8))
+        req.kv.set_row_len(24)
+        with get_disagg().override(
+            disaggregation_mode="decode",
+            disaggregation_decode_radix_cache_prompt_only=True,
+        ):
+            checkpoint_kv_cache(req, cache)
+            self.assertEqual(_cached_len(cache, PROMPT), 0)
+            req.finished_reason = FINISH_LENGTH(length=9)
+            release_kv_cache(req, cache, checkpoint=True)
+        self.assertEqual(_cached_len(cache, PROMPT), 0)
+        cache.sanity_check()
+
+    def test_stripping_thinking_preserves_the_published_prompt(self):
+        """A pending replay step must not shorten the already clipped prompt key."""
+        cache, allocator, pool = _build(2, page_size=1, enable_mamba_extra_buffer=False)
+        req = _running_req(cache, allocator, pool, up_to=16)
+        req.output_ids.append(99)
+        checkpoint_kv_cache(req, cache)
+        pool.write((req.kv.req_pool_idx, 16), allocator.alloc(1)[0])
+        req.kv.set_row_len(17)
+        req.output_ids.append(100)
+        req.reasoning_tokens = 1
+        req.finished_reason = FINISH_LENGTH(length=2)
+        slot = req.kv.mamba_pool_idx
+        cursor = torch.zeros(pool.state.pool.size + 1, dtype=torch.int32)
+        pool.state.pool.replayssm_write_pos = cursor
+        cursor[slot] = 1
+        with get_serving().override(strip_thinking_cache=True):
+            release_kv_cache(req, cache, checkpoint=True)
+        self.assertEqual(cursor[slot].item(), 0)
+        self.assertEqual(_cached_len(cache, PROMPT + [99]), 16)
+        cache.sanity_check()
+
+    def test_prefill_only_session_keeps_eviction_priority(self):
+        """Skipping the decode checkpoint must still protect the active session."""
+        cache, allocator, pool = _build(
+            2,
+            page_size=1,
+            enable_mamba_extra_buffer=False,
+            hybrid_cache_checkpoint_policy="prefill",
+            enable_session_radix_cache=True,
+            tree_core_backend="python",
+        )
+        req = _running_req(cache, allocator, pool, up_to=16)
+        req.session_id = "live"
+        req.session_generation = cache.ensure_session_generation(req.session_id)
+        checkpoint_kv_cache(req, cache)
+        pool.write((req.kv.req_pool_idx, 16), allocator.alloc(1)[0])
+        req.kv.set_row_len(17)
+        req.output_ids.extend([99, 100])
+        req.finished_reason = FINISH_LENGTH(length=2)
+        release_kv_cache(req, cache, checkpoint=True)
+
+        other = list(range(100, 116))
+        req = _running_req(cache, allocator, pool, up_to=16, prompt=other)
+        req.finished_reason = FINISH_LENGTH(length=0)
+        release_kv_cache(req, cache, checkpoint=True)
+        cache.evict(EvictParams(mamba_num=1))
+        self.assertEqual(_cached_len(cache, PROMPT), 16)
+        self.assertEqual(_cached_len(cache, other), 0)
+        cache.sanity_check()
+
     def test_level2_prompt_end_without_a_free_state_slot_publishes_at_finish(self):
         """If no slot is free at prefill, a short answer can still publish
         the prompt state at finish."""
@@ -383,6 +456,34 @@ class TestRequestEndCheckpoints(CustomTestCase):
                 cache.checkpoint(req, up_to=len(PROMPT))
                 self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
                 cache.unlock(req.lock)
+                cache.sanity_check()
+
+    def test_duplicate_prompt_does_not_evict_an_unrelated_checkpoint(self):
+        """Two requests admitted together need just one copy of their prompt."""
+        for quantized in (False, True):
+            with self.subTest(quantized=quantized):
+                cache, allocator, pool = _build(
+                    2,
+                    enable_int8_mamba_checkpoint=quantized,
+                    int8_mamba_ckpt_size=2 if quantized else None,
+                )
+                other = list(range(100, 116))
+                req = _running_req(cache, allocator, pool, up_to=16, prompt=other)
+                req.finished_reason = FINISH_LENGTH(length=0)
+                release_kv_cache(req, cache, checkpoint=True)
+
+                # Each overlapping request holds a working slot and two snapshots.
+                reqs = [
+                    _running_req(cache, allocator, pool, up_to=16, rid=rid)
+                    for rid in ("a", "b")
+                ]
+                with cache.lease_checkpoint_state_slots(reqs):
+                    for req in reqs:
+                        checkpoint_kv_cache(req, cache)
+                for req in reqs:
+                    release_kv_cache(req, cache, checkpoint=False)
+                self.assertEqual(_cached_len(cache, other), 16)
+                self.assertEqual(_cached_len(cache, PROMPT), 16)
                 cache.sanity_check()
 
     def test_finish_reusing_its_int8_checkpoint_refreshes_it(self):
@@ -558,7 +659,9 @@ class _SpecRequest:
         req.lock = None
         req.extend_end = prompt_len
         self.req = req
-        self.processor = SchedulerBatchResultProcessor(
+
+    def _make_processor(self):
+        return get_batch_result_processor_class()(
             is_generation=True,
             model_config=SimpleNamespace(
                 think_end_ids=None, self_opened_think_start_ids=None
@@ -626,7 +729,7 @@ class _SpecRequest:
         batch.spec_algorithm = SimpleNamespace(
             is_none=lambda: False, is_dflash=lambda: False
         )
-        if self.lazy:
+        if self.lazy and get_exec().mamba.enable_mamba_decode_tracking:
             batch.mamba_lazy_spec_prepare(SPEC_GRID, SPEC_DRAFT)
         prepare_mamba_track_for_verify(batch)
         return batch
@@ -641,6 +744,8 @@ class _SpecRequest:
             accept_lens=torch.tensor([accept_len]),
             draft_token_num=SPEC_DRAFT,
         )
+        if steps is None:
+            return
         slot = int(batch.mamba_track_indices[0])
         # Slot 0 is the reserved sink a no-slot plan writes.
         if int(steps[0]) >= 0 and slot > 0:
@@ -670,6 +775,7 @@ class _SpecRequest:
         )
 
     def run(self, accept_lens, stop_at):
+        self.processor = self._make_processor()
         self.prefill()
         device_seq_len = len(self.prompt)
         batch = self.plan(device_seq_len)
@@ -796,6 +902,26 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                 self.assertEqual(
                     states, [(8, 8)] if policy == "prefill" else [(16, 16)]
                 )
+
+    def test_prefill_policy_retries_a_deferred_prompt_after_verify(self):
+        """When the pool is full, crossing a decode boundary must preserve
+        the only copy of the prompt for publication at finish."""
+        case = _SpecRequest(2, "extra_buffer", True, 11, "prefill")
+        slots = case.pool.mamba_allocator
+        held = slots.alloc(slots.available_size())
+        with get_context().override_server_args(
+            hybrid_cache_checkpoint_policy="prefill",
+            mamba_radix_cache_strategy="extra_buffer",
+            mamba_track_interval=SPEC_GRID,
+            _mamba_cache_chunk_size=SPEC_PAGE,
+            speculative_algorithm="EAGLE",
+            speculative_num_draft_tokens=SPEC_DRAFT,
+            disable_overlap_schedule=False,
+        ):
+            case.run((2, 4, 1), 0)
+        slots.free(held)
+        self.assertEqual(case.tree_states(), [(8, 8)])
+        case.cache.sanity_check()
 
     def test_level3_finish_adds_the_latest_decode_state(self):
         # The prefill donated the prompt's state at 8; the finish adds the state the

@@ -917,13 +917,17 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
     Lazy: gather the positions planned by mamba_lazy_spec_prepare. Runs
     inside forward isolation, so it must not mutate req/pool state.
     """
-    if not get_exec().mamba.enable_mamba_extra_buffer:
+    mamba = get_exec().mamba
+    if not mamba.enable_mamba_extra_buffer:
         return
-    if not batch.token_to_kv_pool_allocator.state.tracks_decode_state:
+    if (
+        not mamba.enable_mamba_decode_tracking
+        or not batch.token_to_kv_pool_allocator.state.tracks_decode_state
+    ):
         batch.mamba_track_indices = batch.mamba_track_mask = None
         return
     track_positions = None
-    if get_exec().mamba.enable_mamba_extra_buffer_lazy:
+    if mamba.enable_mamba_extra_buffer_lazy:
         track_positions = batch.mamba_lazy_spec_track_positions_cpu
         assert track_positions is not None and len(track_positions) == len(
             batch.reqs
@@ -1302,8 +1306,10 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
     """eagle/ngram share a stateless free function; dflash keeps stateful
     prep on its draft input -- the dispatcher routes.
     """
+    mamba = get_exec().mamba
     if (
-        get_exec().mamba.enable_mamba_extra_buffer_lazy
+        mamba.enable_mamba_extra_buffer_lazy
+        and mamba.enable_mamba_decode_tracking
         and batch.token_to_kv_pool_allocator.state.tracks_decode_state
     ):
         # Scheduler phase (outside forward isolation).

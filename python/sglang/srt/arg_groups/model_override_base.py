@@ -322,7 +322,10 @@ def mamba_decode_tracking_of(cfg: Any) -> bool:
                 "Disabling Mamba decode tracking does not support speculative decoding"
             )
         return False
-    return mamba_extra_buffer_of(cfg)
+    return mamba_extra_buffer_of(cfg) and not (
+        cfg.hybrid_cache_checkpoints_level == 2
+        and cfg.hybrid_cache_checkpoint_policy == "prefill"
+    )
 
 
 def _forces_eagle_topk_one(speculative_algorithm: str) -> bool:

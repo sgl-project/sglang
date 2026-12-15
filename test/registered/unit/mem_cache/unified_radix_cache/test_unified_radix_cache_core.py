@@ -604,10 +604,13 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
                 req_to_token_pool.req_to_token[req.kv.req_pool_idx][start_p:end_p]
             )
 
-        prompt_aligned = (len(prompt_ids) // ps) * ps
-        # Thinking+answer must not be reachable past the prompt.
+        retained = (len(prompt_ids) // ps) * ps
+        if self.cfg.has_mamba and not self.cfg.enable_mamba_extra_buffer:
+            # This request never published a prompt checkpoint. The only live
+            # state has consumed the output and cannot be reused at the prompt.
+            retained = 0
         m = match_prefix(cache, prompt_ids + output_ids)
-        self.assertEqual(m.device_prefix_len, prompt_aligned)
+        self.assertEqual(m.device_prefix_len, retained)
         if self.cfg.has_mamba and self.cfg.enable_mamba_extra_buffer:
             node_value = cache.tree_core.get_component_device_value(
                 m.last_device_node, ComponentType.MAMBA
@@ -618,10 +621,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
                     prompt_slot.reshape(-1),
                 )
             )
-        # Only prompt-aligned pages remain owned by the tree.
-        self.assertEqual(
-            allocator.available_size(), avail_before + kv_len - prompt_aligned
-        )
+        self.assertEqual(allocator.available_size(), avail_before + kv_len - retained)
         cache.sanity_check()
 
     def test_release_without_insert(self):
