@@ -106,10 +106,6 @@ def _lm_head_matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.
 # per step instead of tp times. Off by default.
 _HEAD_SHARD = os.environ.get("SGLANG_Q38_HEAD_SHARD", "0") == "1"
 _HEAD_SHARD_K = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_K", "20"))
-# SGLANG_Q38_HEAD_TOPK_LOCAL (with SGLANG_Q38_HEAD_SHARD): the head shard's top-K contract on one
-# rank (tp 1): the target verify keeps logits_topk of its BF16 logits (no FP32 copy, no eager
-# top-k), the draft its argmax ids; same lm_head GEMM, no collective. Off by default.
-_HEAD_TOPK_LOCAL = os.environ.get("SGLANG_Q38_HEAD_TOPK_LOCAL", "0") == "1"
 # SGLANG_Q38_HEAD_SHARD_OVER_PINS: let the head shard engage under SGLANG_BF16_GEMM_PIN_FILE (the pins then keep
 # serving their non-lm_head shapes; the full-vocab lm_head pins go unused). Off by default.
 _HEAD_SHARD_OVER_PINS = os.environ.get("SGLANG_Q38_HEAD_SHARD_OVER_PINS", "0") == "1"
@@ -611,21 +607,8 @@ class LogitsProcessor(nn.Module):
             and not _Q38_LM_HEAD_ARTIFACTS
             and (not _BF16_GEMM_PINS or _HEAD_SHARD_OVER_PINS)
         )
-        self.head_topk_local = (
-            _HEAD_SHARD
-            and _HEAD_TOPK_LOCAL
-            and get_parallel().tp_size == 1
-            and self.final_logit_softcapping is None
-            and self.logit_scale is None
-            and not return_full_logits
-            and not self.use_fp32_lm_head
-            and not self.use_fp32_lm_head_output
-        )
-        self.head_shard = self.head_shard or self.head_topk_local
         self.head_shard_peer = (
-            _get_head_shard_peer(config.hidden_size)
-            if self.head_shard and _HEAD_SHARD_PEER and not self.head_topk_local
-            else None
+            _get_head_shard_peer(config.hidden_size) if self.head_shard and _HEAD_SHARD_PEER else None
         )
 
         self.return_full_logits = return_full_logits
@@ -777,11 +760,7 @@ class LogitsProcessor(nn.Module):
                         head_shard_k,
                         pruned_states.shape[0],
                     )
-                if self.head_topk_local:
-                    values, ids = self._head_topk_local(
-                        pruned_states, lm_head, head_shard_k
-                    )
-                elif self.head_shard_peer is not None:
+                if self.head_shard_peer is not None:
                     values, ids = self.head_shard_peer.topk(
                         pruned_states.contiguous(), lm_head.weight, head_shard_k
                     )
@@ -863,8 +842,6 @@ class LogitsProcessor(nn.Module):
             or pruned_states.shape[0] == 0
         ):
             return 0
-        if self.head_topk_local:
-            return k
         counts = logits_metadata.global_num_tokens_for_logprob_cpu
         if counts is None:
             equal = logits_metadata.global_num_tokens_for_logprob_gpu is not None
@@ -875,19 +852,6 @@ class LogitsProcessor(nn.Module):
                 and all(c == counts[0] for c in counts)
             )
         return k if equal else 0
-
-    def _head_topk_local(
-        self, pruned_states: torch.Tensor, lm_head: VocabParallelEmbedding, k: int
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """SGLANG_Q38_HEAD_TOPK_LOCAL: head_shard_topk's (values fp32, ids int64) on one rank,
-        from the stock lm_head GEMM's logits, in canonical order (column 0 = torch.argmax)."""
-        from sglang.kernels.ops.sampling.logits_topk import logits_topk
-
-        logits = self._compute_lm_head(pruned_states, lm_head)
-        if logits.shape[-1] > self.vocab_size:
-            logits = logits[:, : self.vocab_size]
-        values, ids = logits_topk(logits, k)
-        return values.float(), ids
 
     def _verify_vocab_shard(
         self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
