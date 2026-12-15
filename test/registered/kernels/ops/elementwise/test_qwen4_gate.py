@@ -100,6 +100,44 @@ def _assert_bf16_ulp(
     )
 
 
+def _make_ple_layer_stub(
+    hidden_size: int,
+    hc_count: int,
+    generator: torch.Generator,
+    *,
+    init_weights: bool = True,
+) -> torch.nn.Module:
+    channels = hidden_size * hc_count
+
+    class _PLELayerStub(torch.nn.Module):
+        _apply_ple_norm = qwen4_exp.Qwen4ExpPLELayer._apply_ple_norm
+        forward = qwen4_exp.Qwen4ExpPLELayer.forward
+
+    layer = _PLELayerStub()
+    layer.layer_id = 0
+    layer.hidden_size = hidden_size
+    layer.hc_count = hc_count
+    layer.conv_channels = channels
+    layer.short_conv_dilation = 1
+    layer._prefetch_state = None
+    layer.norm_key = qwen4_exp.Qwen4ExpPLEGroupedNorm(
+        channels, eps=1e-6, group_size=hidden_size
+    ).to(device="cuda", dtype=torch.bfloat16)
+    layer.norm_query = qwen4_exp.Qwen4ExpPLEGroupedNorm(
+        channels, eps=1e-6, group_size=hidden_size
+    ).to(device="cuda", dtype=torch.bfloat16)
+    layer.norm_conv = qwen4_exp.Qwen4ExpPLEGroupedNorm(
+        channels, eps=1e-6, group_size=hidden_size
+    ).to(device="cuda", dtype=torch.bfloat16)
+    if init_weights:
+        for norm in (layer.norm_key, layer.norm_query, layer.norm_conv):
+            norm.weight.data.normal_(generator=generator)
+    layer.conv1d = SimpleNamespace(
+        weight=torch.zeros((channels, 1, 1), device="cuda", dtype=torch.bfloat16)
+    )
+    return layer
+
+
 @requires_cuda
 class TestQwen4Gate(CustomTestCase):
     def test_norm_gate_norm_matches_unfused_reference(self):
@@ -303,44 +341,51 @@ class TestQwen4Gate(CustomTestCase):
                 _assert_bf16_ulp(self, actual_gv, ref_gv, max_ulp=2)
                 _assert_bf16_ulp(self, actual_normed, ref_normed, max_ulp=2)
 
-    def test_gate_reduce_generalizes_hidden_size(self):
+    def test_gate_reduce_preserves_main_contract(self):
         generator = torch.Generator(device="cuda").manual_seed(7)
-        for hc_count, hidden_size in ((4, 2048), (4, 2560), (2, 1024), (1, 8192)):
-            with self.subTest(hc_count=hc_count, hidden_size=hidden_size):
-                key = torch.randn(
-                    (16, hc_count, hidden_size),
-                    device="cuda",
-                    dtype=torch.bfloat16,
-                    generator=generator,
-                )
-                query = torch.randn(
-                    (16, hc_count, hidden_size),
-                    device="cuda",
-                    dtype=torch.bfloat16,
-                    generator=generator,
-                )
-                value = torch.randn(
-                    (16, hidden_size),
-                    device="cuda",
-                    dtype=torch.bfloat16,
-                    generator=generator,
-                )
-                self.assertTrue(can_fuse_qwen4_gate_reduce(key, query, value))
-                actual_reduce = fused_qwen4_gate_reduce(key, query, value)
+        key = torch.randn(
+            (16, 4, 2560),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        query = torch.randn(
+            (16, 4, 2560),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        value = torch.randn(
+            (16, 2560),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        self.assertTrue(can_fuse_qwen4_gate_reduce(key, query, value))
+        actual_reduce = fused_qwen4_gate_reduce(key, query, value)
 
-                gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(hidden_size)
-                gate_ref = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-                expected = torch.sigmoid(gate_ref) * value.unsqueeze(-2)
-                _assert_bf16_ulp(self, actual_reduce, expected, max_ulp=1)
+        gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(2560)
+        gate_ref = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        expected = torch.sigmoid(gate_ref) * value.unsqueeze(-2)
+        _assert_bf16_ulp(self, actual_reduce, expected, max_ulp=1)
+
+        # Keep main's fixed (4, 2560) shape guard so HIP H=2048 stays eager.
+        k2048 = torch.empty((16, 4, 2048), device="cuda", dtype=torch.bfloat16)
+        v2048 = torch.empty((16, 2048), device="cuda", dtype=torch.bfloat16)
+        self.assertFalse(can_fuse_qwen4_gate_reduce(k2048, k2048, v2048))
 
     def test_predicates_and_value_errors_reject_invalid_inputs(self):
         key = torch.randn((4, 4, 2048), device="cuda", dtype=torch.bfloat16)
         query = torch.randn((4, 4, 2048), device="cuda", dtype=torch.bfloat16)
         value = torch.randn((4, 2048), device="cuda", dtype=torch.bfloat16)
         w = torch.zeros((4 * 2048,), device="cuda", dtype=torch.bfloat16)
+        key_2560 = torch.randn((4, 4, 2560), device="cuda", dtype=torch.bfloat16)
+        query_2560 = torch.randn((4, 4, 2560), device="cuda", dtype=torch.bfloat16)
+        value_2560 = torch.randn((4, 2560), device="cuda", dtype=torch.bfloat16)
 
         self.assertTrue(can_fuse_qwen4_norm_gate_norm(key, query, value, w, w, w))
-        self.assertTrue(can_fuse_qwen4_gate_reduce(key, query, value))
+        self.assertFalse(can_fuse_qwen4_gate_reduce(key, query, value))
+        self.assertTrue(can_fuse_qwen4_gate_reduce(key_2560, query_2560, value_2560))
 
         # Unsupported dtypes (fp32, fp16)
         for bad_dtype in (torch.float32, torch.float16):
@@ -356,7 +401,9 @@ class TestQwen4Gate(CustomTestCase):
             )
             self.assertFalse(
                 can_fuse_qwen4_gate_reduce(
-                    key.to(bad_dtype), query.to(bad_dtype), value.to(bad_dtype)
+                    key_2560.to(bad_dtype),
+                    query_2560.to(bad_dtype),
+                    value_2560.to(bad_dtype),
                 )
             )
 
@@ -368,7 +415,7 @@ class TestQwen4Gate(CustomTestCase):
         )
         self.assertFalse(
             can_fuse_qwen4_gate_reduce(
-                key.transpose(0, 1), query.transpose(0, 1), value
+                key_2560.transpose(0, 1), query_2560.transpose(0, 1), value_2560
             )
         )
         w_strided = torch.zeros((8 * 2048,), device="cuda", dtype=torch.bfloat16)[::2]
@@ -403,6 +450,10 @@ class TestQwen4Gate(CustomTestCase):
                 torch.empty((4, 4, 1), device="cuda", dtype=torch.bfloat16), value
             )
         )
+        with patch.object(qwen4_gate_mod, "_IS_NVIDIA_CUDA", False):
+            self.assertFalse(
+                can_fuse_qwen4_norm_gate_norm(key, query, value, w, w, w)
+            )
 
     def test_cuda_graph_capture_and_replay(self):
         key = torch.randn((8, 4, 2048), device="cuda", dtype=torch.bfloat16)
@@ -430,30 +481,12 @@ class TestQwen4Gate(CustomTestCase):
         self.assertTrue(torch.equal(out_normed, ref_normed))
 
     def test_ple_layer_forward_dispatches_and_matches_unfused(self):
-        """Verify Qwen4ExpPLELayer.forward engages fused_qwen4_norm_gate_norm and matches unfused."""
+        """Verify Qwen4ExpPLELayer.forward engages fused_qwen4_norm_gate_norm."""
         generator = torch.Generator(device="cuda").manual_seed(314)
         hidden_size, hc_count = 2560, 4
         channels = hidden_size * hc_count
 
-        layer = qwen4_exp.Qwen4ExpPLELayer.__new__(qwen4_exp.Qwen4ExpPLELayer)
-        torch.nn.Module.__init__(layer)
-        layer.layer_id = 0
-        layer.hidden_size = hidden_size
-        layer.hc_count = hc_count
-        layer.conv_channels = channels
-        layer.short_conv_dilation = 1
-        layer._prefetch_state = None
-        layer.norm_key = qwen4_exp.Qwen4ExpPLEGroupedNorm(
-            channels, eps=1e-6, group_size=hidden_size
-        ).to(device="cuda", dtype=torch.bfloat16)
-        layer.norm_query = qwen4_exp.Qwen4ExpPLEGroupedNorm(
-            channels, eps=1e-6, group_size=hidden_size
-        ).to(device="cuda", dtype=torch.bfloat16)
-        layer.norm_conv = qwen4_exp.Qwen4ExpPLEGroupedNorm(
-            channels, eps=1e-6, group_size=hidden_size
-        ).to(device="cuda", dtype=torch.bfloat16)
-        for norm in (layer.norm_key, layer.norm_query, layer.norm_conv):
-            norm.weight.data.normal_(generator=generator)
+        layer = _make_ple_layer_stub(hidden_size, hc_count, generator)
 
         # Isolate the norm-gate-norm seam by returning 0 from _short_conv while
         # capturing its input (gated_value_normed); layer output equals gated_value.
@@ -464,9 +497,6 @@ class TestQwen4Gate(CustomTestCase):
             return torch.zeros_like(x)
 
         layer._short_conv = _capture_short_conv
-        layer.conv1d = SimpleNamespace(
-            weight=torch.zeros((channels, 1, 1), device="cuda", dtype=torch.bfloat16)
-        )
 
         tokens = 4
         emb_key = torch.randn(
@@ -584,7 +614,7 @@ class TestQwen4Gate(CustomTestCase):
                     _assert_bf16_ulp(self, out_on, out_off, max_ulp=2)
                     _assert_bf16_ulp(self, normed_on, normed_off, max_ulp=2)
 
-        # Custom/mocked norm falls back to fused_qwen4_gate_reduce.
+        # Custom/mocked norm falls back to main's decode gate_value path.
         orig_norm_key = layer.norm_key
         layer.norm_key = torch.nn.Identity()
         try:
@@ -618,6 +648,11 @@ class TestQwen4Gate(CustomTestCase):
                 ) as mock_fused,
                 patch.object(
                     qwen4_exp,
+                    "fused_qwen4_gate_value",
+                    wraps=qwen4_exp.fused_qwen4_gate_value,
+                ) as mock_gate_val,
+                patch.object(
+                    qwen4_exp,
                     "fused_qwen4_gate_reduce",
                     wraps=qwen4_exp.fused_qwen4_gate_reduce,
                 ) as mock_reduce,
@@ -625,7 +660,8 @@ class TestQwen4Gate(CustomTestCase):
                 layer.ple_embedding = Mock(return_value=emb_val, enable_ple_fusion=True)
                 layer(hs, fb, batch)
                 self.assertEqual(mock_fused.call_count, 0)
-                self.assertEqual(mock_reduce.call_count, 1)
+                self.assertEqual(mock_gate_val.call_count, 1)
+                self.assertEqual(mock_reduce.call_count, 0)
         finally:
             layer.norm_key = orig_norm_key
 
@@ -718,6 +754,97 @@ class TestQwen4Gate(CustomTestCase):
                     )
                     out_ref = layer(hs, fb, batch)
                     _assert_bf16_ulp(self, out_hip, out_ref, max_ulp=2)
+
+        # Simulated HIP/ROCm at H=2048: TARGET_VERIFY stays eager, matching main.
+        hidden_2048 = 2048
+        channels_2048 = hidden_2048 * hc_count
+        layer_2048 = _make_ple_layer_stub(
+            hidden_2048, hc_count, generator, init_weights=False
+        )
+        layer_2048._short_conv = lambda x, fb, b: torch.zeros_like(x)
+        emb_key_2048 = torch.randn(
+            (tokens, channels_2048),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        emb_val_2048 = torch.randn(
+            (tokens, hidden_2048),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        hs_2048 = torch.randn(
+            (tokens, channels_2048),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        layer_2048.key_proj = lambda _e: (emb_key_2048, None)
+        layer_2048.value_proj = lambda _e: (emb_val_2048, None)
+        fb_ver = SimpleNamespace(
+            _original_forward_mode=None, forward_mode=ForwardMode.TARGET_VERIFY
+        )
+        batch_ver = qwen4_exp._PLEBatch(
+            mode=ForwardMode.TARGET_VERIFY,
+            use_decode_fast_path=False,
+            physical_tokens=tokens,
+            processed_tokens=tokens,
+            lengths=torch.ones(tokens, device="cuda", dtype=torch.long),
+            valid_rows=torch.ones(tokens, device="cuda", dtype=torch.bool),
+            tokens_per_seq=1,
+            req_indices=torch.arange(tokens, device="cuda", dtype=torch.long),
+            token_offsets=torch.zeros(tokens, device="cuda", dtype=torch.long),
+            valid_tokens=torch.ones(tokens, device="cuda", dtype=torch.bool),
+            state_indices=torch.arange(1, tokens + 1, device="cuda", dtype=torch.long),
+            query_start_loc=None,
+            ngram_context=None,
+            ngram_eos_token_id=None,
+        )
+        with (
+            patch.object(qwen4_exp, "_is_cuda", False),
+            patch.object(qwen4_gate_mod, "_IS_NVIDIA_CUDA", False),
+            patch.object(qwen4_exp.layernorm_sp, "runs_sp", return_value=False),
+            patch.object(
+                qwen4_exp,
+                "get_token_to_kv_pool",
+                return_value=SimpleNamespace(
+                    layer_router=SimpleNamespace(
+                        read=lambda *_: SimpleNamespace(
+                            view=SimpleNamespace(
+                                layer_cache=lambda _: torch.empty(
+                                    (1, channels_2048, 0),
+                                    device="cuda",
+                                    dtype=torch.bfloat16,
+                                ),
+                                layer_intermediate_cache=lambda _: None,
+                            ),
+                            view_layer_id=0,
+                        )
+                    )
+                ),
+            ),
+            patch(
+                "sglang.kernels.ops.mamba.qwen4_short_conv.can_fuse_qwen4_verify_conv",
+                return_value=False,
+            ),
+            patch.object(
+                qwen4_exp,
+                "fused_qwen4_norm_gate_norm",
+                wraps=qwen4_exp.fused_qwen4_norm_gate_norm,
+            ) as mock_fused,
+            patch.object(
+                qwen4_exp,
+                "fused_qwen4_gate_reduce",
+                wraps=qwen4_exp.fused_qwen4_gate_reduce,
+            ) as mock_reduce,
+        ):
+            layer_2048.ple_embedding = Mock(
+                return_value=emb_val_2048, enable_ple_fusion=True
+            )
+            layer_2048(hs_2048, fb_ver, batch_ver)
+            self.assertEqual(mock_fused.call_count, 0)
+            self.assertEqual(mock_reduce.call_count, 0)
 
 
 if __name__ == "__main__":

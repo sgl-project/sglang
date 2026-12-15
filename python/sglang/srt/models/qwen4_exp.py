@@ -1714,7 +1714,7 @@ class Qwen4ExpPLELayer(nn.Module):
             query_normed = self._apply_ple_norm(self.norm_query, query)
             if (
                 self.ple_embedding.enable_ple_fusion
-                and (_is_cuda or batch.mode.is_target_verify())
+                and batch.mode.is_target_verify()
                 and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
             ):
                 gated_value = fused_qwen4_gate_reduce(
