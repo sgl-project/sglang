@@ -567,6 +567,8 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
                 f"MLA DSpark draft checkpoint is missing Markov head weights: {missing}."
             )
         self._build_stacked_kv_a_weight()
+        if isinstance(self.markov_head, MistralLarge4RNNHead):
+            self.markov_head.refresh_split_joint_weights()
 
     prune_to_ctx_kv_injection = DSparkDraftModel.prune_to_ctx_kv_injection
 
@@ -813,6 +815,27 @@ class MistralLarge4RNNHead(RNNHead):
             self._split_joint_weights = (key, w_state_prev, w_prev, w_hidden)
         return w_state_prev, w_prev, w_hidden
 
+    def refresh_split_joint_weights(self) -> None:
+        """Refresh cached split copies in place after load_weights updates param.data."""
+        if self._split_joint_weights is None:
+            return
+        w = self.joint_proj.weight
+        r = self.markov_rank
+        _, old_state_prev, old_prev, old_hidden = self._split_joint_weights
+        w_state_prev = _reuse_storage(
+            old=old_state_prev, new=w[:, : 2 * r].contiguous()
+        )
+        w_prev = _reuse_storage(
+            old=old_prev, new=w_state_prev[:, r : 2 * r].contiguous()
+        )
+        w_hidden = _reuse_storage(old=old_hidden, new=w[:, 2 * r :].contiguous())
+        self._split_joint_weights = (
+            (w.data_ptr(), w._version),
+            w_state_prev,
+            w_prev,
+            w_hidden,
+        )
+
     def init_state(
         self, hidden_states: Optional[torch.Tensor]
     ) -> Union[torch.Tensor, RNNHeadState]:
@@ -1048,8 +1071,6 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         self._build_fp8_weight_copies()
 
     def _build_fp8_weight_copies(self) -> None:
-        if not _dspark_draft_fp8_available():
-            return
         for layer in self.layers:
             layer.self_attn.build_fp8_weight_copies()
             if isinstance(layer.mlp, _MistralLarge4DSparkMLP):

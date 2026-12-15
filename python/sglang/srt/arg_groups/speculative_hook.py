@@ -854,6 +854,13 @@ def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
                 speculative_dspark_lm_head_dtype="mxfp8",
             )
         return
+    if dtype == "none":
+        declare_resolution(
+            server_args,
+            "_resolve_dspark_lm_head_dtype",
+            speculative_dspark_lm_head_dtype=None,
+        )
+        return
     probe = _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES[dtype]
     if not getattr(get_platform(), probe):
         raise ValueError(

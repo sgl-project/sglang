@@ -426,6 +426,49 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
         torch.testing.assert_close(first[:8], new_q)
         self.assertEqual(attn.q_proj.weight.data_ptr(), first_ptr)
 
+    def test_rnn_head_split_weights_refresh_in_place_on_param_data_copy(self):
+        torch.manual_seed(0)
+        head = MistralLarge4RNNHead(vocab_size=16, markov_rank=4, hidden_size=8)
+        w_sp, w_p, w_h = head._get_split_joint_weights()
+        ptrs = (w_sp.data_ptr(), w_p.data_ptr(), w_h.data_ptr())
+
+        # default_weight_loader mutates param.data in place without bumping _version.
+        new_w = torch.randn_like(head.joint_proj.weight)
+        head.joint_proj.weight.data.copy_(new_w)
+        head.refresh_split_joint_weights()
+
+        w_sp2, w_p2, w_h2 = head._get_split_joint_weights()
+        self.assertEqual((w_sp2.data_ptr(), w_p2.data_ptr(), w_h2.data_ptr()), ptrs)
+        torch.testing.assert_close(w_sp2, new_w[:, :8])
+        torch.testing.assert_close(w_p2, new_w[:, 4:8])
+        torch.testing.assert_close(w_h2, new_w[:, 8:])
+
+    def test_dspark_lm_head_dtype_none_keeps_native_on_sm100_ml4(self):
+        from sglang.srt.arg_groups import speculative_hook
+        from sglang.srt.arg_groups.overrides import resolving_view
+
+        hf_cfg = SimpleNamespace(model_type="mistral_large_4")
+        platform = SimpleNamespace(is_sm100=True, is_blackwell=True, is_gfx95=False)
+        with (
+            patch.object(speculative_hook, "get_platform", return_value=platform),
+            patch.object(
+                speculative_hook,
+                "model_config_of",
+                return_value=SimpleNamespace(hf_config=hf_cfg),
+            ),
+        ):
+            default_args = SimpleNamespace(speculative_dspark_lm_head_dtype=None)
+            speculative_hook._resolve_dspark_lm_head_dtype(default_args)
+            self.assertEqual(
+                resolving_view(default_args).speculative_dspark_lm_head_dtype, "mxfp8"
+            )
+
+            native_args = SimpleNamespace(speculative_dspark_lm_head_dtype="none")
+            speculative_hook._resolve_dspark_lm_head_dtype(native_args)
+            self.assertIsNone(
+                resolving_view(native_args).speculative_dspark_lm_head_dtype
+            )
+
 
 class TestMistralLarge4DSparkRowParallelReduce(CustomTestCase):
     def test_draft_mlp_reduces_through_tp_group_without_tp_size(self):
