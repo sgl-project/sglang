@@ -31,6 +31,11 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.logits_processor import (
+    VERIFY_FULL_LOGITS,
+    VERIFY_LOGITS_VARIANTS,
+    VERIFY_VOCAB_SHARDS,
+)
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
@@ -432,6 +437,27 @@ class TestSubclassSeams(CustomTestCase):
         r._init_capture_attn_metadata(backend, "fb")
         r._run_capture_tail_hooks("out", "fb", 6)
         self.assertEqual(calls, [("metadata", "fb", True), ("tail", r, "out", "fb", 6)])
+
+
+class TestShardsOnlyVerifyGraphs(CustomTestCase):
+    def test_a_shards_only_runner_replays_the_shards_graph(self):
+        """A batch whose sampling needs full logits replays the shards graph when
+        no full-logits graph was captured (its consumer gathers the rows), and the
+        full-logits graph when both formats were captured."""
+        processor = SimpleNamespace(
+            verify_uses_vocab_shards=lambda forward_batch: False
+        )
+        for variants, want in (
+            ((VERIFY_VOCAB_SHARDS,), VERIFY_VOCAB_SHARDS),
+            (VERIFY_LOGITS_VARIANTS, VERIFY_FULL_LOGITS),
+        ):
+            runner = SimpleNamespace(
+                _verify_logits_processor=processor, logits_graph_variants=variants
+            )
+            got = DecodeCudaGraphRunner._resolve_logits_variant(
+                runner, SimpleNamespace()
+            )
+            self.assertEqual(got, want)
 
 
 class TestInstalledRunnerClass(CustomTestCase):
