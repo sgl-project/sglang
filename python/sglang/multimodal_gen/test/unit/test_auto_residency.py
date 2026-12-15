@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 
 from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2VConfig
+from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
@@ -3639,6 +3640,31 @@ class TestAutoResidencySkipReason:
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         reason = self._skip_reason(self._base_args(**overrides))
         assert reason == PLANNER_UNAVAILABLE
+
+    @pytest.mark.parametrize(
+        "overrides, fixed",
+        [
+            ({"quantization": "fp8"}, {"transformer", "transformer_2"}),
+            ({"component_quantizations": {"image_encoder": "fp8"}}, {"image_encoder"}),
+            ({"transformer_weights_path": "/x.safetensors"}, set()),
+            ({"direct_gpu_weight_loading": True}, {"transformer", "transformer_2"}),
+            ({"nunchaku_config": SimpleNamespace()}, {"transformer", "transformer_2"}),
+            ({"nunchaku_config": NunchakuSVDQuantArgs()}, set()),
+            (
+                {"ltx2_two_stage_device_mode": "original"},
+                {"transformer", "transformer_2"},
+            ),
+            ({"ltx2_two_stage_device_mode": "resident"}, set()),
+        ],
+    )
+    def test_fixed_loading_components_are_excluded_individually(self, overrides, fixed):
+        from sglang.multimodal_gen.runtime.server_args.auto_tune import (
+            fixed_loading_residency_components,
+        )
+
+        names = ("transformer", "transformer_2", "image_encoder", "vae")
+        args = self._base_args(**overrides)
+        assert fixed_loading_residency_components(args, names) == fixed
 
     def test_cache_dit_excluded(self, monkeypatch):
         monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)

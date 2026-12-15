@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
@@ -122,6 +122,34 @@ def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
         return "requires CUDA"
     # nothing applies calibrated placements yet, so warmup skips the probe and step floor
     return "residency planner not available"
+
+
+def fixed_loading_residency_components(
+    server_args: ServerArgs, component_names: Iterable[str]
+) -> set[str]:
+    """Components whose loading path pins their residency, so auto placement skips them.
+
+    Quantized or direct-GPU-loaded DiTs, and LTX-2 two-stage ``original`` mode
+    (which swaps the stage LoRA on an offloaded DiT), stay as loaded; unrelated
+    encoders and VAEs are still calibrated.
+    """
+    fixed = set(server_args.component_quantizations)
+    nunchaku = server_args.nunchaku_config
+    fixed_dit_loading = (
+        server_args.quantization is not None
+        or server_args.direct_gpu_weight_loading
+        or server_args.ltx2_two_stage_device_mode == "original"
+        or (
+            nunchaku is not None
+            and (
+                not isinstance(nunchaku, NunchakuSVDQuantArgs)
+                or nunchaku.enable_svdquant
+            )
+        )
+    )
+    if fixed_dit_loading:
+        fixed.update(name for name in component_names if is_dit_component_name(name))
+    return fixed
 
 
 PERFORMANCE_MODES = ("manual", "auto", "speed", "memory")

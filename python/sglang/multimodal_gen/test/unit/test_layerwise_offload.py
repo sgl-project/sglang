@@ -192,11 +192,14 @@ class _LayerwiseComponent(torch.nn.Module, LayerwiseOffloadableModuleMixin):
 
 class _TestServerArgs(SimpleNamespace):
     canonical_residency_mode = ServerArgs.canonical_residency_mode
+    configured_residency_mode = ServerArgs.configured_residency_mode
     explicit_residency_mode = ServerArgs.explicit_residency_mode
     _legacy_component_offload_flag = staticmethod(
         ServerArgs._legacy_component_offload_flag
     )
     residency_mode = ServerArgs.residency_mode
+    auto_residency_mode = ServerArgs.auto_residency_mode
+    host_pin_budget = ServerArgs.host_pin_budget
     is_arg_explicitly_set = ServerArgs.is_arg_explicitly_set
     is_explicit_layerwise_offload_component = (
         ServerArgs.is_explicit_layerwise_offload_component
@@ -207,6 +210,9 @@ class _TestServerArgs(SimpleNamespace):
     )
     _parse_component_value_map = staticmethod(ServerArgs._parse_component_value_map)
     layerwise_tuning_for = ServerArgs.layerwise_tuning_for
+    is_layerwise_residency_policy_explicit = (
+        ServerArgs.is_layerwise_residency_policy_explicit
+    )
     node_local_gpu_worker_count = ServerArgs.node_local_gpu_worker_count
 
 
@@ -583,6 +589,84 @@ def test_snapshot_and_layerwise_share_the_residency_managers_pin_budget(monkeypa
     transformer.disable_offload()
     layerwise.release_host_stores()
     assert budget.committed_bytes == 64
+
+
+class TestAutoResidencyLayerwiseHooks:
+    @pytest.fixture(autouse=True)
+    def _cpu_device(self, monkeypatch):
+        monkeypatch.setattr(
+            layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
+        )
+        monkeypatch.setattr(
+            layerwise_offload_mod.current_platform, "device_type", "cpu"
+        )
+
+    def test_lazy_layerwise_setup_spends_from_the_managers_ledger(self, monkeypatch):
+        monkeypatch.setattr(
+            host_memory_budget, "host_copies_are_redundant", lambda: False
+        )
+        monkeypatch.setattr(
+            host_memory_budget, "host_memory_available_bytes", lambda: 40 * 1024**3
+        )
+        transformer = _NestedDummyModel()
+        modules = {"transformer": transformer}
+        args = _server_args(
+            component_residency={"transformer": LAYERWISE_OFFLOAD}, num_gpus=8, nnodes=2
+        )
+        pipeline = SimpleNamespace(
+            modules=modules, _stage_name_mapping={}, component_residency_strategies={}
+        )
+        budget = ComponentResidencyManager(pipeline, args).host_pin_budget
+
+        assert args.host_pin_budget() is budget
+        assert budget.available_bytes == 10 * 1024**3
+        assert configure_layerwise_offload_modules(modules, args) == ["transformer"]
+        assert transformer.layerwise_offload_managers[0]._pin_budget is budget
+
+    @pytest.mark.parametrize(
+        "auto_mode, layerwise",
+        [
+            (None, True),
+            (RESIDENT, False),
+            (COMPONENT_OFFLOAD, False),
+            (LAYERWISE_OFFLOAD, True),
+        ],
+    )
+    def test_auto_residency_mode_gates_default_layerwise_setup(
+        self, auto_mode, layerwise
+    ):
+        module = _NestedEncoderDummyModel()
+        args = _server_args(
+            layerwise_offload_components=["text_encoder"],
+            _auto_residency_modes={}
+            if auto_mode is None
+            else {"text_encoder": auto_mode},
+        )
+
+        configured = configure_layerwise_offload_modules(
+            {"text_encoder": module}, args, component_names=["text_encoder"]
+        )
+
+        assert configured == (["text_encoder"] if layerwise else [])
+        assert is_layerwise_offloaded_module(module) == layerwise
+
+    def test_explicit_residency_policy_is_scoped_to_the_selected_component(self):
+        assert not _server_args().is_layerwise_residency_policy_explicit(
+            "transformer", dit_group=True
+        )
+        args = _server_args(
+            _explicit_arg_names={"dit_layerwise_residency_policy"},
+            dit_layerwise_residency_policy=RESIDENCY_POLICY_STRIDED,
+            layerwise_residency_policy={"text_encoder": RESIDENCY_POLICY_STRIDED},
+        )
+
+        assert args.is_layerwise_residency_policy_explicit(
+            "transformer", dit_group=True
+        )
+        assert args.is_layerwise_residency_policy_explicit(
+            "text_encoder", dit_group=False
+        )
+        assert not args.is_layerwise_residency_policy_explicit("vae", dit_group=False)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

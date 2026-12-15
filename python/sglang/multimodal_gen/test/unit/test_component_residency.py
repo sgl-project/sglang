@@ -1,5 +1,6 @@
 import sys
 import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -611,6 +612,52 @@ def test_component_offload_warmup_preload_partial_oom_moves_module_to_cpu(
     assert all(tensor.device.type == "cpu" for tensor in module.state_dict().values())
 
 
+@pytest.mark.parametrize(
+    "prefetch, snapshot", [(False, False), (True, False), (False, True)]
+)
+def test_component_offload_restores_cpu_after_failed_device_transfer(
+    monkeypatch, prefetch, snapshot
+):
+    stream = Mock()
+    device_module = SimpleNamespace(
+        Stream=lambda device: stream,
+        stream=lambda _: nullcontext(),
+        synchronize=Mock(),
+        empty_cache=Mock(),
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: prefetch)
+    monkeypatch.setattr(
+        residency_strategies, "get_local_torch_device", lambda: torch.device("cpu")
+    )
+    monkeypatch.setattr(
+        residency_strategies, "_module_ready_on_local_device", lambda *a, **k: False
+    )
+    module = torch.nn.Linear(2, 2)
+    host_weights = {name: p.detach().clone() for name, p in module.named_parameters()}
+    if snapshot:
+        module.__dict__["_offload_weight_snapshot"] = host_weights
+    monkeypatch.setattr(module, "to", Mock(wraps=module.to))
+    strategy = ComponentOffloadStrategy()
+    error = torch.OutOfMemoryError("CUDA out of memory")
+    monkeypatch.setattr(strategy, "_load_component", Mock(side_effect=error))
+    load = strategy.prefetch_for_use if prefetch else strategy.prepare_for_use
+
+    with pytest.raises(torch.OutOfMemoryError):
+        load(module, ComponentUse("DenoiseStage", "transformer"), ResidencyState())
+
+    if snapshot:
+        # weights come back from the host snapshot; only buffers are moved
+        module.to.assert_called_once_with("cpu")
+        assert weight_snapshot(module) is None
+        assert module.weight.data_ptr() == host_weights["weight"].data_ptr()
+    else:
+        module.to.assert_called_once_with("cpu", non_blocking=False)
+    assert stream.synchronize.call_count == int(prefetch)
+    device_module.empty_cache.assert_called_once_with()
+    assert strategy._ready_events == {}
+
+
 def test_request_tail_uses_dynamic_component_instance():
     pipeline = SimpleNamespace(
         modules={},
@@ -1150,6 +1197,55 @@ def test_only_components_whose_uses_disagree_keep_load_dtype():
     )
     assert t2v_vae.weight.dtype == torch.bfloat16
     assert use_dtype_copies_dtype(t2v_vae) is None
+
+
+@pytest.mark.parametrize("before_first_request", [False, True])
+def test_reports_components_with_mixed_use_dtypes(before_first_request):
+    stages = [
+        _Stage(_ENCODE_FP32),
+        _Stage(ComponentUse("denoise", "transformer", target_dtype=torch.bfloat16)),
+        _Stage(_DECODE_BF16),
+    ]
+    manager = _dtype_manager(stages[0], {})
+
+    if before_first_request:
+        assert manager.components_with_mixed_use_dtypes(stages) == {"vae"}
+        assert manager._ordered_uses == ()
+    else:
+        manager.begin_request(
+            stages, SimpleNamespace(is_warmup=False), manager.server_args
+        )
+        assert manager.components_with_mixed_use_dtypes() == {"vae"}
+
+
+def test_placement_modules_include_lazy_request_components():
+    pipeline_module, stale_module, lazy_module = (
+        torch.nn.Linear(2, 2) for _ in range(3)
+    )
+    manager = _dtype_manager(_Stage(), {"transformer": pipeline_module})
+    manager._modules_seen = {
+        "transformer": stale_module,
+        "condition_image_encoder": lazy_module,
+    }
+
+    assert manager.placement_modules() == {
+        "transformer": pipeline_module,
+        "condition_image_encoder": lazy_module,
+    }
+
+
+def test_invalidate_component_strategies_rebuilds_only_named_components():
+    modules = {name: torch.nn.Linear(2, 2) for name in ("vae", "text_encoder")}
+    manager = _dtype_manager(_Stage(), modules)
+    cached = {name: manager.strategy_for(name, m) for name, m in modules.items()}
+
+    manager.invalidate_component_strategies(["vae"])
+
+    assert manager.strategy_for("vae", modules["vae"]) is not cached["vae"]
+    assert (
+        manager.strategy_for("text_encoder", modules["text_encoder"])
+        is (cached["text_encoder"])
+    )
 
 
 @pytest.mark.parametrize(
