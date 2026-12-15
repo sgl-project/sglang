@@ -218,9 +218,12 @@ class HunyuanDetector(BaseFormatDetector):
     @staticmethod
     def _get_types(arg_schema: dict) -> Set[str]:
         schemas = HunyuanDetector._get_schema_options(arg_schema)
-        return {
-            HunyuanDetector._normalize_type(s.get("type", "string")) for s in schemas
-        } - {"null"}
+        types = set()
+        for schema in schemas:
+            raw = schema.get("type", "string")
+            for item in raw if isinstance(raw, list) else [raw]:
+                types.add(HunyuanDetector._normalize_type(item))
+        return types - {"null"}
 
     @staticmethod
     def _is_only_string_type(
@@ -310,12 +313,12 @@ class HunyuanDetector(BaseFormatDetector):
     def _needs_oneof_context(schema: Optional[dict]) -> bool:
         if not schema or not isinstance(schema.get("oneOf"), list):
             return False
-        seen = {}
+        properties = get_schema_properties(schema)
         for branch in schema["oneOf"]:
             for key, field in get_schema_properties(branch).items():
                 if isinstance(field, dict):
                     types = HunyuanDetector._get_types(field)
-                    if seen.setdefault(key, types) != types:
+                    if types != HunyuanDetector._get_types(properties.get(key, {})):
                         return True
         return False
 

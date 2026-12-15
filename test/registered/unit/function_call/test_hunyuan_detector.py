@@ -276,6 +276,55 @@ class TestHunyuanOneOf(unittest.TestCase):
                     )
                     self.assertEqual(json.loads(calls[0]["parameters"]), expected_args)
 
+    def test_nullable_and_branch_only_payload(self):
+        other = {
+            "properties": {"kind": {"const": "other"}, "payload": {"type": "string"}}
+        }
+        acme = {
+            "properties": {
+                "kind": {"const": "acme"},
+                "payload": {"type": ["object", "null"]},
+            }
+        }
+        plain = json.dumps({"value": "hello"})
+        for kind, schema, expected in [
+            ("other", {"oneOf": [other, acme]}, plain),
+            (
+                "acme",
+                {
+                    "properties": {"kind": {"type": "string"}},
+                    "oneOf": [
+                        {"properties": {"kind": {"const": "other"}}},
+                        {
+                            "properties": {
+                                "kind": {"const": "acme"},
+                                "payload": {"type": "object"},
+                            }
+                        },
+                    ],
+                },
+                {"value": "hello"},
+            ),
+        ]:
+            with self.subTest(kind=kind):
+                tools = [Tool(function=Function(name="acme", parameters=schema))]
+                text = (
+                    "<tool_calls><tool_call>acme<tool_sep>"
+                    f"<arg_key>payload</arg_key><arg_value>{plain}</arg_value>"
+                    f"<arg_key>kind</arg_key><arg_value>{kind}</arg_value>"
+                    "</tool_call></tool_calls>"
+                )
+                call = HunyuanDetector().detect_and_parse(text, tools).calls[0]
+                args = json.loads(call.parameters)
+                self.assertEqual(args, {"kind": kind, "payload": expected})
+                detector = HunyuanDetector()
+                calls = _collect_streamed_tool_calls(
+                    item
+                    for char in text
+                    for item in detector.parse_streaming_increment(char, tools).calls
+                )
+                self.assertEqual(json.loads(calls[0]["parameters"]), args)
+
     def test_enum_and_ambiguous_branches(self):
         branches = [
             {"properties": {"kind": {"enum": [tag]}, "value": {"type": typ}}}
