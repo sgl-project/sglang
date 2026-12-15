@@ -24,6 +24,10 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
+# Page sizes supported by torch_mlu_ops.flash_attention with paged K/V.
+_FLASH_ATTN_SUPPORTED_PAGE_SIZES = (4, 8, 16, 32, 64, 128)
+
+
 class MLUMHABackend(MLUAttentionBackend):
     def __init__(self, model_runner: "ModelRunner") -> None:
         self.device = model_runner.device
@@ -79,7 +83,7 @@ class MLUMHABackend(MLUAttentionBackend):
                 k[:split] if k is not None else None,
                 v[:split] if v is not None else None,
                 layer,
-                forward_metadata,
+                forward_batch,
                 out=out[:split],
                 return_lse=return_lse,
             )
@@ -95,7 +99,7 @@ class MLUMHABackend(MLUAttentionBackend):
                 return out, torch.cat((prefill_result[1], decode_result[1]), dim=0)
             return out
         return self._forward_prefill(
-            q, k, v, layer, forward_metadata, out=out, return_lse=return_lse
+            q, k, v, layer, forward_batch, out=out, return_lse=return_lse
         )
 
     def _forward_prefill(
@@ -104,10 +108,11 @@ class MLUMHABackend(MLUAttentionBackend):
         k: torch.Tensor | None,
         v: torch.Tensor | None,
         layer: "RadixAttention",
-        forward_metadata: ForwardMetadata,
+        forward_batch: "ForwardBatch",
         out: torch.Tensor | None = None,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        forward_metadata = self.forward_metadata
         if forward_metadata.is_uncached_prefill and k is not None and v is not None:
             k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
             v = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
@@ -121,6 +126,25 @@ class MLUMHABackend(MLUAttentionBackend):
                 if count >= 0
                 else forward_metadata.block_tables
             )
+            if self.page_size not in _FLASH_ATTN_SUPPORTED_PAGE_SIZES:
+                # Pack only prefill requests, including their cached prefixes.
+                num_prefill_reqs = block_tables.shape[0]
+                num_kv_tokens = q.shape[0] + sum(
+                    forward_batch.extend_prefix_lens_cpu[:num_prefill_reqs]
+                )
+                k_dense = k.new_empty((num_kv_tokens, k.shape[1], k.shape[-1]))
+                v_dense = v.new_empty((num_kv_tokens, v.shape[1], v.shape[-1]))
+                torch_mlu_ops.reshape_from_cache(
+                    key=k_dense,
+                    value=v_dense,
+                    key_cache=k,
+                    value_cache=v,
+                    context_lengths=forward_metadata.seq_lens[:num_prefill_reqs],
+                    max_context_len=forward_metadata.max_seq_len_kv,
+                    block_tables=block_tables,
+                )
+                k, v = k_dense, v_dense
+                block_tables = None
         window = layer.sliding_window_size
         out = torch_mlu_ops.flash_attention(
             q=q,
