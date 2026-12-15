@@ -647,13 +647,12 @@ def is_watermark_ready(
     return prev_round < wm_round or (prev_round == wm_round and alloc_end <= wm_tail)
 
 
-def handle_watermark_msg(staging_ctx, watermark: Watermark, *, key=None) -> None:
+def handle_watermark_msg(staging_ctx, watermark: Watermark) -> None:
     """Update remote watermark tracking from a WATERMARK message."""
-    peer_key = watermark.session_id if key is None else key
     with staging_ctx.watermark_cv:
-        prev = staging_ctx.remote_watermarks.get(peer_key, (0, 0))
+        prev = staging_ctx.remote_watermarks.get(watermark.session_id, (0, 0))
         if (watermark.round, watermark.tail) > prev:
-            staging_ctx.remote_watermarks[peer_key] = (
+            staging_ctx.remote_watermarks[watermark.session_id] = (
                 watermark.round,
                 watermark.tail,
             )

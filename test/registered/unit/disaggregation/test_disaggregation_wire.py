@@ -2828,7 +2828,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                 self.assertEqual(manager.transfer_infos[1][old].staging.offsets, [128])
                 self.assertIsNone(manager.transfer_infos[2][new].staging)
 
-    def test_staging_watermarks_stay_bound_to_each_registration(self):
+    def test_staging_watermarks_follow_the_decode_across_reregistration(self):
         for version in (LEGACY_WIRE, self.HV1_TV1):
             with self.subTest(version=version):
                 manager = self._manager(staging=True)
@@ -2874,59 +2874,47 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                         queue,
                     )
 
+                def staging_rsp(room, peer, rnd):
+                    receive(
+                        manager.encode_shared(
+                            StagingRsp(
+                                room=room,
+                                chunk_idx=0,
+                                offset=0,
+                                round=rnd,
+                                end=256,
+                                session_id=peer.name,
+                            ),
+                            version=version,
+                        )
+                    )
+
+                def watermark(rnd, name):
+                    receive(
+                        manager.encode_shared(
+                            Watermark(round=rnd, tail=512, session_id=name),
+                            version=version,
+                        )
+                    )
+
                 receive(manager.build_registration_frames(version=version))
                 receive(self._transfer(manager, version, 1))
                 (old,) = manager.transfer_infos[1]
-                receive(
-                    manager.encode_shared(
-                        StagingRsp(
-                            room=1,
-                            chunk_idx=0,
-                            offset=0,
-                            round=4,
-                            end=256,
-                            session_id=old.name,
-                        ),
-                        version=version,
-                    )
-                )
-                receive(
-                    manager.encode_shared(
-                        Watermark(round=4, tail=512, session_id=old.name),
-                        version=version,
-                    )
-                )
-                self.assertEqual(send_chunk(1, old), (0, False))
+                watermark(4, old.name)
+                staging_rsp(1, old, 6)
+                self.assertEqual(send_chunk(1, old), (-1, True))
 
-                # Re-registering with a fresh ring resets round tracking to 0
-                # for new rooms without disturbing rooms bound to `old`.
+                # The same decode registers again; its ring and watermark stay.
                 receive(manager.build_registration_frames(version=version))
                 receive(self._transfer(manager, version, 2))
                 (new,) = manager.transfer_infos[2]
-                receive(
-                    manager.encode_shared(
-                        StagingRsp(
-                            room=2,
-                            chunk_idx=0,
-                            offset=0,
-                            round=1,
-                            end=256,
-                            session_id=new.name,
-                        ),
-                        version=version,
-                    )
-                )
-                self.assertEqual(send_chunk(2, new), (-1, True))
-                self.assertEqual(send_chunk(1, old), (0, False))
-
-                # A new-ring watermark below `old`'s round 4 still unblocks `new`.
-                receive(
-                    manager.encode_shared(
-                        Watermark(round=0, tail=256, session_id=new.name),
-                        version=version,
-                    )
-                )
+                self.assertIsNot(new, old)
+                # A room on the new registration sees the watermark sent before it.
+                staging_rsp(2, new, 5)
                 self.assertEqual(send_chunk(2, new), (0, False))
+                # A room still on the old registration sees watermarks sent after.
+                watermark(5, old.name)
+                self.assertEqual(send_chunk(1, old), (0, False))
 
     def test_encode_register_rejects_mismatched_exported_bases(self):
         keys = BufferKeys.for_buffers([0, 0], [0], [[0]])

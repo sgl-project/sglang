@@ -617,11 +617,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         falling back to the slice path, which would leak the decode-side
         allocation. deferred=True means caller should re-enqueue and break.
         """
+        # Watermarks describe the decode's staging ring, which a re-registration
+        # of the same decode keeps: look them up by name, not by Peer.
         ready, chunk_idx, c_offset, _, _ = staging_strategy.check_ready(
             req,
             kv_chunk.index_slice.start,
             len(kv_chunk.prefill_kv_indices),
-            peer,
+            peer.name,
         )
         if not ready:
             from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
@@ -3756,9 +3758,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _on_prefill_inbound(self, body: PrefillInbound) -> None:
         if isinstance(body, Watermark):
             # Staging: decode reports consumption watermark back to prefill
-            peer = self._peers.get(body.session_id)
-            if peer is not None:
-                handle_watermark_msg(self._staging_ctx, body, key=peer)
+            handle_watermark_msg(self._staging_ctx, body)
         elif isinstance(body, StagingRsp):
             # Staging: decode replies with allocated staging offset
             handle_staging_rsp(body, self._staging_infos(body.room))
