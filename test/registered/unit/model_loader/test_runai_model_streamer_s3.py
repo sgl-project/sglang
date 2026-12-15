@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -10,11 +11,8 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import boto3
 import torch
-from moto.server import create_backend_app
 from safetensors.torch import save
-from werkzeug.serving import make_server
 
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
@@ -27,6 +25,10 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 @contextmanager
 def _s3_bucket():
+    import boto3
+    from moto.server import create_backend_app
+    from werkzeug.serving import make_server
+
     requests = []
     backend = create_backend_app("s3")
 
@@ -74,6 +76,7 @@ def _s3_bucket():
         server.server_close()
 
 
+@unittest.skipUnless(sys.platform == "linux", "RunAI Model Streamer requires Linux")
 class TestRunaiModelStreamerS3(CustomTestCase):
     def test_selected_shards_are_read_with_original_tensor_values(self):
         with _s3_bucket() as (client, bucket, requests):
