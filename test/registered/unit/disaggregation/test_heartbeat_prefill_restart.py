@@ -32,34 +32,37 @@ def _make_bootstrap_server() -> CommonKVBootstrapServer:
         return CommonKVBootstrapServer("127.0.0.1", 0)
 
 
-def _make_decode_manager() -> CommonKVManager:
-    mgr = CommonKVManager.__new__(CommonKVManager)
-    mgr.connection_lock = threading.Lock()
-    mgr.connection_pool = {}
-    mgr.prefill_info_table = {}
-    mgr.prefill_instance_ids = {}
-    mgr.heartbeat_failures = {}
-    mgr.addr_to_rooms_tracker = defaultdict(set)
-    mgr.request_status = {}
-    mgr.failure_records = {}
-    mgr.failure_lock = threading.Lock()
-    mgr._status_lock = threading.Lock()
-    mgr.session_pool_lock = threading.Lock()
-    mgr.heartbeat_interval = 0
-    mgr.max_failures = 2
-    mgr.kv_args = SimpleNamespace(page_size=64, engine_rank=0)
-    mgr.kv_cache_dtype_str = "bf16"
-    mgr.kv_layout = None
-    mgr.dsv41_spec_layout = None
-    mgr.spec_kv_layout = None
-    mgr.attn_tp_size = mgr.attn_cp_size = mgr.pp_size = 1
-    mgr.dcp_size = 1
-    mgr.attn_cp_rank = mgr.pp_rank = 0
-    mgr.is_mla_backend = mgr.is_hybrid_mla_backend = False
-    return mgr
+class _DecodeManagerStub(CommonKVManager):
+    def __init__(self):
+        self.connection_lock = threading.Lock()
+        self.connection_pool = {}
+        self.prefill_info_table = {}
+        self.prefill_instance_ids = {}
+        self.heartbeat_failures = {}
+        self.addr_to_rooms_tracker = defaultdict(set)
+        self.request_status = {}
+        self.failure_records = {}
+        self.failure_lock = threading.Lock()
+        self._status_lock = threading.Lock()
+        self.session_pool_lock = threading.Lock()
+        self.heartbeat_interval = 0
+        self.max_failures = 2
+        self.kv_args = SimpleNamespace(page_size=64, engine_rank=0)
+        self.kv_cache_dtype_str = "bf16"
+        self.kv_layout = None
+        self.dsv41_spec_layout = None
+        self.spec_kv_layout = None
+        self.attn_tp_size = self.attn_cp_size = self.pp_size = 1
+        self.dcp_size = 1
+        self.attn_cp_rank = self.pp_rank = 0
+        self.is_mla_backend = self.is_hybrid_mla_backend = False
 
 
-def _run_heartbeat_rounds(mgr: CommonKVManager, responses: list):
+def _make_decode_manager() -> _DecodeManagerStub:
+    return _DecodeManagerStub()
+
+
+def _run_heartbeat_rounds(mgr: _DecodeManagerStub, responses: list):
     """Drive the real heartbeat_checker thread for ``len(responses)`` rounds."""
     remaining = list(responses)
     sessions = {}
