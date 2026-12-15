@@ -100,9 +100,13 @@ Rules:
 Engine worker processes can outlive the server and hold GBs of HBM (observed: 5-8 GB
 residue after killing the server), which poisons the next cell with phantom OOM.
 
-- After each cell, poll used-HBM; if above baseline + margin after a grace period, sweep
-  killer: `pkill -9 -f` over engine worker process titles (e.g. `sglang::` prefixed
-  scheduler/detokenizer workers and the launch command), then re-verify.
+- After each cell, poll used-HBM; if above baseline + margin after a grace period
+  (`run.hbm_kill_grace_s`, default 30 s — the driver is still reclaiming right after the
+  kill), sweep stragglers. The sweep is **session-scoped** (`pkill -9 -s <server pid>`,
+  the server runs in its own session): if that finds nothing it stops rather than running
+  a host-wide `pkill -f`, which could kill an unrelated SGLang server on a shared host.
+  Host-wide name-pattern cleanup happens only with explicit opt-in
+  (`run.hbm_hostwide_kill: true`). Then re-verify against the idle baseline.
 - Never run `pkill -f "<pattern>"` from a shell whose own command line contains the pattern
   (it kills itself; observed exit 255 twice). Put patterns in a script file; use a character
   class (`sglang[.]launch_server`) when the pattern must appear in the caller.
