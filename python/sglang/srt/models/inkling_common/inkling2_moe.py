@@ -436,9 +436,14 @@ class Inkling2Experts(nn.Module):
         max_tokens = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
 
         nvfp4 = self.w13_weight.dtype == torch.uint8
+        _wl = "gate_up_interleaved"
+        try:
+            deep_gemm.mega._validate_weight_layout(_wl, None, None)
+        except ValueError:
+            _wl = "inkling2"
         kwargs = {
             "recipe": (1, 1, 16 if nvfp4 else 32),
-            "weight_layout": "gate_up_interleaved",
+            "weight_layout": _wl,
         }
         if nvfp4:
             w13, w13_sf, w2, w2_sf = self._mega_nvfp4_weights()
