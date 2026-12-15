@@ -22,6 +22,9 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
     RustMmAudioSpec,
+    RustMmDeepseekV41Spec,
+    RustMmModelDirSpec,
+    RustMmNemotronSpec,
     RustMmProcessor,
     RustMmSpec,
 )
@@ -75,11 +78,10 @@ class TestWrapEncoded(CustomTestCase):
                             "hash": item_hash,
                             "identity": [item_hash] * 32,
                             "offsets": [list(offset)],
-                            "model_specific_data": {"image_grid_thw": list(grid)},
+                            "model_specific_data": {},
+                            "auxiliary_tensor_names": ["image_grid_thw"],
                         }
-                        for grid, item_hash, offset in zip(
-                            self.GRIDS, self.HASHES, self.OFFSETS
-                        )
+                        for item_hash, offset in zip(self.HASHES, self.OFFSETS)
                     ],
                     "token_ids": None,
                     "mrope_delta": -3,
@@ -88,12 +90,20 @@ class TestWrapEncoded(CustomTestCase):
             dtype=np.uint8,
         )
 
+    def grids(self):
+        """Each item's grid as the worker sends it: a [1, 3] int64 aux tensor."""
+        return {
+            f"mm.aux.{index}.0": np.array([grid], dtype=np.int64)
+            for index, grid in enumerate(self.GRIDS)
+        }
+
     def build(self):
         features = np.arange(30, dtype=np.float32)
         buffers = {  # the `mm.*` buffers of one `IngressRequest`
             "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
             "mm.meta": self.meta(),
             **self.transport(features),
+            **self.grids(),
         }
         output = RustMmProcessor.wrap_encoded(self.spec, buffers)
         return output, features
@@ -125,12 +135,15 @@ class TestWrapEncoded(CustomTestCase):
             "hash": 303,
             "identity": [7] * 32,
             "offsets": [[2, 3], [5, 6]],
-            "model_specific_data": {"video_grid_thw": [2, 1, 2]},
+            "model_specific_data": {},
+            "auxiliary_tensor_names": ["video_grid_thw"],
         }
         buffers = {
             "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
             "mm.meta": np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8),
             **self.transport(np.arange(30, dtype=np.float32)),
+            **self.grids(),
+            "mm.aux.0.0": np.array([[2, 1, 2]], dtype=np.int64),
         }
         video = RustMmProcessor.wrap_encoded(self.spec, buffers).mm_items[0]
         self.assertEqual(video.modality, Modality.VIDEO)
@@ -192,6 +205,302 @@ class TestWrapEncodedAudio(CustomTestCase):
         )
         self.assertEqual(output.mrope_positions.tolist(), [list(range(6))] * 3)
         self.assertEqual(output.mrope_position_delta.item(), 0)
+
+
+class TestWrapEncodedNemotron(CustomTestCase):
+    """A family with bfloat16 features, 1-D positions and no grid: the drain
+    views the uint16 bits as bfloat16 and adds the model kwargs
+    ``nano_nemotron_vl.py`` sets, from the worker's per-item counts."""
+
+    SPEC = RustMmModelDirSpec(
+        family="nemotron_vl",
+        feature_shm=False,
+        model_path="m",
+        revision=None,
+        resample="pil",
+        image_token_id=18,
+        video_token_id=18,
+        vision_start_token_id=19,
+        vision_end_token_id=20,
+        nemotron=RustMmNemotronSpec(
+            max_model_len=16384,
+            video_target_num_patches=0,
+            video_maintain_aspect_ratio=True,
+            video_pruning_rate=0.7,
+            desired_fps=2,
+            max_frames=128,
+            token_side_pixels=32,
+        ),
+    )
+
+    @staticmethod
+    def meta(items):
+        return np.frombuffer(
+            msgspec.msgpack.encode(
+                {"items": items, "token_ids": None, "mrope_delta": None}
+            ),
+            dtype=np.uint8,
+        )
+
+    @staticmethod
+    def item(modality, offsets, counts):
+        return {
+            "modality": modality,
+            "hash": 5,
+            "identity": [5] * 32,
+            "offsets": offsets,
+            "model_specific_data": counts,
+        }
+
+    def test_images_are_dynamic_bfloat16_views(self):
+        import torch
+
+        bits = np.array([0x3F80, 0xBF80, 0x4000, 0x0000] * 3, dtype=np.uint16)
+        buffers = {
+            "input_ids": np.array([19, 18, 18, 20], dtype=np.int64),
+            "mm.feature.0": bits.reshape(1, 3, 2, 2),
+            "mm.meta": self.meta([self.item("image", [[1, 2]], {})]),
+        }
+        output = RustMmProcessor.wrap_encoded(self.SPEC, buffers)
+        (image,) = output.mm_items
+        self.assertEqual(image.feature.dtype, torch.bfloat16)
+        self.assertEqual(tuple(image.feature.shape), (1, 3, 2, 2))
+        self.assertEqual(image.feature.flatten()[:4].tolist(), [1.0, -1.0, 2.0, 0.0])
+        bits[0] = 0x4040
+        self.assertEqual(image.feature.flatten()[0].item(), 3.0, "a view, not a copy")
+        self.assertEqual(
+            image.model_specific_data, {"num_tokens": 2, "is_dynamic": True}
+        )
+        self.assertEqual(image.offsets, [(1, 2)])
+        self.assertIsNone(output.mrope_positions)
+        self.assertIsNone(output.mrope_position_delta)
+        self.assertEqual(
+            (output.im_token_id, output.im_start_id, output.im_end_id), (18, 19, 20)
+        )
+        self.assertEqual(output.video_token_id, 18)
+
+    @classmethod
+    def video(cls, offsets):
+        return {
+            **cls.item("video", offsets, {}),
+            "auxiliary_tensor_names": ["frame_groups", "frames_per_video"],
+        }
+
+    def test_video_carries_frames_and_evs_kwargs(self):
+        """One item holds the request's videos: ``thw_grids`` has each video's
+        frame-group count and the unpruned grid of one 64x96 frame tile (2 x 3
+        tokens); ``pre_chunked_input_ids`` the ids."""
+        input_ids = np.array([7, 19, 18, 18, 20, 19, 18, 20], dtype=np.int64)
+        buffers = {
+            "input_ids": input_ids,
+            "mm.feature.0": np.zeros((3, 3, 64, 96), dtype=np.uint16),
+            "mm.aux.0.0": np.array([1, 1], dtype=np.int64),
+            "mm.aux.0.1": np.array([2, 1], dtype=np.int64),
+            "mm.meta": self.meta([self.video([[2, 3], [6, 6]])]),
+        }
+        (video,) = RustMmProcessor.wrap_encoded(self.SPEC, buffers).mm_items
+        self.assertEqual(video.modality, Modality.VIDEO)
+        self.assertEqual(video.offsets, [(2, 3), (6, 6)])
+        self.assertEqual(
+            video.model_specific_data,
+            {
+                "frames_per_video": [2, 1],
+                "thw_grids": [(1, 2, 3), (1, 2, 3)],
+                "pre_chunked_input_ids": [7, 19, 18, 18, 20, 19, 18, 20],
+            },
+        )
+
+    def test_shm_stub_takes_the_buffer_dtype(self):
+        """A bfloat16 feature parked in shm materializes as bfloat16, not float32."""
+        from multiprocessing import shared_memory
+
+        import torch
+
+        bits = np.array([0x3F80, 0xBF80, 0x4000, 0x0000] * 3, dtype=np.uint16)
+        segment = shared_memory.SharedMemory(create=True, size=bits.nbytes)
+        segment.buf[:] = bits.tobytes()
+        segment.close()
+        buffer = FakeShmBuffer(segment.name, (1, 3, 2, 2))
+        buffer.dtype = "uint16"
+        buffers = {
+            "input_ids": np.array([19, 18, 20], dtype=np.int64),
+            "mm.feature.0": buffer,
+            "mm.meta": self.meta([self.item("image", [[1, 1]], {})]),
+        }
+        (image,) = RustMmProcessor.wrap_encoded(self.SPEC, buffers).mm_items
+        tensor = image.feature.materialize()
+        self.assertEqual(
+            (tensor.dtype, tuple(tensor.shape)), (torch.bfloat16, (1, 3, 2, 2))
+        )
+        self.assertEqual(tensor.flatten()[:4].tolist(), [1.0, -1.0, 2.0, 0.0])
+
+    def test_video_without_evs_carries_only_frames(self):
+        """With EVS off (pruning rate 0), Python sets no EVS key."""
+        spec = msgspec.structs.replace(
+            self.SPEC,
+            nemotron=msgspec.structs.replace(
+                self.SPEC.nemotron, video_pruning_rate=0.0
+            ),
+        )
+        buffers = {
+            "input_ids": np.array([19, 18, 20], dtype=np.int64),
+            "mm.feature.0": np.zeros((2, 3, 64, 64), dtype=np.uint16),
+            "mm.aux.0.0": np.array([1], dtype=np.int64),
+            "mm.aux.0.1": np.array([2], dtype=np.int64),
+            "mm.meta": self.meta([self.video([[1, 1]])]),
+        }
+        (video,) = RustMmProcessor.wrap_encoded(spec, buffers).mm_items
+        self.assertEqual(video.model_specific_data, {"frames_per_video": [2]})
+
+
+class TestWrapEncodedDeepseekV41(CustomTestCase):
+    """An item reaches the scheduler as ``DeepseekV41ImageProcessor``'s does: the
+    ViT grid as ``n_vit_h`` / ``n_vit_w``, which the model reads, and only the
+    image token."""
+
+    SPEC = RustMmDeepseekV41Spec(
+        feature_shm=False,
+        image_token_id=7,
+        vision_patch_size=1,
+        vision_downsample_ratio=1,
+        vision_min_pixels=0,
+        vision_max_n_token=1024,
+        vision_max_wh_ratio=None,
+    )
+
+    def test_items_carry_the_vit_grid(self):
+        counts = {"n_vit_h": 1, "n_vit_w": 2}
+        buffers = {
+            "input_ids": np.array([3, 7, 7, 7, 7, 9], dtype=np.int64),
+            "mm.feature.0": np.zeros((2, 3, 1, 1), dtype=np.uint16),
+            "mm.meta": TestWrapEncodedNemotron.meta(
+                [TestWrapEncodedNemotron.item("image", [[1, 4]], counts)]
+            ),
+        }
+        output = RustMmProcessor.wrap_encoded(self.SPEC, buffers)
+        (image,) = output.mm_items
+        self.assertEqual(image.model_specific_data, {"n_vit_h": 1, "n_vit_w": 2})
+        self.assertEqual(
+            (
+                output.im_token_id,
+                output.im_start_id,
+                output.im_end_id,
+                output.video_token_id,
+            ),
+            (7, None, None, None),
+        )
+
+
+class TestWrapEncodedModelDirFamilies(CustomTestCase):
+    def test_items_reach_the_scheduler_as_the_python_processor_builds_them(self):
+        """These families share one drain path: each item keeps its dtype, shape,
+        spans and auxiliary tensors, with the spec's token ids and no mrope."""
+        import torch
+
+        def dir_spec(family, **token_ids):
+            return RustMmModelDirSpec(
+                family=family,
+                feature_shm=False,
+                model_path="m",
+                revision=None,
+                resample="pil",
+                **token_ids,
+            )
+
+        item = TestWrapEncodedNemotron.item
+        positions = np.array([[[0, 0], [1, 0], [-1, -1]]], dtype=np.int64)
+        tile = np.zeros((1, 3, 336, 336), dtype=np.uint16)
+        cases = (
+            # MuseSpark1xOmniMultimodalProcessor: a float32 [3, H, W] image.
+            (
+                dir_spec(
+                    "muse_spark",
+                    image_token_id=200092,
+                    video_token_id=200091,
+                    vision_start_token_id=200080,
+                    vision_end_token_id=200081,
+                    audio_token_id=200038,
+                    audio_start_id=201463,
+                    audio_end_id=201464,
+                ),
+                [item("image", [[2, 3]], {})],
+                {"mm.feature.0": np.arange(12, dtype=np.float32).reshape(3, 2, 2)},
+                [(torch.float32, (3, 2, 2), [(2, 3)], {})],
+                (200092, 200080, 200081, 200091, 200038, 201463, 201464),
+            ),
+            # Gemma4SGLangProcessor: gemma4_mm reads the int64 [1, N, 2] positions.
+            (
+                dir_spec("gemma4", image_token_id=258880, video_token_id=258884),
+                [
+                    {
+                        **item("image", [[5, 6]], {}),
+                        "auxiliary_tensor_names": ["image_position_ids"],
+                    }
+                ],
+                {
+                    "mm.feature.0": np.zeros((1, 3, 768), dtype=np.float32),
+                    "mm.aux.0.0": positions,
+                },
+                [
+                    (
+                        torch.float32,
+                        (1, 3, 768),
+                        [(5, 6)],
+                        {"image_position_ids": (torch.int64, positions.tolist())},
+                    )
+                ],
+                (258880, None, None, 258884, None, None, None),
+            ),
+            # Mllama4ImageProcessor: one bfloat16 item per tile run.
+            (
+                dir_spec(
+                    "llama4",
+                    image_token_id=200092,
+                    vision_start_token_id=200080,
+                    vision_end_token_id=200081,
+                ),
+                [item("image", [[1, 144]], {}), item("image", [[146, 289]], {})],
+                {"mm.feature.0": tile, "mm.feature.1": tile},
+                [
+                    (torch.bfloat16, (1, 3, 336, 336), [(1, 144)], {}),
+                    (torch.bfloat16, (1, 3, 336, 336), [(146, 289)], {}),
+                ],
+                (200092, 200080, 200081, None, None, None, None),
+            ),
+        )
+        for spec, items, buffers, expected_items, expected_ids in cases:
+            with self.subTest(family=spec.family):
+                buffers["mm.meta"] = TestWrapEncodedNemotron.meta(items)
+                output = RustMmProcessor.wrap_encoded(spec, buffers)
+                self.assertEqual(
+                    [
+                        (
+                            wrapped.feature.dtype,
+                            tuple(wrapped.feature.shape),
+                            wrapped.offsets,
+                            {
+                                name: (tensor.dtype, tensor.tolist())
+                                for name, tensor in wrapped.model_specific_data.items()
+                            },
+                        )
+                        for wrapped in output.mm_items
+                    ],
+                    expected_items,
+                )
+                self.assertIsNone(output.mrope_positions)
+                self.assertIsNone(output.mrope_position_delta)
+                self.assertEqual(
+                    (
+                        output.im_token_id,
+                        output.im_start_id,
+                        output.im_end_id,
+                        output.video_token_id,
+                        output.audio_token_id,
+                        output.audio_start_id,
+                        output.audio_end_id,
+                    ),
+                    expected_ids,
+                )
 
 
 class FakeShmBuffer:
@@ -316,13 +625,13 @@ class TestWrapEncodedShm(TestWrapEncoded):
         """Item 1 fails after item 0's stub exists: the stub is closed, and the
         wrapper neither releases nor discards; that is the drain loop's call."""
         features = np.arange(30, dtype=np.float32)
-        meta = msgspec.msgpack.decode(self.meta().tobytes())
-        del meta["items"][1]["model_specific_data"]["image_grid_thw"]
         buffers = {
             "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
-            "mm.meta": np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8),
+            "mm.meta": self.meta(),
             **self.transport(features),
+            **self.grids(),
         }
+        del buffers["mm.aux.1.0"]
         with self.assertRaises(KeyError):
             RustMmProcessor.wrap_encoded(self.spec, buffers)
         self.assertFalse(any(b.released or b.discarded for b in self._buffers))
@@ -380,13 +689,14 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
             )
         )
 
-    def _request_buffers(self, meta=None):
+    def _request_buffers(self):
         features = np.arange(30, dtype=np.float32)
         return {
             "input_ids": np.arange(INPUT_LEN, dtype=np.int64),
             "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
-            "mm.meta": self.meta() if meta is None else meta,
+            "mm.meta": self.meta(),
             **self.transport(features),
+            **self.grids(),
         }
 
     def assert_received_one(self, server):
@@ -400,15 +710,9 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         self.assertFalse(any(b.released for b in self._buffers))
 
     def test_wrap_failure_rejects_request_and_discards_segments(self):
-        meta = msgspec.msgpack.decode(self.meta().tobytes())
-        del meta["items"][1]["model_specific_data"]["image_grid_thw"]
-        header = self._header("r1")
-        server, errors = self._server(
-            header,
-            self._request_buffers(
-                np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8)
-            ),
-        )
+        buffers = self._request_buffers()
+        del buffers["mm.aux.1.0"]
+        server, errors = self._server(self._header("r1"), buffers)
         self.assertEqual(server.drain(8), [], "rejected, not handed to the scheduler")
         self.assertEqual([rid for rid, _ in errors], ["r1"])
         self.assert_received_one(server)

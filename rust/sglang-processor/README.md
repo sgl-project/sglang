@@ -74,7 +74,7 @@ ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(Ren
 ChatFormatter::render_request_with_media(serde_json::Value, &default_kwargs) -> Result<MediaPrompt, TemplateError>  // MiniMax-M3
 ChatFormatter::media_placeholders() -> MediaPlaceholders  // MiniMax-M3
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
-ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
+ChatFormatter::encode_request(&serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>
 ChatFormatter::stop_strs() -> Option<OneOrMany<String>>
 requested_effort(&body) -> Option<&Value>

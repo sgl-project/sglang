@@ -62,6 +62,18 @@ pub(crate) fn render_chat_prompt(
     template::render_chat(formatter, body, request, defaults).map_err(|error| error.to_string())
 }
 
+/// The VLM warmup's chat, rendered as on a multimodal server; its one image needs no reorder.
+pub(crate) fn render_warmup_chat(
+    formatter: &ChatFormatter,
+    request: &CreateChatCompletionRequest,
+    server_args: &ServerArgs,
+) -> Result<RenderedChat, String> {
+    let body = serde_json::to_value(request).map_err(|error| error.to_string())?;
+    template::render_multimodal_chat(formatter, body, request, server_args)
+        .map(|(chat, _)| chat)
+        .map_err(|error| error.to_string())
+}
+
 /// Resolve the formatter for OpenAI chat completions. The tokenizer pool
 /// encodes most prompts. DeepSeek recipe formatters encode their own prompts
 /// using the checkpoint tokenizer.
@@ -275,7 +287,7 @@ pub(crate) fn contains_media(value: &serde_json::Value) -> bool {
     contains_any_key(value, &MEDIA_KEYS)
 }
 
-/// Media the multimodal pipeline does not take yet: audio and files.
+/// Chat media the server refuses: audio and files.
 fn contains_audio_or_file(value: &serde_json::Value) -> bool {
     contains_any_key(value, &MEDIA_KEYS[2..])
 }

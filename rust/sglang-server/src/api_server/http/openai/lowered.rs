@@ -129,7 +129,7 @@ impl OpenAiChat {
         request: &Value,
         defaults: &super::ChatTemplateKwargs,
     ) -> Option<Vec<u32>> {
-        if let Some(ids) = formatter.encode_request(request.clone(), defaults) {
+        if let Some(ids) = formatter.encode_request(request, defaults) {
             return ids.ok();
         }
         // Only the template needs the typed request, so a body the SGLang path
@@ -146,6 +146,7 @@ impl OpenAiChat {
             prompt,
             continuation,
             ids: None,
+            image_placeholder: None,
         };
         let ids = rendered.encode(&*self.tokenizer).ok()?;
         Some(ids.into_iter().map(|id| id as u32).collect())

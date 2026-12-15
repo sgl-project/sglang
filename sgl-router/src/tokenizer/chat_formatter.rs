@@ -401,7 +401,7 @@ impl ChatFormatter {
         let formatter = self.processor.as_ref().context("no processor")?;
         for (index, probe) in deepseek_parity_probes().iter().enumerate() {
             let expected = formatter
-                .encode_request(probe.clone(), &self.worker_defaults)
+                .encode_request(probe, &self.worker_defaults)
                 .context("processor does not encode")?
                 .with_context(|| format!("probe {index}: processor encode"))?;
             let actual = self
@@ -622,7 +622,7 @@ impl ChatFormatter {
                     Some(Ok(encoded)) => Some(Ok((encoded.ids, encoded.images))),
                     Some(Err(err)) => Some(Err(err)),
                     None => formatter
-                        .encode_request(request.clone(), &self.worker_defaults)
+                        .encode_request(request, &self.worker_defaults)
                         .map(|ids| ids.map(|ids| (ids, Vec::new()))),
                 };
             if let Some(encoded) = encoded {
