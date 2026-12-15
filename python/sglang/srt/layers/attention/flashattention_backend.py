@@ -47,7 +47,12 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    FA4_SM90_FP8_KV_HEAD_DIMS,
+    current_device_index,
+    fa4_casts_fp8_kv,
+    mxfp8_kv_via_bf16,
+)
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -160,6 +165,9 @@ class FlashAttentionMetadata:
     fa_skip_max_seqlen_q: int = None
     # Packed absolute image ranges for Gemma4 prefill; None for text/decode.
     image_token_ranges: torch.Tensor = None
+    # Gemma 4 image masks apply only to sliding-window layers; DiffusionGemma
+    # opts out (False) so full-attention layers also attend bidirectionally.
+    image_mask_sliding_layers_only: bool = False
     # Window size (typically used by Gemma)
     window_size: tuple = (-1, -1)
     # Page table, the index of KV Cache Tables/Blocks
@@ -355,7 +363,7 @@ class FlashAttentionBackend(AttentionBackend):
         )
         self._anchor_window_cache = {}
         self._anchor_first_layer = {}
-        device_capability = get_device_capability()
+        device_capability = get_device_capability(current_device_index())
         self.device_capability = device_capability
         if self.fa3_upgrades_to_fa4 and device_capability[0] < 9:
             raise ValueError(
@@ -364,17 +372,17 @@ class FlashAttentionBackend(AttentionBackend):
                 "Use --attention-backend triton on SM8x."
             )
         # FA4 on SM90 reads an fp8 e4m3 cache with unquantized Q, casting K/V in-kernel.
-        # MHA only: absorbed MLA passes qv, which that kernel path does not take.
-        self.fa4_casts_fp8_kv = (
-            device_capability[0] == 9
-            and self.kv_cache_dtype == torch.float8_e4m3fn
-            and not self.kv_cache_is_mxfp8
-            and not self.use_mla
+        # Shared with the DFLASH draft KV dtype resolution, which must agree with it.
+        self.fa4_casts_fp8_kv = fa4_casts_fp8_kv(
+            kv_cache_dtype=self.kv_cache_dtype,
+            kv_cache_dtype_str=self.kv_cache_dtype_str,
+            use_mla=self.use_mla,
+            device_capability=device_capability,
         )
         if (
             self.fa_impl_ver == 4
             and self.fa4_casts_fp8_kv
-            and model_head_dim not in (256, 512)
+            and model_head_dim not in FA4_SM90_FP8_KV_HEAD_DIMS
         ):
             raise ValueError(
                 "FA4 on SM90 reads an fp8_e4m3 KV cache only at head_dim 256 or "
@@ -1992,9 +2000,13 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias_decode_epilogue=None,
         rel_bias_presheared: bool = False,
     ):
-        ver = self._ver_for(
-            layer, needs_fa4=self.forward_metadata.image_token_ranges is not None
+        use_image_mask = self.forward_metadata.image_token_ranges is not None and (
+            not self.forward_metadata.image_mask_sliding_layers_only
+            or (
+                layer.sliding_window_size is not None and layer.sliding_window_size >= 0
+            )
         )
+        ver = self._ver_for(layer, needs_fa4=use_image_mask)
         if score_mod is not None and ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
         if return_lse and self.use_mla:
@@ -2108,7 +2120,7 @@ class FlashAttentionBackend(AttentionBackend):
         if score_mod is not None:
             kwargs["score_mod"] = score_mod
             kwargs["aux_tensors"] = aux_tensors
-        if metadata.image_token_ranges is not None:
+        if use_image_mask:
             if (
                 ver != 4
                 or cp_active
@@ -2977,11 +2989,11 @@ class FlashAttentionBackend(AttentionBackend):
                 )
 
                 # Default: single-token self-attention
-                # Use precomputed scheduler_metadata when available and applicable.
-                # scheduler_metadata is only valid for non-SWA, non-cascade decode.
+                # The precomputed FA3 metadata assumes causal, full-context attention.
                 sched_meta = None
                 if (
                     metadata.scheduler_metadata is not None
+                    and causal
                     and not is_swa_layer
                     and not use_cascade_attn
                     and not pa_swa_active
