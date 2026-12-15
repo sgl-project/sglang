@@ -372,6 +372,7 @@ POSITIONAL_FIELD_ORDER = (
     "mm_process_config",
     "mm_processor_worker_num",
     "mm_io_worker_num",
+    "mm_decode_slots",
     "allowed_media_domains",
     "media_url_max_file_size_mb",
     "mm_preprocess_cache_size_mb",
