@@ -1380,6 +1380,12 @@ class Envs:
     # Under DCP with --dcp-replicate-q-proj, run its RoPE, fp8 Q row and owned
     # KV write as one AITER kernel instead of the pool path's separate launches.
     SGLANG_AITER_MLA_GFX1250_DCP_FUSED_ROPE = EnvBool(False)
+    # Skip the token-level KV index build (and its DCP localization) before a
+    # decode step: the gfx1250 asm MLA decode reads its own page table only.
+    SGLANG_AITER_MLA_GFX1250_ASM_SKIP_TOKEN_KV_INDICES = EnvBool(False)
+    # Under DCP, drop an empty shard from the cross-rank merge with one kernel
+    # that touches empty rows only, instead of two masked_fill over all rows.
+    SGLANG_AITER_MLA_GFX1250_DCP_FUSED_EMPTY_MASK = EnvBool(False)
     # Run gfx942 block-FP8 linears with the AITER CK blockscale GEMM instead of Triton.
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
 
