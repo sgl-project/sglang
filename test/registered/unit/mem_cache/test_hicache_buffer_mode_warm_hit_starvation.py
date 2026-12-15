@@ -537,9 +537,11 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
         pipeline.pending_hit_allocs.append(parked_op)
 
         self.assertEqual(pipeline._parked_hit_units(parked_op), 800)
+        # 600 Full / 400 SWA dominates 100 Full / 400 SWA, so only the parked
+        # vector is checked per write (one arena lock / extent scan, not two).
         self.assertEqual(
             [dict(r) for r in pipeline._shared_live_load_reserves()],
-            [{"full": 100, "swa": 400}, {"full": 600, "swa": 400}],
+            [{"full": 600, "swa": 400}],
         )
 
         # 400 bytes (200 anchor units) surplus above parked hit (1600B):
@@ -571,8 +573,570 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
 
         self.assertEqual(staged, [["w_1"], ["w_2"]])
         self.assertEqual([i.keys for i in pipeline.pending_write_queue], [["w_3"]])
-        self.assertIn({"full": 100, "swa": 400}, domain.reserves_checked)
-        self.assertIn({"full": 600, "swa": 400}, domain.reserves_checked)
+        self.assertEqual(
+            domain.reserves_checked,
+            [{"full": 600, "swa": 400}, {"full": 600, "swa": 400}],
+        )
+
+        # Incomparable vectors (600 Full / 200 SWA vs 100 Full / 400 SWA) keep both.
+        incomparable_op = PrefetchOperation(
+            CacheRequestHandle("parked_incomparable", 0), [1] * 600
+        )
+        incomparable_op.storage_hit_count = 600
+        incomparable_op.pool_transfers = [
+            PoolTransfer(
+                name=PoolName.SWA,
+                keys=[f"swa_{k}" for k in range(2)],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            )
+        ]
+        pipeline.pending_hit_allocs.clear()
+        pipeline.pending_hit_allocs.append(incomparable_op)
+        self.assertEqual(
+            [dict(r) for r in pipeline._shared_live_load_reserves()],
+            [{"full": 100, "swa": 400}, {"full": 600, "swa": 200}],
+        )
+
+        # Base-dominated parked hit (100 Full / 200 SWA vs 100 Full / 400 SWA) keeps base only.
+        small_op = PrefetchOperation(CacheRequestHandle("parked_small", 0), [1] * 100)
+        small_op.storage_hit_count = 100
+        small_op.pool_transfers = [
+            PoolTransfer(
+                name=PoolName.SWA,
+                keys=[f"swa_{k}" for k in range(2)],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            )
+        ]
+        pipeline.pending_hit_allocs.clear()
+        pipeline.pending_hit_allocs.append(small_op)
+        self.assertEqual(
+            [dict(r) for r in pipeline._shared_live_load_reserves()],
+            [{"full": 100, "swa": 400}],
+        )
+
+    def test_large_active_and_parked_hits_do_not_starve_small_backups(self):
+        """With 6,144-token hits queued on a 10,240-token pool, active + parked
+        cannot coexist anyway; backups use the leftover headroom (preserving the
+        10% load margin and the next hit's 6,144-token reservation), and the
+        parked hit allocates immediately once the active hit releases."""
+        cache, cc, pipeline, host_pool = _make_buffer_cache(
+            page_size=1024, pool_size=10240
+        )
+        active_hit_slots = host_pool.alloc(6144)
+        self.assertIsNotNone(active_hit_slots)
+        cc.prefetch_tokens_occupied = 6144
+
+        parked_hit = _make_hit_op(
+            cache, pipeline, "warm_6144_next", 6144, page_size=1024
+        )
+        pipeline.pending_hit_allocs.append(parked_hit)
+
+        for nid in range(1, 5):
+            pipeline.pending_write_queue.append(
+                _UnifiedBackupIntent(
+                    snapshot=_make_snapshot(nid, [f"w_{nid}"], page_size=1024),
+                    pool=PoolName.KV,
+                    keys=[f"w_{nid}"],
+                )
+            )
+
+        staged = []
+        _stub_flush_helpers(pipeline, staged, page_size=1024)
+
+        def stage_real(intent, dv, xfers, kbp):
+            hi = host_pool.alloc(len(dv))
+            if hi is None:
+                return False
+            staged.append(list(intent.keys))
+            pipeline.write_staged_tokens_ += len(dv)
+            return True
+
+        pipeline._stage_backup_intent = stage_real
+        pipeline.flush_pending_writes()
+
+        # Leftover cap = min(10240 - 6144 - 1024, 10240 - 6144) = 3072 -> three
+        # 1,024-token backups launch while the fourth yields to keep the 10% margin.
+        self.assertEqual(staged, [["w_1"], ["w_2"], ["w_3"]])
+        self.assertEqual(pipeline.write_staged_tokens_, 3072)
+        self.assertEqual([i.keys for i in pipeline.pending_write_queue], [["w_4"]])
+
+        # As soon as the active 6,144-token hit releases, the parked 6,144-token
+        # hit fits immediately alongside the 3,072 staged backup tokens.
+        host_pool.free(active_hit_slots)
+        cc.prefetch_tokens_occupied = 0
+        self.assertGreaterEqual(host_pool.available_size(), 6144)
+        cache._drain_storage_control_queues_impl(
+            n_storage_hit=0,
+            n_ack_prefetch=0,
+            n_backup=0,
+            n_release=0,
+            extra_release_counts={},
+            log_metrics=False,
+        )
+        self.assertEqual(len(pipeline.pending_hit_allocs), 0)
+        self.assertEqual(cc.prefetch_buffer.get().request_id, "warm_6144_next")
+
+    def test_shared_arena_failed_alloc_passes_requests_to_flush_without_rewalk(self):
+        """A shared-arena allocation failure passes its already-built request
+        list to flush_pending_writes so the flush does not walk transfers a
+        third time, and invalidates the cache on trim or launch."""
+
+        class _FakeSharedDomain:
+            def __init__(self, cap_bytes: int, byte_costs: dict[str, int]):
+                self.cap_bytes = cap_bytes
+                self.byte_costs = byte_costs
+                self.used_bytes = 0
+
+            def can_fit_many_then(self, requests, reserve, *, empty=False):
+                req_b = sum(t * self.byte_costs[k] for k, t in requests)
+                res_b = sum(t * self.byte_costs[k] for k, t in reserve)
+                used = 0 if empty else self.used_bytes
+                return used + req_b + res_b <= self.cap_bytes
+
+        class _FakeSharedHostPool(HostKVCache):
+            def __init__(self, domain, label: str, size: int, size_per_token: int):
+                self.shared_allocation_domain = domain
+                self.pool_label = label
+                self.size = size
+                self.page_size = 100
+                self.size_per_token = size_per_token
+
+            def backup_from_device_all_layer(self, *args):
+                pass
+
+            def init_kv_buffer(self):
+                raise NotImplementedError
+
+            def get_size_per_token(self):
+                return self.size_per_token
+
+            def load_to_device_per_layer(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def get_data_page(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def get_dummy_flat_data_page(self):
+                raise NotImplementedError
+
+            def set_from_flat_data_page(self, *args):
+                raise NotImplementedError
+
+        byte_costs = {"full": 2, "swa": 1}
+        domain = _FakeSharedDomain(cap_bytes=2000, byte_costs=byte_costs)
+        full_pool = _FakeSharedHostPool(domain, "full", size=1000, size_per_token=2)
+        swa_pool = _FakeSharedHostPool(domain, "swa", size=2000, size_per_token=1)
+        cache, cc, pipeline, _ = _make_buffer_cache(page_size=100, pool_size=1000)
+        cc.mem_pool_host = SimpleNamespace(
+            size=1000,
+            logical_size=1000,
+            anchor_entry=SimpleNamespace(name=PoolName.KV, host_pool=full_pool),
+            entry_map={
+                PoolName.KV: SimpleNamespace(name=PoolName.KV, host_pool=full_pool),
+                PoolName.SWA: SimpleNamespace(name=PoolName.SWA, host_pool=swa_pool),
+            },
+        )
+        pipeline._swa_component = SimpleNamespace(
+            pool_name=PoolName.SWA,
+            component_type=ComponentType.SWA,
+            full_window_pages=4,
+        )
+        cc._alloc_shared_host_requests_with_reclaim = Mock(return_value=None)
+        walk_calls = []
+        orig_shared_reqs = cc._shared_prefetch_requests
+
+        def tracked_shared_reqs(operation, need_size):
+            walk_calls.append(need_size)
+            return orig_shared_reqs(operation, need_size)
+
+        cc._shared_prefetch_requests = tracked_shared_reqs
+
+        op = _make_hit_op(
+            cache,
+            pipeline,
+            "shared_fail",
+            600,
+            page_size=100,
+            pool_transfers=[
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    keys=[f"swa_{k}" for k in range(4)],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+            ],
+        )
+        info = cache.ongoing_prefetch[op.handle]
+        self.assertFalse(pipeline.allocate_and_queue_prefetch(op, info, 600, 600))
+        pipeline.pending_hit_allocs.append(op)
+        # can_fit_prefetch_host_buffers + alloc_prefetch_host_buffers walked twice;
+        # flush_pending_writes must reuse the failed attempt's requests (0 extra walks).
+        self.assertEqual(len(walk_calls), 2)
+        self.assertIsNone(cc._last_failed_prefetch_requests)
+
+        pipeline.pending_write_queue.append(
+            _UnifiedBackupIntent(
+                snapshot=_make_snapshot(1, ["w_1"]),
+                pool=PoolName.KV,
+                keys=["w_1"],
+            )
+        )
+        staged = []
+        _stub_flush_helpers(pipeline, staged)
+        pipeline.flush_pending_writes()
+        self.assertEqual(len(walk_calls), 2)
+        self.assertEqual(staged, [(PoolName.KV, ["w_1"])])
+
+        # Trimming storage_hit_count invalidates the cached key and recomputes.
+        op.storage_hit_count = 400
+        self.assertEqual(
+            pipeline._parked_hit_requests(op), [(PoolName.KV, 400), (PoolName.SWA, 400)]
+        )
+        self.assertEqual(len(walk_calls), 3)
+
+        # Trimming sidecar_hit_pages invalidates the cached key as well.
+        op.sidecar_hash_values = ["h0", "h1"]
+        op.sidecar_hit_pages = 2
+        self.assertEqual(
+            pipeline._parked_hit_requests(op), [(PoolName.KV, 400), (PoolName.SWA, 200)]
+        )
+        self.assertEqual(len(walk_calls), 4)
+
+        # A second failing op while op is still head must not clobber head's cache.
+        op2 = _make_hit_op(cache, pipeline, "shared_fail_2", 300, page_size=100)
+        info2 = cache.ongoing_prefetch[op2.handle]
+        self.assertFalse(pipeline.allocate_and_queue_prefetch(op2, info2, 300, 300))
+        self.assertEqual(len(walk_calls), 6)
+        self.assertIs(pipeline._parked_hit_requests_cache[0], op)
+        pipeline.flush_pending_writes()
+        self.assertEqual(len(walk_calls), 6)
+
+        # Successful launch clears _parked_hit_requests_cache for the launched op.
+        cc._alloc_shared_host_requests_with_reclaim = Mock(
+            return_value=[
+                torch.arange(400, dtype=torch.int64),
+                torch.arange(200, dtype=torch.int64),
+            ]
+        )
+        self.assertTrue(pipeline.allocate_and_queue_prefetch(op, info, 400, 400))
+        self.assertIsNone(pipeline._parked_hit_requests_cache)
+
+    def test_partial_release_of_multiple_active_hits_preserves_parked_reservation(self):
+        """With two 3,072-token prefetches active and a 6,144-token hit parked on
+        a 10,240-token pool, writes are capped at 1,024 so releasing either
+        active prefetch immediately admits the parked hit."""
+        cache, cc, pipeline, host_pool = _make_buffer_cache(
+            page_size=1024, pool_size=10240
+        )
+        slots_a = host_pool.alloc(3072)
+        slots_b = host_pool.alloc(3072)
+        op_a = _make_hit_op(cache, pipeline, "active_a", 3072, page_size=1024)
+        op_b = _make_hit_op(cache, pipeline, "active_b", 3072, page_size=1024)
+        op_a.buffer_host_occupied_units = 3072
+        op_b.buffer_host_occupied_units = 3072
+        cache.ongoing_prefetch[op_a.handle] = cache.ongoing_prefetch[
+            op_a.handle
+        ]._replace(host_indices=slots_a)
+        cache.ongoing_prefetch[op_b.handle] = cache.ongoing_prefetch[
+            op_b.handle
+        ]._replace(host_indices=slots_b)
+        cc.prefetch_tokens_occupied = 6144
+
+        parked_hit = _make_hit_op(cache, pipeline, "parked_6144", 6144, page_size=1024)
+        pipeline.pending_hit_allocs.append(parked_hit)
+
+        for nid in (1, 2, 3):
+            pipeline.pending_write_queue.append(
+                _UnifiedBackupIntent(
+                    snapshot=_make_snapshot(nid, [f"w_{nid}"], page_size=1024),
+                    pool=PoolName.KV,
+                    keys=[f"w_{nid}"],
+                )
+            )
+
+        staged = []
+        _stub_flush_helpers(pipeline, staged, page_size=1024)
+
+        def stage_real(intent, dv, xfers, kbp):
+            hi = host_pool.alloc(len(dv))
+            if hi is None:
+                return False
+            staged.append(list(intent.keys))
+            pipeline.write_staged_tokens_ += len(dv)
+            return True
+
+        pipeline._stage_backup_intent = stage_real
+        pipeline.flush_pending_writes()
+
+        # Only 1,024 tokens of backups launch (10240 - 3072 remaining - 6144 parked).
+        self.assertEqual(staged, [["w_1"]])
+        self.assertEqual(pipeline.write_staged_tokens_, 1024)
+
+        # Releasing JUST active_a (3,072) leaves active_b (3,072) + backup (1,024)
+        # = 4,096 occupied -> 6,144 free, so parked_6144 launches immediately.
+        cache.ongoing_prefetch.pop(op_a.handle)
+        host_pool.free(slots_a)
+        cc.prefetch_tokens_occupied = 3072
+        cache._drain_storage_control_queues_impl(
+            n_storage_hit=0,
+            n_ack_prefetch=0,
+            n_backup=0,
+            n_release=0,
+            extra_release_counts={},
+            log_metrics=False,
+        )
+        self.assertEqual(len(pipeline.pending_hit_allocs), 0)
+        self.assertEqual(cc.prefetch_buffer.get().request_id, "parked_6144")
+
+    def test_independent_aux_pool_non_coexisting_reads_allow_small_backup(self):
+        """On a 10-page independent aux pool with a 6-page active read and a
+        6-page parked hit, a 1-page backup uses leftover headroom (up to 3
+        pages, preserving the 10% margin and 6-page parked reservation)."""
+        cache, cc, pipeline, _ = _make_buffer_cache(page_size=100, pool_size=1000)
+        aux_pool = _SimpleHostPool(size=10, page_size=1, label="mamba")
+        cc.mem_pool_host.entry_map[PoolName.MAMBA] = SimpleNamespace(
+            name=PoolName.MAMBA, host_pool=aux_pool
+        )
+        active_aux_slots = aux_pool.alloc(6)
+        active_op = _make_hit_op(
+            cache,
+            pipeline,
+            "active_aux_6",
+            100,
+            pool_transfers=[
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    keys=[f"a_{k}" for k in range(6)],
+                    host_indices=active_aux_slots,
+                )
+            ],
+        )
+        cache.ongoing_prefetch[active_op.handle] = cache.ongoing_prefetch[
+            active_op.handle
+        ]._replace(host_indices=torch.arange(100, dtype=torch.int64))
+
+        parked_op = _make_hit_op(
+            cache,
+            pipeline,
+            "parked_aux_6",
+            600,
+            pool_transfers=[
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    keys=[f"p_{k}" for k in range(6)],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+            ],
+        )
+        pipeline.pending_hit_allocs.append(parked_op)
+
+        for nid in range(1, 5):
+            pipeline.pending_write_queue.append(
+                _UnifiedBackupIntent(
+                    snapshot=_make_snapshot(nid, [f"m_{nid}"]),
+                    pool=PoolName.MAMBA,
+                    keys=[f"m_{nid}"],
+                )
+            )
+
+        staged = []
+        _stub_flush_helpers(pipeline, staged)
+
+        def stage_aux(intent, dv, xfers, kbp):
+            hi = aux_pool.alloc(1)
+            if hi is None:
+                return False
+            staged.append(list(intent.keys))
+            return True
+
+        pipeline._stage_backup_intent = stage_aux
+        orig_aux_sizes = pipeline._active_aux_prefetch_sizes
+        aux_scan_calls = []
+
+        def tracked_aux_sizes(pool_name):
+            aux_scan_calls.append(pool_name)
+            return orig_aux_sizes(pool_name)
+
+        pipeline._active_aux_prefetch_sizes = tracked_aux_sizes
+        pipeline.flush_pending_writes()
+
+        # 10 - 6 active - 1 margin = 3 pages usable; 4th yields to keep 10% margin.
+        self.assertEqual(staged, [["m_1"], ["m_2"], ["m_3"]])
+        self.assertEqual([i.keys for i in pipeline.pending_write_queue], [["m_4"]])
+        # Active aux footprint is computed once per pool per flush, not per write.
+        self.assertEqual(aux_scan_calls, [PoolName.MAMBA])
+        # Releasing the active 6-page read leaves 7 >= 6 pages for parked_aux_6.
+        aux_pool.free(active_aux_slots)
+        self.assertGreaterEqual(aux_pool.available_size(), 6)
+
+    def test_shared_arena_exact_byte_coexistence_prevents_rounding_overadmit(self):
+        """40-byte shared arena (Full=2B, SWA=1B): active reads of 23B and 5B
+        plus a 17B parked hit must leave 0B for writes, because releasing the
+        5B read leaves 23B + 17B = 40B with zero slack for any 2B write."""
+
+        class _FakeSharedDomain:
+            def __init__(self, cap_bytes: int, byte_costs: dict[str, int]):
+                self.cap_bytes = cap_bytes
+                self.byte_costs = byte_costs
+                self.used_bytes = 0
+
+            def can_fit_many_then(self, requests, reserve, *, empty=False):
+                req_b = sum(t * self.byte_costs[k] for k, t in requests)
+                res_b = sum(t * self.byte_costs[k] for k, t in reserve)
+                used = 0 if empty else self.used_bytes
+                return used + req_b + res_b <= self.cap_bytes
+
+        class _FakeSharedHostPool(HostKVCache):
+            def __init__(self, domain, label: str, size: int, size_per_token: int):
+                self.shared_allocation_domain = domain
+                self.pool_label = label
+                self.size = size
+                self.page_size = 1
+                self.size_per_token = size_per_token
+
+            def backup_from_device_all_layer(self, *args):
+                pass
+
+            def init_kv_buffer(self):
+                raise NotImplementedError
+
+            def get_size_per_token(self):
+                return self.size_per_token
+
+            def load_to_device_per_layer(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def get_data_page(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def get_dummy_flat_data_page(self):
+                raise NotImplementedError
+
+            def set_from_flat_data_page(self, *args):
+                raise NotImplementedError
+
+        domain = _FakeSharedDomain(cap_bytes=40, byte_costs={"full": 2, "swa": 1})
+        domain.used_bytes = 28  # 23B + 5B active reads
+        full_pool = _FakeSharedHostPool(domain, "full", size=20, size_per_token=2)
+        swa_pool = _FakeSharedHostPool(domain, "swa", size=40, size_per_token=1)
+        cache, cc, pipeline, _ = _make_buffer_cache(page_size=1, pool_size=20)
+        cc.mem_pool_host = SimpleNamespace(
+            size=20,
+            logical_size=20,
+            anchor_entry=SimpleNamespace(name=PoolName.KV, host_pool=full_pool),
+            entry_map={
+                PoolName.KV: SimpleNamespace(name=PoolName.KV, host_pool=full_pool),
+                PoolName.SWA: SimpleNamespace(name=PoolName.SWA, host_pool=swa_pool),
+            },
+        )
+        pipeline._swa_component = SimpleNamespace(
+            pool_name=PoolName.SWA,
+            component_type=ComponentType.SWA,
+            full_window_pages=1,
+        )
+
+        # Active A: 10 Full (20B) + 3 SWA (3B) = 23B (rounded up to 12 units).
+        op_a = _make_hit_op(
+            cache,
+            pipeline,
+            "active_23b",
+            10,
+            page_size=1,
+            pool_transfers=[
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    keys=["sa0", "sa1", "sa2"],
+                    host_indices=torch.arange(3, dtype=torch.int64),
+                )
+            ],
+        )
+        op_a.buffer_host_occupied_units = 12
+        cache.ongoing_prefetch[op_a.handle] = cache.ongoing_prefetch[
+            op_a.handle
+        ]._replace(host_indices=torch.arange(10, dtype=torch.int64))
+
+        # Active B: 2 Full (4B) + 1 SWA (1B) = 5B (rounded up to 3 units).
+        op_b = _make_hit_op(
+            cache,
+            pipeline,
+            "active_5b",
+            2,
+            page_size=1,
+            pool_transfers=[
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    keys=["sb0"],
+                    host_indices=torch.arange(1, dtype=torch.int64),
+                )
+            ],
+        )
+        op_b.buffer_host_occupied_units = 3
+        cache.ongoing_prefetch[op_b.handle] = cache.ongoing_prefetch[
+            op_b.handle
+        ]._replace(host_indices=torch.arange(2, dtype=torch.int64))
+        cc.prefetch_tokens_occupied = 15
+
+        # Parked hit: 8 Full (16B) + 1 SWA (1B) = 17B (rounded up to 9 units).
+        parked = _make_hit_op(
+            cache,
+            pipeline,
+            "parked_17b",
+            8,
+            page_size=1,
+            pool_transfers=[
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    keys=["sp0"],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+            ],
+        )
+        pipeline.pending_hit_allocs.append(parked)
+
+        # Even a single 1-token (2B) write must yield so releasing B leaves 40B exact.
+        pipeline.pending_write_queue.append(
+            _UnifiedBackupIntent(
+                snapshot=_make_snapshot(1, ["w_2b"], page_size=1),
+                pool=PoolName.KV,
+                keys=["w_2b"],
+            )
+        )
+        staged = []
+        _stub_flush_helpers(pipeline, staged, page_size=1)
+        pipeline.flush_pending_writes()
+        self.assertEqual(staged, [])
+        self.assertEqual(len(pipeline.pending_write_queue), 1)
+
+    def test_permanently_oversized_head_dropped_under_parked_hit(self):
+        """A permanently oversized head blocked by early_blocked while a hit is
+        parked must be dropped so smaller writes behind it can launch."""
+        cache, cc, pipeline, _ = _make_buffer_cache(page_size=100, pool_size=1000)
+        pipeline.pending_hit_allocs.append(
+            _make_hit_op(cache, pipeline, "parked_400", 400)
+        )
+        oversized = _UnifiedBackupIntent(
+            snapshot=_make_snapshot(1, [f"huge_{i}" for i in range(11)]),
+            pool=PoolName.KV,
+            keys=[f"huge_{i}" for i in range(11)],
+        )
+        small = _UnifiedBackupIntent(
+            snapshot=_make_snapshot(2, ["ok_0"]),
+            pool=PoolName.KV,
+            keys=["ok_0"],
+        )
+        for intent in (oversized, small):
+            pipeline.pending_write_queue.append(intent)
+            pipeline._retain_queued_span(intent)
+
+        staged = []
+        _stub_flush_helpers(pipeline, staged)
+        # Restore real _backup_oversize so the 1,100-token head is detected.
+        pipeline._backup_oversize = BufferModePipeline._backup_oversize.__get__(
+            pipeline
+        )
+        pipeline.flush_pending_writes()
+
+        self.assertEqual(staged, [(PoolName.KV, ["ok_0"])])
+        self.assertEqual(len(pipeline.pending_write_queue), 0)
 
 
 if __name__ == "__main__":

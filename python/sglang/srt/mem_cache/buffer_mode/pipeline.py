@@ -358,6 +358,9 @@ class BufferModePipeline:
         # prefill admission, and load-backs in flight (keyed by synthetic
         # negative ack id).
         self.pending_hit_allocs: deque = deque()
+        self._parked_hit_requests_cache: Optional[
+            tuple[object, tuple[int, Optional[int]], list[tuple[PoolName, int]]]
+        ] = None
         self._staged_admission_defers: dict[CacheRequestHandle, int] = {}
         self._prefetch_prefix_ctx: dict[
             CacheRequestHandle,
@@ -455,15 +458,49 @@ class BufferModePipeline:
         )
         return (num_bytes + anchor.size_per_token - 1) // anchor.size_per_token
 
+    @staticmethod
+    def _parked_hit_cache_key(operation, kv_tokens: int) -> tuple[int, Optional[int]]:
+        sidecar_pages = (
+            operation.sidecar_hit_pages
+            if getattr(operation, "sidecar_hash_values", None) is not None
+            else None
+        )
+        return kv_tokens, sidecar_pages
+
+    def _capture_failed_prefetch_requests(
+        self, operation: PrefetchOperation, hit_tokens: int
+    ) -> None:
+        cc = self._cache.cache_controller
+        failed = getattr(cc, "_last_failed_prefetch_requests", None)
+        if failed is None:
+            return
+        cc._last_failed_prefetch_requests = None
+        if self.pending_hit_allocs and self.pending_hit_allocs[0] is not operation:
+            return
+        failed_op, failed_tokens, requests = failed
+        if failed_op is operation and failed_tokens == hit_tokens:
+            self._parked_hit_requests_cache = (
+                operation,
+                self._parked_hit_cache_key(operation, hit_tokens),
+                requests,
+            )
+
     def _parked_hit_requests(self, operation) -> list[tuple[PoolName, int]]:
         """Per-pool host token requests that a parked hit will allocate."""
         kv_tokens = max(0, getattr(operation, "storage_hit_count", 0))
+        cache_key = self._parked_hit_cache_key(operation, kv_tokens)
+        cached = self._parked_hit_requests_cache
+        if cached is not None and cached[0] is operation and cached[1] == cache_key:
+            return cached[2]
         cc = self._cache.cache_controller
         shared_reqs_fn = getattr(cc, "_shared_prefetch_requests", None)
         if shared_reqs_fn is None:
             anchor = cc.mem_pool_host.anchor_entry
-            return [(anchor.name, kv_tokens)]
-        requests, _ = shared_reqs_fn(operation, kv_tokens)
+            requests = [(anchor.name, kv_tokens)]
+        else:
+            requests, _ = shared_reqs_fn(operation, kv_tokens)
+        if self.pending_hit_allocs and self.pending_hit_allocs[0] is operation:
+            self._parked_hit_requests_cache = (operation, cache_key, requests)
         return requests
 
     def _parked_hit_units(
@@ -495,14 +532,162 @@ class BufferModePipeline:
         )
         return (num_bytes + anchor.size_per_token - 1) // anchor.size_per_token
 
+    @staticmethod
+    def _aggregate_shared_reserve(
+        reserve: Sequence[tuple[str, int]],
+    ) -> dict[str, int]:
+        totals: dict[str, int] = {}
+        for label, tokens in reserve:
+            totals[label] = totals.get(label, 0) + tokens
+        return totals
+
+    @staticmethod
+    def _reserve_totals_dominate(a: dict[str, int], b: dict[str, int]) -> bool:
+        return all(a.get(label, 0) >= tokens for label, tokens in b.items())
+
+    @staticmethod
+    def _max_coexisting_active_units(active_sizes: Sequence[int], slack: int) -> int:
+        """Largest subset sum of ``active_sizes`` fitting within ``slack``.
+
+        Used when active reads + parked hit exceed total capacity: capping
+        writes to ``slack - max_coexisting`` guarantees the parked hit can
+        allocate as soon as any subset of active reads releasing makes room.
+        Falls back conservatively to ``slack`` if the reachable-sum set grows
+        large.
+        """
+        small = [s for s in active_sizes if 0 < s <= slack]
+        if not small:
+            return 0
+        total = sum(small)
+        if total <= slack:
+            return total
+        reachable = {0}
+        for size in small:
+            reachable |= {r + size for r in reachable if r + size <= slack}
+            if len(reachable) > 64:
+                return slack
+        return max(reachable)
+
+    def _active_prefetch_unit_sizes(self, occupied: int) -> list[int]:
+        """Per-prefetch anchor-unit footprints backing ``prefetch_tokens_occupied``."""
+        sizes: list[int] = []
+        staged = self.staged_prefetches
+        for request, info in self._cache.ongoing_prefetch.items():
+            if info.host_indices is None or request in staged:
+                continue
+            units = getattr(info.operation, "buffer_host_occupied_units", None)
+            if units is None:
+                units = len(info.host_indices)
+            if units > 0:
+                sizes.append(units)
+        for f in staged.values():
+            if f.occupied_tokens > 0:
+                sizes.append(f.occupied_tokens)
+        for lb in self.ongoing_buffer_load_back.values():
+            if lb.occupied_tokens > 0:
+                sizes.append(lb.occupied_tokens)
+        accounted = sum(sizes)
+        if occupied > accounted:
+            sizes.append(occupied - accounted)
+        return sizes
+
+    def _active_prefetch_byte_sizes(self, occupied_units: int) -> list[int]:
+        """Per-prefetch exact byte footprints on a shared host arena."""
+        anchor_bytes = self._cache.cache_controller.mem_pool_host.anchor_entry.host_pool.size_per_token
+        sizes: list[int] = []
+        accounted_units = 0
+        staged = self.staged_prefetches
+        for request, info in self._cache.ongoing_prefetch.items():
+            if info.host_indices is None or request in staged:
+                continue
+            num_bytes = sum(
+                tokens * pool.size_per_token
+                for pool, tokens in self._host_staging_sizes(
+                    len(info.host_indices),
+                    getattr(info.operation, "pool_transfers", None),
+                )
+            )
+            if num_bytes > 0:
+                sizes.append(num_bytes)
+                units = getattr(info.operation, "buffer_host_occupied_units", None)
+                accounted_units += (
+                    units
+                    if units is not None
+                    else (num_bytes + anchor_bytes - 1) // anchor_bytes
+                )
+        for f in staged.values():
+            num_bytes = sum(
+                tokens * pool.size_per_token
+                for pool, tokens in self._host_staging_sizes(
+                    len(f.host_indices) if f.host_indices is not None else 0,
+                    f.aux_xfers,
+                )
+            )
+            if num_bytes > 0:
+                sizes.append(num_bytes)
+                accounted_units += f.occupied_tokens
+        for lb in self.ongoing_buffer_load_back.values():
+            num_bytes = sum(
+                tokens * pool.size_per_token
+                for pool, tokens in self._host_staging_sizes(
+                    len(lb.host_indices) if lb.host_indices is not None else 0,
+                    lb.aux_xfers,
+                )
+            )
+            if num_bytes > 0:
+                sizes.append(num_bytes)
+                accounted_units += lb.occupied_tokens
+        if occupied_units > accounted_units:
+            sizes.append((occupied_units - accounted_units) * anchor_bytes)
+        return sizes
+
+    def _active_aux_prefetch_sizes(self, pool_name: PoolName) -> list[int]:
+        """Per-prefetch token footprints currently held in independent aux ``pool_name``."""
+        sizes: list[int] = []
+        staged = self.staged_prefetches
+
+        def _pool_tokens(transfers) -> int:
+            total = 0
+            for tr in transfers or ():
+                if (
+                    tr.name == pool_name
+                    and tr.indices_from_pool is None
+                    and tr.host_indices is not None
+                    and tr.host_indices.numel() > 0
+                ):
+                    total += len(tr.host_indices)
+            return total
+
+        for request, info in self._cache.ongoing_prefetch.items():
+            if info.host_indices is None or request in staged:
+                continue
+            tokens = _pool_tokens(getattr(info.operation, "pool_transfers", None))
+            if tokens > 0:
+                sizes.append(tokens)
+        for f in staged.values():
+            tokens = _pool_tokens(f.aux_xfers)
+            if tokens > 0:
+                sizes.append(tokens)
+        for lb in self.ongoing_buffer_load_back.values():
+            tokens = _pool_tokens(lb.aux_xfers)
+            if tokens > 0:
+                sizes.append(tokens)
+        return sizes
+
     def _shared_live_load_reserves(
         self,
         parked_requests: Optional[list[tuple[PoolName, int]]] = None,
+        *,
+        include_parked: bool = True,
     ) -> tuple[list[tuple[str, int]], ...]:
         """Independent read reservations that a shared-arena write must leave
         room for (each read checked separately against the post-write capacity):
-        always the minimum load reserve, plus the parked hit head when present."""
+        the minimum load reserve and, when it can coexist with active reads,
+        the parked hit head. Drops whichever vector is coordinate-wise dominated
+        so writes only check both when the two reserves are incomparable."""
         base = self._shared_load_reserve_requests()
+        if not include_parked:
+            return (base,)
         if parked_requests is None and self.pending_hit_allocs:
             parked_requests = self._parked_hit_requests(self.pending_hit_allocs[0])
         if not parked_requests:
@@ -512,6 +697,12 @@ class BufferModePipeline:
             (entry_map[name].host_pool.pool_label, tokens)
             for name, tokens in parked_requests
         ]
+        base_totals = self._aggregate_shared_reserve(base)
+        parked_totals = self._aggregate_shared_reserve(parked)
+        if self._reserve_totals_dominate(parked_totals, base_totals):
+            return (parked,)
+        if self._reserve_totals_dominate(base_totals, parked_totals):
+            return (base,)
         return (base, parked)
 
     def _shared_backup_fits(
@@ -1075,15 +1266,57 @@ class BufferModePipeline:
         parked_requests = None
         shared_reserves = None
         parked_aux_needs: Optional[dict[PoolName, int]] = None
+        parked_aux_caps: Optional[dict[PoolName, Optional[tuple[int, int]]]] = None
+        reads_coexist = True
         if self.pending_hit_allocs:
             head = self.pending_hit_allocs[0]
             parked_requests = self._parked_hit_requests(head)
-            parked_need = self._parked_hit_units(
-                head,
-                parked_requests=parked_requests,
-                shared_domain=shared_domain,
-            )
-            if shared_domain is None:
+            occupied = cc.prefetch_tokens_occupied
+            margin = pool_tokens // 10
+            if shared_domain is not None:
+                entry_map = cc.mem_pool_host.entry_map
+                anchor_bytes = cc.mem_pool_host.anchor_entry.host_pool.size_per_token
+                parked_bytes = sum(
+                    tokens * entry_map[name].host_pool.size_per_token
+                    for name, tokens in parked_requests
+                )
+                arena_bytes = pool_tokens * anchor_bytes
+                margin_bytes = margin * anchor_bytes
+                if occupied > 0:
+                    active_bytes = self._active_prefetch_byte_sizes(occupied)
+                    occupied_bytes = sum(active_bytes)
+                else:
+                    active_bytes = []
+                    occupied_bytes = 0
+                reads_coexist = occupied_bytes + parked_bytes <= arena_bytes
+                if reads_coexist:
+                    live_cap = max(
+                        0,
+                        (arena_bytes - occupied_bytes - max(margin_bytes, parked_bytes))
+                        // anchor_bytes,
+                    )
+                else:
+                    # Compute coexistence and subset-sum bounds in exact bytes
+                    # so per-prefetch anchor-unit rounding cannot over-admit
+                    # writes and block the parked hit on a partial release.
+                    slack_bytes = max(0, arena_bytes - parked_bytes)
+                    max_rem_bytes = self._max_coexisting_active_units(
+                        active_bytes, slack_bytes
+                    )
+                    live_cap = max(
+                        0,
+                        min(
+                            arena_bytes - occupied_bytes - margin_bytes,
+                            slack_bytes - max_rem_bytes,
+                        )
+                        // anchor_bytes,
+                    )
+            else:
+                parked_need = self._parked_hit_units(
+                    head,
+                    parked_requests=parked_requests,
+                    shared_domain=None,
+                )
                 anchor_pool = cc.mem_pool_host.anchor_entry.host_pool
                 entry_map = cc.mem_pool_host.entry_map
                 aux_needs: dict[PoolName, int] = {}
@@ -1097,13 +1330,29 @@ class BufferModePipeline:
                         aux_needs[name] = aux_needs.get(name, 0) + tokens
                 if aux_needs:
                     parked_aux_needs = aux_needs
-            live_cap = max(
-                0,
-                pool_tokens
-                - cc.prefetch_tokens_occupied
-                - max(pool_tokens // 10, parked_need),
-            )
+                    parked_aux_caps = {}
+                reads_coexist = occupied + parked_need <= pool_tokens
+                if reads_coexist:
+                    live_cap = max(
+                        0,
+                        pool_tokens - occupied - max(margin, parked_need),
+                    )
+                else:
+                    # Active prefetches and the parked hit cannot coexist even
+                    # with zero writes: let writes use the headroom left over
+                    # by either read (keeping the 10% margin alongside active
+                    # reads) while still preserving parked_need across any
+                    # partial release of active prefetches.
+                    slack = max(0, pool_tokens - parked_need)
+                    max_remaining = self._max_coexisting_active_units(
+                        self._active_prefetch_unit_sizes(occupied), slack
+                    )
+                    live_cap = max(
+                        0,
+                        min(pool_tokens - occupied - margin, slack - max_remaining),
+                    )
         else:
+            self._parked_hit_requests_cache = None
             live_cap = max(
                 int(HICACHE_WRITE_STAGING_POOL_FRACTION * pool_tokens),
                 pool_tokens - cc.prefetch_tokens_occupied - pool_tokens // 10,
@@ -1119,10 +1368,13 @@ class BufferModePipeline:
                 # a permanent storage hole.
                 self._drop_queue_head(intent_tokens, dropped=True)
                 continue
-            if (
-                self.write_staged_tokens_ >= live_cap
-                or shared_domain is not None
-                or self.pending_hit_allocs
+            if self.write_staged_tokens_ >= live_cap or (
+                (shared_domain is not None or self.pending_hit_allocs)
+                and (
+                    self.write_staged_tokens_ > 0
+                    or cc.prefetch_tokens_occupied > 0
+                    or bool(self.pending_hit_allocs)
+                )
             ):
                 incoming_units = (
                     intent_tokens
@@ -1138,13 +1390,16 @@ class BufferModePipeline:
             else:
                 early_blocked = False
             if early_blocked:
-                if self.write_staged_tokens_ < live_cap and self._intent_retirable(
-                    intent
-                ):
+                if self._intent_retirable(intent):
                     # Surplus gate blocked a head with nothing left to copy
                     # (covered since admission or SWA evicted): retire so
-                    # smaller writes behind it can launch.
+                    # smaller or independent-aux writes behind it can launch.
                     self._drop_queue_head(intent_tokens, dropped=False)
+                    continue
+                if self._backup_oversize(*self._sizing(intent.pool, intent.keys)):
+                    # A permanently unstageable head must not block the queue
+                    # even while active prefetches or parked hits narrow live_cap.
+                    self._drop_queue_head(intent_tokens, dropped=True)
                     continue
                 # Wait for current copies to free staging before rebuilding the head.
                 break
@@ -1179,12 +1434,15 @@ class BufferModePipeline:
                 # Yield to live fetch demand; retry next round.
                 break
             if shared_domain is not None and shared_reserves is None:
-                shared_reserves = self._shared_live_load_reserves(parked_requests)
+                shared_reserves = self._shared_live_load_reserves(
+                    parked_requests, include_parked=reads_coexist
+                )
             if self._aux_budget_blocked(
                 kv_tokens,
                 sizing_xfers,
                 shared_reserves=shared_reserves,
                 parked_aux_needs=parked_aux_needs,
+                parked_aux_caps=parked_aux_caps,
             ):
                 # An aux pool lacks staging headroom: yield at the gate
                 # instead of failing the alloc inside cc.write; acks free
@@ -1376,6 +1634,7 @@ class BufferModePipeline:
         *,
         shared_reserves: Optional[tuple[list[tuple[str, int]], ...]] = None,
         parked_aux_needs: Optional[dict[PoolName, int]] = None,
+        parked_aux_caps: Optional[dict[PoolName, Optional[tuple[int, int]]]] = None,
     ) -> bool:
         """True when an aux pool cannot stage this intent right now (free
         minus the loads-priority margin falls short of the need): defer at
@@ -1398,11 +1657,44 @@ class BufferModePipeline:
                 continue
             need = len(t.keys) * entry.host_pool.page_size
             margin = self._aux_loads_margin(t.name, entry.host_pool)
-            if parked_aux_needs:
-                margin = max(margin, parked_aux_needs.get(t.name, 0))
-            headroom = entry.host_pool.available_size() - margin
-            if need > headroom:
-                return True
+            parked_need = parked_aux_needs.get(t.name, 0) if parked_aux_needs else 0
+            avail = entry.host_pool.available_size()
+            if need <= avail - max(margin, parked_need):
+                continue
+            if parked_need > margin and need <= avail - margin:
+                aux_size = entry.host_pool.size
+                if parked_aux_caps is not None and t.name in parked_aux_caps:
+                    cached_cap = parked_aux_caps[t.name]
+                else:
+                    active_sizes = self._active_aux_prefetch_sizes(t.name)
+                    aux_occupied = sum(active_sizes)
+                    if aux_occupied + parked_need > aux_size:
+                        # Active aux prefetches and the parked hit cannot
+                        # coexist: allow writes into the leftover headroom
+                        # while keeping parked_need reserved across any
+                        # partial release.
+                        slack = max(0, aux_size - parked_need)
+                        max_remaining = self._max_coexisting_active_units(
+                            active_sizes, slack
+                        )
+                        aux_cap = max(
+                            0,
+                            min(
+                                aux_size - aux_occupied - margin,
+                                slack - max_remaining,
+                            ),
+                        )
+                        cached_cap = (aux_occupied, aux_cap)
+                    else:
+                        cached_cap = None
+                    if parked_aux_caps is not None:
+                        parked_aux_caps[t.name] = cached_cap
+                if cached_cap is not None:
+                    aux_occupied, aux_cap = cached_cap
+                    aux_other_used = max(0, aux_size - avail - aux_occupied)
+                    if aux_other_used + need <= aux_cap:
+                        continue
+            return True
         return False
 
     def finish_backup_ack(self, ack_id: int) -> None:
@@ -1535,6 +1827,7 @@ class BufferModePipeline:
             operation, hit_tokens
         )
         if host_indices is None:
+            self._capture_failed_prefetch_requests(operation, hit_tokens)
             return self._defer_prefetch_for_host_capacity(
                 operation.handle, max(alloc_len, aux_hit_tokens)
             )
@@ -1646,6 +1939,11 @@ class BufferModePipeline:
             host_indices, operation.pool_transfers
         )
         cc.prefetch_tokens_occupied += operation.buffer_host_occupied_units
+        if (
+            self._parked_hit_requests_cache is not None
+            and self._parked_hit_requests_cache[0] is operation
+        ):
+            self._parked_hit_requests_cache = None
         cc.prefetch_buffer.put(operation)
 
     def try_lock_anchor(

@@ -432,6 +432,9 @@ class HybridCacheController(BaseHiCacheController):
         # The pool names a collective over a set of sync groups reduces, with
         # the groups they were agreed on (`_host_pool_schema`).
         self._host_pool_schemas: List[tuple] = []
+        self._last_failed_prefetch_requests: Optional[
+            tuple[StorageOperation, int, list[tuple[PoolName, int]]]
+        ] = None
         super().__init__(
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             mem_pool_host=mem_pool_host,
@@ -756,6 +759,7 @@ class HybridCacheController(BaseHiCacheController):
             for release_queue in self.extra_host_mem_release_queues.values():
                 release_queue.queue.clear()
             self.prefetch_tokens_occupied = 0
+        self._last_failed_prefetch_requests = None
 
     def allocate_host_transfers(
         self,
@@ -1045,7 +1049,11 @@ class HybridCacheController(BaseHiCacheController):
 
         allocated = self._alloc_shared_host_requests_with_reclaim(requests)
         if allocated is None:
+            if self.host_memory_mode == "buffer_only":
+                self._last_failed_prefetch_requests = (operation, need_size, requests)
             return None
+        if self.host_memory_mode == "buffer_only":
+            self._last_failed_prefetch_requests = None
         self._sync_prefetch_trailing_keys(operation, need_size)
         for transfer, indices in zip(independent_transfers, allocated[1:], strict=True):
             transfer.host_indices = indices
