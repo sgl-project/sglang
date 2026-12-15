@@ -34,6 +34,7 @@
 #include <sgl_kernel/distributed/communicator.cuh>
 #include <sgl_kernel/distributed/ptx.cuh>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace sglang {
@@ -77,29 +78,26 @@ inline uint32_t gather_block_size(uint32_t packs) {
 
 /// Kernel arguments are scalars and pointers only: gfx1250 preloads them into
 /// SGPRs up to the first aggregate, and an aggregate costs serial scalar loads
-/// before the first remote store. The inbox table is selected by constant index
-/// only, since a runtime index would put it in scratch.
-#define SGL_INBOX_PARAMS                                                                                           \
-  uint32_t *__restrict__ rounds, uint32_t slot, uint32_t rank, uint8_t *w0, uint8_t *w1, uint8_t *w2, uint8_t *w3, \
-      uint8_t *w4, uint8_t *w5, uint8_t *w6, uint8_t *w7
+/// before the first remote store. Each peer inbox is a pointer argument of its
+/// own: 8 up to 8 ranks, 16 up to 16, so the small groups take no more arguments
+/// than they need. The inbox table is selected by constant index only, since a
+/// runtime index would put it in scratch.
+template <uint32_t kWorldSize>
+inline constexpr uint32_t kInboxPtrs = kWorldSize <= 8 ? 8 : 16;
+template <std::size_t>
+using inbox_ptr_t = uint8_t*;
+
+#define SGL_INBOX_PARAMS uint32_t *__restrict__ rounds, uint32_t slot, uint32_t rank, Ptrs... w
 
 template <uint32_t kWorldSize>
 struct InboxTable {
-  static_assert(kWorldSize <= 8);
-  uint8_t* w[8];
+  static_assert(kWorldSize <= 16);
+  uint8_t* w[kInboxPtrs<kWorldSize>];
   uint8_t* own;
 
-  SGL_DEVICE InboxTable(
-      uint32_t rank,
-      uint8_t* w0,
-      uint8_t* w1,
-      uint8_t* w2,
-      uint8_t* w3,
-      uint8_t* w4,
-      uint8_t* w5,
-      uint8_t* w6,
-      uint8_t* w7)
-      : w{w0, w1, w2, w3, w4, w5, w6, w7}, own(w0) {
+  template <typename... Ptrs>
+  SGL_DEVICE InboxTable(uint32_t rank, Ptrs... ptrs) : w{ptrs...}, own(w[0]) {
+    static_assert(sizeof...(Ptrs) == kInboxPtrs<kWorldSize>);
 #pragma unroll
     for (uint32_t i = 1; i < kWorldSize; ++i) {
       own = i == rank ? w[i] : own;
@@ -107,7 +105,7 @@ struct InboxTable {
   }
 };
 
-template <typename T, uint32_t kWorldSize, uint32_t kBlock>
+template <typename T, uint32_t kWorldSize, uint32_t kBlock, typename... Ptrs>
 __global__ __launch_bounds__(kBlock, 1) void all_reduce_1shot_inbox_kernel(
     const void* __restrict__ input, void* __restrict__ output, uint32_t num_vecs, SGL_INBOX_PARAMS) {
   using namespace device;
@@ -118,7 +116,7 @@ __global__ __launch_bounds__(kBlock, 1) void all_reduce_1shot_inbox_kernel(
   const uint32_t wave = __builtin_amdgcn_readfirstlane(vid / kInboxWave);
   // waves past the input sit the call out and keep their round
   if (wave * kInboxWave >= num_vecs) return;
-  const InboxTable<kWorldSize> tab{rank, w0, w1, w2, w3, w4, w5, w6, w7};
+  const InboxTable<kWorldSize> tab{rank, w...};
   const uint32_t round = rounds[wave];
   const uint32_t rearm = (round + 2) % kInboxBuffers;
   const auto slot_ptr = [&](uint8_t* base, uint32_t buffer, uint32_t src) {
@@ -169,7 +167,7 @@ __global__ __launch_bounds__(kBlock, 1) void all_reduce_1shot_inbox_kernel(
 /// to rank c, sums pack j of its own chunk and sends the sum to every peer, then
 /// collects pack j of the peers' chunks. The reduce-scatter takes one round of
 /// the shared buffers on the thread's wave, as the one-shot does.
-template <typename T, uint32_t kWorldSize, uint32_t kBlock>
+template <typename T, uint32_t kWorldSize, uint32_t kBlock, typename... Ptrs>
 __global__ __launch_bounds__(kBlock, 1) void all_reduce_2shot_inbox_kernel(
     const void* __restrict__ input, void* __restrict__ output, uint32_t num_vecs, uint32_t part, SGL_INBOX_PARAMS) {
   using namespace device;
@@ -179,7 +177,7 @@ __global__ __launch_bounds__(kBlock, 1) void all_reduce_2shot_inbox_kernel(
   const uint32_t j = blockIdx.x * kBlock + threadIdx.x;
   const uint32_t wave = __builtin_amdgcn_readfirstlane(j / kInboxWave);
   if (wave * kInboxWave >= part) return;
-  const InboxTable<kWorldSize> tab{rank, w0, w1, w2, w3, w4, w5, w6, w7};
+  const InboxTable<kWorldSize> tab{rank, w...};
   const uint32_t round = rounds[wave];
   const uint32_t rearm = (round + 2) % kInboxBuffers;
   const auto slot_ptr = [&](uint8_t* base, uint32_t buffer, uint32_t src) {
@@ -287,7 +285,7 @@ inline constexpr uint32_t kGatherEmpty = 0x80000001u;
 /// real marker word costs no extra trip; above, the extra loads cost bandwidth.
 inline constexpr uint32_t kGatherBatchMaskPacks = 128u * 1024;
 
-template <uint32_t kWorldSize, uint32_t kBlock, bool kBatchMasks>
+template <uint32_t kWorldSize, uint32_t kBlock, bool kBatchMasks, typename... Ptrs>
 __global__ __launch_bounds__(kBlock, 1) void all_gather_inbox_kernel(
     const void* __restrict__ input, void* __restrict__ output, uint32_t num_vecs, SGL_INBOX_PARAMS) {
   using namespace device;
@@ -296,7 +294,7 @@ __global__ __launch_bounds__(kBlock, 1) void all_gather_inbox_kernel(
   const uint32_t vid = blockIdx.x * kBlock + threadIdx.x;
   const uint32_t wave = __builtin_amdgcn_readfirstlane(vid / kInboxWave);
   if (wave * kInboxWave >= num_vecs) return;
-  const InboxTable<kWorldSize> tab{rank, w0, w1, w2, w3, w4, w5, w6, w7};
+  const InboxTable<kWorldSize> tab{rank, w...};
   const uint32_t round = rounds[wave];
   const uint32_t rearm = (round + 2) % kInboxBuffers;
   const bool live = vid < num_vecs;

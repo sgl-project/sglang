@@ -45,7 +45,7 @@ class TestRocmCustomAllReduceDispatch(CustomTestCase):
         self.assertIs(self.dispatch(), car_v2.CustomAllReduceV2)
 
     def test_unmeasured_gfx1250_groups_stay_opt_in(self):
-        # DPX / CPX, multi-node and other world sizes keep AITER unless set
+        # layouts default_on_gfx1250 rejects keep AITER unless set
         self.assertIsNot(self.dispatch(measured_group=False), car_v2.CustomAllReduceV2)
         with envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2.override(True):
             self.assertIs(self.dispatch(measured_group=False), car_v2.CustomAllReduceV2)
@@ -102,20 +102,73 @@ class TestRocmCustomAllReduceDispatch(CustomTestCase):
                 self.assertFalse(car._use_custom_all_reduce_v2(None, None))
 
 
+class TestGfx1250DefaultLayouts(CustomTestCase):
+    """The gfx1250 layouts carv2 is the default on (no GPU)."""
+
+    def default_on(self, world_size, spx=False, pairs=None, same_node=True):
+        with (
+            patch.object(car_v2.dist, "get_world_size", return_value=world_size),
+            patch.object(
+                car_v2, "in_the_same_node_as", return_value=[same_node] * world_size
+            ),
+            patch.object(car_v2, "probe_spx", return_value=spx),
+            patch.object(car_v2, "probe_dpx_pairs", return_value=pairs),
+        ):
+            return car_v2.default_on_gfx1250(None, torch.device("cuda", 0))
+
+    @staticmethod
+    def pairs(world_size):
+        return [[r, r + 1] for r in range(0, world_size, 2)]
+
+    def test_spx(self):
+        self.assertTrue(self.default_on(2, spx=True))
+        self.assertTrue(self.default_on(4, spx=True))
+        self.assertFalse(self.default_on(8, spx=True))
+
+    def test_partition_pairs(self):
+        for world_size in (4, 6, 8):
+            self.assertTrue(self.default_on(world_size, pairs=self.pairs(world_size)))
+        # both partitions of one accelerator: all-gathers would lose AITER's
+        self.assertFalse(self.default_on(2, pairs=self.pairs(2)))
+        self.assertFalse(self.default_on(8, pairs=None))
+        self.assertFalse(self.default_on(8, pairs=[[0, 2], [1, 3], [4, 6], [5, 7]]))
+
+    def test_multi_node_partition_pairs(self):
+        # 6-8 accelerators across nodes; the dispatch then needs one fabric clique
+        for world_size in (12, 16):
+            self.assertTrue(
+                self.default_on(
+                    world_size, pairs=self.pairs(world_size), same_node=False
+                )
+            )
+            self.assertFalse(self.default_on(world_size, pairs=None, same_node=False))
+        misordered = [[0, 2], [1, 3]] + [[r, r + 1] for r in range(4, 16, 2)]
+        self.assertFalse(self.default_on(16, pairs=misordered, same_node=False))
+        self.assertFalse(self.default_on(16, spx=True, same_node=False))
+
+    def test_multi_node_and_other_sizes(self):
+        self.assertFalse(self.default_on(8, pairs=self.pairs(8), same_node=False))
+        self.assertFalse(self.default_on(4, spx=True, same_node=False))
+        self.assertFalse(self.default_on(16, pairs=self.pairs(16)))
+        self.assertFalse(self.default_on(3, spx=True))
+
+
 class TestGfx1250InboxRanges(CustomTestCase):
     """Size-only decisions of the gfx1250 inbox and all-gather (no GPU)."""
 
     @staticmethod
-    def comm(world_size):
+    def comm(world_size, gather_max=car_v2._GATHER_MAX):
         comm = object.__new__(car_v2.CustomAllReduceV2)
         comm.disabled = False
-        comm._inbox = SimpleNamespace(has_gather=True)
+        comm._inbox = SimpleNamespace(has_gather=True, gather_max=gather_max)
         comm.world_size = world_size
         return comm
 
     def test_all_gather_limit(self):
-        for world_size, limit in ((2, car_v2._GATHER_MAX), (4, car_v2._GATHER_MAX)):
-            comm = self.comm(world_size)
+        limits = [(2, car_v2._GATHER_MAX), (4, car_v2._GATHER_MAX)]
+        limits += list(car_v2._PAIRS_GATHER_MAX.items())
+        for world_size, limit in limits:
+            comm = self.comm(world_size, limit)
             fits = torch.empty(limit // 2, dtype=torch.bfloat16)
             over = torch.empty(limit // 2 + 8, dtype=torch.bfloat16)
             self.assertTrue(comm.should_custom_ag(fits))
@@ -132,14 +185,28 @@ class TestGfx1250InboxRanges(CustomTestCase):
         self.assertFalse(comm.should_custom_ag(torch.empty(64, dtype=torch.bfloat16)))
 
     def test_inbox_choice(self):
-        for world_size, (one_shot_max, two_shot_max) in car_v2._INBOX_RANGES.items():
+        ranges = list(car_v2._INBOX_RANGES.items())
+        ranges += list(car_v2._PAIRS_INBOX_RANGES.items())
+        for world_size, (one_shot_max, two_shot_max) in ranges:
             inbox = object.__new__(car_v2._Gfx1250Inbox)
             inbox.one_shot_max, inbox.two_shot_max = one_shot_max, two_shot_max
+            inbox.two_shot_min = 0
             self.assertFalse(inbox.choose(one_shot_max))
             expected = True if two_shot_max else None
             self.assertIs(inbox.choose(one_shot_max + 16), expected)
             self.assertIsNone(inbox.choose(max(one_shot_max, two_shot_max) + 16))
             self.assertIsNone(inbox.choose(24))
+
+    def test_fabric_inbox_choice(self):
+        # TP12 / TP16 across nodes: the two-shot only, above its floor
+        for world_size, (low, high) in car_v2._FABRIC_PAIRS_INBOX_RANGES.items():
+            inbox = object.__new__(car_v2._Gfx1250Inbox)
+            inbox.one_shot_max, inbox.two_shot_min, inbox.two_shot_max = 0, low, high
+            self.assertIsNone(inbox.choose(4096))
+            self.assertIsNone(inbox.choose(low))
+            self.assertIs(inbox.choose(low + 16), True)
+            self.assertIs(inbox.choose(high), True)
+            self.assertIsNone(inbox.choose(high + 16))
 
 
 if __name__ == "__main__":
