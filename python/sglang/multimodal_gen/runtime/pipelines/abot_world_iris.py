@@ -44,10 +44,6 @@ class ABotWorldIrisPipeline(WanCausalDMDPipeline):
     def load_modules(self, server_args, loaded_modules=None):
         if loaded_modules is not None:
             return loaded_modules
-        if server_args.tp_size != 1 or server_args.sp_degree != 1:
-            raise ValueError(
-                "Offline Iris supports one tensor- and sequence-parallel rank"
-            )
         config = server_args.pipeline_config
         dit_name = "diffusion_pytorch_model.safetensors"
         text_name = "models_t5_umt5-xxl-enc-bf16.pth"

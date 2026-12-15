@@ -17,16 +17,38 @@ from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
     WanResample,
     forward_context,
 )
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
-def test_native_iris_registry(tmp_path):
+@pytest.fixture
+def iris_model_path(tmp_path):
     # The published model has no diffusers model_index.json.
     path = tmp_path / "ABot-World-0-5-5B-Iris"
     path.mkdir()
-    info = get_model_info(str(path))
+    return str(path)
+
+
+def test_native_iris_registry(iris_model_path):
+    info = get_model_info(iris_model_path)
     assert info.pipeline_cls.pipeline_name == "ABotWorldIrisPipeline"
     assert info.pipeline_config_cls is IrisPipelineConfig
     assert info.sampling_param_cls is IrisSamplingParams
+
+
+@pytest.mark.parametrize(
+    "kwargs, error",
+    [
+        ({"tp_size": 2}, "--tp-size"),
+        ({"sp_degree": 2}, "--sp-degree"),
+        ({"enable_cfg_parallel": True}, "does not support CFG parallelism"),
+        ({"cfg_parallel_degree": 2}, "does not support CFG parallelism"),
+    ],
+)
+def test_iris_rejects_parallelism_before_worker_startup(
+    cuda_platform, iris_model_path, kwargs, error
+):
+    with pytest.raises(ValueError, match=error):
+        ServerArgs.from_kwargs(model_path=iris_model_path, num_gpus=2, **kwargs)
 
 
 def test_held_action_matches_pixel_unshuffle():
