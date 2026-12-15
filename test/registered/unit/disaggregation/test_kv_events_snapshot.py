@@ -456,6 +456,21 @@ class TestKVCacheShadow(CustomTestCase):
         shadow.apply(event=BlockRemoved(block_hashes=[1], medium=GPU), encoded=b"")
         self.assertEqual(len(shadow), 0)
 
+    def test_len_counts_every_copy_it_holds(self):
+        encoder = msgspec.msgpack.Encoder()
+        for seed in range(100):
+            rng = random.Random(seed)
+            shadow = KVCacheShadow()
+            for batch in random_batches(rng=rng, steps=rng.randint(1, 60)):
+                for event in batch.events:
+                    shadow.apply(event=event, encoded=encoder.encode(event))
+                held = sum(len(where) for where in shadow._where.values()) + sum(
+                    len(earlier)
+                    for copies in shadow._copies.values()
+                    for earlier in copies.values()
+                )
+                self.assertEqual(len(shadow), held, seed)
+
     def test_misaligned_tokens_are_rejected(self):
         shadow = KVCacheShadow()
         with self.assertRaises(ValueError):
@@ -935,11 +950,40 @@ class TestSnapshotSocket(CustomTestCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.001)
 
-    def test_snapshot_min_interval_reaches_the_publisher(self):
+    def test_snapshot_limits_reach_the_publisher(self):
         publisher = self._publisher(
-            snapshot_endpoint=self.snapshot, snapshot_min_interval=1.5
+            snapshot_endpoint=self.snapshot,
+            snapshot_min_interval=1.5,
+            snapshot_max_blocks=7,
         )
-        self.assertEqual(publisher._snapshot_min_interval, 1.5)
+        self.assertEqual(
+            (publisher._snapshot_min_interval, publisher._snapshot_max_blocks),
+            (1.5, 7),
+        )
+
+    def test_state_past_snapshot_max_blocks_answers_failed(self):
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, snapshot_max_blocks=2
+        )
+        sub = self._subscribe()
+        self._first_seq(publisher=publisher, sub=sub)
+        publisher.publish(KVEventBatch(ts=0.0, events=[device_store(1, 2)]))
+        self._recv(sub)
+        # At the cap the state is still served.
+        _cursor, chunks = self._request()
+        stores = [event.block_hashes for chunk in chunks for event in chunk.events]
+        self.assertEqual(stores, [[1, 2]])
+        module = "sglang.srt.disaggregation.kv_events"
+        with self.assertLogs(module, "WARNING") as logs:
+            for block_hash in (3, 4):
+                batch = KVEventBatch(ts=0.0, events=[device_store(block_hash)])
+                publisher.publish(batch)
+                self._recv(sub)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("snapshot_max_blocks", logs.output[0])
+        _cursor, chunks = self._request()
+        self.assertIsNone(chunks)
+        self.assertEqual(self._cursor().status, SnapshotStatus.FAILED)
 
     def test_status_numbers_are_fixed(self):
         # Subscribers read the status as a number.
@@ -1226,6 +1270,14 @@ class TestKVEventsConfig(CustomTestCase):
         for interval in (-1, 30):
             with self.assertRaisesRegex(ValueError, "snapshot_min_interval"):
                 KVEventsConfig.from_cli(json.dumps({"snapshot_min_interval": interval}))
+
+    def test_snapshot_max_blocks_is_at_least_one(self):
+        self.assertEqual(KVEventsConfig().snapshot_max_blocks, 1_000_000)
+        config = KVEventsConfig.from_cli(json.dumps({"snapshot_max_blocks": 1}))
+        self.assertEqual(config.snapshot_max_blocks, 1)
+        for blocks in (0, -5):
+            with self.assertRaisesRegex(ValueError, "snapshot_max_blocks"):
+                KVEventsConfig.from_cli(json.dumps({"snapshot_max_blocks": blocks}))
 
 
 class TestSnapshotDescriptor(CustomTestCase):

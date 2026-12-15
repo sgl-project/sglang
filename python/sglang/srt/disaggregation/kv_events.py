@@ -469,6 +469,8 @@ CURSOR_REQUEST = b"cursor"
 SNAPSHOT_FORMAT = 1
 # Default seconds from one snapshot export to the next.
 DEFAULT_SNAPSHOT_MIN_INTERVAL = 1.0
+# Default cap on the blocks the snapshot state holds.
+DEFAULT_SNAPSHOT_MAX_BLOCKS = 1_000_000
 
 
 class SnapshotStatus(enum.IntEnum):
@@ -621,16 +623,16 @@ class KVCacheShadow:
         # that was stored again before its removal (rare; usually empty).
         self._copies: dict[str, dict[int, list[int]]] = {}
         self._next = 0
+        # Blocks held, as len() reports them.
+        self._blocks = 0
         self._pack = msgspec.msgpack.Encoder()
         # Untyped: a bigram (EAGLE) page carries token pairs, not ints.
         self._dec = msgspec.msgpack.Decoder()
 
     def __len__(self) -> int:
-        return sum(len(where) for where in self._where.values()) + sum(
-            len(earlier)
-            for copies in self._copies.values()
-            for earlier in copies.values()
-        )
+        """Blocks held: a block in two media counts twice, and so does a
+        block stored again before its removal."""
+        return self._blocks
 
     @staticmethod
     def _medium(medium: Optional[str]) -> str:
@@ -681,6 +683,7 @@ class KVCacheShadow:
             )
             rid = self._next
             self._next += 1
+            self._blocks += n
             self._runs[rid] = [
                 list(event.block_hashes),
                 event.parent_block_hash,
@@ -719,11 +722,13 @@ class KVCacheShadow:
                         if not earlier:
                             del copies[block_hash]
                     if rid is not None:
+                        self._blocks -= 1
                         self._drop(rid=rid, block_hash=block_hash, key=key)
         elif isinstance(event, AllBlocksCleared):
             self._runs.clear()
             self._where.clear()
             self._copies.clear()
+            self._blocks = 0
         else:
             raise ValueError(f"Unsupported KV event: {type(event).__name__}")
 
@@ -877,6 +882,9 @@ class ZmqEventPublisher(EventPublisher):
         last export if that export is at least as new as the stream was when
         the request arrived; otherwise it waits for the next export, which
         the requests waiting with it share.
+    snapshot_max_blocks:
+        Blocks the snapshot state may hold. Past it the publisher logs a
+        warning once, drops the state and answers FAILED from then on.
     """
 
     SHUTDOWN_TIMEOUT: float = 1.0
@@ -917,6 +925,7 @@ class ZmqEventPublisher(EventPublisher):
         topic: str = "",
         bind: Optional[bool] = None,
         snapshot_min_interval: float = DEFAULT_SNAPSHOT_MIN_INTERVAL,
+        snapshot_max_blocks: int = DEFAULT_SNAPSHOT_MAX_BLOCKS,
     ) -> None:
         # Storage
         self._event_queue = Queue[Optional[EventBatch]](maxsize=max_queue_size)
@@ -952,6 +961,7 @@ class ZmqEventPublisher(EventPublisher):
         # requests that wait for a slot or for the interval, in arrival order.
         self._waiting_snapshots: OrderedDict[bytes, tuple[float, int]] = OrderedDict()
         self._snapshot_min_interval = snapshot_min_interval
+        self._snapshot_max_blocks = snapshot_max_blocks
         self._last_seq = -1
         self._publisher_id: Optional[bytes] = (
             None if snapshot_endpoint is None else os.urandom(16)
@@ -1202,6 +1212,8 @@ class ZmqEventPublisher(EventPublisher):
                     "the engine restarts"
                 )
                 self._shadow = None
+            else:
+                self._cap_shadow()
         return _encode_batch(
             pack=self._pack,
             ts=batch.ts,
@@ -1209,6 +1221,19 @@ class ZmqEventPublisher(EventPublisher):
             attn_dp_rank=batch.attn_dp_rank,
             publisher_id=self._publisher_id,
         )
+
+    def _cap_shadow(self) -> None:
+        """Drop the state once it holds more than snapshot_max_blocks blocks;
+        snapshots answer FAILED from then on."""
+        blocks = len(self._shadow)
+        if blocks > self._snapshot_max_blocks:
+            logger.warning(
+                "KV snapshot state holds %d blocks, more than snapshot_max_blocks "
+                "(%d); snapshots are unavailable until the engine restarts",
+                blocks,
+                self._snapshot_max_blocks,
+            )
+            self._shadow = None
 
     def _service_snapshot(self) -> None:
         """Advance bounded snapshot work without blocking live publication."""
@@ -1545,6 +1570,14 @@ class KVEventsConfig(BaseModel):
     so the interval must be shorter.
     """
 
+    snapshot_max_blocks: int = DEFAULT_SNAPSHOT_MAX_BLOCKS
+    """Blocks the snapshot state may hold, a block in two media counted twice.
+    Past it the publisher logs a warning once, drops the state and answers
+    snapshot and cursor requests with FAILED until the engine restarts. A
+    block costs scheduler memory that grows with the page size: roughly
+    0.1 KB at page size 1, 0.2 to 0.3 KB at 16 and up to 2 KB at 256.
+    """
+
     buffer_steps: int = 10_000
     """The number of steps to cache for replay endpoint. Will only save
     events from the last N steps for the replay endpoint.
@@ -1591,6 +1624,12 @@ class KVEventsConfig(BaseModel):
                 f"snapshot_min_interval must be at least 0 and below {timeout:g} "
                 "seconds, how long a snapshot request may wait"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _check_snapshot_max_blocks(self) -> "KVEventsConfig":
+        if self.snapshot_max_blocks < 1:
+            raise ValueError("snapshot_max_blocks must be at least 1")
         return self
 
     @classmethod
