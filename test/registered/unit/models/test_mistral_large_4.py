@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 import sglang.srt.layers.linear as linear_mod
 import sglang.srt.layers.moe.moe_runner.flashinfer_trtllm as fi_trtllm_mod
@@ -52,15 +53,9 @@ from sglang.srt.models.mistral_large_4 import (
 )
 from sglang.srt.runtime_context import get_context, get_model, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
-
-
-def _stub_rmsnorm() -> RMSNorm:
-    norm = object.__new__(RMSNorm)
-    nn.Module.__init__(norm)
-    return norm
 
 
 class _FakeColParallelLinear(nn.Module):
@@ -139,14 +134,14 @@ class TestMistralLarge4DPAttention(CustomTestCase):
             self_model.fc = nn.Linear(
                 2 * int(cfg.hidden_size), int(cfg.hidden_size), bias=False
             )
-            self_model.norm = _stub_rmsnorm()
+            self_model.norm = RMSNorm(int(cfg.hidden_size))
             layer = SimpleNamespace(
                 attention_conv=None,
                 mlp_conv=None,
                 post_self_attn_layernorm=None,
                 post_feedforward_layernorm=None,
-                input_layernorm=_stub_rmsnorm(),
-                post_attention_layernorm=_stub_rmsnorm(),
+                input_layernorm=RMSNorm(int(cfg.hidden_size)),
+                post_attention_layernorm=RMSNorm(int(cfg.hidden_size)),
                 self_attn=SimpleNamespace(
                     rotary_emb=None,
                     o_proj=SimpleNamespace(
@@ -272,9 +267,7 @@ class TestMistralLarge4DPAttention(CustomTestCase):
             model.is_nemotron_35_draft = False
             model.logits_mup_width_multiplier = None
             model._base_logits_gatherer = None
-            mh = object.__new__(MistralLarge4RNNHead)
-            nn.Module.__init__(mh)
-            mh.vocab_shard = None
+            mh = MistralLarge4RNNHead(vocab_size=32, markov_rank=4, hidden_size=64)
             shard_calls = []
             mh.configure_tp_shard = lambda **kwargs: shard_calls.append(kwargs)
             model.markov_head = mh
@@ -393,6 +386,34 @@ class TestMistralLarge4DSparkRNNHead(CustomTestCase):
             torch.testing.assert_close(state.state, ref_state)
 
 
+def _ml4_dspark_draft(*, vocab_size=16, markov_rank=4) -> MistralLarge4DSparkModel:
+    """A one-layer ML4 DSpark draft with hidden size 8, built on CPU."""
+    config = PretrainedConfig(
+        hidden_size=8,
+        num_hidden_layers=1,
+        vocab_size=vocab_size,
+        intermediate_size=16,
+        num_attention_heads=2,
+        kv_lora_rank=4,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=2,
+        v_head_dim=4,
+        hidden_act="silu",
+        markov_rank=markov_rank,
+        markov_head_type="rnn",
+        dspark_draft_input="position_specific",
+        dspark_block_size=4,
+        softmax_tanh_gating=30.0,
+        dflash_config={"block_size": 4, "target_layer_ids": [0, 1]},
+    )
+    # The YaRN rope imports a GPU rotary kernel; these tests never run attention.
+    with (
+        published_topology(),
+        patch.object(dspark_mla_mod, "_plain_yarn_rope", return_value=None),
+    ):
+        return MistralLarge4DSparkModel(config)
+
+
 class TestMistralLarge4DSparkWeightReload(CustomTestCase):
     def test_merged_q_kv_a_weight_rebuilds_in_place(self):
         """A weight reload must refill the merged q/kv_a weight in its first storage,
@@ -407,20 +428,23 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
                 bias=None,
             )
 
-        attn = object.__new__(MistralDSparkMLAAttention)
-        nn.Module.__init__(attn)
-        attn.q_size, attn.hidden_size = 8, 4
-        attn.kv_lora_rank, attn.qk_rope_head_dim = 2, 2
-        attn._q_kv_a_weight = None
-        attn.q_proj, attn.kv_a_proj_with_mqa = _linear(8), _linear(4)
-        attn.build_merged_q_kv_a_weight()
+        attn = SimpleNamespace(
+            q_size=8,
+            hidden_size=4,
+            kv_lora_rank=2,
+            qk_rope_head_dim=2,
+            _q_kv_a_weight=None,
+            q_proj=_linear(8),
+            kv_a_proj_with_mqa=_linear(4),
+        )
+        MistralDSparkMLAAttention.build_merged_q_kv_a_weight(attn)
         first = attn._q_kv_a_weight
         first_ptr = first.data_ptr()
 
         # A loader may rebind the parameter's data rather than write into it.
         new_q = torch.randn(8, 4, dtype=torch.bfloat16)
         attn.q_proj.weight.data = new_q.clone()
-        attn.build_merged_q_kv_a_weight()
+        MistralDSparkMLAAttention.build_merged_q_kv_a_weight(attn)
 
         self.assertEqual(attn._q_kv_a_weight.data_ptr(), first_ptr)
         torch.testing.assert_close(first[:8], new_q)
@@ -447,14 +471,9 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
         """A direct tensor update (update_weights_from_tensor, load_format="direct")
         skips load_weights; the ML4 DSpark draft must still refresh its derived copies."""
         from sglang.srt.model_executor.model_runner_components import weight_updater
-        from sglang.srt.models.dspark_mla import MistralLarge4DSparkModel
 
         torch.manual_seed(0)
-        model = object.__new__(MistralLarge4DSparkModel)
-        nn.Module.__init__(model)
-        model.markov_head = MistralLarge4RNNHead(
-            vocab_size=16, markov_rank=4, hidden_size=8
-        )
+        model = _ml4_dspark_draft()
         model.markov_head._get_split_joint_weights()
         new_w = torch.randn_like(model.markov_head.joint_proj.weight)
         with (
@@ -475,27 +494,9 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
         a direct update must still repack fc and the stacked KV-a weight, not raise."""
         from sglang.srt.model_executor.model_runner_components import weight_updater
 
-        model = object.__new__(MistralLarge4DSparkModel)
-        nn.Module.__init__(model)
-        model.markov_head = MistralLarge4RNNHead(
-            vocab_size=16, markov_rank=4, hidden_size=8
-        )
-        model.confidence_head = None
-        attn = object.__new__(dspark_mla_mod._MistralLarge4DSparkMLAAttention)
-        nn.Module.__init__(attn)
-        attn._q_kv_a_weight = attn._q_kv_a_fp8 = attn._o_proj_fp8 = None
-        attn.o_proj = nn.Linear(4, 4, bias=False)
-        layer = nn.Module()
-        layer.self_attn, layer.mlp = attn, nn.Identity()
-        model.layers = nn.ModuleList([layer])
-        fc = object.__new__(linear_mod.ReplicatedLinear)
-        nn.Module.__init__(fc)
-        fc.quant_method = UnquantizedLinearMethod()
-        fc.weight = nn.Parameter(torch.zeros(8, 16), requires_grad=False)
-        fc.bias = None
-        model.fc = fc
+        model = _ml4_dspark_draft()
+        model.fc = linear_mod.ReplicatedLinear(16, 8, bias=False)
         model._stacked_kv_a_weight = torch.randn(8, 16)
-        model._stacked_kv_a_fp8 = model._fc_fp8 = None
         model.prune_to_ctx_kv_injection()
 
         new_w = torch.randn(8, 16)
@@ -525,11 +526,9 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
             return x.float(), scale
 
         torch.manual_seed(0)
-        model = object.__new__(MistralLarge4DSparkModel)
-        nn.Module.__init__(model)
-        head = MistralLarge4RNNHead(vocab_size=256, markov_rank=32, hidden_size=8)
+        model = _ml4_dspark_draft(vocab_size=256, markov_rank=32)
+        head = model.markov_head
         head._w2_rows = slice(128, 256)
-        model.markov_head = head
         latent = torch.randn(3, 32)
 
         def _bias():
@@ -590,11 +589,12 @@ class TestMistralLarge4DSparkRowParallelReduce(CustomTestCase):
     def test_draft_mlp_reduces_through_tp_group_without_tp_size(self):
         """A row-parallel down_proj exposes tp_group but no tp_size; under DP attention
         reduce_results stays True and the draft MLP must still pick the all-reduce."""
-        mlp = object.__new__(dspark_mla_mod._MistralLarge4DSparkMLP)
-        nn.Module.__init__(mlp)
-        mlp._gate_up_proj_fp8 = mlp._down_proj_fp8 = None
-        mlp.gate_up_proj = lambda t: (t, None)
-        mlp.act_fn = lambda t: t
+        mlp = SimpleNamespace(
+            _gate_up_proj_fp8=None,
+            _down_proj_fp8=None,
+            gate_up_proj=lambda t: (t, None),
+            act_fn=lambda t: t,
+        )
 
         def _fp8_linear(x, fp8_copy, fallback, *, all_reduce=None):
             return x
@@ -611,7 +611,9 @@ class TestMistralLarge4DSparkRowParallelReduce(CustomTestCase):
                 with patch.object(
                     dspark_mla_mod, "_fp8_linear", side_effect=_fp8_linear
                 ) as linear:
-                    mlp(torch.ones(2, 4))
+                    dspark_mla_mod._MistralLarge4DSparkMLP.forward(
+                        mlp, torch.ones(2, 4)
+                    )
                 self.assertIs(linear.call_args_list[-1].kwargs["all_reduce"], expected)
 
 

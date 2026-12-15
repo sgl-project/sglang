@@ -36,7 +36,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
@@ -705,22 +705,23 @@ class TestDSparkWritesItsRing(CustomTestCase):
             captured.append(forward_batch)
             raise _DraftForwardReached
 
-        proposer = DraftBlockProposer.__new__(DraftBlockProposer)
-        proposer.draft_model = SimpleNamespace()
-        proposer.draft_model_runner = SimpleNamespace(
-            device=torch.device("cpu"),
-            attn_backend=SimpleNamespace(needs_cpu_seq_lens=False),
-            decode_cuda_graph_runner=None,
-            runner_ids=object(),
-            forward=draft_forward,
-        )
-        proposer.gamma = proposer.query_token_num = block - 1
-        proposer._mask_token_id = 0
-        proposer._draft_block_ids_buf = None
-        proposer._draft_block_spec_info = None
-        proposer._dp_moe_sync = False
-        proposer._num_token_non_padded = None
-        proposer.deferred_draft_kv = None
+        with published_topology():
+            proposer = DraftBlockProposer(
+                draft_model=SimpleNamespace(sample_from_anchor=True),
+                draft_model_runner=SimpleNamespace(
+                    device=torch.device("cpu"),
+                    attn_backend=SimpleNamespace(needs_cpu_seq_lens=False),
+                    decode_cuda_graph_runner=None,
+                    runner_ids=object(),
+                    forward=draft_forward,
+                ),
+                gamma=block - 1,
+                mask_token_id=0,
+                draft_block_spec_info=None,
+                tp_sync=None,
+                random_seed=0,
+                greedy_draft=True,
+            )
         with self.assertRaises(_DraftForwardReached):
             proposer._run_forward(
                 batch=SimpleNamespace(
@@ -741,14 +742,13 @@ class TestDSparkWritesItsRing(CustomTestCase):
         self.assertTrue(torch.equal(captured[0].out_cache_loc, draft_block))
         self.assertIsNone(captured[0].out_cache_loc_virtual)
 
-        executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
-        executor.kv_injector = injector
-        executor.verify_num_draft_tokens = block
+        executor = SimpleNamespace(kv_injector=injector, verify_num_draft_tokens=block)
         hidden = torch.zeros(bs * block, 2)
         for run_compact in (False, True):
             with self.subTest(run_compact=run_compact):
                 injector.inject_target_hidden.reset_mock()
-                executor.commit_hidden(
+                TargetVerifyExecutor.commit_hidden(
+                    executor,
                     batch=SimpleNamespace(
                         seq_lens=seq_lens, req_pool_indices=req_pool_indices
                     ),
