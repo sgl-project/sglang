@@ -3872,6 +3872,8 @@ class Scheduler(
     ) -> Optional[str]:
         """Set the request's adapter id from its adapter name, before its Req
         and extra_key are built; returns the error that rejects it."""
+        if recv_req.lora_name is None and recv_req.lora_id is None:
+            return None
         if self.lora_catalog is None:
             # Without LoRA, a client's id only namespaces the prefix cache.
             return None

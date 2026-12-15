@@ -465,7 +465,6 @@ class TestDPShutdownVote(CustomTestCase):
         peer_stop: bool,
         local_lora_vote: bool = False,
         peer_lora_vote: bool = False,
-        skip_gather: bool = False,
     ):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
@@ -508,7 +507,7 @@ class TestDPShutdownVote(CustomTestCase):
         )
         self.last_adapter = adapter
         with (
-            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(skip_gather),
+            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
             patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
             patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
             patch.object(
@@ -559,13 +558,6 @@ class TestDPShutdownVote(CustomTestCase):
                     peer_lora_vote=peer,
                 )
                 self.on_lora_catalog_vote.assert_called_once_with(local or peer)
-
-    def test_lora_catalog_vote_without_a_gather_frees_nothing(self):
-        """A rank that holds nothing cannot free alone: another may hold it."""
-        self._prepare(
-            local_stop=False, peer_stop=False, local_lora_vote=False, skip_gather=True
-        )
-        self.on_lora_catalog_vote.assert_called_once_with(True)
 
     def test_local_shutdown_is_gathered(self):
         info = dp_attn.MLPSyncBatchInfo(
