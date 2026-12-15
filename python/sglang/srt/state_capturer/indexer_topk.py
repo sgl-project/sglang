@@ -1,4 +1,10 @@
+import atexit
+import ctypes
 import logging
+import mmap
+import os
+import weakref
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -14,7 +20,7 @@ from sglang.srt.runtime_context import (
     is_scheduler_io_rank,
     max_prefill_buffer_tokens,
 )
-from sglang.srt.state_capturer.base import BaseTopkCapturer
+from sglang.srt.state_capturer.base import BaseHostCache, BaseTopkCapturer, _GB
 from sglang.srt.state_capturer.indexer_topk_codec import (
     ZSTD,
     decode_indexer_topk,
@@ -22,6 +28,185 @@ from sglang.srt.state_capturer.indexer_topk_codec import (
 )
 
 logger = logging.getLogger(__name__)
+
+_FALLOC_FL_KEEP_SIZE = 0x01
+_FALLOC_FL_PUNCH_HOLE = 0x02
+_DEFAULT_NVME_EVICT_BYTES = 2 * _GB
+_LIBC_FALLOCATE = None
+
+
+def _get_libc_fallocate():
+    global _LIBC_FALLOCATE
+    if _LIBC_FALLOCATE is False:
+        return None
+    if _LIBC_FALLOCATE is not None:
+        return _LIBC_FALLOCATE
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.fallocate
+        fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64]
+        fn.restype = ctypes.c_int
+        _LIBC_FALLOCATE = fn
+        return fn
+    except (AttributeError, OSError):
+        _LIBC_FALLOCATE = False
+        return None
+
+
+def _punch_hole_keep_size(fd: int, nbytes: int) -> None:
+    if fd < 0 or nbytes <= 0:
+        return
+    fn = _get_libc_fallocate()
+    if fn is None:
+        return
+    fn(fd, _FALLOC_FL_PUNCH_HOLE | _FALLOC_FL_KEEP_SIZE, 0, nbytes)
+
+
+class NvmeMmapHostCache(BaseHostCache):
+    """Sparse NVMe file-backed mmap host cache for large indexer top-k pools.
+
+    Unlike BaseHostCache, indexer_topk rows are only indexed on CPU and can span
+    hundreds of GiB of virtual KV token slots (e.g. >800 GiB on DeepSeek-V4.1
+    hybrid SWA pools). Backing the table with an unpinned sparse file on
+    node-local NVMe keeps startup allocation at 0 bytes RSS / 0 disk blocks,
+    evicts clean page-cache pages periodically so host RSS stays bounded by a
+    few GiB, and punches holes on flush_cache() to release NVMe blocks between
+    RL rollout steps.
+    """
+
+    def __init__(
+        self,
+        num_tokens: int,
+        num_layers: int,
+        topk_size: int,
+        name: str,
+        dtype: torch.dtype = torch.int32,
+        cache_dir: Optional[str] = None,
+        evict_interval_bytes: Optional[int] = None,
+    ):
+        self.num_tokens = num_tokens
+        self.num_layers = num_layers
+        self.topk_size = topk_size
+        self.name = name
+        self._destroyed = False
+        self._fd = -1
+        self._mm: Optional[mmap.mmap] = None
+        self._written_bytes_since_evict = 0
+        self._evict_interval_bytes = (
+            evict_interval_bytes
+            if evict_interval_bytes is not None
+            else int(
+                os.environ.get(
+                    "SGLANG_INDEXER_NVME_EVICT_BYTES", str(_DEFAULT_NVME_EVICT_BYTES)
+                )
+            )
+        )
+        root = Path(
+            cache_dir
+            or os.environ.get(
+                "SGLANG_INDEXER_NVME_CACHE_DIR", "/var/tmp/sglang-indexer-cache"
+            )
+        )
+        root.mkdir(parents=True, exist_ok=True)
+        self._path = root / f"{name}_{os.getpid()}_{id(self):x}.mmap"
+
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        self._nbytes = int(num_tokens) * int(num_layers) * int(topk_size) * elem_size
+        if self._nbytes > 0:
+            self._fd = os.open(
+                str(self._path), os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600
+            )
+            os.ftruncate(self._fd, self._nbytes)
+            self._mm = mmap.mmap(
+                self._fd,
+                self._nbytes,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+            )
+            self.buffer: Optional[torch.Tensor] = torch.frombuffer(
+                self._mm, dtype=dtype
+            ).view(num_tokens, num_layers, topk_size)
+        else:
+            self.buffer = torch.empty(
+                (num_tokens, num_layers, topk_size), dtype=dtype, device="cpu"
+            )
+
+        self_ref = weakref.ref(self)
+        atexit.register(lambda: (obj := self_ref()) is not None and obj.destroy())
+        logger.info(
+            "NvmeMmapHostCache[%s] mapped sparse NVMe file %s: shape=(%d, %d, %d), "
+            "virtual_size=%.2f GB, initial_disk_bytes=0",
+            self.name,
+            self._path,
+            num_tokens,
+            num_layers,
+            topk_size,
+            self._nbytes / _GB,
+        )
+
+    def write_rows(self, out_cache_loc: torch.Tensor, topk: torch.Tensor) -> None:
+        if self.buffer is None or out_cache_loc.numel() == 0:
+            return
+        self.buffer[out_cache_loc] = topk
+        self._written_bytes_since_evict += topk.numel() * topk.element_size()
+        if (
+            self._evict_interval_bytes > 0
+            and self._written_bytes_since_evict >= self._evict_interval_bytes
+        ):
+            self.evict_page_cache()
+
+    def read_rows(self, cache_pool_idx: torch.Tensor) -> torch.Tensor:
+        assert self.buffer is not None, "NvmeMmapHostCache has been destroyed"
+        out = self.buffer[cache_pool_idx]
+        if (
+            out.numel() > 0
+            and out.untyped_storage().data_ptr()
+            == self.buffer.untyped_storage().data_ptr()
+        ):
+            out = out.clone()
+        return out
+
+    def evict_page_cache(self) -> None:
+        self._written_bytes_since_evict = 0
+        if self._fd < 0 or self._mm is None or self._nbytes <= 0:
+            return
+        os.fdatasync(self._fd)
+        self._mm.madvise(mmap.MADV_DONTNEED)
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            os.posix_fadvise(self._fd, 0, self._nbytes, os.POSIX_FADV_DONTNEED)
+
+    def on_flush_cache(self) -> None:
+        self._written_bytes_since_evict = 0
+        if self._fd < 0 or self._mm is None or self._nbytes <= 0:
+            return
+        _punch_hole_keep_size(self._fd, self._nbytes)
+        self._mm.madvise(mmap.MADV_DONTNEED)
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            os.posix_fadvise(self._fd, 0, self._nbytes, os.POSIX_FADV_DONTNEED)
+
+    def destroy(self) -> None:
+        if self._destroyed:
+            return
+        self._destroyed = True
+        self.buffer = None
+        try:
+            self._path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if self._fd >= 0 and self._nbytes > 0:
+            _punch_hole_keep_size(self._fd, self._nbytes)
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            except BufferError:
+                pass
+            self._mm = None
+        if self._fd >= 0:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = -1
 
 
 class IndexerTopkCapturer(BaseTopkCapturer):
@@ -48,9 +233,20 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             max_running_requests * draft_tokens,
         )
 
-        # Every attention-TP rank scores replicated indexers identically; only the
-        # scheduler I/O rank sends outputs and needs device/host capture buffers.
+        # Every attention-TP rank attends the same top-k, by rank 0's broadcast or by
+        # scoring a replicated indexer identically; only the scheduler I/O rank's
+        # rows reach the client, so only it keeps device/host capture buffers.
         keeps_rows = is_scheduler_io_rank()
+        nvme_host_cache = (
+            NvmeMmapHostCache(
+                num_tokens=num_tokens,
+                num_layers=self.num_indexer_layers,
+                topk_size=self.index_topk,
+                name="indexer_topk",
+            )
+            if keeps_rows
+            else None
+        )
         super().__init__(
             num_tokens=num_tokens,
             max_batch_size=max_batch_size,
@@ -58,8 +254,9 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             topk_size=self.index_topk,
             device=device,
             name="indexer_topk",
-            allocate_host_cache=keeps_rows,
+            allocate_host_cache=False,
             allocate_device_cache=keeps_rows,
+            host_cache=nvme_host_cache,
         )
 
     def capture(self, layer_id: int, topk_indices: torch.Tensor):

@@ -92,6 +92,15 @@ class BaseHostCache:
             _cuda_host_unregister(self.buffer)
         self.buffer = None
 
+    def write_rows(self, out_cache_loc: torch.Tensor, topk: torch.Tensor) -> None:
+        self.buffer[out_cache_loc] = topk
+
+    def read_rows(self, cache_pool_idx: torch.Tensor) -> torch.Tensor:
+        return self.buffer[cache_pool_idx]
+
+    def on_flush_cache(self) -> None:
+        pass
+
     def get_buffer_size_bytes(self):
         return get_tensor_size_bytes(self.buffer)
 
@@ -121,7 +130,7 @@ class TopkCaptureOutput:
         self.topk = fn(self.topk)
 
     def finalize(self):
-        self.host_cache.buffer[self.out_cache_loc] = self.topk
+        self.host_cache.write_rows(self.out_cache_loc, self.topk)
 
 
 class BaseTopkCapturer:
@@ -137,6 +146,7 @@ class BaseTopkCapturer:
         allocate_host_cache: bool = True,
         allocate_device_cache: bool = True,
         host_dtype: torch.dtype = torch.int32,
+        host_cache: Optional[BaseHostCache] = None,
     ):
         """device_topk_size defaults to topk_size; pass a different value when
         the device buffer needs extra columns (e.g. fused shared experts) that
@@ -152,16 +162,20 @@ class BaseTopkCapturer:
         )
 
         self.host_cache = (
-            BaseHostCache(
-                num_tokens=num_tokens,
-                num_layers=num_layers,
-                topk_size=topk_size,
-                name=name,
-                device=device,
-                dtype=host_dtype,
+            host_cache
+            if host_cache is not None
+            else (
+                BaseHostCache(
+                    num_tokens=num_tokens,
+                    num_layers=num_layers,
+                    topk_size=topk_size,
+                    name=name,
+                    device=device,
+                    dtype=host_dtype,
+                )
+                if allocate_host_cache
+                else None
             )
-            if allocate_host_cache
-            else None
         )
         self.device_cache = (
             BaseDeviceCache(
@@ -185,6 +199,10 @@ class BaseTopkCapturer:
     def destroy(self):
         if self.has_host_cache:
             self.host_cache.destroy()
+
+    def on_flush_cache(self) -> None:
+        if self.has_host_cache:
+            self.host_cache.on_flush_cache()
 
     def _get_local_slice(
         self,
@@ -228,7 +246,7 @@ class BaseTopkCapturer:
             .cpu()
             .clone()
         )
-        return self.host_cache.buffer[cache_pool_idx]
+        return self.host_cache.read_rows(cache_pool_idx)
 
     def on_forward_end(
         self,
@@ -265,5 +283,5 @@ class BaseTopkCapturer:
                 host_cache=self.host_cache,
             )
         out_cache_loc_cpu = out_cache_loc.cpu()
-        self.host_cache.buffer[out_cache_loc_cpu] = rows.cpu()
+        self.host_cache.write_rows(out_cache_loc_cpu, rows.cpu())
         return None

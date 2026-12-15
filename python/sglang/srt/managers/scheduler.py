@@ -411,7 +411,10 @@ from sglang.srt.speculative.spec_sampling_mask import (
     validate_spec_sampling_mask_request,
 )
 from sglang.srt.speculative.uno_validation import validate_uno_request
-from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
+from sglang.srt.state_capturer.indexer_topk import (
+    destroy_global_indexer_capturer,
+    get_global_indexer_capturer,
+)
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
 from sglang.srt.state_capturer.routed_experts_forcing import (
     admit_forcing_request,
@@ -6353,6 +6356,8 @@ class Scheduler(
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()
+            if (indexer_capturer := get_global_indexer_capturer()) is not None:
+                indexer_capturer.on_flush_cache()
             self.grammar_manager.clear()
             self.metrics_reporter.reset_metrics()
 

@@ -45,7 +45,7 @@ from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
-from sglang.srt.state_capturer.base import BaseTopkCapturer
+from sglang.srt.state_capturer.base import BaseHostCache, BaseTopkCapturer
 from sglang.test.test_utils import CustomTestCase
 
 _DEV = "cpu"
@@ -98,6 +98,12 @@ def _build_composite(ps, n_full_pages=16, n_swa_pages=8):
         IdSpaceKind.SLIDING_WINDOW
     ].write
     return allocator
+
+
+def _host_cache(buffer):
+    cache = object.__new__(BaseHostCache)
+    cache.buffer = buffer
+    return cache
 
 
 def _plain_id_spaces():
@@ -570,10 +576,8 @@ class TestWriteIds(CustomTestCase):
                 cap.topk_size = 1
                 expected = torch.arange(len(virt), dtype=torch.int32).reshape(-1, 1, 1)
                 cap.device_cache = SimpleNamespace(buffer=expected)
-                cap.host_cache = SimpleNamespace(
-                    buffer=torch.zeros(
-                        src.capture_token_capacity(1), 1, 1, dtype=torch.int32
-                    )
+                cap.host_cache = _host_cache(
+                    torch.zeros(src.capture_token_capacity(1), 1, 1, dtype=torch.int32)
                 )
                 fb = _FakeForwardBatch(out_cache_loc=virt)
                 fb.out_cache_loc_virtual = virt
@@ -664,8 +668,8 @@ class TestWriteIds(CustomTestCase):
                         cap.device_cache = SimpleNamespace(
                             buffer=torch.cat([expected, expected.new_zeros(2, 2, 2)])
                         )
-                        cap.host_cache = SimpleNamespace(
-                            buffer=torch.zeros(capacity, 2, 2, dtype=torch.int32)
+                        cap.host_cache = _host_cache(
+                            torch.zeros(capacity, 2, 2, dtype=torch.int32)
                         )
                         result = cap.on_forward_end(
                             fb, False, None, no_copy_to_cpu=overlap
