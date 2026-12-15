@@ -226,6 +226,7 @@ def prepare_flashinfer_cudnn_vision_attention_metadata(
     device: torch.device,
     *,
     elem_per_token: int,
+    max_seqlen: Optional[int] = None,
 ) -> VisionAttentionMetadata:
     cu_seqlens = cu_seqlens.to(device=device, dtype=torch.int32, non_blocking=True)
     seq_lens = cu_seqlens[1:] - cu_seqlens[:-1]
@@ -243,8 +244,8 @@ def prepare_flashinfer_cudnn_vision_attention_metadata(
         padded_seq_lens = seq_lens
 
     elem_indptrs = padded_indptrs * elem_per_token
-    real_max_seqlen = int(seq_lens.max().item())
-    max_seqlen = next(
+    real_max_seqlen = int(seq_lens.max().item()) if max_seqlen is None else max_seqlen
+    flashinfer_max_seqlen = next(
         (size for size in FLASHINFER_MAX_SEQLEN_BUCKETS if size >= real_max_seqlen),
         math.ceil(real_max_seqlen / FLASHINFER_MAX_SEQLEN_BUCKETS[-1])
         * FLASHINFER_MAX_SEQLEN_BUCKETS[-1],
@@ -252,9 +253,10 @@ def prepare_flashinfer_cudnn_vision_attention_metadata(
     return prepare_vision_attention_metadata(
         cu_seqlens,
         device=device,
+        max_seqlen=real_max_seqlen,
         packed_indptrs=torch.cat([elem_indptrs] * 3),
         sequence_lengths=padded_seq_lens.view(-1, 1, 1, 1),
-        flashinfer_max_seqlen=max_seqlen,
+        flashinfer_max_seqlen=flashinfer_max_seqlen,
     )
 
 

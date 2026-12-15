@@ -32,6 +32,7 @@ from sglang.kernels.ops.attention.vision_rope import (
     PreparedInplaceComplexRoPE,
     apply_fused_qk_complex_rope_inplace,
 )
+from sglang.srt.hf_transformers.mistral_utils import build_pixtral_image_processor
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     FLASHINFER_WORKSPACE_SIZE_BYTES,
@@ -212,6 +213,9 @@ class PixtralForConditionalGeneration(nn.Module):
             use_tp=not self.use_data_parallel,
         )
 
+    def should_apply_lora(self, module_name: str) -> bool:
+        return module_name.startswith("language_model.")
+
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
@@ -335,6 +339,11 @@ class PixtralForConditionalGeneration(nn.Module):
     def preprocess_mm_for_encoder(self, mm_data, modality, config, *, image_processor):
         if modality != Modality.IMAGE:
             raise ValueError("Pixtral supports images only")
+        if image_processor is None:
+            image_processor = getattr(self, "_fallback_image_processor", None)
+            if image_processor is None:
+                image_processor = build_pixtral_image_processor(self.config)
+                self._fallback_image_processor = image_processor
         patch = self.vision_args.patch_size
         merge = self.vision_args.spatial_merge_size
         options = dict(config.get("image", {}))
@@ -391,6 +400,12 @@ class PixtralForConditionalGeneration(nn.Module):
             (unit.shape[-2] // patch_size, unit.shape[-1] // patch_size)
             for unit in units
         ]
+        side = self.vision_args.image_size // patch_size
+        if any(rows > side or cols > side for rows, cols in grid_dims):
+            raise ValueError(
+                f"An image's patch grid exceeds the {side}x{side} RoPE table; "
+                f"resize images to at most {self.vision_args.image_size} pixels per side."
+            )
         patches = [rows * cols for rows, cols in grid_dims]
         if self.vision_args.mm_projector_id == PATCH_MERGE:
             merge = self.vision_args.spatial_merge_size
@@ -731,18 +746,20 @@ def _prepare_pixtral_vision_attention_metadata(
     # The varlen backends read the device copy in forward_metadata; SDPA reads the
     # host offsets, so no layer has to copy them back.
     cu_seqlens = torch.tensor([0, *itertools.accumulate(seqlens)], dtype=torch.int32)
+    max_seqlen = max(seqlens) if seqlens else 0
     first_attn = layers[0].attention if layers else None
     if first_attn is not None and first_attn.qkv_backend_name == "flashinfer_cudnn":
         forward_metadata = prepare_flashinfer_cudnn_vision_attention_metadata(
             cu_seqlens,
             device=device,
             elem_per_token=first_attn.q_size,
+            max_seqlen=max_seqlen,
         )
     else:
         forward_metadata = prepare_vision_attention_metadata(
             cu_seqlens,
             device=device,
-            max_seqlen=max(seqlens) if seqlens else 0,
+            max_seqlen=max_seqlen,
             actual_seq_lengths_cpu=cu_seqlens[1:].tolist(),
         )
     return cu_seqlens, forward_metadata

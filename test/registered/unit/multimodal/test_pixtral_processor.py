@@ -76,6 +76,27 @@ class TestPixtralProcessor(CustomTestCase):
             expected = processor(images=[image], patch_size=28, return_tensors="pt")
             torch.testing.assert_close(item.feature, expected["pixel_values"])
 
+    def test_encoder_preprocess_falls_back_when_image_processor_is_none(self):
+        images = [Image.new("RGB", (224, 224), "red")]
+        tower = SimpleNamespace(
+            config=SimpleNamespace(
+                vision_config=SimpleNamespace(
+                    patch_size=14, image_size=1024, spatial_merge_size=2
+                )
+            ),
+            vision_args=SimpleNamespace(patch_size=14, spatial_merge_size=2),
+        )
+        batch = PixtralForConditionalGeneration.preprocess_mm_for_encoder(
+            tower,
+            images,
+            Modality.IMAGE,
+            {},
+            image_processor=None,
+        )
+        self.assertEqual(batch["image_grid_thw"].tolist(), [[1, 16, 16]])
+        self.assertEqual(len(batch.mm_items), 1)
+        self.assertIsNotNone(tower._fallback_image_processor)
+
     def test_remote_encoder_mixed_image_rows(self):
         processor = self._make_processor()
         processor.IM_TOKEN_ID = 2

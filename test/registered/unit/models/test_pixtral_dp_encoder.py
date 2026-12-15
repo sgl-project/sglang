@@ -7,10 +7,13 @@ them would, in image order.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.configs.model_config import is_encoderless_language_only_model
 from sglang.srt.layers.linear import LinearBase
+from sglang.srt.managers.mm_schedule import _can_skip_pre_embed_feature_move
 from sglang.srt.models import pixtral
 from sglang.srt.runtime_context import get_exec, get_parallel, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -153,6 +156,48 @@ class TestPixtralDpEncoder(CustomTestCase):
                 with _as_rank(self.group, rank):
                     results.append(self.model.get_image_feature(items))
         return results
+
+    @torch.no_grad()
+    def test_oversized_image_raises_before_collectives_on_every_rank(self):
+        """Every rank—including idle ones—rejects an image past the RoPE table before
+        entering any collective."""
+        oversized = SimpleNamespace(feature=torch.randn(1, 3, 72, 16))
+        for rank in range(TP):
+            with _as_rank(self.group, rank):
+                with self.assertRaisesRegex(ValueError, "RoPE table"):
+                    self.model.get_image_feature([oversized])
+        self.assertEqual(self.group.sent, {})
+
+    def test_lora_and_encoder_guards(self):
+        self.assertTrue(
+            self.model.should_apply_lora(
+                "language_model.model.layers.0.self_attn.qkv_proj"
+            )
+        )
+        self.assertFalse(
+            self.model.should_apply_lora(
+                "vision_encoder.transformer.layers.0.attention.qkv_proj"
+            )
+        )
+        self.assertTrue(_can_skip_pre_embed_feature_move(self.model.get_image_feature))
+        self.assertTrue(
+            is_encoderless_language_only_model(["PixtralForConditionalGeneration"])
+        )
+
+    def test_flashinfer_cudnn_metadata_uses_cpu_max_seqlen(self):
+        layer = SimpleNamespace(
+            attention=SimpleNamespace(qkv_backend_name="flashinfer_cudnn", q_size=64)
+        )
+        seqlens = [16, 40, 24]
+        with patch.object(
+            torch.Tensor, "item", side_effect=AssertionError("unexpected sync")
+        ):
+            _, meta = pixtral._prepare_pixtral_vision_attention_metadata(
+                seqlens, [layer], torch.device("cpu")
+            )
+        self.assertEqual(meta.max_seqlen, 40)
+        self.assertIsNotNone(meta.flashinfer_max_seqlen)
+        self.assertGreaterEqual(meta.flashinfer_max_seqlen, 40)
 
 
 if __name__ == "__main__":

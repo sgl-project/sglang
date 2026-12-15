@@ -804,13 +804,10 @@ def load_mistral_config(
     return loaded_config
 
 
-def wrap_as_pixtral(processor, config):
-    """Wrap a tokenizer as a PixtralProcessor for Mistral vision models."""
+def build_pixtral_image_processor(config):
+    """Build a PixtralImageProcessor from a model config's vision_config."""
     from transformers.models.pixtral.image_processing_pixtral import (
         PixtralImageProcessor,
-    )
-    from transformers.models.pixtral.processing_pixtral import (
-        PixtralProcessor as HFPixtralProcessor,
     )
 
     vision_config = config.vision_config
@@ -819,16 +816,26 @@ def wrap_as_pixtral(processor, config):
     spatial_merge_size = getattr(vision_config, "spatial_merge_size", 1)
 
     effective_patch = patch_size * spatial_merge_size
-    image_processor = PixtralImageProcessor(
+    return PixtralImageProcessor(
         do_resize=True,
         size={"longest_edge": image_size},
         patch_size={"height": effective_patch, "width": effective_patch},
     )
+
+
+def wrap_as_pixtral(processor, config):
+    """Wrap a tokenizer as a PixtralProcessor for Mistral vision models."""
+    from transformers.models.pixtral.processing_pixtral import (
+        PixtralProcessor as HFPixtralProcessor,
+    )
+
+    vision_config = config.vision_config
+    image_processor = build_pixtral_image_processor(config)
     return HFPixtralProcessor(
         image_processor=image_processor,
         tokenizer=processor,
-        patch_size=patch_size,
-        spatial_merge_size=spatial_merge_size,
+        patch_size=vision_config.patch_size,
+        spatial_merge_size=getattr(vision_config, "spatial_merge_size", 1),
     )
 
 
