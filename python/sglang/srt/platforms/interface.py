@@ -135,6 +135,14 @@ class SRTPlatform(DeviceMixin):
         """Return the default draft attention backend for an algorithm."""
         raise NotImplementedError
 
+    def uses_unaligned_decode_graph_buckets(self, server_args: Any) -> bool:
+        """Whether the platform runner owns decode alignment and compilation.
+
+        An opting-in runner gets the configured positive batch sizes that fit
+        the request pool. SGLang does not add padding or torch.compile buckets.
+        """
+        return False
+
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.
 
