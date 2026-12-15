@@ -13,7 +13,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _FakeAllocator(BaseTokenToKVPoolAllocator):
@@ -105,6 +105,9 @@ class _FakeReq:
         self.output_ids = []
         self.extra_key = None
         self.cache_salt = None
+        self.media_prefix_identity = None
+        self._user_cache_salt = None
+        self.shares_history = False
         self.last_node = None
         self.swa_branching_seqlen = None
         self.lock = None
@@ -148,6 +151,22 @@ def test_finished_turn_leaves_its_record_in_the_slot():
     assert slot.kv.window_evicted_seqlens == {"swa": 2}
     assert req.kv is not record
     assert req.swa_branching_seqlen is None
+
+
+def test_a_turn_shares_only_under_its_sessions_tree_namespace():
+    """Inserting a turn's KV under another key namespace than its session's
+    (new media, another cache salt) would own it twice."""
+    tree_cache = _single_row_cache()
+    _finished_turn(
+        tree_cache, _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)
+    )
+    for salt, publishes in ((None, True), ("sglang-mm-v1:other", False)):
+        turn = _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)
+        turn.shares_history = True
+        turn.cache_salt = salt
+        tree_cache.match_prefix(SimpleNamespace(req=turn, key=list(range(5))))
+        assert turn.shares_history is publishes, salt
+        assert tree_cache.session.checkpoints_into_tree(turn) is publishes, salt
 
 
 def test_preabort_detaches_session_and_preserves_slot():
