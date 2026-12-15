@@ -117,6 +117,7 @@ from sglang.srt.managers.tokenizer_manager import (
 )
 from sglang.srt.mem_cache.hicache_storage import merge_scheduler_info_layouts
 from sglang.srt.observability import metrics_collector
+from sglang.srt.observability.gpu_wait import preload_gpu_wait_library
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_TOKENIZER,
     resolve_collector_class,
@@ -1280,9 +1281,10 @@ class Engine(EngineScoreMixin, EngineBase):
         launch_kwargs = (
             {"placement_group": placement_group} if placement_group is not None else {}
         )
-        scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
-            server_args, port_args, run_scheduler_process_func, **launch_kwargs
-        )
+        with preload_gpu_wait_library():
+            scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
+                server_args, port_args, run_scheduler_process_func, **launch_kwargs
+            )
         scheduler_init_result.engine_info_bootstrap_server = (
             engine_info_bootstrap_server
         )

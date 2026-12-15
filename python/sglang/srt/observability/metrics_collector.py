@@ -1172,6 +1172,8 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 f" forward_overlap ({', '.join(FORWARD_OVERLAP_CATEGORIES)}):"
                 " full=both endpoints active, partial=one, none=no observed overlap"
                 " (including unavailable timing). Not exact overlapped/exposed seconds."
+                " With SGLANG_ENABLE_METRICS_GPU_WAIT, wait_gpu is the time blocked"
+                " waiting for the device, moved out of the stage it happened in."
             ),
             labelnames=list(labels.keys()) + ["category", "forward_overlap"],
         )
