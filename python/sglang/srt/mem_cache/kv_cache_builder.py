@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
+from sglang.srt.mem_cache.mm_cache_capacity import log_embedding_cache_capacity
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import (
     fixed_host_token_capacity,
@@ -436,6 +437,21 @@ def _enable_media_prefix_tree(model_config, model_impl, disable_radix_cache) -> 
     )
 
 
+def _kv_pool_token_count(token_to_kv_pool_allocator) -> Optional[int]:
+    """Number of tokens the KV cache holds, for reporting the cache trade-off."""
+    size = getattr(token_to_kv_pool_allocator, "size_full", None)
+    if isinstance(size, int):
+        return size
+    size = getattr(token_to_kv_pool_allocator, "size", None)
+    return size if isinstance(size, int) else None
+
+
+def _loaded_model(tp_worker):
+    """The loaded model, when this process holds it."""
+    runner = getattr(tp_worker, "model_runner", None)
+    return getattr(runner, "model", None) if runner is not None else None
+
+
 def build_kv_cache(
     *,
     server_args: ServerArgs,
@@ -609,6 +625,15 @@ def build_kv_cache(
     embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
     host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
     init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
+
+    if embedding_cache_size > 0 and model_config.is_multimodal:
+        log_embedding_cache_capacity(
+            budget_bytes=embedding_cache_size << 20,
+            model=_loaded_model(tp_worker),
+            model_name=model_config.model_path,
+            kv_pool_tokens=_kv_pool_token_count(token_to_kv_pool_allocator),
+            host_budget_bytes=host_cache_size << 20,
+        )
 
     return KVCacheBuildResult(
         is_hybrid_swa=is_hybrid_swa,
