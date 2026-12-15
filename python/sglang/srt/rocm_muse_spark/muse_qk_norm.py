@@ -42,7 +42,7 @@ def _qk_norm_kernel(
     D: tl.constexpr,
     HAS_ROPE: tl.constexpr,
 ):
-    t = tl.program_id(0)
+    t = tl.program_id(0).to(tl.int64)
     offs_q = tl.arange(0, HQ * D)
     q = tl.load(Q + t * q_stride + offs_q).to(tl.float32)
     q2 = tl.reshape(q, (HQ, D))
