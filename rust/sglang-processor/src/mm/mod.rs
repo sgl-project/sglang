@@ -6,7 +6,7 @@ mod video;
 use dynamo_multimodal::audio::decode::{
     self as audio, DecodeLimits as AudioDecodeLimits, decode_wav_pcm16,
 };
-use dynamo_multimodal::engine_fields::{EngineField, FieldLayout};
+use dynamo_multimodal::engine_fields::{EngineField, FieldLayout, rename};
 use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb_exif_transposed};
 use dynamo_multimodal::image::resize::Resample;
 use dynamo_multimodal::processor::{
@@ -94,8 +94,9 @@ impl MmProcessor {
             max_pixels: Some(PIL_DECOMPRESSION_BOMB_PIXELS),
             ..DecodeLimits::default()
         };
+        let spec = spec::exif_transposed(spec)?;
         Ok(Self {
-            exif_rgb: !spec::family_decode(&spec),
+            exif_rgb: spec::host_exif(&spec),
             binding: spec::binding(&spec),
             family: build_processor(spec).map_err(mm_error)?,
             limits,
@@ -276,23 +277,16 @@ impl MmProcessor {
     /// One item's feature and model kwargs as SGLang passes them. Engine fields are
     /// lowered to a batch of one item, and their float field is the feature.
     fn model_inputs(&self, item: ProcessedItem) -> Result<(Tensor, NamedTensors), MmError> {
-        let kwarg = |name: &str| {
-            let (_, sglang) = self.binding.kwargs.iter().find(|(own, _)| *own == name)?;
-            Some(sglang.to_string())
+        let Some(names) = &self.binding.names else {
+            return Ok((item.feature, NamedTensors::new()));
         };
-        if !self.binding.engine_fields {
-            let kwargs = (item.aux.into_iter())
-                .filter_map(|(name, tensor)| Some((kwarg(&name)?, tensor)))
-                .collect();
-            return Ok((item.feature, kwargs));
-        }
         let (mut feature, mut kwargs) = (None, NamedTensors::new());
         for EngineField {
             name,
             mut value,
             layout,
             ..
-        } in self.family.engine_fields(item)?
+        } in rename(self.family.engine_fields(item)?, names)?
         {
             if layout == FieldLayout::Batched {
                 value.shape.insert(0, 1);
@@ -301,8 +295,8 @@ impl MmProcessor {
                 if feature.replace(value).is_some() {
                     return Err(MmError::internal(format!("a second float field {name:?}")));
                 }
-            } else if let Some(name) = kwarg(name) {
-                kwargs.push((name, value));
+            } else {
+                kwargs.push((name.into_owned(), value));
             }
         }
         let feature = feature.ok_or_else(|| MmError::internal("no float engine field"))?;
