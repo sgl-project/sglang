@@ -30,6 +30,10 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import base as rope_base
 from sglang.srt.layers.rotary_embedding import factory as rope_factory
+from sglang.srt.managers.utils import (
+    get_input_length_error,
+    get_request_length_limits,
+)
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
     forward_context,
@@ -865,6 +869,103 @@ class TestModernBertAttentionDP(CustomTestCase):
             per_rank = config.num_attention_heads // 2
             self.assertEqual(model_config.get_num_kv_heads(2, 1), per_rank)
             self.assertNotEqual(model_config.get_num_kv_heads(1, 1), per_rank)
+
+
+class TestModernBertPrefillBudget(CustomTestCase):
+    """Chunking is off, so the served context stops at the checkpoint's window."""
+
+    def _checkpoint(self, model_path, **overrides):
+        config = _config(**overrides)
+        config.architectures = ["ModernBertForMaskedLM"]
+        config.save_pretrained(model_path)
+        return config
+
+    def _limits(self, resolved):
+        model_config = ModelConfig.from_server_args(resolved)
+        return model_config, get_request_length_limits(
+            model_config.context_len,
+            240918,
+            dllm_block_size=0,
+            num_reserved_tokens=0,
+        )
+
+    def test_an_override_above_the_declared_context_is_capped(self):
+        """--context-length 32768 on an 8192 checkpoint would admit 32762 whole."""
+        with tempfile.TemporaryDirectory() as model_path:
+            self._checkpoint(model_path, max_position_embeddings=8192)
+            with envs.SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN.override(True):
+                resolved = ServerArgs(
+                    model_path=model_path, device="cpu", context_length=32768
+                )
+                resolved.resolve_once()
+                model_config, (_, max_req_input_len) = self._limits(resolved)
+            self.assertEqual(model_config.context_len, 8192)
+            self.assertEqual(max_req_input_len, 8186)
+            for length in (12288, 14336, 32700):
+                with self.subTest(length=length):
+                    self.assertIsNotNone(
+                        get_input_length_error(
+                            length, max_req_input_len, is_multimodal=False
+                        )
+                    )
+            self.assertIsNone(
+                get_input_length_error(8186, max_req_input_len, is_multimodal=False)
+            )
+
+    def test_a_checkpoint_above_the_budget_is_capped_at_the_budget(self):
+        """A checkpoint declaring 32768 still may not exceed the prefill budget."""
+        with tempfile.TemporaryDirectory() as model_path:
+            self._checkpoint(model_path, max_position_embeddings=32768)
+            resolved = ServerArgs(model_path=model_path, device="cpu")
+            resolved.resolve_once()
+            model_config, (_, max_req_input_len) = self._limits(resolved)
+            self.assertEqual(model_config.context_len, 16384)
+            self.assertEqual(max_req_input_len, 16378)
+            self.assertIsNone(
+                get_input_length_error(16378, max_req_input_len, is_multimodal=False)
+            )
+
+    def test_a_context_below_the_declared_window_is_never_raised(self):
+        """--context-length 4096 on an 8192 checkpoint stays 4096, not the window."""
+        with tempfile.TemporaryDirectory() as model_path:
+            self._checkpoint(model_path, max_position_embeddings=8192)
+            resolved = ServerArgs(
+                model_path=model_path, device="cpu", context_length=4096
+            )
+            resolved.resolve_once()
+            model_config, (_, max_req_input_len) = self._limits(resolved)
+            self.assertEqual(model_config.context_len, 4096)
+            self.assertEqual(max_req_input_len, 4090)
+
+    def test_a_declared_zero_leaves_the_launch_as_it_was(self):
+        """A checkpoint declaring 0 must not cap the launch to a 0-token context."""
+        with tempfile.TemporaryDirectory() as model_path:
+            self._checkpoint(model_path, max_position_embeddings=0)
+            with envs.SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN.override(True):
+                resolved = ServerArgs(
+                    model_path=model_path, device="cpu", context_length=4096
+                )
+                resolved.resolve_once()
+                model_config, (_, max_req_input_len) = self._limits(resolved)
+            self.assertEqual(model_config.context_len, 4096)
+            self.assertEqual(max_req_input_len, 4090)
+
+    def test_a_checkpoint_inside_the_budget_keeps_its_context(self):
+        """16000 declared is under the budget, and 8192 is what it always served."""
+        for declared, served, admitted in ((16000, 16000, 15994), (8192, 8192, 8186)):
+            with self.subTest(declared=declared):
+                with tempfile.TemporaryDirectory() as model_path:
+                    self._checkpoint(model_path, max_position_embeddings=declared)
+                    resolved = ServerArgs(model_path=model_path, device="cpu")
+                    resolved.resolve_once()
+                    model_config, (_, max_req_input_len) = self._limits(resolved)
+                    self.assertEqual(model_config.context_len, served)
+                    self.assertEqual(max_req_input_len, admitted)
+                    self.assertIsNone(
+                        get_input_length_error(
+                            admitted, max_req_input_len, is_multimodal=False
+                        )
+                    )
 
 
 if __name__ == "__main__":

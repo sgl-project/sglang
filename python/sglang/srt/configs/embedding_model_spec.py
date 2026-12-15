@@ -99,6 +99,10 @@ class EmbeddingModelSpec:
     # Every attention layer is AttentionType.ENCODER_ONLY; with
     # safe_disable_kv_cache, the FA prefill backend runs without a KV pool.
     encoder_only_attention: bool = False
+    # With chunking off the prefill adder admits the first request whole even
+    # above the prefill budget, so the served context has to stop at the
+    # checkpoint's own window and at the budget.
+    cap_context_at_prefill_budget: bool = False
 
     @property
     def bcg_eligibility(self) -> BCGEligibility:
@@ -131,6 +135,7 @@ class EmbeddingModelSpec:
             "safe_disable_radix_cache": self.safe_disable_radix_cache,
             "safe_disable_chunked_prefill": self.safe_disable_chunked_prefill,
             "encoder_only_attention": self.encoder_only_attention,
+            "cap_context_at_prefill_budget": self.cap_context_at_prefill_budget,
         }
 
 
@@ -263,6 +268,7 @@ def _modernbert_spec() -> EmbeddingModelSpec:
         # because ModelConfig already serves this architecture as non-generative.
         safe_disable_radix_cache=True,
         safe_disable_chunked_prefill=True,
+        cap_context_at_prefill_budget=True,
     )
 
 
