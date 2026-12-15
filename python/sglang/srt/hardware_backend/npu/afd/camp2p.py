@@ -65,6 +65,13 @@ class SyncCAM(CAM):
 
     def _warmup(self):
         if self.shard >= 0:
+            if self.shard == 0:
+                # The receiving side of A2E only needs typed placeholders.
+                # Its outputs are allocated independently on every call.
+                self.recv_args = tuple(
+                    self.anchor.new_empty((0,), dtype=dtype)
+                    for dtype in (self.anchor.dtype, torch.int32, torch.float32)
+                )
             for _ in range(self.cfg.attention):
                 self.transaction(None)
         else:
@@ -152,17 +159,17 @@ class SyncCAM(CAM):
         hash_layer = layer < shape.hash_layers
         if self.shard == 0:
             x, ids, weights, sizes, _ = self.ops.a2e(
-                self.anchor.new_empty((0,)),
-                self.anchor.new_empty((0,), dtype=torch.int32),
-                self.anchor.new_empty((0,), dtype=torch.float32),
+                *self.recv_args,
                 n,
                 *self.pairs[source],
                 int(hash_layer or not self.route_on_ffn),
             )
         else:
             x = self.anchor.new_empty((n, shape.hidden))
-            ids = self.anchor.new_empty((n, shape.topk), dtype=torch.int32)
-            weights = self.anchor.new_empty((n, shape.topk), dtype=torch.float32)
+            if hash_layer or not self.route_on_ffn:
+                ids = self.anchor.new_empty((n, shape.topk), dtype=torch.int32)
+            if not self.route_on_ffn:
+                weights = self.anchor.new_empty((n, shape.topk), dtype=torch.float32)
         if self.ep is not None:
             tensors = (
                 (x, ids)
