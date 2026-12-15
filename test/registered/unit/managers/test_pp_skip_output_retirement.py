@@ -255,19 +255,19 @@ class _LoopStage(mock.Mock):
     """A stage in the PD prefill loop: the launch and the output exchange are the
     real ones, every other step is a no-op."""
 
-
-for _step in (
-    "event_loop_pp_disagg_prefill",
-    "_pp_launch_batch",
-    "_pp_commit_send_output_work_and_preprocess_output_tensors",
-    "_pp_send_recv_and_preprocess_output_tensors",
-    "_pp_send_output_to_next_stage",
-    "_pp_pd_local_result",
-    "_pp_make_local_result",
-    "_pp_make_skip_output_result",
-    "_pp_result_done_event",
-):
-    setattr(_LoopStage, _step, getattr(SchedulerPPMixin, _step))
+    event_loop_pp_disagg_prefill = SchedulerPPMixin.event_loop_pp_disagg_prefill
+    _pp_launch_batch = SchedulerPPMixin._pp_launch_batch
+    _pp_commit_send_output_work_and_preprocess_output_tensors = (
+        SchedulerPPMixin._pp_commit_send_output_work_and_preprocess_output_tensors
+    )
+    _pp_send_recv_and_preprocess_output_tensors = (
+        SchedulerPPMixin._pp_send_recv_and_preprocess_output_tensors
+    )
+    _pp_send_output_to_next_stage = SchedulerPPMixin._pp_send_output_to_next_stage
+    _pp_pd_local_result = SchedulerPPMixin._pp_pd_local_result
+    _pp_make_local_result = SchedulerPPMixin._pp_make_local_result
+    _pp_make_skip_output_result = SchedulerPPMixin._pp_make_skip_output_result
+    _pp_result_done_event = SchedulerPPMixin._pp_result_done_event
 
 
 def _run_loop(is_last_rank, kv_writes, hf_config=None):

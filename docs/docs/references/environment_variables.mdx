@@ -1562,7 +1562,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_PP_PD_LOCAL_RESULT</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Keep eligible Mooncake PP prefill results on each stage when every request’s decode is known before admission to pull the last prefill stage. Decode PP, unknown registration (including <code>prefill_complete</code>), unsupported layouts, and batches needing logprobs, grammar, or sampling masks keep the output ring. Enabled by default; set to <code>0</code> as a kill switch.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Keep eligible Mooncake PP prefill results on each stage when every request's decode is known before admission to pull the last prefill stage. Decode PP, unknown registration (including <code>prefill_complete</code>), unsupported layouts, and batches needing logprobs, grammar, or sampling masks keep the output ring. For a request off the ring, the prefill server's own response carries a placeholder first token; a router returns decode's response. Enabled by default; set to <code>0</code> as a kill switch.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
     <tr>

@@ -11,7 +11,7 @@ import test_prefill_complete_allocation as single_gpu
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import DEFAULT_MLA_MODEL_NAME_FOR_TEST
 
-register_cuda_ci(est_time=600, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=420, stage="extra-b", runner_config="4-gpu-h100")
 
 
 class _PipelineParallelPrefill:
@@ -51,20 +51,10 @@ class _AllocationCases:
 class TestPrefillCompletePipelineParallelPrefill(
     _AllocationCases, _PipelineParallelPrefill, single_gpu._PrefillCompleteServer
 ):
-    pass
-
-
-class TestPrefillCompletePipelineParallelPrefillLocalResult(
-    TestPrefillCompletePipelineParallelPrefill
-):
-    """Unknown decode registration keeps parked requests on the output ring,
-    including when SGLANG_ENABLE_PP_PD_LOCAL_RESULT is enabled."""
-
-    extra_prefill_env = {"SGLANG_ENABLE_PP_PD_LOCAL_RESULT": "1"}
-
     def test_unknown_registration_keeps_the_ring_results_tokens(self):
-        """Both requests keep the ring and decode generates the same tokens,
-        whether the request returns logprobs or not."""
+        """Decode registers only after prefill completes, so with
+        SGLANG_ENABLE_PP_PD_LOCAL_RESULT on (the default) both requests keep the
+        output ring, and decode generates the same tokens with or without logprobs."""
         prompt = "Explain how a compiler works. " * 120
         response = requests.post(
             self.lb_url + "/generate",
