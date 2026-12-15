@@ -264,7 +264,4 @@ class SyncCAM(CAM):
     def close(self):
         torch.npu.synchronize()
         self.graphs.clear()
-        self.fence("done")
-        for group in (self.ep, *self.groups):
-            if group is not None:
-                dist.destroy_process_group(group)
+        self._close_groups(self.ep, *self.groups)

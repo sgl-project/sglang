@@ -73,7 +73,7 @@ class CAM:
         store = dist.PrefixStore("sglang_afd", self.store)
         signature = (
             cfg.signature(shape)
-            + "|"
+            + "|close-ack|"
             + "|".join(
                 os.environ.get(key, "")
                 for key in ("BATCH_SIZE_FACTOR", "HCCL_BUFFSIZE")
@@ -219,5 +219,17 @@ class CAM:
 
     def close(self):
         torch.npu.synchronize()
+        self._close_groups(self.pg)
+
+    def _close_groups(self, *groups):
         self.fence("done")
-        dist.destroy_process_group(self.pg)
+        for group in groups:
+            if group is not None:
+                dist.destroy_process_group(group)
+        # Rank 0 owns the TCPStore. A peer can publish "done" and still
+        # be waiting for the reply when rank 0 drops the last server handle.
+        if self.rank == 0:
+            size = self.cfg.attention + self.cfg.ffn
+            self._barrier.wait([f"closed/{i}" for i in range(1, size)])
+        else:
+            self._barrier.set(f"closed/{self.rank}", "1")

@@ -189,6 +189,34 @@ class TestAFD(unittest.TestCase):
             self.assertEqual(HEADER.unpack(worker.receive_packet()), (0, 3, 2))
         self.assertFalse(any(queues.values()))
 
+    def test_cam_shutdown(self):
+        from sglang.srt.hardware_backend.npu.afd.cam import CAM
+
+        # Run the store protocol without device groups. A blocked rank can
+        # retry its idempotent writes after a peer advances.
+        keys = set()
+
+        def wait(required):
+            if not keys.issuperset(required):
+                raise BlockingIOError
+
+        links = [object.__new__(CAM) for _ in range(3)]
+        for rank, link in enumerate(links):
+            link.cfg = replace(self.cfg, attention=2, ffn=1)
+            link.rank = rank
+            link._barrier = SimpleNamespace(
+                set=lambda key, value: keys.add(key), wait=wait
+            )
+        owner, source, shard = links
+        for link in (source, shard, owner):
+            with self.assertRaises(BlockingIOError):
+                link._close_groups()
+        source._close_groups()
+        with self.assertRaises(BlockingIOError):
+            owner._close_groups()
+        shard._close_groups()
+        owner._close_groups()
+
     def test_v41_static_experts(self):
         v41 = SimpleNamespace(
             **(
