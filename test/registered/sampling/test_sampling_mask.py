@@ -330,6 +330,121 @@ class TestSamplingMaskCapture(CustomTestCase):
         self.assertIsNone(output.next_token_sampling_logprobs[2])
         self.assertIsNotNone(output.next_token_sampling_logprobs[3])
 
+    def test_pytorch_post_sort_compaction_matches_full_capture(self):
+        # Compare every device output, including unused packed slots, against
+        # the same full-sort sampler and full-width normalization.
+        probs = torch.rand((3, 4096), device="cuda")
+        probs[:, :8] = torch.tensor(
+            [0.5, 0.3, 0.3, 0.2, 0.1, 0.08, 0.05, 0.03], device="cuda"
+        )
+        probs[:, 8:] *= 0.00001
+        rows = torch.tensor([0, 2], device="cuda")
+        positions = torch.tensor([2, 3, 4], device="cuda")
+        for cap, seeded in ((2, False), (12, False), (12, True)):
+            with self.subTest(cap=cap, seeded=seeded):
+                self.sampler.sampling_mask_max_tokens = cap
+                info = SimpleNamespace(
+                    sampling_seeds=(
+                        torch.tensor([11, 12, 13], device="cuda") if seeded else None
+                    ),
+                    facts=SamplingFacts(
+                        need_top_k=True, need_top_p=True, need_min_p=True, max_top_k=6
+                    ),
+                    top_ks=torch.tensor([3, 5, 6], dtype=torch.int32, device="cuda"),
+                    top_ps=torch.tensor([0.8, 0.9, 1.0], device="cuda"),
+                    min_ps=torch.tensor([0.1, 0.2, 0.1], device="cuda"),
+                    sampling_mask_batch_indices=rows,
+                )
+                with patch.object(
+                    sampler_module,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        kernel=SimpleNamespace(sampling_backend="pytorch")
+                    ),
+                ):
+                    torch.manual_seed(123)
+                    sampled, compact = self.sampler._sample_from_probs(
+                        probs.clone(), info, positions, False
+                    )
+                    info.facts = SamplingFacts(
+                        need_top_k=True,
+                        need_top_p=True,
+                        need_min_p=True,
+                        max_top_k=None,
+                    )
+                    torch.manual_seed(123)
+                    ref_sampled, full = self.sampler._sample_from_probs(
+                        probs.clone(), info, positions, False
+                    )
+                self.assertEqual(compact.weights.shape, (2, max(6, cap)))
+                self.assertEqual(full.weights.shape, (2, 4096))
+                torch.testing.assert_close(sampled, ref_sampled, rtol=0, atol=0)
+                indices = torch.arange(2, device="cuda")
+                actual = self.sampler._build_sampling_mask_output(
+                    sampled, compact, indices
+                )
+                expected = self.sampler._build_sampling_mask_output(
+                    ref_sampled, full, indices
+                )
+                for field in (
+                    "token_ids",
+                    "lengths",
+                    "selected_logprobs",
+                    "support_logprobs",
+                    "statuses",
+                ):
+                    torch.testing.assert_close(
+                        getattr(actual, field),
+                        getattr(expected, field),
+                        rtol=0,
+                        atol=0,
+                        equal_nan=True,
+                    )
+
+    def test_pytorch_compaction_handles_synchronized_tokens(self):
+        self.sampler.sampling_mask_max_tokens = 8
+        probs = torch.rand((1, 256), device="cuda")
+        sampled, compact = self._sample(probs, "pytorch", top_k=4, top_p=1.0)
+        self.assertEqual(
+            compact.weights.untyped_storage().nbytes(),
+            compact.weights.numel() * compact.weights.element_size(),
+        )
+        self.assertEqual(
+            compact.token_ids.untyped_storage().nbytes(),
+            compact.token_ids.numel() * compact.token_ids.element_size(),
+        )
+        # Disable compaction while preserving the full-sort sampling path.
+        self.sampler.sampling_mask_max_tokens = 256
+        _, full = self._sample(probs, "pytorch", top_k=4, top_p=1.0)
+        self.sampler.sampling_mask_max_tokens = 8
+        indices = torch.tensor([0], device="cuda")
+        for token in (
+            full.token_ids[0, 0],
+            full.token_ids[0, -1],
+            torch.tensor(256, device="cuda"),
+        ):
+            synchronized = token.view(1).to(torch.int32)
+            actual = self.sampler._build_sampling_mask_output(
+                synchronized, compact._replace(selected_weight=None), indices
+            )
+            expected = self.sampler._build_sampling_mask_output(
+                synchronized, full._replace(selected_weight=None), indices
+            )
+            for field in (
+                "token_ids",
+                "lengths",
+                "selected_logprobs",
+                "support_logprobs",
+                "statuses",
+            ):
+                torch.testing.assert_close(
+                    getattr(actual, field),
+                    getattr(expected, field),
+                    rtol=0,
+                    atol=0,
+                    equal_nan=True,
+                )
+
     def test_pytorch_capture_compacts_requested_rows(self):
         batch_size = 4
         requested_rows = [1, 3]
@@ -352,31 +467,6 @@ class TestSamplingMaskCapture(CustomTestCase):
             self.assertIsNotNone(output.next_token_sampling_logprobs[batch_row])
         self.assertIsNone(output.next_token_sampling_mask_idx[0])
         self.assertIsNone(output.next_token_sampling_mask_idx[2])
-
-    def test_pytorch_bounded_capture_preserves_replay_logprobs(self):
-        probs = torch.full((1, 4096), 0.13 / 4092, device="cuda")
-        probs[0, :4] = torch.tensor([0.40, 0.25, 0.14, 0.08], device="cuda")
-        with patch(
-            "torch.multinomial", side_effect=lambda p, **_: p.argmax(-1, keepdim=True)
-        ):
-            sampled, bounded = self._sample(probs, "pytorch", top_k=4, top_p=0.9)
-            with patch(
-                "sglang.srt.layers.sampler._try_bounded_sampling_mask_sort",
-                return_value=None,
-            ):
-                ref_sampled, full = self._sample(probs, "pytorch", top_k=4, top_p=0.9)
-        self.assertEqual(bounded.weights.shape[-1], 4)
-        self.assertEqual(full.weights.shape[-1], probs.shape[-1])
-        result = self._materialize(sampled, bounded, [0])
-        reference = self._materialize(ref_sampled, full, [0])
-        self.assertEqual(
-            result.next_token_sampling_mask_idx[0].tolist(),
-            reference.next_token_sampling_mask_idx[0].tolist(),
-        )
-        self.assertEqual(
-            result.next_token_sampling_logprobs[0].tolist(),
-            reference.next_token_sampling_logprobs[0].tolist(),
-        )
 
 
 class SamplingMaskTestMixin:

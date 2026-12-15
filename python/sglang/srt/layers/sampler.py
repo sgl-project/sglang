@@ -107,7 +107,8 @@ class _SamplingMaskCapture(NamedTuple):
     token_ids: Optional[torch.Tensor]
     selected_weight: Optional[torch.Tensor]
     batch_rows: torch.Tensor
-    normalization_width: Optional[int] = None
+    support_mass: Optional[torch.Tensor] = None
+    original_width: Optional[int] = None
 
 
 def _select_sampling_mask_rows(
@@ -480,12 +481,43 @@ class Sampler(nn.Module):
                         token_ids,
                         selected_weight,
                     ) = sample_result
+                    capture_weights = select_capture_rows(filtered_probs)
+                    capture_ids = select_capture_rows(token_ids)
+                    support_mass = None
+                    original_width = None
+                    max_top_k = sampling_info.facts.max_top_k
+                    if (
+                        max_top_k is not None
+                        and 0 < max_top_k < capture_weights.shape[-1]
+                    ):
+                        # Preserve the full-width reduction and the complete packed
+                        # output, including unused slots. Top-k has already zeroed
+                        # all positions outside this bound in the full sorted result.
+                        width = max(
+                            max_top_k,
+                            min(
+                                self.sampling_mask_max_tokens, capture_weights.shape[-1]
+                            ),
+                        )
+                        if width < capture_weights.shape[-1]:
+                            support = capture_weights > 0
+                            support_mass = torch.where(
+                                support,
+                                capture_weights,
+                                torch.zeros_like(capture_weights),
+                            ).sum(dim=-1, dtype=torch.float32)
+                            original_width = capture_weights.shape[-1]
+                            # A one-row slice can already be contiguous but still
+                            # retain the full backing allocation.
+                            capture_weights = capture_weights[:, :width].clone()
+                            capture_ids = capture_ids[:, :width].clone()
                     sampling_mask_capture = _SamplingMaskCapture(
-                        weights=select_capture_rows(filtered_probs),
-                        token_ids=select_capture_rows(token_ids),
+                        weights=capture_weights,
+                        token_ids=capture_ids,
                         selected_weight=select_capture_rows(selected_weight),
                         batch_rows=capture_rows,
-                        normalization_width=probs.shape[-1],
+                        support_mass=support_mass,
+                        original_width=original_width,
                     )
                 else:
                     batch_next_token_ids = sample_result
@@ -547,19 +579,37 @@ class Sampler(nn.Module):
         else:
             sampled_matches = token_ids == sampled_tokens_int32
             sampled_in_capture = sampled_matches.any(dim=-1)
-            selected_positions = sampled_matches.to(torch.int32).argmax(
-                dim=-1, keepdim=True
-            )
-            selected_from_weights = torch.gather(
-                weights, 1, selected_positions
-            ).squeeze(1)
+            if selected_weight is None:
+                selected_positions = sampled_matches.to(torch.int32).argmax(
+                    dim=-1, keepdim=True
+                )
+                selected_from_weights = torch.gather(
+                    weights, 1, selected_positions
+                ).squeeze(1)
+                if sampling_mask_capture.original_width is not None:
+                    # A synchronized in-vocabulary token omitted by compaction
+                    # exists in the full sorted suffix and has zero weight.
+                    # An out-of-vocabulary token retains the full path's default.
+                    omitted = (
+                        ~sampled_in_capture
+                        & (sampled_tokens.view(-1) >= 0)
+                        & (
+                            sampled_tokens.view(-1)
+                            < sampling_mask_capture.original_width
+                        )
+                    )
+                    selected_from_weights = selected_from_weights.masked_fill(
+                        omitted, 0
+                    )
         if selected_weight is None:
             selected_weight = selected_from_weights
 
         support = weights > 0
-        support_mass = _sampling_mask_support_mass(
-            weights, support, sampling_mask_capture.normalization_width
-        )
+        support_mass = sampling_mask_capture.support_mass
+        if support_mass is None:
+            support_mass = torch.where(support, weights, torch.zeros_like(weights)).sum(
+                dim=-1, dtype=torch.float32
+            )
         selected_weight = selected_weight.float()
         selected_logprobs = torch.log(selected_weight / support_mass)
         invalid = ~(
@@ -807,17 +857,6 @@ def create_sampler(backend: Optional[str] = None) -> "Sampler":
     )
 
 
-def _sampling_mask_support_mass(weights, support, normalization_width):
-    positive_weights = torch.where(support, weights, torch.zeros_like(weights))
-    # Keep the original reduction width for exported log probabilities.
-    # A shorter sum can change FP32 rounding even when every omitted term is zero.
-    if normalization_width is not None and normalization_width > weights.shape[-1]:
-        positive_weights = torch.nn.functional.pad(
-            positive_weights, (0, normalization_width - weights.shape[-1])
-        )
-    return positive_weights.sum(dim=-1, dtype=torch.float32)
-
-
 def top_k_top_p_min_p_filter_sorted_probs_torch(
     probs_sort: torch.Tensor,
     top_ks: torch.Tensor,
@@ -837,51 +876,6 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
     if need_min_p_sampling:
         min_p_thresholds = probs_sort[:, 0] * min_ps
         probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
-
-
-def _try_bounded_sampling_mask_sort(
-    probs, top_ks, top_ps, min_ps, need_min_p_sampling, max_top_k
-):
-    # The check below requires a host decision. CUDA graphs retain the
-    # full-sort path.
-    if probs.device.type not in ("cpu", "cuda") or (
-        probs.is_cuda and torch.cuda.is_current_stream_capturing()
-    ):
-        return None
-    if probs.dtype != torch.float32 or top_ps.dtype != torch.float32:
-        return None
-    if not 0 < max_top_k <= 2048:
-        return None
-
-    values, indices = torch.topk(probs, k=max_top_k + 1, dim=-1, sorted=True)
-    prefix = values[:, :-1]
-    active = torch.arange(max_top_k, device=probs.device) < top_ks[:, None]
-    # The extra candidate detects ties at the last rank, including ties
-    # outside the returned prefix. Interior ties can be split by top-p.
-    unique = prefix > values[:, 1:]
-
-    # Different scan widths can round the same mathematical prefix
-    # differently. For nonnegative FP32 terms of total mass at most two
-    # and at most 2048 terms, this bounds the absolute error of either
-    # scan and its final subtraction, including the FP64 check's error.
-    wide = prefix.to(torch.float64)
-    total = wide.cumsum(dim=-1)
-    before = total - wide
-    margin = 4 * (max_top_k + 2) * torch.finfo(torch.float32).eps
-    possibly_kept = active & (prefix > 0)
-    if need_min_p_sampling:
-        possibly_kept &= ~(prefix < prefix[:, :1] * min_ps[:, None])
-    top_p_gap = before - top_ps[:, None]
-    justified = (
-        ~possibly_kept | (top_p_gap > margin) | ((top_p_gap < -margin) & unique)
-    ).all(dim=-1)
-    if (
-        not (justified & (top_ps >= 0) & (prefix[:, -1] >= 0) & (total[:, -1] <= 2))
-        .all()
-        .item()
-    ):
-        return None
-    return prefix.contiguous(), indices[:, :-1].contiguous()
 
 
 def top_k_top_p_min_p_sampling_from_probs_torch(
@@ -906,19 +900,17 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
 
     max_top_k, when given, must be >= every value in top_ks.
     """
-    # Seeded draws keep the full sort and its tie order. For mask capture,
-    # also check that truncation preserves ordered token IDs and their weights.
-    bounded = (
-        max_top_k is not None and max_top_k < probs.shape[-1] and sampling_seeds is None
-    )
-    capture_prefix = None
-    if bounded and return_filtered_probs:
-        capture_prefix = _try_bounded_sampling_mask_sort(
-            probs, top_ks, top_ps, min_ps, need_min_p_sampling, max_top_k
-        )
-    if capture_prefix is not None:
-        probs_sort, probs_idx = capture_prefix
-    elif bounded and not return_filtered_probs:
+    # The top-k mask below zeroes every column at rank >= top_k, so the max_top_k
+    # leading columns carry all the mass that survives and sorting only those is
+    # exact. The seeded path keeps the full sort because the order of tied
+    # probabilities may depend on k, which is a batch-wide value, and a seeded draw
+    # must not depend on the batch composition.
+    if (
+        max_top_k is not None
+        and max_top_k < probs.shape[-1]
+        and sampling_seeds is None
+        and not return_filtered_probs
+    ):
         probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
     else:
         probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
