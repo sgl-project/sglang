@@ -1,5 +1,5 @@
 import time
-from typing import Callable, Optional, Tuple, Union
+from typing import Optional, Tuple, Union
 
 import msgspec
 import torch
@@ -1406,83 +1406,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         return metadata.prefill_state_staging
 
-    def compile_conv_block_table(
-        self,
-        conv_fn: Callable[..., torch.Tensor],
-        layer: RadixLinearAttention,
-        mixed_qkv: torch.Tensor,
-        conv_states: torch.Tensor,
-        cache_indices: torch.Tensor,
-    ) -> None:
-        """Compile the block-table conv for both total_tokens specializations.
-
-        Triton specializes total_tokens on divisibility by 16, so the block-table
-        launch compiles twice. Only a ragged prefill uses the table, and the first
-        one may arrive long after startup, where its compile stalls the whole
-        forward on every rank. Launching both here, from the first eager prefill
-        (a warmup forward before a prefill CUDA graph is captured, or else the
-        server warmup request), moves both compiles to startup. The real mixed_qkv
-        strides are known only here, so this is not done in
-        prewarm_gdn_prefill_kernels. The launches take the real call's strides and
-        dtypes so they compile the same specializations, and write only scratch.
-        """
-        device = mixed_qkv.device
-        # One scratch state row for every sequence: num_cache_lines is not
-        # specialized, and a pool slot's stride can span every layer's state.
-        scratch_states = torch.empty_strided(
-            (1, *conv_states.shape[1:]),
-            conv_states.stride(),
-            dtype=conv_states.dtype,
-            device=device,
-        ).zero_()
-        # Totals 16 and 15: one 12- or 11-token sequence beside four one-token rows.
-        for long_tokens in (12, 11):
-            seq_lens = [long_tokens, 1, 1, 1, 1]
-            token_count = sum(seq_lens)
-            scratch_qkv = torch.empty_strided(
-                (token_count, mixed_qkv.shape[1]),
-                mixed_qkv.stride(),
-                dtype=mixed_qkv.dtype,
-                device=device,
-            ).zero_()
-            block_counts = [
-                (length + CAUSAL_CONV1D_FWD_BLOCK_M - 1) // CAUSAL_CONV1D_FWD_BLOCK_M
-                for length in seq_lens
-            ]
-            block_table = torch.tensor(
-                [
-                    (seq, block)
-                    for seq, count in enumerate(block_counts)
-                    for block in range(count)
-                ],
-                dtype=torch.int32,
-                device=device,
-            )
-            starts = [0]
-            for length in seq_lens:
-                starts.append(starts[-1] + length)
-            query_start_loc = torch.tensor(
-                starts,
-                dtype=self.forward_metadata.query_start_loc.dtype,
-                device=device,
-            )
-            conv_fn(
-                scratch_qkv.transpose(0, 1),
-                layer.conv_weights,
-                layer.bias,
-                activation=layer.activation,
-                conv_states=scratch_states,
-                has_initial_state=torch.zeros(
-                    len(seq_lens), dtype=torch.bool, device=device
-                ),
-                cache_indices=torch.zeros(
-                    len(seq_lens), dtype=cache_indices.dtype, device=device
-                ),
-                query_start_loc=query_start_loc,
-                seq_lens_cpu=seq_lens,
-                block_table=block_table,
-            )
-
     def _convolve_prefill(
         self,
         layer: RadixLinearAttention,
@@ -1504,14 +1427,61 @@ class GDNAttnBackend(MambaAttnBackendBase):
             and is_cuda()
             and not torch.cuda.is_current_stream_capturing()
         ):
+            # Triton specializes total_tokens on divisibility by 16, and the first
+            # ragged prefill can arrive long after startup, where its compile stalls
+            # every rank. Compile both block-table variants here, at the first eager
+            # prefill, since the real mixed_qkv strides are part of the compile key.
             self.conv_block_table_compiled = True
-            self.compile_conv_block_table(
-                conv_fn=conv_fn,
-                layer=layer,
-                mixed_qkv=mixed_qkv,
-                conv_states=conv_states,
-                cache_indices=cache_indices,
-            )
+            device = mixed_qkv.device
+            # One state row for every scratch sequence: num_cache_lines is not
+            # specialized, and a pool slot's stride can span every layer's state.
+            scratch_states = torch.empty_strided(
+                (1, *conv_states.shape[1:]),
+                conv_states.stride(),
+                dtype=conv_states.dtype,
+                device=device,
+            ).zero_()
+            query_start_dtype = self.forward_metadata.query_start_loc.dtype
+            # Totals 16 and 15: one long sequence beside four one-token sequences.
+            for long_sequence_length in (12, 11):
+                sequence_lengths = [long_sequence_length, 1, 1, 1, 1]
+                scratch_qkv = torch.empty_strided(
+                    (sum(sequence_lengths), mixed_qkv.shape[1]),
+                    mixed_qkv.stride(),
+                    dtype=mixed_qkv.dtype,
+                    device=device,
+                ).zero_()
+                scratch_block_table = torch.tensor(
+                    [
+                        (sequence, block)
+                        for sequence, length in enumerate(sequence_lengths)
+                        for block in range(
+                            (length + CAUSAL_CONV1D_FWD_BLOCK_M - 1)
+                            // CAUSAL_CONV1D_FWD_BLOCK_M
+                        )
+                    ],
+                    dtype=torch.int32,
+                    device=device,
+                )
+                scratch_query_start_loc = torch.tensor(
+                    [0, *sequence_lengths], dtype=query_start_dtype, device=device
+                ).cumsum(0, dtype=query_start_dtype)
+                conv_fn(
+                    scratch_qkv.transpose(0, 1),
+                    layer.conv_weights,
+                    layer.bias,
+                    activation=layer.activation,
+                    conv_states=scratch_states,
+                    has_initial_state=torch.zeros(
+                        len(sequence_lengths), dtype=torch.bool, device=device
+                    ),
+                    cache_indices=torch.zeros(
+                        len(sequence_lengths), dtype=cache_indices.dtype, device=device
+                    ),
+                    query_start_loc=scratch_query_start_loc,
+                    seq_lens_cpu=sequence_lengths,
+                    block_table=scratch_block_table,
+                )
         else:
             pass
         return conv_fn(
