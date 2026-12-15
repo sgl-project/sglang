@@ -795,18 +795,7 @@ class Scheduler(
         self.init_prefill_delayer()
         self.init_priority_preemption()
         self.init_new_token_ratio_tracker()
-        schedule, parallel = get_schedule(), get_parallel()
-        self.decode_preemptor = DecodePreemptor.maybe_create(
-            wait_s=schedule.uniboost_preempt_wait_s,
-            quantum_tokens=schedule.uniboost_preempt_quantum_tokens,
-            max_per_req=schedule.uniboost_preempt_max_per_req,
-            dp_rank=parallel.dp_rank or 0,
-            attn_tp_size=parallel.attn_tp_size,
-            attn_cp_size=parallel.attn_cp_size,
-            pp_size=parallel.pp_size,
-            tree_supports_mamba=self.tree_cache.supports_mamba(),
-            tree_supports_swa=self.tree_cache.supports_swa(),
-        )
+        self.maybe_init_decode_preemptor()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -3425,6 +3414,21 @@ class Scheduler(
             sampling_params_pool=self.sampling_params_pool,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
+        )
+
+    def maybe_init_decode_preemptor(self) -> None:
+        """Initialize opt-in UniBoost decode time-slicing."""
+        schedule, parallel = get_schedule(), get_parallel()
+        self.decode_preemptor = DecodePreemptor.maybe_create(
+            wait_s=schedule.uniboost_preempt_wait_s,
+            quantum_tokens=schedule.uniboost_preempt_quantum_tokens,
+            max_per_req=schedule.uniboost_preempt_max_per_req,
+            dp_rank=parallel.dp_rank or 0,
+            attn_tp_size=parallel.attn_tp_size,
+            attn_cp_size=parallel.attn_cp_size,
+            pp_size=parallel.pp_size,
+            tree_supports_mamba=self.tree_cache.supports_mamba(),
+            tree_supports_swa=self.tree_cache.supports_swa(),
         )
 
     def maybe_wire_uniboost_gamma_ada(self) -> None:

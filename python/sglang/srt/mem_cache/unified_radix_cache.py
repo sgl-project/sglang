@@ -6221,10 +6221,6 @@ class UnifiedRadixCache(BasePrefixCache):
         result = []
         for edge in reversed(path):
             if edge.full_value_len is not None:
-                if edge.full_lock_ref is None:
-                    raise RuntimeError(
-                        "Decode time-slicing requires an updated Rust tree extension"
-                    )
                 result.append((edge.node_id, edge.full_value_len, edge.full_lock_ref))
         return result
 

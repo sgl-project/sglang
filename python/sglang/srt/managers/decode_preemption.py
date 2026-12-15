@@ -19,7 +19,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Arbitrary: one attempt per second gives admission time to use the released KV.
 PREEMPT_COOLDOWN_S = 1.0
+# Arbitrary: bound how many admission passes a waiter can hold the queue head.
 RESERVE_MAX_PASSES = 256
 
 

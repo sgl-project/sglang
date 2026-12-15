@@ -120,8 +120,7 @@ class TreePathNodeInfo(msgspec.Struct, frozen=True):
     # Logical FULL device indices; None when the value is absent.
     full_value_len: Optional[int]
     num_children: int
-    # Older Rust extensions return a path without this field.
-    full_lock_ref: int | None = None
+    full_lock_ref: int
 
 
 class InsertStepResult(msgspec.Struct, frozen=True):
