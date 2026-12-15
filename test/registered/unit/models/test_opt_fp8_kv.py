@@ -1,9 +1,11 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 
+from sglang.srt.models import opt as opt_module
 from sglang.srt.models.opt import OPTForCausalLM
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -25,11 +27,15 @@ class TestOptFP8KV(CustomTestCase):
             _, k, _ = proj(norm(hidden)).chunk(3, dim=-1)
             return k.view(-1, 4, 16).div_(scale).to(torch.float8_e4m3fn)
 
-        opt = OPTForCausalLM.__new__(OPTForCausalLM)
-        nn.Module.__init__(opt)
-        opt.model = model
-        opt.capture_aux_hidden_states = False
-        opt.pp_group = SimpleNamespace(is_last_rank=False)
+        config = opt_module.OPTConfig(tie_word_embeddings=True)
+        with (
+            patch.object(opt_module, "OPTModel") as build_model,
+            patch.object(opt_module, "LogitsProcessor"),
+            patch.object(opt_module, "get_parallel") as parallel,
+        ):
+            build_model.return_value.side_effect = model
+            parallel.return_value.pp_group = SimpleNamespace(is_last_rank=False)
+            opt = OPTForCausalLM(config)
         with torch.no_grad():
             expected = model()
 
