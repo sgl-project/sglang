@@ -144,7 +144,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             proc = self._make_processor(
                 {}, image_processor=MagicMock(spec=BaseImageProcessor), **kwargs
             )
-        proc._init_media_decode_slots()
+            proc._init_media_decode_slots()
         return proc.media_decode_slots._value
 
     def test_auto_decode_slots_follow_the_feature_transport(self):
