@@ -1481,6 +1481,11 @@ class Envs:
     # (kernels/ops/gemm/fused_a_gemm.py). An explicit --fp8-gemm-backend also
     # keeps every layer on that backend.
     SGLANG_ENABLE_FP8_SMALL_M_W8A16 = EnvBool(True)
+    # On by default; set SGLANG_ENABLE_SM120_FP8_BLOCK128_GEMV=0 as a kill switch.
+    # SM120 small-M W8A16 GEMV for 128x128 block-FP8 linears
+    # (kernels/ops/gemm/sm120_fp8_block128_gemv.py). An explicit
+    # --fp8-gemm-backend keeps every layer on that backend.
+    SGLANG_ENABLE_SM120_FP8_BLOCK128_GEMV = EnvBool(True)
     SGLANG_NVFP4_ONLINE_DENSE_LINEAR = EnvBool(False)
 
     # ===================================================================
