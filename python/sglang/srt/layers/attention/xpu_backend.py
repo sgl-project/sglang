@@ -5,10 +5,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 import msgspec
 import torch
 
-from sglang.kernels.ops.attention.metadata import (
-    normal_decode_set_metadata,
-    prepare_swa_spec_page_table_triton,
-)
+from sglang.kernels.ops.attention.metadata import normal_decode_set_metadata
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -23,8 +20,21 @@ from sglang.srt.layers.attention.local_attention import (
 )
 from sglang.srt.layers.attention.xpu_tree_verify import (
     TREE_EXPAND_MAX_DRAFT_TOKENS,
+    TREE_MLA_SCRATCH_PAGE,
+    TreeCascade,
+    TreeCascades,
+    apply_attention_sinks,
+    clone_tree_cascade,
+    copy_tree_cascade_,
+    tree_chunked_local_cascade,
     tree_expand_attention,
+    tree_expand_mla_attention,
     tree_expand_scratch_buffers,
+    tree_expand_scratch_page,
+    tree_mla_prefix_attention,
+    tree_mla_workspace,
+    tree_prefix_attention,
+    tree_sliding_window_cascade,
     tree_verify_expand_metadata,
 )
 from sglang.srt.layers.dcp import cp_lse_ag_out_rs_mha, get_dcp_lens
@@ -150,6 +160,92 @@ def _check_page_size_1_graph_compat(*, use_mla: bool, graphs_disabled: bool) -> 
             "disabled (it is off by default on XPU): the page_size 1 kernel path "
             "cannot be captured."
         )
+
+
+def _check_tree_spec_compat(
+    *,
+    topk: int,
+    tree_width: int,
+    use_mla: bool,
+    sliding_windows: tuple[int, ...],
+    has_attention_sinks: bool,
+    attention_chunk_size: Optional[int],
+    page_size: int,
+) -> None:
+    # topk > 1 draft decode and target verify run the cascade in xpu_tree_verify;
+    # refuse at startup the layer shapes it does not serve.
+    if topk <= 1:
+        return
+    max_depth = tree_width - 1
+    unsupported = [
+        name
+        for name, hit in (
+            (
+                "MLA with attention sinks, sliding-window or chunked local layers",
+                use_mla
+                and (
+                    has_attention_sinks
+                    or bool(sliding_windows)
+                    or attention_chunk_size is not None
+                ),
+            ),
+            # Window metadata is built once per forward, for one window.
+            ("layers with different sliding windows", len(sliding_windows) > 1),
+            (
+                f"a sliding window no wider than the draft tree depth ({max_depth})",
+                any(window <= max_depth for window in sliding_windows),
+            ),
+            (
+                "an attention_chunk_size that is not a multiple of the page size",
+                attention_chunk_size is not None and attention_chunk_size % page_size,
+            ),
+        )
+        if hit
+    ]
+    if unsupported:
+        raise ValueError(
+            "--speculative-eagle-topk > 1 (for NGRAM, "
+            "--speculative-ngram-max-bfs-breadth > 1) on the intel_xpu attention "
+            f"backend does not support {', '.join(unsupported)}."
+        )
+
+
+def _tree_expand_scratch_layout(
+    *, topk: int, width: Optional[int], use_mla: bool, has_sliding_window: bool
+) -> tuple[int, int]:
+    """``(slots, page)`` of a row's expand-pass scratch; ``(0, 0)`` without a
+    topk > 1 tree, where ``width`` may be None."""
+    if topk <= 1:
+        return 0, 0
+    # Sliding-window rows also read up to width - 1 prefix slots there.
+    slots = 2 * width - 1 if has_sliding_window else width
+    page = TREE_MLA_SCRATCH_PAGE if use_mla else tree_expand_scratch_page(slots)
+    return slots, page
+
+
+def _tree_expand_entry_shapes(
+    model_runner: ModelRunner, *, use_mla: bool
+) -> tuple[tuple[tuple[int, ...], Optional[tuple[int, ...]]], ...]:
+    """Distinct per-token (key, value) KV entry shapes of the decoder layers,
+    which the topk > 1 expand scratch mirrors; MLA keeps one latent entry."""
+    model = model_runner.model
+    if not isinstance(model, torch.nn.Module):
+        return ()
+    layers = [
+        m
+        for m in model.modules()
+        if isinstance(m, RadixAttention)
+        and not m.is_cross_attention
+        and m.attn_type == AttentionType.DECODER
+    ]
+    if use_mla:
+        shapes = (((m.head_dim,), None) for m in layers)
+    else:
+        shapes = (
+            ((m.tp_k_head_num, m.head_dim), (m.tp_v_head_num, m.v_head_dim))
+            for m in layers
+        )
+    return tuple(dict.fromkeys(shapes))
 
 
 def _decode_layer_shapes(model_runner: ModelRunner) -> tuple[tuple[int, int], ...]:
@@ -288,17 +384,36 @@ class XPUAttentionBackend(AttentionBackend):
             if is_draft_step
             else self.speculative_num_draft_tokens
         )
-        self._tree_expand_uses_scratch = (
-            self.topk > 1 and self._tree_expand_width <= TREE_EXPAND_MAX_DRAFT_TOKENS
+        # MLA has no flat page_size=1 expand path.
+        self._tree_expand_uses_scratch = self.topk > 1 and (
+            self.use_mla or self._tree_expand_width <= TREE_EXPAND_MAX_DRAFT_TOKENS
         )
-        # Expand-pass scratch pages: one persistent buffer sized for the largest
-        # captured batch (allocated with the graph state; captured graphs keep
-        # its address), and one per eager forward whose batch does not fit it.
-        self._tree_expand_graph_scratch = None
-        self._tree_expand_forward_scratch = None
-        self.has_attention_sinks = model_runner.model_config.has_attention_sinks
+        self._tree_sliding_windows = tuple(
+            sorted({window for _, window in self._decode_layer_shapes if window >= 0})
+        )
+        self._tree_expand_scratch_width, self._tree_expand_scratch_page = (
+            _tree_expand_scratch_layout(
+                topk=self.topk,
+                width=self._tree_expand_width,
+                use_mla=self.use_mla,
+                has_sliding_window=bool(self._tree_sliding_windows),
+            )
+        )
+        self._tree_expand_entry_shapes = (
+            _tree_expand_entry_shapes(model_runner, use_mla=self.use_mla)
+            if self.topk > 1
+            else ()
+        )
+        # Expand-pass scratch pages per KV entry shape: persistent buffers sized
+        # for the largest captured batch (allocated with the graph state;
+        # captured graphs keep their address), and buffers per eager forward
+        # whose batch does not fit them.
+        self._tree_expand_graph_scratch = {}
+        self._tree_expand_forward_scratch = {}
         self.tree_expand_cuda_graph_buffers = None
         self.tree_expand_cuda_graph_metadata = {}
+        self._tree_cascades: Optional[TreeCascades] = None
+        self._tree_cascade_graph: dict[int, TreeCascades] = {}
 
         # Local attention settings
         self.attention_chunk_size = (
@@ -363,8 +478,27 @@ class XPUAttentionBackend(AttentionBackend):
             and self.page_size not in (1, 64, 128)
         ):
             self.page_size = 1
+        _check_tree_spec_compat(
+            topk=self.topk,
+            tree_width=self._tree_expand_width,
+            use_mla=self.use_mla,
+            sliding_windows=self._tree_sliding_windows,
+            has_attention_sinks=model_runner.model_config.has_attention_sinks,
+            attention_chunk_size=self.attention_chunk_size,
+            page_size=self.page_size,
+        )
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
+        self._tree_mla_workspace = (
+            tree_mla_workspace(
+                max_seq_len=self.max_kv_len,
+                max_rows=self.req_to_token_pool.size * self._tree_expand_rows_per_req,
+                page_size=self.page_size,
+                device=self.device,
+            )
+            if self.use_mla and self.topk > 1
+            else None
+        )
 
         # Gemma-3 multimodal: per-token image-block id over whole sequences, set by
         # prepare_attn_masks each image EXTEND forward, consumed by forward_extend.
@@ -486,7 +620,8 @@ class XPUAttentionBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
-        self._tree_expand_forward_scratch = None
+        self._tree_expand_forward_scratch = {}
+        self._tree_cascades = None
         self.bidirectional_block_ids = None
         self.bidirectional_sliding_layers_only = False
         if self.dcp_size > 1:
@@ -668,11 +803,6 @@ class XPUAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand = metadata_expand
 
-                if self.has_swa:
-                    self._init_sliding_window_attn_spec_metadata(
-                        metadata, metadata_expand
-                    )
-
         # DLLM_EXTEND is excluded from is_extend_or_..._mixed(); on XPU it runs
         # eager (not via CUDA graph), so build extend metadata for it here too.
         elif (
@@ -799,6 +929,16 @@ class XPUAttentionBackend(AttentionBackend):
                 metadata.page_table[:, self.strided_indices] // self.page_size
             )
 
+        if self.topk > 1 and (
+            forward_batch.forward_mode.is_target_verify()
+            or (
+                forward_batch.forward_mode.is_decode_or_idle()
+                and forward_batch.spec_info is not None
+            )
+        ):
+            self._tree_cascades = self._build_tree_cascades(
+                metadata=metadata, req_pool_indices=forward_batch.req_pool_indices
+            )
         self.forward_metadata = metadata
 
     def forward_extend(
@@ -882,6 +1022,11 @@ class XPUAttentionBackend(AttentionBackend):
                 q, k, v, layer, forward_batch, causal, sinks
             )
 
+        if forward_batch.forward_mode.is_target_verify() and self.topk > 1:
+            if self.use_mla:
+                return self._forward_tree_cascade_mla(q=q, q_rope=q_rope, layer=layer)
+            return self._forward_tree_cascade(q=q, layer=layer, sinks=sinks)
+
         # Check if we should use local attention
         has_irope = hasattr(layer, "use_irope") and layer.use_irope
         if has_irope and (
@@ -899,16 +1044,6 @@ class XPUAttentionBackend(AttentionBackend):
             and has_irope
         )
 
-        # We do cascade attention for Target Verify with topk > 1
-        # We don't use cascade attention for Sliding Window Attention:
-        # - Different window sizes should be passed in for each q in the first stage of cascade attention, but FA3 interface doesn't support pass in a list of window sizes.
-        # - The overhead of duplicated computation of the common prefix part is small for sliding window layers (seq_len <= window_size), so we can just expand it.
-        use_cascade_attn = (
-            forward_batch.forward_mode.is_target_verify()
-            and self.topk > 1
-            and not is_hybrid_swa
-        )
-
         # For fa3 interface version compatibility, we put new fields into conditional keyword args
         kwargs = {}
         if sinks is not None:
@@ -922,13 +1057,6 @@ class XPUAttentionBackend(AttentionBackend):
             cache_seqlens = local_metadata.local_seqused_k
             max_seqlen_q = local_metadata.local_max_query_len
             max_seqlen_k = int(getattr(local_metadata, "local_max_seq_len", 0) or 0)
-        elif is_hybrid_swa and metadata.swa_spec_metadata is not None:
-            swa_spec_metadata = metadata.swa_spec_metadata
-            page_table = swa_spec_metadata.page_table
-            cu_seqlens_q = swa_spec_metadata.cu_seqlens_q
-            cache_seqlens = swa_spec_metadata.cache_seqlens_int32
-            max_seqlen_q = swa_spec_metadata.max_seq_len_q
-            max_seqlen_k = int(getattr(swa_spec_metadata, "max_seq_len_k", 0) or 0)
         else:
             page_table = metadata.page_table
             if is_hybrid_swa and self.use_sliding_window_kv_pool:
@@ -984,9 +1112,9 @@ class XPUAttentionBackend(AttentionBackend):
             # token image id over whole sequences, -1 for text). Run non-causal + pass
             # it so the sgl-kernel-xpu prefill re-imposes causal for text but keeps
             # image tokens bidirectional.
-            causal_arg = False if use_cascade_attn else causal
+            causal_arg = causal
             bidirectional_block_ids = None
-            if not layer.is_cross_attention and not use_cascade_attn:
+            if not layer.is_cross_attention:
                 bidirectional_block_ids, window_size = _bidirectional_image_attn_args(
                     block_ids=self.bidirectional_block_ids,
                     window_size=window_size,
@@ -1011,7 +1139,7 @@ class XPUAttentionBackend(AttentionBackend):
                 )
                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
-            result = flash_attn_with_kvcache(
+            o = flash_attn_with_kvcache(
                 q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                 k_cache=key_cache,
                 v_cache=value_cache,
@@ -1034,9 +1162,8 @@ class XPUAttentionBackend(AttentionBackend):
                 ),
                 k_descale=k_descale,
                 v_descale=v_descale,
-                return_softmax_lse=use_cascade_attn,
                 # `out` is injected via out_kwargs only on the graph path (buffer
-                # present, non-cascade); the eager path omits it for flash_attn
+                # present); the eager path omits it for flash_attn
                 # builds that lack the kwarg. Piecewise XPU graph for prefill
                 # pre-allocates this fixed-address output buffer so graph replay
                 # writes to the same storage; radix_attention sets it only on the
@@ -1047,31 +1174,11 @@ class XPUAttentionBackend(AttentionBackend):
                             -1, layer.tp_q_head_num, layer.v_head_dim
                         )
                     }
-                    if not use_cascade_attn and forward_batch._attn_output is not None
+                    if forward_batch._attn_output is not None
                     else {}
                 ),
                 **kwargs,
             )
-
-            if use_cascade_attn:
-                o, softmax_lse, *rest = result
-                o_expand, lse_expand = self._forward_tree_expand(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    key_cache=key_cache,
-                    value_cache=value_cache,
-                    layer=layer,
-                    window_size=window_size,
-                    sinks=sinks,
-                )
-                o, _ = merge_state_v2_wrapper(
-                    o,
-                    softmax_lse.T.contiguous(),
-                    o_expand,
-                    # lse_expand comes back as (Hq, total_q); merge_state wants (total_q, Hq).
-                    lse_expand.T.contiguous(),
-                )
-            else:
-                o = result
         else:
             if (
                 forward_batch.attn_attend_prefix_cache is not None
@@ -1124,9 +1231,6 @@ class XPUAttentionBackend(AttentionBackend):
                     return output, lse
                 return output
             else:
-                assert not use_cascade_attn, (
-                    "Cascade attention is not supported with MLA"
-                )
                 assert causal, "Non-causal MLA prefill is not supported"
                 # flash_mla_prefill has no softcap argument, unlike the
                 # flash_attn_with_kvcache call it replaced. No MLA model sets a
@@ -1135,16 +1239,7 @@ class XPUAttentionBackend(AttentionBackend):
 
                 # Do absorbed multi-latent attention
                 kv_cache = self.kv_layers.read(layer.layer_id).key().to(q.dtype)
-
-                if q_rope is not None:
-                    q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
-                    q_rope = q_rope.view(
-                        -1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
-                    )
-                else:
-                    q_all = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
-                    q_nope = q_all[:, :, : layer.v_head_dim]
-                    q_rope = q_all[:, :, layer.v_head_dim :]
+                q_nope, q_rope = self._split_mla_q(q=q, q_rope=q_rope, layer=layer)
 
                 o = flash_mla_prefill(
                     q_nope=q_nope,
@@ -1158,7 +1253,7 @@ class XPUAttentionBackend(AttentionBackend):
                     page_table=page_table,
                     workspace=self.workspace_prefill,
                     sm_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
+                    causal=causal,
                 )
 
         out = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
@@ -1173,33 +1268,118 @@ class XPUAttentionBackend(AttentionBackend):
             return metadata.encoder_page_table, metadata.encoder_lens_int32, False
         return metadata.page_table, metadata.cache_seqlens_int32, True
 
-    def _tree_expand_scratch(
-        self, *, key_cache: torch.Tensor, value_cache: torch.Tensor, rows: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Scratch for ``rows`` expand rows: the graph scratch when the batch
-        fits it, else a buffer allocated once per eager forward and shared by
-        its layers."""
-        for scratch in (
-            self._tree_expand_graph_scratch,
-            self._tree_expand_forward_scratch,
-        ):
-            if (
-                scratch is not None
-                and scratch[0].shape[0] >= rows
-                and scratch[0].dtype == key_cache.dtype
-                and scratch[0].shape[2:] == key_cache.shape[2:]
-                and scratch[1].shape[2:] == value_cache.shape[2:]
-            ):
-                return scratch
-        self._tree_expand_forward_scratch = tree_expand_scratch_buffers(
-            rows=rows,
-            width=self._tree_expand_width,
-            k_shape=tuple(key_cache.shape[2:]),
-            v_shape=tuple(value_cache.shape[2:]),
-            dtype=key_cache.dtype,
-            device=key_cache.device,
+    @staticmethod
+    def _split_mla_q(
+        *, q: torch.Tensor, q_rope: Optional[torch.Tensor], layer: RadixAttention
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if q_rope is not None:
+            return q.view(-1, layer.tp_q_head_num, layer.v_head_dim), q_rope.view(
+                -1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
+            )
+        q_all = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+        return q_all[:, :, : layer.v_head_dim], q_all[:, :, layer.v_head_dim :]
+
+    def _build_tree_cascades(
+        self, *, metadata: FlashAttentionMetadata, req_pool_indices: torch.Tensor
+    ) -> TreeCascades:
+        """topk > 1 cascade metadata for each layer kind, from the forward's
+        page-granular prefix metadata and its expand metadata."""
+        expand = self.forward_metadata_spec_decode_expand
+        full = TreeCascade(
+            prefix_page_table=metadata.page_table,
+            prefix_cache_seqlens=metadata.cache_seqlens_int32,
+            prefix_cu_seqlens_q=metadata.cu_seqlens_q,
+            prefix_max_seqlen_q=metadata.max_seq_len_q,
+            prefix_max_seqlen_k=metadata.max_seq_len_k,
+            expand_page_table=expand.page_table,
+            expand_cache_seqlens=expand.cache_seqlens_int32,
+            expand_cu_seqlens_q=expand.cu_seqlens_q,
         )
-        return self._tree_expand_forward_scratch
+        # Sliding-window and chunked local layers keep their KV in the
+        # sliding-window pool when the model has one.
+        if self.use_sliding_window_kv_pool:
+            window_page_table = metadata.swa_page_table
+            to_window_slots = self._to_window_slots
+        else:
+            window_page_table = metadata.page_table
+            to_window_slots = None
+        sliding_window = chunked_local = None
+        if self._tree_sliding_windows:
+            sliding_window = tree_sliding_window_cascade(
+                full=full,
+                prefix_page_table=window_page_table,
+                req_to_token=self.req_to_token,
+                req_pool_indices=req_pool_indices,
+                window=self._tree_sliding_windows[0],
+                max_depth=self._tree_expand_width - 1,
+                to_window_slots=to_window_slots,
+            )
+        if self.attention_chunk_size is not None:
+            chunked_local = tree_chunked_local_cascade(
+                full=full,
+                prefix_page_table=window_page_table,
+                chunk_size=self.attention_chunk_size,
+                page_size=self.page_size,
+                to_window_slots=to_window_slots,
+            )
+        return TreeCascades(
+            full=full, sliding_window=sliding_window, chunked_local=chunked_local
+        )
+
+    def _to_window_slots(self, slots: torch.Tensor) -> torch.Tensor:
+        return self.runner_ids.ids_in(IdSpaceKind.SLIDING_WINDOW, slots)
+
+    def _tree_cascade_for(self, layer: RadixAttention) -> TreeCascade:
+        if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
+            return self._tree_cascades.sliding_window
+        if self.attention_chunk_size is not None and layer.use_irope:
+            return self._tree_cascades.chunked_local
+        return self._tree_cascades.full
+
+    def _forward_tree_cascade(
+        self,
+        *,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        sinks: Optional[torch.Tensor],
+        k_descale: Optional[torch.Tensor] = None,
+        v_descale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """topk > 1 draft-decode / target-verify attention: prefix pass and
+        expand pass merged through their LSE, then the sink logits."""
+        cascade = self._tree_cascade_for(layer)
+        key_cache, value_cache = self.kv_layers.read(layer.layer_id).kv()
+        key_cache = key_cache.view(
+            -1, self.page_size, layer.tp_k_head_num, layer.head_dim
+        )
+        value_cache = value_cache.view(
+            -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
+        )
+        q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+        out, lse = tree_prefix_attention(
+            q=q,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            cascade=cascade,
+            scale=layer.scaling,
+            softcap=layer.logit_cap,
+            num_splits=self.num_splits,
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+        out_expand, lse_expand = self._forward_tree_expand(
+            q=q,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            cascade=cascade,
+            layer=layer,
+        )
+        out, lse = merge_state_v2(out, lse, out_expand, lse_expand)
+        # sgl_kernel returns no softmax LSE with sink logits, so both passes run
+        # without them.
+        if sinks is not None:
+            out = apply_attention_sinks(out=out, lse=lse, sinks=sinks)
+        return out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def _forward_tree_expand(
         self,
@@ -1207,51 +1387,125 @@ class XPUAttentionBackend(AttentionBackend):
         q: torch.Tensor,
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
+        cascade: TreeCascade,
         layer: RadixAttention,
-        window_size: tuple[int, int],
-        sinks: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Expand half of the topk > 1 cascade (target verify or draft decode):
-        ``(out, lse)`` over each query row's tree branch."""
-        expand = self.forward_metadata_spec_decode_expand
-        # The scratch pass has no sink logits; the flat page_size=1 path is
-        # eager-only (graph capture rejects these configs at init).
-        if self._tree_expand_uses_scratch and sinks is None:
+        """Expand pass: ``(out, lse)`` with ``lse`` as ``(total_q, Hq)``."""
+        if self._tree_expand_uses_scratch:
             scratch_k, scratch_v, scratch_page_table = self._tree_expand_scratch(
                 key_cache=key_cache,
                 value_cache=value_cache,
-                rows=expand.page_table.shape[0],
+                rows=cascade.expand_page_table.shape[0],
             )
             out, lse, *_ = tree_expand_attention(
                 q=q,
                 key_cache=key_cache,
                 value_cache=value_cache,
-                page_table=expand.page_table,
-                cache_seqlens=expand.cache_seqlens_int32,
-                cu_seqlens_q=expand.cu_seqlens_q,
+                page_table=cascade.expand_page_table,
+                cache_seqlens=cascade.expand_cache_seqlens,
+                cu_seqlens_q=cascade.expand_cu_seqlens_q,
                 scratch_k=scratch_k,
                 scratch_v=scratch_v,
                 scratch_page_table=scratch_page_table,
                 scale=layer.scaling,
                 softcap=layer.logit_cap,
-                window_size=window_size,
             )
-            return out, lse
-        out, lse, *_ = self._forward_attn_flat_page_table(
-            q=q,
-            key_cache=key_cache,
-            value_cache=value_cache,
-            page_table=expand.page_table,
-            cache_seqlens=expand.cache_seqlens_int32,
-            cu_seqlens_q=expand.cu_seqlens_q,
-            max_seqlen_q=expand.max_seq_len_q,
-            scale=layer.scaling,
-            softcap=layer.logit_cap,
-            window_size=window_size,
-            sinks=sinks,
-            return_softmax_lse=True,
+        else:
+            # Branches wider than one scratch page take the flat page_size=1
+            # path, which is eager-only (graph state init rejects it).
+            out, lse, *_ = self._forward_attn_flat_page_table(
+                q=q,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                page_table=cascade.expand_page_table,
+                cache_seqlens=cascade.expand_cache_seqlens,
+                cu_seqlens_q=cascade.expand_cu_seqlens_q,
+                max_seqlen_q=1,
+                scale=layer.scaling,
+                softcap=layer.logit_cap,
+                return_softmax_lse=True,
+            )
+        return out, lse.T.contiguous()
+
+    def _forward_tree_cascade_mla(
+        self,
+        *,
+        q: torch.Tensor,
+        q_rope: Optional[torch.Tensor],
+        layer: RadixAttention,
+    ) -> torch.Tensor:
+        """MLA counterpart of ``_forward_tree_cascade``."""
+        cascade = self._tree_cascades.full
+        kv_cache = (
+            self.kv_layers.read(layer.layer_id)
+            .key()
+            .to(q.dtype)
+            .view(-1, self.page_size, layer.head_dim)
         )
-        return out, lse
+        q_nope, q_rope = self._split_mla_q(q=q, q_rope=q_rope, layer=layer)
+        out, lse = tree_mla_prefix_attention(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv_cache=kv_cache,
+            cascade=cascade,
+            workspace=self._tree_mla_workspace,
+            scale=layer.scaling,
+        )
+        scratch, _, scratch_page_table = self._tree_expand_scratch(
+            key_cache=kv_cache,
+            value_cache=None,
+            rows=cascade.expand_page_table.shape[0],
+        )
+        out_expand, lse_expand = tree_expand_mla_attention(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv_cache=kv_cache,
+            page_table=cascade.expand_page_table,
+            cache_seqlens=cascade.expand_cache_seqlens,
+            scratch=scratch,
+            scratch_page_table=scratch_page_table,
+            workspace=self._tree_mla_workspace,
+            scale=layer.scaling,
+        )
+        out, _ = merge_state_v2(out, lse, out_expand, lse_expand)
+        return out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+    def _tree_expand_scratch(
+        self,
+        *,
+        key_cache: torch.Tensor,
+        value_cache: Optional[torch.Tensor],
+        rows: int,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+        """Scratch for ``rows`` expand rows of this KV entry shape: the graph
+        scratch when the batch fits it, else a buffer allocated once per eager
+        forward and shared by its layers."""
+        key = (
+            tuple(key_cache.shape[2:]),
+            None if value_cache is None else tuple(value_cache.shape[2:]),
+        )
+        for buffers in (
+            self._tree_expand_graph_scratch,
+            self._tree_expand_forward_scratch,
+        ):
+            scratch = buffers.get(key)
+            if (
+                scratch is not None
+                and scratch[2].shape[0] >= rows
+                and scratch[0].dtype == key_cache.dtype
+            ):
+                return scratch
+        scratch = tree_expand_scratch_buffers(
+            rows=rows,
+            width=self._tree_expand_scratch_width,
+            k_shape=key[0],
+            v_shape=key[1],
+            dtype=key_cache.dtype,
+            device=key_cache.device,
+            page=self._tree_expand_scratch_page,
+        )
+        self._tree_expand_forward_scratch[key] = scratch
+        return scratch
 
     def _forward_attn_flat_page_table(
         self,
@@ -1603,11 +1857,6 @@ class XPUAttentionBackend(AttentionBackend):
             and (hasattr(layer, "use_irope") and layer.use_irope)
         )
 
-        # When Spec Decode enabled, forward_decode would be called with two mode:
-        # 1. DRAFT_DECODE: we enable cascade attention when top_k > 1
-        # 2. IDLE: we don’t need cascade attention, spec_info will be none in this case
-        use_cascade_attn = forward_batch.spec_info is not None and self.topk > 1
-
         # Calculate window size (can be moved to metadata if layer properties don't change)
         # we don't do layer.sliding_window_size - 1 since in model.get_attention_sliding_window_size() we already - 1
         # here is two side inclusive
@@ -1645,6 +1894,18 @@ class XPUAttentionBackend(AttentionBackend):
             q = q.to(self.kv_cache_dtype)
             q_rope = q_rope.to(self.kv_cache_dtype) if q_rope is not None else None
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
+
+        # Draft decode with topk > 1; IDLE batches carry no spec_info.
+        if forward_batch.spec_info is not None and self.topk > 1:
+            if self.use_mla:
+                return self._forward_tree_cascade_mla(q=q, q_rope=q_rope, layer=layer)
+            return self._forward_tree_cascade(
+                q=q,
+                layer=layer,
+                sinks=sinks,
+                k_descale=k_descale,
+                v_descale=v_descale,
+            )
         if not self.use_mla:
             # Do multi-head attention
 
@@ -1748,7 +2009,7 @@ class XPUAttentionBackend(AttentionBackend):
 
                 # Default: single-token self-attention
                 max_k = int(getattr(metadata, "max_seq_len_k", 0) or 0)
-                result = flash_attn_with_kvcache(
+                o = flash_attn_with_kvcache(
                     q=q_reshaped,
                     k_cache=key_cache,
                     v_cache=value_cache,
@@ -1759,47 +2020,17 @@ class XPUAttentionBackend(AttentionBackend):
                     max_seqlen_q=max_seqlen_q,
                     max_seqlen_k=max_k,
                     softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
+                    causal=causal,
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     k_descale=k_descale,
                     v_descale=v_descale,
-                    return_softmax_lse=use_cascade_attn,
                     **kwargs,
                 )
-                if use_cascade_attn:
-                    o, softmax_lse, *rest = result
-                    o_expand, lse_expand = self._forward_tree_expand(
-                        q=q_reshaped,
-                        key_cache=key_cache,
-                        value_cache=value_cache,
-                        layer=layer,
-                        window_size=window_size,
-                        sinks=sinks,
-                    )
-                    o, _ = merge_state_v2(
-                        o,
-                        softmax_lse.T.contiguous(),
-                        o_expand,
-                        # lse_expand comes back as (Hq, total_q); merge_state wants (total_q, Hq).
-                        lse_expand.T.contiguous(),
-                    )
-                else:
-                    o = result
         else:
             # Do absorbed multi-latent attention
             kv_cache = self.kv_layers.read(layer.layer_id).key().to(q.dtype)
-            assert not use_cascade_attn, "Cascade attention is not supported with MLA"
-
-            if q_rope is not None:
-                q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
-                q_rope = q_rope.view(
-                    -1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
-                )
-            else:
-                q_all = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
-                q_nope = q_all[:, :, : layer.v_head_dim]
-                q_rope = q_all[:, :, layer.v_head_dim :]
+            q_nope, q_rope = self._split_mla_q(q=q, q_rope=q_rope, layer=layer)
 
             o = flash_mla_decode(
                 q_nope,
@@ -1897,16 +2128,11 @@ class XPUAttentionBackend(AttentionBackend):
         else:
             self.encoder_metadata = {}
         if self.topk > 1:
-            # The scratch pass has no sliding window or sink logits, and the
-            # flat page_size=1 fallback cannot be captured.
-            if (
-                self.has_swa
-                or self.has_attention_sinks
-                or not self._tree_expand_uses_scratch
-            ):
+            # Wider branches take the flat page_size=1 fallback, which cannot be
+            # captured.
+            if not self._tree_expand_uses_scratch:
                 raise NotImplementedError(
-                    "intel_xpu graphs support topk > 1 only without sliding-window "
-                    "layers or attention sinks, and with at most "
+                    "intel_xpu graphs support topk > 1 with at most "
                     f"{TREE_EXPAND_MAX_DRAFT_TOKENS} draft tokens."
                 )
             rows = max_bs * self._tree_expand_rows_per_req
@@ -1929,17 +2155,21 @@ class XPUAttentionBackend(AttentionBackend):
                 ),
             }
             self.tree_expand_cuda_graph_metadata = {}
+            self._tree_cascade_graph = {}
             # Draft steps arrive with the scratch their multi-step backend shares.
-            if self._tree_expand_graph_scratch is None and not self.use_mla:
-                pool = self.token_to_kv_pool
-                self._tree_expand_graph_scratch = tree_expand_scratch_buffers(
-                    rows=rows,
-                    width=self._tree_expand_width,
-                    k_shape=(pool.head_num, pool.head_dim),
-                    v_shape=(pool.head_num, pool.v_head_dim),
-                    dtype=self.kv_cache_dtype,
-                    device=self.device,
-                )
+            for k_shape, v_shape in self._tree_expand_entry_shapes:
+                if (k_shape, v_shape) not in self._tree_expand_graph_scratch:
+                    self._tree_expand_graph_scratch[(k_shape, v_shape)] = (
+                        tree_expand_scratch_buffers(
+                            rows=rows,
+                            width=self._tree_expand_scratch_width,
+                            k_shape=k_shape,
+                            v_shape=v_shape,
+                            dtype=self.kv_cache_dtype,
+                            device=self.device,
+                            page=self._tree_expand_scratch_page,
+                        )
+                    )
 
     def _init_full_cg_tree_verify_expand_metadata(
         self,
@@ -2058,7 +2288,8 @@ class XPUAttentionBackend(AttentionBackend):
           - replay:  in_capture=False → update pre-allocated buffers in-place
           - eager:   via init_forward_metadata() default wrapper
         """
-        self._tree_expand_forward_scratch = None
+        self._tree_expand_forward_scratch = {}
+        self._tree_cascades = None
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
         seq_lens = forward_batch.seq_lens
@@ -2216,8 +2447,44 @@ class XPUAttentionBackend(AttentionBackend):
             self._init_full_cg_draft_decode_expand_metadata(
                 bs=bs, out_cache_loc=forward_batch.out_cache_loc, in_capture=in_capture
             )
+        if (is_verify or is_draft_decode) and self.topk > 1:
+            self._tree_cascades = self._bind_tree_cascade_graph(
+                cascades=self._build_tree_cascades(
+                    metadata=metadata, req_pool_indices=req_pool_indices
+                ),
+                bs=bs,
+                in_capture=in_capture,
+            )
 
         self.forward_metadata = metadata
+
+    def _bind_tree_cascade_graph(
+        self, *, cascades: TreeCascades, bs: int, in_capture: bool
+    ) -> TreeCascades:
+        """Cascades a graph of ``bs`` requests reads. The full cascade already
+        lives in the static metadata; the derived ones get private buffers at
+        capture, refilled on replay."""
+        if in_capture:
+            self._tree_cascade_graph[bs] = msgspec.structs.replace(
+                cascades,
+                **{
+                    kind: clone_tree_cascade(cascade)
+                    for kind, cascade in (
+                        ("sliding_window", cascades.sliding_window),
+                        ("chunked_local", cascades.chunked_local),
+                    )
+                    if cascade is not None
+                },
+            )
+            return self._tree_cascade_graph[bs]
+        static = self._tree_cascade_graph[bs]
+        for dst, src in (
+            (static.sliding_window, cascades.sliding_window),
+            (static.chunked_local, cascades.chunked_local),
+        ):
+            if dst is not None:
+                copy_tree_cascade_(dst, src)
+        return static
 
     def _set_decode_page_metadata(
         self,
@@ -2483,57 +2750,6 @@ class XPUAttentionBackend(AttentionBackend):
             local_max_seq_len=int(seqlens_k_local_np.max()),
         )
         metadata.local_attn_metadata = local_metadata
-
-    def _init_sliding_window_attn_spec_metadata(
-        self,
-        metadata: FlashAttentionMetadata,
-        metadata_expand: FlashAttentionMetadata,
-        metadata_swa: Optional[FlashAttentionMetadata] = None,
-    ):
-        # TODO: support page_size > 1 for swa spec
-        assert self.page_size == 1, (
-            "FlashAttention backend doesn't support topk > 1 speculative decoding with page size > 1 sliding window attention"
-        )
-
-        cache_seqlens_int32 = (
-            metadata.cache_seqlens_int32.repeat_interleave(
-                self.speculative_num_draft_tokens
-            )
-            + metadata_expand.cache_seqlens_int32
-        )
-        cu_seqlens_k = torch.nn.functional.pad(
-            torch.cumsum(cache_seqlens_int32, dim=0, dtype=torch.int32), (1, 0)
-        )
-        bs = cache_seqlens_int32.shape[0]
-        page_table = (
-            metadata.page_table.new_zeros(
-                (bs, metadata.max_seq_len_k + metadata_expand.page_table.shape[1])
-            )
-            if metadata_swa is None
-            else metadata_swa.page_table
-        )
-
-        prepare_swa_spec_page_table_triton(
-            page_table,
-            metadata.page_table,
-            metadata_expand.page_table,
-            metadata.cache_seqlens_int32,
-            metadata_expand.cache_seqlens_int32,
-            self.speculative_num_draft_tokens,
-        )
-
-        if metadata_swa is None:
-            metadata_swa = FlashAttentionMetadata()
-            metadata_swa.max_seq_len_q = 1
-            metadata_swa.cu_seqlens_q = metadata_expand.cu_seqlens_q
-            metadata_swa.cache_seqlens_int32 = cache_seqlens_int32
-            metadata_swa.cu_seqlens_k = cu_seqlens_k
-            metadata_swa.page_table = page_table
-        else:
-            metadata_swa.cache_seqlens_int32.copy_(cache_seqlens_int32)
-            metadata_swa.cu_seqlens_k.copy_(cu_seqlens_k)
-
-        metadata.swa_spec_metadata = metadata_swa
 
 
 class XPUMultiStepDraftBackend:
