@@ -16,7 +16,7 @@ from sglang.srt.layers.quantization.modelslim.modelslim import (
     ModelSlimConfig,
     ModelSlimLinearMethod,
 )
-from sglang.srt.models.utils import WeightsMapper
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
