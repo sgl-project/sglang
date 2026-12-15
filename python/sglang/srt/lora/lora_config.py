@@ -113,15 +113,26 @@ class LoRAConfig:
 PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
 
 
-def _model_has_standalone_targets(base_model) -> Tuple[bool, bool]:
+# Fused base projections and the PEFT names a regex selects them by.
+_VIRTUAL_LORA_SUBMODULES = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+}
+
+
+def get_lora_leaf_names(base_model) -> set[str]:
     if base_model is None:
-        return False, False
+        return set()
     should_apply = getattr(base_model, "should_apply_lora", None)
-    leaves = {
+    return {
         name.rsplit(".", 1)[-1]
         for name, _ in base_model.named_modules()
         if should_apply is None or should_apply(name)
     }
+
+
+def _model_has_standalone_targets(base_model) -> Tuple[bool, bool]:
+    leaves = get_lora_leaf_names(base_model)
     return (
         "q_proj" in leaves and "qkv_proj" not in leaves,
         "kv_a_proj_with_mqa" in leaves and "fused_qkv_a_proj_with_mqa" not in leaves,
@@ -138,14 +149,17 @@ def resolve_regex_target_modules(pattern: str, base_model) -> set[str]:
     should_apply = getattr(base_model, "should_apply_lora", None)
     matched_raw: set[str] = set()
 
+    # PEFT full-matches the module name.
     def _matches(mod_name: str) -> bool:
         return bool(
-            regex.search(mod_name)
-            or regex.search(mod_name.removeprefix("language_model."))
+            regex.fullmatch(mod_name)
+            or regex.fullmatch(mod_name.removeprefix("language_model."))
         )
 
     for name, module in base_model.named_modules():
         if should_apply is not None and not should_apply(name):
+            continue
+        if "base_layer" in name.split("."):
             continue
         unwrapped = unwrap_lora_layer(module)
         if isinstance(unwrapped, FusedMoE):
@@ -164,9 +178,9 @@ def resolve_regex_target_modules(pattern: str, base_model) -> set[str]:
             matched_raw.add(
                 qualified if qualified in PRESERVED_LORA_TARGET_NAMES else leaf
             )
-        elif leaf == "gate_up_proj":
+        elif leaf in _VIRTUAL_LORA_SUBMODULES:
             prefix = name.rsplit(".", 1)[0]
-            for virtual in ("gate_proj", "up_proj"):
+            for virtual in _VIRTUAL_LORA_SUBMODULES[leaf]:
                 if _matches(f"{prefix}.{virtual}"):
                     matched_raw.add(virtual)
 

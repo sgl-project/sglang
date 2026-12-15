@@ -252,11 +252,19 @@ def get_default_hidden_dim(
     elif module_name == "q_proj":
         qk_nope = getattr(config, "qk_nope_head_dim", None)
         qk_rope = getattr(config, "qk_rope_head_dim", None)
-        qk_dim = (qk_nope + qk_rope) if (qk_nope is not None and qk_rope is not None) else head_dim
+        qk_dim = (
+            (qk_nope + qk_rope)
+            if (qk_nope is not None and qk_rope is not None)
+            else head_dim
+        )
         return config.hidden_size, config.num_attention_heads * qk_dim
     elif module_name == "kv_a_proj_with_mqa":
         is_nope = _is_nope_layer(config, layer_idx)
-        out_dim = config.kv_lora_rank if is_nope else config.kv_lora_rank + config.qk_rope_head_dim
+        out_dim = (
+            config.kv_lora_rank
+            if is_nope
+            else config.kv_lora_rank + config.qk_rope_head_dim
+        )
         return config.hidden_size, out_dim
     elif module_name == "fused_qkv_a_proj_with_mqa":
         q_lora_rank = getattr(config, "q_lora_rank", None) or 0
@@ -453,15 +461,16 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
     }
     should_apply_lora = getattr(model, "should_apply_lora", None)
     for name, module in model.named_modules():
-        if should_apply_lora is not None and not should_apply_lora(name):
-            continue
-        if isinstance(module, FusedMoE):
-            raw_names.add("gate_up_proj")
-            raw_names.add("down_proj")
-        elif isinstance(module, ParallelLMHead):
+        # Embeddings sit outside the gate, as in LoRAManager.init_lora_modules.
+        if isinstance(module, ParallelLMHead):
             raw_names.add("lm_head")
         elif isinstance(module, VocabParallelEmbedding):
             raw_names.add("embed_tokens")
+        elif should_apply_lora is not None and not should_apply_lora(name):
+            continue
+        elif isinstance(module, FusedMoE):
+            raw_names.add("gate_up_proj")
+            raw_names.add("down_proj")
         elif isinstance(module, LinearBase):
             parts = name.split(".")
             leaf_name = parts[-1]

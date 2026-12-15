@@ -7,6 +7,7 @@ import torch.nn as nn
 
 from sglang.srt.arg_groups.lora_hook import _targets_routed_experts
 from sglang.srt.layers.linear import LinearBase
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import get_normalized_target_modules
 from sglang.srt.lora.lora_manager import LoRAManager
@@ -68,6 +69,18 @@ class _DummyML4Model(nn.Module):
         self.language_model = nn.Module()
         self.language_model.model = nn.Module()
         self.language_model.model.layers = layers
+
+
+class _DummyLlama(nn.Module):
+    def __init__(self):
+        super().__init__()
+        layer = nn.Module()
+        layer.self_attn = nn.Module()
+        layer.self_attn.qkv_proj = _DummyLinear()
+        layer.self_attn.o_proj = _DummyLinear()
+        layer.mlp = _dummy_mlp()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([layer])
 
 
 class TestMistralLarge4LoRA(unittest.TestCase):
@@ -170,6 +183,25 @@ class TestMistralLarge4LoRA(unittest.TestCase):
         adapter.normalize_qkv_proj(list(weights.keys()), weights)
         self.assertEqual(set(weights.keys()), {key_a, key_b})
 
+    def test_regex_resolves_attention_slices_of_a_fused_qkv_proj(self):
+        self.assertEqual(
+            get_normalized_target_modules(
+                r".*\.self_attn\.(q_proj|v_proj|o_proj)$", base_model=_DummyLlama()
+            ),
+            {"qkv_proj", "o_proj"},
+        )
+
+    def test_regex_ignores_lora_wrapper_children(self):
+        """A second adapter's regex resolves the same targets after the first
+        adapter wrapped the model."""
+        ml4 = _DummyML4Model()
+        for layer in ml4.language_model.model.layers:
+            layer.self_attn.o_proj = BaseLayerWithLoRA(layer.self_attn.o_proj, None)
+        for regex in (r".*\.self_attn\.o_proj", r".*\.self_attn\.o_proj.*"):
+            self.assertEqual(
+                get_normalized_target_modules(regex, base_model=ml4), {"o_proj"}
+            )
+
     def test_detect_routed_moe_loras(self):
         mgr = LoRAManager.__new__(LoRAManager)
         mgr.loras = {
@@ -233,6 +265,49 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             (r"^model\.layers\.30\.mlp\.experts\.7\.(gate|up|down)_proj$", True),
             (r"^model\.layers\.30\.mlp\.experts\.200\.down_proj$", False),
         ):
+            with patch(
+                "sglang.srt.arg_groups.lora_hook.load_adapter_config",
+                return_value={"target_modules": target},
+            ):
+                self.assertEqual(
+                    _targets_routed_experts(cfg, model_config), want, target
+                )
+
+    def test_lora_hook_regex_skips_dense_layers(self):
+        cfg = SimpleNamespace(lora_target_modules=None, lora_paths=["a=/tmp/a"])
+        layer_0 = r"^model\.layers\.0\.mlp\..*down_proj$"
+        layer_1 = r"^model\.layers\.1\.mlp\..*down_proj$"
+        for layout in (
+            dict(first_k_dense_replace=1),
+            dict(mlp_only_layers=[0]),
+            dict(moe_layer_freq=[0, 1, 1, 1]),
+            dict(decoder_sparse_step=2),
+        ):
+            text = SimpleNamespace(num_hidden_layers=4, n_routed_experts=8, **layout)
+            model_config = SimpleNamespace(hf_text_config=text, hf_config=text)
+            for target, want in ((layer_0, False), (layer_1, True)):
+                with patch(
+                    "sglang.srt.arg_groups.lora_hook.load_adapter_config",
+                    return_value={"target_modules": target},
+                ):
+                    self.assertEqual(
+                        _targets_routed_experts(cfg, model_config),
+                        want,
+                        (layout, target),
+                    )
+
+    def test_lora_hook_regex_sees_language_model_prefix_only_on_wrappers(self):
+        """A negative lookahead on `model.` must still exclude routed experts on a
+        text-only model, which has no `language_model.` prefix to slip past it."""
+        cfg = SimpleNamespace(lora_target_modules=None, lora_paths=["a=/tmp/a"])
+        text = SimpleNamespace(num_hidden_layers=2, n_routed_experts=8)
+        not_experts = r"^(?!model\..*\.experts\.).*\.(gate_up_proj|down_proj)$"
+        prefixed = r"^language_model\.model\.layers\.\d+\.mlp\.experts\.\d+\.down_proj$"
+        for target, hf_config, want in (
+            (not_experts, text, False),
+            (prefixed, SimpleNamespace(), True),
+        ):
+            model_config = SimpleNamespace(hf_text_config=text, hf_config=hf_config)
             with patch(
                 "sglang.srt.arg_groups.lora_hook.load_adapter_config",
                 return_value={"target_modules": target},

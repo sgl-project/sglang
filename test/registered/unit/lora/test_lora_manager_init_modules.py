@@ -22,11 +22,15 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from sglang.srt.lora import lora_manager as lora_manager_module
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.utils import auto_detect_lora_target_modules
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -132,6 +136,23 @@ class TestShouldApplyLoRAGate(CustomTestCase):
 
         self.assertEqual(list(manager.lora_modules[0]), [LANGUAGE_QKV])
         self.assertEqual(manager.embed_tokens_module, LANGUAGE_EMBED_TOKENS)
+
+    def test_auto_detect_keeps_embeddings_outside_the_gate(self):
+        """An adapter declaring `all` still resolves embed_tokens and lm_head when
+        should_apply_lora admits only decoder layers (Qwen3-VL)."""
+        model = SimpleNamespace(
+            named_modules=lambda: [
+                (
+                    "model.embed_tokens",
+                    VocabParallelEmbedding.__new__(VocabParallelEmbedding),
+                ),
+                ("lm_head", ParallelLMHead.__new__(ParallelLMHead)),
+            ],
+            should_apply_lora=lambda name: name.startswith("model.layers."),
+        )
+        self.assertLessEqual(
+            {"embed_tokens", "lm_head"}, auto_detect_lora_target_modules(model)
+        )
 
 
 class TestAttentionGateTargets(CustomTestCase):

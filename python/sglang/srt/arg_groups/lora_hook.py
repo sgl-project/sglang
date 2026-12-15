@@ -202,13 +202,27 @@ def _adapter_paths(lora_paths: Any) -> list[str]:
     return [path for path in paths if path]
 
 
+def _is_routed_moe_layer(text_config: Any, layer: int) -> bool:
+    freq = getattr(text_config, "moe_layer_freq", 1)
+    if isinstance(freq, list):
+        return layer < len(freq) and bool(freq[layer])
+    return (
+        layer >= (getattr(text_config, "first_k_dense_replace", None) or 0)
+        and layer % freq == 0
+        and layer not in (getattr(text_config, "mlp_only_layers", None) or ())
+        and (layer + 1) % (getattr(text_config, "decoder_sparse_step", None) or 1) == 0
+    )
+
+
 def _routed_expert_module_names(model_config: Any) -> list[str]:
     """Every routed-expert projection name a PEFT regex can select, as the LoRA
     resolver sees them (``resolve_regex_target_modules``)."""
-    num_layers = model_config.hf_text_config.num_hidden_layers
+    text_config = model_config.hf_text_config
     num_experts = _routed_expert_count(model_config)
     names = []
-    for layer in range(num_layers):
+    for layer in range(text_config.num_hidden_layers):
+        if not _is_routed_moe_layer(text_config, layer):
+            continue
         base = f"model.layers.{layer}.mlp.experts"
         names.append(f"{base}.gate_up_proj")
         names.extend(
@@ -221,9 +235,16 @@ def _routed_expert_module_names(model_config: Any) -> list[str]:
 
 def _regex_targets_routed_experts(pattern: str, model_config: Any) -> bool:
     regex = re.compile(pattern)
+    # Multimodal wrappers nest the text model under `language_model.`.
+    prefixes = (
+        ("",)
+        if model_config.hf_config is model_config.hf_text_config
+        else ("", "language_model.")
+    )
     return any(
-        regex.search(name) or regex.search(f"language_model.{name}")
+        regex.fullmatch(prefix + name)
         for name in _routed_expert_module_names(model_config)
+        for prefix in prefixes
     )
 
 
