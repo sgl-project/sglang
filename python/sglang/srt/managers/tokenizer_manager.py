@@ -3293,8 +3293,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     and not obj.background
                     and await request.is_disconnected()
                 ):
-                    # Abort the request for disconnected requests (non-streaming, waiting queue)
-                    self.abort_request(obj.rid)
+                    self._abort_if_current(state)
                     # Use exception to kill the whole call stack and asyncio task
                     raise ValueError(
                         f"Request is disconnected from the client side (type 1). Abort request {obj.rid=}"
@@ -3387,8 +3386,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             ):
                 next_disconnect_poll = now + _REQUEST_STATE_WAIT_TIMEOUT
                 if await request.is_disconnected():
-                    # Abort the request for disconnected requests (running)
-                    self.abort_request(obj.rid)
+                    self._abort_if_current(state)
                     # Use exception to kill the whole call stack and asyncio task
                     raise ValueError(
                         f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
@@ -3623,6 +3621,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 *(gen.aclose() for gen in generators),
                 return_exceptions=True,
             )
+
+    def _abort_if_current(self, state: ReqState) -> None:
+        # The RID may have been released and reused while we awaited the client.
+        rid = state.obj.rid
+        if self.rid_to_state.get(rid) is state:
+            self.abort_request(rid)
 
     def abort_request(self, rid: str = "", abort_all: bool = False):
         # Empty rid would startswith-match every request on the scheduler.
@@ -3885,13 +3889,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         return None
 
     def create_abort_task(self, obj: GenerateReqInput):
-        # Abort the request if the client is disconnected.
         async def abort_request():
+            # /generate creates this task before registration. When it runs, even
+            # a normally completed stream's RID may already have a new owner.
+            requests = (
+                (obj,)
+                if isinstance(obj.rid, str)
+                else obj.__dict__.get("_sub_obj_cache", {}).values()
+            )
+            states = []
+            for req in requests:
+                state = self.rid_to_state.get(req.rid)
+                if state is not None and state.obj is req and not state.abort_sent:
+                    states.append(state)
+            if not states:
+                return
+
             await asyncio.sleep(2)
-            rids = [obj.rid] if obj.is_single else obj.rid
-            for rid in rids:
-                if rid in self.rid_to_state:
-                    self.abort_request(rid)
+            for state in states:
+                self._abort_if_current(state)
 
         background_tasks = BackgroundTasks()
         background_tasks.add_task(abort_request)

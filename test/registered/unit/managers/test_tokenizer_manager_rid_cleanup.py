@@ -2999,6 +2999,49 @@ class TestPriorityRange(CustomTestCase):
 class TestChatDisconnectAbort(CustomTestCase):
     """Regression tests for Issue #46517: Disconnected chat requests must abort on scheduler."""
 
+    def test_completed_stream_cleanup_preserves_reused_rid(self):
+        """A new request can own the RID before the old response starts cleanup."""
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock()
+        old = GenerateReqInput(text="old", rid="job", stream=True)
+        cleanup = tm.create_abort_task(old)
+        old.normalize_batch_and_arguments()
+        tm._init_req_state(old)
+        asyncio.run(tm._handle_batch_output(_make_batch_str_output("job")))
+
+        new = GenerateReqInput(text="new", rid="job")
+        new.normalize_batch_and_arguments()
+        tm._init_req_state(new)
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            asyncio.run(cleanup())
+
+        self.assertFalse(tm.rid_to_state["job"].abort_sent)
+        tm._dispatch_to_scheduler.assert_not_called()
+
+    def test_batch_cleanup_only_aborts_members_still_owned_after_delay(self):
+        """A batch member can be resubmitted during the disconnect grace period."""
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock()
+        batch = GenerateReqInput(text=["a", "b"], rid=["first", "second"], stream=True)
+        cleanup = tm.create_abort_task(batch)
+        batch.normalize_batch_and_arguments()
+        tm._init_req_state(batch)
+
+        async def resubmit_first(delay):
+            tm._handle_abort_req(_make_abort_req("first"))
+            # Even the same input object gets a new state on resubmission.
+            tm._init_req_state(batch[0])
+
+        with patch("asyncio.sleep", side_effect=resubmit_first):
+            asyncio.run(cleanup())
+
+        self.assertFalse(tm.rid_to_state["first"].abort_sent)
+        self.assertTrue(tm.rid_to_state["second"].abort_sent)
+        self.assertEqual(
+            [c.args[0].rid for c in tm._dispatch_to_scheduler.call_args_list],
+            ["second"],
+        )
+
     def test_completed_stream_cleanup_preserves_prefix_related_request(self):
         """Finishing job must not abort job-1 when delayed response cleanup runs."""
 
@@ -3107,6 +3150,32 @@ class TestChatDisconnectAbort(CustomTestCase):
         state.out_list.append({"text": f"token{i}", "meta_info": {}})
         state.event.set()
         return await anext(stream)
+
+    def test_disconnect_poll_preserves_reused_rid(self):
+        """A request can finish and release its RID while the HTTP poll is pending."""
+        for timed_out in (False, True):
+            with self.subTest(timed_out=timed_out):
+                tm = _make_tokenizer_manager(self)
+                tm._dispatch_to_scheduler = Mock()
+                state = self._make_streaming_state(tm, "job")
+
+                async def disconnected():
+                    await tm._handle_batch_output(_make_batch_str_output("job"))
+                    self._make_streaming_state(tm, "job")
+                    return True
+
+                request = Mock(is_disconnected=disconnected)
+                stream = tm._stream_one_response(state.obj, state, request)
+                if timed_out:
+                    state.event.wait = AsyncMock(side_effect=asyncio.TimeoutError)
+                else:
+                    state.out_list.append({"text": "token", "meta_info": {}})
+                    state.event.set()
+
+                with self.assertRaisesRegex(ValueError, "disconnected"):
+                    asyncio.run(anext(stream))
+                self.assertFalse(tm.rid_to_state["job"].abort_sent)
+                tm._dispatch_to_scheduler.assert_not_called()
 
     def test_stream_polls_disconnect_once_per_wait_timeout(self):
         """A stream must not poll is_disconnected() for every output.
