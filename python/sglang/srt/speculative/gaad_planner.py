@@ -30,9 +30,11 @@ def plan_grammar_draft(
 
     The matcher must reflect the committed prefix. Both the draft and its
     budget exclude the verified root. Reserve one remaining output token for
-    the target's prediction after the accepted prefix.
+    the target's prediction after the accepted prefix. Matchers without
+    token-level jumps can still validate the model draft.
     """
     limit = min(max_draft_tokens, remaining_tokens - 1)
+    can_jump = hasattr(matcher, "find_jump_forward_tokens")
     cursor = matcher
     tokens = []
     from_grammar = []
@@ -40,7 +42,7 @@ def plan_grammar_draft(
         start = len(tokens)
         # XGrammar returns a read-only jump. The budget caps the returned
         # draft, not the length of the jump computed by XGrammar.
-        jump = cursor.find_jump_forward_tokens()
+        jump = cursor.find_jump_forward_tokens() if can_jump else None
         if jump:
             for pos, token in enumerate(jump[: limit - start], start):
                 if not 0 <= token < vocab_size:

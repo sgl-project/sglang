@@ -1,7 +1,7 @@
 """CPU tests for a single GaaD draft with real XGrammar matchers."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from xgrammar import GrammarCompiler, GrammarMatcher, TokenizerInfo
 
@@ -16,6 +16,12 @@ EOS = 127
 AB = 256
 PQX = 257
 VOCAB = [bytes([i]) for i in range(256)] + [b"ab", b"pqx"]
+
+
+requires_token_jumps = unittest.skipUnless(
+    hasattr(GrammarMatcher, "find_jump_forward_tokens"),
+    "requires XGrammar token-level jumps",
+)
 
 
 def plan(matcher, draft=(), *, width=16, remaining=32, vocab_size=len(VOCAB)):
@@ -38,6 +44,21 @@ class TestGrammarDraft(CustomTestCase):
     def matcher(self, regex):
         return GrammarMatcher(self.compiler.compile_regex(regex))
 
+    def test_matcher_without_token_jumps(self):
+        matcher = self.matcher("a[xy]cd")
+        legacy = Mock(spec_set=["is_terminated", "fork"], wraps=matcher)
+
+        self.assertEqual(plan(legacy).token_ids, ())
+        legacy.fork.assert_not_called()
+
+        # Keep only the grammar-valid model prefix, without filling in "d".
+        draft = plan(legacy, b"axc!")
+        self.assertEqual(draft.token_ids, tuple(b"axc"))
+        self.assertEqual(draft.from_grammar, (False,) * 3)
+        self.assertEqual(plan(legacy, b"aycd", remaining=3).token_ids, tuple(b"ay"))
+        self.assertTrue(matcher.accept_token(ord("a")))
+
+    @requires_token_jumps
     def test_json_uses_committed_prefix_and_respects_whitespace(self):
         schema = {
             "type": "object",
@@ -60,12 +81,14 @@ class TestGrammarDraft(CustomTestCase):
                 self.assertEqual(plan(matcher), draft)
                 self.assertTrue(matcher.accept_token(ord(",")))
 
+    @requires_token_jumps
     def test_committed_prefix_ends_inside_utf8_character(self):
         matcher = self.matcher("北京")
         encoded = "北京".encode()
         self.assertTrue(matcher.accept_token(encoded[0]))
         self.assertEqual(plan(matcher).token_ids, tuple(encoded[1:]))
 
+    @requires_token_jumps
     def test_standalone_planning_does_not_copy_matcher_history(self):
         for regex, expected, first in [("[xy]", b"", "x"), ("cdef", b"cd", "c")]:
             with self.subTest(regex=regex):
@@ -76,6 +99,7 @@ class TestGrammarDraft(CustomTestCase):
                 fork.assert_not_called()
                 self.assertTrue(matcher.accept_token(ord(first)))
 
+    @requires_token_jumps
     def test_extend_after_model_choice(self):
         matcher = self.matcher("[xy]cd[zw]")
         self.assertEqual(plan(matcher).token_ids, ())
@@ -83,6 +107,7 @@ class TestGrammarDraft(CustomTestCase):
         self.assertEqual(draft.token_ids, tuple(b"xcd"))
         self.assertEqual(draft.from_grammar, (False, True, True))
 
+    @requires_token_jumps
     def test_resume_model_only_after_agreement(self):
         matcher = self.matcher("[xy]cd[zw]")
         draft = plan(matcher, b"xcdz")
@@ -91,6 +116,7 @@ class TestGrammarDraft(CustomTestCase):
         # z would be legal, but the original draft predicted it after a different prefix.
         self.assertEqual(plan(matcher, b"xcez").token_ids, tuple(b"xcd"))
 
+    @requires_token_jumps
     def test_same_text_with_different_tokenization_invalidates_suffix(self):
         matcher = self.matcher("ab[xy]")
         self.assertEqual(plan(matcher, b"abx").token_ids, (AB,))
@@ -113,10 +139,12 @@ class TestGrammarDraft(CustomTestCase):
                 draft = plan(matcher, [ord("x"), invalid, ord("z")])
                 self.assertEqual(draft.token_ids, (ord("x"),))
 
+    @requires_token_jumps
     def test_model_vocabulary_bound(self):
         matcher = self.matcher("aab[xy]")
         self.assertEqual(plan(matcher, vocab_size=AB).token_ids, (ord("a"),))
 
+    @requires_token_jumps
     def test_out_of_vocab_jump_replans_from_model_token(self):
         # XGrammar encodes "pqx" as one token outside the model vocabulary.
         # After accepting the model's "p", the next jump must start at "q".
@@ -131,6 +159,7 @@ class TestGrammarDraft(CustomTestCase):
         limited = plan(matcher, b"cpqxdy", width=1, vocab_size=PQX)
         self.assertEqual(limited.token_ids, (ord("c"),))
 
+    @requires_token_jumps
     def test_out_of_vocab_jump_requires_valid_matching_draft(self):
         matcher = self.matcher("cpqxd[xy]")
         # Diverged prefix, illegal replacement, or no replacement.
@@ -140,6 +169,7 @@ class TestGrammarDraft(CustomTestCase):
                 self.assertEqual(draft.token_ids, (ord("c"),))
                 self.assertEqual(draft.from_grammar, (True,))
 
+    @requires_token_jumps
     def test_budget_reserves_target_token(self):
         matcher = self.matcher("[xy]cde")
         for width, remaining, expected in [
