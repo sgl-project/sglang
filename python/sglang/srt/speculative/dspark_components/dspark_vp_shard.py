@@ -37,12 +37,10 @@ class DsparkVpShard(msgspec.Struct, frozen=True):
 
     @classmethod
     def for_head(cls, head) -> DsparkVpShard | None:
+        if not isinstance(head, VocabParallelEmbedding):
+            return None
         group = lm_head_vp_group()
-        if (
-            group is None
-            or not isinstance(head, VocabParallelEmbedding)
-            or head.tp_group is not group
-        ):
+        if group is None or head.tp_group is not group:
             return None
         return cls(group, lm_head_vp_spans_replicas())
 
