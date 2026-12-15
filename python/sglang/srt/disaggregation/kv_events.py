@@ -29,7 +29,7 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
 from itertools import count
 from queue import Queue
-from typing import Any, Callable, Literal, Optional, Union
+from typing import Any, Callable, Literal, Optional, Union, get_args
 
 import msgspec
 import zmq
@@ -414,6 +414,28 @@ class _KVEventBatchWithId(KVEventBatch):
     publisher_id: bytes = b""
 
 
+# What became of a snapshot request, as the metrics count it: the reply's
+# status, with FAILED split by why the state was dropped (snapshot_max_blocks
+# or an error), or expired when it waited past the idle timeout unanswered.
+SnapshotRequestStatus = Literal["ok", "failed", "busy", "too_large", "expired"]
+SNAPSHOT_REQUEST_STATUSES: tuple[str, ...] = get_args(SnapshotRequestStatus)
+
+
+class KVSnapshotStats(msgspec.Struct, frozen=True):
+    """A snapshot endpoint's numbers for metrics, as one read returns them."""
+
+    # Blocks the snapshot state holds, counted as snapshot_max_blocks counts
+    # them; 0 once the state is dropped.
+    shadow_blocks: int
+    # Snapshot requests waiting for an export.
+    waiting_requests: int
+    # Snapshot requests answered or expired since the previous read, by
+    # status; cursor requests are not counted.
+    requests: dict[str, int]
+    # Seconds each export since the previous read took.
+    export_durations: list[float]
+
+
 class EventPublisher(ABC):
     """
     Lightweight publisher for EventBatch batches with
@@ -444,6 +466,11 @@ class EventPublisher(ABC):
         self, block_size: int, advertise_host: Optional[str] = None
     ) -> Optional[dict[str, Any]]:
         """Describe a source accessible to a separate local process, if any."""
+        return None
+
+    def snapshot_stats(self) -> Optional[KVSnapshotStats]:
+        """The snapshot endpoint's numbers since the previous call, if there
+        is one; the scheduler reads them for metrics."""
         return None
 
 
@@ -587,6 +614,45 @@ class _SnapshotState(msgspec.Struct):
     # Unsent chunks of the reply, packed one at a time.
     batches: Any
     last_progress: float
+
+
+class _SnapshotCounters:
+    """Snapshot request and export counts for snapshot_stats.
+
+    The publishing thread writes the totals and the scheduler thread reads
+    them, keeping what it read last to report the difference; neither writes
+    what the other writes.
+    """
+
+    # Exports past this many between two reads go untimed.
+    MAX_EXPORT_DURATIONS = 64
+
+    def __init__(self) -> None:
+        self._totals = dict.fromkeys(SNAPSHOT_REQUEST_STATUSES, 0)
+        self._read = dict.fromkeys(SNAPSHOT_REQUEST_STATUSES, 0)
+        self._export_durations = deque[float](maxlen=self.MAX_EXPORT_DURATIONS)
+
+    def count(self, status: SnapshotRequestStatus) -> None:
+        self._totals[status] += 1
+
+    def time_export(self, seconds: float) -> None:
+        self._export_durations.append(seconds)
+
+    def read(self, shadow_blocks: int, waiting_requests: int) -> KVSnapshotStats:
+        requests = {}
+        for status in SNAPSHOT_REQUEST_STATUSES:
+            total = self._totals[status]
+            requests[status] = total - self._read[status]
+            self._read[status] = total
+        durations = []
+        while self._export_durations:
+            durations.append(self._export_durations.popleft())
+        return KVSnapshotStats(
+            shadow_blocks=shadow_blocks,
+            waiting_requests=waiting_requests,
+            requests=requests,
+            export_durations=durations,
+        )
 
 
 class KVCacheShadow:
@@ -904,6 +970,9 @@ class ZmqEventPublisher(EventPublisher):
     _exported: Optional[tuple[int, list[bytes]]] = None
     # time.monotonic() when the last export was made.
     _last_export: float = float("-inf")
+    # The status a FAILED reply counts under: too_large once
+    # snapshot_max_blocks dropped the state.
+    _failed_status: SnapshotRequestStatus = "failed"
 
     # Snapshots are off unless __init__ is given a snapshot_endpoint.
     _snapshot: Optional[zmq.Socket] = None
@@ -962,6 +1031,7 @@ class ZmqEventPublisher(EventPublisher):
         self._waiting_snapshots: OrderedDict[bytes, tuple[float, int]] = OrderedDict()
         self._snapshot_min_interval = snapshot_min_interval
         self._snapshot_max_blocks = snapshot_max_blocks
+        self._snapshot_counters = _SnapshotCounters()
         self._last_seq = -1
         self._publisher_id: Optional[bytes] = (
             None if snapshot_endpoint is None else os.urandom(16)
@@ -1035,6 +1105,17 @@ class ZmqEventPublisher(EventPublisher):
         if snapshot_endpoint is not None:
             source["snapshot_endpoint"] = snapshot_endpoint
         return source
+
+    def snapshot_stats(self) -> Optional[KVSnapshotStats]:
+        """The snapshot endpoint's numbers since the previous call, read on
+        the scheduler thread while the publishing thread runs."""
+        if self._snapshot_endpoint is None:
+            return None
+        shadow = self._shadow
+        return self._snapshot_counters.read(
+            shadow_blocks=0 if shadow is None else len(shadow),
+            waiting_requests=len(self._waiting_snapshots),
+        )
 
     def shutdown(self) -> None:
         """Stop the publisher thread and clean up resources."""
@@ -1233,6 +1314,7 @@ class ZmqEventPublisher(EventPublisher):
                 blocks,
                 self._snapshot_max_blocks,
             )
+            self._failed_status = "too_large"
             self._shadow = None
 
     def _service_snapshot(self) -> None:
@@ -1252,6 +1334,7 @@ class ZmqEventPublisher(EventPublisher):
                 # Its subscriber has stopped waiting for it.
                 del self._waiting_snapshots[client_id]
                 logger.warning("Snapshot request of %r expired waiting", client_id)
+                self._snapshot_counters.count("expired")
                 continue
             if not self._can_start_snapshot(arrived_at):
                 # Requests wait in arrival order until the interval is over.
@@ -1285,6 +1368,7 @@ class ZmqEventPublisher(EventPublisher):
         """Turn a request away while too many wait: one empty chunk marked
         busy, so its subscriber asks again shortly."""
         assert self._snapshot is not None
+        self._snapshot_counters.count("busy")
         message = self._snapshot_chunks(
             cursor=self._last_seq, status=SnapshotStatus.BUSY
         )[0]
@@ -1312,6 +1396,9 @@ class ZmqEventPublisher(EventPublisher):
             )
             self._shadow = None
             chunks = self._snapshot_chunks(cursor=cursor, status=SnapshotStatus.FAILED)
+        self._snapshot_counters.count(
+            "ok" if self._shadow is not None else self._failed_status
+        )
         self._pending_snapshots[client_id] = _SnapshotState(
             batches=chunks, last_progress=time.monotonic()
         )
@@ -1390,6 +1477,9 @@ class ZmqEventPublisher(EventPublisher):
             if self._exported is None or self._exported[0] != cursor:
                 self._last_export = time.monotonic()
                 self._exported = (cursor, self._shadow.export())
+                self._snapshot_counters.time_export(
+                    time.monotonic() - self._last_export
+                )
             pieces = self._exported[1]
         return _SnapshotChunks(
             pieces=pieces,

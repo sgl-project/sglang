@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+    from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 
 
 class KvMetrics(msgspec.Struct, tag=True, kw_only=True, array_like=True):
@@ -54,6 +55,8 @@ class SchedulerKvEventsPublisher:
     max_running_requests: int
     max_total_num_tokens: int
     get_stats: Callable
+    # Records the snapshot endpoint's numbers; None without --enable-metrics.
+    metrics_collector: Optional[SchedulerMetricsCollector] = None
     enable_kv_cache_events: bool = False
     kv_event_publisher: Any = None
     metrics_drop_warned: bool = False
@@ -126,9 +129,19 @@ class SchedulerKvEventsPublisher:
                 'to a wildcard or routable TCP endpoint, e.g. "tcp://*:5557".'
             )
 
+    def _log_snapshot_stats(self) -> None:
+        # The publisher thread only counts; Prometheus is written here, on the
+        # scheduler thread, as for every other scheduler metric.
+        if self.metrics_collector is None:
+            return
+        stats = self.kv_event_publisher.snapshot_stats()
+        if stats is not None:
+            self.metrics_collector.observe_kv_snapshot_stats(stats)
+
     def emit_kv_metrics(self):
         if not self.enable_kv_cache_events:
             return
+        self._log_snapshot_stats()
 
         kv_metrics = KvMetrics()
         kv_metrics.request_active_slots = self.get_stats().num_running_reqs.total

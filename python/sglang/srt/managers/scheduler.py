@@ -3257,6 +3257,7 @@ class Scheduler(
             max_running_requests=self.max_running_requests,
             max_total_num_tokens=self.max_total_num_tokens,
             get_stats=lambda: self.metrics_reporter.stats,
+            metrics_collector=self.metrics_collector,
         )
 
     def init_load_publisher(self) -> None:

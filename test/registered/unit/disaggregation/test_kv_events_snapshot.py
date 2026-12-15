@@ -32,10 +32,12 @@ from sglang.srt.disaggregation.kv_events import (
     KVEventBatch,
     KVEventsConfig,
     KVSnapshotHeader,
+    NullEventPublisher,
     SnapshotStatus,
     StorageMedium,
     ZmqEventPublisher,
     _encode_batch,
+    _SnapshotCounters,
 )
 from sglang.srt.runtime_context import describe_kv_events_publisher
 from sglang.srt.server_args import ServerArgs
@@ -1015,6 +1017,61 @@ class TestSnapshotSocket(CustomTestCase):
         seq, _ = self._recv(sub)
         self.assertEqual(seq, first_seq + 1)
 
+    def test_snapshot_stats_count_each_answered_request_once(self):
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, snapshot_min_interval=0
+        )
+        sub = self._subscribe()
+        self._first_seq(publisher=publisher, sub=sub)
+        publisher.publish(KVEventBatch(ts=0.0, events=[device_store(1, 2)]))
+        self._recv(sub)
+        self._request()
+        self._request()
+        self._cursor()
+        stats = publisher.snapshot_stats()
+        self.assertEqual(
+            (stats.shadow_blocks, stats.waiting_requests, stats.requests),
+            (2, 0, {"ok": 2, "failed": 0, "busy": 0, "too_large": 0, "expired": 0}),
+        )
+        # The two requests shared one export.
+        self.assertEqual(len(stats.export_durations), 1)
+        # A read reports what happened since the previous one.
+        again = publisher.snapshot_stats()
+        self.assertEqual(sum(again.requests.values()), 0)
+        self.assertEqual(again.export_durations, [])
+
+    def test_requests_after_the_cap_count_as_too_large(self):
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, snapshot_max_blocks=1
+        )
+        sub = self._subscribe()
+        self._first_seq(publisher=publisher, sub=sub)
+        with self.assertLogs("sglang.srt.disaggregation.kv_events", "WARNING"):
+            publisher.publish(KVEventBatch(ts=0.0, events=[device_store(1, 2)]))
+            self._recv(sub)
+        self._request()
+        self._request()
+        stats = publisher.snapshot_stats()
+        requests = stats.requests
+        self.assertEqual(
+            (stats.shadow_blocks, requests["too_large"], requests["failed"]), (0, 2, 0)
+        )
+
+    def test_requests_after_a_fold_error_count_as_failed(self):
+        publisher = self._publisher(snapshot_endpoint=self.snapshot)
+        sub = self._subscribe()
+        self._first_batch(publisher=publisher, sub=sub, events=[misaligned_store()])
+        self._request()
+        stats = publisher.snapshot_stats()
+        requests = stats.requests
+        self.assertEqual(
+            (stats.shadow_blocks, requests["failed"], requests["too_large"]), (0, 1, 0)
+        )
+
+    def test_without_a_snapshot_endpoint_there_are_no_snapshot_stats(self):
+        self.assertIsNone(self._publisher().snapshot_stats())
+        self.assertIsNone(NullEventPublisher().snapshot_stats())
+
 
 class TestSnapshotBackpressure(CustomTestCase):
     # Twice the send HWM and more, so an unread reply cannot fit in zmq.
@@ -1046,6 +1103,7 @@ class TestSnapshotBackpressure(CustomTestCase):
         publisher._dp_rank = 0
         publisher._pack = encoder
         publisher._snapshot_min_interval = DEFAULT_SNAPSHOT_MIN_INTERVAL
+        publisher._snapshot_counters = _SnapshotCounters()
         publisher._snapshot_socket_setup()
         self.publisher = publisher
 
@@ -1174,6 +1232,8 @@ class TestSnapshotBackpressure(CustomTestCase):
         self.assertFalse(self.publisher._waiting_snapshots)
         self.assertIn("expired waiting", logs[-1])
         self.assertFalse(waiting.poll(100, zmq.POLLIN))
+        requests = self.publisher.snapshot_stats().requests
+        self.assertEqual((requests["ok"], requests["expired"]), (1, 1))
 
     def test_full_waiting_queue_answers_busy(self):
         _stalled, _waiting = self._stall_and_wait()
@@ -1188,6 +1248,8 @@ class TestSnapshotBackpressure(CustomTestCase):
             (SnapshotStatus.BUSY, 0, 1),
         )
         self.assertEqual(decode(batch).events, [])
+        stats = self.publisher.snapshot_stats()
+        self.assertEqual((stats.requests["busy"], stats.waiting_requests), (1, 1))
 
     def test_cursor_is_answered_at_the_pending_limit(self):
         self.publisher.MAX_PENDING_SNAPSHOTS = 1
