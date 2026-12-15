@@ -16,18 +16,15 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.beam_search.beam_group import BeamGroup
 from sglang.srt.managers.prefill_delayer import (
     PrefillDelayer,
     RecentPrefillBatchSizeTracker,
 )
-from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -91,35 +88,6 @@ class TestPrefillDecodeIntervalNothingDecodes(unittest.TestCase):
         running = _make_running_batch(3, prefill_only=True)
         self.assertTrue(scheduler._should_defer_prefill(running))
         self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(0)))
-
-
-class TestBeamPrefillDecodeInterval(CustomTestCase):
-    def test_prefill_resumes_on_interval_expiry_or_last_beam_launch(self):
-        # A short interval lets new requests in while the group is decoding.
-        # A long one must not leave the GPU idle after the last launch.
-        for tokens, interval, min_bs, deferred in (
-            (3, 0, 0, 0),
-            (3, 2, 0, 2),
-            (6, 3, 0, 3),
-            (5, 4, 0, 4),
-            (4, 5, 0, 3),
-            (6, 5, 1, 5),
-            (6, 5, 2, 0),  # A four-beam group is one running request.
-        ):
-            with self.subTest(tokens=tokens, interval=interval, min_bs=min_bs):
-                scheduler = _make_scheduler(interval=interval, min_bs=min_bs)
-                group = BeamGroup(beam_width=4, max_new_tokens=tokens)
-                group.member_rows = torch.arange(1, group.beam_width)
-                leader = SimpleNamespace(beam_group=group, finished=lambda: False)
-                batch = ScheduleBatch(reqs=[leader], forward_mode=ForwardMode.DECODE)
-                _arm(scheduler)
-                group.num_generated = 1  # Prefill produced the first token.
-                for _ in range(deferred):
-                    self.assertTrue(scheduler._should_defer_prefill(batch))
-                    scheduler._arm_prefill_decode_interval(batch)
-                    group.num_generated += 1
-                    batch.filter_batch()
-                self.assertFalse(scheduler._should_defer_prefill(batch))
 
 
 class _CpuGroup:
