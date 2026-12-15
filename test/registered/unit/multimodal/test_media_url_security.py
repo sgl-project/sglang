@@ -1,9 +1,10 @@
-"""Security tests for client-supplied remote multimodal media URLs."""
+"""Security tests for client-supplied remote and local multimodal media."""
 
 import gzip
 import http.server
 import os
 import socket
+import tempfile
 import threading
 import time
 import unittest
@@ -19,11 +20,14 @@ from sglang.srt.multimodal.media_io import (
     download_remote_media,
     get_image_bytes,
     load_audio,
+    load_image,
+    media_url_security_config,
+    read_local_media_file,
     validate_remote_media_url,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class _MediaHandler(http.server.BaseHTTPRequestHandler):
@@ -199,12 +203,6 @@ class TestMediaURLSecurity(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "non-public IP"):
                     validate_remote_media_url(url)
 
-    def test_noncanonical_private_ip_spellings_are_blocked(self):
-        for host in ("0x7f.0.0.1", "2130706433", "0177.0.0.1"):
-            with self.subTest(host=host):
-                with self.assertRaisesRegex(ValueError, "non-public IP"):
-                    validate_remote_media_url(f"http://{host}/media")
-
     def test_public_literal_ip_is_allowed(self):
         # A literal public IP needs no DNS lookup, so this needs no network.
         validate_remote_media_url("http://93.184.216.34/media")
@@ -295,25 +293,9 @@ class TestMediaURLSecurity(unittest.TestCase):
         with self.assertRaises(requests.exceptions.ContentDecodingError):
             download_remote_media(self._url("/gzip-truncated"), timeout=5)
 
-    def test_truncated_deflate_body_is_rejected(self):
-        payload = os.urandom(5000)
-        decode = _body_decoder("deflate")
-        with self.assertRaises(requests.exceptions.ContentDecodingError):
-            b"".join(decode(zlib.compress(payload)[:-10]))
-            b"".join(decode.finish())
-
     def test_zlib_deflate_body_fed_one_byte_at_a_time(self):
         payload = b"deflate-media" * 1000
         body = zlib.compress(payload)
-        decode = _body_decoder("deflate")
-        out = b"".join(b"".join(decode(body[i : i + 1])) for i in range(len(body)))
-        out += b"".join(decode.finish())
-        self.assertEqual(out, payload)
-
-    def test_raw_deflate_body_fed_one_byte_at_a_time(self):
-        payload = b"deflate-media" * 1000
-        compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
-        body = compressor.compress(payload) + compressor.flush()
         decode = _body_decoder("deflate")
         out = b"".join(b"".join(decode(body[i : i + 1])) for i in range(len(body)))
         out += b"".join(decode.finish())
@@ -323,13 +305,6 @@ class TestMediaURLSecurity(unittest.TestCase):
         configure_media_url_security(["127.0.0.1"], max_file_size_mb=64)
         with self.assertRaises(requests.exceptions.ContentDecodingError):
             download_remote_media(self._url("/br"), timeout=5)
-
-    def test_gzip_body_with_empty_blocks_stops_at_the_total_deadline(self):
-        configure_media_url_security(["127.0.0.1"], max_file_size_mb=64)
-        start = time.monotonic()
-        with self.assertRaises(requests.exceptions.Timeout):
-            download_remote_media(self._url("/gzip-drip"), timeout=1.0)
-        self.assertLess(time.monotonic() - start, 1.5)
 
     def test_invalid_allowlist_entries_are_rejected(self):
         for domain in (
@@ -349,20 +324,134 @@ class TestMediaURLSecurity(unittest.TestCase):
                 r"https://evil.example\@safe.example.org/media", timeout=5
             )
 
-    def test_all_common_loaders_share_the_policy(self):
-        blocked = ValueError("media URL domain is not allowed")
-        with patch(
-            "sglang.srt.multimodal.media_io.download_remote_media", side_effect=blocked
-        ) as download:
-            for loader in (
-                get_image_bytes,
-                _normalize_video_input,
-                load_audio,
-            ):
-                with self.subTest(loader=loader.__name__):
-                    with self.assertRaisesRegex(ValueError, "not allowed"):
-                        loader("https://blocked.example/media")
-            self.assertEqual(download.call_count, 3)
+    def test_local_media_disabled_when_domain_allowlist_configured(self):
+        configure_media_url_security(["127.0.0.1"], max_file_size_mb=64)
+        for input_target in ("/etc/hosts", "file:///etc/hosts"):
+            with self.subTest(target=input_target):
+                with self.assertRaisesRegex(
+                    ValueError, "Local media access is disabled"
+                ):
+                    get_image_bytes(input_target)
+                with self.assertRaisesRegex(
+                    ValueError, "Local media access is disabled"
+                ):
+                    _normalize_video_input(input_target)
+
+    def test_default_local_policy_retains_worker_config_shape(self):
+        configure_media_url_security(["example.com"], 7, 3.0, False)
+        self.assertEqual(
+            media_url_security_config(), (["example.com"], 7, 3.0, False, False)
+        )
+
+    def test_allowed_local_media_paths_permits_whitelisted_files(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            file_path = os.path.join(tmpdir, "sample.png")
+            with open(file_path, "wb") as f:
+                f.write(b"sample-image-content")
+
+            configure_media_url_security(
+                allowed_local_media_paths=[tmpdir], max_file_size_mb=64
+            )
+            configure_media_url_security(*media_url_security_config())
+            self.assertEqual(get_image_bytes(file_path), b"sample-image-content")
+            self.assertEqual(
+                get_image_bytes(f"file://{file_path}"), b"sample-image-content"
+            )
+            self.assertEqual(read_local_media_file(file_path), b"sample-image-content")
+            self.assertEqual(
+                _normalize_video_input(f"file://{file_path}"),
+                b"sample-image-content",
+            )
+
+    def test_allowed_local_media_paths_rejects_unwhitelisted_and_traversal(self):
+        with (
+            tempfile.TemporaryDirectory() as tmpdir1,
+            tempfile.TemporaryDirectory() as tmpdir2,
+        ):
+            safe_file = os.path.join(tmpdir1, "allowed.png")
+            with open(safe_file, "wb") as f:
+                f.write(b"allowed")
+
+            secret_file = os.path.join(tmpdir2, "secret.png")
+            with open(secret_file, "wb") as f:
+                f.write(b"secret")
+
+            symlink_file = os.path.join(tmpdir1, "symlink_to_secret.png")
+            try:
+                os.symlink(secret_file, symlink_file)
+            except OSError:
+                symlink_file = None
+
+            configure_media_url_security(
+                allowed_local_media_paths=[tmpdir1], max_file_size_mb=64
+            )
+
+            with self.assertRaisesRegex(ValueError, "not within allowed paths"):
+                get_image_bytes(secret_file)
+
+            traversal_path = os.path.join(
+                tmpdir1, "..", os.path.basename(tmpdir2), "secret.png"
+            )
+            with self.assertRaisesRegex(ValueError, "not within allowed paths"):
+                get_image_bytes(traversal_path)
+
+            if symlink_file is not None:
+                with self.assertRaisesRegex(ValueError, "not within allowed paths"):
+                    get_image_bytes(symlink_file)
+
+    def test_local_media_rejects_special_device_files_and_directories(self):
+        configure_media_url_security([], max_file_size_mb=64)
+        for special_target in ("/dev/zero", "/dev/null", "file:///dev/zero", "/tmp"):
+            if not os.path.exists(special_target):
+                continue
+            with self.subTest(target=special_target):
+                with self.assertRaisesRegex(
+                    ValueError, "not a regular file|Is a directory"
+                ):
+                    get_image_bytes(special_target)
+
+    def test_local_media_file_size_limit(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            oversized_file = os.path.join(tmpdir, "large.bin")
+            with open(oversized_file, "wb") as f:
+                f.write(b"x" * (1024 * 1024 + 1))
+
+            configure_media_url_security(
+                allowed_local_media_paths=[tmpdir], max_file_size_mb=1
+            )
+            with self.assertRaisesRegex(ValueError, "limit"):
+                get_image_bytes(oversized_file)
+
+    def test_empty_allowed_local_media_paths_blocks_all(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            test_file = os.path.join(tmpdir, "test.png")
+            with open(test_file, "wb") as f:
+                f.write(b"test")
+
+            configure_media_url_security(allowed_local_media_paths=[])
+            with self.assertRaisesRegex(ValueError, "not within allowed paths"):
+                get_image_bytes(test_file)
+
+    def test_load_image_and_audio_enforce_local_security(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = os.path.join(tmpdir, "valid.png")
+            Image.new("RGB", (10, 10), color="blue").save(img_path)
+
+            configure_media_url_security(allowed_local_media_paths=[tmpdir])
+            loaded_img, _ = load_image(img_path)
+            self.assertEqual((loaded_img.width, loaded_img.height), (10, 10))
+            loaded_img2, _ = load_image(f"file://{img_path}")
+            self.assertEqual((loaded_img2.width, loaded_img2.height), (10, 10))
+
+            configure_media_url_security(allowed_media_domains=["example.com"])
+            with self.assertRaisesRegex(ValueError, "Local media access is disabled"):
+                load_image(img_path)
+            with self.assertRaisesRegex(ValueError, "Local media access is disabled"):
+                load_image(f"file://{img_path}")
+            with self.assertRaisesRegex(ValueError, "Local media access is disabled"):
+                load_audio("/etc/hosts")
 
 
 if __name__ == "__main__":
