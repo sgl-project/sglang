@@ -2022,7 +2022,7 @@ class ShardedStateLoader(BaseModelLoader):
             local_model_path,
             self.pattern.format(rank=rank, part="*"),
         )
-        filepaths = glob.glob(pattern)
+        filepaths = sorted(glob.glob(pattern))
         if not filepaths:
             # TODO: support un-sharded checkpoints too
             raise ValueError(
@@ -2040,11 +2040,12 @@ class ShardedStateLoader(BaseModelLoader):
                         skipped_vision_prefixes
                     ):
                         continue
+                    param = state_dict[key]
                     tensor = f.get_tensor(key)
-                    if key in padded_weights and tensor.shape != state_dict[key].shape:
+                    if key in padded_weights and tensor.shape != param.shape:
                         original_shape, split_dim, num_parts = padded_weights[key]
                         self._copy_padded_shard(
-                            destination=state_dict[key],
+                            destination=param,
                             source=tensor,
                             original_shape=original_shape,
                             split_dim=split_dim,
@@ -2052,21 +2053,13 @@ class ShardedStateLoader(BaseModelLoader):
                         )
                         state_dict.pop(key)
                         continue
-                    # If loading with LoRA enabled, additional padding may
-                    # be added to certain parameters. We only load into a
-                    # narrowed view of the parameter data.
-                    param_data = state_dict[key].data
-                    param_shape = state_dict[key].shape
-                    for dim, size in enumerate(tensor.shape):
-                        if size < param_shape[dim]:
-                            param_data = param_data.narrow(dim, 0, size)
+                    param_data = param.data
+                    param_shape = param.shape
                     if tensor.shape != param_shape:
-                        logger.warning(
-                            "loading tensor of shape %s into "
-                            "parameter '%s' of shape %s",
-                            tensor.shape,
-                            key,
-                            param_shape,
+                        raise ValueError(
+                            f"Shape mismatch when loading sharded tensor '{key}' "
+                            f"from '{path}': checkpoint tensor has shape "
+                            f"{tuple(tensor.shape)}, expected {tuple(param_shape)}."
                         )
                     param_data.copy_(tensor)
                     state_dict.pop(key)
@@ -2900,14 +2893,11 @@ class PreshardedModelLoader(DefaultModelLoader):
                 continue
             param_data = state_dict[r["name"]].data
             param_shape = state_dict[r["name"]].shape
-            for dim, size in enumerate(tensor.shape):
-                if size < param_shape[dim]:
-                    param_data = param_data.narrow(dim, 0, size)
-            if tensor.shape != param_data.shape:
+            if tensor.shape != param_shape:
                 raise ValueError(
                     f"Presharded tensor shape mismatch for '{r['name']}': "
-                    f"dumped {tuple(tensor.shape)} vs parameter slice "
-                    f"{tuple(param_data.shape)} (full param {tuple(param_shape)}). "
+                    f"dumped {tuple(tensor.shape)} vs expected parameter shape "
+                    f"{tuple(param_shape)}. "
                     "Re-dump with matching quant/parallel config, or set "
                     "verify_on_load and check process_weights_after_loading."
                 )
@@ -3943,20 +3933,14 @@ class RemoteModelLoader(BaseModelLoader):
         for key, tensor in weights_iterator:
             if skipped_vision_prefixes and key.startswith(skipped_vision_prefixes):
                 continue
-            # If loading with LoRA enabled, additional padding may
-            # be added to certain parameters. We only load into a
-            # narrowed view of the parameter data.
-            param_data = state_dict[key].data
-            param_shape = state_dict[key].shape
-            for dim, size in enumerate(tensor.shape):
-                if size < param_shape[dim]:
-                    param_data = param_data.narrow(dim, 0, size)
+            param = state_dict[key]
+            param_data = param.data
+            param_shape = param.shape
             if tensor.shape != param_shape:
-                logger.warning(
-                    "loading tensor of shape %s into parameter '%s' of shape %s",
-                    tensor.shape,
-                    key,
-                    param_shape,
+                raise ValueError(
+                    f"Shape mismatch when loading remote tensor '{key}': "
+                    f"checkpoint tensor has shape {tuple(tensor.shape)}, "
+                    f"expected {tuple(param_shape)}."
                 )
             param_data.copy_(tensor)
             state_dict.pop(key)
