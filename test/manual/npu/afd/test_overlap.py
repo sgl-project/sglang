@@ -124,6 +124,22 @@ class TestSlotPartition(unittest.TestCase):
         self.assertEqual(b.out_c128_loc.tolist(), [30])
         self.assertEqual(b.out_swa_loc.tolist(), [12, 13])
 
+    def test_graph_sparse_compression(self):
+        # A zero length and padding must not consume compacted slots.
+        parent = SimpleNamespace(
+            batch_size=6,
+            num_padding=1,
+            positions=torch.arange(6),
+            seq_lens_cpu=torch.tensor([0, 128, 4, 256, 127, 128]),
+            out_cache_loc_dsv4=DSV4OutCacheLoc(
+                torch.arange(5), torch.arange(5), None, torch.tensor([7, 8])
+            ),
+        )
+        right = SimpleNamespace(batch_size=3)
+        bind_decode_slots(parent, right, slice(3, None))
+        self.assertIsNone(right.out_cache_loc_dsv4.out_c4_loc)
+        self.assertEqual(right.out_cache_loc_dsv4.out_c128_loc.tolist(), [8])
+
     def test_compact_positions_with_prefix(self):
         # Prefix 123, then two chunks of 4 and 6. C128 closes in the second.
         bundle = DSV4OutCacheLoc(

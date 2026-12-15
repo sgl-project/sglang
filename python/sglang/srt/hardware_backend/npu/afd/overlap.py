@@ -49,6 +49,16 @@ def _split_cache(bundle, children):
         start4, start128 = end4, end128
 
 
+def _decode_counts(lengths):
+    # Every C128 boundary also closes a C4 group.
+    c4 = c128 = 0
+    for n in lengths:
+        if n > 0 and n % 4 == 0:
+            c4 += 1
+            c128 += n % 128 == 0
+    return c4, c128
+
+
 def bind_decode_slots(parent, child, rows):
     """Split the live allocator bundle at the padded graph's batch cut.
 
@@ -64,19 +74,16 @@ def bind_decode_slots(parent, child, rows):
     bundle = parent.out_cache_loc_dsv4
     lengths = parent.seq_lens_cpu[: min(live, stop)].tolist()
 
-    def compact(loc, ratio):
-        if loc is None:
-            return None
-        first = sum(n > 0 and n % ratio == 0 for n in lengths[:start])
-        count = sum(n > 0 and n % ratio == 0 for n in lengths[start:])
-        return loc[first : first + count]
+    start4, start128 = _decode_counts(lengths[:start]) if start else (0, 0)
+    count4, count128 = _decode_counts(lengths[start:])
+    c4, c128 = bundle.out_c4_loc, bundle.out_c128_loc
 
     child.out_cache_loc_dsv4 = replace(
         bundle,
         out_full_loc=bundle.out_full_loc[rows],
         out_swa_loc=bundle.out_swa_loc[rows],
-        out_c4_loc=compact(bundle.out_c4_loc, 4),
-        out_c128_loc=compact(bundle.out_c128_loc, 128),
+        out_c4_loc=c4[start4 : start4 + count4] if c4 is not None else None,
+        out_c128_loc=c128[start128 : start128 + count128] if c128 is not None else None,
     )
 
 
