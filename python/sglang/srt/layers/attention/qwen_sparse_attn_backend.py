@@ -61,7 +61,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
-from sglang.srt.utils import is_hip, is_sm100_supported, is_sm103, is_sm120
+from sglang.srt.utils import is_hip, is_sm100_supported, is_sm103, is_sm107, is_sm120
 from sglang.srt.utils.common import async_h2d
 
 logger = logging.getLogger(__name__)
@@ -496,8 +496,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         # metadata built here; capture_mtp_sparse_indices uses it only for that
         # same metadata object.
         self._mtp_anchor_host_src = None
-        # GB300 prefill: [key, q side, k side] of forward_extend's layer-invariant
-        # inputs; see _prefill_layer_meta.
+        # GB300 / Rubin prefill: [key, q side, k side] of forward_extend's
+        # layer-invariant inputs; see _prefill_layer_meta.
         self._layer_meta: Optional[list] = None
 
     @staticmethod
@@ -2476,7 +2476,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices = topk_indices.to(torch.int32).contiguous()
         layer_meta = (
             self._prefill_layer_meta(forward_batch)
-            if is_sm103() and not torch.cuda.is_current_stream_capturing()
+            if (is_sm103() or is_sm107()) and not torch.cuda.is_current_stream_capturing()
             else None
         )
         if layer_meta is not None and layer_meta[1] is not None:

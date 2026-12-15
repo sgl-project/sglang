@@ -56,7 +56,7 @@ from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_sm100_supported, is_sm103
+from sglang.srt.utils import is_sm100_supported, is_sm103, is_sm107
 
 logger = logging.getLogger(__name__)
 
@@ -147,8 +147,8 @@ _QSA_GROUPED_SCORE_MAX_REQUESTS = _positive_env_int(
 )
 _QSA_GROUPED4_DRAFT_EXTEND = envs.SGLANG_ENABLE_QSA_GROUPED4_DRAFT_EXTEND.get()
 _QSA_DRAFT_EXTEND_UNION = envs.SGLANG_ENABLE_QSA_DRAFT_EXTEND_UNION.get()
-# GB300 prefill: (metadata, key, value) of the last prefill's layer-invariant indexer inputs;
-# the metadata object is per forward, and holding it keeps its identity unique.
+# GB300 / Rubin prefill: (metadata, key, value) of the last prefill's layer-invariant indexer
+# inputs; the metadata object is per forward, and holding it keeps its identity unique.
 _PREFILL_ROW_SEQLENS: list = [None]
 _PREFILL_GROUP_LOCS: list = [None]
 _QSA_SPLIT_TOPK_MAX_ROWS = 64
@@ -839,9 +839,9 @@ class QSAIndexer(MultiPlatformOp):
 
     def _extend_group_locs(self, metadata, num_rows: int):
         """Each planned group's member rows in the chunk, and their int32 copy when
-        on GB300, where the forward's layers share both (else None)."""
+        on GB300 and Rubin, where the forward's layers share both (else None)."""
         key = (num_rows, self.compress_ratio)
-        meta_cache = is_sm103()
+        meta_cache = is_sm103() or is_sm107()
         cached = _PREFILL_GROUP_LOCS[0] if meta_cache else None
         if cached is not None and cached[0] is metadata and cached[1] == key:
             return cached[2]
@@ -1548,7 +1548,7 @@ class QSAIndexer(MultiPlatformOp):
             indexer_metadata.get_prefill_mqa_inputs(self.layer_id, logical_positions)
         )
         query_sequence_ids = indexer_metadata.get_token_to_batch_idx()
-        meta_cache = is_sm103()
+        meta_cache = is_sm103() or is_sm107()
         cached = _PREFILL_ROW_SEQLENS[0] if meta_cache else None
         if cached is not None and cached[0] is indexer_metadata and cached[1] is sequence_lengths:
             row_sequence_lengths = cached[2]

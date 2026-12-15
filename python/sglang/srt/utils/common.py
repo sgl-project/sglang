@@ -356,6 +356,12 @@ def is_sm103() -> bool:
     return is_cuda() and torch.cuda.get_device_capability() == (10, 3)
 
 
+# Rubin (VR200).
+@lru_cache(maxsize=1)
+def is_sm107() -> bool:
+    return is_cuda() and torch.cuda.get_device_capability() == (10, 7)
+
+
 @lru_cache(maxsize=1)
 def _is_intel_amx_backend_available():
     try:

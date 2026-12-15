@@ -11,14 +11,14 @@ from typing import Optional, Tuple
 import msgspec
 import torch
 
-from sglang.srt.utils import is_sm103
+from sglang.srt.utils import is_sm103, is_sm107
 from sglang.srt.layers.attention.qsa.kernel import (
     gather_qsa_compressed_keys,
     qsa_fast_topk,
 )
 
-# GB300 prefill: (metadata, positions key, row inputs) of the last prefill, shared by the
-# forward's layers; metadata objects are per forward.
+# GB300 / Rubin prefill: (metadata, positions key, row inputs) of the last prefill, shared by
+# the forward's layers; metadata objects are per forward.
 _PREFILL_ROW_INPUTS: list = [None]
 
 
@@ -159,7 +159,8 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
         score a subset of the batch's rows (prefill CP: this rank's zigzag rows);
         ``positions`` must then be those rows' logical positions."""
 
-        if query_sequence_ids is None and not self.is_cuda_graph and is_sm103():
+        meta_cache = is_sm103() or is_sm107()
+        if query_sequence_ids is None and not self.is_cuda_graph and meta_cache:
             # Only the key gather reads the layer: one forward's layers share the rest.
             key = (positions.data_ptr(), positions.numel())
             cached = _PREFILL_ROW_INPUTS[0]

@@ -38,7 +38,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_sm103
+from sglang.srt.utils import is_sm103, is_sm107
 from sglang.srt.layers.attention.qsa import prefill_scorer_tc as _scorer_tc
 from sglang.srt.layers.attention.qsa.mqa import (
     _QSA_INV_SQRT128_PRELUDE,
@@ -113,8 +113,8 @@ _K46_EXPAND_ROWS = _env_int("SGLANG_K46_EXPAND_ROWS", 1)
 _K46_EXPAND_WARPS = _env_int("SGLANG_K46_EXPAND_WARPS", 2)
 _TILELANG_DTYPE = {torch.bfloat16: "bfloat16", torch.float8_e4m3fn: "float8_e4m3fn"}
 
-# GB300 prefill: a forward's layers pass the same cached row ranges, so their lengths, zero
-# starts and padded chunk ranges are built once: (row_starts, row_ends, chunk, value).
+# GB300 / Rubin prefill: a forward's layers pass the same cached row ranges, so their lengths,
+# zero starts and padded chunk ranges are built once: (row_starts, row_ends, chunk, value).
 _ROW_RANGE_INPUTS: list = [None]
 
 _STOCK_TILE = 64  # stock relative scorer's block_n: the written coverage unit
@@ -414,7 +414,7 @@ def select_prefill_fast(
     )
     starts = row_starts.to(dtype=torch.int32).contiguous()
     ends = row_ends.to(dtype=torch.int32).contiguous()
-    meta_cache = is_sm103()
+    meta_cache = is_sm103() or is_sm107()
     cached = _ROW_RANGE_INPUTS[0] if meta_cache else None
     if cached is not None and cached[0] is row_starts and cached[1] is row_ends and cached[2] == chunk:
         lengths, zeros, padded = cached[3]

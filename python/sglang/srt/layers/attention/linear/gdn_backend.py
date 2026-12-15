@@ -77,6 +77,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
     is_sm103,
+    is_sm107,
     is_xpu,
 )
 from sglang.srt.utils.common import is_pin_memory_available, rank0_log
@@ -646,8 +647,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
     _sparse_ckpt_enabled: bool = False
     _sparse_ckpt_args: Optional[tuple] = None
     _sparse_ckpt_passes: int = 0
-    # GB300 prefill: (forward metadata, extend_prefix_lens, the conv's has_initial_state),
-    # so the forward's GDN layers share one compare.
+    # GB300 / Rubin prefill: (forward metadata, extend_prefix_lens, the conv's
+    # has_initial_state), so the forward's GDN layers share one compare.
     _has_initial_state_args: Optional[tuple] = None
 
     def __init__(self, model_runner: ModelRunner):
@@ -1897,7 +1898,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         )
 
     def _prefill_has_initial_state(self, forward_batch: ForwardBatch) -> torch.Tensor:
-        if not is_sm103():
+        if not (is_sm103() or is_sm107()):
             return forward_batch.extend_prefix_lens > 0
         args = self._has_initial_state_args
         prefix_lens = forward_batch.extend_prefix_lens
