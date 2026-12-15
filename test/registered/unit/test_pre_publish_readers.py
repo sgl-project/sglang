@@ -86,9 +86,10 @@ class TestPrePublishReaders(CustomTestCase):
             _set_envs_and_config(server_args)
             self.assertEqual(os.environ["CUDA_DEVICE_MAX_CONNECTIONS"], "8")
 
-            os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "32"
-            _set_envs_and_config(server_args)
-            self.assertEqual(os.environ["CUDA_DEVICE_MAX_CONNECTIONS"], "32")
+            for limit in ("1", "32"):
+                os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = limit
+                _set_envs_and_config(server_args)
+                self.assertEqual(os.environ["CUDA_DEVICE_MAX_CONNECTIONS"], limit)
 
     def test_configure_logger_reads_the_record_it_was_handed(self):
         """The one that shipped broken, pinned by value rather than by not
