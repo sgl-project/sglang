@@ -6,6 +6,7 @@ from typing import Any
 import torch
 from flashinfer import top_k as _flashinfer_top_k
 
+from sglang.kernels.ops.sampling.logits_topk import logits_topk, logits_topk_applies
 from sglang.kernels.ops.speculative.reject_sampling import (
     chain_speculative_sampling_triton,
 )
@@ -19,6 +20,10 @@ import os as _os
 
 # SGLANG_Q38_SPEC_FEWER_LAUNCHES: bitwise-safe launch removals (L70 bundle)
 _SPEC_FEWER_LAUNCHES = _os.environ.get("SGLANG_Q38_SPEC_FEWER_LAUNCHES", "0") == "1"
+# SGLANG_Q38_LOGIT_TOPK (default off): the compact support's top-k on logits_topk (one read of the
+# logits, canonical tie order) instead of flashinfer top_k + sort; its column 0 is then the target
+# argmax, which eagle_sample reuses as the synthetic-acceptance bonus.
+_LOGIT_TOPK = _os.environ.get("SGLANG_Q38_LOGIT_TOPK", "0") == "1"
 
 _SPARSE_TOP_K_LIMIT = 128
 
@@ -245,6 +250,11 @@ def sample_uno_tree_target_tokens_from_topk(
     return _sample_from_support(support_ids, support_probs, coins)
 
 
+def logit_topk_applies(next_token_logits: torch.Tensor, max_top_k: int) -> bool:
+    """SGLANG_Q38_LOGIT_TOPK serves this support: its ids are then in canonical order."""
+    return _LOGIT_TOPK and logits_topk_applies(next_token_logits, max_top_k)
+
+
 def _build_sparse_target_support(
     *,
     next_token_logits: torch.Tensor,
@@ -263,6 +273,17 @@ def _build_sparse_target_support(
             device=next_token_logits.device,
         )
 
+    if logit_topk_applies(next_token_logits, max_top_k):
+        topk_logits, topk_ids = logits_topk(next_token_logits, max_top_k)
+        return _sparse_support_from_topk_tensors(
+            topk_logits,
+            topk_ids,
+            sampling_info.temperatures,
+            sampling_info.top_ks,
+            top_ps,
+            batch_size,
+            forward_width,
+        )
     return _build_sparse_target_support_tensors(
         next_token_logits,
         sampling_info.temperatures,
@@ -570,8 +591,11 @@ def sample_uno_tree_target_tokens(
     verify_width: int,
     max_top_k: int,
     coins: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Sample one target token per verify node from compact top-k support."""
+    return_support_ids: bool = False,
+):
+    """Sample one target token per verify node from compact top-k support. With
+    return_support_ids, also the [rows, max_top_k] support ids when they are in canonical
+    order (SGLANG_Q38_LOGIT_TOPK; column 0 is then the argmax), else None."""
     support_ids, support_probs = _build_sparse_target_support(
         next_token_logits=next_token_logits,
         sampling_info=sampling_info,
@@ -579,7 +603,11 @@ def sample_uno_tree_target_tokens(
         forward_width=verify_width,
         max_top_k=max_top_k,
     )
-    return _sample_from_support(support_ids, support_probs, coins)
+    tokens = _sample_from_support(support_ids, support_probs, coins)
+    if not return_support_ids:
+        return tokens
+    canonical = logit_topk_applies(next_token_logits, max_top_k)
+    return tokens, (support_ids.flatten(0, 1) if canonical else None)
 
 
 def pack_uno_tree_result(

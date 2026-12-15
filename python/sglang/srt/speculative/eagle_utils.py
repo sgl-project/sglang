@@ -895,6 +895,8 @@ def eagle_sample(
     # Sample tokens
     target_predict = None
     accept_lens = None
+    # SGLANG_Q38_LOGIT_TOPK: the compact support's ids in canonical order (column 0 = argmax)
+    canonical_topk_ids = None
     if greedy:
         target_predict = _target_argmax(next_token_logits, vocab_shard, topk_ids)
         target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
@@ -1034,13 +1036,14 @@ def eagle_sample(
                 coins=coins,
             )
         else:
-            target_predict = sample_uno_tree_target_tokens(
+            target_predict, canonical_topk_ids = sample_uno_tree_target_tokens(
                 next_token_logits=next_token_logits,
                 sampling_info=sampling_info,
                 batch_size=bs,
                 verify_width=verify_input.draft_token_num,
                 max_top_k=uno_target_max_top_k,
                 coins=coins,
+                return_support_ids=True,
             )
         if fused_verify:
             _chain_accept(
@@ -1209,8 +1212,12 @@ def eagle_sample(
 
             # Use target argmax as the synthetic bonus for non-greedy requests.
             if target_predict is None or sparse_bonus_argmax or vocab_shard is not None:
+                if topk_ids is None and vocab_shard is None:
+                    bonus_ids = canonical_topk_ids
+                else:
+                    bonus_ids = topk_ids
                 target_predict = _target_argmax(
-                    next_token_logits, vocab_shard, topk_ids
+                    next_token_logits, vocab_shard, bonus_ids
                 ).reshape(bs, verify_input.draft_token_num)
         if chain:
             accept_lens, accept_index = _chain_accept(

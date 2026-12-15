@@ -169,6 +169,9 @@ _is_xpu = is_xpu()
 logger = logging.getLogger(__name__)
 _Q38C_LOOP_GLUE = os.environ.get("SGLANG_Q38C_LOOP_GLUE", "0") == "1"
 _Q38C_DRAFT_BF16_TOP1 = os.environ.get("SGLANG_Q38C_DRAFT_BF16_TOP1", "0") == "1"
+# SGLANG_Q38_DRAFT_BF16_TOP1_ANYBS (default off): the BF16 draft top-1 above at every batch size
+# without fold slots (draft_topk1_postprocess widens BF16 to FP32 in registers: same ids, no cast pass)
+_DRAFT_BF16_TOP1_ANYBS = os.environ.get("SGLANG_Q38_DRAFT_BF16_TOP1_ANYBS", "0") == "1"
 # SGLANG_Q38_DRAFT_GLUE: the eager post-verify mamba commit runs on a side stream and
 # joins after the draft extend (spec_utils.arm_side_mamba_commit).
 _Q38_DRAFT_GLUE = os.environ.get("SGLANG_Q38_DRAFT_GLUE", "0") == "1"
@@ -919,7 +922,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         bf16_top1 = (
             _Q38C_DRAFT_BF16_TOP1
             and type(self.draft_runner.model).__name__ == "Qwen4ExpForCausalLMMTP"
-            and topk_index.shape[0] == 1
+            and (
+                topk_index.shape[0] == 1
+                or (_DRAFT_BF16_TOP1_ANYBS and fold_slots is None)
+            )
             and self.topk == 1
             and self.hot_token_id is None
             and not needs_draft_probs
