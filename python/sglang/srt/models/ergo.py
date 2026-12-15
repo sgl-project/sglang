@@ -464,13 +464,13 @@ class ErgoMoEFeedForward(nn.Module):
         )
 
     def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
-        """Expert ids as slots of this rank's experts, -1 for experts of other ranks."""
+        """Expert ids as slots of this rank's experts.
+
+        Ids of other ranks' experts fall outside [0, n_local), which the finalize kernels
+        already treat as "not on this rank".
+        """
         ids = topk_ids.to(torch.int32)
-        if not self.keeps_global_expert_ids:
-            return ids
-        local = ids - self.first_local_expert_id
-        n_loc = self.end_local_expert_id - self.first_local_expert_id
-        return torch.where((local >= 0) & (local < n_loc), local, -1)
+        return ids - self.first_local_expert_id if self.keeps_global_expert_ids else ids
 
     def _finalize_routes(
         self, d_out: DispatchOutput, routes: CombineInput
