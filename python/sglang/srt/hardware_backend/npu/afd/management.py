@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -20,8 +21,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path in ("/health", "/status"):
+        if self.path == "/status":
             self._reply(200)
+        elif self.path == "/health":
+            self._reply(
+                503 if self.server.worker.phase in ("stopped", "failed") else 200
+            )
         elif self.path == "/ready":
             self._reply(200 if self.server.worker.ready else 503)
         else:
@@ -50,13 +55,17 @@ class _Server(ThreadingHTTPServer):
 
 
 class WorkerStatus:
-    def __init__(self, shard, timeout):
+    def __init__(self, shard, timeout, status_file=None):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("FFN shutdown timeout must be finite and positive")
         self.shard = shard
+        self.status_file = status_file
         self.timeout = timeout
         self.phase = "loading"
+        self.model_loaded = False
+        self.loaded_experts = self.total_experts = 0
         self.completed = 0
+        self.completed_batches = 0
         self.resources_released = False
         self.stop_at = None
 
@@ -67,12 +76,33 @@ class WorkerStatus:
     def snapshot(self):
         return {
             "shard": self.shard,
+            "rank": self.shard,
+            "pid": os.getpid(),
             "phase": self.phase,
+            "model_loaded": self.model_loaded,
+            "loaded_experts": self.loaded_experts,
+            "total_experts": self.total_experts,
             "ready": self.ready,
             "stop_requested": self.stop_at is not None,
             "completed_transactions": self.completed,
+            "completed_batches": self.completed_batches,
             "resources_released": self.resources_released,
         }
+
+    def loading_progress(self, completed, total):
+        self.total_experts = total
+        self.loaded_experts = completed
+
+    def report(self):
+        data = json.dumps(self.snapshot())
+        if self.status_file is not None:
+            base = Path(self.status_file)
+            base.parent.mkdir(parents=True, exist_ok=True)
+            path = base.with_name(f"{base.stem}-rank-{self.shard}.json")
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(data + "\n")
+            os.replace(tmp, path)
+        print(data, flush=True)
 
     def request_stop(self, *_):
         if self.stop_at is None:
@@ -91,7 +121,8 @@ class WorkerStatus:
     def abort(self, reason):
         self.phase = "failed"
         try:
-            print(reason, self.snapshot(), file=sys.stderr, flush=True)
+            print(reason, file=sys.stderr, flush=True)
+            self.report()
         finally:
             os._exit(1)
 

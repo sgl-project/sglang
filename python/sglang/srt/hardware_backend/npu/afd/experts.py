@@ -78,7 +78,7 @@ class Projection:
 
 
 class ExpertBank:
-    def __init__(self, path, cfg, shape, shard):
+    def __init__(self, path, cfg, shape, shard, progress=None):
         from sglang.srt.hardware_backend.npu.moe.activation import _clipped_swiglu_quant
 
         if cfg.fused_activation:
@@ -146,7 +146,9 @@ class ExpertBank:
                     return w, sc, bias.sum(dim=1)
                 return w, sc, None
 
-            for layer in range(shape.layers + cfg.draft_layers):
+            owned = range(n * shard, min(n * (shard + 1), shape.experts))
+            layers = shape.layers + cfg.draft_layers
+            for layer in range(layers):
                 prefix = shape.layer_key(layer)
                 if shape.route_on_ffn:
                     gate = tensor(f"{prefix}.ffn.gate.weight")
@@ -178,7 +180,7 @@ class ExpertBank:
                     self.gates.append((gate.npu(), bias.npu()))
                 w13, s13, w2, s2 = [], [], [], []
                 b13, b2 = [], []
-                for expert in range(n * shard, min(n * (shard + 1), shape.experts)):
+                for expert in owned:
                     root = f"{prefix}.ffn.experts.{expert}"
                     gate, gs, gb = linear(
                         root + ".w1.weight", shape.width, shape.hidden
@@ -202,6 +204,8 @@ class ExpertBank:
                 self.up.append(w13, s13, b13 or None)
                 self.down.append(w2, s2, b2 or None, down=True)
                 torch.npu.synchronize()
+                if progress is not None:
+                    progress((layer + 1) * len(owned), layers * len(owned))
                 if not layer % 8:
                     print(f"shard={shard} loaded {prefix}", flush=True)
         torch.npu.empty_cache()

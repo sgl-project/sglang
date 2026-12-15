@@ -11,7 +11,7 @@ from safetensors import safe_open
 
 
 class BF16ExpertBank:
-    def __init__(self, path, cfg, shape, shard):
+    def __init__(self, path, cfg, shape, shard, progress=None):
         self.shape = shape
         self.layers = []
         root = Path(path)
@@ -54,6 +54,8 @@ class BF16ExpertBank:
                     )
                 self.layers.append((gate.npu(), pack(up), pack(down)))
                 torch.npu.synchronize()
+                if progress is not None:
+                    progress((i + 1) * n, shape.layers * n)
         torch.npu.empty_cache()
 
     def __len__(self):

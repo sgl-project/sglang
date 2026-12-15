@@ -14,6 +14,7 @@ from .management import WorkerStatus
 
 def serve_cam(cfg, shape, shard, bank, steps, status=None):
     if status is not None:
+        status.model_loaded = True
         status.phase = "pairing"
     if cfg.elastic_dir:
         from .elastic import register
@@ -60,6 +61,7 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
             step += count
             if status is not None:
                 status.completed = step
+                status.completed_batches += 1
             if shard == 0 and (
                 step <= 3
                 or (
@@ -88,6 +90,9 @@ def main():
         type=int,
         help="Loopback port plus local rank, 0 for an ephemeral port",
     )
+    parser.add_argument(
+        "--status-file", help="Write a terminal <stem>-rank-<rank>.json per FFN process"
+    )
     parser.add_argument("--receiver-shutdown-timeout", type=float, default=30)
     args = parser.parse_args()
     cfg = AFDConfig.parse(args.config)
@@ -96,8 +101,9 @@ def main():
     local_rank = int(os.environ["LOCAL_RANK"])
     shard = int(os.environ["RANK"])
     status = None
+    if args.status_port is not None or args.status_file is not None:
+        status = WorkerStatus(shard, args.receiver_shutdown_timeout, args.status_file)
     if args.status_port is not None:
-        status = WorkerStatus(shard, args.receiver_shutdown_timeout)
         status.start(args.status_port, local_rank)
     try:
         torch.npu.set_device(local_rank)
@@ -105,9 +111,16 @@ def main():
         if cfg.expert_quant == "bf16":
             from .bf16 import BF16ExpertBank
 
-            bank = BF16ExpertBank(args.model_path, cfg, shape, shard)
+            bank_type = BF16ExpertBank
         else:
-            bank = ExpertBank(args.model_path, cfg, shape, shard)
+            bank_type = ExpertBank
+        bank = bank_type(
+            args.model_path,
+            cfg,
+            shape,
+            shard,
+            progress=status.loading_progress if status is not None else None,
+        )
         serve_cam(cfg, shape, shard, bank, args.steps, status)
         del bank
     except BaseException:
@@ -120,8 +133,11 @@ def main():
     if status is not None:
         status.resources_released = True
         status.phase = "stopped"
-        print(status.snapshot(), flush=True)
-        status.close()
+        try:
+            status.report()
+        finally:
+            if args.status_port is not None:
+                status.close()
 
 
 if __name__ == "__main__":

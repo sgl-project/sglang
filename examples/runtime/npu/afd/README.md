@@ -329,12 +329,22 @@ Add `--status-port 31000` on the FFN command to expose a loopback listener
 per local rank at 31000 + local rank. Pass 0 to allocate ports dynamically
 and read them from the worker log. The listener is disabled by default.
 `GET /health` checks the host listener. `GET /ready` returns 200 after
-weight loading and CAM warmup. `GET /status` includes the worker phase
-and completed transactions per shard. A transaction covers one CAM dispatch,
-which can be a fragment of one layer of a model forward.
+weight loading and CAM warmup. `GET /status` reports the worker phase, PID,
+global FFN rank, local expert loading progress and completed work. An
+expert counts once per routed layer after packing and device synchronization.
+Unused slots on a partial final shard do not count. One transaction covers
+one CAM dispatch. A submission batch can include multiple transactions,
+for example the layers in one CAMP2P graph. Neither counter measures requests.
 
-With management enabled, `POST /stop`, SIGINT and SIGTERM request shutdown
-between transactions. A pending device receive cannot be cancelled. If the
+Use `--status-file /tmp/run/ffn.json` to save the final status in
+`/tmp/run/ffn-rank-<rank>.json` on each host, with or without the listener.
+Check both the exit code and `resources_released`. A failed worker can
+exit without a file if diagnostics fail. Use a fresh directory for each run.
+The local controller writes `ffn-<port>-rank-<rank>.json` in its private
+directory for each replacement generation.
+
+With the listener enabled, `POST /stop`, SIGINT and SIGTERM request shutdown
+between submission batches. A pending device receive cannot be cancelled. If the
 worker cannot drain and release resources within
 `--receiver-shutdown-timeout` (default 30 seconds), it exits with an error.
 Supervise all paired processes together. Use the elastic protocol below for

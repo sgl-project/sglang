@@ -94,6 +94,8 @@ class Controller:
             json.dumps(asdict(cfg)),
             "--status-port",
             "0",
+            "--status-file",
+            str(self.root / f"ffn-{port}.json"),
         ]
         with (self.root / f"ffn-{port}.log").open("xb") as log:
             job = subprocess.Popen(

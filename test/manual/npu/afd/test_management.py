@@ -1,8 +1,10 @@
 """CPU tests for the optional FFN HTTP listener."""
 
 import json
+import tempfile
 import unittest
 from http.client import HTTPConnection
+from pathlib import Path
 from unittest.mock import patch
 
 from sglang.srt.hardware_backend.npu.afd.management import WorkerStatus
@@ -27,12 +29,17 @@ class TestWorkerStatus(unittest.TestCase):
         self.assertEqual(self.send("/health")[0], 200)
         self.assertEqual(self.send("/ready")[0], 503)
         self.worker.phase = "pairing"
+        self.worker.loading_progress(41, 1763)
+        info = json.loads(self.send("/status")[1])
+        self.assertEqual((info["loaded_experts"], info["total_experts"]), (41, 1763))
         self.assertEqual(self.send("/ready")[0], 503)
         self.worker.phase = "serving"
         self.worker.completed = 8
+        self.worker.completed_batches = 1
         self.assertEqual(self.send("/ready")[0], 200)
         info = json.loads(self.send("/status")[1])
         self.assertEqual((info["shard"], info["completed_transactions"]), (3, 8))
+        self.assertEqual(info["completed_batches"], 1)
         self.assertFalse(info["resources_released"])
         self.assertEqual(
             self.send("/stop", "POST", Origin="https://example.org")[0], 403
@@ -45,6 +52,27 @@ class TestWorkerStatus(unittest.TestCase):
         when = self.worker.stop_at
         self.send("/stop", "POST")
         self.assertEqual(self.worker.stop_at, when)
+
+    def test_rank_report(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.worker.status_file = Path(root) / "results" / "run.json"
+            self.worker.phase = "stopped"
+            self.worker.resources_released = True
+            self.worker.report()
+            data = json.loads((Path(root) / "results" / "run-rank-3.json").read_text())
+            self.assertEqual(data, self.worker.snapshot())
+            self.assertTrue(data["resources_released"])
+            self.assertEqual(self.send("/health")[0], 503)
+
+    def test_failure_exit_even_if_report_fails(self):
+        with (
+            patch.object(self.worker, "report", side_effect=OSError),
+            patch("os._exit", side_effect=SystemExit) as exit_process,
+            self.assertRaises(SystemExit),
+        ):
+            self.worker.abort("timeout")
+        exit_process.assert_called_once_with(1)
+        self.assertFalse(self.worker.resources_released)
 
     def test_shutdown_deadline(self):
         worker = WorkerStatus(0, 5)
