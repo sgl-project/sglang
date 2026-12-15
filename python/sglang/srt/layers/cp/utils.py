@@ -15,7 +15,7 @@
 """Public import facade and runtime helpers for context parallel strategies."""
 
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Sequence, Tuple
 
 import torch
 
@@ -463,6 +463,20 @@ def cp_materialize_global_token_order(
     return strategy.gather_kv_cache(x, forward_batch, stream)
 
 
+def cp_materialize_global_token_order_many(
+    parts: Sequence[Any], forward_batch, stream: Optional[Any] = None
+) -> Tuple[Any, ...]:
+    """Materialize multiple CP tensors in global logical token order in one gather."""
+    if not parts:
+        return ()
+    assert is_cp_active(forward_batch)
+    strategy = get_cp_strategy()
+    assert strategy is not None
+    if len(parts) == 1:
+        return (strategy.gather_kv_cache(parts[0], forward_batch, stream),)
+    return strategy.gather_kv_cache_many(parts, forward_batch, stream)
+
+
 @contextmanager
 def cp_shard_model_inputs(
     complete_hidden_states: Any,
@@ -539,6 +553,7 @@ __all__ = [
     "is_mla_cp_active",
     "cp_gather_after_forward",
     "cp_materialize_global_token_order",
+    "cp_materialize_global_token_order_many",
     "cp_interleave_input_ids",
     "cp_shard_hidden_states",
     "cp_shard_model_inputs",
