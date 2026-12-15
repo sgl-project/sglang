@@ -17,7 +17,11 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     prepare_image_gpu,
 )
 from sglang.srt.multimodal.media_io import ImageData
-from sglang.srt.multimodal.processors.deepseek_v41 import DeepseekV41ImageProcessor
+from sglang.srt.multimodal.processors.deepseek_v41 import (
+    DeepseekV41ImageProcessor,
+    _pack_patches,
+    _unpack_patches,
+)
 from sglang.srt.parser.deepseek_recipe_renderer import IMAGE_TOKEN, DeepSeekRecipe
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -285,6 +289,18 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
                         len(names), [SIZES["square"]]
                     ),
                 )
+        # All three are cached, as uint8 at half the bytes of their patches.
+        patch_bytes = sum(item.feature.nbytes for item in output.mm_items)
+        stats = cached.mm_preprocess_cache.stats()
+        self.assertEqual(stats["entries"], 3)
+        self.assertLess(stats["size_bytes"], 0.6 * patch_bytes)
+
+    def test_only_patches_normalized_from_uint8_are_packed(self):
+        pixels = torch.arange(256, dtype=torch.uint8)
+        self.assertTrue(torch.equal(_pack_patches(_unpack_patches(pixels)), pixels))
+        for value in (0.0, 2.0):
+            patches = torch.tensor([value], dtype=torch.bfloat16)
+            self.assertIsNone(_pack_patches(patches))
 
     def test_empty_tokenized_prompt_rejects_images_before_loading(self):
         images = [ImageData(url=_png("wide"))]

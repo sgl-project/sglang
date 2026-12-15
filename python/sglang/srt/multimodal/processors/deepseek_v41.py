@@ -36,11 +36,26 @@ from sglang.srt.rust_extensions import load_rust_extension
 logger = logging.getLogger(__name__)
 
 
+def _unpack_patches(packed: torch.Tensor) -> torch.Tensor:
+    # The same float32 steps as patchify_image and the Rust table.
+    return packed.float().div_(255).sub_(0.5).div_(0.5).to(torch.bfloat16)
+
+
+def _pack_patches(patches: torch.Tensor) -> Optional[torch.Tensor]:
+    """Patches normalized from uint8 take one of 256 bf16 values, so the uint8
+    is a lossless copy at half the bytes; None if any value is not one of them."""
+    packed = patches.float().add_(1).mul_(127.5).round_().to(torch.uint8)
+    if not torch.equal(_unpack_patches(packed), patches):
+        return None
+    return packed
+
+
 class DeepseekV41ImageArtifact(msgspec.Struct, frozen=True):
     """One image's prompt-independent preprocessing output.
 
     ``feature`` is the bf16 ``[n_vit_h * n_vit_w, 3, p, p]`` patch tensor, or with
     the GPU backend the uint8 CHW source pixels that ``plan`` resizes on the GPU.
+    A cached value holds patches packed into uint8 (``packed``).
     """
 
     content_digest: str
@@ -54,21 +69,24 @@ class DeepseekV41ImageArtifact(msgspec.Struct, frozen=True):
     n_llm_h: int
     n_llm_w: int
     plan: Optional[dict] = None
-    # The host tensor a device-kept feature was copied from, kept for the cache.
-    host_feature: Optional[torch.Tensor] = None
+    # The host tensor to cache in place of feature: packed patches, or the
+    # host copy of a device-kept feature. Set only for retained inputs.
+    cache_feature: Optional[torch.Tensor] = None
 
     @property
     def has_feature(self) -> bool:
         return True
 
+    @property
+    def packed(self) -> bool:
+        return self.plan is None and self.feature.dtype == torch.uint8
+
     def cache_value(self) -> Optional["DeepseekV41ImageArtifact"]:
-        if self.feature.device.type == "cpu":
-            return self
-        if self.host_feature is None:
-            return None
-        return msgspec.structs.replace(
-            self, feature=self.host_feature, host_feature=None
-        )
+        if self.cache_feature is not None:
+            return msgspec.structs.replace(
+                self, feature=self.cache_feature, cache_feature=None
+            )
+        return self if self.feature.device.type == "cpu" else None
 
     def cache_size_items(self) -> tuple:
         return (
@@ -149,9 +167,13 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         artifacts = []
         for entry in entries:
             feature, plan, h, w, lh, lw = self._patchify(entry.media)
-            host_feature = None
+            cache_feature = None
+            if entry.retain:
+                if plan is None:
+                    cache_feature = _pack_patches(feature)
+                if cache_feature is None and self.keep_mm_features_on_device:
+                    cache_feature = feature
             if self.keep_mm_features_on_device:
-                host_feature = feature if entry.retain else None
                 feature = feature.to(device)
             artifacts.append(
                 DeepseekV41ImageArtifact(
@@ -166,7 +188,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                     n_llm_h=lh,
                     n_llm_w=lw,
                     plan=plan,
-                    host_feature=host_feature,
+                    cache_feature=cache_feature,
                 )
             )
         return artifacts
@@ -182,6 +204,19 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             and all(isinstance(item, (str, bytes, ImageData)) for item in image_data)
         )
 
+    def _request_features(self, artifacts) -> list[torch.Tensor]:
+        """Send cache hits like freshly made features: unpacked, on the device."""
+        device = None
+        if self.keep_mm_features_on_device:
+            device = torch.device("cuda", self.server_args.base_gpu_id)
+        features = []
+        for artifact in artifacts:
+            feature = artifact.feature
+            if artifact.packed:
+                feature = _unpack_patches(feature)
+            features.append(feature if device is None else feature.to(device))
+        return features
+
     async def _process_cached_images(self, ids, image_data, request_obj):
         self.validate_mm_data(image_data)
         artifacts = await self.prepare_media_artifacts(
@@ -191,12 +226,8 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             ),
         )
         features = [artifact.feature for artifact in artifacts]
-        if self.keep_mm_features_on_device:
-            # Cache hits hold host tensors; send them like freshly made ones.
-            device = torch.device("cuda", self.server_args.base_gpu_id)
-            features = await asyncio.to_thread(
-                lambda: [feature.to(device) for feature in features]
-            )
+        if self.keep_mm_features_on_device or any(a.packed for a in artifacts):
+            features = await asyncio.to_thread(self._request_features, artifacts)
         artifacts = iter(zip(artifacts, features))
         tokens, items = [], []
         for token in ids:
