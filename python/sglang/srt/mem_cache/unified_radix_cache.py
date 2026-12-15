@@ -1086,11 +1086,13 @@ class UnifiedRadixCache(BasePrefixCache):
         windows_first: bool,
     ) -> None:
         allocator = self.token_to_kv_pool_allocator
+        cached_admits: Optional[tuple[dict[str, int], bool]] = None
 
         def _has_shortfall() -> bool:
             return not allocator.fits_after_frees(demands)
 
         def _can_relieve_with_anchors() -> bool:
+            nonlocal cached_admits
             if not pipeline.anchor_locks:
                 return False
             if not hasattr(allocator, "sub_pool_roles"):
@@ -1100,15 +1102,30 @@ class UnifiedRadixCache(BasePrefixCache):
             optimistic[owner] = (
                 optimistic.get(owner, 0) + pipeline.anchor_locked_tokens_
             )
-            return allocator.admits(demand, evictable=optimistic)
+            if cached_admits is not None and cached_admits[0] == optimistic:
+                return cached_admits[1]
+            admits = allocator.admits(demand, evictable=optimistic)
+            cached_admits = (optimistic, admits)
+            return admits
+
+        def _retry_evict() -> tuple[EvictResult, Optional[bool]]:
+            nonlocal cached_admits
+            extra, fits = self._reclaim_with_fit(
+                demands, windows_first=windows_first, skip_initial_fit=True
+            )
+            if (
+                extra.num_tokens_evicted
+                or extra.mamba_num_evicted
+                or any(extra.window_num_tokens_evicted.values())
+            ):
+                cached_admits = None
+            return extra, fits
 
         self._reclaim_buffer_mode_device_pins(
             result,
             has_shortfall=_has_shortfall,
             can_relieve_with_anchors=_can_relieve_with_anchors,
-            retry_evict=lambda: self._reclaim_with_fit(
-                demands, windows_first=windows_first, skip_initial_fit=True
-            ),
+            retry_evict=_retry_evict,
         )
 
     def reclaim_jointly(
@@ -1117,10 +1134,26 @@ class UnifiedRadixCache(BasePrefixCache):
         allocator = self.token_to_kv_pool_allocator
         demand = demand.completed(allocator.window_pool_names())
         page_demands = allocator.page_demands(demand)
-        result, fits = self._reclaim_with_fit(page_demands, windows_first=windows_first)
+        pipeline = getattr(self, "buffer_pipeline", None)
+        skip_initial_fit = False
+        if (
+            pipeline is not None
+            and getattr(self, "pp_size", 1) > 1
+            and pipeline.ongoing_write_through
+        ):
+            demands = {n: p for n, p in page_demands.items() if p > 0}
+            if allocator.fits_after_frees(demands):
+                return EvictResult()
+            while pipeline.drain_one_inflight_write_through_lock():
+                pass
+            skip_initial_fit = True
+        result, fits = self._reclaim_with_fit(
+            page_demands,
+            windows_first=windows_first,
+            skip_initial_fit=skip_initial_fit,
+        )
         if fits is True:
             return result
-        pipeline = getattr(self, "buffer_pipeline", None)
         if pipeline is None or not (
             pipeline.ongoing_write_through
             or (getattr(self, "pp_size", 1) <= 1 and pipeline.anchor_locks)
@@ -1309,14 +1342,14 @@ class UnifiedRadixCache(BasePrefixCache):
                 continue
             reclaimable = self._reclaimable_units()
             before_tok = result.num_tokens_evicted
-            before_win = result.window_num_tokens_evicted
+            before_win = sum(result.window_num_tokens_evicted.values())
             before_mamba = result.mamba_num_evicted
             self._evict_units(
                 {n: reclaimable.get(n, 0) for n in names}, demands, result
             )
             if (
                 result.num_tokens_evicted != before_tok
-                or result.window_num_tokens_evicted != before_win
+                or sum(result.window_num_tokens_evicted.values()) != before_win
                 or result.mamba_num_evicted != before_mamba
             ) and allocator.fits_after_frees(demands):
                 return result, True

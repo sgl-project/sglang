@@ -311,6 +311,9 @@ class StaticKVStorage:
         page_size = allocator.page_size
         shard_size = page_interleave_shard_size(allocator)
         is_dsv4 = rows is not None and hasattr(allocator, "c128_attn_allocator")
+        is_c128_or_hisparse = hasattr(allocator, "c128_attn_allocator") or hasattr(
+            allocator, "hisparse_attn_allocator"
+        )
         num_new_pages: Optional[int] = None
         if (
             tree_cache is not None
@@ -318,7 +321,7 @@ class StaticKVStorage:
             and page_size > 1
             and shard_size == 1
             and window_tails is None
-            and not is_dsv4
+            and not is_c128_or_hisparse
             and prefix_lens_cpu is not None
             and seq_lens_cpu is not None
         ):
@@ -346,7 +349,7 @@ class StaticKVStorage:
             )
 
         extra_alloc_kwargs = {}
-        if num_new_pages is not None and not is_npu():
+        if num_new_pages is not None:
             extra_alloc_kwargs["num_new_pages"] = num_new_pages
         kv_shard_rotation_bases = None
         if shard_size > 1:
@@ -420,12 +423,15 @@ class StaticKVStorage:
         # DSV4-NPU allocator also needs req_pool_indices for C128 KV allocation and
         # returns a DSV4OutCacheLoc bundle; hasattr-gated so others stay unchanged.
         is_dsv4 = rows is not None and hasattr(allocator, "c128_attn_allocator")
+        is_c128_or_hisparse = hasattr(allocator, "c128_attn_allocator") or hasattr(
+            allocator, "hisparse_attn_allocator"
+        )
         num_new_pages: Optional[int] = None
         if (
             tree_cache is not None
             and getattr(tree_cache, "buffer_pipeline", None) is not None
             and page_size > 1
-            and not is_dsv4
+            and not is_c128_or_hisparse
             and seq_lens_cpu is not None
         ):
             # Paged decode allocates a page only when a sequence crosses a page
@@ -441,7 +447,7 @@ class StaticKVStorage:
             make_room(len(seq_lens) * page_size)
 
         extra_alloc_kwargs = {}
-        if num_new_pages is not None and not is_npu():
+        if num_new_pages is not None:
             extra_alloc_kwargs["num_new_pages"] = num_new_pages
         if req_to_token_write is not None:
             extra_alloc_kwargs["req_to_token_write"] = req_to_token_write

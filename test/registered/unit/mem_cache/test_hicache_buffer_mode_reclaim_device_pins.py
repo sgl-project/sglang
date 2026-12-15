@@ -207,6 +207,7 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         }
 
         fits_calls = {"n": 0}
+        admits_evictable_fulls = []
 
         def fits_after_frees(demands):
             fits_calls["n"] += 1
@@ -218,6 +219,7 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
             if empty_pool:
                 return demand.full_tokens <= 4096 and demand.state_slots <= 4
             ev = evictable or {}
+            admits_evictable_fulls.append(ev.get("full", 0))
             return (
                 state["avail"] + ev.get("full", 0) >= demand.full_tokens
                 and state["state_avail"] + ev.get("mamba", 0) >= demand.state_slots
@@ -287,13 +289,17 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         self.assertEqual(len(pipeline.anchor_locks), 2)
 
         # 4) Feasible demand (3072): releases req2 then req1 and evicts 3072
-        #    with minimal fits_after_frees checks (initial miss + final fit).
+        #    with minimal fits_after_frees checks (initial miss + final fit)
+        #    and caches the unchanged optimistic admits(4096) result across the
+        #    no-op retry after releasing req2 (no duplicate 4096 before req1).
         fits_calls["n"] = 0
+        admits_evictable_fulls.clear()
         res = cache.evict_for_alloc(KVDemand(full_tokens=3072))
         self.assertEqual(res.num_tokens_evicted, 3072)
         self.assertEqual(state["avail"], 3072)
         self.assertEqual(len(pipeline.anchor_locks), 0)
         self.assertEqual(fits_calls["n"], 2)
+        self.assertEqual(admits_evictable_fulls, [0, 4096, 2048, 4096])
 
     def test_pp_stages_with_skewed_d2h_acks_evict_identical_victims(self):
         """When PP0 already finished D2H on leaf A while PP1 still holds A's
@@ -359,6 +365,79 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         self.assertEqual(pp1_evicted, ["A"])
         self.assertEqual(len(pp0_pipe.anchor_locks), 1)
         self.assertEqual(len(pp1_pipe.anchor_locks), 1)
+
+        # Shared-pool reclaim_jointly must also pre-drain local D2H pins on
+        # PP > 1 so skewed ACK completion never picks divergent LRU victims.
+        def make_shared_pp_stage(locked_leaf_a: bool):
+            leaves = {"A": 256, "B": 256}
+            locked = {"A"} if locked_leaf_a else set()
+            evicted_order = []
+            state = {"avail": 0, "evictable": 256 if locked_leaf_a else 512}
+            cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+            cache.disable = False
+            cache.pp_size = 2
+            cache.evicts_by_joint_lru = False
+            cache.full_evictable_size = lambda: state["evictable"]
+            cache.supports_mamba = lambda: False
+            cache._window_sub_pools_by_slot = lambda: {}
+            cache._reclaimable_units = lambda: {"full": state["evictable"]}
+
+            allocator = SimpleNamespace(
+                pools_share_memory=True,
+                window_pool_names=lambda: (),
+                sub_pool_roles=lambda: ("full", (), None),
+                page_demands=lambda demand: {"full": demand.full_tokens},
+                fits_after_frees=lambda d: state["avail"] >= d.get("full", 0),
+                units_fit=lambda u: state["avail"] >= u.get("full", 0),
+                admits=lambda demand, *, empty_pool=False, evictable=None: (
+                    True
+                    if empty_pool
+                    else state["avail"] + (evictable or {}).get("full", 0)
+                    >= demand.full_tokens
+                ),
+                compaction_can_run=lambda: False,
+            )
+            cache.token_to_kv_pool_allocator = allocator
+            cache._units_demand = lambda units: KVDemand(
+                full_tokens=units.get("full", 0)
+            )
+
+            def fake_evict_units(reclaimable, demands, result):
+                need = max(0, demands.get("full", 0) - state["avail"])
+                for name in ("A", "B"):
+                    if result.num_tokens_evicted >= need:
+                        break
+                    if name in leaves and name not in locked:
+                        toks = leaves.pop(name)
+                        evicted_order.append(name)
+                        state["evictable"] -= toks
+                        state["avail"] += toks
+                        result.num_tokens_evicted += toks
+
+            cache._evict_units = fake_evict_units
+            pipeline = _make_pipeline(cache)
+            if locked_leaf_a:
+                pipeline.ongoing_write_through[1] = object()
+
+                def drain_a():
+                    if not pipeline.ongoing_write_through:
+                        return False
+                    pipeline.ongoing_write_through.clear()
+                    locked.discard("A")
+                    state["evictable"] += 256
+                    return True
+
+                pipeline.drain_one_inflight_write_through_lock = drain_a
+            else:
+                pipeline.drain_one_inflight_write_through_lock = lambda: False
+            return cache, evicted_order
+
+        sp0, sp0_evicted = make_shared_pp_stage(locked_leaf_a=False)
+        sp1, sp1_evicted = make_shared_pp_stage(locked_leaf_a=True)
+        sp0.evict_for_alloc(KVDemand(full_tokens=256))
+        sp1.evict_for_alloc(KVDemand(full_tokens=256))
+        self.assertEqual(sp0_evicted, ["A"])
+        self.assertEqual(sp1_evicted, ["A"])
 
     def test_try_lock_anchor_enforces_headroom_and_allows_zero_cost_repin(self):
         """try_lock_anchor returns cap_skip and rolls back dec_full_pin when
@@ -613,6 +692,218 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         )
         self.assertIs(out, sentinel)
         make_room.assert_called_once_with(256)
+
+    def test_reclaim_with_fit_stops_after_swa_only_eviction(self):
+        """SWA-only eviction mutates result.window_num_tokens_evicted in place;
+        _reclaim_with_fit must detect the delta by value and stop immediately."""
+        state = {"swa_avail": 0, "swa_evictable": 256}
+        evict_passes = []
+        fits_calls = {"n": 0}
+
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.disable = False
+        cache.evicts_by_joint_lru = False
+        cache.full_evictable_size = lambda: 0
+        cache.supports_mamba = lambda: False
+        cache._window_sub_pools_by_slot = lambda: {}
+        cache._reclaimable_units = lambda: {"full": 0, "swa": state["swa_evictable"]}
+
+        def fits_after_frees(demands):
+            fits_calls["n"] += 1
+            return state["swa_avail"] >= demands.get("swa", 0)
+
+        allocator = SimpleNamespace(
+            pools_share_memory=True,
+            window_pool_names=lambda: ("swa",),
+            sub_pool_roles=lambda: ("full", ("swa",), None),
+            fits_after_frees=fits_after_frees,
+            units_fit=lambda units: state["swa_avail"] >= units.get("swa", 0),
+            admits=lambda demand, *, empty_pool=False, evictable=None: True,
+            compaction_can_run=lambda: False,
+        )
+        cache.token_to_kv_pool_allocator = allocator
+        cache._units_demand = lambda units: KVDemand(
+            full_tokens=units.get("full", 0),
+            window_tokens={"swa": units.get("swa", 0)},
+        )
+
+        def fake_evict_units(reclaimable, demands, result):
+            evict_passes.append(set(reclaimable.keys()))
+            if "swa" in reclaimable and state["swa_evictable"] >= 256:
+                state["swa_evictable"] -= 256
+                state["swa_avail"] += 256
+                result.add(EvictResult(window_num_tokens_evicted={"swa": 256}))
+
+        cache._evict_units = fake_evict_units
+        result, fits = cache._reclaim_with_fit({"swa": 256})
+        self.assertIs(fits, True)
+        self.assertEqual(result.window_num_tokens_evicted, {"swa": 256})
+        # Stops right after the first pass ("short" == {"swa"}) without running
+        # spent_first ("full") or kept ("swa") again.
+        self.assertEqual(evict_passes, [{"swa"}])
+        self.assertEqual(fits_calls["n"], 2)
+
+    def test_cpu_simulator_and_npu_alloc_decode_reuse_num_new_pages(self):
+        """CPU simulator _alloc_decode_cpu and NPUPagedTokenToKVPoolAllocator
+        must accept and reuse num_new_pages, and StaticKVStorage must forward
+        num_new_pages on regular NPU while skipping HiSparse allocators."""
+        import importlib.util
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from sglang.srt.hardware_backend.npu.allocator_npu import (
+            NPUPagedTokenToKVPoolAllocator,
+        )
+
+        # 1) StaticKVStorage forwards num_new_pages on regular NPU, skips HiSparse.
+        seq_lens = torch.tensor([258, 258], dtype=torch.int64)
+        prefix_lens = torch.tensor([128, 128], dtype=torch.int64)
+        last_loc = torch.tensor([127, 127], dtype=torch.int64)
+        sentinel = torch.tensor([1, 2], dtype=torch.int64)
+        tree_cache = SimpleNamespace(buffer_pipeline=object())
+
+        npu_alloc = SimpleNamespace(
+            page_size=128,
+            alloc_extend=Mock(return_value=sentinel),
+            alloc_decode=Mock(return_value=sentinel),
+        )
+        static_storage = StaticKVStorage.__new__(StaticKVStorage)
+        static_storage._allocator = npu_alloc
+        with patch("sglang.srt.mem_cache.static_kv_storage.is_npu", return_value=True):
+            static_storage.take_extend(
+                rows=None,
+                prefix_lens=prefix_lens,
+                prefix_lens_cpu=prefix_lens,
+                seq_lens=seq_lens,
+                seq_lens_cpu=seq_lens,
+                last_loc=last_loc,
+                num_tokens=260,
+                make_room=Mock(),
+                tree_cache=tree_cache,
+            )
+            static_storage.take_decode(
+                rows=None,
+                seq_lens=seq_lens,
+                seq_lens_cpu=seq_lens,
+                last_loc=last_loc,
+                make_room=Mock(),
+                tree_cache=tree_cache,
+            )
+        self.assertEqual(
+            npu_alloc.alloc_extend.call_args.kwargs.get("num_new_pages"), 4
+        )
+        self.assertEqual(
+            npu_alloc.alloc_decode.call_args.kwargs.get("num_new_pages"), 0
+        )
+
+        hisparse_alloc = SimpleNamespace(
+            page_size=128,
+            hisparse_attn_allocator=object(),
+            get_extend_allocation_demand=Mock(return_value=256),
+            alloc_extend=Mock(return_value=sentinel),
+            alloc_decode=Mock(return_value=sentinel),
+        )
+        static_storage._allocator = hisparse_alloc
+        static_storage.take_extend(
+            rows=None,
+            prefix_lens=prefix_lens,
+            prefix_lens_cpu=prefix_lens,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens,
+            last_loc=last_loc,
+            num_tokens=260,
+            make_room=Mock(),
+            tree_cache=tree_cache,
+        )
+        static_storage.take_decode(
+            rows=None,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens,
+            last_loc=last_loc,
+            make_room=Mock(),
+            tree_cache=tree_cache,
+        )
+        self.assertNotIn("num_new_pages", hisparse_alloc.alloc_extend.call_args.kwargs)
+        self.assertNotIn("num_new_pages", hisparse_alloc.alloc_decode.call_args.kwargs)
+
+        # 2) NPUPagedTokenToKVPoolAllocator.alloc_decode reuses num_new_pages.
+        npu_real = NPUPagedTokenToKVPoolAllocator.__new__(
+            NPUPagedTokenToKVPoolAllocator
+        )
+        npu_real.page_size = 128
+        npu_real.debug_mode = False
+        npu_real.free_pages = torch.tensor([5, 6, 7], dtype=torch.int64)
+        with patch(
+            "sglang.srt.hardware_backend.npu.allocator_npu.get_num_new_pages",
+            side_effect=AssertionError("should reuse num_new_pages"),
+        ):
+            out0 = npu_real.alloc_decode(
+                torch.tensor([258, 258], dtype=torch.int64),
+                torch.tensor([258, 258], dtype=torch.int64),
+                torch.tensor([10, 20], dtype=torch.int64),
+                num_new_pages=0,
+            )
+            self.assertEqual(out0.tolist(), [11, 21])
+            self.assertEqual(npu_real.free_pages.tolist(), [5, 6, 7])
+            out1 = npu_real.alloc_decode(
+                torch.tensor([257, 258], dtype=torch.int64),
+                torch.tensor([257, 258], dtype=torch.int64),
+                torch.tensor([10, 20], dtype=torch.int64),
+                num_new_pages=1,
+            )
+            self.assertEqual(out1.tolist(), [5 * 128, 21])
+            self.assertEqual(npu_real.free_pages.tolist(), [6, 7])
+
+        # 3) CPU simulator _alloc_decode_cpu accepts and reuses num_new_pages.
+        sim_path = (
+            Path(__file__).resolve().parents[4]
+            / "tools/sglang-simulator/src/sglang_simulator/simulation/sglang/mem_cache_allocator.py"
+        )
+        if sim_path.exists():
+            import sys
+            import types
+
+            sim_mod_name = "_test_sim_mem_cache_allocator"
+            fake_hook_pkg = types.ModuleType("sglang_simulator.hook")
+            fake_hook_pkg.BaseHook = object
+            with patch.dict(
+                sys.modules,
+                {
+                    "sglang_simulator": types.ModuleType("sglang_simulator"),
+                    "sglang_simulator.hook": fake_hook_pkg,
+                },
+            ):
+                spec = importlib.util.spec_from_file_location(sim_mod_name, sim_path)
+                sim_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(sim_mod)
+
+            sim_alloc = SimpleNamespace(
+                page_size=128,
+                need_sort=False,
+                free_pages=torch.tensor([5, 6, 7], dtype=torch.int64),
+            )
+            with patch(
+                "sglang.srt.mem_cache.utils.get_num_new_pages",
+                side_effect=AssertionError("should reuse num_new_pages"),
+            ):
+                sim_out0 = sim_mod._alloc_decode_cpu(
+                    sim_alloc,
+                    torch.tensor([258, 258], dtype=torch.int64),
+                    torch.tensor([258, 258], dtype=torch.int64),
+                    torch.tensor([10, 20], dtype=torch.int64),
+                    num_new_pages=0,
+                )
+                self.assertEqual(sim_out0.tolist(), [11, 21])
+                self.assertEqual(sim_alloc.free_pages.tolist(), [5, 6, 7])
+                sim_out1 = sim_mod._alloc_decode_cpu(
+                    sim_alloc,
+                    torch.tensor([257, 258], dtype=torch.int64),
+                    torch.tensor([257, 258], dtype=torch.int64),
+                    torch.tensor([10, 20], dtype=torch.int64),
+                    num_new_pages=1,
+                )
+                self.assertEqual(sim_out1.tolist(), [5 * 128, 21])
+                self.assertEqual(sim_alloc.free_pages.tolist(), [6, 7])
 
 
 if __name__ == "__main__":
