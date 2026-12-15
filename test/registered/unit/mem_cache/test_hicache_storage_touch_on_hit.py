@@ -5,10 +5,13 @@ Mooncake implementation, and its startup validation.
 
 import logging
 import time
+import types
 import unittest
 from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import torch
 
 from sglang.srt.arg_groups.hicache_hook import (
     handle_hicache,
@@ -20,6 +23,7 @@ from sglang.srt.mem_cache import storage_maintenance, unified_radix_cache
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
+    HiCacheStorageConfig,
     HiCacheStorageFailureInjector,
     PoolName,
     PoolTransfer,
@@ -143,9 +147,29 @@ class TestStorageInterface(CustomTestCase):
 
 
 class _MooncakeBinding:
+    """A MooncakeDistributedStore whose setup and warmup succeed; it records
+    batch_is_exist calls."""
+
     def __init__(self, *, missing=()):
         self.missing = set(missing)
         self.calls = []
+        self.objects = {}
+
+    def setup(self, *args, **kwargs):
+        return 0
+
+    def register_buffer(self, ptr, size):
+        return 0
+
+    def put(self, key, value, *args):
+        self.objects[key] = value
+        return 0
+
+    def is_exist(self, key):
+        return 1 if key in self.objects else 0
+
+    def get(self, key):
+        return self.objects.get(key)
 
     def batch_is_exist(self, keys):
         self.calls.append(("batch_is_exist", list(keys)))
@@ -157,16 +181,39 @@ def _component_keys(page_keys, transfer):
 
 
 def _mooncake(binding, *, mla=False, kv_buffer=True, prefix=None):
-    store = MooncakeStore.__new__(MooncakeStore)
-    store.store = binding
-    store.config_prefix = prefix
-    store.unified_suffixes = None
-    store.is_mla_backend = mla
-    store.mla_suffix = "0"
-    store.should_split_heads = False
-    store.mha_suffix = "3"
-    store.mem_pool_host = SimpleNamespace(kv_buffer=object() if kv_buffer else None)
-    store.registered_pools = {SWA: object()}
+    """A MooncakeStore built by its constructor over ``binding`` as TP rank 3:
+    MHA keys end in ``_3``; MLA keys, on PP stage 0 of 2, in ``_0``."""
+    mooncake = types.ModuleType("mooncake")
+    mooncake_store = types.ModuleType("mooncake.store")
+    mooncake_store.MooncakeDistributedStore = lambda: binding
+    extra_config = {
+        "master_server_address": "127.0.0.1:50051",
+        "check_server": False,
+        "global_segment_size": 0,
+    }
+    if prefix is not None:
+        extra_config["extra_backend_tag"] = prefix
+    config = HiCacheStorageConfig(
+        tp_rank=3,
+        tp_size=4,
+        pp_rank=0,
+        pp_size=2 if mla else 1,
+        attn_cp_rank=0,
+        attn_cp_size=1,
+        is_mla_model=mla,
+        enable_storage_metrics=False,
+        is_page_first_layout=False,
+        model_name=None,
+        extra_config=extra_config,
+    )
+    with patch.dict(
+        "sys.modules", {"mooncake": mooncake, "mooncake.store": mooncake_store}
+    ):
+        store = MooncakeStore(config)
+    store.register_mem_pool_host(
+        SimpleNamespace(kv_buffer=torch.zeros(1) if kv_buffer else None)
+    )
+    store.register_mem_host_pool_v2(SimpleNamespace(), SWA)
     store._get_hybrid_page_component_keys = _component_keys
     return store
 
