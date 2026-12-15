@@ -202,6 +202,82 @@ class SchedulerWeightUpdaterManager:
                 shortage,
             )
 
+    def _kv_cache_copies_one_at_a_time(self) -> bool:
+        """Whether the ranks copy the KV cache one rank at a time.
+
+        Device-to-host copies running at the same time from the ranks of one
+        host starve each other on some platforms, 4 GB/s per rank against
+        36 GB/s alone, while on others each rank has its own copy engine and
+        taking turns only makes the pause longer. ``auto`` measures both.
+
+        The turns span the ranks that run a control request together, which is
+        the TP group unless control is broadcast per DP shard; ranks of other
+        shards copy at the same time, so the order only serializes within a
+        shard there.
+        """
+        if self.kv_cache_host_backup.serial_copy is None:
+            self.kv_cache_host_backup.serial_copy = self._measure_kv_cache_copy_order()
+        # A measurement that could not be made leaves the ranks together, the
+        # order that needs the fewest barriers, rather than guessing.
+        return self.kv_cache_host_backup.serial_copy is True
+
+    def _measure_kv_cache_copy_order(self) -> Optional[bool]:
+        """Which order copies faster, or None when it could not be measured."""
+        mode = getattr(
+            getattr(self.scheduler, "server_args", None),
+            "kv_cache_backup_copy_mode",
+            "auto",
+        )
+        if mode != "auto":
+            return mode == "serial"
+        parallel = get_parallel()
+        if parallel.tp_size == 1:
+            return False
+        together = self._time_kv_cache_copy(one_at_a_time=False)
+        separately = self._time_kv_cache_copy(one_at_a_time=True)
+        if together is None or separately is None:
+            logger.warning(
+                "The KV cache copy order could not be measured; the ranks copy "
+                "together."
+            )
+            return None
+        serial = separately < together * 0.8
+        logger.info(
+            "The ranks copy the KV cache %s: %.3f s together, %.3f s one at a time.",
+            "one at a time" if serial else "together",
+            together,
+            separately,
+        )
+        return serial
+
+    def _time_kv_cache_copy(self, one_at_a_time: bool) -> Optional[float]:
+        """Seconds the slowest rank spends copying a probe of its own cache,
+        or None when a rank had nothing to copy or could not copy it.
+
+        Every rank runs the same barriers and the same gather whatever it has
+        to copy: a rank that returns early would leave its peers waiting in
+        them for good.
+        """
+        parallel = get_parallel()
+        elapsed = 0.0
+        valid = True
+        for rank in range(parallel.tp_size if one_at_a_time else 1):
+            if rank == parallel.tp_rank or not one_at_a_time:
+                start = time.perf_counter()
+                try:
+                    valid = self.kv_cache_host_backup.probe()
+                except Exception as error:
+                    logger.error(
+                        "Timing the KV cache copy failed (%r).", error, exc_info=True
+                    )
+                    valid = False
+                elapsed = time.perf_counter() - start
+            control_request_barrier()
+        slowest = max(control_request_all_gather_object(elapsed))
+        if not all(control_request_all_gather_object(valid)):
+            return None
+        return slowest
+
     def _kv_cache_backup_host_memory_shortage(self) -> str:
         """Why this rank cannot pin its KV cache backup; empty when it can.
 
@@ -792,15 +868,33 @@ class SchedulerWeightUpdaterManager:
                 # gather runs whatever this rank pinned: a rank that skipped it
                 # would leave its peers waiting in it for good.
                 saved = all(control_request_all_gather_object(saved)) and saved
-                if saved:
-                    try:
-                        saved = self.kv_cache_host_backup.save(pool)
-                    except Exception as error:
-                        saved = False
-                        self._discard_kv_cache_backup(
-                            "Copying the KV cache to its backup failed", error
-                        )
-                control_request_barrier()
+                # The ranks may take turns copying: see
+                # _kv_cache_copies_one_at_a_time.
+                parallel = get_parallel()
+                try:
+                    # Nothing to copy, so nothing to measure either: a probe
+                    # on a pool that cannot be backed up only costs barriers.
+                    one_at_a_time = saved and self._kv_cache_copies_one_at_a_time()
+                except Exception as error:
+                    logger.error(
+                        "Choosing the KV cache copy order failed (%r); the "
+                        "ranks copy together.",
+                        error,
+                        exc_info=True,
+                    )
+                    one_at_a_time = False
+                for rank in range(parallel.tp_size if one_at_a_time else 1):
+                    if (rank == parallel.tp_rank or not one_at_a_time) and saved:
+                        try:
+                            saved = self.kv_cache_host_backup.save(pool)
+                        except Exception as error:
+                            saved = False
+                            # Still reach this turn's barrier: the other ranks
+                            # wait in it for their own turn.
+                            self._discard_kv_cache_backup(
+                                "Copying the KV cache to its backup failed", error
+                            )
+                    control_request_barrier()
                 # A rank that kept its tree while a peer flushed would match a
                 # prefix the peer recomputes, so the ranks agree here as well.
                 every_rank = all(control_request_all_gather_object(saved))
@@ -904,18 +998,24 @@ class SchedulerWeightUpdaterManager:
                 with torch.inference_mode():
                     for _, runner in self._select_runners():
                         runner.req_to_token_pool.req_to_token[0].zero_()
+            # The copies back into the cache contend the same way as the ones
+            # out of it, so they keep the order the pause measured.
+            parallel = get_parallel()
+            one_at_a_time = self.kv_cache_host_backup.serial_copy
             restored = self.kv_cache_backup_kept
-            try:
-                # A release without a backup has nothing to put back.
-                if restored:
-                    self.kv_cache_host_backup.restore()
-            except Exception as error:
-                # A cache copied back only in part is flushed below.
-                self._discard_kv_cache_backup(
-                    "Copying the KV cache back from its backup failed", error
-                )
-                restored = False
-            control_request_barrier()
+            for rank in range(parallel.tp_size if one_at_a_time else 1):
+                if restored and (rank == parallel.tp_rank or not one_at_a_time):
+                    try:
+                        self.kv_cache_host_backup.restore()
+                    except Exception as error:
+                        # A cache copied back only in part is flushed below;
+                        # this turn's barrier is still met so the other ranks
+                        # get theirs.
+                        self._discard_kv_cache_backup(
+                            "Copying the KV cache back from its backup failed", error
+                        )
+                        restored = False
+                control_request_barrier()
             # A rank whose copy failed recomputes what its peers match from
             # their backups, so every rank drops its tree when one could not.
             # The gather runs on every rank, with or without a copy of its own.

@@ -88,6 +88,17 @@ class ExecFeatures(msgspec.Struct):
         bool,
         "Save KV cache to CPU memory during release_memory_occupation and restore it on resume_memory_occupation, so that the prefix cache survives the sleep/wakeup cycle. Requires enable_memory_saver",
     ] = False
+    kv_cache_backup_copy_mode: A[
+        str,
+        Arg(
+            help="How the TP ranks copy the KV cache to host memory during "
+            "release_memory_occupation. auto measures both once and keeps the "
+            "faster, concurrent has every rank copy at the same time, serial "
+            "has them copy one rank at a time, which is faster on platforms "
+            "where copies from the ranks of one host starve each other.",
+            choices=["auto", "concurrent", "serial"],
+        ),
+    ] = "auto"
     kv_cache_backup_release_host_buffer: A[
         bool,
         "Free the pinned host buffer of the KV cache backup on resume_memory_occupation instead of keeping it for the next pause. Saves host memory between pauses and makes the next pause pay for pinning again, at about 1 GB/s",

@@ -35,7 +35,9 @@ class TestKVCacheCPUBackup(CustomTestCase):
         enter_scope(self, published_topology())
         enter_scope(
             self,
-            get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)),
+            get_parallel().override(
+                tp_group=SimpleNamespace(cpu_group=None), tp_rank=0, tp_size=1
+            ),
         )
         self.events = []
         # No tree cache API is used: the tree stays as it is across the sleep.
@@ -325,6 +327,68 @@ class TestKVCacheCPUBackup(CustomTestCase):
         patched.start()
         self.addCleanup(patched.stop)
 
+    def test_release_copies_one_rank_at_a_time_when_told_to(self):
+        self._two_ranks()
+        self.scheduler.server_args.kv_cache_backup_copy_mode = "serial"
+        manager = self._make_manager(
+            replies=[
+                [True, True],
+                ["", ""],
+                ["", ""],
+                [True, True],
+                [True, True],
+            ]
+        )
+
+        self._release(manager)
+
+        # A turn for each rank, closed by a barrier, then the final one.
+        self.assertEqual(self.barrier.call_count, 3)
+        self.assertEqual(self.patched["save"].call_count, 1)
+
+    def test_release_measures_the_orders_in_auto(self):
+        self._two_ranks()
+        manager = self._make_manager(
+            replies=[
+                [True, True],
+                ["", ""],
+                ["", ""],
+                [True, True],
+                [True, True],
+            ]
+        )
+        with patch(
+            UPDATER + ".SchedulerWeightUpdaterManager._time_kv_cache_copy",
+            side_effect=[1.0, 0.1],
+        ) as timing:
+            self._release(manager)
+
+        # Together is ten times slower, so the ranks take turns.
+        self.assertEqual(
+            [call.kwargs for call in timing.call_args_list],
+            [{"one_at_a_time": False}, {"one_at_a_time": True}],
+        )
+        self.assertEqual(self.barrier.call_count, 3)
+
+    def test_release_keeps_the_ranks_together_when_measured_faster(self):
+        self._two_ranks()
+        manager = self._make_manager(
+            replies=[
+                [True, True],
+                ["", ""],
+                ["", ""],
+                [True, True],
+                [True, True],
+            ]
+        )
+        with patch(
+            UPDATER + ".SchedulerWeightUpdaterManager._time_kv_cache_copy",
+            side_effect=[0.1, 1.0],
+        ):
+            self._release(manager)
+
+        self.assertEqual(self.barrier.call_count, 2)
+
     # ---- resume ----
 
     def _released_with_a_backup(self, manager):
@@ -360,6 +424,8 @@ class TestKVCacheCPUBackup(CustomTestCase):
         """One rank's allocator moving would leave it matching prefixes its
         peers recompute, so the ranks take the verdict together."""
         self._two_ranks()
+        # A forced order keeps the auto probe's gathers out of the replies.
+        self.scheduler.server_args.kv_cache_backup_copy_mode = "serial"
         manager = self._make_manager(
             replies=[
                 [True, True],
@@ -468,6 +534,29 @@ class TestKVCacheCPUBackup(CustomTestCase):
         gathers = self.patched["control_request_all_gather_object"]
         self.assertEqual(gathers.call_count, 2)
         self.patched["restore"].assert_not_called()
+
+    def test_release_does_not_measure_the_copy_order_without_a_copy(self):
+        """A rank with nothing to back up must not run the probe: its barriers
+        and gathers cost time and the pool may not support a copy at all."""
+        self._two_ranks()
+        manager = self._make_manager(
+            replies=[
+                [True, True],
+                ["", ""],
+                ["", ""],
+                [False, False],
+                [False, False],
+            ]
+        )
+        self.patched["reserve"].return_value = False
+        with patch(
+            UPDATER + ".SchedulerWeightUpdaterManager._kv_cache_copies_one_at_a_time"
+        ) as measure:
+            self._release(manager)
+
+        measure.assert_not_called()
+        # One turn, closed by a barrier, and the one before the release returns.
+        self.assertEqual(self.barrier.call_count, 2)
 
     def test_resume_keeps_the_host_buffer_unless_asked_to_free_it(self):
         manager = self._make_manager()

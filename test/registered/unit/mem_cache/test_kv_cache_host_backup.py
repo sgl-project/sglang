@@ -131,12 +131,14 @@ class TestKVCacheHostBackup(CustomTestCase):
         k = [torch.zeros(8, 4)]
         pool = Pool(used(k[0]), k_buffer=k)
         backup = KVCacheHostBackup()
+        backup._prepared = [(torch.zeros(8, 4), k[0])]
         backup._slices = [(torch.zeros(8, 4), k[0])]
         backup._buffer = torch.zeros(8, 4)
 
         backup.release()
 
         self.assertIsNone(backup._buffer)
+        self.assertEqual(backup._prepared, [])
         self.assertEqual(backup._slices, [])
 
     def test_a_discarded_copy_is_not_restored(self):
@@ -184,6 +186,43 @@ class TestKVCacheHostBackup(CustomTestCase):
 
         self.assertEqual(held, [None])
         self.assertIs(backup._buffer, new_buffer)
+
+    def test_a_saved_copy_drops_the_preparation(self):
+        """The probe is over once the copy is made: the list held the pool's
+        tensors, which the backup must not keep alive across the sleep."""
+        k = [torch.zeros(1024)]
+        pool = Pool(used(k[0]), k_buffer=k)
+        backup = KVCacheHostBackup()
+        backup._prepared = [(torch.zeros(1024), k[0])]
+
+        self.assertTrue(backup.save(pool))
+
+        self.assertEqual(backup._prepared, [])
+        self.assertEqual(len(backup._slices), 1)
+
+    def test_a_discarded_copy_drops_the_preparation(self):
+        backup = KVCacheHostBackup()
+        backup._prepared = [(torch.zeros(1), torch.zeros(1))]
+
+        backup.discard()
+
+        self.assertEqual(backup._prepared, [])
+
+    def test_a_reserve_that_fails_drops_the_earlier_preparation(self):
+        """A pool whose buffers cannot even be listed leaves nothing for the
+        probe to copy from the pool before it."""
+
+        class Broken:
+            def kv_backup_tensors(self):
+                raise RuntimeError("the pool was freed")
+
+        backup = KVCacheHostBackup()
+        backup._prepared = [(torch.zeros(1), torch.zeros(1))]
+
+        with self.assertRaises(RuntimeError):
+            backup.reserve(Broken())
+
+        self.assertEqual(backup._prepared, [])
 
     def test_reserve_refuses_a_pool_it_does_not_cover(self):
         pool = Pool(1.0, k_buffer=[torch.zeros(8)])

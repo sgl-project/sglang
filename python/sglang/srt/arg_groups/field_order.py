@@ -479,6 +479,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_weights_cpu_backup",
     "enable_draft_weights_cpu_backup",
     "enable_kv_cache_cpu_backup",
+    "kv_cache_backup_copy_mode",
     "kv_cache_backup_release_host_buffer",
     "enable_custom_logit_processor",
     "enable_return_hidden_states",

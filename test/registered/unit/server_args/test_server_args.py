@@ -165,20 +165,20 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (94, "disable_attn_tp_gather"),
             (95, "enable_p2p_check"),
             (96, "device"),
-            (526, "grpc_response_timeout_secs"),
-            (527, "enable_paged_experts"),
-            (528, "paged_experts_num_resident"),
-            (529, "enable_nvidia_megakernel"),
-            (530, "enable_megamoe_for_layernorm_sp"),
+            (527, "grpc_response_timeout_secs"),
+            (528, "enable_paged_experts"),
+            (529, "paged_experts_num_resident"),
+            (530, "enable_nvidia_megakernel"),
+            (531, "enable_megamoe_for_layernorm_sp"),
         ):
             with self.subTest(index=index):
                 self.assertEqual(fields[index].name, name)
         defaults = ServerArgs(model_path="dummy")
-        positional = [getattr(defaults, field.name) for field in fields[:527]]
+        positional = [getattr(defaults, field.name) for field in fields[:528]]
         positional[94] = True
         positional[95] = False
         positional[96] = "cpu"
-        positional[526] = 123.0
+        positional[527] = 123.0
 
         args = ServerArgs(*positional)
 
@@ -6841,6 +6841,35 @@ class TestPagedExpertsNumResident(unittest.TestCase):
         for bad in ("0", "-1", "abc", "max", "AUTO", " 12"):
             with self.assertRaises(argparse.ArgumentTypeError):
                 _paged_experts_num_resident(bad)
+
+
+class TestKvCacheBackupArgs(unittest.TestCase):
+    def test_tuners_require_the_feature(self) -> None:
+        for overrides, message in [
+            ({"kv_cache_backup_copy_mode": "serial"}, "kv-cache-backup-copy-mode"),
+            (
+                {"kv_cache_backup_release_host_buffer": True},
+                "kv-cache-backup-release-host-buffer",
+            ),
+        ]:
+            with self.subTest(overrides=overrides):
+                args = ServerArgs(model_path="dummy", **overrides)
+                with self.assertRaisesRegex(ValueError, message):
+                    handle_cache_compatibility(args)
+
+    def test_defaults_are_accepted_without_the_feature(self) -> None:
+        handle_cache_compatibility(ServerArgs(model_path="dummy"))
+
+    def test_tuners_are_accepted_with_the_feature(self) -> None:
+        handle_cache_compatibility(
+            ServerArgs(
+                model_path="dummy",
+                enable_memory_saver=True,
+                enable_kv_cache_cpu_backup=True,
+                kv_cache_backup_copy_mode="serial",
+                kv_cache_backup_release_host_buffer=True,
+            )
+        )
 
 
 if __name__ == "__main__":

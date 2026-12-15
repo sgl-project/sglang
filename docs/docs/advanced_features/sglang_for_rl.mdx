@@ -114,7 +114,7 @@ By default, releasing the KV cache discards the prefix cache: every prompt is pr
 **Requirements:**
 
 - `--enable-memory-saver`, which makes the KV cache releasable.
-- Free host memory of 1.2 times the KV cache size per rank, checked when the server starts and again at each release. The memory is pinned only while a backup exists; `--kv-cache-backup-release-host-buffer` frees it after each wake up at the cost of pinning it again at the next sleep.
+- Free host memory of 1.2 times the KV cache size per rank, checked when the server starts and again at each release that has to pin a new buffer; a buffer that is still pinned from the last release is reused without a check. The memory is pinned only while a backup exists; `--kv-cache-backup-release-host-buffer` frees it after each wake up at the cost of pinning it again at the next sleep.
 - The radix cache: the feature is refused together with `--disable-radix-cache` and with `--enable-hierarchical-cache`. It works with every tree cache, since the tree is not touched.
 
 **Server flags:**
@@ -122,6 +122,7 @@ By default, releasing the KV cache discards the prefix cache: every prompt is pr
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--enable-kv-cache-cpu-backup` | Off | Back up the KV cache to host memory on release and restore it on resume. |
+| `--kv-cache-backup-copy-mode {auto,concurrent,serial}` | `auto` | How the TP ranks copy. `auto` measures both orders once and keeps the faster; `serial` copies one rank at a time, which is faster where the ranks of one host starve each other. The turns are taken within the ranks that run a control request together, the TP group, or the attention TP group of a DP shard when control is broadcast per shard. |
 | `--kv-cache-backup-release-host-buffer` | Off | Free the pinned host buffer after each resume instead of keeping it for the next release. |
 
 **Launch the server:**

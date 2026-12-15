@@ -56,6 +56,10 @@ class KVCacheHostBackup:
         # (host view, device tensor) pairs, rebuilt on every save because a
         # pool may be reallocated after a CUDA graph capture.
         self._slices: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        self._prepared: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        # None until the ranks have measured which order copies faster; every
+        # rank holds the same verdict because it comes from a gather.
+        self.serial_copy: Optional[bool] = None
 
     def pinned_bytes(self) -> int:
         """Host bytes the buffer already holds; 0 before the first pause."""
@@ -67,13 +71,19 @@ class KVCacheHostBackup:
         Every rank may call this at once: pinning is host work. The copies in
         ``save`` are what the ranks may have to take turns at.
         """
-        return self._prepare(pool) is not None
+        # A pool that cannot be prepared leaves nothing for probe() to copy.
+        self._prepared = []
+        self._prepared = self._prepare(pool) or []
+        return bool(self._prepared)
 
     def save(self, pool: Any) -> bool:
         """Copy the cache into the pinned buffer; False leaves it unbacked."""
         # A failed save must not leave an earlier copy, or a partial one, to be
         # restored instead: a partial copy would put garbage in the cache.
         self._slices = []
+        # The probe is over, and its views would keep the old buffer alive
+        # through the reallocation a reshaped pool needs below.
+        self._prepared = []
         start = time.perf_counter()
         try:
             slices = self._prepare(pool)
@@ -151,20 +161,48 @@ class KVCacheHostBackup:
             slices.append((host, tensor))
         return slices
 
+    def probe(self, bytes_to_copy: int = 64 * 1024 * 1024) -> bool:
+        """Copy a small part of the cache, for timing the ranks together.
+
+        Nothing is read back: the buffer is overwritten by the next ``save``.
+        False means there was nothing to time: the caller copies together this
+        time and measures again at the next release.
+        """
+        try:
+            for host, device in self._prepared:
+                if bytes_to_copy <= 0:
+                    break
+                elements = min(host.numel(), bytes_to_copy // host.element_size())
+                if elements:
+                    host.view(-1)[:elements].copy_(
+                        device.view(-1)[:elements], non_blocking=True
+                    )
+                    bytes_to_copy -= elements * host.element_size()
+            if self._prepared:
+                torch.get_device_module().synchronize()
+        except RuntimeError as error:
+            logger.warning("Timing the KV cache copy failed (%s).", error)
+            return False
+        return bool(self._prepared)
+
     def release(self) -> None:
         """Free the pinned buffer; the next pause pins it again, at ~2 GB/s."""
         self._slices = []
+        self._prepared = []
         self._buffer = None
 
     def discard(self) -> None:
         """Forget the saved copy; a later resume leaves the cache unbacked."""
         self._slices = []
+        self._prepared = []
 
     def restore(self) -> None:
         """Copy the saved cache back into the remapped device tensors."""
+        # Nothing refers to the pool once the copy is spent, with or without
+        # one to make: a later resume must not repeat it into tensors the pool
+        # may have reallocated since.
+        self._prepared = []
         if self._slices:
-            # The copy is spent: a later resume must not repeat it into
-            # tensors the pool may have reallocated since.
             slices, self._slices = self._slices, []
             self._copy([(device, host) for host, device in slices])
 
