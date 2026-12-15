@@ -32,6 +32,7 @@ class _Ranks:
         self.weights = {}
         self.in_use = set()
         self.aborted = []
+        self.abort_messages = []
         self.replies = []
         self.fail_loads = False
         self.catalog = LoRACatalog(
@@ -59,9 +60,10 @@ class _Ranks:
 
     def _abort_requests(self, lora_id, message):
         self.aborted.append(lora_id)
+        self.abort_messages.append(message)
         self.in_use.discard(lora_id)
 
-    def load(self, name, lora_id=None, pinned=False):
+    def load(self, name, lora_id=None):
         """A load request, then the steps that follow while no request
         arrives."""
         result = self.catalog.load(
@@ -69,7 +71,6 @@ class _Ranks:
                 lora_name=name,
                 lora_path=f"/{name}",
                 lora_id=lora_id or f"{name}-1",
-                pinned=pinned,
             )
         )
         self.settle()
@@ -143,30 +144,6 @@ class TestLoRACatalogCache(CustomTestCase):
         self.assertEqual(ranks.id_of("a"), "a-1")
         self.assertNotEqual(ranks.id_of("b"), "b-1")
 
-    def test_pinned_adapters_filling_the_cap_refuse_what_cannot_fit(self):
-        """Nothing can ever make room: a request for an evicted adapter and a
-        new load fail at once instead of waiting forever."""
-        ranks = _Ranks(max_host_loras=2)
-        ranks.load("c")
-        ranks.load("p1", pinned=True)
-        ranks.load("p2", pinned=True)
-        self.assertFalse(ranks.catalog.is_on_cpu(ranks.id_of("c")))
-        lora_id, error = ranks.catalog.resolve("c")
-        self.assertIsNone(lora_id)
-        self.assertIn("fill --max-host-loras", error)
-        result = ranks.load("d")
-        self.assertFalse(result.success)
-        self.assertIn("fill --max-host-loras", result.error_message)
-
-    def test_pinned_load_that_fills_the_cap_fails_the_requests_waiting(self):
-        ranks = _Ranks(max_host_loras=2)
-        ranks.load("p1", pinned=True)
-        ranks.load("a")
-        ranks.load("b")
-        waiting = ranks.request("a")
-        ranks.load("p2", pinned=True)
-        self.assertEqual(ranks.aborted, [waiting])
-
     def test_eviction_assigns_the_same_new_id_on_every_rank(self):
         """Ranks fed the same loads and requests assign the evicted adapter the
         same id, and a new one: the old copy's prefix cache must not serve the
@@ -223,6 +200,32 @@ class TestLoRACatalogUnload(CustomTestCase):
         ranks.catalog.step()
         self.assertNotIn(holder, ranks.weights)
         self.assertEqual(ranks.replies, [("a", True)])
+
+    def test_unload_fails_the_requests_waiting_for_a_read_back(self):
+        """The copy being discarded is not read back for them, and the unload
+        is answered at once."""
+        ranks = _Ranks(max_host_loras=1)
+        ranks.load("a")
+        ranks.load("b")
+        waiting = ranks.request("a")
+        self.assertIsNone(
+            ranks.catalog.unload(UnloadLoRAAdapterReqInput(lora_name="a"))
+        )
+        ranks.settle()
+        self.assertEqual(ranks.aborted, [waiting])
+        self.assertIn("not loaded", ranks.abort_messages[0])
+        self.assertNotIn(waiting, ranks.weights)
+        self.assertEqual(ranks.replies, [("a", True)])
+
+    def test_replacing_an_evicted_adapter_fails_the_requests_waiting_for_it(self):
+        ranks = _Ranks(max_host_loras=1)
+        ranks.load("a")
+        ranks.load("b")
+        waiting = ranks.request("a")
+        self.assertTrue(ranks.load("a", lora_id="a-2").success)
+        self.assertEqual(ranks.aborted, [waiting])
+        self.assertNotIn(waiting, ranks.weights)
+        self.assertTrue(ranks.catalog.is_on_cpu("a-2"))
 
     def test_request_after_unload_fails(self):
         ranks = _Ranks()

@@ -80,6 +80,7 @@ def _scheduler(sessions, queued):
     )
     scheduler.tokenizer = None
     scheduler.dllm_config = None
+    scheduler.lora_catalog = None
     scheduler._maybe_namespace_elastic_radix_cache = lambda req: None
     scheduler.init_req_max_new_tokens = lambda req: None
     scheduler._add_request_to_queue = queued.append

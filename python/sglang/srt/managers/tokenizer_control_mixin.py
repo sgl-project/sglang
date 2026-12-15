@@ -6,7 +6,7 @@ import hashlib
 import logging
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
 import fastapi
 
@@ -743,6 +743,20 @@ class TokenizerControlMixin:
 
         return success, message
 
+    async def _update_lora_adapter(
+        self: TokenizerManager,
+        obj: Union[
+            LoadLoRAAdapterReqInput,
+            LoadLoRAAdapterFromTensorsReqInput,
+            UnloadLoRAAdapterReqInput,
+        ],
+    ) -> LoRAUpdateOutput:
+        # Shielded: a cancelled caller must not leave its reply to be taken as
+        # the next call's, which the communicator matches by order only.
+        return _merge_lora_update_results(
+            await asyncio.shield(self.update_lora_adapter_communicator(obj))
+        )
+
     async def load_lora_adapter(
         self: TokenizerManager,
         obj: LoadLoRAAdapterReqInput,
@@ -760,9 +774,7 @@ class TokenizerControlMixin:
 
             # Minted once here, so every rank keys the adapter alike.
             obj.lora_id = uuid.uuid4().hex
-            return _merge_lora_update_results(
-                await self.update_lora_adapter_communicator(obj)
-            )
+            return await self._update_lora_adapter(obj)
         except ValueError as e:
             return LoadLoRAAdapterReqOutput(
                 success=False,
@@ -789,9 +801,7 @@ class TokenizerControlMixin:
             check_one_payload_per_engine_rank(obj.serialized_named_tensors)
 
             obj.lora_id = uuid.uuid4().hex
-            return _merge_lora_update_results(
-                await self.update_lora_adapter_communicator(obj)
-            )
+            return await self._update_lora_adapter(obj)
         except ValueError as e:
             return LoadLoRAAdapterFromTensorsReqOutput(
                 success=False,
@@ -812,9 +822,7 @@ class TokenizerControlMixin:
                 obj.lora_name,
             )
 
-            return _merge_lora_update_results(
-                await self.update_lora_adapter_communicator(obj)
-            )
+            return await self._update_lora_adapter(obj)
         except ValueError as e:
             return UnloadLoRAAdapterReqOutput(success=False, error_message=str(e))
 

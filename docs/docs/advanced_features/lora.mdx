@@ -19,7 +19,7 @@ The following server arguments are relevant for multi-LoRA serving:
 
 * `max_device_loras`: GPU LoRA pool size in adapter slots, including the slot for base-model requests (`None`). A batch holds at most this many distinct adapters, and pinned adapters keep their slots. With pipeline parallelism, the pool is shared across all in-flight microbatches. More slots reserve more GPU memory. Defaults to 8.
 
-* `max_host_loras`: Maximum number of LoRA adapters held in host (CPU) memory at a time; beyond it, the least recently requested unpinned adapter is evicted. An evicted adapter stays loaded under its name: its running requests finish on the old weights, and the next request that names it waits while its weights are read back from its path. When pinned adapters alone fill the limit, a request for an evicted adapter, and any further load, fails. Must be greater than or equal to `max_device_loras`. Unset means no limit.
+* `max_host_loras`: Maximum number of LoRA adapters held in host (CPU) memory at a time; beyond it, the least recently requested unpinned adapter is evicted. An evicted adapter stays loaded under its name: its running requests finish on the old weights, and the next request that names it waits while its weights are read back from its path. An evicted adapter stays listed by `/v1/models`, but an adapter loaded from tensors loses its name when evicted. Must be greater than or equal to `max_device_loras`. Unset means no limit.
 
 * `device_lora_eviction_policy`: Eviction policy of the GPU LoRA pool when it is full. `lru`: Least Recently Used (default, better cache efficiency). `fifo`: First-In-First-Out. The host tier (`max_host_loras`) is always LRU.
 

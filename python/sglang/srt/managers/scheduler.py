@@ -3935,7 +3935,7 @@ class Scheduler(
             self._reject_bad_request(
                 self._create_refused_generation_req(recv_req),
                 lora_error,
-                warn_once=True,
+                warn_on_io_rank=True,
             )
             return
         # Route: normal request / session request / session-not-found
@@ -4694,13 +4694,13 @@ class Scheduler(
         )
 
     def _reject_bad_request(
-        self, req: Req, error_msg: str, *, warn_once: bool = False
+        self, req: Req, error_msg: str, *, warn_on_io_rank: bool = False
     ) -> None:
         """Return a validation error as a 400 without running the model.
-        `warn_once` logs a warning on the replying rank instead of an error on
+        `warn_on_io_rank` logs a warning on the replying rank instead of an error on
         every rank."""
         self._flush_linker_ingress_batch()
-        if not warn_once:
+        if not warn_on_io_rank:
             logger.error(f"{error_msg}, {req.rid=}")
         elif is_scheduler_io_rank():
             logger.warning(f"{error_msg}, {req.rid=}")
@@ -4885,7 +4885,7 @@ class Scheduler(
         )
         req.tokenizer = self.tokenizer
         if lora_error is not None:
-            self._reject_bad_request(req, lora_error, warn_once=True)
+            self._reject_bad_request(req, lora_error, warn_on_io_rank=True)
             return
         self._maybe_namespace_elastic_radix_cache(req)
         self._record_kv_event_lora_name(req, recv_req.lora_name)

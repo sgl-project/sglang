@@ -21,6 +21,7 @@ from torch.distributed import ReduceOp, all_reduce, barrier
 from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.environ import envs
+from sglang.srt.lora.lora_catalog import LoRACatalogStep
 from sglang.srt.managers.io_struct import (
     AbortReq,
     BatchTokenizedEmbeddingReqInput,
@@ -378,6 +379,8 @@ class SchedulerRequestReceiver:
     def _split_work_and_control_reqs(self, recv_reqs: List):
         # An AbortReq arrives behind its request on this DP group's own socket;
         # the work channel keeps that order, the broadcast from global rank 0 does not.
+        # A LoRACatalogStep stays in the work channel too, so every PP stage
+        # applies it at the same point of the stream.
         work_reqs, control_reqs = [], []
         for req in recv_reqs:
             if isinstance(
@@ -388,6 +391,7 @@ class SchedulerRequestReceiver:
                     BatchTokenizedGenerateReqInput,
                     BatchTokenizedEmbeddingReqInput,
                     AbortReq,
+                    LoRACatalogStep,
                 ),
             ) or (
                 isinstance(req, (FlushCacheReqInput, CheckpointReqInput))

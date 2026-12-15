@@ -139,11 +139,6 @@ class LoRACatalog:
                 f"Loaded adapters: {list(self._table)}."
             )
         if ref.lora_id not in self._on_cpu:
-            if (full := self._cap_held_by_pinned()) is not None:
-                return None, (
-                    f"LoRA adapter {lora_name} is not on CPU and cannot be read "
-                    f"back: {full}."
-                )
             if lora_name not in self._awaited:
                 self._awaited.append(lora_name)
         self._table.move_to_end(lora_name)
@@ -162,11 +157,6 @@ class LoRACatalog:
                     "already loaded"
                 ),
             )
-        if (full := self._cap_held_by_pinned()) is not None:
-            return LoRAUpdateOutput(
-                success=False,
-                error_message=f"Failed to load LoRA adapter {req.lora_name}: {full}",
-            )
         result = self._load_weights(req)
         if not result.success:
             # Some rank may hold a partial copy.
@@ -176,14 +166,6 @@ class LoRACatalog:
             self._retire(old.lora_name, reply_to=None)
         self._table[req.lora_name] = req.to_ref()
         self._on_cpu.add(req.lora_id)
-        if (full := self._cap_held_by_pinned()) is not None:
-            # Nothing can make room for the requests waiting on a read-back.
-            for ref in self._table.values():
-                if ref.lora_id not in self._on_cpu:
-                    self._abort_requests(
-                        ref.lora_id,
-                        f"LoRA adapter {ref.lora_name} cannot be read back: {full}",
-                    )
         return self._with_loaded_adapters(result)
 
     def unload(self, req: UnloadLoRAAdapterReqInput) -> Optional[LoRAUpdateOutput]:
@@ -223,12 +205,17 @@ class LoRACatalog:
         or None if there are none."""
         if not (self._retiring or self._awaited or self._over_cap_by(0)):
             return None
-        in_use = self._ids_in_use()
         if self._frees_by_vote:
+            # Adapters are pinned there, so none is off CPU or evictable; a
+            # read-back or eviction planned from one group's lists would differ
+            # across groups.
             free = [lora_id for lora_id in self._retiring if lora_id in self._unheld]
             self._unheld = set()
-        else:
-            free = [lora_id for lora_id in self._retiring if lora_id not in in_use]
+            if not free:
+                return None
+            return LoRACatalogStep(free=free, evict=[], read_back=[])
+        in_use = self._ids_in_use()
+        free = [lora_id for lora_id in self._retiring if lora_id not in in_use]
 
         self._awaited = [
             name
@@ -236,12 +223,6 @@ class LoRACatalog:
             if self._is_off_cpu(name) and self._table[name].lora_id in in_use
         ]
         named = [self._table[name] for name in self._awaited]
-        # A copy unloaded while its requests waited is read back for them.
-        read_back = [
-            r.ref
-            for r in self._retiring.values()
-            if r.ref.lora_id in in_use and r.ref.lora_id not in self._on_cpu
-        ]
         victims = [
             ref
             for ref in self._table.values()
@@ -253,7 +234,7 @@ class LoRACatalog:
             # An evicted copy holds its room until it is freed.
             room += sum(lora_id in self._on_cpu for lora_id in free)
             named = named[: max(0, room)]
-        read_back += named
+        read_back = named
 
         if not (free or evict or read_back):
             return None
@@ -290,43 +271,39 @@ class LoRACatalog:
         return self._max_host_loras - len(self._on_cpu)
 
     def _over_cap_by(self, wanted: int) -> int:
-        """How many named adapters must leave CPU for `wanted` more to fit."""
+        """How many named adapters must leave CPU for `wanted` more to fit;
+        pinned ones never leave, so they bound how many can fit."""
         if self._max_host_loras is None:
             return 0
+        pinned = sum(bool(ref.pinned) for ref in self._table.values())
+        wanted = max(0, min(wanted, self._max_host_loras - pinned))
         cached = sum(ref.lora_id in self._on_cpu for ref in self._table.values())
         return max(0, cached + wanted - self._max_host_loras)
 
     def _has_room(self, ref: LoRARef) -> bool:
         room = self._room()
-        return ref.lora_id in self._retiring or room is None or room > 0
-
-    def _cap_held_by_pinned(self) -> Optional[str]:
-        """Why no other adapter can come onto CPU, when pinned adapters, which
-        never leave it, fill --max-host-loras."""
-        if self._max_host_loras is None:
-            return None
-        pinned = [name for name, ref in self._table.items() if ref.pinned]
-        if len(pinned) < self._max_host_loras:
-            return None
-        return (
-            f"pinned adapters {pinned} fill --max-host-loras ({self._max_host_loras})"
-        )
+        return room is None or room > 0
 
     def _is_off_cpu(self, lora_name: str) -> bool:
         ref = self._table.get(lora_name)
         return ref is not None and ref.lora_id not in self._on_cpu
 
     def _ref_of(self, lora_id: str) -> Optional[LoRARef]:
-        retiring = self._retiring.get(lora_id)
-        if retiring is not None:
-            return retiring.ref
         return next((r for r in self._table.values() if r.lora_id == lora_id), None)
 
     def _retire(
         self, lora_name: str, *, reply_to: Optional[UnloadLoRAAdapterReqInput]
     ) -> None:
-        """Remove the name; its adapter is freed once no request holds it."""
+        """Remove the name; its adapter is freed once no request holds it.
+        Requests waiting for weights that are not on CPU fail: those weights
+        are not read back."""
         ref = self._table.pop(lora_name)
+        if ref.lora_id not in self._on_cpu:
+            self._abort_requests(
+                ref.lora_id,
+                f"LoRA adapter {lora_name} is not loaded. "
+                f"Loaded adapters: {list(self._table)}.",
+            )
         self._retiring[ref.lora_id] = _Retiring(ref=ref, reply_to=reply_to)
 
     def _free(self, retiring: _Retiring) -> None:
