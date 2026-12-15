@@ -210,6 +210,22 @@ def test_apply_fp8_linear_sm120_dispatch_and_fallbacks(
         assert records[0].backend == expected_backend
 
 
+def test_fp8_scaled_mm_out_is_independent_of_fused_op_dispatch():
+    args = (object(), object(), object(), object())
+    out = torch.empty(1, 16, dtype=torch.bfloat16)
+    write = mock.Mock(return_value=out)
+    with (
+        mock.patch.object(gemm_ops, "get_kernel", return_value=write) as resolve,
+        mock.patch.object(fused_op, "_forced_backend", KernelBackend.TORCH),
+        mock.patch.object(gemm_ops._FP8_SCALED_MM, "forward_native") as native,
+    ):
+        assert gemm_ops.fp8_scaled_mm_out(*args, out=out) is out
+        gemm_ops.fp8_scaled_mm(*args, out.dtype)
+    resolve.assert_called_once_with("gemm.fp8_scaled_mm_out", KernelBackend.AOT)
+    write.assert_called_once_with(*args, None, out=out)
+    native.assert_called_once_with(*args, out.dtype, None)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_force_fused_op_backend_aot_overrides_sm120_torch_route():
     """SGLANG_FORCE_FUSED_OP_BACKEND=aot must force AOT CUTLASS and remain traced."""
