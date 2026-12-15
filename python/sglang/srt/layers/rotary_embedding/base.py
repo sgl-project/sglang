@@ -354,22 +354,22 @@ class RotaryEmbedding(BaseFusedOp):
             cos_sin = self.cos_sin_cache.index_select(0, positions)
         cos, sin = cos_sin.chunk(2, dim=-1)
 
-        query_shape = query.shape
-        query = query.view(num_tokens, -1, self.head_size)
-        query_rot = query[..., : self.rotary_dim]
-        query_pass = query[..., self.rotary_dim :]
-        query_rot = self._apply_rotary_emb_wrapped(
-            query_rot, cos, sin, self.is_neox_style
-        )
-        query = torch.cat((query_rot, query_pass), dim=-1).reshape(query_shape)
+        full_head = self.rotary_dim == self.head_size
 
-        key_shape = key.shape
-        key = key.view(num_tokens, -1, self.head_size)
-        key_rot = key[..., : self.rotary_dim]
-        key_pass = key[..., self.rotary_dim :]
-        key_rot = self._apply_rotary_emb_wrapped(key_rot, cos, sin, self.is_neox_style)
-        key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
-        return query, key
+        def rotate(x: torch.Tensor) -> torch.Tensor:
+            heads = x.view(num_tokens, -1, self.head_size)
+            rotated = self._apply_rotary_emb_wrapped(
+                heads if full_head else heads[..., : self.rotary_dim],
+                cos,
+                sin,
+                self.is_neox_style,
+            )
+            # Concatenating even an empty tail copies the entire rotated tensor.
+            if not full_head:
+                rotated = torch.cat((rotated, heads[..., self.rotary_dim :]), dim=-1)
+            return rotated.reshape(x.shape)
+
+        return rotate(query), rotate(key)
 
     def forward_npu(
         self,
