@@ -29,6 +29,7 @@ from sglang.srt.runtime_context import (
     ParallelContext,
     RuntimeContext,
     get_context,
+    get_parallel,
     install_model_execution_configs,
     use_context,
 )
@@ -438,6 +439,14 @@ class TestWeightUpdateScope(CustomTestCase):
 
     def setUp(self):
         enter_scope(self, use_context(RuntimeContext(ParallelContext())))
+        enter_scope(
+            self,
+            get_parallel().override(
+                tp_group=SimpleNamespace(
+                    cpu_group=None, device_group=None, world_size=1
+                )
+            ),
+        )
         override = get_context().override_server_args(
             moe_runner_backend="triton",
             moe_a2a_backend="none",
