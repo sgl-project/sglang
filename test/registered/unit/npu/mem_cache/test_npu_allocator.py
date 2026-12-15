@@ -79,10 +79,20 @@ class TestNPUPagedTokenToKVPoolAllocator(unittest.TestCase):
         last_loc = torch.tensor([-1, 63, 255], dtype=torch.int32)
         extend_num_tokens = int((seq_lens_cpu - prefix_lens_cpu).sum().item())
         initial_free = len(alloc.free_pages)
+        received_calls = []
 
         def fake_alloc_extend_indices(
-            p_lens, s_lens, l_loc, free_pages, page_size, out_indices, max_ext
+            p_lens,
+            s_lens,
+            l_loc,
+            free_pages,
+            page_size,
+            out_indices,
+            max_ext,
+            *,
+            num_new_pages=None,
         ):
+            received_calls.append((max_ext, num_new_pages))
             out_indices.copy_(torch.arange(extend_num_tokens, dtype=out_indices.dtype))
 
         with (
@@ -103,6 +113,7 @@ class TestNPUPagedTokenToKVPoolAllocator(unittest.TestCase):
 
         # Expected new pages: req0=(1-0)=1, req1=(2-1)=1, req2=(3-1)=2 -> total 4.
         mock_count.assert_called_once()
+        self.assertEqual(received_calls, [(extend_num_tokens, 4)])
         self.assertEqual(len(alloc.free_pages), initial_free - 4)
         self.assertEqual(out.dtype, torch.int32)
         self.assertEqual(out.numel(), extend_num_tokens)
