@@ -43,10 +43,14 @@ from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
 from sglang.srt.models.nemotron_shortcut_mtp import (  # noqa: E402
     NemotronShortcutMTPLayer,
 )
+from sglang.srt.models.nemotron_shortcut_vision import (  # noqa: E402
+    evs_video_embeddings,
+)
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.processors.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutMMProcessor,
     VideoSampling,
+    evs_video_prompt,
     sample_training_frames,
     video_prompt_ids,
 )
@@ -513,6 +517,7 @@ class TestVideo(CustomTestCase):
         processor._img_break_id, processor._img_end_id = 20, 19
         processor._video_side, processor._video_grid = 56, 2
         processor._video_sampling = VideoSampling()
+        processor._video_pruning_rate = 0.0
         processor._processor = SimpleNamespace(
             tokenizer=_Tokenizer(),
             image_processor=SimpleNamespace(
@@ -535,6 +540,51 @@ class TestVideo(CustomTestCase):
         self.assertEqual(out[:1], [1])
         self.assertEqual(out[-1], 4)
         self.assertEqual(sum(t == 18 for t in out), 3 * 4 + 2)
+
+    def test_evs_keeps_changed_tokens_and_rebuilds_rows(self):
+        # 3 frames of a 2 x 2 grid at rate 0.5 keep 6 of 12 tokens: all of
+        # frame 1, plus the one token that changes in each later frame.
+        ids, rows = video_prompt_ids(
+            encode=_Tokenizer().encode,
+            times=[0.25, 0.75, 1.25],
+            grid_rows=2,
+            grid_cols=2,
+            image_token_id=18,
+            break_token_id=20,
+            end_token_id=19,
+        )
+        prompt = evs_video_prompt(
+            ids=ids, rows=rows, grid_rows=2, num_kept=6, image_token_id=18
+        )
+        start, end = prompt.span
+        self.assertEqual(prompt.ids[:start], ids[:1])
+        self.assertEqual(prompt.ids[end + 1 :], ids[-1:])
+        self.assertEqual(prompt.ids[start : end + 1], [18] * (end - start + 1))
+        label = 1000 + len("\nFrame 2 sampled at 0.75 seconds: ")
+        self.assertEqual(prompt.labels, [[label], [label]])
+
+        features = torch.randn(12, 8)
+        features[4:8] = features[0:4]
+        features[6] = torch.randn(8)
+        features[8:12] = features[4:8]
+        features[9] = torch.randn(8)
+        table = torch.randn(2000, 8)
+        out = evs_video_embeddings(
+            features=features,
+            grid=2,
+            pruning_rate=0.5,
+            labels=prompt.labels,
+            break_id=20,
+            end_id=19,
+            embed_tokens=lambda t: F.embedding(t, table),
+        )
+        self.assertEqual(out.shape[0], end - start + 1)
+        f, b, e, x = "f", 20, 19, label
+        layout = [f, f, b, f, f, e, x, b, f, e, x, f, b, e]
+        frames = iter([0, 1, 2, 3, 6, 9])
+        for position, slot in enumerate(layout):
+            expected = features[next(frames)] if slot == f else table[slot]
+            torch.testing.assert_close(out[position], expected)
 
 
 if __name__ == "__main__":
