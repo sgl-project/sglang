@@ -28,6 +28,9 @@ INPROJ = os.environ.get("SGLANG_Q38_FP8D_INPROJ", "split")
 
 _FP8 = torch.float8_e4m3fn
 _FP8_MAX = 448.0
+# PrimsTS stages each CTA pair's whole N tile of weight scales (cluster_n x tile_n <= 4 x 256 floats) with no N
+# bound check, so scale vectors carry a zero tail to a multiple of this; views starting on it stay covered.
+_SCALE_PAD = 1024
 logger = logging.getLogger(__name__)
 # Graph-capture states (True / False) whose first FP8 GEMM in a forward was logged.
 _LOGGED = set()
@@ -56,7 +59,10 @@ def quantize_weight_amd_exact(w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tens
     scale = amax * (1.0 / _FP8_MAX)
     div = torch.where(scale > 0, scale, torch.ones_like(scale)).to(w.dtype)
     q = (w / div).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8)
-    return q.contiguous(), scale.view(-1).contiguous()
+    n = w.shape[0]
+    padded = torch.zeros(-(-n // _SCALE_PAD) * _SCALE_PAD, dtype=torch.float32, device=w.device)
+    padded[:n] = scale.view(-1)
+    return q.contiguous(), padded[:n]
 
 
 def rows_ok(x) -> bool:
@@ -138,6 +144,7 @@ def attach(model: torch.nn.Module) -> None:
             w = torch.cat([module.in_proj_qkvz.weight.data, module.in_proj_ba.weight.data], 0)
             module._q38_fp8d_inproj = quantize_weight_amd_exact(w)
             module._q38_fp8d_qkvz_width = module.in_proj_qkvz.weight.shape[0]
+            assert module._q38_fp8d_qkvz_width % _SCALE_PAD == 0  # the split ba GEMM reads ws[w:] past its 96 rows
             nbytes += w.numel() + _attach_linear(module.out_proj)
             by_k.setdefault(w.shape[1], module._q38_fp8d_inproj)
             by_k.setdefault(module.out_proj._q38_fp8d[0].shape[1], module.out_proj._q38_fp8d)
