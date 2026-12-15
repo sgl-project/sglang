@@ -11,10 +11,7 @@ from torch import nn
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.sampler import (
-    Sampler,
-    top_k_top_p_min_p_filter_sorted_probs_torch,
-)
+from sglang.srt.layers.sampler import top_k_top_p_min_p_filter_sorted_probs_torch
 from sglang.srt.model_executor import model_runner
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
@@ -199,6 +196,12 @@ class _Head(nn.Module):
         return True
 
 
+class _Sampler:
+    """Stands in for the stock Sampler."""
+
+    use_ascend_backend = False
+
+
 class TestEnableGate(CustomTestCase):
     """Which servers keep decode logits as vocabulary shards."""
 
@@ -211,18 +214,17 @@ class TestEnableGate(CustomTestCase):
     def _enabled(self, hf_config, model=None, tp_size=2, device="cuda") -> bool:
         model = nn.Module() if model is None else model
         model.lm_logits = _Head()
-        sampler = Sampler.__new__(Sampler)
-        sampler.use_ascend_backend = False
         runner = SimpleNamespace(
             is_draft_worker=False,
             device=device,
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
-            sampler=sampler,
+            sampler=_Sampler(),
             model=model,
             model_config=SimpleNamespace(hf_config=hf_config),
         )
         with (
             patch.object(model_runner, "LogitsProcessor", _Head),
+            patch.object(model_runner, "Sampler", _Sampler),
             patch.object(
                 model_runner,
                 "get_parallel",
@@ -259,7 +261,12 @@ class TestEnableGate(CustomTestCase):
         self.assertFalse(self._enabled(self._PLAIN, model=_Masking()))
 
     def test_logits_processor_with_post_processing_keeps_the_gather(self):
-        class _PostProcessed(LogitsProcessor):
+        # enable_decode_vocab_shards reads only these attributes and the
+        # class's _get_logits.
+        class _Stock:
+            _get_logits = LogitsProcessor._get_logits
+
+        class _PostProcessed:
             def _get_logits(self, *args, **kwargs):
                 raise AssertionError("not called")
 
@@ -277,16 +284,16 @@ class TestEnableGate(CustomTestCase):
         # A padded vocabulary is masked only when the shards are gathered.
         padded = dict(eligible, valid_vocab_size=100)
         for cls, attrs, expected in (
-            (LogitsProcessor, eligible, True),
+            (_Stock, eligible, True),
             (_PostProcessed, eligible, False),
-            (LogitsProcessor, padded, False),
+            (_Stock, padded, False),
         ):
             with self.subTest(cls=cls.__name__, padded=attrs is padded):
-                head = cls.__new__(cls)
-                nn.Module.__init__(head)
+                head = cls()
                 for name, value in attrs.items():
                     setattr(head, name, value)
-                self.assertIs(head.enable_decode_vocab_shards(), expected)
+                enabled = LogitsProcessor.enable_decode_vocab_shards(head)
+                self.assertIs(enabled, expected)
 
 
 class TestCandidateFiltering(CustomTestCase):
