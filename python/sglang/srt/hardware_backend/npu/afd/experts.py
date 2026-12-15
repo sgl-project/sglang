@@ -218,6 +218,15 @@ class ExpertBank:
                     print(f"shard={shard} loaded {prefix}", flush=True)
         torch.npu.empty_cache()
 
+    def parameters(self):
+        for gate in self.gates:
+            yield from gate
+        for proj in (self.up, self.down):
+            yield from proj.weights
+            yield from proj.scales
+            if self.int4:
+                yield from proj.bias
+
     def __len__(self):
         return len(self.up.weights)
 

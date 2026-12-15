@@ -62,6 +62,10 @@ class BF16ExpertBank:
                     progress((i + 1) * n, shape.layers * n)
         torch.npu.empty_cache()
 
+    def parameters(self):
+        for layer in self.layers:
+            yield from layer
+
     def __len__(self):
         return len(self.layers)
 

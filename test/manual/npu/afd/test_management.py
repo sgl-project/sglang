@@ -28,12 +28,12 @@ class TestWorkerStatus(unittest.TestCase):
     def test_lifecycle(self):
         self.assertEqual(self.send("/health")[0], 200)
         self.assertEqual(self.send("/ready")[0], 503)
-        self.worker.phase = "pairing"
+        self.worker.phase = "connecting"
         self.worker.loading_progress(41, 1763)
         info = json.loads(self.send("/status")[1])
         self.assertEqual((info["loaded_experts"], info["total_experts"]), (41, 1763))
         self.assertEqual(self.send("/ready")[0], 503)
-        self.worker.phase = "serving"
+        self.worker.phase = "ready"
         self.worker.completed = 8
         self.worker.completed_batches = 1
         self.assertEqual(self.send("/ready")[0], 200)
@@ -47,7 +47,11 @@ class TestWorkerStatus(unittest.TestCase):
         self.assertEqual(self.send("/stop", "POST", Host="example.org")[0], 403)
         self.assertEqual(self.send("/stop")[0], 404)
         self.assertIsNone(self.worker.stop_at)
-        self.assertEqual(self.send("/stop", "POST")[0], 202)
+        code, body = self.send("/stop", "POST")
+        info = json.loads(body)
+        self.assertEqual(code, 202)
+        self.assertEqual(info["phase"], "stopping")
+        self.assertFalse(info["ready"])
         self.assertEqual(self.send("/ready")[0], 503)
         when = self.worker.stop_at
         self.send("/stop", "POST")
@@ -73,6 +77,23 @@ class TestWorkerStatus(unittest.TestCase):
             self.worker.abort("timeout")
         exit_process.assert_called_once_with(1)
         self.assertFalse(self.worker.resources_released)
+
+    def test_stop_while_loading(self):
+        self.worker.phase = "loading"
+        self.worker.loading_progress(8, 16)
+        self.worker.request_stop()
+        with self.assertRaises(InterruptedError):
+            self.worker.loading_progress(16, 16)
+        self.assertEqual(self.worker.loaded_experts, 8)
+        self.assertEqual(self.worker.snapshot()["phase"], "stopping")
+
+    def test_parameter_views(self):
+        import torch
+
+        weights = torch.zeros(12, dtype=torch.bfloat16)
+        scales = torch.ones(6, dtype=torch.float32)
+        self.worker.record_parameters([weights[:4], weights[4:], scales])
+        self.assertEqual(json.loads(self.send("/status")[1])["parameter_bytes"], 48)
 
     def test_shutdown_deadline(self):
         worker = WorkerStatus(0, 5)

@@ -15,7 +15,7 @@ from .management import WorkerStatus
 def serve_cam(cfg, shape, shard, bank, steps, status=None):
     if status is not None:
         status.model_loaded = True
-        status.phase = "pairing"
+        status.phase = "connecting"
     if cfg.elastic_dir:
         from .elastic import register
 
@@ -25,11 +25,13 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
     graph = None
     sync_graph = cfg.transport == "camp2p" and cfg.graph
     if status is not None:
-        status.phase = "serving"
-    print(
-        f"FFN ready shard={shard} layers={len(bank)} submit_batch_size={cfg.submit_batch_size}",
-        flush=True,
-    )
+        status.cam_paired = True
+        status.phase = "ready"
+    if status is None or status.ready:
+        print(
+            f"FFN ready shard={shard} layers={len(bank)} submit_batch_size={cfg.submit_batch_size}",
+            flush=True,
+        )
     with torch.npu.stream(stream):
         step = 0
         while not steps or step < steps:
@@ -75,7 +77,7 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
                     f"FFN step={step} rows,source,layer={info[:3].tolist()}", flush=True
                 )
     if status is not None:
-        status.phase = "draining"
+        status.phase = "stopping"
     cam.close()
 
 
@@ -102,11 +104,19 @@ def main():
     shard = int(os.environ["RANK"])
     status = None
     if args.status_port is not None or args.status_file is not None:
-        status = WorkerStatus(shard, args.receiver_shutdown_timeout, args.status_file)
+        status = WorkerStatus(
+            shard,
+            args.receiver_shutdown_timeout,
+            args.status_file,
+            model_path=args.model_path,
+            backend="mega" if cfg.executor == "mega" else cfg.transport,
+        )
     if args.status_port is not None:
         status.start(args.status_port, local_rank)
     try:
         torch.npu.set_device(local_rank)
+        if status is not None:
+            status.phase = "loading"
         shape = checkpoint_shape(args.model_path, cfg)
         if cfg.expert_quant == "bf16":
             from .bf16 import BF16ExpertBank
@@ -121,14 +131,16 @@ def main():
             shard,
             progress=status.loading_progress if status is not None else None,
         )
+        if status is not None:
+            status.record_parameters(bank.parameters())
         serve_cam(cfg, shape, shard, bank, args.steps, status)
         del bank
-    except BaseException:
+    except BaseException as exc:
         if status is not None:
             try:
                 traceback.print_exc()
             finally:
-                status.abort("FFN worker failed")
+                status.abort(f"{type(exc).__name__}: {exc}")
         raise
     if status is not None:
         status.resources_released = True

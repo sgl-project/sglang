@@ -12,8 +12,8 @@ from pathlib import Path
 
 
 class _Handler(BaseHTTPRequestHandler):
-    def _reply(self, status):
-        body = json.dumps(self.server.worker.snapshot()).encode()
+    def _reply(self, status, state):
+        body = json.dumps(state).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -21,14 +21,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        state = self.server.worker.snapshot()
         if self.path == "/status":
-            self._reply(200)
+            self._reply(200, state)
         elif self.path == "/health":
-            self._reply(
-                503 if self.server.worker.phase in ("stopped", "failed") else 200
-            )
+            self._reply(503 if state["phase"] in ("stopped", "failed") else 200, state)
         elif self.path == "/ready":
-            self._reply(200 if self.server.worker.ready else 503)
+            self._reply(200 if state["ready"] else 503, state)
         else:
             self.send_error(404)
 
@@ -43,7 +42,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(403)
         else:
             self.server.worker.request_stop()
-            self._reply(202)
+            self._reply(202, self.server.worker.snapshot())
 
     def log_message(self, *args):
         pass
@@ -55,13 +54,18 @@ class _Server(ThreadingHTTPServer):
 
 
 class WorkerStatus:
-    def __init__(self, shard, timeout, status_file=None):
+    def __init__(self, shard, timeout, status_file=None, *, model_path="", backend=""):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("FFN shutdown timeout must be finite and positive")
         self.shard = shard
         self.status_file = status_file
         self.timeout = timeout
-        self.phase = "loading"
+        self.phase = "starting"
+        self.model_path = model_path
+        self.backend = backend
+        self.parameter_bytes = 0
+        self.cam_paired = False
+        self.error = None
         self.model_loaded = False
         self.loaded_experts = self.total_experts = 0
         self.completed = 0
@@ -71,25 +75,45 @@ class WorkerStatus:
 
     @property
     def ready(self):
-        return self.phase == "serving" and self.stop_at is None
+        return self.phase == "ready" and self.stop_at is None
 
     def snapshot(self):
+        phase = self.phase
+        requested = self.stop_at is not None
+        if requested and phase not in ("stopped", "failed"):
+            phase = "stopping"
         return {
             "shard": self.shard,
             "rank": self.shard,
             "pid": os.getpid(),
-            "phase": self.phase,
+            "phase": phase,
+            "backend": self.backend,
+            "model_path": self.model_path,
+            "parameter_bytes": self.parameter_bytes,
+            "cam_paired": self.cam_paired,
+            "error": self.error,
             "model_loaded": self.model_loaded,
             "loaded_experts": self.loaded_experts,
             "total_experts": self.total_experts,
-            "ready": self.ready,
-            "stop_requested": self.stop_at is not None,
+            "ready": phase == "ready",
+            "stop_requested": requested,
             "completed_transactions": self.completed,
             "completed_batches": self.completed_batches,
             "resources_released": self.resources_released,
         }
 
+    def record_parameters(self, tensors):
+        # Read the storage metadata once on the loading thread. Views of
+        # packed tensors can share a storage. No device access from HTTP.
+        sizes = {}
+        for tensor in tensors:
+            storage = tensor.untyped_storage()
+            sizes[tensor.device, storage.data_ptr()] = storage.nbytes()
+        self.parameter_bytes = sum(sizes.values())
+
     def loading_progress(self, completed, total):
+        if self.stop_at is not None:
+            raise InterruptedError("FFN stop requested while loading experts")
         self.total_experts = total
         self.loaded_experts = completed
 
@@ -119,6 +143,7 @@ class WorkerStatus:
             self.abort("shutdown timed out")
 
     def abort(self, reason):
+        self.error = reason
         self.phase = "failed"
         try:
             print(reason, file=sys.stderr, flush=True)

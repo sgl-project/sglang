@@ -330,7 +330,14 @@ per local rank at 31000 + local rank. Pass 0 to allocate ports dynamically
 and read them from the worker log. The listener is disabled by default.
 `GET /health` checks the host listener. `GET /ready` returns 200 after
 weight loading and CAM warmup. `GET /status` reports the worker phase, PID,
-global FFN rank, local expert loading progress and completed work. An
+global FFN rank, local expert loading progress and completed work. The
+phases are `starting`, `loading`, `connecting`, `ready`, `stopping`, and
+`stopped` or `failed`. The snapshot includes `model_path`, `backend`
+(`async`, `camp2p`, or `mega`), `cam_paired`, and any failure in `error`.
+After loading, `parameter_bytes` counts the distinct storages of the
+local packed parameters, including scales, router tensors and W4A8
+compensation. It excludes temporary buffers and graph memory. A stop during
+loading interrupts the next layer progress update and fails the worker. Each
 expert counts once per routed layer after packing and device synchronization.
 Unused slots on a partial final shard do not count. One transaction covers
 one CAM dispatch. A submission batch can include multiple transactions,
