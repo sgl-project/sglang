@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -275,6 +275,19 @@ class TestVideoDecoderBackendSelection(CustomTestCase):
     def setUp(self):
         self.enterContext(patch.dict(video_decoder._VIDEO_DECODER_BACKENDS))
 
+    def test_load_video_requests_the_platform_device_unless_disabled(self):
+        """A plugin can serve an accelerator request on CPU."""
+        factory = Mock(return_value=_FramesBackend(_make_frames()))
+        register_video_decoder_backend("in_memory", factory)
+        with (
+            envs.SGLANG_VIDEO_DECODER_BACKEND.override("in_memory"),
+            patch("sglang.srt.platforms.current_platform.device_type", "xpu"),
+        ):
+            for use_gpu, requested in ((True, "xpu"), (False, "cpu")):
+                with load_video(b"video", use_gpu=use_gpu) as video:
+                    self.assertEqual(factory.call_args.kwargs["device"], requested)
+                    self.assertEqual(video.device, "cpu")
+
     def test_env_var_selects_a_registered_backend_under_the_wrapper_budget(self):
         """A backend registered after import serves the video.
         Reads are bounded and contiguous, despite uint8 sizes and negative strides."""
@@ -368,8 +381,18 @@ class TestVideoDecoderBackendSelection(CustomTestCase):
             ):
                 load_video(b"video", use_gpu=False)
 
+    def test_backend_oom_is_not_a_client_error(self):
+        """An allocation failure during open used to flag a valid video as corrupt."""
+        oom = torch.OutOfMemoryError("decoder allocation failed")
+        register_video_decoder_backend("oom", Mock(side_effect=oom))
+        with (
+            envs.SGLANG_VIDEO_DECODER_BACKEND.override("oom"),
+            self.assertRaises(torch.OutOfMemoryError) as caught,
+        ):
+            load_video(b"video")
+        self.assertIs(caught.exception, oom)
+
     def test_an_unregistered_backend_is_not_a_client_error(self):
-        """load_video reports every error but ImportError as a bad payload."""
         with (
             envs.SGLANG_VIDEO_DECODER_BACKEND.override("not_installed"),
             self.assertRaises(ImportError),

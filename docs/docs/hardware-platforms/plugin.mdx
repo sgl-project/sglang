@@ -1298,10 +1298,11 @@ def register():
 
 Select it with `SGLANG_VIDEO_DECODER_BACKEND=my_hardware_decoder`.
 
-- SGLang opens each video as `factory(source, *, device, num_decode_threads)`. `source` is a local path or the encoded bytes, `device` is `"cpu"` or a hardware decode request such as `"cuda"`, and `num_decode_threads` is a hint (0 = auto).
+- SGLang opens each video as `factory(source, *, device, num_decode_threads)`. `source` is a local path or the encoded bytes. `load_video` requests the platform's device type (for example, `"cuda"` or `"xpu"`) or `"cpu"` when hardware decoding is disabled. `num_decode_threads` is a hint (0 = auto).
 - Return NHWC uint8 RGB frames that stay valid after later reads. Use a NumPy array on the host or a torch tensor on a device. SGLang copies NumPy views with negative strides or a non-contiguous layout.
 - Open the video without decoding more than one frame. By default, `frame_shape` reads the first frame to get its height and width. Override it when metadata provides those dimensions, as in the example. SGLang uses the dimensions to check the decoded byte budget before each batch read.
-- Override the `device` property (default `"cpu"`) with the torch device frames are decoded on, such as `"cuda:0"`. SGLang may reopen a video with `device="cpu"` after a CUDA out-of-memory error, so serve that request on the CPU or decline it.
+- Override the `device` property (default `"cpu"`) to report the actual decoding device, such as `"cuda:0"`. Callers can read it from `VideoDecoderWrapper.device`. SGLang may reopen a video with `device="cpu"` after a CUDA out-of-memory error, so serve that request on the CPU or decline it.
+- Let `MemoryError` and `torch.OutOfMemoryError` propagate so `load_video` can distinguish allocation failures from invalid video data.
 - Raise `ImportError` when the library is missing. `close()` does not follow a failed open, so release what `__init__` acquired before it raises. To decline a request, such as `device="cpu"` on a hardware-only decoder, register a function instead of the class and return `get_video_decoder_backend("auto")(source, device=device, num_decode_threads=num_decode_threads)` from it.
 - A plugin backend is registered only in a process that runs `load_plugins()` (see [Plugin Loading Flow](#plugin-loading-flow)). In any other process, call `load_plugins()` or `register_video_decoder_backend` yourself before you build a `VideoDecoderWrapper`.
 

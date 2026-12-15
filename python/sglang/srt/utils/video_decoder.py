@@ -28,14 +28,14 @@ class VideoDecoderBackend(ABC):
     """One opened video; subclass it to add a decoder library.
 
     A registered factory builds it: factory(source, *, device, num_decode_threads).
-    source is a local path or the encoded bytes, device is "cpu" or a hardware
-    decode request such as "cuda", and num_decode_threads is a hint (0 = auto).
-    "cuda" is the opening thread's current GPU; reads may come from other threads.
+    source is a local path or the encoded bytes, device is the requested torch
+    device type, and num_decode_threads is a hint (0 = auto).
+    Resolve the device on the opening thread. Reads may come from other threads.
     Opening decodes at most one frame; frame_shape sizes each read for the budget.
     Frames are NHWC uint8 RGB, numpy on the host and a torch tensor on a device,
     and stay valid after later reads.
-    Raise ImportError when the library is missing; any other error at open is
-    reported to the client as an undecodable video.
+    Raise ImportError for a missing library. load_video propagates that error,
+    MemoryError and torch.OutOfMemoryError. Other open errors indicate bad input.
     """
 
     @abstractmethod
@@ -129,7 +129,7 @@ class VideoDecoderWrapper:
 
     def __init__(self, source, device: str = "cpu", num_decode_threads: int = 0):
         """source: file path (str) or video bytes.
-        device: "cpu" or "cuda"; a backend that cannot serve it decodes on CPU.
+        device: requested torch device type. The backend may fall back to CPU.
         num_decode_threads: number of parallel decoder instances for frame
             extraction (torchcodec only). 0 = auto (capped at 16),
             1 = single decoder. Set > 1 to split frame indices across
@@ -156,7 +156,7 @@ class VideoDecoderWrapper:
         return len(self._backend)
 
     def __getitem__(self, idx):
-        """Return one NHWC uint8 frame (numpy on CPU, tensor on CUDA)."""
+        """Return one HWC uint8 frame or an NHWC batch for a slice."""
         count = len(range(*idx.indices(len(self)))) if isinstance(idx, slice) else 1
         self._check_batch_size(count)
         return _normalize_host_frames(self._backend[idx])
@@ -166,10 +166,15 @@ class VideoDecoderWrapper:
         return self._backend.avg_fps
 
     @property
+    def device(self) -> str:
+        """Actual decoding device, including any backend fallback."""
+        return self._backend.device
+
+    @property
     def decodes_on_cuda(self) -> bool:
         import torch
 
-        return torch.device(self._backend.device).type == "cuda"
+        return torch.device(self.device).type == "cuda"
 
     @cached_property
     def frame_shape(self) -> tuple[int, int]:
@@ -186,7 +191,7 @@ class VideoDecoderWrapper:
         check_decoded_bytes(height * width * 3 * count)
 
     def get_frames_at(self, indices: list):
-        """Return NHWC uint8 frames (numpy on CPU, tensor on CUDA)."""
+        """Return NHWC uint8 frames (NumPy on CPU, tensor on an accelerator)."""
         self._check_batch_size(len(indices))
         return _normalize_host_frames(self._backend.get_frames_at(indices))
 
