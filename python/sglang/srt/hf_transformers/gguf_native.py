@@ -45,9 +45,11 @@ from sglang.srt.hf_transformers.dflash_gguf import (
     build_plain_dflash_gguf_config,
     is_plain_dflash_gguf,
 )
+from sglang.srt.hf_transformers.hy_v3_gguf import build_hy_v3_gguf_config
 
 GGUF_NATIVE_CONFIG_BUILDERS: Dict[str, Callable[[str], PretrainedConfig]] = {
     "muse-glimmer": MuseGlimmerConfig.from_gguf,
+    "hy_v3": build_hy_v3_gguf_config,
 }
 
 
@@ -120,6 +122,17 @@ _PRE_TOKENIZER_REGEX = {
     ),
     "gpt-4o": _GPT4O_SPLIT_REGEX,
     "llama4": _GPT4O_SPLIT_REGEX,
+    # LLAMA_VOCAB_PRE_TYPE_HUNYUAN_DENSE (llama.cpp llama-vocab.cpp).
+    "hunyuan-dense": (
+        r"\p{N}{1,3}"
+        r"|[一-龥぀-ゟ゠-ヿ]+"
+        r'|[!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+'
+        r"|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
+        r"| ?[\p{P}\p{S}]+[\r\n]*"
+        r"|\s*[\r\n]+"
+        r"|\s+(?!\S)"
+        r"|\s+"
+    ),
 }
 
 _GGML_TOKEN_TYPE_CONTROL = 3
