@@ -29,7 +29,11 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
 )
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
-from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
+from sglang.srt.managers.schedule_batch import (  # noqa: E402
+    ScheduleBatch,
+    decode_retraction_order,
+    retract_decode,
+)
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
     move,
@@ -132,6 +136,7 @@ def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
         send_abort_output=scheduler.send_abort_output,
         stream_output=Mock(),
     )
+    scheduler.maybe_init_cancel_retirement_static_scope()
     return scheduler
 
 
@@ -189,13 +194,9 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
     def test_empty_receipt_table_skips_polling_work(self):
         """An idle scheduler must not rebuild receipt state or read the clock."""
         scheduler = self._scheduler()
-        scheduler._cancellation_retirements = {}
-        with (
-            patch.object(scheduler, "_ensure_cancellation_retirement_storage") as init,
-            patch("sglang.srt.managers.scheduler.time.monotonic") as clock,
-        ):
-            scheduler._check_cancellation_retirements()
-        init.assert_not_called()
+        scheduler.cancellation_retirement.entries = {}
+        with patch("time.monotonic") as clock:
+            scheduler.cancellation_retirement.poll()
         clock.assert_not_called()
 
     def test_completed_receipt_does_not_copy_empty_pending_list(self):
@@ -204,12 +205,12 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
                 raise AssertionError("pending values must not be copied")
 
         scheduler = self._scheduler()
-        scheduler._cancellation_retirements = {"completed": object()}
-        scheduler._cancellation_retirement_pending = NoPendingValues()
-        scheduler._cancellation_retirement_completed = deque()
-        scheduler._cancellation_retirement_retries = []
-        with patch("sglang.srt.managers.scheduler.time.monotonic", return_value=1.0):
-            scheduler._check_cancellation_retirements()
+        scheduler.cancellation_retirement.entries = {"completed": object()}
+        scheduler.cancellation_retirement.pending = NoPendingValues()
+        scheduler.cancellation_retirement.expiry = deque()
+        scheduler.cancellation_retirement.retries = []
+        with patch("time.monotonic", return_value=1.0):
+            scheduler.cancellation_retirement.poll()
 
     def test_queued_output_precedes_release_but_receipt_follows_real_release(self):
         scheduler = self._scheduler()
@@ -233,7 +234,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
             self.assertIsNotNone(req.penalty_index)
             self.assertEqual(scheduler.req_to_token_pool.available_size(), 6)
             self.assertEqual(scheduler.token_to_kv_pool_allocator.available_size(), 26)
-            scheduler._check_cancellation_retirements()
+            scheduler.cancellation_retirement.poll()
             self.assertEqual(self.outputs, [])
 
         self.abort_observer = on_terminal
@@ -275,7 +276,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.assertEqual(self.outputs, [])
 
         pool.free(req)
-        scheduler._check_cancellation_retirements()
+        scheduler.cancellation_retirement.poll()
         self.assertIsNone(req.penalty_index)
         self.assertEqual(self.outputs[-1][0].status, "retired")
 
@@ -312,9 +313,9 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.assertEqual(self.outputs, [])
         # The holding component settles it out of its queue, unreleased.
         scheduler.request_retirer.settle_output(req)
-        scheduler._check_cancellation_retirements()
+        scheduler.cancellation_retirement.poll()
         self.assertEqual(self.outputs[-1][0].status, "retired")
-        self.assertIsNone(scheduler._cancellation_retirements["operation-a"].req)
+        self.assertIsNone(scheduler.cancellation_retirement.entries["operation-a"].req)
 
     def test_retraction_abort_waits_for_launched_steps_without_finishing_in_place(self):
         scheduler = self._scheduler()
@@ -326,12 +327,12 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         scheduler.running_batch = second
         self._cancel(scheduler, req)
 
-        scheduler.request_retirer.retract(req, offload_kv=False)
+        scheduler.request_retirer.retract(req, evict_for_req_count=1, offload_kv=False)
         scheduler.request_retirer.abort_retracted(req, reason=req.to_finish)
         self.assertFalse(req.finished())
         self.assertFalse(req.kv.holds_kv)
         self.assertTrue(req.kv.is_kv_released)
-        scheduler._check_cancellation_retirements()
+        scheduler.cancellation_retirement.poll()
         self.assertEqual(self.outputs, [])
 
         scheduler._on_step_processed(first, None)
@@ -373,7 +374,6 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
 
         self.abort_observer = on_abort
         timeout_message = "Request running timeout reached."
-        scheduler._ensure_cancellation_retirement_storage()
         scheduler.abort_request(
             AbortReq(rid=req.rid, abort_message=timeout_message),
             check_retirements=False,
@@ -383,7 +383,9 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         pressure = scheduler.token_to_kv_pool_allocator.alloc(24)
         self.addCleanup(scheduler.token_to_kv_pool_allocator.free, pressure)
         with patch.object(batch, "check_decode_mem", side_effect=[False] + [True] * 20):
-            retracted, _, to_abort = batch.retract_decode(scheduler.request_retirer)
+            retracted, _, to_abort = retract_decode(
+                batch=batch, request_retirer=scheduler.request_retirer
+            )
         for aborted in to_abort:
             scheduler.request_retirer.abort_retracted(aborted, reason=aborted.to_finish)
         for resumed in retracted:
@@ -430,12 +432,14 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         move([req, survivor], scheduler.running_reqs)
         self._cancel(scheduler, req)
 
-        self.assertEqual(batch._get_decode_retraction_order(batch.reqs)[-1], 0)
+        self.assertEqual(decode_retraction_order(batch.reqs)[-1], 0)
         pressure = scheduler.token_to_kv_pool_allocator.alloc(24)
         self.addCleanup(scheduler.token_to_kv_pool_allocator.free, pressure)
 
         with patch.object(batch, "check_decode_mem", side_effect=[False] + [True] * 20):
-            retracted, _, to_abort = batch.retract_decode(scheduler.request_retirer)
+            retracted, _, to_abort = retract_decode(
+                batch=batch, request_retirer=scheduler.request_retirer
+            )
         for aborted in to_abort:
             scheduler.request_retirer.abort_retracted(aborted, reason=aborted.to_finish)
         for resumed in retracted:
@@ -536,9 +540,11 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self._cancel(scheduler, req)
         self.assertEqual(self.outputs[-1][0].reason, "unsupported_request_queue")
         with get_parallel().override(dp_size=2):
+            scheduler.maybe_init_cancel_retirement_static_scope()
             self._cancel(scheduler, req, "distributed-operation")
         self.assertEqual(self.outputs[-1][0].reason, "distributed_scheduler")
-        with patch.object(scheduler, "enable_cancel_retirement_receipts", False):
+        with envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.override(False):
+            scheduler.maybe_init_cancel_retirement_static_scope()
             self._cancel(scheduler, req, "disabled-operation")
         self.assertEqual(self.outputs[-1][0].reason, "feature_disabled")
         self.assertFalse(req.finished())
@@ -549,11 +555,14 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         scheduler.maybe_init_cancel_retirement_static_scope()
         self.assertEqual(scheduler._cancel_retirement_static_scope, "")
         with patch.object(
-            scheduler,
-            "_cancellation_retirement_cache_supported",
+            type(scheduler.cancellation_retirement),
+            "cache_supported",
             side_effect=AssertionError("recomputed static cache capability"),
         ):
-            self.assertEqual(scheduler._cancellation_retirement_scope_error(), "")
+            req = self._req(scheduler)
+            move([req], scheduler.waiting_queue)
+            self._cancel(scheduler, req)
+            self.assertEqual(self.outputs[-1][0].status, "retired")
 
     def test_feature_off_req_uses_class_level_feature_defaults(self):
         scheduler = self._scheduler()
@@ -583,6 +592,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         for index, (owner, attr, value) in enumerate(unsupported):
             with self.subTest(owner=type(owner).__name__, attr=attr):
                 with patch.object(owner, attr, value):
+                    scheduler.maybe_init_cancel_retirement_static_scope()
                     self._cancel(scheduler, req, f"unsupported-{index}")
                 self.assertEqual(self.outputs[-1][0].status, "unsupported")
                 self.assertFalse(req.finished())
@@ -607,7 +617,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         scheduler.running_batch.add_inflight_step()
         self._cancel(scheduler, req)
         self.assertEqual(
-            scheduler._cancellation_retirements["operation-a"].status, None
+            scheduler.cancellation_retirement.entries["operation-a"].status, None
         )
 
         with patch.object(
@@ -615,9 +625,9 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
             "request_lists",
             side_effect=AssertionError("built a live set before cheap fences"),
         ):
-            scheduler._check_cancellation_retirements()
+            scheduler.cancellation_retirement.poll()
         self.assertEqual(
-            scheduler._cancellation_retirements["operation-a"].status, None
+            scheduler.cancellation_retirement.entries["operation-a"].status, None
         )
 
     def test_completed_receipt_poll_does_not_scan_operation_table(self):
@@ -626,17 +636,17 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         move([req], scheduler.waiting_queue)
         self._cancel(scheduler, req)
         self.assertEqual(
-            scheduler._cancellation_retirements["operation-a"].status, "retired"
+            scheduler.cancellation_retirement.entries["operation-a"].status, "retired"
         )
 
         class NoItemsDict(dict):
             def items(self):
                 raise AssertionError("scanned completed operations")
 
-        scheduler._cancellation_retirements = NoItemsDict(
-            scheduler._cancellation_retirements
+        scheduler.cancellation_retirement.entries = NoItemsDict(
+            scheduler.cancellation_retirement.entries
         )
-        scheduler._check_cancellation_retirements()
+        scheduler.cancellation_retirement.poll()
 
     def test_pending_duplicates_expiry_and_capacity_never_fabricate_release(self):
         scheduler = self._scheduler()
@@ -647,15 +657,17 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self._cancel(scheduler, req, http_worker_ipc="worker-a")
         self._cancel(scheduler, req, http_worker_ipc="worker-b")
         self.assertEqual(self.outputs, [])
-        self.assertEqual(len(scheduler._cancellation_retirements), 1)
-        entry = scheduler._cancellation_retirements["operation-a"]
+        self.assertEqual(len(scheduler.cancellation_retirement.entries), 1)
+        entry = scheduler.cancellation_retirement.entries["operation-a"]
         with patch(
-            "sglang.srt.managers.scheduler.CANCELLATION_RETIREMENT_MAX_ENTRIES", 1
+            "sglang.srt.managers.scheduler_components.cancellation_retirement.CANCELLATION_RETIREMENT_MAX_ENTRIES",
+            1,
         ):
             self._cancel(scheduler, req, "overflow")
         self.assertEqual(self.outputs[-1][0].reason, "receipt_capacity")
-        entry.expires_at = 0
-        scheduler._check_cancellation_retirements()
+        with patch("time.monotonic", return_value=entry.expires_at):
+            scheduler.cancellation_retirement.poll()
+        self.assertFalse(scheduler.cancellation_retirement.entries)
         self.assertEqual([out.status for out, _ in self.outputs], ["unknown"] * 3)
         self.assertEqual(
             {route.http_worker_ipc for _, route in self.outputs[1:]},
@@ -664,6 +676,42 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.assertEqual(self.outputs[-1][0].reason, "receipt_expired")
         self.assertTrue(req.kv.holds_kv)
         self.assertEqual(req.inflight_steps, 1)
+
+    def test_completion_does_not_restart_the_receipt_capacity_window(self):
+        scheduler = self._scheduler()
+        req = self._req(scheduler)
+        move([req], scheduler.running_reqs)
+        batch = scheduler.running_batch = ScheduleBatch(reqs=[req])
+        batch.add_inflight_step()
+        with (
+            patch("time.monotonic", return_value=10.0) as clock,
+            patch(
+                "sglang.srt.managers.scheduler_components.cancellation_retirement.CANCELLATION_RETIREMENT_MAX_ENTRIES",
+                1,
+            ),
+        ):
+            self._cancel(scheduler, req)
+            clock.return_value = 70.0
+            scheduler.request_retirer.retract(
+                req, evict_for_req_count=0, offload_kv=False
+            )
+            scheduler.request_retirer.abort_retracted(req, reason=req.to_finish)
+            scheduler._on_step_processed(batch, None)
+            self.assertEqual(self.outputs[-1][0].status, "retired")
+
+            replacement = self._req(scheduler, instance="instance-b")
+            move([replacement], scheduler.waiting_queue)
+            clock.return_value = 309.0
+            self._cancel(scheduler, req)
+            self.assertEqual(self.outputs[-1][0].status, "retired")
+            self._cancel(scheduler, replacement, "operation-b")
+            self.assertEqual(self.outputs[-1][0].reason, "receipt_capacity")
+            self.assertFalse(replacement.finished())
+
+            clock.return_value = 310.0
+            self._cancel(scheduler, replacement, "operation-c")
+            self.assertEqual(self.outputs[-1][0].status, "retired")
+            self.assertTrue(replacement.finished())
 
     def test_failed_receipt_delivery_is_retried_within_ttl(self):
         self.drop_receipt_sends = 1
@@ -675,21 +723,22 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         # The cached result exists, but the first delivery failed and the
         # route is kept on the completed entry for a later scheduler step.
         self.assertEqual(self.outputs, [])
-        entry = scheduler._cancellation_retirements[control.cancellation_id]
+        entry = scheduler.cancellation_retirement.entries[control.cancellation_id]
         self.assertEqual(entry.status, "retired")
         self.assertEqual(len(entry.replies), 1)
 
         with patch(
-            "sglang.srt.managers.scheduler.CANCELLATION_RETIREMENT_MAX_ENTRIES", 1
+            "sglang.srt.managers.scheduler_components.cancellation_retirement.CANCELLATION_RETIREMENT_MAX_ENTRIES",
+            1,
         ):
             self._cancel(scheduler, req, "overflow")
         self.assertEqual(self.outputs.pop()[0].reason, "receipt_capacity")
         self.assertIs(
-            scheduler._cancellation_retirements[control.cancellation_id], entry
+            scheduler.cancellation_retirement.entries[control.cancellation_id], entry
         )
 
-        scheduler._schedule_cancellation_retirement_retry(entry, 0.0)
-        scheduler._check_cancellation_retirements()
+        scheduler.cancellation_retirement._schedule_retry(entry, 0.0)
+        scheduler.cancellation_retirement.poll()
         self.assertEqual([out.status for out, _ in self.outputs], ["retired"])
         self.assertEqual(entry.replies, {})
 
@@ -716,7 +765,8 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
             )
 
         with patch(
-            "sglang.srt.managers.scheduler.CANCELLATION_RETIREMENT_MAX_ROUTES", 2
+            "sglang.srt.managers.scheduler_components.cancellation_retirement.CANCELLATION_RETIREMENT_MAX_ROUTES",
+            2,
         ):
             wait("receipt-a")
             wait("receipt-a")  # A duplicate of the same route uses one slot.
@@ -739,7 +789,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         req = self._req(scheduler)
         move([req], scheduler.waiting_queue)
         control = self._cancel(scheduler, req)
-        entry = scheduler._cancellation_retirements[control.cancellation_id]
+        entry = scheduler.cancellation_retirement.entries[control.cancellation_id]
         self.assertEqual(entry.status, "retired")
         self.outputs.clear()
         expires_at = entry.expires_at
@@ -755,7 +805,8 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
             )
 
         with patch(
-            "sglang.srt.managers.scheduler.CANCELLATION_RETIREMENT_MAX_ROUTES", 1
+            "sglang.srt.managers.scheduler_components.cancellation_retirement.CANCELLATION_RETIREMENT_MAX_ROUTES",
+            1,
         ):
             self.drop_receipt_sends = 1
             replay("retry-a")
@@ -768,8 +819,8 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
             self.assertEqual(entry.next_retry_at, deadline)
             self.assertEqual(entry.expires_at, expires_at)
 
-        scheduler._schedule_cancellation_retirement_retry(entry, 0)
-        scheduler._check_cancellation_retirements()
+        scheduler.cancellation_retirement._schedule_retry(entry, 0)
+        scheduler.cancellation_retirement.poll()
         self.assertEqual(
             [(out.rid, out.status) for out, _ in self.outputs],
             [("retry-a", "retired")],
@@ -781,8 +832,8 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.drop_receipt_sends = 1
         replay("retry-c")
         replay("retry-c")
-        scheduler._schedule_cancellation_retirement_retry(entry, 0)
-        scheduler._check_cancellation_retirements()
+        scheduler.cancellation_retirement._schedule_retry(entry, 0)
+        scheduler.cancellation_retirement.poll()
         self.assertEqual([out.rid for out, _ in self.outputs], ["retry-c"])
         self.assertEqual(entry.replies, {})
 
@@ -825,9 +876,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         # retract_all must not overwrite the pending reason with the unresumable 503.
         to_abort = retract_all(
             reqs=[req, survivor],
-            tree_cache=scheduler.tree_cache,
             request_retirer=scheduler.request_retirer,
-            offload_kv=False,
         )
         self.assertIn(req, to_abort)
         self.assertEqual(req.to_finish.message, timeout_message)

@@ -92,7 +92,9 @@ The response includes `rid`, `cancellation_id`, `status`, `reason`, and `complet
 
 `retired` does not attest device-wide CUDA idleness, native preprocessing completion, or eviction of prefix-cache-owned KV pages. An ordinary generation terminal message or a disconnected HTTP waiter cannot establish retirement.
 
-Retries share the original captured request instance, even after generation output cleanup or reuse of the same `rid`. This also applies to `unknown` and `unsupported` results. Reusing a cancellation ID with a different `rid` returns HTTP 400. The process-local retry window is five minutes from the first operation; use a new cancellation ID for each new operation. Do not retry an old cancellation ID after that window or across a server restart. Receipt storage is bounded to 256 operations per tokenizer process and 256 per scheduler; completed receipts retain their bindings until expiry. A full tokenizer registry returns HTTP 429 for a new operation without cancelling it. A full scheduler table returns HTTP 429 with `status: "unknown"` without confirming cancellation. Existing cancellation IDs retain their bindings and can still retrieve their receipts. A wait timeout or client disconnect leaves the shared receipt intact.
+Retries share the original captured request instance, even after generation output cleanup or reuse of the same `rid`. This also applies to `unknown` and `unsupported` results. Reusing a cancellation ID with a different `rid` returns HTTP 400. The process-local retry window is five minutes from the first operation; use a new cancellation ID for each new operation. Do not retry an old cancellation ID after that window or across a server restart. Each tokenizer process and each scheduler can retain 256 operations. Each table measures five minutes from its own admission of an operation. Completion and retries do not restart that clock. A burst of 256 different cancellation IDs can therefore fill a table for five minutes, even when every request has already retired. Ordinary cancellation does not use this capacity.
+
+A full tokenizer registry returns HTTP 429 for a new operation without cancelling it. A full scheduler table returns HTTP 429 with `status: "unknown"` without confirming cancellation. Existing cancellation IDs retain their bindings and can still retrieve their receipts. A wait timeout or client disconnect leaves the shared receipt intact.
 
 ## Get Model Info
 
@@ -307,7 +309,7 @@ Parameters:
 - `label_token_ids`: Token IDs to compute probabilities for
 - `apply_softmax`: Whether to apply softmax to get normalized probabilities (default: False)
 - `item_first`: Whether items come first in concatenation order (default: False)
-- `model`: Model name
+- `model`: Model name. Use `base:adapter` to select a loaded LoRA adapter.
 
 `query` and `items` also accept token ids, with `query` set to `[]` when each item is a complete prompt. `label_token_ids` can be one list per item. `temperature` divides the label logits before the softmax and needs `apply_softmax`, and `return_token_logprobs` adds `token_logprobs`, the full-vocabulary log-probabilities of the labels.
 
