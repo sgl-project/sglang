@@ -1325,6 +1325,11 @@ class SchedulerBatchResultProcessor:
             batch.reqs, batch.return_logprob, is_idle_batch=True
         )
 
+        # The rank is idle (MLP-sync idle batch): its decode gauges would
+        # otherwise keep the last decode tick's rate/count frozen, inflating
+        # per-rank sums between rotation assignments.
+        self.metrics_reporter.zero_decode_gauges_if_idle()
+
     def process_batch_result_decode(
         self,
         batch: ScheduleBatch,

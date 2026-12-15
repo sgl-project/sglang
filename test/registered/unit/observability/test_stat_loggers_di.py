@@ -33,6 +33,7 @@ from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.metrics_collector import (
+    QueueCount,
     SchedulerMetricsCollector,
     SchedulerStats,
     StorageMetricsCollector,
@@ -567,6 +568,65 @@ class TestNumUnfinishedReqs(CustomTestCase):
 
     def test_all_finished(self):
         self.assertEqual(self._batch([True, True]).num_unfinished_reqs(), 0)
+
+
+class TestZeroDecodeGaugesIfIdle(CustomTestCase):
+    """zero_decode_gauges_if_idle zeroes frozen decode gauges on busy->idle.
+
+    Decode gauges refresh only on decode-stat ticks; idle ranks between
+    dp-attention rotation assignments otherwise freeze at their last rate,
+    inflating per-rank sums (measured ~415 vs true ~199 tok/s at BS=4).
+    """
+
+    @staticmethod
+    def _reporter(reqs, gen_throughput=52.0, running_total=1, metrics_enabled=True):
+        reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
+        reporter.scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=reqs),
+            enable_priority_scheduling=False,
+        )
+        reporter.current_scheduler_metrics_enabled = metrics_enabled
+        reporter.stats = SchedulerStats()
+        reporter.stats.gen_throughput = gen_throughput
+        reporter.stats.num_running_reqs = QueueCount.from_reqs(
+            [object()] * running_total, False
+        )
+        reporter.metrics_collector = MagicMock()
+        return reporter
+
+    def test_idle_rank_zeroes_both_gauges_once(self):
+        reporter = self._reporter(reqs=[])
+
+        reporter.zero_decode_gauges_if_idle()
+
+        self.assertEqual(reporter.stats.gen_throughput, 0)
+        self.assertEqual(reporter.stats.num_running_reqs.total, 0)
+        reporter.metrics_collector.log_stats.assert_called_once_with(reporter.stats)
+
+    def test_second_call_is_a_noop(self):
+        reporter = self._reporter(reqs=[])
+        reporter.zero_decode_gauges_if_idle()
+        reporter.metrics_collector.log_stats.reset_mock()
+
+        reporter.zero_decode_gauges_if_idle()
+
+        reporter.metrics_collector.log_stats.assert_not_called()
+
+    def test_busy_rank_is_untouched(self):
+        reporter = self._reporter(reqs=[object()])
+
+        reporter.zero_decode_gauges_if_idle()
+
+        self.assertEqual(reporter.stats.gen_throughput, 52.0)
+        reporter.metrics_collector.log_stats.assert_not_called()
+
+    def test_metrics_disabled_is_untouched(self):
+        reporter = self._reporter(reqs=[], metrics_enabled=False)
+
+        reporter.zero_decode_gauges_if_idle()
+
+        self.assertEqual(reporter.stats.gen_throughput, 52.0)
+        reporter.metrics_collector.log_stats.assert_not_called()
 
 
 if __name__ == "__main__":
