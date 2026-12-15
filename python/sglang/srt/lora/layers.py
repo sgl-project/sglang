@@ -840,6 +840,10 @@ class RowParallelLinearWithLoRA(BaseLayerWithLoRA):
             splitted_input = split_tensor_along_last_dim(input_, num_partitions=tp_size)
             input_parallel = splitted_input[tp_rank].contiguous()
 
+        # K3 gates o_proj's input in a forward patch this path bypasses; apply it here.
+        if hasattr(self.base_layer, "lora_input_transform"):
+            input_parallel = self.base_layer.lora_input_transform(input_parallel)
+
         lora_active = self.lora_active
         if lora_active:
             self.start_lora_a_overlap(input_parallel)
@@ -1055,9 +1059,10 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self.intermediate_size_per_partition = (
             base_layer.intermediate_size_per_partition
         )
-        # Stock MoE LoRA buffers are split gate/up except for GPT-OSS-style weights.
+        # K3 sets gemm1_alpha (SiTU beta) but loads w1/w3 contiguously (gate_up_interleaved=False).
         self._uses_interleaved_gate_up = (
             base_layer.moe_runner_config.gemm1_alpha is not None
+            and base_layer.moe_runner_config.gate_up_interleaved
         )
 
         from sglang.srt.layers.moe import MoeRunnerBackend

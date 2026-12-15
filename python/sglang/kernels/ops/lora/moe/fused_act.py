@@ -14,9 +14,10 @@ import triton.language as tl
 
 from sglang.kernels.ops.lora.common.route_view import RouteView
 from sglang.kernels.ops.lora.common.routing import grouped_tile_coords
-from sglang.kernels.ops.lora.moe.activation import ActivationFn
+from sglang.kernels.ops.lora.moe.activation import ActivationFn, resolve_situ_params
 from sglang.kernels.ops.lora.moe.activation_delta import (
     apply_activation,
+    apply_up_transform,
     gate_up_columns,
 )
 from sglang.kernels.ops.lora.moe.quant_blockscaled import (
@@ -100,12 +101,15 @@ def _b_act_kernel(
     row_atoms,
     k_atoms,
     global_scale,
+    situ_beta,
+    situ_linear_beta,
     num_local_experts: tl.constexpr,
     top_k: tl.constexpr,
     width: tl.constexpr,
     rank: tl.constexpr,
     num_slices: tl.constexpr,
     activation_type: tl.constexpr,
+    has_situ_linear_beta: tl.constexpr,
     gate_first: tl.constexpr,
     interleaved: tl.constexpr,
     bridge_token_major: tl.constexpr,
@@ -190,14 +194,20 @@ def _b_act_kernel(
         mask=base_valid[:, None] & w_mask[None, :],
         other=0.0,
     ).to(tl.float32)
-    act = apply_activation(base_gate + delta_gate, activation_type)
+    act = apply_activation(base_gate + delta_gate, activation_type, situ_beta)
     if num_slices == 2:
         base_up = tl.load(
             base_ptr + dst_rows[:, None] * stride_pm + up_cols[None, :] * stride_pn,
             mask=base_valid[:, None] & w_mask[None, :],
             other=0.0,
         ).to(tl.float32)
-        act = act * (base_up + delta_up)
+        up = apply_up_transform(
+            base_up + delta_up,
+            activation_type,
+            situ_linear_beta,
+            has_situ_linear_beta,
+        )
+        act = act * up
     value = act.to(act_rows_ptr.dtype.element_ty)
     tl.store(
         act_rows_ptr + dst_rows[:, None] * stride_am + w_offsets[None, :] * stride_an,
@@ -258,12 +268,14 @@ def fused_b_act(
     bridge_gateup: torch.Tensor,
     b_gate_up: torch.Tensor,
     bridge_top_k: int = 1,
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
     act_quant: BlockScaledRows | None = None,
 ) -> None:
     """Fuse gate/up LoRA-B and activation.
     Optional MX or static NVFP4 quantization requires whole scale groups per tile.
     """
-    ActivationFn.parse(activation)
+    act_fn = ActivationFn.parse(activation)
     pairs = routing.num_rows
     if pairs == 0:
         return
@@ -273,6 +285,12 @@ def fused_b_act(
     act_rows = act_rows.view(-1, act_rows.shape[-1])
     width = act_rows.shape[1]
     slices = base_rows.shape[1] // width
+    situ_beta_f, situ_linear_beta_f, has_situ_linear_beta = resolve_situ_params(
+        act_fn,
+        num_slices=slices,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
+    )
     rank = b_gate_up.shape[2]
     block_w = int(config["BLOCK_SIZE_W"])
     num_m_blocks = triton.cdiv(routing.sorted_pair_ids.numel(), routing.block_size)
@@ -309,12 +327,15 @@ def fused_b_act(
         num_m_blocks,
         act_q,
         act_s,
+        situ_beta=situ_beta_f,
+        situ_linear_beta=situ_linear_beta_f,
         num_local_experts=num_local_experts,
         top_k=routing.width,
         width=width,
         rank=rank,
         num_slices=slices,
         activation_type=activation,
+        has_situ_linear_beta=has_situ_linear_beta,
         gate_first=gate_first,
         interleaved=interleaved,
         bridge_token_major=bridge_top_k != 1,

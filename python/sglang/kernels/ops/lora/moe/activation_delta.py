@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import div_rn_f32
-from sglang.kernels.ops.lora.moe.activation import ActivationFn
+from sglang.kernels.ops.lora.moe.activation import ActivationFn, resolve_situ_params
 from sglang.kernels.ops.lora.moe.fp8_quant import quantize_fp8_groups
 from sglang.kernels.ops.lora.moe.quant_blockscaled import (
     BlockScaledRows,
@@ -21,14 +21,33 @@ from sglang.kernels.ops.lora.moe.quant_blockscaled import (
 
 
 @triton.jit
-def apply_activation(x, ACTIVATION_TYPE: tl.constexpr):
+def _tl_tanh(x):
+    return 2.0 * tl.sigmoid(2.0 * x) - 1.0
+
+
+@triton.jit
+def apply_activation(x, ACTIVATION_TYPE: tl.constexpr, situ_beta=4.0):
     if ACTIVATION_TYPE == "silu":
         return x * tl.sigmoid(x)
     elif ACTIVATION_TYPE == "relu2":
         value = tl.maximum(x, 0.0)
         return value * value
+    elif ACTIVATION_TYPE == "situ":
+        return situ_beta * _tl_tanh(x / situ_beta) * tl.sigmoid(x)
     else:
         raise ValueError(f"unsupported activation {ACTIVATION_TYPE}")
+
+
+@triton.jit
+def apply_up_transform(
+    u,
+    ACTIVATION_TYPE: tl.constexpr,
+    situ_linear_beta=0.0,
+    HAS_SITU_LINEAR_BETA: tl.constexpr = False,
+):
+    if ACTIVATION_TYPE == "situ" and HAS_SITU_LINEAR_BETA:
+        return situ_linear_beta * _tl_tanh(u / situ_linear_beta)
+    return u
 
 
 @triton.jit
@@ -71,9 +90,12 @@ def _act_delta_kernel(
     global_scale,
     row_scale_ptr,  # [rows] fp32 stored per-row scales (QUANT_BLOCKSCALED, PER_ROW)
     row_denominator,
+    situ_beta,
+    situ_linear_beta,
     HAS_DELTA: tl.constexpr,
     NUM_SLICES: tl.constexpr,
     ACTIVATION_TYPE: tl.constexpr,
+    HAS_SITU_LINEAR_BETA: tl.constexpr,
     GATE_FIRST: tl.constexpr,
     INTERLEAVED: tl.constexpr,
     QUANT_GROUP: tl.constexpr,  # 0 disables the additional FP8 output.
@@ -116,7 +138,7 @@ def _act_delta_kernel(
             # The delta is always contiguous [gate | up].
             dg = tl.load(delta_row + offs, mask=mask & valid, other=0.0).to(tl.float32)
             g += dg
-        act = apply_activation(g, ACTIVATION_TYPE)
+        act = apply_activation(g, ACTIVATION_TYPE, situ_beta)
         if NUM_SLICES == 2:
             u = tl.load(gateup_row + up_offs, mask=mask & valid, other=0.0).to(
                 tl.float32
@@ -128,6 +150,9 @@ def _act_delta_kernel(
                     other=0.0,
                 ).to(tl.float32)
                 u += du
+            u = apply_up_transform(
+                u, ACTIVATION_TYPE, situ_linear_beta, HAS_SITU_LINEAR_BETA
+            )
             act = act * u
         act_bf16 = act.to(act_out_ptr.dtype.element_ty)
 
@@ -254,13 +279,15 @@ def act_delta(
     gate_first: bool = True,
     interleaved: bool = False,
     activation: str = "silu",
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
     act_quant: tuple[torch.Tensor, torch.Tensor, int] | BlockScaledRows | None = None,
 ) -> None:
     """Add LoRA deltas, apply activation, and optionally quantize the down input.
 
     FP8 uses (codes, scales, group width); block-scaled formats use BlockScaledRows.
     """
-    ActivationFn.parse(activation)
+    act_fn = ActivationFn.parse(activation)
     num_pairs = topk_ids.numel()
     if num_pairs == 0:
         return
@@ -268,6 +295,12 @@ def act_delta(
     act_out_rows = act_out_rows.view(-1, act_out_rows.shape[-1])
     inter = act_out_rows.shape[-1]
     num_slices = gateup_rows.shape[-1] // inter
+    situ_beta_f, situ_linear_beta_f, has_situ_linear_beta = resolve_situ_params(
+        act_fn,
+        num_slices=num_slices,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
+    )
     blockscaled = act_quant_args(None, fallback=act_out_rows)
     block_size, whole_row = 512, False
     if isinstance(act_quant, BlockScaledRows):
@@ -296,9 +329,12 @@ def act_delta(
         topk_ids,
         num_local_experts,
         inter,
+        situ_beta=situ_beta_f,
+        situ_linear_beta=situ_linear_beta_f,
         HAS_DELTA=gate_up_delta is not None,
         NUM_SLICES=num_slices,
         ACTIVATION_TYPE=activation,
+        HAS_SITU_LINEAR_BETA=has_situ_linear_beta,
         GATE_FIRST=gate_first,
         INTERLEAVED=interleaved,
         QUANT_GROUP=group,

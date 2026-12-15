@@ -211,7 +211,11 @@ def _targets_routed_experts(cfg: Any) -> bool:
             names |= get_normalized_target_modules(
                 load_adapter_config(path).get("target_modules") or []
             )
-    return "all" in names or {"gate_up_proj", "down_proj"} <= names
+    return (
+        "all" in names
+        or {"gate_up_proj", "down_proj"} <= names
+        or ("w2" in names and bool({"w1", "w3"} & names))
+    )
 
 
 # Text model types treated as dense regardless of expert-count fields.

@@ -66,6 +66,7 @@ def resolve_vendor(family: str, vendor: str, base_layer: FusedMoE) -> str:
 _CONFIG_FAMILIES = {
     None: "bf16",
     "fp8": "fp8",
+    "mxfp4": "mxfp4",
     "mxfp8": "mxfp8",
     "modelopt_fp4": "nvfp4",
     "w8a8_fp8": "fp8_channel",
@@ -81,7 +82,7 @@ CONFIG_QUANTIZATIONS = (*_CONFIG_FAMILIES, _COMPRESSED_TENSORS, "modelopt_mixed"
 
 
 def _compressed_tensors_family(model_config: ModelConfig) -> str | None:
-    """Return a family only if all config groups agree on a supported FP8 format."""
+    """Return a family only if all config groups agree on a supported format."""
     from sglang.srt.model_loader.checkpoint_quantization import (
         resolve_checkpoint_quant_spec,
     )
@@ -90,8 +91,18 @@ def _compressed_tensors_family(model_config: ModelConfig) -> str | None:
     if spec is None:
         return None
     families = set()
+    top_format = str(spec.config.get("format") or "")
     for group in (spec.config.get("config_groups") or {}).values():
         weights = group.get("weights") or {}
+        group_format = str(group.get("format") or top_format)
+        if (
+            "mxfp4" in group_format
+            and weights.get("type") == "float"
+            and weights.get("num_bits") == 4
+            and group.get("input_activations") is None
+        ):
+            families.add("mxfp4")
+            continue
         if weights.get("type") != "float" or weights.get("num_bits") != 8:
             return None
         strategy = weights.get("strategy")
@@ -163,6 +174,10 @@ def family_of_layer(base_layer: FusedMoE) -> str:
 
     if isinstance(quant_method, ModelOptNvFp4FusedMoEMethod):
         return "nvfp4"
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    if isinstance(quant_method, Mxfp4MoEMethod):
+        return "mxfp4"
     from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
         Mxfp4MarlinMoEMethod,
     )

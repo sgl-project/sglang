@@ -32,6 +32,22 @@ BLOCK_FP8 = (
 )
 CHANNEL_FP8 = (dict(strategy="channel"), dict(strategy="token", dynamic=True))
 TENSOR_FP8 = (dict(strategy="tensor"), dict(strategy="tensor", dynamic=False))
+MXFP4_COMPRESSED_TENSORS = {
+    "quant_method": "compressed-tensors",
+    "format": "mxfp4-pack-quantized",
+    "config_groups": {
+        "group_0": {
+            "targets": ["Linear"],
+            "weights": {
+                "type": "float",
+                "num_bits": 4,
+                "strategy": "group",
+                "group_size": 32,
+            },
+            "input_activations": None,
+        }
+    },
+}
 
 
 def _compressed_tensors(*groups) -> dict:
@@ -110,6 +126,7 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.moe_adapter = _adapter(directory, "moe", MOE_TARGETS)
+        self.k3_moe_adapter = _adapter(directory, "k3_moe", ["w1", "w2", "w3"])
         self.attention_adapter = _adapter(directory, "attention", ATTENTION_TARGETS)
 
     def assert_runner(self, backend, **kwargs):
@@ -121,6 +138,7 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
         cases = [
             (dict(quantization=None), "lora_cutedsl"),
             (dict(quantization="fp8"), "lora_marlin"),
+            (dict(quantization="mxfp4"), "lora_marlin"),
             (dict(quantization="mxfp8"), "lora_marlin"),
             # Packed NVFP4 experts leave MiniMax's override to pick the runner.
             (
@@ -149,6 +167,23 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
             (_compressed_tensors(BLOCK_FP8), "fp8"),
             (_compressed_tensors(CHANNEL_FP8), "fp8_channel"),
             (_compressed_tensors(TENSOR_FP8), "fp8_tensor"),
+            (MXFP4_COMPRESSED_TENSORS, "mxfp4"),
+            (
+                {
+                    "quant_method": "compressed-tensors",
+                    "format": "mixed-precision",
+                    "config_groups": {
+                        "group_0": {
+                            **MXFP4_COMPRESSED_TENSORS["config_groups"]["group_0"],
+                            "format": "mxfp4-pack-quantized",
+                        },
+                        "group_1": _compressed_tensors(BLOCK_FP8)["config_groups"][
+                            "group_0"
+                        ],
+                    },
+                },
+                None,
+            ),
             (_compressed_tensors(BLOCK_FP8, CHANNEL_FP8), None),
             (_compressed_tensors((int4, {})), None),
             ({}, None),
@@ -159,22 +194,24 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                 self.assertEqual(family_of_config(args._model_config), family)
 
     def test_compressed_tensors_defaults_to_marlin(self):
-        for field, quant_args in (
-            ("hf_quant_config", BLOCK_FP8),
-            ("compression_config", TENSOR_FP8),
+        for field, quant_config in (
+            ("hf_quant_config", _compressed_tensors(BLOCK_FP8)),
+            ("compression_config", _compressed_tensors(TENSOR_FP8)),
+            ("hf_quant_config", MXFP4_COMPRESSED_TENSORS),
         ):
-            with self.subTest(field=field):
+            with self.subTest(field=field, quant_config=quant_config):
                 self.assert_runner(
                     "lora_marlin",
                     lora_paths=[self.moe_adapter],
                     quantization="compressed-tensors",
-                    **{field: _compressed_tensors(quant_args)},
+                    **{field: quant_config},
                 )
 
     def test_explicit_runners_admit_the_served_quantizations(self):
         for kwargs in (
             dict(quantization="fp8"),
             dict(quantization="fp8", is_fp4_experts=True),
+            dict(quantization="mxfp4"),
             dict(quantization="mxfp8"),
             dict(quantization="w8a8_fp8"),
             dict(quantization="compressed-tensors"),
@@ -211,6 +248,17 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
             (dict(lora_paths=attention, quantization="fp8"), None),
             # The adapters' union decides, as the manager's target set does.
             (dict(lora_paths=attention + moe), "lora_cutedsl"),
+            # Kimi-K3 expert targets (w1/w2/w3) select the MoE LoRA runner before model load.
+            (dict(lora_paths=[self.k3_moe_adapter]), "lora_cutedsl"),
+            (
+                dict(
+                    lora_paths=[self.k3_moe_adapter],
+                    quantization="compressed-tensors",
+                    hf_quant_config=MXFP4_COMPRESSED_TENSORS,
+                ),
+                "lora_marlin",
+            ),
+            (dict(enable_lora=True, lora_target_modules=["w3", "w2"]), "lora_cutedsl"),
             # --lora-target-modules wins over the adapters.
             (dict(lora_paths=moe, lora_target_modules=["q_proj", "o_proj"]), None),
             (dict(lora_paths=attention, lora_target_modules=["all"]), "lora_cutedsl"),

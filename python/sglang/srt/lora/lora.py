@@ -68,6 +68,9 @@ class LoRAAdapter(nn.Module):
         super().__init__()
         self.uid: str = uid
         self.config: LoRAConfig = config
+        self.normalized_target_modules = get_normalized_target_modules(
+            config.target_modules, base_model=base_model
+        )
         assert self.config.hf_config["peft_type"].lower() == "lora"
         self.base_hf_config: AutoConfig = base_hf_config
         self.load_config: LoadConfig = load_config
@@ -149,25 +152,18 @@ class LoRAAdapter(nn.Module):
         loader = DefaultModelLoader(self.load_config)
         revision = getattr(self.config.hf_config, "revision", None)
 
-        # Get normalized target modules for filtering
-        normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
-        )
         for name, loaded_weight in loader._get_weights_iterator(
             DefaultModelLoader.Source(
                 model_path, revision=revision, fall_back_to_pt=True
             )
         ):
-            self._process_weight(name, loaded_weight, normalized_target_modules)
+            self._process_weight(name, loaded_weight)
 
         self._normalize_weights()
 
     def initialize_weights_from_tensors(self, tensors: Dict[str, torch.Tensor]):
-        normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
-        )
         for name, tensor in tensors.items():
-            self._process_weight(name, tensor, normalized_target_modules)
+            self._process_weight(name, tensor)
 
         self._normalize_weights()
 
@@ -175,7 +171,6 @@ class LoRAAdapter(nn.Module):
         self,
         name: str,
         loaded_weight: torch.Tensor,
-        normalized_target_modules: set[str],
     ):
         # Remap PEFT "unembed_tokens" key to "lm_head" so the weight is
         # recognized and loaded into the correct buffer.
@@ -192,8 +187,8 @@ class LoRAAdapter(nn.Module):
             # --lora-target-modules will govern which modules are active.
             module_name = "embed_tokens" if "embed_tokens" in name else "lm_head"
             if (
-                "all" in normalized_target_modules
-                or module_name in normalized_target_modules
+                "all" in self.normalized_target_modules
+                or module_name in self.normalized_target_modules
             ):
                 self.embedding_layers[name] = loaded_weight.cpu()
             else:

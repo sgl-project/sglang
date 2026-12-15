@@ -37,6 +37,7 @@ from sglang.srt.lora.utils import (
     get_lm_head_lora_b_shard_size,
     get_stacked_multiply,
     get_target_module_name,
+    shared_experts_count,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_pin_memory_available
@@ -151,6 +152,7 @@ class LoRAMemoryPool:
         max_rank_spaced_layout: bool = False,
     ):
         self.base_hf_config: AutoConfig = base_hf_config
+        self.base_model: torch.nn.Module = base_model
         self.num_layer: int = base_hf_config.num_hidden_layers
         self.lora_layer_ids: frozenset[int] = frozenset(lora_layer_ids)
         self.has_embed_tokens_lora: bool = has_embed_tokens_lora
@@ -258,7 +260,9 @@ class LoRAMemoryPool:
                 return False
             if config.lora_added_tokens_size > self.lora_added_tokens_size:
                 return False
-            target_module_names = get_normalized_target_modules(config.target_modules)
+            target_module_names = get_normalized_target_modules(
+                config.target_modules, base_model=self.base_model
+            )
             if "all" in target_module_names:
                 return True
             return target_module_names.issubset(self.target_modules)
@@ -340,7 +344,7 @@ class LoRAMemoryPool:
         cfg = base_model.config
         if hasattr(cfg, "get_text_config"):
             cfg = cfg.get_text_config()
-        return getattr(cfg, "n_shared_experts", 0) or 1
+        return shared_experts_count(cfg) or 1
 
     @staticmethod
     def _has_shared_fused_moe(base_model: torch.nn.Module) -> bool:
@@ -648,7 +652,7 @@ class LoRAMemoryPool:
             has_shared_experts = (
                 hasattr(cfg, "shared_expert_intermediate_size")
                 and cfg.shared_expert_intermediate_size > 0
-            ) or (getattr(cfg, "n_shared_experts", 0) or 0) > 0
+            ) or (shared_experts_count(cfg) or 0) > 0
             has_moe = self._has_moe_module(base_model)
 
             # Shape functions automatically handle both 3D (standard) and 4D (MoE)

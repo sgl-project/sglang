@@ -439,10 +439,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         self.prefix = prefix
         self.with_bias = False
-        self.use_flashinfer = get_moe_runner_backend().is_flashinfer_mxfp4()
-        self.use_marlin = get_moe_runner_backend().is_marlin()
-        # MXFP4 Marlin sums routes without applying an output scale.
-        self.fuse_routed_scaling_factor_in_topk = self.use_marlin
+        backend = get_moe_runner_backend()
+        self._moe_runner_backend = None
+        self.use_flashinfer = backend.is_flashinfer_mxfp4()
+        self.use_marlin = backend.is_marlin() or backend.is_lora_marlin()
+        # MXFP4 Marlin sums routes without applying an output scale; lora_marlin
+        # applies routed scaling once in MoeLoraRunner's own finalize.
+        self.fuse_routed_scaling_factor_in_topk = backend.is_marlin()
         # Weight layout, post-load processing and apply() must agree with the
         # runner create_moe_runner() builds: an explicit --moe-runner-backend
         # wins over SGLANG_USE_AITER, which only applies in auto mode.
@@ -1717,6 +1720,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     ):
         self.moe_runner_config = moe_runner_config
         moe_runner_backend = get_moe_runner_backend()
+        if moe_runner_backend.is_lora_marlin():
+            # lora_marlin: the LoRA MoE runner owns the forward of these tiles.
+            self._moe_runner_backend = moe_runner_backend
+            self.runner = None
+            return
         if self.use_mega_moe and moe_runner_backend.is_flashinfer_mxfp4():
             # MegaMoE uses this method for weight preparation only and calls
             # DeepGEMM directly instead of dispatching through a MoeRunner.
@@ -1772,6 +1780,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 f"Mxfp4MoEMethod has no MoeRunner for backend={moe_runner_backend} "
                 f"/ _fi_kernel={self._fi_kernel}."
             )
+
+    def get_moe_runner_backend(self, layer):
+        if (
+            self.runner is None
+            and getattr(self, "_moe_runner_backend", None) is not None
+        ):
+            return self._moe_runner_backend
+        return super().get_moe_runner_backend(layer)
 
     def _apply_sm90_cutlass(self, layer, dispatch_output):
         """SM90 MXFP4 x BF16/FP8 MoE via FlashInfer's mixed-input kernels.

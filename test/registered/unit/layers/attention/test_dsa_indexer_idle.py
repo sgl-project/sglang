@@ -72,6 +72,87 @@ class TestDSAIndexerIdle(unittest.TestCase):
         self.assertEqual(result.shape, (8, 4))
         self.assertTrue(torch.all(result == -1))
 
+    def test_wk_lora_bypasses_merged_k_gate_fast_path(self):
+        class _FakeWk:
+            set_lora = True
+
+            def __call__(self, x):
+                return x + 1, None
+
+        indexer = object.__new__(Indexer)
+        indexer.use_dsa_indexer_fusion = False
+        indexer.use_aiter_fused_fp8_writer = False
+        indexer.use_gfx950_fused_indexer = False
+        indexer.fp4_index_k = False
+        indexer.alt_stream = None
+        indexer.dsa_enable_prefill_cp = False
+        indexer._wk_gate_weight = torch.zeros(4, 2)
+        indexer.wk = _FakeWk()
+        indexer.weights_proj = SimpleNamespace(set_lora=False)
+        indexer.rocm_nope_prologue = None
+        indexer.index_topk = 4
+        indexer.head_dim = 2
+        indexer.n_heads = 2
+        indexer.softmax_scale = 1.0
+        indexer._should_skip_logits_computation = lambda _fb: False
+        indexer._fused_q_prepare_and_store = lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("merged _wk_gate_weight path must not run when wk has LoRA")
+        )
+
+        stored_keys = []
+
+        def _fake_get_q_k_bf16(
+            q_lora, x, positions, enable_dual_stream, forward_batch=None
+        ):
+            key = indexer.wk(x)[0]
+            return torch.zeros(x.shape[0], 2, 2), key, None
+
+        indexer._get_q_k_bf16 = _fake_get_q_k_bf16
+        indexer._quantize_query = lambda q, _aq: (q, torch.ones(q.shape[0], 2))
+        indexer._store_index_k_cache = lambda *, key, **_kw: stored_keys.append(key)
+        indexer._get_logits_head_gate = lambda x, qs: torch.ones(x.shape[0], 2)
+
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            attn_cp_metadata=None,
+            extend_num_tokens=None,
+            seq_lens=torch.empty(0, dtype=torch.int32),
+            seq_lens_cpu=torch.empty(0, dtype=torch.int32),
+            spec_info=None,
+            padded_static_len=-1,
+        )
+        attn_backend = SimpleNamespace(get_indexer_metadata=lambda _lid, _fb: object())
+        with (
+            patch(f"{_INDEXER}.get_attn_backend", return_value=attn_backend),
+            patch(f"{_INDEXER}.is_cp_active", return_value=False),
+            patch(f"{_INDEXER}.is_graph_dsa_split_op_surface", return_value=False),
+            patch(f"{_INDEXER}._is_cuda", True),
+            patch(f"{_INDEXER}._is_hip", False),
+            patch(f"{_INDEXER}._is_xpu", False),
+            patch(f"{_INDEXER}._is_npu", False),
+            patch(f"{_INDEXER}._use_aiter", False),
+            patch(f"{_INDEXER}._is_gfx95_supported", False),
+            patch(
+                f"{_INDEXER}._broadcast_indexer_topk_from_rank0",
+                side_effect=lambda x: x,
+            ),
+            patch(
+                f"{_INDEXER}.maybe_capture_indexer_topk",
+                side_effect=lambda _layer_id, result: result,
+            ),
+        ):
+            indexer.forward_cuda(
+                x=torch.zeros(1, 2),
+                q_lora=torch.zeros(1, 2),
+                positions=torch.zeros(1, dtype=torch.int64),
+                forward_batch=batch,
+                layer_id=0,
+                return_indices=False,
+                use_cuda_graph=False,
+            )
+        self.assertEqual(len(stored_keys), 1)
+        torch.testing.assert_close(stored_keys[0], torch.ones(1, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

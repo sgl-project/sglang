@@ -102,6 +102,7 @@ from sglang.srt.layers.moe.utils import (
     filter_moe_weight_param_global_expert,
     get_moe_a2a_backend,
     get_moe_runner_backend,
+    is_moe_input_scattered_across_dp_ranks,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.batch_invariant_quant import (
@@ -118,6 +119,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
+from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
@@ -156,6 +158,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_forward,
+    get_lora,
     get_model,
     get_parallel,
     get_platform,
@@ -518,7 +521,10 @@ _EP_FRONT_LOGGED = False
 
 def _o_proj_takes_output(o_proj: RowParallelLinear) -> bool:
     """Whether o_proj can write into caller-owned storage. ``apply_into`` is an
-    optional quant-method capability; only the unquantized method has it."""
+    optional quant-method capability; only the unquantized method has it.
+    Under LoRA, RowParallelLinearWithLoRA wraps o_proj and allocates its own output."""
+    if get_lora().enable_lora:
+        return False
     return getattr(o_proj.quant_method, "apply_into", None) is not None
 
 
@@ -1724,8 +1730,9 @@ class KimiK3MoE(nn.Module):
             _aiter_situ_uses_a8w4,
         )
 
-        method = self.experts.quant_method
-        runner = self.experts.runner
+        experts = unwrap_lora_layer(self.experts)
+        method = experts.quant_method
+        runner = experts.runner
         return not (
             isinstance(method, Mxfp4MoEMethod)
             and (
@@ -1739,7 +1746,7 @@ class KimiK3MoE(nn.Module):
                 or (
                     runner is not None
                     and runner.runner_backend.is_aiter()
-                    and self.experts.moe_runner_config.activation == "situ"
+                    and experts.moe_runner_config.activation == "situ"
                     and _aiter_situ_uses_a8w4()
                     and not self._front_fp32
                 )
@@ -1806,16 +1813,52 @@ class KimiK3MoE(nn.Module):
                 shared.down_proj.weight, torch.Tensor
             )
         assert shared is not None
-        _k3_bf16_gemm(
-            shared.act_fn(gate_up),
-            shared.down_proj.weight,
-            out=shared_output,
-        )
+        shared_act = shared.act_fn(gate_up)
+        down_proj = shared.down_proj
+
+        def _base_down():
+            _k3_bf16_gemm(shared_act, down_proj.weight, out=shared_output)
+            return shared_output
+
+        if getattr(down_proj, "lora_active", False):
+            # The base GEMM bypassed the wrapper; LoRA B must land in the same
+            # buffer the tail add reads.
+            lora_output = down_proj.lora_backend.forward_with_base(
+                down_proj,
+                shared_act,
+                _base_down,
+                down_proj.lora_a,
+                down_proj.lora_b,
+                down_proj.output_offset,
+                down_proj.lora_offsets,
+            )
+            assert lora_output.data_ptr() == shared_output.data_ptr()
+        else:
+            _base_down()
 
     def _get_fused_norm_params(self) -> tuple[torch.Tensor, float]:
         norm = self.routed_expert_norm
         assert self.fuse_ar_norm and norm is not None
         return norm.weight, norm.variance_epsilon
+
+    def _add_shared_gate_up_lora(
+        self, gate_up: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        gate_up_proj = self.shared_experts.gate_up_proj
+        if getattr(gate_up_proj, "lora_active", False):
+            # The merged front GEMM read the base shared weight through the
+            # wrapper; add its LoRA delta in the activation dtype.
+            base = gate_up.to(hidden_states.dtype).contiguous()
+            gate_up = gate_up_proj.lora_backend.forward_with_base(
+                gate_up_proj,
+                hidden_states,
+                lambda: base,
+                gate_up_proj.lora_a,
+                gate_up_proj.lora_b,
+                gate_up_proj.output_offset,
+                gate_up_proj.lora_offsets,
+            )
+        return gate_up
 
     def _fused_front(
         self, hidden_states: torch.Tensor, cast_routed: bool = True
@@ -1831,6 +1874,7 @@ class KimiK3MoE(nn.Module):
         gate_up, router_logits, routed_input = torch.split(
             fused, self._front_sizes, dim=-1
         )
+        gate_up = self._add_shared_gate_up_lora(gate_up, hidden_states)
         if hidden_states.shape[0] > 1 and _is_hip and not _aiter_k3_opt:
             router_logits = router_logits.contiguous()
         if cast_routed and self._moe_front_needs_dense_bf16:
@@ -1902,6 +1946,7 @@ class KimiK3MoE(nn.Module):
         sharded = self._sharded_front_covers(num_tokens)
         if sharded:
             gate_up, front_block = self._sharded_front_gemm(hidden_states)
+            gate_up = self._add_shared_gate_up_lora(gate_up, hidden_states)
         else:
             gate_up, router_logits, routed_input = self._fused_front(hidden_states)
         partials = self._front_partials
@@ -1912,7 +1957,16 @@ class KimiK3MoE(nn.Module):
             buf = partials.flat(hidden_states)
             latent, shared_output = partials.split(buf, num_tokens)
         fused_norm = False
-        if self.alt_stream is not None and k3_ar_fusion.enabled():
+        # Avoid running DenseLoraRunner on alt_stream concurrently with MoeLoraRunner
+        # on the main stream because both share LoraWorkspace's side stream.
+        shared_lora_active = getattr(
+            self.shared_experts.down_proj, "lora_active", False
+        )
+        if (
+            self.alt_stream is not None
+            and k3_ar_fusion.enabled()
+            and not shared_lora_active
+        ):
             defer_finalize = (
                 not scatters
                 and self._defer_moe_finalize
@@ -1993,6 +2047,10 @@ class KimiK3MoE(nn.Module):
                     prefix_sum,
                 )
         else:  # single collective over the flat [latent | shared] pair
+            if sharded:
+                router_logits, routed_input = self._sharded_front_gather(
+                    front_block, hidden_states
+                )
             self._forward_shared(gate_up, shared_output)
             self._forward_routed(hidden_states, router_logits, routed_input, latent)
             if scatters:
@@ -2500,7 +2558,7 @@ class KimiK3DeltaAttention(nn.Module):
         if _is_hip and self._merge_kda_inproj_weights_hip():
             # Split-path f_b GEMM still uses this when the fused in-proj
             # is above the token threshold.
-            self._bfa_f_b_w = self.f_b_proj.weight
+            self._bfa_f_b_w = self.f_b_proj.weight.data
             return
         mods = [self.f_a_proj, self.b_proj]
         if self._bfa_uses_block_fp8 or self._bfa_uses_mxfp8:
@@ -2526,7 +2584,8 @@ class KimiK3DeltaAttention(nn.Module):
             self._bfa_w, sizes = _merge_weights_as_views(
                 mods, pad_rows_to=8, target=self._bfa_w
             )
-            self._bfa_f_b_w = self.f_b_proj.weight
+            # .data: a second Parameter registration hides f_b_proj.weight from named_parameters().
+            self._bfa_f_b_w = self.f_b_proj.weight.data
         self._bfa_fa_size, self._bfa_b_size = sizes
         from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
 
@@ -3079,9 +3138,10 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             )
             self._pre_o_proj_out: Optional[torch.Tensor] = None
             self._return_pre_o_proj = False
-            _orig_o_proj_forward = self.o_proj.forward
+            o_proj = self.o_proj
+            _orig_o_proj_forward = o_proj.forward
 
-            def _gated_o_proj_forward(x, *args, **kwargs):
+            def _apply_output_gate(x):
                 gate_input = self._gate_hidden_states
                 self._gate_hidden_states = None
                 if gate_input is not None and not isinstance(x, tuple):
@@ -3098,6 +3158,10 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                     # Even a skipped gate must close its capture branch.
                     torch.cuda.current_stream().wait_stream(self._gate_pending_stream)
                     self._gate_pending_stream = None
+                return x
+
+            def _gated_o_proj_forward(x, *args, **kwargs):
+                x = _apply_output_gate(x)
                 if self._return_pre_o_proj:
                     # forward_pre_o_proj() sets _return_pre_o_proj. Skipping
                     # o_proj hands its GEMM and its attention-TP reduction to
@@ -3120,7 +3184,9 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                     return x, None
                 return _orig_o_proj_forward(x, *args, **kwargs)
 
-            self.o_proj.forward = _gated_o_proj_forward
+            # RowParallelLinearWithLoRA bypasses forward and applies this transform itself.
+            o_proj.lora_input_transform = _apply_output_gate
+            o_proj.forward = _gated_o_proj_forward
         if sp_moe:
             _route_sp_o_proj_output(self.o_proj)
         if dense_dwdp is not None and dense_dwdp.mla is not None:
@@ -4019,6 +4085,20 @@ class KimiK3LinearForCausalLM(nn.Module):
     moe_skips_dp_pad_rows = False
 
     @staticmethod
+    def lora_inputs_whole_under_attn_tp() -> bool:
+        # LoRA can route DP-local and TP-global rows, but not a token shard within an attention-TP group.
+        return not is_moe_input_scattered_across_dp_ranks()
+
+    @staticmethod
+    def get_lora_target_module_name(name: str) -> str:
+        parent, _, leaf = name.rpartition(".")
+        if not parent or "experts" in parent.split("."):
+            return {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}.get(
+                leaf, name
+            )
+        return name
+
+    @staticmethod
     def get_model_config_for_expert_location(config):
         from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 
@@ -4587,13 +4667,14 @@ class KimiK3LinearForCausalLM(nn.Module):
                 precompile_k3_recompute_w_u_kernel,
             )
 
-            o_proj_weight = getattr(layer.self_attn.o_proj, "weight", None)
+            # Under LoRA o_proj is a BaseLayerWithLoRA; params_dtype lives on the base layer.
+            o_proj = unwrap_lora_layer(layer.self_attn.o_proj)
+            o_proj_weight = getattr(o_proj, "weight", None)
             if o_proj_weight is None:
-                o_proj_weight = layer.self_attn.o_proj.qweight
+                o_proj_weight = o_proj.qweight
             if precompile_k3_recompute_w_u_kernel(
                 num_heads=layer.self_attn.local_num_heads,
-                dtype=getattr(layer.self_attn.o_proj, "params_dtype", None)
-                or o_proj_weight.dtype,
+                dtype=getattr(o_proj, "params_dtype", None) or o_proj_weight.dtype,
                 device=layer.self_attn.dt_bias.device,
             ):
                 rank0_log("Precompiled the Kimi-K3 KDA prefill kernel.")
@@ -4604,6 +4685,12 @@ class KimiK3ForConditionalGeneration(nn.Module):
     """K3 multimodal wrapper: MoonViT3d tower + KimiK3LinearForCausalLM."""
 
     moe_skips_dp_pad_rows = KimiK3LinearForCausalLM.moe_skips_dp_pad_rows
+    lora_inputs_whole_under_attn_tp = staticmethod(
+        KimiK3LinearForCausalLM.lora_inputs_whole_under_attn_tp
+    )
+    get_lora_target_module_name = staticmethod(
+        KimiK3LinearForCausalLM.get_lora_target_module_name
+    )
 
     @staticmethod
     def get_model_config_for_expert_location(config):

@@ -18,7 +18,7 @@ from sglang.kernels.ops.lora.common.lora_a import (
     per_row_lora_a,
     shrink_column_tiles,
 )
-from sglang.kernels.ops.lora.moe.activation import ActivationFn
+from sglang.kernels.ops.lora.moe.activation import ActivationFn, resolve_situ_params
 from sglang.kernels.ops.lora.moe.lora_b import (
     invoke_down_b_into_base,
     run_lora_b,
@@ -154,6 +154,8 @@ class MoeLoraRunner:
         routed_scaling_factor: float | None,
         activation: ActivationFn = ActivationFn.SILU,
         is_gated: bool = True,
+        situ_beta: float | None = None,
+        situ_linear_beta: float | None = None,
         workspace: LoraWorkspace | None = None,
     ) -> None:
         if not providers:
@@ -187,6 +189,15 @@ class MoeLoraRunner:
         self.routed_scaling_factor = routed_scaling_factor
         self.activation = activation
         self.is_gated = is_gated
+        if activation is ActivationFn.SITU:
+            resolve_situ_params(
+                activation,
+                num_slices=expected_slices,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+            )
+        self.situ_beta = situ_beta
+        self.situ_linear_beta = situ_linear_beta
         self.workspace = workspace if workspace is not None else LoraWorkspace()
         self.plans: dict[Phase, SelectedPlan] = {}
         # The adapter pools' rank; None serves base-only forwards.
@@ -287,6 +298,10 @@ class MoeLoraRunner:
             routed_scaling_factor=config.routed_scaling_factor,
             activation=activation,
             is_gated=bool(config.is_gated),
+            situ_beta=(config.gemm1_alpha if activation is ActivationFn.SITU else None),
+            situ_linear_beta=(
+                config.gemm1_clamp_limit if activation is ActivationFn.SITU else None
+            ),
             workspace=workspace,
         )
         for sel in plans.values():
@@ -329,17 +344,24 @@ class MoeLoraRunner:
         config = base_layer.moe_runner_config
         # Membership by value: `str in Enum` raises TypeError before Python 3.12.
         supported_activation = config.activation in {fn.value for fn in ActivationFn}
+        is_situ = config.activation == ActivationFn.SITU.value
+        unsupported_activation_params = (
+            (not config.is_gated or getattr(config, "gate_up_interleaved", False))
+            if is_situ
+            else (
+                config.gemm1_alpha is not None or config.gemm1_clamp_limit is not None
+            )
+        )
         if (
             not supported_activation
-            or config.gemm1_alpha is not None
-            or config.gemm1_clamp_limit is not None
+            or unsupported_activation_params
             or config.swiglu_limit is not None
             or config.apply_router_weight_on_input
             or config.no_combine
             or config.num_fused_shared_experts
         ):
             raise NotImplementedError(
-                "MoE LoRA supports SiLU or ReLU2 (gated or not) without "
+                "MoE LoRA supports SiLU, ReLU2, or non-interleaved gated SiTU without "
                 "fused shared experts, with route weighting owned by finalize"
             )
         return family
@@ -532,6 +554,8 @@ class MoeLoraRunner:
                 act_out,
                 None,
                 activation=self.activation.value,
+                situ_beta=self.situ_beta,
+                situ_linear_beta=self.situ_linear_beta,
             )
             down_out = provider.down_output(row_state, self.workspace)
             provider.down(row_state, act_out, down_out)
@@ -1001,6 +1025,8 @@ class MoeLoraRunner:
                 act_out,
                 act_pairs,
                 activation=self.activation.value,
+                situ_beta=self.situ_beta,
+                situ_linear_beta=self.situ_linear_beta,
             )
         else:
             provider.fused_act(
@@ -1018,6 +1044,8 @@ class MoeLoraRunner:
                     if plan.gate_up_a.output_layout is BridgeLayout.TOKEN_MAJOR
                     else 1
                 ),
+                situ_beta=self.situ_beta,
+                situ_linear_beta=self.situ_linear_beta,
             )
         return act_out, act_pairs
 
