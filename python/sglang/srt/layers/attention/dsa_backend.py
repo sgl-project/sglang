@@ -5759,7 +5759,12 @@ class DeepseekSparseAttnBackend(
             and forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         ):
             topk_transform_method = TopkTransformMethod.RAGGED
-        elif self.dsa_shards_index_k and forward_mode == ForwardMode.EXTEND:
+        elif self.dsa_shards_index_k and forward_mode in (
+            ForwardMode.EXTEND,
+            ForwardMode.MIXED,
+        ):
+            # Both steps gather sharded KV into a compact buffer. Decode tails
+            # in a mixed step also need offsets into that buffer.
             topk_transform_method = TopkTransformMethod.RAGGED
         else:
             topk_transform_method = TopkTransformMethod.PAGED

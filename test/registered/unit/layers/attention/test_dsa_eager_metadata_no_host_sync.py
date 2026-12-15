@@ -66,6 +66,24 @@ class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
             method = getattr(module.DeepseekSparseAttnBackend, name)
             setattr(backend, name, MethodType(method, backend))
 
+        if mode == ForwardMode.MIXED:
+            # Physical pool slots exceed the 12 rows of the gathered KV.
+            # The second request contributes just its one pending decode.
+            table.add_(128)
+            batch.extend_seq_lens_cpu = [3, 1]
+            batch.extend_seq_lens = torch.tensor([3, 1])
+            batch.extend_prefix_lens_cpu = [2, 6]
+            batch.extend_prefix_lens = torch.tensor([2, 6])
+            batch.extend_num_tokens = 4
+            backend.attn_dcp_size = 8
+            backend.dsa_shards_index_k = True
+            backend.dsa_prefill_impl = "triton"
+            backend.dsa_kv_cache_store_fp8 = True
+            backend.token_to_kv_pool = SimpleNamespace(size=256, page_size=8)
+            backend.get_topk_transform_method = MethodType(
+                module.DeepseekSparseAttnBackend.get_topk_transform_method, backend
+            )
+
         def cumulative(lengths):
             return torch.cat(
                 (torch.zeros(1, dtype=torch.int32), lengths.cumsum(0).to(torch.int32))
@@ -97,6 +115,10 @@ class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
             patch.object(
                 module, "pad_dsa_cache_seqlens", side_effect=lambda batch, lens: lens
             ),
+            patch.object(module, "can_dsa_prefill_cp_interleave", return_value=False),
+            patch.object(
+                module, "filter_dcp_local_chunk_kv_indices", return_value=table[0, :1]
+            ),
             patch.object(module, "is_cuda", return_value=False),
         ):
             module.DeepseekSparseAttnBackend.init_forward_metadata(backend, batch)
@@ -111,6 +133,47 @@ class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
             self.assertIsNone(batch.seq_lens_cpu)
             self.assertIsNone(batch.extend_prefix_lens_cpu)
             self.assertEqual(batch.seq_lens_sum, 0)
+
+        return backend.forward_metadata
+
+    def test_sharded_mixed_topk_indexes_gathered_rows(self):
+        meta = self.check_metadata(ForwardMode.MIXED, True)
+        self.assertIsNotNone(meta.topk_indices_offset)
+        self.assertEqual(meta.topk_indices_offset.tolist(), [0, 0, 0, 5])
+        # Each query selects its last visible KV. Resolve the local top-k
+        # positions through the compact buffer back to physical slots.
+        last = meta.topk_indices_offset + meta.dsa_seqlens_expanded - 1
+        self.assertEqual(last.tolist(), [2, 3, 4, 11])
+        self.assertEqual(
+            meta.page_table_1_flattened[last].tolist(), [130, 131, 132, 166]
+        )
+
+    def test_triton_sharded_topk_modes(self):
+        for sharded in (False, True):
+            backend = SimpleNamespace(
+                dsa_shards_index_k=sharded,
+                dsa_prefill_impl="triton",
+                dsa_kv_cache_store_fp8=True,
+            )
+            for mode in (
+                ForwardMode.EXTEND,
+                ForwardMode.MIXED,
+                ForwardMode.DECODE,
+                ForwardMode.TARGET_VERIFY,
+                ForwardMode.DRAFT_EXTEND_V2,
+            ):
+                with self.subTest(mode=mode, sharded=sharded):
+                    expected = (
+                        TopkTransformMethod.RAGGED
+                        if sharded and mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+                        else TopkTransformMethod.PAGED
+                    )
+                    self.assertEqual(
+                        module.DeepseekSparseAttnBackend.get_topk_transform_method(
+                            backend, mode
+                        ),
+                        expected,
+                    )
 
     def test_decode_without_host_mirror(self):
         self.check_metadata(ForwardMode.DECODE, False)
