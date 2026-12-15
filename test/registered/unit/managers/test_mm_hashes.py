@@ -4,8 +4,10 @@ import asyncio
 import pickle
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import blake3
 import numpy as np
 import torch
 
@@ -16,6 +18,7 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalProcessorOutput,
 )
+from sglang.srt.multimodal.cache import digest
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import hash_executor
 from sglang.srt.multimodal.processors.hash_executor import (
@@ -140,17 +143,34 @@ class TestMultimodalHashExecutor(unittest.IsolatedAsyncioTestCase, CustomTestCas
 
     async def test_background_pass_identifies_host_items_only(self):
         """It hashes what dispatch held at the start; receivers keep their own cases."""
-        expected = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
-        expected.set_pad_value()
-        host = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
-        device = MultimodalDataItem(
-            modality=Modality.IMAGE, feature=torch.empty(4, device="meta")
-        )
-        mm_inputs = self._start(host, device)
-        # Dispatch swaps the feature for its SHM pointer while the worker runs.
-        host.feature = None
-        mm_inputs.__dict__[hash_executor._PENDING_IDENTITIES].future.result()
-        finish_host_identities(mm_inputs)
+        threads = []
+
+        def recording_blake3(data, max_threads=1):
+            threads.append(max_threads)
+            return blake3.blake3(data, max_threads=max_threads)
+
+        recording_blake3.AUTO = blake3.blake3.AUTO
+        with (
+            patch.object(digest, "blake3", SimpleNamespace(blake3=recording_blake3)),
+            patch.object(digest, "_PARALLEL_HASH_MIN_BYTES", 0),
+        ):
+            expected = MultimodalDataItem(
+                modality=Modality.IMAGE, feature=torch.ones(4)
+            )
+            expected.set_pad_value()
+            foreground_threads, threads[:] = set(threads), []
+            host = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
+            device = MultimodalDataItem(
+                modality=Modality.IMAGE, feature=torch.empty(4, device="meta")
+            )
+            mm_inputs = self._start(host, device)
+            # Dispatch swaps the feature for its SHM pointer while the worker runs.
+            host.feature = None
+            mm_inputs.__dict__[hash_executor._PENDING_IDENTITIES].future.result()
+            finish_host_identities(mm_inputs)
+        # The background pass must not take every core from the dispatch thread.
+        auto = blake3.blake3.AUTO
+        self.assertEqual((auto in foreground_threads, auto in threads), (True, False))
         self.assertEqual(
             (host.identity, host.pad_values, host.hash),
             (expected.identity, expected.pad_values, expected.hash),

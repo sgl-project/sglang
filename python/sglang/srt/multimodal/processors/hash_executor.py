@@ -12,6 +12,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.multimodal.cache import digest
 
 
 def _is_cpu_feature(value: object) -> bool:
@@ -67,11 +68,13 @@ def _identify(
 ) -> Optional[list[tuple[bytes, int]]]:
     try:
         identities = []
-        for item in snapshots:
-            if abandoned.is_set():
-                return None
-            item.set_pad_value()
-            identities.append((item.identity, item.hash))
+        # Multithreaded BLAKE3 slows the SHM copy it overlaps; one thread still finishes first.
+        with digest.single_threaded():
+            for item in snapshots:
+                if abandoned.is_set():
+                    return None
+                item.set_pad_value()
+                identities.append((item.identity, item.hash))
         return identities
     finally:
         slots.release()

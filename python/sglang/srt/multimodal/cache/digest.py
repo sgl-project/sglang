@@ -6,6 +6,8 @@ strides are not semantic: transporting or making a tensor contiguous must not
 change its identity. Callers own the inputs until hashing finishes.
 """
 
+import contextlib
+import contextvars
 import dataclasses
 import struct
 from collections import defaultdict
@@ -23,12 +25,26 @@ from sglang.kernels.selector import get_kernel
 _DOMAIN = b"sglang-mm-structured-identity-v1"
 # Arbitrary; large enough that thread dispatch is a small share of the hash.
 _PARALLEL_HASH_MIN_BYTES = 1 << 20
+_SINGLE_THREADED = contextvars.ContextVar("mm_digest_single_threaded", default=False)
+
+
+@contextlib.contextmanager
+def single_threaded():
+    """Hash on the calling thread only, leaving the other cores to work that runs alongside."""
+    token = _SINGLE_THREADED.set(True)
+    try:
+        yield
+    finally:
+        _SINGLE_THREADED.reset(token)
 
 
 def _blake3(data) -> bytes:
     # BLAKE3 digests do not depend on the thread count.
     large = memoryview(data).nbytes >= _PARALLEL_HASH_MIN_BYTES
-    return blake3.blake3(data, max_threads=blake3.blake3.AUTO if large else 1).digest()
+    parallel = large and not _SINGLE_THREADED.get()
+    return blake3.blake3(
+        data, max_threads=blake3.blake3.AUTO if parallel else 1
+    ).digest()
 
 
 def _frame(tag: bytes, *parts: bytes) -> bytes:
