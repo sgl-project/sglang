@@ -734,6 +734,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
     rows_are_dcp_collapsed = False
     pd_host_pool: Optional["HostKVPool"] = None
     pd_index_k_with_kv = False
+    shard_index_k = False
 
     # Quantization tile of the packed one-byte DSA record, under the name the
     # CUDA DSATokenToKVPool exposes (pool wrappers forward it). The packer,
@@ -777,7 +778,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         use_fp4_indexer: bool = False,
         modelslim_cache_layout=None,
         kv_capability: Optional[PackedQuantKvCapability] = None,
-        shard_index_k: bool = False,
     ):
         if use_fp4_indexer:
             raise ValueError("FP4 indexer KV cache is not supported on NPU.")
@@ -928,13 +928,12 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         parallel = get_parallel()
         self.dcp_size = parallel.attn_dcp_size
         self.dcp_rank = parallel.attn_dcp_rank
-        self.shard_index_k = shard_index_k
         self.use_combined_kv_buffer = use_combined_kv_buffer
         global_page_padding = self.dcp_size if self.dcp_size > 1 else 1
         kv_page_padding = global_page_padding if is_draft_worker else 1
         index_page_padding = (
             global_page_padding
-            if index_head_dim is not None and not shard_index_k
+            if index_head_dim is not None and not self.shard_index_k
             else 1
         )
         if kv_page_padding < 1 or index_page_padding < 1:
@@ -1718,11 +1717,12 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             ]
         return buffers
 
+    def _index_cache_copy_rows(self, indices):
+        rows = torch.unique_consecutive(indices // self.index_kpool)
+        return self._copy_indices_for_buffer(rows, not self.shard_index_k)
+
     def _get_index_cache_cpu_copy(self, indices):
-        index_indices = torch.unique_consecutive(indices // self.index_kpool)
-        index_indices = self._copy_indices_for_buffer(
-            index_indices, not self.shard_index_k
-        )
+        index_indices = self._index_cache_copy_rows(indices)
         chunk_size = self.cpu_offloading_chunk_size
         index_cpu = []
         for local_layer_id in range(self.layer_num):  # each layer
@@ -1738,10 +1738,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         return index_cpu
 
     def _load_index_cache_cpu_copy(self, index_cpu, indices):
-        index_indices = torch.unique_consecutive(indices // self.index_kpool)
-        index_indices = self._copy_indices_for_buffer(
-            index_indices, not self.shard_index_k
-        )
+        index_indices = self._index_cache_copy_rows(indices)
         chunk_size = self.cpu_offloading_chunk_size
         for local_layer_id in range(self.layer_num):  # each layer
             buffers = self._get_index_cache_layer_buffers(local_layer_id)
@@ -1825,8 +1822,7 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         kv_scale_ue8m0: bool = False,
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
-        shard_index_k: bool = False,
-        pd_index_k_with_kv: bool = False,
+        index_k_follows_kv: bool = False,
     ):
         # Accepted for signature compatibility with the in-tree DSATokenToKVPool
         # contract; the NPU indexer kernels manage fp8 latent + fp32 per-tile
@@ -1839,17 +1835,16 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         assert index_kpool == 1, (
             "The Ascend hybrid DSA pool does not support index_kpool > 1 yet"
         )
-        if shard_index_k and dtype not in (torch.bfloat16, torch.float16):
+        unquantized_kv = dtype in (torch.bfloat16, torch.float16)
+        self.shard_index_k = index_k_follows_kv and get_parallel().attn_dcp_size > 1
+        self.pd_index_k_with_kv = index_k_follows_kv and unquantized_kv
+        if self.shard_index_k and not unquantized_kv:
             raise ValueError(
                 "Ascend DSA with sharded Index-K requires BF16 or FP16 KV."
             )
         # Hybrid PD registration also queries the optional compressed-tail state.
         # Ascend currently only supports the uncompressed index layout above.
         self.kpool_use_compress = False
-        self.pd_index_k_with_kv = pd_index_k_with_kv and dtype in (
-            torch.bfloat16,
-            torch.float16,
-        )
         if skip_topk_layers is None:
             # Default (and draft-worker) pools index every full-attention layer.
             indexer_layer_ids = None
@@ -1872,5 +1867,4 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
             index_page_size=page_size // index_kpool,
             indexer_layer_ids=indexer_layer_ids,
             kv_cache_dim=kv_cache_dim,
-            shard_index_k=shard_index_k,
         )

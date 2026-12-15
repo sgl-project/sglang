@@ -3390,11 +3390,7 @@ class KVCacheConfigurator:
                 if self._npu_kimi_k31_target:
                     # Both PD peers register target Index-K with the MLA KV,
                     # including a Prefill peer that runs without DCP.
-                    return partial(
-                        NPUDSATokenToKVPool,
-                        shard_index_k=get_parallel().attn_dcp_size > 1,
-                        pd_index_k_with_kv=True,
-                    )
+                    return partial(NPUDSATokenToKVPool, index_k_follows_kv=True)
                 return NPUDSATokenToKVPool
             return dsa_pool_class
         if _is_npu:

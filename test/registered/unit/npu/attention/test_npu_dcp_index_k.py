@@ -22,7 +22,7 @@ class TestNpuDcpIndexK(unittest.TestCase):
         "_resolve_kv_shard",
         lambda self: None,
     )
-    def test_kimi_k31_index_k_pool_shards_only_dcp_target(self):
+    def test_kimi_k31_target_pool_follows_mla_kv_layout(self):
         hf_config = SimpleNamespace(
             architectures=["KimiK31ForConditionalGeneration"], index_topk=2048
         )
@@ -41,11 +41,7 @@ class TestNpuDcpIndexK(unittest.TestCase):
         )
         for dcp_size, is_draft in ((1, False), (2, False), (2, True)):
             kvc.is_draft_worker = is_draft
-            kwargs = (
-                {"shard_index_k": dcp_size > 1, "pd_index_k_with_kv": True}
-                if not is_draft
-                else {}
-            )
+            kwargs = {} if is_draft else {"index_k_follows_kv": True}
             with (
                 self.subTest(dcp_size=dcp_size, draft=is_draft),
                 get_parallel().override(
@@ -73,9 +69,9 @@ class TestNpuDcpIndexK(unittest.TestCase):
                 index_head_dim=128,
                 enable_memory_saver=False,
                 skip_topk_layers=[False, True],
-                shard_index_k=True,
-                pd_index_k_with_kv=True,
+                index_k_follows_kv=True,
             )
+        self.assertTrue(pool.shard_index_k)
         self.assertEqual(pool.index_k_buffer.shape, (1, 3, 128, 1, 128))
         ptrs, _, item_lens = pool.get_contiguous_buf_infos()
         self.assertEqual(ptrs[-1], pool.index_k_buffer[0].data_ptr())
