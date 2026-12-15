@@ -493,6 +493,11 @@ class TestLinearParallelGroups(CustomTestCase):
                                     torch.testing.assert_close(
                                         layer(self.x)[0], expected
                                     )
+                                    # reduce_group() names the group forward reduces on.
+                                    self.assertIs(
+                                        layer.reduce_group(),
+                                        selected if reduces else None,
+                                    )
                                     if reduces:
                                         selected.all_reduce.assert_called_once()
                                         torch.testing.assert_close(

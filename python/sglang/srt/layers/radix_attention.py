@@ -153,6 +153,20 @@ class RadixAttention(nn.Module):
         # Shared KV cache does not make two decoder layers the same graph layer.
         return self.layer_id if self._graph_layer_id is None else self._graph_layer_id
 
+    def diverts_to_eager(self, forward_batch: ForwardBatch) -> bool:
+        """Whether ``forward`` runs this attention eagerly, outside the prefill graph.
+
+        Mirrors the ``use_eager_attention`` condition in ``forward``; keep both in sync.
+        """
+        breakable_cg = is_in_breakable_cuda_graph()
+        full_cg = is_in_full_prefill_graph()
+        return (
+            self.use_prefill_attention_wrapper
+            and is_in_prefill_graph_scope()
+            and forward_batch.forward_mode.is_extend()
+            and (breakable_cg or full_cg)
+        )
+
     def forward(
         self,
         q,

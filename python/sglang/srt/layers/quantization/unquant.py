@@ -674,6 +674,39 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+def in_low_m_graph_scope(x: torch.Tensor) -> bool:
+    """Whether a GEMM on ``x`` runs under torch.compile or a CUDA / prefill graph capture.
+
+    These are the calls the low-M autotuned kernels take, at M <= 16 without bias.
+    """
+    return (
+        torch.compiler.is_compiling()
+        or get_is_capture_mode()
+        or is_in_prefill_graph_scope()
+        or (x.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+
+
+def _low_m_autotune_taken(
+    x: torch.Tensor, bias: Optional[torch.Tensor], m: int
+) -> bool:
+    return (
+        bias is None and 0 < m <= _BF16_LOW_M_AUTOTUNE_MAX_M and in_low_m_graph_scope(x)
+    )
+
+
+def _low_m_autotune_operands_ok(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and weight.shape[1] % _CUTE_DSL_BF16_CTA_K == 0
+        and not weight.requires_grad
+    )
+
+
 def _bf16_low_m_autotune(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -687,27 +720,10 @@ def _bf16_low_m_autotune(
     if _mm_bf16 is None:
         return None
     m = x.numel() // x.shape[-1]
-    taken = (
-        bias is None
-        and 0 < m <= _BF16_LOW_M_AUTOTUNE_MAX_M
-        and (
-            torch.compiler.is_compiling()
-            or get_is_capture_mode()
-            or is_in_prefill_graph_scope()
-            or (x.is_cuda and torch.cuda.is_current_stream_capturing())
-        )
-    )
+    taken = _low_m_autotune_taken(x, bias, m)
     if not (taken or (m > 0 and _flashinfer_autotuner.is_tuning_mode)):
         return None
-    if not (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and weight.is_contiguous()
-        and weight.shape[1] % _CUTE_DSL_BF16_CTA_K == 0
-        and not weight.requires_grad
-    ):
+    if not _low_m_autotune_operands_ok(x, weight):
         return None
     output = _mm_bf16(
         x.view(-1, x.shape[-1])[:_BF16_LOW_M_AUTOTUNE_MAX_M],
@@ -720,41 +736,124 @@ def _bf16_low_m_autotune(
     return output.view(*x.shape[:-1], weight.shape[0]) if taken else None
 
 
+def bf16_low_m_autotune(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    out: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` on the autotuned low-M kernel the dispatch takes for this call
+    (``Bf16GemmRoute.LOW_M_AUTOTUNE``), written to ``out`` when given; None when that
+    route does not serve it. Under FlashInfer autotune it may only profile, returning None.
+    """
+    return _bf16_low_m_autotune(x, weight, bias, out)
+
+
+class Bf16GemmRoute(Enum):
+    """The kernel the unquantized BF16 GEMM dispatch runs for a call."""
+
+    LOW_M_AUTOTUNE = "low_m_autotune"
+    SPLITK = "splitk"
+    TINY_GEMV = "tiny_gemv"
+    GEMV = "gemv"
+    CUTEDSL = "cutedsl"
+    CUBLAS = "cublas"
+
+
+def _use_bf16_gemv(x: torch.Tensor, weight: torch.Tensor, m: int) -> bool:
+    return (
+        _use_hopper_bf16_gemv is not None
+        and _use_hopper_bf16_gemv(m, weight.shape[0], weight.shape[1])
+        # The GEMV reads x and weight with 16-byte vector loads;
+        # other layouts take the cuBLAS routes.
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+    )
+
+
+def _bf16_gemm_route_after_low_m(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], m: int
+) -> Bf16GemmRoute:
+    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
+        m, weight.shape[0], weight.shape[1]
+    ):
+        return Bf16GemmRoute.SPLITK
+    if _use_bf16_tiny_gemv(x, weight, bias):
+        return Bf16GemmRoute.TINY_GEMV
+    if bias is None and _use_bf16_gemv(x, weight, m):
+        return Bf16GemmRoute.GEMV
+    if _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
+        m, weight.shape[0], weight.shape[1]
+    ):
+        return Bf16GemmRoute.CUTEDSL
+    return Bf16GemmRoute.CUBLAS
+
+
+def bf16_gemm_route(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] = None
+) -> Bf16GemmRoute:
+    """The route ``bf16_gemm_dispatch(x, weight, bias)`` takes now, without running it.
+
+    Registered providers (``register_bf16_gemm_provider``) are not consulted. Under
+    torch.compile tracing the dispatch is an opaque op that picks its route when it
+    runs, so ask where the dispatch itself runs.
+    """
+    m = x.numel() // x.shape[-1]
+    if (
+        _mm_bf16 is not None
+        and _low_m_autotune_taken(x, bias, m)
+        and _low_m_autotune_operands_ok(x, weight)
+    ):
+        return Bf16GemmRoute.LOW_M_AUTOTUNE
+    return _bf16_gemm_route_after_low_m(x, weight, bias, m)
+
+
+# (x, weight, bias, addend) -> the full result with the addend added, or None to decline.
+Bf16GemmProvider = Callable[
+    [torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]],
+    Optional[torch.Tensor],
+]
+_BF16_GEMM_PROVIDERS: tuple = ()
+
+
+def register_bf16_gemm_provider(provider: Bf16GemmProvider) -> None:
+    """Ask ``provider`` first, in registration order, on every BF16 GEMM dispatch.
+
+    A provider returns the complete output (with ``addend`` added when given) or
+    None to leave the call to the built-in routes. Registering one twice is a no-op.
+    """
+    global _BF16_GEMM_PROVIDERS
+    if provider not in _BF16_GEMM_PROVIDERS:
+        _BF16_GEMM_PROVIDERS = _BF16_GEMM_PROVIDERS + (provider,)
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    for provider in _BF16_GEMM_PROVIDERS:
+        output = provider(x, weight, bias, addend)
+        if output is not None:
+            return output
     output = _bf16_low_m_autotune(x, weight, bias)
     if output is not None:
         return output if addend is None else output.add_(addend)
-    m = x.numel() // x.shape[-1]
-    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
-        m, weight.shape[0], weight.shape[1]
-    ):
+    route = _bf16_gemm_route_after_low_m(x, weight, bias, x.numel() // x.shape[-1])
+    if route is Bf16GemmRoute.SPLITK:
         output = _bf16_splitk_gemm(x, weight, bias)
-    elif _use_bf16_tiny_gemv(x, weight, bias):
+    elif route is Bf16GemmRoute.TINY_GEMV:
         output = _hopper_bf16_tiny_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
-    elif (
-        _use_hopper_bf16_gemv is not None
-        and bias is None
-        and _use_hopper_bf16_gemv(m, weight.shape[0], weight.shape[1])
-        # The GEMV reads x and weight with 16-byte vector loads;
-        # other layouts take the cuBLAS routes below.
-        and x.is_contiguous()
-        and weight.is_contiguous()
-        and x.data_ptr() % 16 == 0
-        and weight.data_ptr() % 16 == 0
-    ):
+    elif route is Bf16GemmRoute.GEMV:
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
-    elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
-        m, weight.shape[0], weight.shape[1]
-    ):
+    elif route is Bf16GemmRoute.CUTEDSL:
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )

@@ -281,6 +281,25 @@ class FusedQKNorm(BaseFusedOp):
             out.append(rot.reshape(t.shape).to(t.dtype))
         return out[0], out[1]
 
+    def selected_backend(
+        self,
+        qkv: torch.Tensor,
+        positions: Optional[torch.Tensor] = None,
+        cos_sin_cache: Optional[torch.Tensor] = None,
+        kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    ) -> Optional[KernelBackend]:
+        """The kernel backend auto-selection runs for these arguments.
+
+        None means torch.compile mode, the platform forward or ``forward_native``.
+        A forced debug backend or an out-of-tree platform override is not reflected.
+        """
+        if self.is_torch_compile:
+            return None
+        for backend in self._auto_backend_candidates():
+            if self.backend_eligible(backend, qkv, positions, cos_sin_cache, kv_store):
+                return backend
+        return None
+
     def backend_eligible(
         self,
         backend: KernelBackend,
