@@ -221,7 +221,10 @@ class StreamingSession:
             f"{slot.kv.cache_protected_len=}"
         )
 
-        # Rewinds below the SWA eviction cursor must free whole pages.
+        # _npu_reusable_prefix handles the Ascend page alignment from #32597.
+        # Rounding a validated prefix from 129 to 128 here would replay
+        # token 129 against a Mamba state that already includes it.
+        # Rewinds below the SWA eviction cursor must still free whole pages.
         if self.cache.page_size > 1 and req.kv.max_evicted_seqlen > prefix_len:
             prefix_len = (prefix_len // self.cache.page_size) * self.cache.page_size
 
