@@ -17,50 +17,56 @@ from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-def _make_tm() -> TokenizerManager:
-    tm = TokenizerManager.__new__(TokenizerManager)
-    tm.model_config = MagicMock()
-    tm.model_config.hf_config = SimpleNamespace(
-        architectures=["Glm5NextForConditionalGeneration"]
+class _TokenizerManagerStub:
+    _will_process_mm_in_tokenizer = staticmethod(
+        TokenizerManager._will_process_mm_in_tokenizer
     )
-    tm.served_model_name = "test-glm5-next"
-    tm.tokenizer = object()
-    tm.mm_needs_remote_encoder = False
-    tm.mm_processor = SimpleNamespace(
-        generates_input_ids_from_raw_prompt=True,
-        prefer_tokenized_input=False,
-        mm_tokens=SimpleNamespace(audio_token=None),
-        process_mm_data_async=AsyncMock(
-            return_value=MultimodalProcessorOutput(mm_items=[], input_ids=[10, 20, 30])
-        ),
-        finalize_cache_identities=Mock(),
-    )
-    tm.mm_receiver = SimpleNamespace(
-        recv_mm_data=AsyncMock(
-            return_value=MultimodalProcessorOutput(mm_items=[], input_ids=[40, 50])
+    _tokenize_one_request = TokenizerManager._tokenize_one_request
+
+    def __init__(self):
+        self.model_config = MagicMock()
+        self.model_config.hf_config = SimpleNamespace(
+            architectures=["Glm5NextForConditionalGeneration"]
         )
-    )
-    tm._tokenize_texts = AsyncMock(return_value=([1, 2], None, None))
-    tm._validate_mm_limits = Mock()
-    tm._normalize_mm_content_hashes = Mock()
-    tm._truncate_embedding_input = Mock(
-        side_effect=lambda obj, input_ids, token_type_ids, mm_inputs, special_tokens_mask: (
-            input_ids,
-            token_type_ids,
-            mm_inputs,
+        self.served_model_name = "test-glm5-next"
+        self.tokenizer = object()
+        self.mm_needs_remote_encoder = False
+        self.mm_processor = SimpleNamespace(
+            generates_input_ids_from_raw_prompt=True,
+            prefer_tokenized_input=False,
+            mm_tokens=SimpleNamespace(audio_token=None),
+            process_mm_data_async=AsyncMock(
+                return_value=MultimodalProcessorOutput(
+                    mm_items=[], input_ids=[10, 20, 30]
+                )
+            ),
+            finalize_cache_identities=Mock(),
         )
-    )
-    tm._validate_one_request = Mock()
-    tm._create_tokenized_object = Mock(
-        side_effect=lambda obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids: (
-            SimpleNamespace(input_ids=input_ids, mm_inputs=mm_inputs)
+        self.mm_receiver = SimpleNamespace(
+            recv_mm_data=AsyncMock(
+                return_value=MultimodalProcessorOutput(mm_items=[], input_ids=[40, 50])
+            )
         )
-    )
-    return tm
+        self._tokenize_texts = AsyncMock(return_value=([1, 2], None, None))
+        self._validate_mm_limits = Mock()
+        self._normalize_mm_content_hashes = Mock()
+        self._truncate_embedding_input = Mock(
+            side_effect=lambda obj, input_ids, token_type_ids, mm_inputs, special_tokens_mask: (
+                input_ids,
+                token_type_ids,
+                mm_inputs,
+            )
+        )
+        self._validate_one_request = Mock()
+        self._create_tokenized_object = Mock(
+            side_effect=lambda obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids: (
+                SimpleNamespace(input_ids=input_ids, mm_inputs=mm_inputs)
+            )
+        )
 
 
 def _run_tokenize(
-    tm: TokenizerManager,
+    tm: _TokenizerManagerStub,
     *,
     language_only: bool,
     encoder_transfer_backend: str,
@@ -88,7 +94,7 @@ def _run_tokenize(
 
 class TestTokenizerManagerEpdTokenization(CustomTestCase):
     def test_non_epd_skips_redundant_raw_prompt_tokenization(self):
-        tm = _make_tm()
+        tm = _TokenizerManagerStub()
         out = _run_tokenize(
             tm,
             language_only=False,
@@ -102,7 +108,7 @@ class TestTokenizerManagerEpdTokenization(CustomTestCase):
     def test_language_only_deferred_epd_keeps_initial_tokenization(self):
         for backend in ("zmq_to_scheduler", "mooncake"):
             with self.subTest(backend=backend):
-                tm = _make_tm()
+                tm = _TokenizerManagerStub()
                 out = _run_tokenize(
                     tm,
                     language_only=True,
@@ -117,7 +123,7 @@ class TestTokenizerManagerEpdTokenization(CustomTestCase):
     def test_language_only_local_fallback_skips_redundant_tokenization(self):
         for backend in ("zmq_to_scheduler", "mooncake"):
             with self.subTest(backend=backend):
-                tm = _make_tm()
+                tm = _TokenizerManagerStub()
                 out = _run_tokenize(
                     tm,
                     language_only=True,
@@ -129,7 +135,7 @@ class TestTokenizerManagerEpdTokenization(CustomTestCase):
                 self.assertEqual(out.input_ids, [10, 20, 30])
 
     def test_language_only_zmq_to_tokenizer_skips_redundant_tokenization(self):
-        tm = _make_tm()
+        tm = _TokenizerManagerStub()
         out = _run_tokenize(
             tm,
             language_only=True,

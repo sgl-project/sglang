@@ -259,22 +259,26 @@ def test_glm4v_uses_mrope_detects_v4_and_v5_configs(hf_config, expected):
     assert _glm4v_uses_mrope(hf_config) is expected
 
 
-def _make_async_processor(hf_config):
-    processor = Glm4vImageProcessor.__new__(Glm4vImageProcessor)
-    processor.hf_config = hf_config
-    processor._processor = SimpleNamespace(video_processor=None)
-    processor.video_config = {}
-    processor.mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=99)
+class _AsyncGlm4vProcessorStub:
+    IMAGE_TOKEN = "<|image|>"
+    compute_mrope_positions = Glm4vImageProcessor.compute_mrope_positions
+    process_mm_data_async = Glm4vImageProcessor.process_mm_data_async
 
-    async def _fake_load_mm_data(**kwargs):
+    def __init__(self, hf_config):
+        self.hf_config = hf_config
+        self._processor = SimpleNamespace(video_processor=None)
+        self.video_config = {}
+        self.mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=99)
+
+    async def load_mm_data(self, **kwargs):
         return SimpleNamespace(images=[], videos=[])
 
-    async def _fake_process_and_combine(base_output, mm_tokens, **kwargs):
+    async def process_and_combine_mm_data_async(self, base_output, mm_tokens, **kwargs):
         return [], torch.tensor([[1, 99, 2]], dtype=torch.long), SimpleNamespace()
 
-    processor.load_mm_data = _fake_load_mm_data
-    processor.process_and_combine_mm_data_async = _fake_process_and_combine
-    return processor
+
+def _make_async_processor(hf_config):
+    return _AsyncGlm4vProcessorStub(hf_config)
 
 
 def test_glm4v_skips_mrope_computation_when_disabled(monkeypatch):
