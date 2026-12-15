@@ -4323,6 +4323,42 @@ class TestGraphReplayFastMeta(CustomTestCase):
         backend._fill_block_table_tail_zero("block_tables", view_bs4, bs=4, used_cols=1)
         self.assertTrue(backing[:4, 1:].eq(0).all().item())
 
+    def test_reinit_graph_buffers_resets_hwm_when_storage_address_reused(self):
+        backing = torch.full((4, 5), 99, dtype=torch.int32)
+        backend = _replay_backend(graph_metadata={"block_tables": backing})
+
+        # Populate a short watermark (used_cols=2) on backing, plus page-table
+        # HWM and pos_cmp clean tracking.
+        backing[:2, :2] = 7
+        backend._fill_block_table_tail_zero(
+            "block_tables", backing[:2, :], bs=2, used_cols=2
+        )
+        self.assertEqual(backing[:2, 2:].tolist(), [[0, 0, 0], [0, 0, 0]])
+        backend._graph_table_high_water["c4_page_table"] = 4
+        pos_buf = torch.zeros(4, dtype=torch.int64)
+        backend._register_graph_pos_cmp_buffer(pos_buf)
+
+        # Simulate init_cuda_graph_state() reallocating block_tables via
+        # torch.empty at the exact same storage address (filled with garbage).
+        backing.fill_(99)
+        backend.graph_metadata = {"block_tables": backing}
+        with patch.object(
+            dsv4.npu_attention_ops, "get_sparse_flash_mla_metadata_size", return_value=3
+        ):
+            backend._init_dsv4_graph_buffers(max_bs=4, max_num_tokens=8)
+
+        self.assertEqual(backend._block_table_row_hwm, {})
+        self.assertEqual(backend._graph_table_high_water, {})
+        self.assertEqual(backend._graph_pos_cmp_clean, {})
+
+        # First replay after reallocation must clear the uninitialized tail
+        # even though (key, data_ptr, width) matches the previous short HWM.
+        backing[:2, :2] = 8
+        backend._fill_block_table_tail_zero(
+            "block_tables", backing[:2, :], bs=2, used_cols=2
+        )
+        self.assertEqual(backing[:2, 2:].tolist(), [[0, 0, 0], [0, 0, 0]])
+
     def test_refresh_graph_decode_rows_skips_draft_worker(self):
         backend = _methods_backend()
         backend._dsv4_has_low_ratio = False
