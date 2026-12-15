@@ -276,7 +276,7 @@ class MainTest(CustomTestCase):
         comm = backend(capture=capture) if opened else None
         printed = io.StringIO()
         argv = ["--reduce-backend", BACKEND, "--sizes", "1024", "--timeout", "0", "--raw-results-dir", tmp,
-                "--round", "2", "--mode", mode]  # fmt: skip
+                "--round", "2", "--mode", mode, "--sglang-dir", "s"]  # fmt: skip
         env = {"RANK": "0", "WORLD_SIZE": "2", "LOCAL_RANK": "0"}
         with mock.patch.dict(os.environ, env), \
              mock.patch.object(worker.torch.cuda, "set_device"), \

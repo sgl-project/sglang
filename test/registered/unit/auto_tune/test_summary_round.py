@@ -106,6 +106,15 @@ class RawResultsTest(CustomTestCase):
             with self.assertRaises(FileExistsError):
                 write(raw(1024, [[6.0]]), tmp, CLASS_A, "eager")
 
+    def test_a_class_competing_at_two_regimes_writes_under_its_own_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for regime in ("INT4", "FP"):
+                write(raw(1024, [[5.0]]), tmp, f"{CLASS_A}@{regime}", "graph")
+            self.assertEqual(
+                sorted(backend for backend, _, _ in csv_files([tmp])),
+                [f"{CLASS_A}@FP", f"{CLASS_A}@INT4"],
+            )
+
     def test_names_that_cannot_be_a_directory_and_unknown_modes_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             for backend, mode in (
