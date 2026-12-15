@@ -307,7 +307,8 @@ prefill completes. Every closed connection logs a warning and counts in
 `sgl_router_worker_closed_connections_total{worker_url,action}` with `action`
 `resent`, `redispatched` or `failed`. All of this is HTTP/1.1 only: on h2c one
 connection carries many requests, so a closed one is an ordinary failure. Idle
-connections leave the pool after 3 s, under SGLang's default 5 s keep-alive.
+connections leave the pool after 3 s, under the engine's keep-alive
+(`SGLANG_TIMEOUT_KEEP_ALIVE`, 75 s by default).
 
 
 ### Circuit breaker

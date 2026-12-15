@@ -532,7 +532,7 @@ MPS and does not read them.
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
 | `SGLANG_ADMIN_API_KEY` | The admin API key when `--admin-api-key` is not given (the flag wins). The bundled clients (`sglang.profiler`, `server_traffic`, `send_one`, `configure_logging`, ...) send it to the admin endpoints too. | Not set |
-| `SGLANG_TIMEOUT_KEEP_ALIVE` | HTTP keep-alive timeout (seconds). | `5` |
+| `SGLANG_TIMEOUT_KEEP_ALIVE` | Seconds an idle HTTP/1.1 keep-alive connection stays open. Keep it above the idle timeout of every client pool and load balancer in front of the server, so they close first; a client that reuses a connection the server has just closed gets a broken pipe. With `--enable-http2` (Granian) it applies only when set. | `75` |
 | `SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT` | Uvicorn multiprocess supervisor per-worker health-check interval (seconds). | `10` |
 | `SGLANG_HTTP_SERVER_APP_PATH` | ASGI import string (`module:attr`) that Uvicorn and Granian worker processes load when `--tokenizer-worker-num` is greater than 1. Point it at an app that extends the SGLang app with extra routes. | `sglang.srt.entrypoints.http_server:app` |
 | `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION` | Have the `/health` endpoint run a generation as part of the check. | `true` |
