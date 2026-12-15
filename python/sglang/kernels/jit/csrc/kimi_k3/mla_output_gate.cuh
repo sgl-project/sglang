@@ -26,7 +26,7 @@ struct MlaOutputGateParams {
   uint32_t gate_row_vecs;  // vectors between gate rows (== row_vecs when contiguous)
 };
 
-template <int kThreads, bool kUsePDL>
+template <int kThreads, bool kUsePDL, bool kStrided>
 __global__ void mla_output_gate_kernel(const MlaOutputGateParams __grid_constant__ params) {
   using namespace device;
 
@@ -40,8 +40,12 @@ __global__ void mla_output_gate_kernel(const MlaOutputGateParams __grid_constant
 
   vec_bf16_t xv, gv, ov;
   xv.load(params.x, v);
-  const uint32_t row = v / params.row_vecs;
-  gv.load(params.gate, row * params.gate_row_vecs + (v - row * params.row_vecs));
+  if constexpr (kStrided) {
+    const uint32_t row = v / params.row_vecs;
+    gv.load(params.gate, row * params.gate_row_vecs + (v - row * params.row_vecs));
+  } else {
+    gv.load(params.gate, v);
+  }
 #pragma unroll
   for (int i = 0; i < kVecN; ++i) {
     // Match torch.sigmoid(bf16): fp32 sigmoid, round to bf16, then the bf16
@@ -57,7 +61,8 @@ __global__ void mla_output_gate_kernel(const MlaOutputGateParams __grid_constant
 
 template <int kThreads, bool kUsePDL>
 struct MlaOutputGateKernel {
-  static constexpr auto kernel = mla_output_gate_kernel<kThreads, kUsePDL>;
+  static constexpr auto kernel = mla_output_gate_kernel<kThreads, kUsePDL, false>;
+  static constexpr auto strided_kernel = mla_output_gate_kernel<kThreads, kUsePDL, true>;
 
   // gate: a flat view from the first gate row; row_vecs / gate_row_vecs in 4-element
   // vectors (the gate's row stride may exceed its width, e.g. a GEMM output slice)
@@ -97,7 +102,8 @@ struct MlaOutputGateKernel {
         .gate_row_vecs = static_cast<uint32_t>(gate_row_vecs),
     };
     const uint32_t n_blocks = (params.n_vecs + kThreads - 1) / kThreads;
-    LaunchKernel(n_blocks, kThreads, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
+    const auto launch = gate_row_vecs == row_vecs ? kernel : strided_kernel;
+    LaunchKernel(n_blocks, kThreads, device.unwrap()).enable_pdl(kUsePDL)(launch, params);
   }
 };
 
