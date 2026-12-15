@@ -521,6 +521,12 @@ Several limitations currently affect offline quantized model loading in sglang, 
     backends are not supported by this path.
 
 
+#### Experimental online FP8 for AutoRound GPTQ
+
+On CUDA devices with native FP8 GEMM support, set `SGLANG_OPT_AUTOROUND_ONLINE_FP8_LAYERS` to comma-separated glob patterns for runtime module names. The patterns omit leading `model.` or `model.language_model.` and use fused projection names where applicable.
+
+For example, `SGLANG_OPT_AUTOROUND_ONLINE_FP8_LAYERS='layers.*.self_attn.qkv_proj,layers.*.self_attn.o_proj'` converts matching BF16 linears to FP8 after loading an AutoRound GPTQ checkpoint. Packed GPTQ weights continue using the checkpoint's quantization. The setting is disabled by default.
+
 #### Using [GPTQModel](https://github.com/ModelCloud/GPTQModel)
 
 ```bash Command

@@ -2,6 +2,7 @@
 
 import logging
 import re
+from fnmatch import fnmatchcase
 from fractions import Fraction
 from typing import Any, Optional, Union
 
@@ -13,6 +14,7 @@ from sglang.srt.layers.quantization.utils import get_scalar_types
 
 ScalarType, scalar_types = get_scalar_types()
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu
 
@@ -576,10 +578,38 @@ class AutoRoundConfig(QuantizationConfig):
 
         weight_bits, group_size, sym = self.get_layer_config(layer, prefix)
         if not self.check_quantized(weight_bits):
-            if is_linear:
-                return UnquantizedLinearMethod()
-            else:
+            if not is_linear:
                 return None
+            patterns = envs.SGLANG_OPT_AUTOROUND_ONLINE_FP8_LAYERS.get()
+            if (
+                patterns
+                and weight_bits == 16
+                and isinstance(layer, LinearBase)
+                and not isinstance(layer, ParallelLMHead)
+                and layer.params_dtype == torch.bfloat16
+            ):
+                canonical_name = _canonicalize_auto_round_layer_name(prefix)
+                if any(fnmatchcase(canonical_name, pattern) for pattern in patterns):
+                    from sglang.srt.layers.quantization.fp8 import (
+                        Fp8Config,
+                        Fp8LinearMethod,
+                    )
+                    from sglang.srt.layers.quantization.fp8_utils import (
+                        cutlass_fp8_supported,
+                    )
+
+                    if not cutlass_fp8_supported():
+                        raise ValueError(
+                            "SGLANG_OPT_AUTOROUND_ONLINE_FP8_LAYERS requires a "
+                            "CUDA device and runtime with native FP8 GEMM support."
+                        )
+                    return Fp8LinearMethod(
+                        Fp8Config(
+                            is_checkpoint_fp8_serialized=False,
+                            activation_scheme="dynamic",
+                        )
+                    )
+            return UnquantizedLinearMethod()
 
         logger.debug(
             "[%s] Type: %s, Bits: %s, Group Size: %s, Sym: %s",
