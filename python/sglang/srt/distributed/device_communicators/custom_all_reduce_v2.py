@@ -62,6 +62,7 @@ from sglang.srt.utils.cuda_vmm_utils import (
 
 from .configs.custom_all_reduce_v2 import (
     AllReduceConfig,
+    Range,
     get_all_reduce_config,
     get_supported_world_sizes,
 )
@@ -72,6 +73,13 @@ from .custom_all_reduce_utils import (
 )
 from .dpx_hier_all_reduce import DpxHierAllReduce
 from .gfx1250_fabric import probe_spx
+from .lamport_two_shot_all_reduce import (
+    LamportTwoShotAllReduce,
+    LamportTwoShotView,
+    agree_on_build,
+    build_lamport_two_shot,
+    clear_lamport_ranges,
+)
 from .ring_simple_all_reduce import (
     HIER_RING_SIMPLE_BUFFER_SIZE,
     RING_SIMPLE_BUFFER_SIZE,
@@ -272,15 +280,25 @@ class AllReduceChoice(NamedTuple):
     # shared communicator; ``algo`` is None. With ``use_hier`` too, it is
     # hier_ring_simple (partition pairs): HierRingSimpleAllReduce
     use_ring: bool = False
+    # lamport_two_shot: LamportTwoShotAllReduce, over a buffer of its own; ``algo``
+    # is None
+    use_lamport: bool = False
 
 
 def choose_algo(
-    config: AllReduceConfig, nbytes: int, *, can_use_graph: bool
+    config: AllReduceConfig,
+    nbytes: int,
+    *,
+    can_use_graph: bool,
+    lamport_eligible: bool = False,
 ) -> Optional[AllReduceChoice]:
     """The tuned algorithm for an all-reduce of ``nbytes``; None leaves it to NCCL."""
     # TODO: refactor this along with the config file
     heuristic = config.graph if can_use_graph else config.eager
     can_use_multicast = config.num_mc_blocks is not None
+    # Same sum as 1shot_push / 2shot_push, faster where the table gives it a range
+    if lamport_eligible and heuristic.lamport_two_shot.contains(nbytes):
+        return AllReduceChoice(None, use_lamport=True)
     if nbytes <= heuristic.one_shot_push_threshold:
         return AllReduceChoice(AllReduceAlgo.ONE_SHOT_PUSH)
     # the pair halves must stay whole 16 B vectors
@@ -518,6 +536,7 @@ class CustomAllReduceV2:
                 self.world_size,
                 *_INBOX_RANGES[self.world_size],
             )
+        self._lamport = self._init_lamport()
         # only graph-input registration opens IPC handles
         self._ipc_manager: Optional[IPCManager] = (
             IPCManager() if self._supports_graph_inputs else None
@@ -536,6 +555,36 @@ class CustomAllReduceV2:
             for dtype in (torch.bfloat16, torch.float16):
                 get_all_reduce_rmsnorm_module(dtype, self.world_size)
         self.disabled = False
+
+    def _init_lamport(self) -> Optional[LamportTwoShotAllReduce]:
+        self.config, served, reason = LamportTwoShotAllReduce.plan(
+            self.config, self.world_size, self.max_size
+        )
+        max_blocks = 0
+        if served.max_bytes > 0:
+            # A failed build on one rank turns it off on all, the rest of v2 stays.
+            results = [None] * self.world_size
+            dist.all_gather_object(
+                results,
+                build_lamport_two_shot(world_size=self.world_size, device=self.device),
+                group=self.group,
+            )
+            max_blocks, reason = agree_on_build(results)
+            if reason is not None:
+                self.config = clear_lamport_ranges(self.config)
+                served = Range(0, 0)
+        if reason is not None and self.rank == 0:
+            logger.info("Custom all-reduce v2 lamport_two_shot not used: %s", reason)
+        if served.max_bytes == 0:
+            return None
+        return LamportTwoShotAllReduce(
+            group=self.group,
+            device=self.device,
+            rank=self.rank,
+            world_size=self.world_size,
+            served=served,
+            max_blocks=max_blocks,
+        )
 
     @cached_property
     def obj(self) -> Communicator:
@@ -560,6 +609,18 @@ class CustomAllReduceV2:
     @cached_property
     def has_multicast(self) -> bool:
         return self._lease.has_multicast
+
+    @property
+    def workspace_lease(self) -> Optional["WorkspaceLease"]:
+        """The shared symmetric workspace this instance draws from; None when disabled."""
+        return None if self.disabled else self._lease
+
+    def lamport_two_shot_view(self) -> Optional[LamportTwoShotView]:
+        """The lamport_two_shot buffer and epoch counter, for kernels that join its
+        rounds; None where this instance does not run lamport_two_shot."""
+        if self.disabled or self._lamport is None:
+            return None
+        return self._lamport.view()
 
     # ------------------------------------------------------------------
     # Algo selection
@@ -614,17 +675,38 @@ class CustomAllReduceV2:
         if not self._zero_copy_inputs():
             return self._eager_plan(inp_size, inp.dtype) is not None
         return (
-            choose_algo(self.config, inp_size, can_use_graph=self._can_use_graph())
+            choose_algo(
+                self.config,
+                inp_size,
+                can_use_graph=self._can_use_graph(),
+                lamport_eligible=self._lamport_eligible(inp_size, inp.dtype),
+            )
             is not None
+        )
+
+    def _lamport_eligible(self, nbytes: int, dtype: torch.dtype) -> bool:
+        # size and dtype only, never the address, so that every rank agrees
+        return (
+            self._lamport is not None
+            and dtype == torch.bfloat16
+            and nbytes % (16 * self.world_size) == 0
         )
 
     def _eager_plan(self, nbytes: int, dtype: torch.dtype):
         """The launch an eager all-reduce of this size takes, resolved once."""
         key = (nbytes, dtype)
         if key not in self._eager_plan_cache:
-            choice = choose_algo(self.config, nbytes, can_use_graph=False)
+            choice = choose_algo(
+                self.config,
+                nbytes,
+                can_use_graph=False,
+                lamport_eligible=self._lamport_eligible(nbytes, dtype),
+            )
             if choice is None:
                 self._eager_plan_cache[key] = None
+            elif choice.use_lamport:
+                # runs over its own buffer
+                self._eager_plan_cache[key] = (None, "lamport_two_shot", False)
             elif choice.use_hier and choice.use_ring:
                 # runs over its own hier ring plane
                 self._eager_plan_cache[key] = (None, "hier_ring_simple", False)
@@ -662,6 +744,20 @@ class CustomAllReduceV2:
             return self.forced_algo == AllReduceAlgo.TWO_SHOT_PUSH
         choice = choose_algo(self.config, nbytes, can_use_graph=self._can_use_graph())
         return choice is not None and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def uses_lamport_two_shot(self, nbytes: int) -> bool:
+        """Whether an all-reduce of a bf16 tensor of ``nbytes`` runs lamport_two_shot."""
+        if self.disabled or nbytes <= 0 or self.forced_algo is not None:
+            return False
+        if not self._lamport_eligible(nbytes, torch.bfloat16):
+            return False
+        choice = choose_algo(
+            self.config,
+            nbytes,
+            can_use_graph=self._can_use_graph(),
+            lamport_eligible=True,
+        )
+        return choice is not None and choice.use_lamport
 
     # ------------------------------------------------------------------
     # All-gather (gfx1250 SPX): the hooks GroupCoordinator._all_gather_into_tensor
@@ -721,6 +817,7 @@ class CustomAllReduceV2:
                 staged = {
                     "ring_simple": self._ring,
                     "hier_ring_simple": self._hier_ring,
+                    "lamport_two_shot": self._lamport,
                 }.get(algo_name, self._hier)
                 return staged.all_reduce(input)
             out = module.all_reduce(self.obj, input, algo_name, None, use_multicast)
@@ -729,13 +826,18 @@ class CustomAllReduceV2:
             # TODO: enhance this override pattern
             algo = self.forced_algo
             use_graph = self._can_use_graph() and not algo.is_push()
-            use_multicast = use_hier = use_ring = False
+            use_multicast = use_hier = use_ring = use_lamport = False
         else:
             choice = choose_algo(
-                self.config, nbytes, can_use_graph=self._can_use_graph()
+                self.config,
+                nbytes,
+                can_use_graph=self._can_use_graph(),
+                lamport_eligible=self._lamport_eligible(nbytes, input.dtype),
             )
             assert choice is not None, f"No algorithm for {nbytes = }"
-            algo, use_graph, use_multicast, use_hier, use_ring = choice
+            algo, use_graph, use_multicast, use_hier, use_ring, use_lamport = choice
+        if use_lamport:
+            return self._lamport.all_reduce(input)
         if use_hier and use_ring:
             return self._hier_ring.all_reduce(input)
         if use_hier:
@@ -939,6 +1041,9 @@ class CustomAllReduceV2:
         if not self.disabled and self._inbox is not None:
             self._inbox.close()
             self._inbox = None
+        if not self.disabled and self._lamport is not None:
+            self._lamport.close()
+            self._lamport = None
         if hasattr(self, "_vmm_graph_input_manager"):
             self._vmm_graph_input_manager.close()
 

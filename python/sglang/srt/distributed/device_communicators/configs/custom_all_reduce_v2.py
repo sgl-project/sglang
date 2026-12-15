@@ -32,7 +32,10 @@ class Range(NamedTuple):
 class Heuristic(NamedTuple):
     """Self-contained algo ranges for one dispatch context (graph or eager).
 
-    Eight algos are tried in order of preference (fastest first):
+    Nine algos are tried in order of preference (fastest first):
+      0. ``lamport_two_shot``: nbytes in ``lamport_two_shot.min_bytes..max_bytes``
+                            (bf16 only, nbytes a multiple of 16 * world_size;
+                            runs over a symmetric buffer of its own)
       1. ``1shot_push``:    nbytes <= ``one_shot_push_threshold``
       2. ``hier_2shot_push``: nbytes in ``hier_2shot_push.min_bytes..max_bytes``
                             (only when the group is made of DPX pairs)
@@ -48,7 +51,8 @@ class Heuristic(NamedTuple):
 
     Setting two adjacent thresholds equal effectively disables the middle
     algo; leaving ``mc`` / ``two_shot_push_threshold`` / ``hier_2shot_push``
-    / ``hier_ring_simple`` / ``ring_simple`` at the default disables that algo.
+    / ``hier_ring_simple`` / ``ring_simple`` / ``lamport_two_shot`` at the
+    default disables that algo.
 
     The field order below is the positional layout of the table rows
     (``1shot_push, 1shot_pull, 2shot_pull, mc``); ``two_shot_push_threshold``
@@ -63,6 +67,7 @@ class Heuristic(NamedTuple):
     hier_2shot_push: Range = Range(0, 0)  # default: hier_2shot_push disabled
     ring_simple: Range = Range(0, 0)  # default: ring_simple disabled
     hier_ring_simple: Range = Range(0, 0)  # default: hier_ring_simple disabled
+    lamport_two_shot: Range = Range(0, 0)  # default: lamport_two_shot disabled
 
     def max_push_bytes(self, world_size: int) -> int:
         """Per-slot push plane bytes this heuristic needs."""
@@ -98,6 +103,8 @@ class Heuristic(NamedTuple):
             # stream through their own FIFOs, so no workspace bounds them
             ring_simple=self.ring_simple,
             hier_ring_simple=self.hier_ring_simple,
+            # sized by its own range, outside the push slots
+            lamport_two_shot=self.lamport_two_shot,
         )
 
 
@@ -162,27 +169,35 @@ def _pack_heuristic(*args) -> Heuristic:
 
 
 # SM100 (Blackwell, B200/B300/GB200). Tuned on B200 (148 SMs); world 16 on GB200;
-# the 2shot_push rows (world 4 / 8) on B300.
+# the 2shot_push rows (world 4 / 8) on B300. ``sm103`` (B300/GB300) swaps in the
+# world 16 row measured on GB300 NVL72 (TP16 over 4 trays); SM100 keeps the GB200 one.
 @cache
-def _sm100_configs(num_sm: int) -> dict[int, AllReduceConfig]:
+def _sm100_configs(num_sm: int, sm103: bool = False) -> dict[int, AllReduceConfig]:
     mc_blocks = {5: 64, 6: 48, 7: 48, 8: 32, 16: 32}
 
     def config(
-        world_size: int, *, graph: tuple, eager: tuple, two_shot_push: int = 0
+        world_size: int,
+        *,
+        graph: tuple,
+        eager: tuple,
+        two_shot_push: int = 0,
+        lamport_two_shot: Range = Range(0, 0),
     ) -> AllReduceConfig:
         return AllReduceConfig(
             graph=_pack_heuristic(*graph)._replace(
-                two_shot_push_threshold=two_shot_push
+                two_shot_push_threshold=two_shot_push,
+                lamport_two_shot=lamport_two_shot,
             ),
             eager=_pack_heuristic(*eager)._replace(
-                two_shot_push_threshold=two_shot_push
+                two_shot_push_threshold=two_shot_push,
+                lamport_two_shot=lamport_two_shot,
             ),
             num_push_blocks=num_sm,
             num_pull_blocks=num_sm if world_size == 2 else 96,
             num_mc_blocks=mc_blocks.get(world_size),
         )
 
-    return {
+    configs = {
         2: config(
             2,
             graph=(8.000 * MB, 32.00 * MB, 128.0 * MB),
@@ -226,6 +241,17 @@ def _sm100_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             eager=(0.250 * MB, 0.250 * MB, 128.0 * MB, Range(256 * KB, 128 * MB)),
         ),
     }
+    if sm103:
+        # 2shot_push up to 2 MB fits the 256 KB push slots of the SM100 row
+        configs[16] = config(
+            16,
+            graph=(192 * KB, 0.250 * MB, 128.0 * MB, Range(256 * KB, 128 * MB)),
+            eager=(192 * KB, 0.250 * MB, 128.0 * MB, Range(256 * KB, 128 * MB)),
+            two_shot_push=2 * MB,
+            # Measured 8-31% faster than 1shot_push / 2shot_push over the whole range
+            lamport_two_shot=Range(96 * KB, 2 * MB),
+        )
+    return configs
 
 
 # SM107 (Rubin, VR). World 2 / 4 / 8 / 16 tuned on VR;
@@ -528,7 +554,7 @@ def _get_all_reduce_configs(spx: bool = False) -> dict[int, AllReduceConfig]:
     if cuda_major == 10:
         if cuda_minor >= 7:
             return _sm107_configs(num_sm)
-        return _sm100_configs(num_sm)
+        return _sm100_configs(num_sm, sm103=cuda_minor == 3)
 
     default = AllReduceConfig(
         graph=Heuristic(1 * MB, 1 * MB, 16 * MB),
