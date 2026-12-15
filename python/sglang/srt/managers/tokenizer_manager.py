@@ -1561,6 +1561,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         return input_ids, token_type_ids, special_tokens_mask
 
+    @staticmethod
+    def _will_process_mm_in_tokenizer(
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+    ) -> bool:
+        """Return True when TokenizerManager builds mm_inputs (and input_ids) locally."""
+        disagg = get_disagg()
+        if not disagg.language_only:
+            return True
+        if disagg.encoder_transfer_backend == "zmq_to_tokenizer":
+            return True
+        return disagg.encoder_transfer_backend in [
+            "zmq_to_scheduler",
+            "mooncake",
+        ] and not getattr(obj, "need_wait_for_mm_inputs", False)
+
     async def _tokenize_one_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -1604,7 +1619,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
             # Avoid tokenizing a raw multimodal prompt when the processor will
-            # expand its placeholders and replace input_ids below.
+            # expand its placeholders and replace input_ids below. When
+            # --language-only EPD defers mm processing to the scheduler
+            # (zmq_to_scheduler / mooncake with need_wait_for_mm_inputs), keep
+            # the initial tokenization so DP routing and return_prompt_token_ids
+            # do not see input_ids=None.
             if (
                 self.mm_processor
                 and contains_mm_input
@@ -1613,6 +1632,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "generates_input_ids_from_raw_prompt",
                     False,
                 )
+                and self._will_process_mm_in_tokenizer(obj)
             ):
                 input_ids = None
             # For audio-only requests (e.g., Whisper), text may be empty.

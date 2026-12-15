@@ -512,14 +512,12 @@ def _passthrough_video_metadata(video, video_config):
 
 
 def _glm4v_uses_mrope(hf_config) -> bool:
-    for cfg in (getattr(hf_config, "text_config", None), hf_config):
-        if cfg is None:
-            continue
-        for attr in ("rope_parameters", "rope_scaling"):
-            rope_cfg = getattr(cfg, attr, None)
-            if isinstance(rope_cfg, dict) and rope_cfg.get("mrope_section") is not None:
-                return True
-    return False
+    """Match ``ModelConfig.model_is_mrope`` so processor and runner stay aligned."""
+    text_config = getattr(hf_config, "text_config", None) or hf_config
+    rope_cfg = getattr(text_config, "rope_parameters", None) or getattr(
+        text_config, "rope_scaling", None
+    )
+    return isinstance(rope_cfg, dict) and "mrope_section" in rope_cfg
 
 
 class Glm4vImageProcessor(SGLangBaseProcessor):

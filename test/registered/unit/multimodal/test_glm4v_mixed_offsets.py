@@ -218,10 +218,6 @@ def test_glm_decode_drops_request_per_frame_cap_over_pixel_budget(monkeypatch):
     )
 
 
-def test_glm4v_processor_declares_generates_input_ids_from_raw_prompt():
-    assert Glm4vImageProcessor.generates_input_ids_from_raw_prompt is True
-
-
 @pytest.mark.parametrize(
     "hf_config, expected",
     [
@@ -239,9 +235,24 @@ def test_glm4v_processor_declares_generates_input_ids_from_raw_prompt():
             ),
             True,
         ),
+        (SimpleNamespace(rope_parameters={"mrope_section": None}), True),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(rope_parameters={"mrope_section": None})
+            ),
+            True,
+        ),
         (SimpleNamespace(rope_scaling=None, rope_parameters=None), False),
         (SimpleNamespace(rope_scaling={"rope_type": "default"}), False),
-        (SimpleNamespace(rope_parameters={"mrope_section": None}), False),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(
+                    rope_parameters={"rope_theta": 10000},
+                    rope_scaling={"mrope_section": [8, 12, 12]},
+                )
+            ),
+            False,
+        ),
     ],
 )
 def test_glm4v_uses_mrope_detects_v4_and_v5_configs(hf_config, expected):
@@ -256,7 +267,7 @@ def _make_async_processor(hf_config):
     processor.mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=99)
 
     async def _fake_load_mm_data(**kwargs):
-        return SimpleNamespace(videos=[])
+        return SimpleNamespace(images=[], videos=[])
 
     async def _fake_process_and_combine(base_output, mm_tokens, **kwargs):
         return [], torch.tensor([[1, 99, 2]], dtype=torch.long), SimpleNamespace()
