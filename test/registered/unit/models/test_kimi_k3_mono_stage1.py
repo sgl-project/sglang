@@ -8,6 +8,7 @@ from unittest.mock import patch
 import torch
 
 import sglang.srt.models.kimi_k3 as kimi_k3
+from sglang.srt.layers.dp_attention import initialize_dp_attention_flags
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
@@ -38,20 +39,27 @@ class _Prologue:
         return True
 
 
-def _attention(use_output_gate: bool = True) -> KimiK3MLAAttention:
-    attn = KimiK3MLAAttention.__new__(KimiK3MLAAttention)
-    torch.nn.Module.__init__(attn)
-    attn.layer_id = 0
-    attn.use_output_gate = use_output_gate
+def _attention() -> KimiK3MLAAttention:
+    config = SimpleNamespace(
+        hidden_size=HIDDEN,
+        num_attention_heads=4,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=4,
+        v_head_dim=8,
+        q_lora_rank=32,
+        kv_lora_rank=12,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=16,
+        dtype=torch.bfloat16,
+        mla_use_output_gate=True,
+    )
+    with published_topology(device="cpu") as server:
+        initialize_dp_attention_flags(server)
+        attn = KimiK3MLAAttention(config, layer_idx=0).bfloat16()
     attn.use_dsa = True
-    attn.has_fused_proj = True
-    attn._merged_stage1_w = None
-    attn._merged_stage1_dims = None
-    attn._stage1_parts = None
-    attn._gate_pending_stream = None
-    attn._return_pre_o_proj = False
-    attn.fused_qkv_a_proj_with_mqa = _Linear(N_QKV, 0)
-    attn.g_proj = _Linear(N_G, 1)
+    for seed, proj in enumerate((attn.fused_qkv_a_proj_with_mqa, attn.g_proj)):
+        with torch.no_grad():
+            proj.weight.normal_(generator=torch.Generator().manual_seed(seed))
     attn.indexer = torch.nn.Module()
     attn.indexer.wk = _Linear(N_K, 2)
     attn.indexer.weights_proj = _Linear(N_W, 3)
