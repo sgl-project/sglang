@@ -504,7 +504,9 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
     def _prepare(self, batch, reuse, lazy=False):
         settings = SimpleNamespace(
             mamba=SimpleNamespace(
-                enable_mamba_extra_buffer=True, enable_mamba_extra_buffer_lazy=lazy
+                enable_mamba_extra_buffer=True,
+                enable_mamba_extra_buffer_lazy=lazy,
+                enable_mamba_decode_tracking=True,
             )
         )
         # reuse: the process's indices under SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, None without it
