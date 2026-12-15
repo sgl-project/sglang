@@ -206,6 +206,33 @@ def use_mla_backend(server_args: Any):
     return model_config.attention_arch == AttentionArch.MLA
 
 
+# Text model types treated as dense regardless of expert-count fields.
+_DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
+
+
+def has_routed_experts(model_config: Any) -> bool:
+    text_config = model_config.hf_text_config
+    text_model_type = getattr(text_config, "model_type", None)
+    if text_model_type in _DENSE_TEXT_MODEL_TYPES:
+        return False
+    # Dense configs of these models still carry an expert count.
+    if text_model_type in ("nemotron_h", "nemotron_h_puzzle"):
+        return "moe" in text_config.layers_block_type
+    if text_model_type in ("gemma4", "gemma4_text"):
+        return bool(getattr(text_config, "enable_moe_block", False))
+    for config in (text_config, model_config.hf_config):
+        for field in (
+            "num_experts",
+            "num_local_experts",
+            "n_routed_experts",
+            "moe_num_experts",
+        ):
+            value = getattr(config, field, None)
+            if isinstance(value, int) and value > 0:
+                return True
+    return False
+
+
 def model_config_of(server_args: Any):
     """Build and memoize ModelConfig on the underlying record, accepting records or views."""
     if isinstance(server_args, (ResolvedView, ResolvingConfig)):

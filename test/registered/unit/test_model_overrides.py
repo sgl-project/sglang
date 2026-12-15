@@ -2897,7 +2897,13 @@ _ARCHES = {
 }
 
 
-def _resolve(backend: str, quantization: str = "mxfp8", *, experts: int = 256) -> str:
+def _resolve(
+    backend: str,
+    quantization: str = "mxfp8",
+    *,
+    experts: int = 256,
+    text_config: Optional[dict] = None,
+) -> str:
     """Run the pass and return the backend it resolves to. The pass declares
     only what it changes, so an empty declaration means the request survived.
 
@@ -2905,19 +2911,24 @@ def _resolve(backend: str, quantization: str = "mxfp8", *, experts: int = 256) -
     (flashinfer_megamoe a2a forces a matching runner), and that interaction is
     out of scope here.
 
-    The device gate asks the checkpoint whether it has routed experts, so the
-    fixture hands over that configuration the way a resolved record does;
-    experts=0 is a dense checkpoint.
+    The device gate asks `has_routed_experts` about the checkpoint, so the fixture
+    supplies the configuration a resolved record carries. `experts=0` is a dense
+    checkpoint; `text_config` replaces the text config outright for the families
+    that declare experts another way.
     """
-    hf_text_config = (
-        SimpleNamespace() if experts == 0 else SimpleNamespace(num_experts=experts)
-    )
+    if text_config is None:
+        text_config = {} if experts == 0 else {"num_experts": experts}
+    if isinstance(text_config, dict):
+        text_config = SimpleNamespace(**text_config)
+    hf_text_config = text_config
     view = ResolvedView(
         SimpleNamespace(
             moe_runner_backend=backend,
             quantization=quantization,
             moe_a2a_backend="none",
-            _model_config=SimpleNamespace(hf_text_config=hf_text_config),
+            _model_config=SimpleNamespace(
+                hf_text_config=hf_text_config, hf_config=hf_text_config
+            ),
         )
     )
     declared = _moe_runner_backend_quant_constraints(view)
@@ -2954,24 +2965,58 @@ class TestMxfp8TrtllmDeviceConstraint(CustomTestCase):
                         _resolve("flashinfer_trtllm", experts=0), "flashinfer_trtllm"
                     )
 
-    def test_each_expert_count_spelling_keeps_the_refusal(self):
-        # The families spell the count differently, so a checkpoint declaring
-        # experts under any of them must still be refused rather than silently
-        # passing the gate.
-        for field in ("num_experts", "n_routed_experts", "num_local_experts"):
-            with self.subTest(field=field):
-                hf_text_config = SimpleNamespace(**{field: 8})
-                view = ResolvedView(
-                    SimpleNamespace(
-                        moe_runner_backend="auto",
-                        quantization="mxfp8",
-                        moe_a2a_backend="none",
-                        _model_config=SimpleNamespace(hf_text_config=hf_text_config),
-                    )
-                )
+    def test_the_shared_predicate_decides_the_families_that_spell_it_differently(self):
+        # The gate delegates to `has_routed_experts`, the check LoRA MoE routing
+        # already needed. Some dense checkpoints still declare an expert count, and
+        # some routed ones spell the field a name a three-field probe never sees.
+        cases = (
+            ("num_experts only", {"num_experts": 8}, True),
+            ("deepseek spelling", {"n_routed_experts": 256}, True),
+            ("mixtral spelling", {"num_local_experts": 8}, True),
+            ("step3.5 spelling", {"moe_num_experts": 48}, True),
+            ("gemma4 without the moe block", {"model_type": "gemma4"}, False),
+            (
+                "gemma4 with the moe block",
+                {"model_type": "gemma4", "enable_moe_block": True},
+                True,
+            ),
+        )
+        for label, cfg, refused in cases:
+            with self.subTest(case=label):
                 with _platform(is_hip=False, arch="sm120"):
-                    with self.assertRaisesRegex(ValueError, self._REFUSAL):
-                        _moe_runner_backend_quant_constraints(view)
+                    if refused:
+                        with self.assertRaisesRegex(ValueError, self._REFUSAL):
+                            _resolve("auto", text_config=cfg)
+                    else:
+                        self.assertEqual(
+                            _resolve("auto", text_config=cfg), "flashinfer_trtllm"
+                        )
+
+    def test_dense_nemotron_h_is_not_refused_although_its_config_carries_a_count(self):
+        # The real config defaults `n_routed_experts` to 8 even when no layer block
+        # is `moe`, which is exactly the shape a field probe gets wrong.
+        from sglang.srt.configs.nemotron_h import NemotronHConfig
+
+        dense = NemotronHConfig(layers_block_type=["mamba", "mlp", "attention"] * 2)
+        routed = NemotronHConfig(
+            layers_block_type=["mamba", "mlp", "attention", "moe"] * 2
+        )
+        self.assertEqual(dense.n_routed_experts, 8)
+        self.assertNotIn("moe", dense.layers_block_type)
+        self.assertIn("moe", routed.layers_block_type)
+        for name, cfg, refused in (
+            ("dense", dense, False),
+            ("routed", routed, True),
+        ):
+            with self.subTest(nemotron=name):
+                with _platform(is_hip=False, arch="sm120"):
+                    if refused:
+                        with self.assertRaisesRegex(ValueError, self._REFUSAL):
+                            _resolve("auto", text_config=cfg)
+                    else:
+                        self.assertEqual(
+                            _resolve("auto", text_config=cfg), "flashinfer_trtllm"
+                        )
 
     def test_accepted_on_the_sm100_family(self):
         for arch in ("sm100", "sm103", "sm107"):

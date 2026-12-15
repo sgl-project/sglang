@@ -6,7 +6,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
+from sglang.srt.arg_groups.model_override_base import (
+    has_routed_experts,
+    model_config_of,
+    resolving_view,
+)
 from sglang.srt.arg_groups.overrides import declare_resolution, register_post_process
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_config import (
@@ -215,33 +219,6 @@ def _targets_routed_experts(cfg: Any) -> bool:
     return "all" in names or {"gate_up_proj", "down_proj"} <= names
 
 
-# Text model types treated as dense regardless of expert-count fields.
-_DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
-
-
-def _has_routed_experts(model_config: Any) -> bool:
-    text_config = model_config.hf_text_config
-    text_model_type = getattr(text_config, "model_type", None)
-    if text_model_type in _DENSE_TEXT_MODEL_TYPES:
-        return False
-    # Dense configs of these models still carry an expert count.
-    if text_model_type in ("nemotron_h", "nemotron_h_puzzle"):
-        return "moe" in text_config.layers_block_type
-    if text_model_type in ("gemma4", "gemma4_text"):
-        return bool(getattr(text_config, "enable_moe_block", False))
-    for config in (text_config, model_config.hf_config):
-        for field in (
-            "num_experts",
-            "num_local_experts",
-            "n_routed_experts",
-            "moe_num_experts",
-        ):
-            value = getattr(config, field, None)
-            if isinstance(value, int) and value > 0:
-                return True
-    return False
-
-
 @register_post_process
 def resolve_lora_moe_runner_backend(view: Any) -> dict:
     """Pick the family's default lora_* runner for expert-targeted v2 LoRA."""
@@ -252,7 +229,7 @@ def resolve_lora_moe_runner_backend(view: Any) -> dict:
     ):
         return {}
     model_config = model_config_of(view)
-    if not _has_routed_experts(model_config) or not _targets_routed_experts(view):
+    if not has_routed_experts(model_config) or not _targets_routed_experts(view):
         return {}
     family = family_of_config(model_config)
     if family is None:
