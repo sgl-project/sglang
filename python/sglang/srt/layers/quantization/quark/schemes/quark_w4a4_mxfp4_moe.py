@@ -184,6 +184,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         self.static_input_scales = not self.input_quant.get("is_dynamic")
         self.with_bias = False
+        self._use_gfx115_w4a16 = False
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1211,8 +1212,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         return self.runner.run(dispatch_output, quant_info)
 
     def _process_weights_triton_w4a16(self, layer: torch.nn.Module) -> None:
-        from triton_kernels.matmul import FlexCtx, PrecisionConfig
-
         assert (
             self.is_checkpoint_mxfp4_serialized and self.dequantization_config is None
         ), "The W4A16 triton path only supports serialized MXFP4 checkpoints."
@@ -1250,13 +1249,27 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             )
         self._w4a16_clamp_limit = clamp_limit
         self._w4a16_alpha = float(alpha) if alpha is not None else None
+        self.num_experts = layer.w13_weight.shape[0]
+        self.intermediate_size = layer.w13_weight.shape[1] // 2
+
+        from sglang.kernels.ops.moe.mxfp4_w4a16_gfx1151 import covered_layer
+
+        if covered_layer(layer, cfg, gate_up_interleaved=False):
+            self._use_gfx115_w4a16 = True
+            logger.info_once(
+                "Quark MXFP4 MoE on AMD RDNA3.5 (gfx115x): using Triton "
+                "W4A16 kernels directly on packed MXFP4 checkpoint weights "
+                "(zero load-time weight repacking)."
+            )
+            return
+
+        from triton_kernels.matmul import FlexCtx, PrecisionConfig
+
         logger.info_once(
             "Quark MXFP4 MoE on consumer RDNA: no FP4 hardware, running the W4A4 MXFP4 "
             "checkpoint as W4A16 (bf16 activations, MXFP4 weights upcast in "
             "triton_kernels)."
         )
-        self.num_experts = layer.w13_weight.shape[0]
-        self.intermediate_size = layer.w13_weight.shape[1] // 2
         precision_configs = []
         for name in ("w13", "w2"):
             weight, flex, scale = _swizzle_mxfp4(
@@ -1284,10 +1297,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
     def _apply_triton_w4a16(
         self, layer: torch.nn.Module, dispatch_output: StandardDispatchOutput
     ) -> CombineInput:
-        from sgl_kernel import silu_and_mul
-        from triton_kernels.matmul import matmul
-        from triton_kernels.tensor import make_ragged_tensor_metadata
-
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         x = dispatch_output.hidden_states
@@ -1299,6 +1308,40 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             # view(num_tokens, top_k, -1) cannot infer the hidden dim. Return the
             # empty combine input before the grouped GEMMs. x is (0, hidden_size).
             return StandardCombineInput(hidden_states=x)
+
+        if self._use_gfx115_w4a16:
+            from sglang.kernels.ops.moe.mxfp4_w4a16_gfx1151 import (
+                mxfp4_w4a16_moe_gfx1151,
+            )
+
+            cfg = self.moe_runner_config
+            out = mxfp4_w4a16_moe_gfx1151(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
+                topk_weights,
+                topk_ids,
+                w13_bias=getattr(layer, "w13_weight_bias", None)
+                if self.with_bias
+                else None,
+                w2_bias=getattr(layer, "w2_weight_bias", None)
+                if self.with_bias
+                else None,
+                activation=cfg.activation,
+                gate_up_interleaved=False,
+                gemm1_alpha=self._w4a16_alpha,
+                gemm1_beta=1.0 if self._w4a16_alpha is not None else 0.0,
+                gemm1_clamp_limit=self._w4a16_clamp_limit or None,
+                apply_router_weight_on_input=cfg.apply_router_weight_on_input,
+                routed_scaling_factor=cfg.routed_scaling_factor,
+            )
+            return StandardCombineInput(hidden_states=out)
+
+        from sgl_kernel import silu_and_mul
+        from triton_kernels.matmul import matmul
+        from triton_kernels.tensor import make_ragged_tensor_metadata
 
         # Expert-major routing for triton_kernels: row i of the grouped GEMM is flat
         # slot combine[i] (= token * top_k + j), sorted by expert id. Everything
