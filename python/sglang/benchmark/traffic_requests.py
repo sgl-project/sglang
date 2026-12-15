@@ -424,6 +424,7 @@ class _StreamingUsageTracker:
             self._per_choice[0 if choice_idx is None else choice_idx] = (
                 completion_tokens
             )
+            self._aggregate = None
         else:
             self._aggregate = completion_tokens
         return self.output_len
@@ -786,7 +787,11 @@ async def async_request_openai_chat_completions(
                             if choices:
                                 if not all(
                                     isinstance(choice, dict)
-                                    and isinstance(choice.get("delta"), dict)
+                                    and "delta" in choice
+                                    and (
+                                        choice["delta"] is None
+                                        or isinstance(choice["delta"], dict)
+                                    )
                                     for choice in choices
                                 ):
                                     raise ValueError(

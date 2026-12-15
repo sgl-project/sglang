@@ -604,6 +604,43 @@ class TestBenchServingPeakOutputThroughput(CustomTestCase):
         self.assertTrue(out_agg.output_len_reported)
         self.assertEqual(out_agg.output_len, 15)
 
+    def test_all_sse_error_chat_run_reports_zero_metrics_and_preserves_errors(self):
+        outputs = [
+            _run_sse_request(
+                async_request_openai_chat_completions,
+                "/v1/chat/completions",
+                [
+                    {
+                        "error": {
+                            "message": f"backend failure {idx}",
+                            "type": "server_error",
+                        }
+                    }
+                ],
+            )
+            for idx in range(2)
+        ]
+        for idx, out in enumerate(outputs):
+            self.assertFalse(out.success)
+            self.assertIn(f"backend failure {idx}", out.error)
+
+        with self.assertWarnsRegex(UserWarning, "All requests failed"):
+            metrics, output_lens = calculate_metrics(
+                None, outputs, 1.0, _WordTokenizer(), "sglang-oai-chat"
+            )
+
+        self.assertEqual(metrics.completed, 0)
+        self.assertEqual(output_lens, [0, 0])
+        self.assertEqual(metrics.mean_e2e_latency_ms, 0.0)
+        self.assertEqual(metrics.median_e2e_latency_ms, 0.0)
+        self.assertEqual(metrics.std_e2e_latency_ms, 0.0)
+        self.assertEqual(metrics.p90_e2e_latency_ms, 0.0)
+        self.assertEqual(metrics.p95_e2e_latency_ms, 0.0)
+        self.assertEqual(metrics.p99_e2e_latency_ms, 0.0)
+        self.assertEqual(metrics.concurrency, 0.0)
+        self.assertEqual(metrics.max_output_tokens_per_s, 0.0)
+        self.assertEqual(metrics.max_concurrent_requests, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
