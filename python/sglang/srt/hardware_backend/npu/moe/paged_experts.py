@@ -5,8 +5,7 @@ routing. Each wave returns a partial ``[tokens, hidden]`` output. Summing the wa
 matches the unpaged runner's output, and callers handle any separate routed scaling.
 The runner uses ``num_experts = K`` so the routing tables match the slot ids.
 
-Registered with paged experts when this module is imported (from the Ascend runner's
-module), so the shared paged-experts code carries no Ascend imports.
+NPU backend initialization imports this module to register the format and runner contract.
 """
 
 from __future__ import annotations
@@ -14,12 +13,48 @@ from __future__ import annotations
 from dataclasses import replace
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.moe.paged_experts.formats import (
+    ExpertFormat,
+    register_expert_format,
+)
 from sglang.srt.layers.moe.paged_experts.runners import (
     CombiningContract,
     register_runner_contract,
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
+
+
+class NpuMoEFormat(ExpertFormat):
+    """Layer methods and per-projection schemes that run through the Ascend MoE runner."""
+
+    label = "Ascend NPU MoE"
+
+    @staticmethod
+    def scheme_for(layer):
+        scheme = getattr(layer, "scheme", None)
+        if scheme is not None:
+            return scheme
+        return (getattr(layer, "w13_scheme", None), getattr(layer, "w2_scheme", None))
+
+    @classmethod
+    def supports(cls, base_method, scheme) -> bool:
+        from sglang.srt.utils import is_npu
+
+        if not is_npu():
+            return False
+
+        from sglang.srt.layers.quantization.modelslim.modelslim import (
+            ModelSlimFusedMoEMethod,
+        )
+        from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimMoEScheme
+
+        schemes = scheme if isinstance(scheme, tuple) else (scheme,)
+        return (
+            isinstance(base_method, ModelSlimFusedMoEMethod)
+            and bool(schemes)
+            and all(isinstance(s, ModelSlimMoEScheme) for s in schemes)
+        )
 
 
 class AscendRunnerContract(CombiningContract):
@@ -45,4 +80,5 @@ class AscendRunnerContract(CombiningContract):
             )
 
 
+register_expert_format(NpuMoEFormat)
 register_runner_contract(MoeRunnerBackend.ASCEND.value, AscendRunnerContract())
