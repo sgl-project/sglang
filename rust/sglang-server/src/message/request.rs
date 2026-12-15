@@ -104,7 +104,8 @@ fn is_set<T: OneOrManyItem>(
 /// with `enabled: false`, or a list of only those, as a batch sends one per
 /// prompt). `test_parity.py` classifies every field outside the schema,
 /// including the ones dropped by design.
-pub(crate) const REFUSED_BODY_FIELDS: [&str; 3] = [
+pub(crate) const REFUSED_BODY_FIELDS: [&str; 4] = [
+    "decision_layout",
     "token_ids_logprob_rows",
     "token_indices_to_pool",
     "watermark",
@@ -133,6 +134,19 @@ pub fn check_refused_body_fields(body: &serde_json::Value) -> Result<(), Error> 
 /// The 400 for a field Python acts on and this server does not.
 fn unsupported_field(field: &str) -> Error {
     Error::Validation(format!("{field} is not supported by the Rust server"))
+}
+
+/// Python `_admit_rids`: the scheduler reads this prefix as a health probe, so
+/// such a request is dropped while it is busy and never answered. Checked on
+/// the RAW string, before `from_client` appends its suffix after the prefix.
+fn reject_reserved_rid(rid: &str) -> Result<(), Error> {
+    use crate::message::ids::HEALTH_CHECK_RID_PREFIX;
+    if rid.starts_with(HEALTH_CHECK_RID_PREFIX) {
+        return Err(Error::Validation(format!(
+            "The rid must not start with the reserved prefix {HEALTH_CHECK_RID_PREFIX:?}."
+        )));
+    }
+    Ok(())
 }
 
 pub fn into_requests(
@@ -403,8 +417,12 @@ pub fn into_requests(
     };
     let rids: Vec<Rid> = match rid {
         None => (0..n).map(|_| Rid::default()).collect(),
-        Some(OneOrMany::One(r)) if !is_batch => vec![client_rid(&r)],
+        Some(OneOrMany::One(r)) if !is_batch => {
+            reject_reserved_rid(&r)?;
+            vec![client_rid(&r)]
+        }
         Some(OneOrMany::One(r)) => {
+            reject_reserved_rid(&r)?;
             check_broadcast_budget(r.len(), n, "rid")?;
             // Uniquify AFTER the `_{i}` split, so the split index stays part of
             // the rid the client gets back.
@@ -431,6 +449,9 @@ pub fn into_requests(
                         "duplicate request IDs detected within the request: {duplicates:?}"
                     )));
                 }
+            }
+            for r in &v {
+                reject_reserved_rid(r)?;
             }
             v.iter().map(|r| client_rid(r)).collect()
         }
@@ -607,7 +628,7 @@ pub fn into_requests(
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
                 mm_buffers: Vec::new(),
-                // Native `/generate` sets it from an HTTP layer's extension.
+                // Native `/generate` sets it from a request extension.
                 ext: None,
                 // Native `/generate` sets it from its header.
                 prefill_received_ts: None,
@@ -857,7 +878,7 @@ pub struct GenerateRequest {
     /// per-item metadata, already placed inline or in shm. Pushed to the scheduler channel
     /// with the request by [`take_buffers`](Self::take_buffers).
     pub mm_buffers: Vec<Buffer>,
-    /// An HTTP layer's data for the scheduler (see [`crate::GenerateExt`]),
+    /// A layer's or body hook's data for the scheduler (see [`crate::GenerateExt`]),
     /// sent as the `ext` buffer by [`take_buffers`](Self::take_buffers).
     pub ext: Option<crate::GenerateExt>,
     /// When this P/D decode's prefill received the request, in epoch
@@ -1617,7 +1638,7 @@ mod tests {
     /// has not ported. `deny_unknown_fields` turned every one of them into a 400,
     /// so a client that worked against the Python server broke here — and the
     /// wire-compat fields (`image_data`, `return_routed_experts`) had to be
-    /// declared and dropped by hand just to let `bench_serving` through.
+    /// declared and dropped by hand just to let `server_traffic` through.
     /// FastAPI's pydantic dataclass drops extras, so ignoring them is the parity
     /// behavior; a typo being silently ignored is the same trade Python makes.
     /// `session_id` only names a radix-native session, which this server does
@@ -1762,12 +1783,12 @@ mod tests {
         );
     }
 
-    /// The native `bench_serving` payload (a `GenerateReqInput` superset) parses:
+    /// The native `server_traffic` payload (a `GenerateReqInput` superset) parses:
     /// its optional `lora_path` is null, `return_routed_experts` is
     /// accepted-but-ignored, and a null `image_data` means "no multimodal
     /// input", so `split` succeeds while the real fields survive.
     #[test]
-    fn accepts_bench_serving_payload() {
+    fn accepts_server_traffic_payload() {
         let (ps, is_batch) = requests(
             r#"{"text": "hi", "sampling_params": {"max_new_tokens": 8},
                 "stream": true, "lora_path": null, "return_logprob": false,
@@ -2036,6 +2057,26 @@ mod tests {
         let (ps, _) = requests(r#"{"text": ["a", "b"], "rid": "x"}"#).unwrap();
         assert_eq!(ps[0].rid.client_facing(), "x_0");
         assert_eq!(ps[1].rid.client_facing(), "x_1");
+    }
+
+    /// The scheduler treats a `HEALTH_CHECK` rid as a probe: dropped while busy,
+    /// run with the client's parameters when idle. A client may not send one,
+    /// alone, as a batch base, in a list, or on the paths that keep the rid bare.
+    #[test]
+    fn client_rids_with_the_health_check_prefix_are_rejected() {
+        for body in [
+            r#"{"text": "a", "rid": "HEALTH_CHECK_0"}"#,
+            r#"{"text": "a", "rid": "HEALTH_CHECK"}"#,
+            r#"{"text": ["a", "b"], "rid": "HEALTH_CHECK_x"}"#,
+            r#"{"text": ["a", "b"], "rid": ["x", "HEALTH_CHECK_1"]}"#,
+            r#"{"input_ids": [4], "rid": "HEALTH_CHECK_e",
+                "encoder_handoff": {"encoder_url": "http://e:30000"}}"#,
+        ] {
+            let err = requests(body).unwrap_err();
+            assert!(err.to_string().contains("reserved prefix"), "{body}: {err}");
+        }
+        let (ps, _) = requests(r#"{"text": "a", "rid": "xHEALTH_CHECK"}"#).unwrap();
+        assert_eq!(ps[0].rid.client_facing(), "xHEALTH_CHECK");
     }
 
     /// The collision this whole scheme exists to prevent: two CONCURRENT requests
