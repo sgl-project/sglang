@@ -16,6 +16,14 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
+def _gather_cache(cache: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    # CPU index_select can copy whole contiguous token rows and accepts the
+    # request table's int32 slots directly. V can be a strided view of K.
+    if cache.is_cpu and cache.is_contiguous():
+        return cache.index_select(0, slots)
+    return cache[slots]
+
+
 class TorchNativeAttnBackend(AttentionBackend):
     def __init__(self, model_runner: ModelRunner):
         super().__init__()
@@ -135,8 +143,8 @@ class TorchNativeAttnBackend(AttentionBackend):
             # index for each token in the sequence.
             req_pool_idx = req_pool_indices[seq_idx]
             per_req_tokens = req_to_token[req_pool_idx, start_kv:end_kv]
-            per_req_key = k_cache[per_req_tokens].movedim(0, query.dim() - 2)
-            per_req_value = v_cache[per_req_tokens].movedim(0, query.dim() - 2)
+            per_req_key = _gather_cache(k_cache, per_req_tokens).movedim(0, 1)
+            per_req_value = _gather_cache(v_cache, per_req_tokens).movedim(0, 1)
 
             if not (per_req_query.dtype == per_req_key.dtype == per_req_value.dtype):
                 # scaled_dot_product_attention() expects query, key, and value to have the same dtype
@@ -236,8 +244,8 @@ class TorchNativeAttnBackend(AttentionBackend):
 
             req_pool_idx = req_pool_indices[seq_idx]
             per_req_tokens = req_to_token[req_pool_idx, start_kv:end_kv]
-            per_req_key = k_cache[per_req_tokens].movedim(0, query.dim() - 2)
-            per_req_value = v_cache[per_req_tokens].movedim(0, query.dim() - 2)
+            per_req_key = _gather_cache(k_cache, per_req_tokens).movedim(0, 1)
+            per_req_value = _gather_cache(v_cache, per_req_tokens).movedim(0, 1)
 
             if not (per_req_query.dtype == per_req_key.dtype == per_req_value.dtype):
                 # scaled_dot_product_attention() expects query, key, and value to have the same dtype
