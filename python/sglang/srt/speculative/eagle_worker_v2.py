@@ -506,14 +506,22 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 )
 
         else:
-            if self.hot_token_id is not None and head is not None:
+            if self.hot_token_id is not None:
+                embed_ok = self._is_compatible_shared_tensor(draft_embed_w, embed)
+                has_hook = hasattr(draft_model, "set_embed_and_head")
+                if head is None or not has_hook or not embed_ok:
+                    raise ValueError(
+                        "Cannot enable speculative hot_token_id remapping because "
+                        "the sliced target lm_head could not be bound to the draft "
+                        f"model {draft_model.__class__.__name__} "
+                        f"(head_present={head is not None}, "
+                        f"has_set_embed_and_head={has_hook}, "
+                        f"embed_compatible={embed_ok})."
+                    )
                 head = head.clone()
                 self.hot_token_id = self.hot_token_id.to(head.device)
                 head.data = head.data[self.hot_token_id]
-                if hasattr(
-                    draft_model, "set_embed_and_head"
-                ) and self._is_compatible_shared_tensor(draft_embed_w, embed):
-                    draft_model.set_embed_and_head(embed, head)
+                draft_model.set_embed_and_head(embed, head)
             else:
                 embed_ok = self._is_compatible_shared_tensor(draft_embed_w, embed)
                 head_ok = self._is_compatible_shared_tensor(draft_head_w, head)

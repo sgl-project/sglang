@@ -320,6 +320,112 @@ class TestEagleEarlyShareEmbed(CustomTestCase):
                 self.assertIs(draft.lm_head.weight, target.lm_head.weight)
                 mock_ec.assert_called_once()
 
+    def test_hot_token_id_binds_sliced_lm_head_and_is_idempotent(self):
+        target = _MockTargetModel(vocab=128, hidden=16)
+        draft = _MockDraftModel(embed_vocab=128, head_vocab=128, hidden=16)
+        hot_ids = torch.tensor([1, 5, 9, 13], dtype=torch.long)
+        worker = _make_worker(target, draft, SpeculativeAlgorithm.EAGLE)
+
+        with (
+            mock.patch.object(
+                eagle_worker_v2,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_token_map="mock_map.pt"),
+            ),
+            mock.patch.object(
+                eagle_worker_v2, "load_token_map", return_value=hot_ids.clone()
+            ),
+            mock.patch.object(
+                eagle_worker_v2, "get_available_gpu_memory", side_effect=[0.85, 1.80]
+            ),
+            mock.patch.object(
+                eagle_worker_v2.current_platform, "empty_cache"
+            ) as mock_ec,
+            mock.patch.object(eagle_worker_v2, "log_info_on_rank0"),
+        ):
+            worker._maybe_share_embed_before_pool_sizing()
+            # Simulate alloc_memory_pool() guard: must NOT re-share or overwrite sliced head
+            if not worker.target_embed_and_head_shared:
+                worker._share_target_embed_and_head()
+
+        self.assertTrue(worker.target_embed_and_head_shared)
+        self.assertIs(draft.model.embed_tokens.weight, target.model.embed_tokens.weight)
+        self.assertEqual(draft.lm_head.weight.shape, (4, 16))
+        self.assertTrue(
+            torch.equal(draft.lm_head.weight.data, target.lm_head.weight.data[hot_ids])
+        )
+        mock_ec.assert_called_once()
+
+    def test_hot_token_id_fails_early_when_sliced_head_cannot_be_bound(self):
+        hot_ids = torch.tensor([0, 2, 4], dtype=torch.long)
+        target = _MockTargetModel(vocab=128, hidden=16, dtype=torch.bfloat16)
+
+        # Case 1: incompatible embed dtype
+        draft_bad_dtype = _MockDraftModel(
+            embed_vocab=128, head_vocab=128, hidden=16, dtype=torch.float16
+        )
+        worker1 = _make_worker(target, draft_bad_dtype, SpeculativeAlgorithm.EAGLE)
+        with (
+            mock.patch.object(
+                eagle_worker_v2,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_token_map="mock_map.pt"),
+            ),
+            mock.patch.object(
+                eagle_worker_v2, "load_token_map", return_value=hot_ids.clone()
+            ),
+            mock.patch.object(
+                eagle_worker_v2, "get_available_gpu_memory", return_value=1.0
+            ),
+            mock.patch.object(eagle_worker_v2.current_platform, "empty_cache"),
+        ):
+            with self.assertRaisesRegex(ValueError, "hot_token_id"):
+                worker1._maybe_share_embed_before_pool_sizing()
+
+        # Case 2: target head is None
+        draft_ok = _MockDraftModel(embed_vocab=128, head_vocab=128, hidden=16)
+        worker2 = _make_worker(target, draft_ok, SpeculativeAlgorithm.EAGLE)
+        with (
+            mock.patch.object(
+                eagle_worker_v2,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_token_map="mock_map.pt"),
+            ),
+            mock.patch.object(
+                eagle_worker_v2, "load_token_map", return_value=hot_ids.clone()
+            ),
+            mock.patch.object(
+                worker2,
+                "_resolve_shared_embed_and_head",
+                return_value=(target.model.embed_tokens.weight, None),
+            ),
+            mock.patch.object(
+                eagle_worker_v2, "get_available_gpu_memory", return_value=1.0
+            ),
+            mock.patch.object(eagle_worker_v2.current_platform, "empty_cache"),
+        ):
+            with self.assertRaisesRegex(ValueError, "hot_token_id"):
+                worker2._maybe_share_embed_before_pool_sizing()
+
+        # Case 3: draft model lacks set_embed_and_head hook (fails in alloc_memory_pool fallback)
+        bare_draft = nn.Module()
+        worker3 = _make_worker(target, bare_draft, SpeculativeAlgorithm.EAGLE)
+        with (
+            mock.patch.object(
+                eagle_worker_v2,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_token_map="mock_map.pt"),
+            ),
+            mock.patch.object(
+                eagle_worker_v2, "load_token_map", return_value=hot_ids.clone()
+            ),
+            mock.patch.object(eagle_worker_v2.current_platform, "empty_cache"),
+        ):
+            worker3._maybe_share_embed_before_pool_sizing()
+            self.assertFalse(worker3.target_embed_and_head_shared)
+            with self.assertRaisesRegex(ValueError, "hot_token_id"):
+                worker3._share_target_embed_and_head()
+
 
 if __name__ == "__main__":
     unittest.main()
