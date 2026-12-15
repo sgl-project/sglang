@@ -90,6 +90,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                 # the first layer instead of executing attention or graph replay.
                 model = DSparkDraftModel.__new__(DSparkDraftModel)
                 nn.Module.__init__(model)
+                model.hc_mixer = None
                 model.embed_tokens = nn.Embedding(8, 4)
                 with torch.no_grad():
                     model.embed_tokens.weight.copy_(torch.arange(32).reshape(8, 4))
@@ -170,6 +171,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
     def test_configure_embed_dtype_selects_cast_on_mismatch(self):
         m = DSparkDraftModel.__new__(DSparkDraftModel)
         nn.Module.__init__(m)
+        m.hc_mixer = None
         m.is_nemotron_35_draft = m.supports_vocab_parallel_draft_logits = False
         cap = _CaptureLayer()
         cap.input_layernorm = nn.LayerNorm(4, dtype=torch.bfloat16)
