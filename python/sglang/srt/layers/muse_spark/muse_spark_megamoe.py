@@ -139,6 +139,16 @@ def bind_megamoe_shared_weights(layer, mma_type) -> None:
 
 
 @torch.no_grad()
+def rebind_megamoe_shared_weights(layer) -> None:
+    """Re-alias the MegaMoE weight views after the expert storage moved."""
+    # Only bind_megamoe_shared_weights sets this; layers without MegaMoE lack it.
+    if not getattr(layer, "_megamoe_weights_built", False):
+        return
+    layer._megamoe_weights_built = False
+    bind_megamoe_shared_weights(layer, layer._megamoe_mma_type)
+
+
+@torch.no_grad()
 def build_nvfp4_megamoe_weights(layer) -> None:
     """Capture accumulator alphas before TRT-LLM alignment rewrites their source.
 
