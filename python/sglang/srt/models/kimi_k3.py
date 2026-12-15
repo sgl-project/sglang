@@ -49,7 +49,7 @@ from sglang.srt.layers.cp.interleave import (
     cp_sequence_to_interleave_order,
     is_interleave_extend,
 )
-from sglang.srt.layers.dcp.layout import set_dsa_shards_index_k
+from sglang.srt.layers.dcp.layout import dsa_shards_index_k, set_dsa_shards_index_k
 from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
 from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
@@ -123,6 +123,7 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
@@ -4420,6 +4421,16 @@ class KimiK3LinearForCausalLM(nn.Module):
     ):
         if _is_npu:
             return None
+        # On gfx95, sharded K3.1 DSA gathers its own KV. Keep the prefix
+        # indices for one-shot MHA, but avoid a second context-sized buffer.
+        # A draft extend can use the decode backend.
+        allocate_kv_buffer = True
+        if _is_gfx95 and is_kimi_k31(self.config) and dsa_shards_index_k():
+            backend = get_attn_backend()
+            allocate_kv_buffer = not (
+                backend.prefill_attention_backend_str == "dsa"
+                and backend.decode_attention_backend_str == "dsa"
+            )
         return prepare_decode_context_parallel_metadata(
             seq_lens=seq_lens,
             extend_prefix_lens=extend_prefix_lens,
@@ -4432,6 +4443,7 @@ class KimiK3LinearForCausalLM(nn.Module):
             kv_cache_dtype=kv_cache_dtype,
             kv_cache_device=kv_cache_device,
             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
+            allocate_kv_buffer=allocate_kv_buffer,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
