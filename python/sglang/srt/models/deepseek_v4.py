@@ -5222,20 +5222,16 @@ class DeepseekV4ForCausalLM(
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
-        self.vision = None
-        if (
+        self.pp_group = get_parallel().pp_group
+        self.dsv41_multimodal_enabled = (
             config.model_type == "deepseek_v41"
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False)
-        ):
-            if (
-                get_parallel().pp_group.world_size != 1
-                or not _v41_vision_a2a_supported()
-            ):
-                raise ValueError(
-                    "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
-                    "MoE A2A requires CUDA MegaMoE"
-                )
+        )
+        self.vision = None
+        if self.dsv41_multimodal_enabled and self.pp_group.is_first_rank:
+            if not _v41_vision_a2a_supported():
+                raise ValueError("V4.1 vision with MoE A2A requires CUDA MegaMoE")
 
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
             self.vision = ViT(args)
@@ -5246,7 +5242,6 @@ class DeepseekV4ForCausalLM(
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
-        self.pp_group = get_parallel().pp_group
         if self.pp_group.is_last_rank:
             if self.pp_group.world_size == 1 and config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
@@ -5487,7 +5482,8 @@ class DeepseekV4ForCausalLM(
             if input_embeds is not None:
                 raise ValueError("Cannot combine input_embeds and image inputs")
             input_embeds = self._prepare_mm_embeddings(input_ids, forward_batch)
-        if getattr(self, "vision", None) is not None and not (
+        # Later PP stages have no vision tower but still route image tokens.
+        if self.dsv41_multimodal_enabled and not (
             forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
         ):
@@ -5976,7 +5972,7 @@ class DeepseekV4ForCausalLM(
                         ("vision.", "aligner.", "image_")
                     ):
                         skip_group = "vision"
-                    elif self.vision is None and name.endswith(
+                    elif not self.dsv41_multimodal_enabled and name.endswith(
                         ".gate.e_score_correction_bias_vl"
                     ):
                         skip_group = "gate.bias_vl"

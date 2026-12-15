@@ -4240,14 +4240,21 @@ class TestCudaGraphPrefillMaxContextResolution(CustomTestCase):
 
 class TestPipelineParallelPrefillCudaGraphPolicy(CustomTestCase):
     def test_deepseek_v41_pd_prefill_defaults_to_eager(self):
-        for backend in (None, Backend.DISABLED, Backend.BREAKABLE, Backend.FULL):
-            with self.subTest(backend=backend):
+        cases = (
+            (None, True),
+            (Backend.DISABLED, True),
+            (Backend.BREAKABLE, True),
+            (Backend.FULL, True),
+            (None, False),
+        )
+        for backend, language_model_only in cases:
+            with self.subTest(backend=backend, language_model_only=language_model_only):
                 args = ServerArgs(
                     model_path="dummy",
                     pp_size=2,
                     disaggregation_mode="prefill",
                     disaggregation_transfer_backend="mooncake",
-                    language_model_only=True,
+                    language_model_only=language_model_only,
                     disable_radix_cache=True,
                     enable_decoder_swa_bounded_replay=False,
                     cuda_graph_backend_prefill=backend,

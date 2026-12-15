@@ -335,7 +335,6 @@ def _validate_deepseek_v41_pp_prefill(cfg) -> None:
             "PD transports other than Mooncake",
             cfg.disaggregation_transfer_backend != "mooncake",
         ),
-        ("multimodal inputs", not cfg.language_model_only),
         (
             "context parallelism",
             cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1,
