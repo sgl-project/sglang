@@ -421,6 +421,19 @@ def _resolve_inkling_fields(
     )
 
 
+def _resolve_inkling2_fields(
+    *, processor: Any, hf_config: Any
+) -> Optional[Dict[str, Any]]:
+    from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
+
+    # Inkling2MultimodalProcessor refuses to build without it; dynamo-multimodal
+    # would build a default tower.
+    if hf_config.vision_config is None:
+        logger.warning("rust server: inkling2 has no vision_config")
+        return None
+    return dict(image_token_id=IMAGE_TOKEN_ID)
+
+
 def _resolve_muse_spark_fields(*, processor: Any, hf_config: Any) -> Dict[str, Any]:
     """The ids ``MuseSpark1xOmniMultimodalProcessor`` reads from its tokenizer
     and hands the scheduler."""
@@ -531,6 +544,15 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         own_resize=True,
         model_dir_resolver=_resolve_inkling_fields,
         config_keys=frozenset(("image_token_id", "vision_config")),
+    ),
+    RustMmFamily(
+        name="inkling2",
+        mm_processor="sglang.srt.multimodal.processors.inkling2:Inkling2MultimodalProcessor",
+        model_types=frozenset(("inkling2", "inkling2_loop")),
+        # The Python processor patchifies with its own fixed image processor.
+        own_resize=True,
+        model_dir_resolver=_resolve_inkling2_fields,
+        config_keys=frozenset(("vision_config",)),
     ),
     RustMmFamily(
         name="muse_spark",

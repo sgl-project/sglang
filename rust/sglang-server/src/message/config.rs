@@ -1479,6 +1479,7 @@ impl MmSpec {
         let family = match family {
             "glm5_next" => sglang_processor::MmDirFamily::Glm5Next,
             "inkling" => sglang_processor::MmDirFamily::Inkling,
+            "inkling2" => sglang_processor::MmDirFamily::Inkling2,
             "muse_spark" => sglang_processor::MmDirFamily::MuseSpark,
             "kimi_k25" => sglang_processor::MmDirFamily::KimiK25,
             "gemma4" => sglang_processor::MmDirFamily::Gemma4,
