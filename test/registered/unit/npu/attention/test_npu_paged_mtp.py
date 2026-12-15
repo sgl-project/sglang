@@ -13,9 +13,6 @@ from test_npu_flash_mla import mod
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.speculative.dspark_components.dspark_verify import (
-    full_logits_unless_kept,
-)
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=3, suite="extra-a-test-npu")
@@ -279,7 +276,6 @@ def test_draft_preserves_cpu_lengths_unless_backend_opts_out(
         draft_model_runner=runner,
         _draft_block_spec_info=object(),
         _fill_dp_moe_sync_metadata=Mock(),
-        deferred_draft_kv=None,
         _num_token_non_padded=None,
     )
     proposer.draft_block_ids_view = lambda **kwargs: draft_block_ids_view(
@@ -333,7 +329,6 @@ def test_target_verify_preserves_cpu_path_unless_backend_opts_out(needs_cpu, mir
             "torch": torch,
             "DFlashVerifyInput": SimpleNamespace,
             "CaptureHiddenMode": SimpleNamespace(FULL=0),
-            "full_logits_unless_kept": full_logits_unless_kept,
         },
     )
     fb = batch((127,))
@@ -347,13 +342,7 @@ def test_target_verify_preserves_cpu_path_unless_backend_opts_out(needs_cpu, mir
                 attn_backend=SimpleNamespace(needs_cpu_seq_lens=needs_cpu)
             )
         ),
-        _forward_prepared_verify=Mock(
-            return_value=SimpleNamespace(
-                logits_output=SimpleNamespace(
-                    next_token_logits=None, next_token_logits_vocab_shard=None
-                )
-            )
-        ),
+        _forward_prepared_verify=Mock(return_value=object()),
     )
     kwargs = dict(
         batch=fb,
