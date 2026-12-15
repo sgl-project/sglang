@@ -526,7 +526,7 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertIn("Lookup result", tool_message["content"])
         self.assertIn("42 rows matched", tool_message["content"])
 
-    def test_document_sources_without_text_are_rejected(self):
+    def test_unreadable_document_sources_become_a_note(self):
         sources = {
             "base64": {
                 "type": "base64",
@@ -538,10 +538,16 @@ class TestAnthropicServing(unittest.TestCase):
         }
         for source_type, source in sources.items():
             with self.subTest(source_type=source_type):
-                request = self._document_request({"type": "document", "source": source})
+                request = self._document_request(
+                    {"type": "document", "title": "Q3 report", "source": source}
+                )
 
-                with self.assertRaisesRegex(ValueError, source_type):
-                    self._serving()._convert_to_chat_completion_request(request)
+                text = self._user_text(request)
+
+                self.assertIn("Title: Q3 report", text)
+                self.assertIn(f"cannot read '{source_type}' document sources", text)
+                self.assertNotIn("JVBERi0=", text)
+                self.assertIn("Summarize it.", text)
 
     def test_content_document_keeps_images_in_source_order(self):
         image_source = {
@@ -597,7 +603,6 @@ class TestAnthropicServing(unittest.TestCase):
     def test_document_image_with_unusable_source_is_rejected(self):
         image_sources = {
             "empty base64 data": {"type": "base64", "media_type": "image/png"},
-            "file source": {"type": "file", "file_id": "file_1"},
             "non-dict source": "iVBORw0KGgo=",
         }
         for name, image_source in image_sources.items():
@@ -618,13 +623,27 @@ class TestAnthropicServing(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "document image source"):
                         self._serving()._convert_to_chat_completion_request(request)
 
-    def test_unsupported_document_source_in_tool_result_is_rejected(self):
-        request = self._tool_result_request(
-            [{"type": "document", "source": {"type": "file", "file_id": "file_1"}}]
+    def test_file_image_in_a_document_becomes_a_note(self):
+        request = self._document_request(
+            {
+                "type": "document",
+                "source": {
+                    "type": "content",
+                    "content": [
+                        {"type": "text", "text": "caption"},
+                        {
+                            "type": "image",
+                            "source": {"type": "file", "file_id": "file_1"},
+                        },
+                    ],
+                },
+            }
         )
 
-        with self.assertRaisesRegex(ValueError, "file"):
-            self._serving()._convert_to_chat_completion_request(request)
+        text = self._user_text(request)
+
+        self.assertIn("caption\n[Image not shown", text)
+        self.assertIn("Summarize it.", text)
 
     def test_document_outside_user_content_is_rejected(self):
         document = {

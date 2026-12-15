@@ -353,6 +353,10 @@ def _text_from_search_result(item: dict[str, Any]) -> str:
     return "\n".join(search_parts)
 
 
+def _is_file_source(source: Any) -> bool:
+    return isinstance(source, dict) and source.get("type") == "file"
+
+
 def _document_blocks(item: dict[str, Any]) -> list[dict[str, Any]]:
     """A document as Anthropic text and image blocks, in source order; its title
     and context lead the first text."""
@@ -369,6 +373,15 @@ def _document_blocks(item: dict[str, Any]) -> list[dict[str, Any]]:
             raise ValueError(
                 "document content source requires a string or a list of blocks"
             )
+    elif source_type in ("base64", "url", "file"):
+        # Rejecting would fail every later turn; the block stays in the history.
+        parts = [
+            {
+                "type": "text",
+                "text": f"[Document not shown: this server cannot read "
+                f"{source_type!r} document sources]",
+            }
+        ]
     else:
         raise ValueError(
             f"document source type {source_type!r} is not supported; "
@@ -378,6 +391,12 @@ def _document_blocks(item: dict[str, Any]) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     for part in parts:
         kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "image" and _is_file_source(part.get("source")):
+            part = {
+                "type": "text",
+                "text": "[Image not shown: this server cannot read 'file' image sources]",
+            }
+            kind = "text"
         if kind == "text" and isinstance(part.get("text"), str):
             if not part["text"]:
                 continue
