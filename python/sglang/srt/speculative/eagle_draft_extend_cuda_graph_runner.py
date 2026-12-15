@@ -467,7 +467,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     ) -> DraftExtendLogitsOutput:
         """The captured forward's output plus the rows the worker's eager path would
         compute from it after replay."""
-        topk_p, topk_index = draft_top1_proposal(out.next_token_logits)
+        topk_p, topk_index = draft_top1_proposal(
+            out.next_token_logits, in_cuda_graph=True
+        )
         seed_capture = self.buffers.dsa_seed_topk_capture
         return DraftExtendLogitsOutput(
             next_token_logits=out.next_token_logits,
