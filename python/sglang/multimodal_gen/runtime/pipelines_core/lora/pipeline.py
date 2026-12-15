@@ -380,7 +380,6 @@ class LoRAPipeline(ComposedPipelineBase):
         self.lora_path = None
         self.lora_nickname = "default"
 
-        # Initialize from server_args
         self.device = get_local_torch_device()
         self.exclude_lora_layers = (
             self.server_args.pipeline_config.dit_config.arch_config.exclude_lora_layers
@@ -390,7 +389,7 @@ class LoRAPipeline(ComposedPipelineBase):
         self.lora_nickname = self.server_args.lora_nickname
         self._request_registry = RequestLoRARegistry(
             parse_lora_paths(self.server_args.lora_paths),
-            self.server_args.max_loaded_loras,
+            self.server_args.max_device_loras,
             allow_unregistered_paths=self.server_args.allow_request_lora_paths,
         )
         # Each LoRA layer's own state, recorded while request adapters replace it.
@@ -1890,7 +1889,7 @@ class LoRAPipeline(ComposedPipelineBase):
     def request_lora_status(self) -> dict[str, Any]:
         return {
             "request_adapters": self._request_registry.request_loaded(),
-            "max_loaded_loras": self._request_registry.capacity,
+            "max_device_loras": self._request_registry.capacity,
         }
 
     def claim_server_adapters(self, nicknames: list[str]) -> None:
