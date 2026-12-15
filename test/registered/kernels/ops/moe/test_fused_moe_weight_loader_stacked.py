@@ -3,6 +3,7 @@ per-expert loop loads it."""
 
 import unittest
 from contextlib import contextmanager
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -169,6 +170,46 @@ class TestFusedMoEWeightLoaderStacked(CustomTestCase):
         # Checkpoint expert ids are not the rank's local ids.
         checkpoint = {k: v.to(torch.bfloat16) for k, v in _dense_checkpoint().items()}
         with self._runtime(MoeRunnerBackend.TRITON, ep_size=2):
+            self._assert_stacked_matches_loop(
+                self._build(None), self._build(None), checkpoint, one_copy=False
+            )
+
+    @contextmanager
+    def _expert_location(self, physical_to_logical):
+        from sglang.srt.eplb.expert_location import ExpertLocationMetadata
+
+        metadata = SimpleNamespace(
+            physical_to_logical_map_cpu=physical_to_logical.cpu().unsqueeze(0),
+            num_logical_experts=E,
+            num_physical_experts=E,
+        )
+        metadata.logical_to_all_physical = partial(
+            ExpertLocationMetadata.logical_to_all_physical, metadata
+        )
+        with patch(
+            "sglang.srt.layers.moe.fused_moe_triton.layer."
+            "get_global_expert_location_metadata",
+            return_value=metadata,
+        ):
+            yield
+
+    def test_identity_expert_location_loads_in_one_copy(self):
+        # The CPU map is compared under a CUDA default device.
+        checkpoint = {k: v.to(torch.bfloat16) for k, v in _dense_checkpoint().items()}
+        with (
+            self._runtime(MoeRunnerBackend.TRITON),
+            self._expert_location(torch.arange(E, device="cpu")),
+        ):
+            self._assert_stacked_matches_loop(
+                self._build(None), self._build(None), checkpoint, one_copy=True
+            )
+
+    def test_permuted_expert_location_loads_expert_by_expert(self):
+        checkpoint = {k: v.to(torch.bfloat16) for k, v in _dense_checkpoint().items()}
+        with (
+            self._runtime(MoeRunnerBackend.TRITON),
+            self._expert_location(torch.arange(E, device="cpu").roll(1)),
+        ):
             self._assert_stacked_matches_loop(
                 self._build(None), self._build(None), checkpoint, one_copy=False
             )

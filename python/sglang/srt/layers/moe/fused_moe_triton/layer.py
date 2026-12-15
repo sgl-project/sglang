@@ -1747,6 +1747,7 @@ class FusedMoE(torch.nn.Module):
                         torch.arange(
                             physical_to_logical.numel(),
                             dtype=physical_to_logical.dtype,
+                            device=physical_to_logical.device,
                         ),
                     )
                 ):
