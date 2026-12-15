@@ -9,7 +9,7 @@ from sglang.srt.arg_groups.lora_hook import _targets_routed_experts
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import get_normalized_target_modules
+from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import auto_detect_lora_target_modules, get_hidden_dim
@@ -175,13 +175,32 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             LoRAMemoryPool._get_dense_module_layer_ids(ml4, "kv_b_proj"), {0, 1, 2, 3}
         )
 
-    def test_normalize_qkv_proj_preserves_standalone_q_proj(self):
-        adapter = LoRAAdapter.__new__(LoRAAdapter)
+    def test_q_proj_only_adapter_needs_a_standalone_q_proj(self):
+        """A q_proj-only adapter keeps its weights on standalone-Q models and is
+        rejected where the base fuses Q into qkv_proj, instead of dropping them."""
         key_a = "base_model.model.language_model.model.layers.0.self_attn.q_proj.lora_A.weight"
         key_b = "base_model.model.language_model.model.layers.0.self_attn.q_proj.lora_B.weight"
-        weights = {key_a: torch.randn(16, 6144), key_b: torch.randn(8192, 16)}
-        adapter.normalize_qkv_proj(list(weights.keys()), weights)
-        self.assertEqual(set(weights.keys()), {key_a, key_b})
+        tensors = {key_a: torch.randn(16, 6144), key_b: torch.randn(8192, 16)}
+
+        def load(base_model: nn.Module) -> LoRAAdapter:
+            adapter = LoRAAdapter(
+                uid="q_only",
+                config=LoRAConfig.from_dict(
+                    dict(
+                        peft_type="LORA", r=16, lora_alpha=16, target_modules=["q_proj"]
+                    )
+                ),
+                base_hf_config=SimpleNamespace(num_hidden_layers=1),
+                load_config=None,
+                lora_backend=None,
+                base_model=base_model,
+            )
+            adapter.initialize_weights_from_tensors(tensors)
+            return adapter
+
+        self.assertEqual(set(load(_DummyML4Model()).layers[0].weights), set(tensors))
+        with self.assertRaisesRegex(ValueError, "fuses them into qkv_proj"):
+            load(_DummyLlama())
 
     def test_regex_resolves_attention_slices_of_a_fused_qkv_proj(self):
         self.assertEqual(
@@ -189,6 +208,49 @@ class TestMistralLarge4LoRA(unittest.TestCase):
                 r".*\.self_attn\.(q_proj|v_proj|o_proj)$", base_model=_DummyLlama()
             ),
             {"qkv_proj", "o_proj"},
+        )
+
+    def test_orphan_up_proj_loads_into_gate_up_proj_with_a_zero_gate(self):
+        """An up_proj selected without gate_proj must reach the fused gate_up_proj
+        buffer instead of being skipped."""
+        adapter = LoRAAdapter(
+            uid="shared_up",
+            config=LoRAConfig.from_dict(
+                dict(
+                    peft_type="LORA",
+                    r=2,
+                    lora_alpha=2,
+                    target_modules=r".*\.mlp\.shared_experts\.(up_proj|down_proj)",
+                )
+            ),
+            base_hf_config=SimpleNamespace(num_hidden_layers=2),
+            load_config=None,
+            lora_backend=None,
+            base_model=_DummyML4Model(),
+        )
+        prefix = "base_model.model.language_model.model.layers.1.mlp.shared_experts."
+        up_a, up_b = torch.ones(2, 8), torch.ones(4, 2)
+        adapter.initialize_weights_from_tensors(
+            {
+                prefix + "up_proj.lora_A.weight": up_a,
+                prefix + "up_proj.lora_B.weight": up_b,
+            }
+        )
+        weights = adapter.layers[1].weights
+        self.assertEqual(
+            set(weights),
+            {
+                prefix + "gate_up_proj.lora_A.weight",
+                prefix + "gate_up_proj.lora_B.weight",
+            },
+        )
+        torch.testing.assert_close(
+            weights[prefix + "gate_up_proj.lora_A.weight"],
+            torch.cat((torch.zeros_like(up_a), up_a)),
+        )
+        torch.testing.assert_close(
+            weights[prefix + "gate_up_proj.lora_B.weight"],
+            torch.cat((torch.zeros_like(up_b), up_b)),
         )
 
     def test_regex_ignores_lora_wrapper_children(self):

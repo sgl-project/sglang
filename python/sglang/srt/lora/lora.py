@@ -33,6 +33,7 @@ from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.lora_config import (
     PRESERVED_LORA_TARGET_NAMES,
     LoRAConfig,
+    get_lora_leaf_names,
     get_normalized_target_modules,
 )
 from sglang.srt.model_loader.loader import DefaultModelLoader
@@ -84,6 +85,7 @@ class LoRAAdapter(nn.Module):
             "_moe_is_gated_by_layer",
             self._build_moe_gated_map(base_model) if base_model is not None else {},
         )
+        self._base_leaf_names: set[str] = get_lora_leaf_names(base_model)
 
         self.layers: List[LoRALayer] = nn.ModuleList(
             [
@@ -295,6 +297,11 @@ class LoRAAdapter(nn.Module):
             return
         # Standalone q_proj models (e.g. Mistral Large 4 MLA) have no k_proj/v_proj to fuse.
         if target_module == {"q_proj"}:
+            if "qkv_proj" in self._base_leaf_names:
+                raise ValueError(
+                    f"LoRA adapter {self.uid} targets q_proj without v_proj, "
+                    "but the base model fuses them into qkv_proj."
+                )
             return
 
         for weight_name in weight_names:
@@ -518,9 +525,20 @@ class LoRAAdapter(nn.Module):
                     repeat_dims[ndim - 2] = 2
                     weights[gate_up_name] = weights[gate_up_name].repeat(*repeat_dims)
                 # else: no-op as LoRA B weight is already stacked.
-        # Orphan up_proj weights (no matching gate_proj) are kept as-is.
-        # Models with non-gated MLP/shared-experts declare up_proj in
-        # supported_lora_modules so they get their own buffer and wrapping.
+        # Orphan up_proj weights stay as-is when the base has a standalone up_proj
+        # (non-gated MLP); a fused gate_up_proj gets a zero gate slice.
+        if (
+            "up_proj" in self._base_leaf_names
+            or "gate_up_proj" not in self._base_leaf_names
+        ):
+            return
+        for up_name in [name for name in weights if ".up_proj." in name]:
+            if self._is_non_gated_moe_weight(up_name):
+                continue
+            up = weights.pop(up_name)
+            weights[up_name.replace(".up_proj.", ".gate_up_proj.")] = torch.cat(
+                (torch.zeros_like(up), up), up.dim() - 2
+            )
 
     def normalize_fused_qkv_a_proj(
         self, weight_names: List[str], weights: Dict[str, torch.Tensor]
