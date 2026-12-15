@@ -926,7 +926,7 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
         )
         allocate_mega_moe_buffers(self.model)
-        if async_eplb and self.eplb_manager is not None:
+        if self.eplb_manager is not None and get_exec().moe.eplb_async_rebalance:
             self.eplb_manager.init_after_model_load(self.startup_weight_load)
 
     def init_memory_saver_adapter(self):
