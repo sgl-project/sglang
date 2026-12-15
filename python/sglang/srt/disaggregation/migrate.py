@@ -473,8 +473,9 @@ def _prefill_peer(
         # The DP rank the room led to, where it can be told without asking: the recompute lands on the rank that
         # has the prompt's KV, though the room is a new one.
         # TODO: None where only the prefill engine's bootstrap server knows the rank (several DP ranks not
-        # routed by room, no hint in the request); B then cannot resolve it for the new room and fails the
-        # request. Ask that server for the old room's rank here when such a deployment has to migrate.
+        # routed by room, no hint in the request); B then names a rank by the new room
+        # (DecodePreallocQueue._resolve_prefill_dp_rank), most often not the one that has the prompt's KV, and
+        # the prompt is computed again. Ask that server for the old room's rank here when that cost shows.
         return (
             req.bootstrap_host,
             req.bootstrap_port,
