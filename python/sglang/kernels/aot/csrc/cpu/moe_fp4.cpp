@@ -248,6 +248,7 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
     uint8_t* __restrict__ A_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
+    int32_t* __restrict__ Azp_tmp,
     int8_t* __restrict__ B_tmp,
     const scalar_t* __restrict__ input,
     const uint8_t* __restrict__ packed_w1,
@@ -277,10 +278,13 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
 
   TORCH_CHECK(N % BLOCK_N == 0, "fused_experts_fp4_w4a8_int8_kernel_impl: N must be a multiple of ", BLOCK_N);
 
+  const int64_t KB1 = mxfp4_w4a8_num_act_groups(K);
+
   // stage 0: quantize input to uint8, [M, K]
   at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
     for (int64_t m = begin; m < end; ++m) {
-      quantize_row_int8<scalar_t>(Aq_tmp + m * K, As_tmp[m], input + m * K, K);
+      quantize_row_uint8_asym_grouped<scalar_t>(
+          Aq_tmp + m * K, As_tmp + m * KB1, Azp_tmp + m * KB1, input + m * K, K, kMxfp4W4A8ActGroupSize);
     }
   });
 
@@ -301,7 +305,10 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
       uint8_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
       int8_t* __restrict__ B_thread = B_tmp + tid * B_tmp_size_per_thread;
       alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
-      alignas(64) float As[BLOCK_M];
+      std::vector<float> As_buf(BLOCK_M * KB1);
+      std::vector<int32_t> Azp_buf(BLOCK_M * KB1);
+      float* As = As_buf.data();
+      int32_t* Azp = Azp_buf.data();
       alignas(64) float C0[BLOCK_M * BLOCK_N];
       alignas(64) float C1[BLOCK_M * BLOCK_N];
       bool is_brgemm_used = false;
@@ -320,7 +327,8 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
           for (int64_t m = 0; m < m_size; ++m) {
             int32_t index = A_ids[m] / topk;
             copy_stub(A + m * K, Aq_tmp + index * K, K);
-            As[m] = As_tmp[index];
+            std::memcpy(As + m * KB1, As_tmp + index * KB1, KB1 * sizeof(float));
+            std::memcpy(Azp + m * KB1, Azp_tmp + index * KB1, KB1 * sizeof(int32_t));
           }
         }
 
@@ -340,9 +348,41 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
         int8_t* Btmp1 = Btmp0 + BLOCK_N * K;
 
         tinygemm_kernel_mxfp4_w4a8<float, has_bias>(
-            A, B0, C0, Btmp0, C32, As, Bs0, Bshift0, B0_bias, m_size, n_size, K, K, BLOCK_N, use_brgemm, do_unpack);
+            A,
+            B0,
+            C0,
+            Btmp0,
+            C32,
+            As,
+            Azp,
+            Bs0,
+            Bshift0,
+            B0_bias,
+            m_size,
+            n_size,
+            K,
+            K,
+            BLOCK_N,
+            use_brgemm,
+            do_unpack);
         tinygemm_kernel_mxfp4_w4a8<float, has_bias>(
-            A, B1, C1, Btmp1, C32, As, Bs1, Bshift1, B1_bias, m_size, n_size, K, K, BLOCK_N, use_brgemm, do_unpack);
+            A,
+            B1,
+            C1,
+            Btmp1,
+            C32,
+            As,
+            Azp,
+            Bs1,
+            Bshift1,
+            B1_bias,
+            m_size,
+            n_size,
+            K,
+            K,
+            BLOCK_N,
+            use_brgemm,
+            do_unpack);
 
         apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
       });
@@ -353,10 +393,13 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
     });
   });
 
+  const int64_t KB2 = mxfp4_w4a8_num_act_groups(N);
+
   // quantize ic1 to uint8, [M * topk, N]
   at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
     for (int64_t m = begin; m < end; ++m) {
-      quantize_row_int8<scalar_t>(Aq_tmp + m * N, As_tmp[m], ic1 + m * N, N);
+      quantize_row_uint8_asym_grouped<scalar_t>(
+          Aq_tmp + m * N, As_tmp + m * KB2, Azp_tmp + m * KB2, ic1 + m * N, N, kMxfp4W4A8ActGroupSize);
     }
   });
 
@@ -386,7 +429,8 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
         is_brgemm_used = is_brgemm_used || use_brgemm;
 
         const uint8_t* __restrict__ A = Aq_tmp + offsets[mb] * IC;
-        const float* __restrict__ As = As_tmp + offsets[mb];
+        const float* __restrict__ As = As_tmp + offsets[mb] * KB2;
+        const int32_t* __restrict__ Azp = Azp_tmp + offsets[mb] * KB2;
         const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
 
         int32_t expert_id = expert_ids[mb];
@@ -404,6 +448,7 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
             B_thread + nb_offset * BLOCK_N * IC,
             C32,
             As,
+            Azp,
             Bs,
             Bshift,
             B_bias,
@@ -444,6 +489,7 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
       uint8_t* __restrict__ A_tmp,                             \
       uint8_t* __restrict__ Aq_tmp,                            \
       float* __restrict__ As_tmp,                              \
+      int32_t* __restrict__ Azp_tmp,                           \
       int8_t* __restrict__ B_tmp,                              \
       const TYPE* __restrict__ input,                          \
       const uint8_t* __restrict__ packed_w1,                   \

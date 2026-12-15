@@ -311,6 +311,50 @@ class TestGemm(CustomTestCase):
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
 
     @parametrize(
+        M=[1, 4, 11],
+        N=[128],
+        K=[512, 1088],
+        has_bias=[False, True],
+        dtype=[torch.bfloat16, torch.float16],
+    )
+    def test_mxfp4_w4a8_gemm(self, M, N, K, has_bias, dtype):
+        from sglang.srt.layers.amx_utils import CPUQuantMethod
+
+        torch.manual_seed(0)
+        # Include asymmetric positive shift and an outlier channel to exercise
+        # grouped asymmetric uint8 activation quantization.
+        A = (torch.randn((M, K), dtype=torch.float32) * 0.1 + 0.25).to(dtype)
+        A[:, 0] = 3.5
+
+        Bq = torch.randint(0, 256, (N, K // 2), dtype=torch.uint8)
+        Bs = torch.randint(123, 127, (N, K // 32), dtype=torch.uint8)
+        Bdq = MXFP4QuantizeUtil.dequantize(Bq, torch.bfloat16, Bs)
+
+        B_packed, ch_scales, group_shifts = (
+            torch.ops.sgl_kernel.convert_mxfp4_weight_packed(
+                Bq, Bs, CPUQuantMethod.MXFP4_W4A8_INT8
+            )
+        )
+        bias = torch.randn(N, dtype=torch.float32) * 0.05 if has_bias else None
+
+        ref = torch.matmul(A.float(), Bdq.float().t())
+        if bias is not None:
+            ref = ref + bias.view(1, -1)
+
+        out = torch.ops.sgl_kernel.mxfp4_w4a8_scaled_mm_cpu(
+            A, B_packed, ch_scales, group_shifts, bias
+        )
+        self.assertEqual(out.dtype, dtype)
+        rel_l2 = (out.float() - ref).norm() / ref.norm()
+        self.assertLess(rel_l2.item(), 0.02, f"MXFP4 W4A8 GEMM rel_l2={rel_l2:.5f}")
+
+        if M > 1:
+            out_single = torch.ops.sgl_kernel.mxfp4_w4a8_scaled_mm_cpu(
+                A[:1].contiguous(), B_packed, ch_scales, group_shifts, bias
+            )
+            torch.testing.assert_close(out[:1], out_single, atol=0, rtol=0)
+
+    @parametrize(
         M=[1, 32, 129], N=[4096], K=[4096], group_size=[128], has_bias=[False, True]
     )
     def test_int4_awq_gemm(self, M, N, K, group_size, has_bias):

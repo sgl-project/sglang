@@ -513,7 +513,7 @@ class TestFusedExperts:
     @pytest.mark.parametrize("m", [1, 4, 32])
     @pytest.mark.parametrize("activation", ["silu", "gelu", "swiglu"])
     def test_mxfp4_w4a8_int8_moe(self, m, activation):
-        e, n, k, topk = 4, 128, 256, 2
+        e, n, k, topk = 4, 640, 640, 2
         with_bias = activation == "swiglu"
         a = torch.randn((m, k), dtype=dtype) / 10
         w1_u8 = torch.randint(0, 256, (e, 2 * n, k // 2), dtype=torch.uint8)

@@ -716,6 +716,7 @@ struct MoeScratch {
   void* ic2 = nullptr;
   uint8_t* Aq_tmp = nullptr;
   float* As_tmp = nullptr;
+  int32_t* Azp_tmp = nullptr;
 };
 
 MoeScratch alloc_moe_scratch(
@@ -737,12 +738,16 @@ MoeScratch alloc_moe_scratch(
   // M-dependent scratch second.
   const bool need_act_quant = quant == CPUQuantMethod::INT8_W8A8 || quant == CPUQuantMethod::MXFP4_W4A8_INT8 ||
                               quant == CPUQuantMethod::INT4_W4A8;
+  const bool need_act_zp = quant == CPUQuantMethod::MXFP4_W4A8_INT8;
+  const int64_t act_scale_elems =
+      need_act_zp ? std::max(M * mxfp4_w4a8_num_act_groups(K), M * topk * mxfp4_w4a8_num_act_groups(N)) : M * topk;
 
   const size_t off_align = ws.reserve<int32_t>(align_elems);
   const size_t off_ic1 = ws.reserve<uint16_t>(M * topk * N);
   const size_t off_ic2 = ws.reserve<uint16_t>(M * topk * K);
   const size_t off_Aq = need_act_quant ? ws.reserve<uint8_t>(std::max(M * K, M * topk * N)) : 0;
-  const size_t off_As = need_act_quant ? ws.reserve<float>(M * topk) : 0;
+  const size_t off_As = need_act_quant ? ws.reserve<float>(act_scale_elems) : 0;
+  const size_t off_Azp = need_act_zp ? ws.reserve<int32_t>(act_scale_elems) : 0;
 
   ws.allocate();
 
@@ -754,6 +759,7 @@ MoeScratch alloc_moe_scratch(
       ws.ptr<void>(off_ic2),
       need_act_quant ? ws.ptr<uint8_t>(off_Aq) : nullptr,
       need_act_quant ? ws.ptr<float>(off_As) : nullptr,
+      need_act_zp ? ws.ptr<int32_t>(off_Azp) : nullptr,
   };
 }
 
@@ -1066,6 +1072,7 @@ at::Tensor fused_experts_cpu(
           static_cast<uint8_t*>(buf.A_tmp),
           buf.Aq_tmp,
           buf.As_tmp,
+          buf.Azp_tmp,
           static_cast<int8_t*>(buf.B_tmp),
           hidden_states.data_ptr<scalar_t>(),
           packed_w1.data_ptr<uint8_t>(),

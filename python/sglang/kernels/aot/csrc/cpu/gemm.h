@@ -121,6 +121,14 @@ constexpr bool operator==(int64_t a, CPUQuantAlgo b) {
   return a == static_cast<int64_t>(b);
 }
 
+// K-block group size for MXFP4 W4A8 asymmetric uint8 activation quantization.
+// Multiple of 64 (AMX INT8 tile K) and 32 (MXFP4 weight group size).
+constexpr int64_t kMxfp4W4A8ActGroupSize = 512;
+
+inline int64_t mxfp4_w4a8_num_act_groups(int64_t K) {
+  return div_up(K, kMxfp4W4A8ActGroupSize);
+}
+
 inline int64_t get_row_size(CPUQuantMethod quant, int64_t K) {
   switch (quant) {
     case CPUQuantMethod::INT8_W8A8:
@@ -128,7 +136,7 @@ inline int64_t get_row_size(CPUQuantMethod quant, int64_t K) {
     case CPUQuantMethod::MXFP4_W4A16:
       return K >> 1;
     case CPUQuantMethod::MXFP4_W4A8_INT8:
-      return (K >> 1) + sizeof(int32_t);
+      return (K >> 1) + mxfp4_w4a8_num_act_groups(K) * static_cast<int64_t>(sizeof(int32_t));
     default:
       return K;
   }
@@ -333,6 +341,7 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
     uint8_t* __restrict__ A_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
+    int32_t* __restrict__ Azp_tmp,
     int8_t* __restrict__ B_tmp,
     const scalar_t* __restrict__ input,
     const uint8_t* __restrict__ packed_w1,
@@ -522,6 +531,7 @@ void tinygemm_kernel_mxfp4_w4a8(
     int8_t* __restrict__ Btmp,
     int32_t* __restrict__ Ctmp,
     const float* __restrict__ As,
+    const int32_t* __restrict__ Azp,
     const float* __restrict__ Bs,
     const uint8_t* __restrict__ group_shifts,
     const float* __restrict__ Bbias,
