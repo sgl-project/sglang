@@ -109,7 +109,7 @@ def attach(model: torch.nn.Module) -> None:
     from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet
     from sglang.srt.utils import logger
 
-    nbytes, layers = 0, 0
+    nbytes, layers, by_k = 0, 0, {}
     for module in model.modules():
         if getattr(module, "_q38_mtp_is_nextn", False) or getattr(module, "is_nextn", False):
             continue
@@ -119,12 +119,18 @@ def attach(model: torch.nn.Module) -> None:
             module._q38_fp8d_inproj = quantize_weight_amd_exact(w)
             module._q38_fp8d_qkvz_width = module.in_proj_qkvz.weight.shape[0]
             nbytes += w.numel() + _attach_linear(module.out_proj)
+            by_k.setdefault(w.shape[1], module._q38_fp8d_inproj)
+            by_k.setdefault(module.out_proj._q38_fp8d[0].shape[1], module.out_proj._q38_fp8d)
             layers += 1
         elif getattr(module, "is_qsa", False) and hasattr(module, "qkv_proj"):
             nbytes += _attach_linear(module.qkv_proj)
             nbytes += _attach_linear(module.indexer.index_qk_proj)
             nbytes += _attach_linear(module.o_proj)
             layers += 1
+    # Compile the GEMM and the quant JIT now, not inside the first prefill graph capture.
+    for k, (wq, ws) in by_k.items():
+        gemm(torch.zeros(MIN_ROWS, k, dtype=torch.bfloat16, device=wq.device), wq, ws)
+    torch.cuda.synchronize()
     torch.cuda.empty_cache()
     logger.info(
         "Q38_FP8D attached layers=%d fp8_bytes=%.2f GB min_rows=%d gemm=%s inproj=%s",
