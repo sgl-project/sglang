@@ -58,18 +58,18 @@ class MultimodalHashExecutor:
     async def set_pad_values(
         self, items: list[MultimodalDataItem], *, host_only: bool = False
     ) -> None:
+        hash_in_executor = not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
         cpu_items = []
         for item in items:
             if not isinstance(item, MultimodalDataItem):
                 continue
+            if item.identity is not None:
+                item.set_pad_value()
+                continue
             on_host = _is_cpu_feature(
                 (item.feature, item.precomputed_embeddings, item.model_specific_data)
             )
-            if (
-                item.identity is None
-                and on_host
-                and not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
-            ):
+            if on_host and hash_in_executor:
                 cpu_items.append(item)
             elif on_host or not host_only:
                 item.set_pad_value()
