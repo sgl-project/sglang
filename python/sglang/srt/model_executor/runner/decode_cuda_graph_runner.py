@@ -74,6 +74,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
 )
+from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -301,6 +302,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _skip_glued_replay_view = False
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
     dp_real_rows: Optional[torch.Tensor] = None
+    _moe_dp_live: Optional[torch.Tensor] = None
+    _paired_dp = None
 
     def __init__(
         self,
@@ -461,6 +464,33 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.ragged_verify_mode
             else None
         )
+        # The collective counts must stay padded. Keep independent live counts
+        # for expert selection, with a fixed address across graph replays.
+        if (
+            self.device_module is torch.cuda
+            and self.require_mlp_tp_gather
+            and self.num_dp_ranks == get_parallel().attn_dp_size == 4
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and model_runner.spec_algorithm.is_dspark()
+            and not model_runner.is_draft_worker
+            and not self.ragged_verify_mode
+            and not self.enable_two_batch_overlap
+            and not self.enable_torch_compile
+            and model_runner.lora_manager is None
+            and self.captured_req_width == 6
+            and getattr(model_runner.model_config.hf_config, "model_type", None)
+            == "deepseek_v41"
+            and not get_exec().deterministic.enable_deterministic_inference
+            and get_moe_runner_backend().is_humming()
+        ):
+            self._moe_dp_live = torch.full(
+                (4,), 2**20, dtype=torch.int32, device=model_runner.device
+            )
+            from sglang.srt.models.deepseek_common.paired_dp import PairedDpTransport
+
+            self._paired_dp = PairedDpTransport.create(
+                model_runner.model_config.hf_config, self._moe_dp_live
+            )
         self._ragged_graph_size = 0
         # Per-tier capture layouts; their verify_lens / qo_indptr tensors are
         # baked into the captured graphs and refreshed in place each replay.
@@ -530,6 +560,34 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         # Select device capabilities before allocating static inputs.
         self.backend = resolve_decode_backend(self)
+        self._peer_verify_head = None
+        if (
+            self.device_module is torch.cuda
+            and self.require_mlp_tp_gather
+            and self.num_dp_ranks == 4
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and model_runner.spec_algorithm.is_dspark()
+            and not self.ragged_verify_mode
+            and not self.enable_two_batch_overlap
+            and not self.enable_torch_compile
+            and not self.disable_padding
+            and not isinstance(self.backend, BaseBreakableGraphBackend)
+            and model_runner.lora_manager is None
+            and self.captured_req_width == (5 if model_runner.is_draft_worker else 6)
+            and getattr(model_runner.model_config.hf_config, "model_type", None)
+            == "deepseek_v41"
+            and not get_exec().deterministic.enable_deterministic_inference
+            and model_runner.model_config.dtype == torch.bfloat16
+        ):
+            from sglang.srt.layers.communication.dsv41_projection import (
+                make_peer_verify_head,
+            )
+
+            self._peer_verify_head = make_peer_verify_head(
+                vocab_size=model_runner.model_config.vocab_size,
+                hidden_size=model_runner.model_config.hidden_size,
+                draft=model_runner.is_draft_worker,
+            )
 
         # --- buffers ---------------------------------------------------
         logits_buffer_rows = self._next_token_logits_buffer_capacity_rows(
@@ -1457,7 +1515,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     self.uocr_graph_io.record_prologue(forward_batch)
                 # Debug replay retains this callback beyond the capture scope.
                 with forward_context(
-                    ForwardContext(attn_backend=attn_backend),
+                    ForwardContext(
+                        attn_backend=attn_backend,
+                        # Both runners key by the maximum DP batch size. Idle
+                        # ranks replay the same graph including its folded tail.
+                        peer_verify=(self._peer_verify_head, num_tokens)
+                        if self._peer_verify_head is not None
+                        and bs in (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16)
+                        and forward_batch.dp_padding_mode.is_max_len()
+                        else None,
+                        moe_dp_live=(self._moe_dp_live, num_tokens)
+                        if self._moe_dp_live is not None
+                        and forward_batch.dp_padding_mode.is_max_len()
+                        else None,
+                    ),
                     forward_batch=forward_batch,
                 ):
                     if forward_batch.lora_ids is not None:
@@ -1510,12 +1581,31 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 self.model_runner.model, forward_batch.input_ids, state
                             )
 
-                    out = forward(
-                        forward_batch.input_ids,
-                        forward_batch.positions,
-                        forward_batch,
-                        **kwargs,
-                    )
+                    pair = self._paired_dp
+                    if pair is not None and pair.eligible(forward_batch, num_tokens):
+                        forward_batch._paired_dp = pair
+                    else:
+                        pair = None
+                    try:
+                        out = forward(
+                            forward_batch.input_ids,
+                            forward_batch.positions,
+                            forward_batch,
+                            **kwargs,
+                        )
+                        if pair is not None:
+                            layers = self.model_runner.model_config.hf_config.num_hidden_layers
+                            direct = pair.finish(layers)
+                            if torch.cuda.is_current_stream_capturing():
+                                logger.info(
+                                    "Captured DP4 mHC exchange for %d rows, %d layers (%d direct)",
+                                    num_tokens,
+                                    layers,
+                                    direct,
+                                )
+                    finally:
+                        if pair is not None:
+                            del forward_batch._paired_dp
                     self._run_capture_tail_hooks(out, forward_batch, num_tokens)
                     return out
 
@@ -2070,6 +2160,28 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self._draft_metadata_glue and fb_view.out_cache_loc is not None:
             fb_view.out_cache_loc = self.buffers.out_cache_loc[:num_tokens]
 
+    def _update_verify_moe_rows(self, forward_batch: ForwardBatch) -> None:
+        # The same raw request counts as _max_dp_batch_size, including idle
+        # ranks. Only routing uses these bounds. Collectives keep their stride.
+        counts = forward_batch.original_global_num_tokens_cpu
+        width = self.captured_req_width
+        stride = self._replay_graph_key.size * width
+        if (
+            counts is None
+            or len(counts) != 4
+            or min(counts) < 0
+            or max(counts) * width > stride
+        ):
+            self._moe_dp_live.fill_(stride)
+            return
+        live = torch.tensor(
+            [n * width for n in counts],
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=True,
+        )
+        self._moe_dp_live.copy_(live, non_blocking=True)
+
     def execute(
         self,
         forward_batch: ForwardBatch,
@@ -2105,6 +2217,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
+            if self._moe_dp_live is not None:
+                self._update_verify_moe_rows(forward_batch)
             output = self.backend.replay(self._replay_graph_key, forward_batch)
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:

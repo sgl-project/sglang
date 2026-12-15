@@ -32,6 +32,9 @@ def _hc_combine_norm(
     SP: tl.constexpr,
     EPS: tl.constexpr,
     PARTS: tl.constexpr,
+    Y1=None,
+    Y2=None,
+    Y3=None,
 ):
     row, part = tl.program_id(0), tl.program_id(1)
     h = tl.arange(0, 8192)
@@ -42,7 +45,13 @@ def _hc_combine_norm(
     # The unfused combine stores BF16 before RMSNorm reads it.
     value = value.to(tl.bfloat16).to(tl.float32)
     inv_rms = tl.rsqrt(tl.sum(value * value, 0) / 5120 + EPS)
-    tl.store(Y + row * 5120 + h, value * inv_rms * weight, mask)
+    result = (value * inv_rms * weight).to(tl.bfloat16)
+    offset = row * 5120 + h
+    tl.store(Y + offset, result, mask)
+    if Y1 is not None:
+        tl.store(Y1 + offset, result, mask)
+        tl.store(Y2 + offset, result, mask)
+        tl.store(Y3 + offset, result, mask)
 
 
 @triton.jit
@@ -65,7 +74,7 @@ def _hc_combine_norm_prefill(
 
 
 def hc_combine_norm(
-    x: torch.Tensor, pre: torch.Tensor, weight: torch.Tensor, eps: float
+    x: torch.Tensor, pre: torch.Tensor, weight: torch.Tensor, eps: float, peers=None
 ) -> torch.Tensor:
     """Fuse four-stream combine and RMSNorm for BF16 batches of width 5120.
 
@@ -76,7 +85,12 @@ def hc_combine_norm(
     assert pre.shape == (m, 4) and pre.stride(1) == 1
     assert weight.shape == (5120,) and weight.is_contiguous()
     assert x.dtype == weight.dtype == torch.bfloat16 and x.stride(1) == 1
-    y = torch.empty((m, 5120), dtype=x.dtype, device=x.device)
+    if peers is not None:
+        assert m <= 96 and len(peers) == 4
+        y, *remote = peers
+    else:
+        y = torch.empty((m, 5120), dtype=x.dtype, device=x.device)
+        remote = []
     if m >= 4096:
         _hc_combine_norm_prefill[(m,)](
             x, pre, weight, y, x.stride(0), pre.stride(0), eps, num_warps=4
@@ -87,7 +101,7 @@ def hc_combine_norm(
     # enough rows to split the 5120 columns fewer ways.
     parts = _parts_for(m, 5120)
     _hc_combine_norm[(m, parts)](
-        x, pre, weight, y, x.stride(0), pre.stride(0), eps, parts, num_warps=8
+        x, pre, weight, y, x.stride(0), pre.stride(0), eps, parts, *remote, num_warps=8
     )
     return y
 

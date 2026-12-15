@@ -240,6 +240,7 @@ def _draft_step(
     sharded_accept: bool,
     sm120_fold: Optional[tuple[torch.Tensor, torch.Tensor]],
     last_step: bool,
+    peer_bias=None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     activation = markov_head.step_logits_activation
     # The fused kernel has no vocab mask, and softcap rounding can tie its argmax.
@@ -285,7 +286,15 @@ def _draft_step(
         if sharded_accept and activation is None
         else None
     )
-    if folded is None:
+    if peer_bias is not None:
+        # The stateless V4 head keeps its original embedding and token checks.
+        fold = None
+        bias = peer_bias(
+            markov_head.get_prev_embeddings(prev_tokens),
+            markov_head.markov_w2.weight,
+            last_step=last_step,
+        )
+    elif folded is None:
         fold = None
         bias, state = markov_head.step_bias(
             prev_tokens, hidden_states=hidden_states, state=state
@@ -341,6 +350,7 @@ def draft_markov_block(
     logits_out: Optional[torch.Tensor] = None,
     greedy_draft: bool = False,
     sharded_accept: bool = False,
+    peer_bias=None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Returns the drafted tokens and the [bs, gamma, width] step logits, written
     to ``logits_out`` or allocated here; width is the vocab, or this rank's vocab
@@ -392,6 +402,7 @@ def draft_markov_block(
             sharded_accept=sharded_accept,
             sm120_fold=sm120_fold,
             last_step=step == gamma - 1,
+            peer_bias=peer_bias,
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
         draft_tokens.append(prev_tokens)

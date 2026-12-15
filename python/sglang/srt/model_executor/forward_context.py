@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     import torch
 
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+    from sglang.srt.layers.communication.dsv41_projection import PeerVerifyHead
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
     from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -53,6 +54,10 @@ class ForwardContext:
     tbo_parent_token_range: Optional[tuple[int, int]] = None
     # This DP rank's first parent row when the child's MoE sees gathered rows.
     tbo_parent_dp_offset: Optional[int] = None
+    # Unpadded token counts and fixed rank stride of a DP verification graph.
+    moe_dp_live: Optional[tuple[torch.Tensor, int]] = None
+    # A slot owned by this runner and the fixed row count of this graph key.
+    peer_verify: Optional[tuple[PeerVerifyHead, int]] = None
 
 
 _current: Optional[ForwardContext] = None

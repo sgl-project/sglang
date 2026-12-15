@@ -659,6 +659,7 @@ class LogitsProcessor(nn.Module):
     ):
         super().__init__()
         self.config = config
+        self._is_dsv41 = getattr(config, "model_type", None) == "deepseek_v41"
         self.vocab_size = config.vocab_size
         # Columns at [valid_vocab_size:] are padding, masked to -inf.
         self.valid_vocab_size: Optional[int] = None
@@ -1914,6 +1915,26 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
+                if (
+                    self._is_dsv41
+                    and lhs.is_cuda
+                    and not torch.compiler.is_compiling()
+                    and self.use_attn_tp_group
+                    and self.attn_tp_size == 1
+                    and self._lm_head_vp_group is None
+                    and self.logit_scale is None
+                    and not self.final_logit_softcapping
+                    and embedding_bias is None
+                    and hidden_states.dtype == torch.bfloat16
+                    and getattr(lm_head, "tp_size", None) == 1
+                ):
+                    from sglang.srt.layers.communication.dsv41_projection import (
+                        try_peer_verify_logits,
+                    )
+
+                    peer_logits = try_peer_verify_logits(lhs, lm_head.weight, out=out)
+                    if peer_logits is not None:
+                        return peer_logits
                 if out is not None and out.dtype == lm_head.weight.dtype:
                     logits = torch.matmul(lhs, lm_head.weight.T, out=out)
                 else:

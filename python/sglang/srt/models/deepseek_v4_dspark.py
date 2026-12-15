@@ -705,6 +705,8 @@ class DSparkV4StageMixin:
 
 
 class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
+    is_dspark_draft = True
+
     def _run_boundary_attention(
         self, hidden_states, positions, forward_batch, quantized
     ):
@@ -825,7 +827,13 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             torch.cuda.Stream()
             if use_multi_stream
             and torch.version.cuda is not None
-            and get_platform().is_blackwell
+            and (
+                get_platform().is_blackwell
+                or (
+                    get_platform().is_sm90
+                    and getattr(config, "model_type", None) == "deepseek_v41"
+                )
+            )
             and getattr(config, "hc_pre_from_prev_sublayer", False)
             else None
         )
@@ -1072,7 +1080,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if self._use_fp32_lm_head and weight.is_floating_point():
             local_logits = F.linear(x.float(), weight.float())
         else:
-            local_logits = project_through_lm_head(x, self.lm_head)
+            local_logits = project_through_lm_head(
+                x,
+                self.lm_head,
+                allow_peer_verify=getattr(self.config, "model_type", None)
+                == "deepseek_v41",
+            )
         if self._opt_markov_w2_tp_shard:
             return local_logits
         vp_group = lm_head_vp_group()

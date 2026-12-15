@@ -2247,6 +2247,7 @@ def _hc_mix_stats_partial_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    BF16_TF32: tl.constexpr = False,
 ):
     """Mixing dot products and row sum of squares over one K slice."""
     pid_m = tl.program_id(0)
@@ -2272,7 +2273,22 @@ def _hc_mix_stats_partial_kernel(
             mask=mask_n[None, :] & mask_k[:, None],
             other=0.0,
         ).to(tl.float32)
-        acc += tl.dot(x_tile, w_tile, input_precision=DOT_PRECISION)
+        if BF16_TF32:
+            # BF16 is exact in TF32, so the activation residual in tf32x3
+            # vanishes. Match Triton's weight rounding and low-first order.
+            w_hi = tl.inline_asm_elementwise(
+                "cvt.rna.tf32.f32 $0, $1;",
+                constraints="=r,r",
+                args=[w_tile],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
+            lo = tl.dot(x_tile, w_tile - w_hi, input_precision="tf32")
+            lo = tl.where(lo != lo, 0.0, lo)
+            acc += tl.dot(x_tile, w_hi, lo, input_precision="tf32")
+        else:
+            acc += tl.dot(x_tile, w_tile, input_precision=DOT_PRECISION)
         sq += tl.sum(x_tile * x_tile, axis=1)
     tl.store(
         part_mix_ptr + (pid_s * M + offs_m[:, None]) * MIX + offs_n[None, :],
@@ -2448,6 +2464,7 @@ def _hc_mix_reduce_sinkhorn_kernel(
     ITERS: tl.constexpr,
     EPS: tl.constexpr,
     part_mix_residual_ptr,
+    PACKED: tl.constexpr = False,
 ):
     """One CTA per row keeps the sinkhorn reductions two-dimensional."""
     row = tl.program_id(0)
@@ -2457,23 +2474,40 @@ def _hc_mix_reduce_sinkhorn_kernel(
     jj = j[:, None]
     kk = j[None, :]
 
-    a_pre = tl.zeros([HC], dtype=tl.float32)
-    a_post = tl.zeros([HC], dtype=tl.float32)
-    a_comb = tl.zeros([HC, HC], dtype=tl.float32)
-    sq = tl.zeros([], dtype=tl.float32)
-    for s in tl.static_range(NUM_SLICES):
-        off = (s * m + row) * MIX
-        v_pre = tl.load(part_mix_ptr + off + j)
-        v_post = tl.load(part_mix_ptr + off + HC + j)
-        v_comb = tl.load(part_mix_ptr + off + 2 * HC + jj * HC + kk)
-        if part_mix_residual_ptr is not None:
-            v_pre += tl.load(part_mix_residual_ptr + off + j)
-            v_post += tl.load(part_mix_residual_ptr + off + HC + j)
-            v_comb += tl.load(part_mix_residual_ptr + off + 2 * HC + jj * HC + kk)
-        a_pre += v_pre
-        a_post += v_post
-        a_comb += v_comb
-        sq += tl.load(part_sq_ptr + s * m + row)
+    if PACKED:
+        # One coalesced load for all 24 coefficients per slice. Preserve the
+        # accumulation order and redistribute the lanes only after the sum.
+        tl.static_assert(HC == 4 and MIX == 24)
+        lane = tl.arange(0, 32)
+        acc = tl.zeros([32], dtype=tl.float32)
+        sq = tl.zeros([], dtype=tl.float32)
+        for s in tl.static_range(NUM_SLICES):
+            off = (s * m + row) * MIX
+            acc += tl.load(part_mix_ptr + off + lane, lane < MIX, other=0.0)
+            sq += tl.load(part_sq_ptr + s * m + row)
+        a_pre = tl.gather(acc, j, axis=0)
+        a_post = tl.gather(acc, HC + j, axis=0)
+        a_comb = tl.reshape(
+            tl.gather(acc, 2 * HC + tl.arange(0, HC * HC), axis=0), (HC, HC)
+        )
+    else:
+        a_pre = tl.zeros([HC], dtype=tl.float32)
+        a_post = tl.zeros([HC], dtype=tl.float32)
+        a_comb = tl.zeros([HC, HC], dtype=tl.float32)
+        sq = tl.zeros([], dtype=tl.float32)
+        for s in tl.static_range(NUM_SLICES):
+            off = (s * m + row) * MIX
+            v_pre = tl.load(part_mix_ptr + off + j)
+            v_post = tl.load(part_mix_ptr + off + HC + j)
+            v_comb = tl.load(part_mix_ptr + off + 2 * HC + jj * HC + kk)
+            if part_mix_residual_ptr is not None:
+                v_pre += tl.load(part_mix_residual_ptr + off + j)
+                v_post += tl.load(part_mix_residual_ptr + off + HC + j)
+                v_comb += tl.load(part_mix_residual_ptr + off + 2 * HC + jj * HC + kk)
+            a_pre += v_pre
+            a_post += v_post
+            a_comb += v_comb
+            sq += tl.load(part_sq_ptr + s * m + row)
     rsqrt = 1.0 / tl.sqrt(sq * inv_k + rms_eps)
 
     s0 = tl.load(scale_ptr + 0)
@@ -2504,6 +2538,8 @@ def hc_mix_stats_sinkhorn(
     sinkhorn_iters: int,
     rms_eps: float,
     hc_eps: float,
+    *,
+    packed: bool = False,
 ):
     """Fuse the reduce and sinkhorn stages of hc_mix_stats followed by hc_split_sinkhorn.
 
@@ -2532,6 +2568,14 @@ def hc_mix_stats_sinkhorn(
     if block_k == 32:
         # SM120's 8-row tile changes rounding relative to 16/32-row batches.
         block_m = max(16, block_m)
+    bf16_projection = (
+        packed
+        and x_flat.dtype == torch.bfloat16
+        and 1 < m < 32
+        and k == 20480
+        and get_platform().is_sm90
+        and not is_batch_invariant_mode_enabled()
+    )
     _hc_mix_stats_partial_kernel[(triton.cdiv(m, block_m), num_slices)](
         x_flat,
         hc_fn,
@@ -2547,6 +2591,7 @@ def hc_mix_stats_sinkhorn(
         BLOCK_M=block_m,
         BLOCK_K=block_k,
         DOT_PRECISION=_HC_MIX_DOT_PRECISION,
+        BF16_TF32=bf16_projection,
         num_warps=_HC_MIX_NUM_WARPS,
         num_stages=_HC_MIX_NUM_STAGES,
     )
@@ -2585,6 +2630,7 @@ def hc_mix_stats_sinkhorn(
         ITERS=sinkhorn_iters,
         EPS=hc_eps,
         part_mix_residual_ptr=None,
+        PACKED=packed,
         num_warps=1,
     )
     return pre, post, comb

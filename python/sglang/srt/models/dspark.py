@@ -143,7 +143,9 @@ def gather_and_crop_vocab(
     return full_logits[..., : int(lm_head.org_vocab_size)]
 
 
-def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+def project_through_lm_head(
+    hidden: torch.Tensor, lm_head: nn.Module, *, allow_peer_verify: bool = False
+) -> torch.Tensor:
     """Project draft hidden states through the target head; a quantized head
     stores `weight` packed, so it needs its own kernel instead of a matmul."""
     quant_method = lm_head.quant_method
@@ -164,6 +166,20 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     hidden = hidden.to(weight.dtype)
     if sm12x_bf16_lm_head_applies(x=hidden, weight=weight):
         return sm12x_bf16_lm_head(x=hidden, weight=weight)
+    if (
+        allow_peer_verify
+        and dtype is None
+        and hidden.is_cuda
+        and not torch.compiler.is_compiling()
+        and getattr(lm_head, "tp_size", None) == 1
+    ):
+        from sglang.srt.layers.communication.dsv41_projection import (
+            try_peer_verify_logits,
+        )
+
+        peer_logits = try_peer_verify_logits(hidden, weight)
+        if peer_logits is not None:
+            return peer_logits
     return torch.matmul(hidden, weight.T)
 
 

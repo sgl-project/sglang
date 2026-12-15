@@ -145,6 +145,7 @@ class DsparkDraftSampler:
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits = bound_strategy.step_logits
+        self._peer_bias = None
         self._markov_walker = markov_walker
         if markov_walker is not None:
             self._init_markov_walker(markov_walker)
@@ -260,7 +261,27 @@ class DsparkDraftSampler:
             # step of the default walk.
             draft_tokens = self._tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, draft_tokens)
             return draft_tokens, confidence_features
+        peer_bias = None
+        if self._peer_bias is not None:
+            from sglang.srt.model_executor.forward_context import (
+                get_forward_context,
+                has_forward_context,
+            )
+
+            # The runner publishes this slot only on serialized, non-breakable
+            # MAX_LEN graphs. Idle ranks capture and replay the same padded bs.
+            slot = get_forward_context().peer_verify if has_forward_context() else None
+            if (
+                slot is not None
+                and slot[1] == 5 * bs
+                and 0 < bs <= self._peer_bias.max_bs
+                and base_logits.shape == (bs, 5, self._peer_bias.vocab)
+            ):
+                peer_bias = self._peer_bias
+                if torch.cuda.is_current_stream_capturing():
+                    logger.info("Captured DP4 Markov projection for %d rows", bs)
         draft_tokens, _ = draft_markov_block(
+            peer_bias=peer_bias,
             markov_head=self.markov_head,
             base_logits=base_logits,
             anchor_tokens=anchor,
@@ -276,6 +297,70 @@ class DsparkDraftSampler:
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features
+
+
+def _make_peer_bias(sampler: DsparkDraftSampler):
+    from sglang.srt.runtime_context import get_exec, get_parallel
+
+    parallel = get_parallel()
+    layout = sampler._base_logits_layout
+    # A TARGET_LAYOUT MoE draft participates on every DP rank. Only the
+    # logits subphase uses the local attention group.
+    if not (
+        torch.version.cuda is not None
+        and parallel.tp_size == parallel.attn_dp_size == 4
+        and parallel.attn_tp_size == parallel.attn_cp_size == parallel.pp_size == 1
+        and parallel.tp_group.world_size == 4
+    ):
+        return None
+
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.distributed.device_communicators.symm_workspace import (
+        _on_all_ranks,
+        is_multicast_supported,
+    )
+    from sglang.srt.kernel_plugins.nvidia.dspark_binding import DsparkDraftStrategy
+    from sglang.srt.models.deepseek_v4_dspark import (
+        DSparkV4MarkovHead,
+        MarkovW2ShardGeometry,
+    )
+
+    group = parallel.tp_group
+    head = sampler.markov_head
+    vocab = 129280
+    eligible = (
+        layout is not None
+        and layout.local_dp
+        and layout.attn_tp_size == layout.tp_group.world_size == 1
+        and parallel.enable_dp_lm_head
+        and group.rank_in_group == parallel.attn_dp_rank
+        and sampler.gamma == sampler.query_token_num == 5
+        and not sampler.sharded_accept
+        and sampler._markov_walker is None
+        and type(sampler._draft_strategy) is DsparkDraftStrategy
+        and type(head) is DSparkV4MarkovHead
+        and head._is_dsv41
+        and head._opt_markov_w2_bf16
+        and head._tp_shard == MarkovW2ShardGeometry(1, 0, vocab, vocab, vocab)
+        and head.vocab_shard is None
+        and head.markov_rank == 256
+        and head.vocab_size == vocab
+        and head.markov_w1.weight.shape == head.markov_w2.weight.shape == (vocab, 256)
+        and head.markov_w1.weight.dtype == head.markov_w2.weight.dtype == torch.bfloat16
+        and head.markov_w1.weight.device == head.markov_w2.weight.device == group.device
+        and head.markov_w2.weight.is_contiguous()
+        and not get_exec().deterministic.enable_deterministic_inference
+        and not is_batch_invariant_mode_enabled()
+        and torch.cuda.get_device_capability(group.device) == (9, 0)
+    )
+    if not _on_all_ranks(group.cpu_group, eligible):
+        return None
+    if not is_multicast_supported(group.cpu_group, group.device):
+        return None
+
+    from sglang.srt.layers.communication.dsv41_projection import PeerMarkovBias
+
+    return PeerMarkovBias(group.device_group, device=group.device)
 
 
 def _step_logits_width(model, sharded_accept: bool) -> int:
@@ -340,6 +425,8 @@ def maybe_build_draft_sampler(
         markov_walker=markov_walker,
         base_logits_layout=base_logits_layout,
     )
+    if getattr(draft_model.markov_head, "_is_dsv41", False):
+        sampler._peer_bias = _make_peer_bias(sampler)
     if tp_rank == 0:
         logger.info(
             "DSpark draft proposal (%s) folded into the draft cuda graph%s.",

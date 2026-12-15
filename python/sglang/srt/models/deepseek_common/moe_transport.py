@@ -120,6 +120,7 @@ class MoeRowTransport(ComputeTransport):
         use_cp=None,
         moe_gather=None,
         attn_scatter=None,
+        paired_dp=None,
     ):
         self.moe_a2a_backend = get_moe_a2a_backend()
         _use_cp = is_cp_active(forward_batch) if use_cp is None else use_cp
@@ -163,7 +164,11 @@ class MoeRowTransport(ComputeTransport):
         # its output is added after returning the routed experts' local slice.
         _shared_local = None
         do_shared_local = _use_tp_moe_gather and shared_expert_runs_locally(moe)
-        if _use_cp:
+        if paired_dp is not None:
+            assert _use_tp_moe_gather and not _use_cp and not _use_tp_attn_a2a_scatter
+            assert dp_return is not None and not do_shared_local
+            hidden_states = paired_dp.gather(hidden_states)
+        elif _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
             if moe_a2a_backend.is_none():
                 hidden_states = attn_cp_interleave_gather(hidden_states)

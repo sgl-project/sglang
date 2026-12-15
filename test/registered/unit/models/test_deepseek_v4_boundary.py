@@ -17,6 +17,54 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
+class TestDpVerifyTransport(unittest.TestCase):
+    def test_only_symmetric_padded_graphs_exchange_rows(self):
+        from sglang.srt.layers.dp_attention import DpPaddingMode
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_common.paired_dp import PairedDpTransport
+
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            dp_padding_mode=DpPaddingMode.MAX_LEN,
+            global_num_tokens_cpu=[6] * 4,
+        )
+        self.assertTrue(PairedDpTransport.eligible(batch, 6))
+        for mode, padding, counts, width in (
+            (ForwardMode.DECODE, DpPaddingMode.MAX_LEN, [6] * 4, 6),
+            (ForwardMode.TARGET_VERIFY, DpPaddingMode.SUM_LEN, [6] * 4, 6),
+            (ForwardMode.TARGET_VERIFY, DpPaddingMode.MAX_LEN, [6, 0, 6, 6], 6),
+            (ForwardMode.TARGET_VERIFY, DpPaddingMode.MAX_LEN, [6] * 2, 6),
+            (ForwardMode.TARGET_VERIFY, DpPaddingMode.MAX_LEN, [102] * 4, 102),
+        ):
+            with self.subTest(mode=mode, padding=padding, counts=counts):
+                batch.forward_mode = mode
+                batch.dp_padding_mode = padding
+                batch.global_num_tokens_cpu = counts
+                self.assertFalse(PairedDpTransport.eligible(batch, width))
+
+    def test_peer_head_declines_unpublished_and_mismatched_graphs(self):
+        from sglang.srt.layers.communication.dsv41_projection import (
+            try_peer_verify_logits,
+        )
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+
+        hidden = torch.empty((6, 5120), dtype=torch.bfloat16)
+        weight = torch.empty((16, 5120), dtype=torch.bfloat16)
+        peer = Mock(max_rows=6, vocab_size=16, slot=hidden)
+        with forward_context(ForwardContext(attn_backend=None)):
+            self.assertIsNone(try_peer_verify_logits(hidden, weight))
+        with forward_context(ForwardContext(attn_backend=None, peer_verify=(peer, 6))):
+            self.assertIsNone(try_peer_verify_logits(hidden[:5], weight))
+            self.assertIsNone(try_peer_verify_logits(hidden, weight.float()))
+            self.assertIsNone(
+                try_peer_verify_logits(hidden, weight, out=torch.empty(5, 16))
+            )
+        peer.assert_not_called()
+
+
 class TestHcConsumer(unittest.TestCase):
     def test_dspark_tap_hands_materialized_stream_to_next_layer(self):
         from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
