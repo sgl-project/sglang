@@ -31,7 +31,7 @@ def _silu_and_mul_clamp_kernel(
     FP8_GRID: tl.constexpr,
     EMIT_FP8: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
+    pid_m = tl.program_id(0).to(tl.int64)
     pid_i = tl.program_id(1)
     offs = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
     mask = offs < inter_size
