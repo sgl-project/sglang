@@ -71,7 +71,7 @@ from .custom_all_reduce_utils import (
     is_weak_contiguous,
 )
 from .dpx_hier_all_reduce import DpxHierAllReduce
-from .gfx1250_fabric import probe_spx
+from .gfx1250_fabric import probe_dpx_pairs, probe_spx
 from .ring_simple_all_reduce import (
     HIER_RING_SIMPLE_BUFFER_SIZE,
     RING_SIMPLE_BUFFER_SIZE,
@@ -133,18 +133,100 @@ _INBOX_BUFFERS = 3
 # (gfx1250 SPX TP2/TP4); RCCL is faster above it. Each rank's inbox is 3 x
 # world_size x this, plus a quarter for escape masks.
 _GATHER_MAX = 8 << 20
+# The same for partition pairs over 2-4 accelerators (TP4 / TP6 / TP8)
+_PAIRS_GATHER_MAX = {4: 3 << 20, 6: 3 << 20, 8: 3 << 19}
+# Where the group has the hier ring plane, per-rank inputs above this take the
+# hier ring all-gather instead, and the gather inbox stops here (graph mode,
+# either HIP_FORCE_DEV_KERNARG): the ring beats the forwarding gather inbox from
+# 3 MB at TP4 (level at 2.75 MB) and from 2.25 MB at TP8, and RCCL from 2 MB at
+# TP4 and 3 MB at TP8 (level at 2 and 4 MB, where RCCL has its best sizes). The
+# gather slot is sized from this cutoff, and the TP8 inbox up to 256 KB depends
+# on it: 1.75 MB slots measure fastest and steadiest; 1 MB slots cost 2-3 us
+# there, and 1.5 / 2 MB 0.5-2 us, with the 8 senders' slots that far apart.
+_PAIRS_RING_GATHER_FROM = {4: 11 << 18, 8: 7 << 18}
+# Per-rank inputs above this take the gather inbox with pair forwarding
+# (push_inbox.cuh, kPairForward): each piece enters every other accelerator once
+# instead of twice, for a hop on the pair link. Up to these sizes the hop costs
+# more than it saves (5-16% at 16-128 KB, 2-5% at TP4 512-640 KB); above, it is
+# level at TP4 768 KB and 13-16% faster from 896 KB, and 13-35% at TP8 from
+# 512 KB.
+_PAIRS_GATHER_FORWARD_FROM = {4: 640 << 10, 8: 256 << 10}
+# Per-rank inputs in (low, high] take the role-split gather inbox (push_inbox.cuh,
+# kSplit: senders and receivers in blocks of their own, so no wave polls behind
+# its own pushes). At TP8 it is 2-7% faster than the combined kernel at 48-96 KB;
+# up to 32 KB it is level to 1% slower, and above 128 KB the extra blocks cost
+# 10-26%. At TP4 it is level.
+_PAIRS_GATHER_SPLIT = {8: (32 << 10, 128 << 10)}
+# Partition pairs, world size: (inbox one-shot up to, inbox two-shot up to) bytes.
+# Graph-mode crossovers against 1shot_push / 2shot_push_pairs, back to back and
+# with a late rank and a GEMM before the all-reduce alike, and with either
+# HIP_FORCE_DEV_KERNARG. Re-tune with the kernels.
+_PAIRS_INBOX_RANGES = {
+    4: (768 << 10, 3 << 19),
+    6: (384 << 10, 2 << 20),
+    8: (384 << 10, 3 << 20),
+}
+# Partition pairs across nodes (TP12 / TP16), world size: (inbox two-shot above,
+# up to) bytes. Graph-mode crossovers against the table's picks, back to back
+# and with a late rank alike: at TP16 the two-shot is 19-25% faster than
+# 2shot_push_pairs at 320-512 KB; at TP12 8-32% faster from 896 KB to 4 MB
+# (sizes that do not split into whole warp hunks per rank cost the push kernels
+# most), but 1.5 MB (+6%) and 3 MB (level). The one-shot never wins here, and
+# the gather inbox loses to RCCL outside a narrow band.
+_FABRIC_PAIRS_INBOX_RANGES = {12: (768 << 10, 4 << 20), 16: (256 << 10, 512 << 10)}
+# All-gather of partition pairs across nodes, world size: (gather inbox above,
+# up to, hier ring all-gather above) per-rank bytes; RCCL takes the rest. Above
+# _FABRIC_PAIRS_GATHER_FORWARD_FROM the gather inbox forwards through the pairs,
+# so each piece enters every other accelerator once instead of twice. Graph-mode
+# crossovers against the host's RCCL 2.32.3 on its fabric (MNNVL) path, either
+# HIP_FORCE_DEV_KERNARG: up to 16 KB RCCL is 0.1-1 us faster than the inbox,
+# whose floor is that of the inbox all-reduce (one store and one poll per peer).
+# The plain inbox is 27-36% faster than RCCL at 20-32 KB at TP16, where RCCL
+# switches protocol, and level to 3% at TP12. Above 32 KB the inbox forwards:
+# up to 128 KB in its role-split form (_FABRIC_PAIRS_GATHER_SPLIT), 7-8%
+# faster than the combined forwarding kernel and 4-9% faster than the plain
+# inbox, level with RCCL to 10% faster (RCCL 0.2 us ahead at TP16 48 KB); above,
+# where the split's extra blocks cost 8-28%, the combined kernel, 4-51% faster
+# than the plain inbox and 16-32% faster than RCCL, up to 1.75 / 2 MB, where the
+# hier ring all-gather takes over (forwarding 66.9 vs ring 85.6 us at TP16
+# 1.75 MB, 93.9 vs 87.3 at 2 MB; 53.8 vs 66.2 at TP12 2 MB, 76.1 vs 71.9 at
+# 2.5 MB). Up to 32 KB neither forwarding nor the split pays.
+_FABRIC_PAIRS_GATHER = {
+    12: (16 << 10, 2 << 20, 2 << 20),
+    16: (16 << 10, 7 << 18, 7 << 18),
+}
+_FABRIC_PAIRS_GATHER_FORWARD_FROM = {12: 32 << 10, 16: 32 << 10}
+_FABRIC_PAIRS_GATHER_SPLIT = {12: (32 << 10, 128 << 10), 16: (32 << 10, 128 << 10)}
+# kGatherMaxRoles in push_inbox.cuh: the gather inbox's role-split form keeps a
+# round count a role (senders, forwarders, receivers)
+_GATHER_ROLES = 3
 # kGatherEmpty in push_inbox.cuh, as an int32
 _GATHER_EMPTY = 0x80000001 - (1 << 32)
 
 
+def _is_partition_pair_group(group: ProcessGroup, device: torch.device) -> bool:
+    """Whether ranks 2g, 2g + 1 of ``group`` are the two partitions of gfx1250
+    accelerator g, over 2-4 accelerators (TP4 / TP6 / TP8, one node) or 6-8
+    (TP12 / TP16, across nodes). Collective."""
+    world_size = dist.get_world_size(group=group)
+    return world_size in (4, 6, 8, 12, 16) and probe_dpx_pairs(group, device) == [
+        [r, r + 1] for r in range(0, world_size, 2)
+    ]
+
+
 def default_on_gfx1250(group: ProcessGroup, device: torch.device) -> bool:
-    """Whether carv2 is the default for this gfx1250 group: the measured layout,
-    a single node of SPX accelerators with 2 or 4 ranks. Collective."""
-    if dist.get_world_size(group=group) not in _INBOX_RANGES:
+    """Whether carv2 is the default for this gfx1250 group: the measured
+    layouts, SPX accelerators with 2 or 4 ranks on a single node, and partition
+    pairs over 2-4 accelerators of a single node or 6-8 accelerators across
+    nodes (the dispatch then admits only a single fabric clique). Collective."""
+    world_size = dist.get_world_size(group=group)
+    if world_size not in (2, 4, 6, 8, 12, 16):
         return False
     if not all(in_the_same_node_as(group, source_rank=0)):
-        return False
-    return probe_spx(group, device)
+        return world_size in (12, 16) and _is_partition_pair_group(group, device)
+    if world_size in _INBOX_RANGES and probe_spx(group, device):
+        return True
+    return world_size <= 8 and _is_partition_pair_group(group, device)
 
 
 class _Gfx1250Inbox:
@@ -154,8 +236,13 @@ class _Gfx1250Inbox:
     A rank's all-reduce inbox holds three rotating buffers of one slot per rank,
     then, with a two-shot range, one all-gather slot per rank. The gather inbox
     holds three rotating buffers of one slot per rank, armed with the empty
-    marker, then their escape masks; it is not allocated when the custom
-    all-gather is off (SGLANG_USE_AITER_AG=0). Rounds are counted per wave of 32
+    marker, then their escape masks; it is not allocated without a gather range
+    or with the custom all-gather off (SGLANG_USE_AITER_AG=0), and takes per-rank
+    inputs above ``gather_min``, up to ``gather_max``; above
+    ``gather_forward_from`` (partition pairs only) it forwards through the
+    pairs, and in ``gather_split`` (low, high] it runs its role-split form. The
+    two-shot takes the sizes above ``two_shot_min``, up to ``two_shot_max``, that
+    the one-shot does not. Rounds are counted per wave of 32
     packs on this rank, so calls must run in order on one stream. Decisions depend
     on the size only, so every rank takes the same kernel.
     """
@@ -168,10 +255,16 @@ class _Gfx1250Inbox:
         world_size: int,
         one_shot_max: int,
         two_shot_max: int,
+        gather_max: int = _GATHER_MAX,
+        two_shot_min: int = 0,
+        gather_min: int = 0,
+        gather_forward_from: int = 0,
+        gather_split: Tuple[int, int] = (0, 0),
     ) -> None:
         self.rank = rank
         self.world_size = world_size
         self.one_shot_max = one_shot_max
+        self.two_shot_min = two_shot_min
         self.two_shot_max = two_shot_max
         slot_bytes = max(one_shot_max, -(-two_shot_max // world_size))
         self.slot = _ceil_align(slot_bytes // _INBOX_PACK, _INBOX_WAVE)
@@ -181,7 +274,11 @@ class _Gfx1250Inbox:
         )
         self.inbox = [slab.data_ptr() for slab in self._buffer.slabs]
         self._gather_buffer: Optional[SymmetricBuffer] = None
-        self.has_gather = envs.SGLANG_USE_AITER_AG.get()
+        self.gather_min = gather_min
+        self.gather_max = gather_max
+        self.gather_forward_from = gather_forward_from
+        self.gather_split = gather_split
+        self.has_gather = gather_max > 0 and envs.SGLANG_USE_AITER_AG.get()
         if self.has_gather:
             self._init_gather(group, device, rank, world_size)
         self.rounds = torch.zeros(
@@ -191,7 +288,7 @@ class _Gfx1250Inbox:
     def _init_gather(
         self, group: ProcessGroup, device: torch.device, rank: int, world_size: int
     ) -> None:
-        self.gather_slot = _ceil_align(_GATHER_MAX // _INBOX_PACK, _INBOX_WAVE)
+        self.gather_slot = _ceil_align(self.gather_max // _INBOX_PACK, _INBOX_WAVE)
         # packs, then a 4-byte escape word a pack
         gather_slots = _INBOX_BUFFERS * world_size * self.gather_slot
         self._gather_buffer = SymmetricBuffer(
@@ -203,8 +300,11 @@ class _Gfx1250Inbox:
         own.view(torch.int32).fill_(_GATHER_EMPTY)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
+        # one round count a wave and role (kGatherMaxRoles in push_inbox.cuh)
         self.gather_rounds = torch.zeros(
-            self.gather_slot // _INBOX_WAVE, dtype=torch.int32, device=device
+            _GATHER_ROLES * self.gather_slot // _INBOX_WAVE,
+            dtype=torch.int32,
+            device=device,
         )
 
     def choose(self, nbytes: int) -> Optional[bool]:
@@ -213,7 +313,7 @@ class _Gfx1250Inbox:
             return None
         if nbytes <= self.one_shot_max:
             return False
-        if nbytes <= self.two_shot_max:
+        if self.two_shot_min < nbytes <= self.two_shot_max:
             return True
         return None
 
@@ -232,8 +332,16 @@ class _Gfx1250Inbox:
 
     def all_gather(self, inp: torch.Tensor, out: torch.Tensor) -> None:
         module = get_all_reduce_module(inp.dtype, self.world_size)
+        nbytes = inp.numel() * inp.element_size()
         module.all_gather_inbox(
-            inp, out, self.gather_rounds, self.gather_inbox, self.gather_slot, self.rank
+            inp,
+            out,
+            self.gather_rounds,
+            self.gather_inbox,
+            self.gather_slot,
+            self.rank,
+            0 < self.gather_forward_from < nbytes,
+            self.gather_split[0] < nbytes <= self.gather_split[1],
         )
 
     def close(self) -> None:
@@ -355,6 +463,11 @@ class CustomAllReduceV2:
         self.rank = dist.get_rank(group=self.group)
         self.world_size = dist.get_world_size(group=self.group)
         spx = _is_hip and _is_gfx1250(device) and probe_spx(group, device)
+        # partition pairs over 2-4 accelerators take 2shot_push_pairs, which
+        # derives each rank's accelerator from its rank
+        self._partition_pairs = (
+            _is_hip and _is_gfx1250(device) and _is_partition_pair_group(group, device)
+        )
         base_config = get_all_reduce_config(self.world_size, spx=spx)
         if max_size is None:
             max_size = _DEFAULT_MAX_SIZE
@@ -510,6 +623,8 @@ class CustomAllReduceV2:
                 slot_bytes=hier_ring_slot_bytes,
             )
         self._inbox: Optional[_Gfx1250Inbox] = None
+        # per-rank all-gather inputs above this take the hier ring all-gather
+        self._ring_gather_from = 0
         if spx and not is_multinode and self.world_size in _INBOX_RANGES:
             self._inbox = _Gfx1250Inbox(
                 group,
@@ -518,6 +633,49 @@ class CustomAllReduceV2:
                 self.world_size,
                 *_INBOX_RANGES[self.world_size],
             )
+        elif (
+            self._partition_pairs
+            and not is_multinode
+            and self.world_size in _PAIRS_INBOX_RANGES
+        ):
+            if self._hier_ring is not None and envs.SGLANG_USE_AITER_AG.get():
+                self._ring_gather_from = _PAIRS_RING_GATHER_FROM.get(self.world_size, 0)
+            self._inbox = _Gfx1250Inbox(
+                group,
+                device,
+                self.rank,
+                self.world_size,
+                *_PAIRS_INBOX_RANGES[self.world_size],
+                self._ring_gather_from or _PAIRS_GATHER_MAX[self.world_size],
+                gather_forward_from=_PAIRS_GATHER_FORWARD_FROM.get(self.world_size, 0),
+                gather_split=_PAIRS_GATHER_SPLIT.get(self.world_size, (0, 0)),
+            )
+        elif (
+            self._partition_pairs
+            and is_multinode
+            and self.world_size in _FABRIC_PAIRS_INBOX_RANGES
+        ):
+            # all-reduce two-shot only; the all-gather splits over RCCL, the
+            # gather inbox and the hier ring all-gather by size
+            two_shot_min, two_shot_max = _FABRIC_PAIRS_INBOX_RANGES[self.world_size]
+            gather_min, gather_max, ring_gather_from = _FABRIC_PAIRS_GATHER[
+                self.world_size
+            ]
+            self._inbox = _Gfx1250Inbox(
+                group,
+                device,
+                self.rank,
+                self.world_size,
+                0,
+                two_shot_max,
+                gather_max=gather_max,
+                two_shot_min=two_shot_min,
+                gather_min=gather_min,
+                gather_forward_from=_FABRIC_PAIRS_GATHER_FORWARD_FROM[self.world_size],
+                gather_split=_FABRIC_PAIRS_GATHER_SPLIT[self.world_size],
+            )
+            if self._hier_ring is not None and envs.SGLANG_USE_AITER_AG.get():
+                self._ring_gather_from = ring_gather_from
         # only graph-input registration opens IPC handles
         self._ipc_manager: Optional[IPCManager] = (
             IPCManager() if self._supports_graph_inputs else None
@@ -635,9 +793,12 @@ class CustomAllReduceV2:
                 # runs over its own ring plane
                 self._eager_plan_cache[key] = (None, "ring_simple", False)
             else:
+                algo_name = choice.algo.algo_name
+                if self._partition_pairs and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH:
+                    algo_name = "2shot_push_pairs"
                 self._eager_plan_cache[key] = (
                     get_all_reduce_module(dtype, self.world_size),
-                    choice.algo.algo_name,
+                    algo_name,
                     choice.use_multicast,
                 )
         return self._eager_plan_cache[key]
@@ -664,26 +825,29 @@ class CustomAllReduceV2:
         return choice is not None and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
     # ------------------------------------------------------------------
-    # All-gather (gfx1250 SPX): the hooks GroupCoordinator._all_gather_into_tensor
-    # calls on a communicator that has them
+    # All-gather (gfx1250 SPX and partition pairs): the hooks
+    # GroupCoordinator._all_gather_into_tensor calls on a communicator that has them
     # ------------------------------------------------------------------
+
+    def _gather_inbox(self, nbytes: int) -> bool:
+        inbox = self._inbox
+        return (
+            inbox is not None
+            and inbox.has_gather
+            and inbox.gather_min < nbytes <= inbox.gather_max
+        )
 
     def should_custom_ag(self, inp: torch.Tensor) -> bool:
         # Every rank must decide the same way, so this looks at size and layout
         # only, never at addresses.
-        if (
-            self.disabled
-            or self._inbox is None
-            or not self._inbox.has_gather
-            or inp.dtype not in SUPPORTED_DTYPES
-        ):
+        if self.disabled or inp.dtype not in SUPPORTED_DTYPES:
             return False
         nbytes = inp.numel() * inp.element_size()
-        return (
-            0 < nbytes <= _GATHER_MAX
-            and nbytes % _INBOX_PACK == 0
-            and inp.is_contiguous()
-        )
+        if nbytes <= 0 or nbytes % _INBOX_PACK or not inp.is_contiguous():
+            return False
+        if self._gather_inbox(nbytes):
+            return True
+        return 0 < self._ring_gather_from < nbytes
 
     def all_gather_unreg(
         self, inp: torch.Tensor, out: torch.Tensor, dim: int = 0
@@ -695,7 +859,10 @@ class CustomAllReduceV2:
         if inp.data_ptr() % _INBOX_PACK:
             inp = inp.clone()
         dst = out if out.data_ptr() % _INBOX_PACK == 0 else torch.empty_like(out)
-        self._inbox.all_gather(inp, dst)
+        if self._gather_inbox(inp.numel() * inp.element_size()):
+            self._inbox.all_gather(inp, dst)
+        else:
+            self._hier_ring.all_gather(inp, dst)
         if dst is not out:
             out.copy_(dst)
         return out

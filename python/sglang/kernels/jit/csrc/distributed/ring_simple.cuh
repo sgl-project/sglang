@@ -629,6 +629,225 @@ __global__ __launch_bounds__(kRingSimpleThreads, 1) __attribute__((
   }
 }
 
+struct HierGatherParams {
+  const void* __restrict__ input;
+  void* __restrict__ output;
+  uint32_t num_vecs;  // per rank
+  uint32_t half;      // this rank's index in its partition pair
+  uint32_t accel;     // this rank's accelerator's position in the cross ring
+  HierRingWorkSpace ws;
+};
+
+/// What one all-gather copy does with each pack: where it reads (this rank's
+/// input, else a FIFO slot) and where it writes.
+template <bool kFromInput_, bool kSendX_, bool kSendP_>
+struct GatherHop {
+  static constexpr bool kFromInput = kFromInput_, kSendX = kSendX_, kSendP = kSendP_;
+};
+
+/// The all-gather over partition pairs, on the hier ring plane: rank 2g + h is
+/// partition h of the accelerator at cross position g. Each rank's input runs
+/// around the cross ring of its half, one hop per step, and every rank hands
+/// each piece it holds to its pair peer, so a piece enters every other
+/// accelerator once and reaches the second partition over the pair link
+/// (direct pushes enter it twice). At step s a rank holds the piece of the rank
+/// s positions back on its ring: it stores it, forwards it while s + 1 < m and
+/// pushes it to the peer (pair-out FIFO); the warps past the cross ones store the
+/// peer's piece from step s - 1. Bytes only, in 16-byte packs; the cross and
+/// pair-out counters carry on from (and into) the hier ring all-reduce.
+template <uint32_t kCrossSize, bool kUsePDL>
+__global__ __launch_bounds__(kRingSimpleThreads, 1) __attribute__((
+    amdgpu_waves_per_eu(1, 2))) void all_gather_hier_ring_kernel(const __grid_constant__ HierGatherParams params) {
+  using namespace device;
+  static_assert(kCrossSize >= 2, "a hier ring needs at least two accelerators");
+  constexpr uint32_t kWarpVecs = kWarpThreads * kHierRingUnroll;
+  using vec_t = AlignedVector<uint32_t, 4>;
+  const auto& ws = params.ws;
+  const auto h = params.half;
+  const auto k = params.accel;
+  const auto n = params.num_vecs;
+  const auto ch = blockIdx.x;
+  const auto num_channels = gridDim.x;
+  const auto lane_id = threadIdx.x % kWarpThreads;
+  const auto warp_id = threadIdx.x / kWarpThreads;
+  const auto num_warps = blockDim.x / kWarpThreads;
+  const auto slot_mask = ws.num_slots - 1;
+  const auto slot_vecs = ws.slot_bytes / 16;
+  const auto fifo_bytes = ws.num_slots * ws.slot_bytes;
+  const auto row = ch * kNumHierFifos * fifo_bytes;
+  const auto slot_of = [&](uint8_t* rows, HierFifo fifo, uint64_t p) {
+    return rows + row + fifo * fifo_bytes + (p & slot_mask) * ws.slot_bytes;
+  };
+  auto& sem = ws.credits[ch];
+  auto& x_prev_sem = ws.x_prev_credits[ch];
+  auto& x_next_sem = ws.x_next_credits[ch];
+  auto& peer_sem = ws.peer_credits[ch];
+
+  PDLWaitPrimary<kUsePDL>();
+  uint64_t x_packet = sem.x_packet;
+  uint64_t out_packet = sem.out_packet;
+  // polled by thread 0 only; the barrier after each wait publishes the result
+  uint64_t x_ready = 0, x_drained = 0, out_ready = 0, out_drained = 0;
+  const auto wait_until = [&](uint64_t& seen, const uint64_t* ptr, uint64_t target) {
+    while (seen < target) {
+      seen = load_acquire_sys(ptr);
+      if (seen < target) __builtin_amdgcn_s_sleep(1);
+    }
+  };
+  const auto free_target = [&](uint64_t p) { return p >= ws.num_slots ? p + 1 - ws.num_slots : 0; };
+
+  const auto copy_packs =
+      [&](auto unroll, auto mode, const void* src, uint8_t* out, uint8_t* x_send, uint8_t* p_send, uint32_t j) {
+        constexpr uint32_t kUnroll = decltype(unroll)::value;
+        constexpr uint32_t kStride = kUnroll == 1 ? 1 : kWarpThreads;
+        using M = decltype(mode);
+        vec_t vecs[kUnroll];
+#pragma unroll
+        for (uint32_t u = 0; u < kUnroll; ++u) {
+          if constexpr (M::kFromInput) {
+            vecs[u] = static_cast<const vec_t*>(src)[j + u * kStride];
+          } else {
+            ptx::ld_relaxed_16B(vecs[u], src, j + u * kStride);
+          }
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        const auto dst = reinterpret_cast<vec_t*>(out) + j;
+#pragma unroll
+        for (uint32_t u = 0; u < kUnroll; ++u)
+          dst[u * kStride] = vecs[u];
+        const auto store_run = [&](uint8_t* slot) {
+          const auto at = reinterpret_cast<vec_t*>(slot) + j;
+          if constexpr (kUnroll % 8 == 0) {
+            ptx::st_relaxed_run_16B<kStride, kUnroll>(vecs, at);
+          } else {
+#pragma unroll
+            for (uint32_t u = 0; u < kUnroll; ++u)
+              ptx::st_relaxed_16B(vecs[u], at, u * kStride);
+          }
+        };
+        if constexpr (M::kSendX) store_run(x_send);
+        if constexpr (M::kSendP) store_run(p_send);
+      };
+  // one copy of `len` packs from `src`, split over `count` warps of the block
+  // (`w` is this warp's index among them)
+  const auto copy = [&](auto mode,
+                        const void* src,
+                        uint8_t* out,
+                        uint8_t* x_send,
+                        uint8_t* p_send,
+                        uint32_t len,
+                        uint32_t w,
+                        uint32_t count) {
+    const auto full = len / kWarpVecs * kWarpVecs;
+    for (uint32_t b = w * kWarpVecs; b < full; b += count * kWarpVecs) {
+      copy_packs(std::integral_constant<uint32_t, kHierRingUnroll>{}, mode, src, out, x_send, p_send, b + lane_id);
+    }
+    for (uint32_t j = full + w * kWarpThreads + lane_id; j < len; j += count * kWarpThreads) {
+      copy_packs(std::integral_constant<uint32_t, 1>{}, mode, src, out, x_send, p_send, j);
+    }
+  };
+  const auto publish = [&] {
+    wait_stores_sys();
+    __syncthreads();
+  };
+
+  // each channel takes a contiguous share of whole hunks of every rank's input,
+  // then loops over it in pieces of at most one slot
+  const auto channel_vecs = div_ceil(div_ceil(n, num_channels), kWarpVecs) * kWarpVecs;
+  const auto channel_start = min(ch * channel_vecs, n);
+  const auto channel_len = min(channel_vecs, n - channel_start);
+  // step s holds the piece of the rank s positions back on this rank's ring
+  const auto origin = [&](uint32_t s, uint32_t half) { return 2 * ((k + kCrossSize - s) % kCrossSize) + half; };
+  const auto out_at = [&](uint32_t s, uint32_t half, uint32_t off) {
+    return static_cast<uint8_t*>(params.output) + (static_cast<uint64_t>(origin(s, half)) * n + off) * 16;
+  };
+  for (uint32_t base = 0; base < channel_len; base += slot_vecs) {
+    const auto off = channel_start + base;
+    const auto len = min(slot_vecs, channel_len - base);
+    // the peer's piece from step s, in pair-out packet out_packet + s
+    const auto recv_pair = [&](uint32_t s, uint32_t w, uint32_t count) {
+      copy(
+          GatherHop<false, false, false>{},
+          slot_of(ws.own, kPairOutFifo, out_packet + s),
+          out_at(s, h ^ 1, off),
+          nullptr,
+          nullptr,
+          len,
+          w,
+          count);
+    };
+
+    for (uint32_t s = 0; s < kCrossSize; ++s) {
+      const bool recv_x = s > 0;
+      const bool send_x = s + 1 < kCrossSize;
+      const auto x_recv_p = x_packet + s - 1;
+      const auto x_send_p = x_packet + s;
+      const auto p_send_p = out_packet + s;
+      if (threadIdx.x == 0) {
+        if (recv_x) wait_until(x_ready, &sem.x_ready, x_recv_p + 1);
+        if (send_x) wait_until(x_drained, &sem.x_drained, free_target(x_send_p));
+        wait_until(out_drained, &sem.out_drained, free_target(p_send_p));
+        if (recv_x) wait_until(out_ready, &sem.out_ready, p_send_p);
+      }
+      __syncthreads();
+      if (warp_id < kHierCrossWarps) {
+        const auto x_send = slot_of(ws.x_next, kCrossFifo, x_send_p);
+        const auto p_send = slot_of(ws.peer, kPairOutFifo, p_send_p);
+        const auto out = out_at(s, h, off);
+        constexpr auto kW = kHierCrossWarps;
+        if (s == 0) {
+          const auto in = static_cast<const uint8_t*>(params.input) + static_cast<uint64_t>(off) * 16;
+          copy(GatherHop<true, true, true>{}, in, out, x_send, p_send, len, warp_id, kW);
+        } else if (send_x) {
+          copy(
+              GatherHop<false, true, true>{},
+              slot_of(ws.own, kCrossFifo, x_recv_p),
+              out,
+              x_send,
+              p_send,
+              len,
+              warp_id,
+              kW);
+        } else {
+          copy(
+              GatherHop<false, false, true>{},
+              slot_of(ws.own, kCrossFifo, x_recv_p),
+              out,
+              nullptr,
+              p_send,
+              len,
+              warp_id,
+              kW);
+        }
+      } else if (recv_x) {
+        recv_pair(s - 1, warp_id - kHierCrossWarps, num_warps - kHierCrossWarps);
+      }
+      publish();
+      if (threadIdx.x == 0) {
+        if (recv_x) ptx::store_relaxed_sys(&x_prev_sem.x_drained, x_recv_p + 1);
+        if (send_x) ptx::store_relaxed_sys(&x_next_sem.x_ready, x_send_p + 1);
+        ptx::store_relaxed_sys(&peer_sem.out_ready, p_send_p + 1);
+        if (recv_x) ptx::store_relaxed_sys(&peer_sem.out_drained, p_send_p);
+      }
+    }
+
+    // the peer's last piece
+    if (threadIdx.x == 0) wait_until(out_ready, &sem.out_ready, out_packet + kCrossSize);
+    __syncthreads();
+    recv_pair(kCrossSize - 1, warp_id, num_warps);
+    publish();
+    if (threadIdx.x == 0) ptx::store_relaxed_sys(&peer_sem.out_drained, out_packet + kCrossSize);
+    x_packet += kCrossSize - 1;
+    out_packet += kCrossSize;
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+  if (threadIdx.x == 0) {
+    sem.x_packet = x_packet;
+    sem.out_packet = out_packet;
+  }
+}
+
 }  // namespace ring_simple
 
 namespace host::distributed {
@@ -910,6 +1129,40 @@ struct HierRingSimpleKernel {
     LaunchKernel(ring.num_rings, ring_simple::kRingSimpleThreads, stream)  //
         .enable_pdl(kUsePDL)(ring_simple::all_reduce_hier_ring_kernel<T, kCrossSize, kUsePDL>, params);
     return out;
+  }
+};
+
+template <uint32_t kCrossSize, bool kUsePDL>
+struct HierRingGatherKernel {
+  using Tensor = tvm::ffi::Tensor;
+
+  /// All-gather `in` into `out` along dim 0 over the hier ring plane, one ring
+  /// per block. Rank 2g + h must be partition h of the accelerator at cross
+  /// position g (the caller checks the layout).
+  static void run(const host::distributed::HierRingPlaneRef ring_ref, const Tensor in, const Tensor out) {
+    using namespace host;
+    const auto& ring = *ring_ref.get();
+    CHECK_HOST(ring.num_accels == kCrossSize) << ring.num_accels;
+    CHECK_HOST(ring.rank == 2 * ring.accel + ring.half) << "the hier ring all-gather needs rank 2g + h";
+    CHECK_HOST(in.IsContiguous() && out.IsContiguous() && in.device().device_type == kDLGPU);
+    const auto nbytes = in.numel() * static_cast<int64_t>(in.dtype().bits / 8);
+    CHECK_HOST(out.numel() * static_cast<int64_t>(out.dtype().bits / 8) == nbytes * ring.world_size);
+    CHECK_HOST(reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 && nbytes % 16 == 0);
+    CHECK_HOST(reinterpret_cast<intptr_t>(out.data_ptr()) % 16 == 0);
+    const auto num_vecs = static_cast<uint32_t>(nbytes / 16);
+    CHECK_HOST(int64_t{num_vecs} * 16 == nbytes) << nbytes;
+    if (num_vecs == 0) return;
+    const auto params = ring_simple::HierGatherParams{
+        .input = in.data_ptr(),
+        .output = out.data_ptr(),
+        .num_vecs = num_vecs,
+        .half = ring.half,
+        .accel = ring.accel,
+        .ws = ring.get_workspace(),
+    };
+    const auto stream = LaunchKernel::resolve_device(in.device());
+    LaunchKernel(ring.num_rings, ring_simple::kRingSimpleThreads, stream)  //
+        .enable_pdl(kUsePDL)(ring_simple::all_gather_hier_ring_kernel<kCrossSize, kUsePDL>, params);
   }
 };
 

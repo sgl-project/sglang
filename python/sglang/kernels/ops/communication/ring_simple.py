@@ -152,6 +152,17 @@ def get_hier_ring_simple_module(dtype: torch.dtype, num_accels: int) -> Module:
     )
 
 
+@cache_once
+def get_hier_ring_gather_module(num_accels: int) -> Module:
+    args = make_cpp_args(num_accels, is_arch_support_pdl())
+    return load_jit(
+        "hier_ring_gather",
+        *args,
+        cuda_files=["distributed/ring_simple.cuh"],
+        cuda_wrappers=[("run", f"HierRingGatherKernel<{args}>::run")],
+    )
+
+
 @debug_kernel_api
 def custom_ring_simple(ring: RingPlane, input: torch.Tensor) -> torch.Tensor:
     """All-reduce ``input`` over ``ring``; returns a new tensor."""
@@ -168,3 +179,12 @@ def custom_hier_ring_simple(ring: HierRingPlane, input: torch.Tensor) -> torch.T
     if isinstance(result, torch.Tensor):
         return result
     return torch.from_dlpack(result)
+
+
+@debug_kernel_api
+def custom_hier_ring_all_gather(
+    ring: HierRingPlane, input: torch.Tensor, output: torch.Tensor
+) -> None:
+    """All-gather ``input`` into ``output`` along dim 0 over the hier ``ring``
+    (bytes; rank 2g + h must be partition h of the g-th accelerator)."""
+    get_hier_ring_gather_module(ring.num_accels).run(ring, input, output)

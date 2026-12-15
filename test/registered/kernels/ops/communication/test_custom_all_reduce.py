@@ -282,6 +282,34 @@ def test_two_shot_push_single_block(
 
 @pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)
 @pytest.mark.parametrize("dtype", TEST_DTYPES)
+@pytest.mark.parametrize(
+    "nbytes",
+    [
+        768 * 1024,
+        1536 * 1024,
+        2304 * 1024,
+        3 * 1024 * 1024,
+        8 * 1024 * 1024,
+        12 * 1024 * 1024,
+    ],
+)
+@torch.inference_mode()
+def test_two_shot_push_pairs(nbytes: int, dtype: torch.dtype, use_graph: bool) -> None:
+    # gfx1250 partition pairs take 2shot_push_pairs through the default dispatch,
+    # over its per-vector, flat unrolled and pair-gathering unrolled kernels
+    comm = _init_comm_once()
+    comm.forced_algo = None
+    plan = comm._eager_plan(nbytes, dtype)
+    if plan is None or plan[1] != "2shot_push_pairs":
+        pytest.skip("2shot_push_pairs does not serve this size on this group")
+    size = nbytes // torch.tensor([], dtype=dtype).element_size()
+    _check_custom_all_reduce(
+        size, dtype, None, use_graph, comm, reduce=comm.custom_all_reduce
+    )
+
+
+@pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)
+@pytest.mark.parametrize("dtype", TEST_DTYPES)
 @pytest.mark.parametrize("size", TEST_SIZES)
 @torch.inference_mode()
 def test_ring_simple(size: int, dtype: torch.dtype, use_graph: bool) -> None:
@@ -512,19 +540,23 @@ def _init_default_comm_once() -> CustomAllReduceV2:
 @pytest.mark.parametrize("dtype", TEST_DTYPES)
 @torch.inference_mode()
 def test_inbox_mixed_sizes(dtype: torch.dtype, use_graph: bool) -> None:
-    """gfx1250 SPX inbox: sizes that take the inbox one-shot, two-shot and the push
-    plane, back to back with no sync, so waves sit out calls and rejoin later; the
-    graph is replayed twice, since the inbox rounds live on the device."""
+    """gfx1250 inbox (SPX, partition pairs): sizes that take the inbox one-shot,
+    two-shot and the push plane, back to back with no sync, so waves sit out calls
+    and rejoin later; the graph is replayed twice, since the inbox rounds live on
+    the device."""
     comm = _init_default_comm_once()
     inbox = comm._inbox
     if inbox is None:
-        pytest.skip("the inbox is on only for single-node gfx1250 SPX groups of 2 or 4")
+        pytest.skip("the inbox is on only for gfx1250 SPX / pair groups")
     nccl_group = _init_nccl_group_once()
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     top = max(inbox.one_shot_max, inbox.two_shot_max)
     sizes = [16, 4096, inbox.one_shot_max, 4112, top + 16, 528, 64 * 1024, 2 * top]
     if inbox.two_shot_max:
-        sizes += [inbox.two_shot_max, inbox.one_shot_max + 16, 48]
+        low = max(inbox.one_shot_max, inbox.two_shot_min)
+        sizes += [inbox.two_shot_max, low + 16, 48, inbox.two_shot_min]
+    # no one-shot or two-shot floor: the zero sizes are not calls
+    sizes = [n for n in sizes if n]
     xs = [
         torch.randint(-8, 8, (n // dtype.itemsize,), device=device).to(dtype)
         for n in sizes * 2
@@ -570,19 +602,19 @@ def _gather_words(n: int, device: torch.device) -> torch.Tensor:
 @_GFX1250_ONLY
 @pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)
 @pytest.mark.parametrize("dtype", TEST_DTYPES)
-@pytest.mark.parametrize("nbytes", [16, 4096, 768 * 1024, 3 << 20])
+@pytest.mark.parametrize("nbytes", [16, 4096, 96 * 1024, 768 * 1024, 3 << 19, 3 << 20])
 @torch.inference_mode()
 def test_all_gather(nbytes: int, dtype: torch.dtype, use_graph: bool) -> None:
-    """gfx1250 SPX all-gather, byte for byte: callers send integer data (ids, scales,
-    positions) bit-cast to a float dtype; words equal to the inbox marker take the
-    escape masks (polled with the packs up to 2 MB, on demand above); interleaved
-    with an all-reduce."""
+    """gfx1250 all-gather (SPX, partition pairs), byte for byte: callers send
+    integer data (ids, scales, positions) bit-cast to a float dtype; words equal
+    to the inbox marker take the escape masks (polled with the packs up to 2 MB,
+    on demand above); interleaved with an all-reduce."""
     comm = _init_default_comm_once()
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     words = _gather_words(nbytes // 4, device)
     inp = words.view(dtype)
     if not comm.should_custom_ag(inp):
-        pytest.skip("the carv2 all-gather is on only with the gfx1250 SPX inbox")
+        pytest.skip("the carv2 all-gather is on only with a gfx1250 gather inbox")
     nccl_group = _init_nccl_group_once()
     other = torch.randint(-8, 8, (1024,), device=device).to(dtype)
     out = torch.empty(comm.world_size * inp.numel(), dtype=dtype, device=device)
@@ -612,9 +644,9 @@ def test_all_gather(nbytes: int, dtype: torch.dtype, use_graph: bool) -> None:
 @pytest.mark.parametrize("dtype", TEST_DTYPES)
 @torch.inference_mode()
 def test_all_gather_replay_and_eager(dtype: torch.dtype) -> None:
-    """gfx1250 SPX all-gather: graph replays and eager calls back to back with no
-    sync (small and large), plus inputs and outputs that are not
-    16-byte aligned, which every rank must still send through the same path."""
+    """gfx1250 all-gather (SPX, partition pairs): graph replays and eager calls
+    back to back with no sync (small and large), plus inputs and outputs that are
+    not 16-byte aligned, which every rank must still send through the same path."""
     comm = _init_default_comm_once()
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     world = comm.world_size
@@ -625,7 +657,7 @@ def test_all_gather_replay_and_eager(dtype: torch.dtype) -> None:
     graph_in = [words(n).view(dtype) for n in (4096, 768 * 1024)]
     eager_in = [words(n).view(dtype) for n in (64 * 1024, 768 * 1024)]
     if not all(comm.should_custom_ag(x) for x in graph_in + eager_in):
-        pytest.skip("the carv2 all-gather is on only with the gfx1250 SPX inbox")
+        pytest.skip("the carv2 all-gather is on only with a gfx1250 gather inbox")
     nccl_group = _init_nccl_group_once()
     graph_out = [
         torch.empty(world * x.numel(), dtype=dtype, device=device) for x in graph_in

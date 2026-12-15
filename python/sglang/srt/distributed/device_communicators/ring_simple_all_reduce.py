@@ -9,6 +9,7 @@ from torch.distributed import ProcessGroup
 from sglang.kernels.ops.communication.ring_simple import (
     HierRingPlane,
     RingPlane,
+    custom_hier_ring_all_gather,
     custom_hier_ring_simple,
     custom_ring_simple,
 )
@@ -237,6 +238,11 @@ class HierRingSimpleAllReduce:
 
     def all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         return custom_hier_ring_simple(self._plane, input)
+
+    def all_gather(self, input: torch.Tensor, output: torch.Tensor) -> None:
+        """All-gather ``input`` into ``output`` along dim 0 (partition pairs
+        in group rank order only: rank 2g + h on the g-th accelerator)."""
+        custom_hier_ring_all_gather(self._plane, input, output)
 
     def close(self) -> None:
         self._plane = None  # the views go before the memory
