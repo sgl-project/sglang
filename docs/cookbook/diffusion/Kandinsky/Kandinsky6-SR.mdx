@@ -1,13 +1,16 @@
 ---
 title: Kandinsky6 SR
 description: "Deploy Kandinsky 6 video super-resolution with x2, x4 or x2.25 upscaling, source audio and explicit decode speed, memory and numerical tradeoffs."
+modalities: [video]
+use_cases: [video-generation]
+capabilities: [upscaling]
+highlights: ["video-to-video", "source audio preserved"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=upscaling">Upscaling</a><span>video-to-video</span><span>source audio preserved</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Kandinsky/kandinsky6-sr.jsx';
-
-<DiffusionModelTags tags={["video", "video-to-video", "super-resolution", "source audio preserved"]} />
 
 ## 1. Quick start
 
@@ -277,8 +280,7 @@ memory demand. Request scale and tile batching do not require restarting the ser
   renamed local checkpoint, pass
   `--model-id Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers` to retain SR routing.
 
-See the [compatibility matrix](/docs/sglang-diffusion/compatibility_matrix) for
-other model families. The opt-in server regression is
+The opt-in server regression is
 `python/sglang/multimodal_gen/test/server/test_server_kandinsky6_sr.py`; it covers
 uploads, JSON, all three scales, source audio and repeated requests, not official
 pipeline parity.

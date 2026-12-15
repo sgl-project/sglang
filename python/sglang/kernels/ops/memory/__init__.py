@@ -21,6 +21,7 @@ _TRITON_KERNELS = [
     ("virtual_slot", "translate_token_ids"),
     ("page_pack", "pack_pairs"),
     ("page_pack", "remap_packed_pages"),
+    ("scatter_ranges", "scatter_ranges"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_kernel(
@@ -68,6 +69,14 @@ register_kernel(
         op="memory.adler32_strided_checksum",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.memory.adler32:adler32_strided_checksum",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="memory.adler32_items_checksum",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.memory.adler32:adler32_items_checksum",
         capabilities=CUDA_ONLY,
     )
 )
