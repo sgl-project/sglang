@@ -1395,6 +1395,11 @@ class Scheduler(
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
         self._prefill_decode_interval_remaining = 0
+        self._s17_spf_prepass = os.environ.get("SGLANG_S17_SPF_PREPASS", "0") == "1"
+        if self._s17_spf_prepass:
+            logger.info(
+                "S17 SPF_PREPASS on: SPF matching runs during the decode result wait"
+            )
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
@@ -1452,6 +1457,26 @@ class Scheduler(
 
         self._prefill_decode_interval_remaining -= 1
         return True
+
+    def _s17_maybe_spf_prepass(self, batch: ScheduleBatch) -> None:
+        """Match the waiting queue for shortest-prefill-first while the host waits on the
+        previous decode, when the next pass is the interval's prefill slot."""
+        # The matches are estimates for the next pass's sort and chunk cap;
+        # admission re-matches every request it considers.
+        if (
+            self.prefill_decode_interval == 0
+            or self._prefill_decode_interval_remaining != 0
+            or not batch.forward_mode.is_decode()
+            or not self.waiting_queue
+            or self.running_batch.batch_size() < self.prefill_decode_interval_min_bs
+        ):
+            return
+        self.policy.calc_priority(
+            self.waiting_queue,
+            self.running_batch,
+            processed_tokens=self.processed_tokens_counter,
+            prepass=True,
+        )
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
         if self.prefill_decode_interval == 0 or batch is None:
@@ -2190,6 +2215,9 @@ class Scheduler(
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
             self.cur_batch_for_debug = batch
+            if self._s17_spf_prepass:
+                # A prepass's matches serve only the pass right after it.
+                self.policy._s17_pre = None
             if host_trace.ENABLED:
                 host_trace.mark(host_trace.NEXT1)
             disable_overlap_for_batch = self.is_disable_overlap_for_batch(
@@ -2234,6 +2262,8 @@ class Scheduler(
                 post_verify_late_join.sync("idle_pass")
             if ls is not None:
                 ls.mark("rb")
+            if self._s17_spf_prepass and batch is not None:
+                self._s17_maybe_spf_prepass(batch)
 
             # Process the last batch
             if self.last_batch:

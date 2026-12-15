@@ -198,6 +198,16 @@ class SchedulePolicy:
         # rid -> batch formations waited; a round count, not wall time, so every TP rank orders alike
         self._spf_rounds: Dict[str, int] = {}
         self._spf_match_every = envs.SGLANG_PERFPF_SPF_MATCH_EVERY.get()
+        # Match on the request's maintained fill ids (== origin + output) instead of a fresh copy.
+        self._s17_fill_ids = os.environ.get("SGLANG_S17_SPF_FILL_IDS", "0") == "1"
+        # rids matched by calc_priority(prepass=True) one scheduler pass ago;
+        # the next calc_priority call reuses those matches for its sort.
+        self._s17_pre: Optional[Set[str]] = None
+        self._s17_fill_calls = self._s17_fill_matches = 0
+        self._s17_pre_runs = self._s17_pre_used = 0
+        self._s17_pre_reused = self._s17_pre_rematched = 0
+        if self._s17_fill_ids:
+            logger.info("S17 SPF_FILL_IDS on: SPF matches on maintained fill ids")
         self._spf_age_cap = envs.SGLANG_PERFPF_SPF_AGE_CAP.get()
         self._spf_chunk_min_pct = envs.SGLANG_PERFPF_SPF_CHUNK_MIN_PCT.get()
         self._spf_match_round = 0
@@ -213,8 +223,11 @@ class SchedulePolicy:
         running_batch: Optional[ScheduleBatch] = None,
         processed_tokens: int = 0,
         bootstrap_queue: List[Req] = [],
+        prepass: bool = False,
     ) -> None:
         policy = self._determine_active_policy(waiting_queue)
+        if prepass and policy != CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+            return
 
         # Cache-agnostic policies sort without matching; match anyway so the load
         # snapshot sees num_matched_prefix_tokens. Decode never prefills.
@@ -233,8 +246,11 @@ class SchedulePolicy:
                 )
         elif isinstance(policy, CacheAwarePolicy):
             temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, policy
+                waiting_queue, policy, prepass=prepass
             )
+            if prepass:
+                # Matching only: the sort and its round counters belong to batch formation.
+                return
             if policy == CacheAwarePolicy.LPM:
                 SchedulePolicy._sort_by_longest_prefix(
                     waiting_queue, temporary_deprioritized
@@ -356,9 +372,16 @@ class SchedulePolicy:
                 raise ValueError(f"Unknown schedule_policy: {policy=}")
 
     def _compute_prefix_matches(
-        self, waiting_queue: List[Req], policy: CacheAwarePolicy
+        self, waiting_queue: List[Req], policy: CacheAwarePolicy, prepass: bool = False
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
+        pre = self._s17_pre
+        if pre is not None:
+            self._s17_pre = None
+            if prepass:
+                pre = None
+        fill_ids = self._s17_fill_ids
+        n_fill = n_reuse = n_redo = 0
         self.waiting_queue_radix_tree.reset()
         every = (
             self._spf_match_every
@@ -373,6 +396,16 @@ class SchedulePolicy:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
+            if pre is not None:
+                if (
+                    r.rid in pre
+                    and r.prefix_len > IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+                ):
+                    # Matched one scheduler pass ago (prepass); the sort only needs an estimate and
+                    # admission re-matches every request it considers (init_next_round_input).
+                    n_reuse += 1
+                    continue
+                n_redo += 1
             if every > 1:
                 seen = last.get(r.rid)
                 # The sort only needs an estimate: admission re-matches every
@@ -385,7 +418,12 @@ class SchedulePolicy:
                     self._spf_matched[r.rid] = seen
                     continue
                 self._spf_matched[r.rid] = self._spf_match_round
-            prefix_ids = r.origin_input_ids + r.output_ids
+            if fill_ids and not r.is_dllm():
+                r.refresh_fill_ids()
+                prefix_ids = r.full_untruncated_fill_ids
+                n_fill += 1
+            else:
+                prefix_ids = r.origin_input_ids + r.output_ids
             match_kv_cache(r, self.tree_cache, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.
@@ -430,6 +468,31 @@ class SchedulePolicy:
                         value=torch.empty(len(key_ids), dtype=torch.bool),
                     )
                 )
+        if fill_ids:
+            self._s17_fill_calls += 1
+            self._s17_fill_matches += n_fill
+            if self._s17_fill_calls % 1000 == 0:
+                logger.info(
+                    "S17 SPF_FILL_IDS: calls=%d fill_id_matches=%d",
+                    self._s17_fill_calls,
+                    self._s17_fill_matches,
+                )
+        if prepass:
+            self._s17_pre = {r.rid for r in waiting_queue}
+            self._s17_pre_runs += 1
+            if self._s17_pre_runs % 1000 == 0:
+                # runs - used = prepasses dropped unused; rematched = arrived later or short prefix
+                logger.info(
+                    "S17 SPF_PREPASS: runs=%d used=%d reused=%d rematched=%d",
+                    self._s17_pre_runs,
+                    self._s17_pre_used,
+                    self._s17_pre_reused,
+                    self._s17_pre_rematched,
+                )
+        elif pre is not None:
+            self._s17_pre_used += 1
+            self._s17_pre_reused += n_reuse
+            self._s17_pre_rematched += n_redo
         return temporary_deprioritized
 
     @staticmethod
