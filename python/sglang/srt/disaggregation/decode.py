@@ -4273,6 +4273,12 @@ class SchedulerDisaggregationDecodeMixin:
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
         )
+        defer_ordinary_prealloc = (
+            not defer_prealloc
+            and envs.SGLANG_OPT_DISAGG_DECODE_DEFER_PREALLOC.get()
+            and self.spec_algorithm.is_none()
+        )
+        defer_prealloc = defer_prealloc or defer_ordinary_prealloc
 
         no_span = contextlib.nullcontext()
 
@@ -4321,6 +4327,14 @@ class SchedulerDisaggregationDecodeMixin:
                 )
                 self.cur_batch_for_debug = batch
                 self._flush_staging_scatters()
+
+            # Batch selection can retract running requests after the queue poll.
+            # On the standalone path, let those requests reclaim slots first.
+            if (
+                defer_ordinary_prealloc
+                and self.disagg_decode_prealloc_queue.retracted_queue
+            ):
+                prealloc_deferred = False
 
             # Launch the current batch
             if batch:

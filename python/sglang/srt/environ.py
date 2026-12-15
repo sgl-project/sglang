@@ -907,6 +907,9 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # With non-speculative overlap decode, allocate KV for new requests after
+    # launching the forward. Does not enable non-blocking prebuilt admission.
+    SGLANG_OPT_DISAGG_DECODE_DEFER_PREALLOC = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
