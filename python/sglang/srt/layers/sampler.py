@@ -266,7 +266,7 @@ class Sampler(nn.Module):
                 )
                 if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
                     logprobs = logprobs_via_logsoftmax_kernel
-            elif self.use_mlu_backend:
+            elif self.use_mlu_backend and sampling_info.sampling_seeds is not None:
                 batch_next_token_ids, logprobs, sampling_mask_capture = (
                     self._forward_mlu_backend(
                         logits,
@@ -741,11 +741,11 @@ class Sampler(nn.Module):
         *,
         logprobs: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[_SamplingMaskCapture]]:
-        """Handle the full MLU backend sampling path.
+        """Handle seeded sampling on MLU.
 
         Preserve the original logits argmax for greedy rows, then overwrite
         logits with probabilities after temperature scaling and softmax.
-        Sample directly or apply top-k/top-p/min-p filtering before sampling.
+        Reuse the shared sampler when no probability filtering is needed.
 
         Returns:
             A tuple of (batch_next_token_ids, logprobs, sampling_mask_capture).
@@ -755,10 +755,10 @@ class Sampler(nn.Module):
         """
         from sglang.srt.hardware_backend.mlu.sampling.sampler import (
             prepare_sampling,
-            sample_filtered_batch,
+            sample_seeded_batch,
         )
 
-        probs, greedy_token_ids, logprobs = prepare_sampling(
+        probs, logprobs = prepare_sampling(
             logits,
             sampling_info,
             enable_deterministic=self.enable_deterministic,
@@ -772,12 +772,11 @@ class Sampler(nn.Module):
         else:
             capture_rows = sampling_info.sampling_mask_batch_indices
             return_sampling_mask = capture_rows is not None
-            sample_result = sample_filtered_batch(
+            sample_result = sample_seeded_batch(
                 probs,
                 sampling_info,
                 positions,
                 return_filtered_probs=return_sampling_mask,
-                greedy_token_ids=greedy_token_ids,
             )
             sampling_mask_capture = None
             if return_sampling_mask:
@@ -798,8 +797,6 @@ class Sampler(nn.Module):
                 )
             else:
                 batch_next_token_ids = sample_result
-        if return_logprob and logprobs is None:
-            logprobs = torch.log(probs)
         return batch_next_token_ids, logprobs, sampling_mask_capture
 
     def _forward_ascend_backend(
@@ -931,22 +928,24 @@ def create_sampler(backend: Optional[str] = None) -> "Sampler":
 def top_k_top_p_min_p_filter_sorted_probs_torch(
     probs_sort: torch.Tensor,
     top_ks: torch.Tensor,
-    top_ps: torch.Tensor,
+    top_ps: Optional[torch.Tensor],
     min_ps: torch.Tensor,
     need_min_p_sampling: bool,
 ) -> None:
     """Zero, in place, the entries of descending-sorted ``probs_sort`` that
-    top-k, top-p, and min-p remove."""
-    probs_sum = torch.cumsum(probs_sort, dim=-1)
+    top-k, top-p, and min-p remove. Pass top_ps=None when the supplied ranks
+    already account for top-p."""
+    probs_sum = torch.cumsum(probs_sort, dim=-1) if top_ps is not None else None
     probs_sort[
         torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1)
         >= top_ks.view(-1, 1)
     ] = 0.0
-    # In-place: the top-k zeroing above means ``probs_sum`` now holds the prefix
-    # sum, i.e. exactly the operand the subtraction below used to allocate.
-    probs_sum.sub_(probs_sort)
-    probs_sort[probs_sum > top_ps.view(-1, 1)] = 0.0
-    del probs_sum
+    if top_ps is not None:
+        # In-place: the top-k zeroing above means ``probs_sum`` now holds the prefix
+        # sum, i.e. exactly the operand the subtraction below used to allocate.
+        probs_sum.sub_(probs_sort)
+        probs_sort[probs_sum > top_ps.view(-1, 1)] = 0.0
+        del probs_sum
 
     if need_min_p_sampling:
         min_p_thresholds = probs_sort[:, 0] * min_ps

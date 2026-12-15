@@ -1,6 +1,7 @@
 """MLU probability filtering, seeded draws and sampling masks."""
 
 import unittest
+from itertools import product
 from unittest.mock import patch
 
 import torch
@@ -43,6 +44,7 @@ class TestMLUSampler(CustomTestCase):
             for ks, ps, peer_support in (
                 ([TOP_K_ALL], [1.0], []),
                 ([TOP_K_ALL, 2], [1.0, 1.0], [3, 6]),
+                ([4, 2], [0.9, 1.0], [3, 6]),
                 ([TOP_K_ALL, TOP_K_ALL], [1.0, 0.5], [3, 6, 7]),
             ):
                 bs = len(ks)
@@ -80,9 +82,9 @@ class TestMLUSampler(CustomTestCase):
                     self.assertEqual(len(mask.lengths), len(mask_rows))
                     for i, batch_row in enumerate(mask_rows):
                         kept = mask.token_ids[i, : mask.lengths[i].item()].long()
+                        support = [3, 6, 7, 0] if ks[0] == 4 else range(row.shape[1])
                         self.assertCountEqual(
-                            kept.tolist(),
-                            range(row.shape[1]) if batch_row == 0 else peer_support,
+                            kept.tolist(), support if batch_row == 0 else peer_support
                         )
                         logprobs = row[0, kept].log_softmax(0)
                         torch.testing.assert_close(
@@ -139,24 +141,22 @@ class TestMLUSampler(CustomTestCase):
                                 self.assertCountEqual(kept.tolist(), [1426, 2282, 2900])
 
     def test_greedy_rows_in_sampled_batch(self):
-        # Row 0 ties in logits; row 1 only ties after FP32 softmax rounds.
-        # Row 2 samples with k=2 and must keep all four tied tokens.
+        # The greedy rows tie in logits or only after FP32 softmax. The two
+        # uniform rows exercise top-k and top-p at a tied cutoff.
         logits = torch.tensor(
-            [[-1, 0, 0, -1], [-1, 0, 1e-10, -1], [0, 0, 0, 0]], device="mlu"
+            [[-1, 0, 0, -1], [-1, 0, 1e-10, -1], [0] * 4, [0] * 4], device="mlu"
         )
         probs = logits.softmax(1)
         torch.testing.assert_close(probs[1, 1], probs[1, 2], atol=0, rtol=0)
-        ks = torch.tensor([1, 1, 2], dtype=torch.int32, device="mlu")
-        ps = torch.ones(3, device="mlu")
-        expected = torch.tensor([[0, 1, 0, 0], [0, 0, 1, 0], [0.25] * 4], device="mlu")
+        ks = torch.tensor([1, 1, 2, TOP_K_ALL], dtype=torch.int32, device="mlu")
+        ps = torch.tensor([1.0, 1.0, 1.0, 0.5], device="mlu")
         info = SamplingBatchInfo(
             vocab_size=4,
             device="mlu",
-            temperatures=ps[:, None],
+            temperatures=torch.ones_like(ps[:, None]),
             min_ps=torch.zeros_like(ps),
             top_ks=ks,
             top_ps=ps,
-            facts=SamplingFacts.from_top_ks(1, 2, need_top_p=False, need_min_p=False),
         )
         with (
             get_context().override_server_args(
@@ -167,34 +167,42 @@ class TestMLUSampler(CustomTestCase):
             ),
             patch("sglang.srt.layers.sampler.get_parallel"),
         ):
-            positions = torch.zeros_like(ks)
+            positions = torch.zeros_like(ks, dtype=torch.int64)
             sampler = Sampler()
-            for mask_rows in ([], [0, 1, 2], [0, 2]):
+            for seeded, mask_rows in product((False, True), ([], [0, 1, 2, 3], [0, 2])):
+                info.sampling_seeds = torch.full_like(positions, 42) if seeded else None
+                info.facts = SamplingFacts(
+                    any_greedy=True, need_top_k=True, need_top_p=True, seeded=seeded
+                )
                 info.sampling_mask_batch_indices = (
                     torch.tensor(mask_rows, device="mlu") if mask_rows else None
                 )
                 ids, out = _sample(
                     sampler, logits.clone(), info, positions, return_logprob=True
                 )
-                self.assertEqual(ids.shape, (3,))
-                self.assertEqual(ids[:2].tolist(), [1, 2])
+                self.assertEqual(ids.shape, (4,))
+                if seeded:
+                    self.assertEqual(ids[:2].tolist(), [1, 2])
+                else:
+                    # PyTorch top-k may select either tied maximum after softmax.
+                    for token in ids[:2].tolist():
+                        self.assertIn(token, (1, 2))
                 torch.testing.assert_close(
                     out.next_token_logprobs,
                     probs.log().gather(1, ids.long()[:, None]).squeeze(1),
                 )
                 if mask_rows:
                     mask = out.sampling_mask_output
-                    self.assertEqual(len(mask.lengths), len(mask_rows))
+                    lengths = [1, 1, 2, 3]
+                    self.assertEqual(
+                        mask.lengths.tolist(), [lengths[i] for i in mask_rows]
+                    )
+                    torch.testing.assert_close(
+                        mask.selected_logprobs, -mask.lengths.float().log()
+                    )
                     for i, batch_row in enumerate(mask_rows):
-                        weights = expected[batch_row]
                         kept = mask.token_ids[i, : mask.lengths[i].item()]
-                        self.assertCountEqual(
-                            kept.tolist(), weights.nonzero().flatten().tolist()
-                        )
-                        torch.testing.assert_close(
-                            mask.selected_logprobs[i],
-                            weights[ids[batch_row].long()].log(),
-                        )
+                        self.assertIn(ids[batch_row].item(), kept.tolist())
 
     def test_seed_hash_uses_both_words(self):
         seeds = torch.tensor(
@@ -465,6 +473,12 @@ class TestMLUSampler(CustomTestCase):
         logprobs[1, 135153] = -12.243925094604492
         logprobs[2, -1] = 0
         expected = torch.tensor([[135153], [81965], [154880]], device="mlu")
+        # Sorting reverses the two tied scores' token IDs in row 1.
+        top_logprobs, token_ids = logprobs.topk(2, dim=1)
+        torch.testing.assert_close(
+            multinomial_with_seed(top_logprobs, seeds, positions, token_ids=token_ids),
+            expected,
+        )
         for row in range(3):
             torch.testing.assert_close(
                 multinomial_with_seed(
@@ -486,12 +500,12 @@ class TestMLUSampler(CustomTestCase):
             torch.testing.assert_close(output, expected)
 
     def test_deterministic_prepare_sampling_is_batch_invariant(self):
-        """Deterministic log_softmax and unseeded softmax must not drift with batch size."""
+        """Deterministic softmax and log_softmax must not drift with batch size."""
         from sglang.srt.hardware_backend.mlu.sampling.sampler import prepare_sampling
 
         # (vocab=1000, bs=128) drifts in raw F.log_softmax; (vocab=4096, bs=32) drifts in raw torch.softmax.
-        for vocab_size, bs, seeded in ((1000, 128, True), (4096, 32, False)):
-            with self.subTest(vocab_size=vocab_size, bs=bs, seeded=seeded):
+        for vocab_size, bs in ((1000, 128), (4096, 32)):
+            with self.subTest(vocab_size=vocab_size, bs=bs):
                 row = torch.randn(
                     1, vocab_size, generator=torch.Generator().manual_seed(7)
                 ).to("mlu")
@@ -501,13 +515,9 @@ class TestMLUSampler(CustomTestCase):
                         vocab_size=vocab_size,
                         device="mlu",
                         temperatures=row.new_ones(n, 1),
-                        sampling_seeds=(
-                            torch.zeros(n, dtype=torch.int64, device="mlu")
-                            if seeded
-                            else None
-                        ),
+                        sampling_seeds=torch.zeros(n, dtype=torch.int64, device="mlu"),
                     )
-                    probs, _, logprobs = prepare_sampling(
+                    probs, logprobs = prepare_sampling(
                         row.repeat(n, 1),
                         info,
                         enable_deterministic=True,
