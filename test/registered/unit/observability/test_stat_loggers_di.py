@@ -32,6 +32,7 @@ from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.metrics_collector import (
+    QueueCount,
     SchedulerMetricsCollector,
     SchedulerStats,
     StorageMetricsCollector,
@@ -272,15 +273,12 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
             [(self.labels, 3), (self.labels, 0)],
         )
 
-    def test_decode_report_logs_current_deferred_release_count(self):
-        # Regression: report_decode_stats reads the queue in its message section
-        # before the metrics block runs, so a reset inside the metrics block
-        # would zero the gauge on every busy-path report.
+    def _report_decode(self, reqs, *, priority_enabled=False):
         queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
         queue.queue = []
         queue._deferred_releases = [object(), object()]
         batch = SimpleNamespace(
-            reqs=[],
+            reqs=reqs,
             seq_lens_cpu=None,
             forward_iter=1,
             dp_cooperation_info=None,
@@ -302,7 +300,7 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
             running_batch=batch,
             waiting_queue=[],
             request_lists=lambda: {kind: [] for kind in ListKind},
-            enable_priority_scheduling=False,
+            enable_priority_scheduling=priority_enabled,
             max_total_num_tokens=1,
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             pool_stats_observer=SimpleNamespace(
@@ -340,6 +338,13 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
         collector.num_decode_deferred_kv_release_reqs = (
             self.collector.num_decode_deferred_kv_release_reqs
         )
+        collector.num_running_reqs = _RecordingMetric(
+            name="sglang:num_running_reqs", labelnames=self.labels.keys()
+        )
+        collector._known_priorities = set()
+        collector._log_gauge_queue_count.side_effect = lambda gauge, data: (
+            SchedulerMetricsCollector._log_gauge_queue_count(collector, gauge, data)
+        )
         collector.labels = self.labels
         collector.log_stats.side_effect = lambda stats: (
             SchedulerMetricsCollector.log_stats(collector, stats)
@@ -372,6 +377,31 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
         ):
             reporter.report_decode_stats(can_run_cuda_graph=False, running_batch=batch)
 
+        return reporter
+
+    def test_decode_report_excludes_finished_rows_from_gauges(self):
+        def row(finished, priority):
+            return SimpleNamespace(
+                finished=lambda: finished, priority=priority, seqlen=8, routing_key=None
+            )
+
+        for flags in ([False, False], [False, True, True], [True, True]):
+            with self.subTest(finished=flags):
+                reqs = [row(done, int(done)) for done in flags]
+                reporter = self._report_decode(reqs, priority_enabled=True)
+                live = flags.count(False)
+                expected = [(self.labels, live)]
+                if live:
+                    expected.append(({**self.labels, "priority": "0"}, live))
+                self.assertEqual(
+                    reporter.metrics_collector.num_running_reqs.sets, expected
+                )
+
+    def test_decode_report_logs_current_deferred_release_count(self):
+        # Regression: report_decode_stats reads the queue in its message section
+        # before the metrics block runs, so a reset inside the metrics block
+        # would zero the gauge on every busy-path report.
+        reporter = self._report_decode([])
         self.assertEqual(reporter.stats.num_decode_deferred_kv_release_reqs, 2)
         self.assertEqual(
             self.collector.num_decode_deferred_kv_release_reqs.sets,
@@ -540,6 +570,65 @@ class TestHiCacheHostMambaStats(CustomTestCase):
         self.assertEqual(reporter.stats.hicache_host_mamba_used_states, 0)
         self.assertEqual(reporter.stats.hicache_host_mamba_total_states, 138)
         collector.log_stats.assert_called_once_with(reporter.stats)
+
+
+class TestZeroDecodeGaugesIfIdle(CustomTestCase):
+    """zero_decode_gauges_if_idle zeroes frozen decode gauges on busy->idle.
+
+    Decode gauges refresh only on decode-stat ticks; idle ranks between
+    dp-attention rotation assignments otherwise freeze at their last rate,
+    inflating per-rank sums (measured ~415 vs true ~199 tok/s at BS=4).
+    """
+
+    @staticmethod
+    def _reporter(reqs, gen_throughput=52.0, running_total=1, metrics_enabled=True):
+        reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
+        reporter.scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=reqs),
+            enable_priority_scheduling=False,
+        )
+        reporter.current_scheduler_metrics_enabled = metrics_enabled
+        reporter.stats = SchedulerStats()
+        reporter.stats.gen_throughput = gen_throughput
+        reporter.stats.num_running_reqs = QueueCount.from_reqs(
+            [object()] * running_total, False
+        )
+        reporter.metrics_collector = MagicMock()
+        return reporter
+
+    def test_idle_rank_zeroes_both_gauges_once(self):
+        reporter = self._reporter(reqs=[])
+
+        reporter.zero_decode_gauges_if_idle()
+
+        self.assertEqual(reporter.stats.gen_throughput, 0)
+        self.assertEqual(reporter.stats.num_running_reqs.total, 0)
+        reporter.metrics_collector.log_stats.assert_called_once_with(reporter.stats)
+
+    def test_second_call_is_a_noop(self):
+        reporter = self._reporter(reqs=[])
+        reporter.zero_decode_gauges_if_idle()
+        reporter.metrics_collector.log_stats.reset_mock()
+
+        reporter.zero_decode_gauges_if_idle()
+
+        reporter.metrics_collector.log_stats.assert_not_called()
+
+    def test_busy_rank_is_untouched(self):
+        reporter = self._reporter(reqs=[object()])
+
+        reporter.zero_decode_gauges_if_idle()
+
+        self.assertEqual(reporter.stats.gen_throughput, 52.0)
+        reporter.metrics_collector.log_stats.assert_not_called()
+
+    def test_metrics_disabled_is_untouched(self):
+        reporter = self._reporter(reqs=[], metrics_enabled=False)
+
+        reporter.zero_decode_gauges_if_idle()
+
+        self.assertEqual(reporter.stats.gen_throughput, 52.0)
+        reporter.metrics_collector.log_stats.assert_not_called()
 
 
 if __name__ == "__main__":

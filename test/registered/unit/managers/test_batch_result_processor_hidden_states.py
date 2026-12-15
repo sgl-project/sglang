@@ -400,6 +400,7 @@ class TestRowsStillInBatch(CustomTestCase):
         ):
             processor.process_batch_result_decode(batch, result)
 
+        self.assertEqual(processor.metrics_reporter.num_generated_tokens, 1)
         self.assertEqual(left.output_ids, [])
         self.assertEqual(kept.output_ids, [8])
         append = processor.logprob_result_processor.append_output_token_logprobs

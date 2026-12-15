@@ -673,6 +673,17 @@ class TestEmitDecodeOutput(CustomTestCase):
         )
         return split, reqs, result
 
+    def test_throughput_excludes_accepted_run_of_departed_row(self):
+        retire = _DecodeRetire(self)
+        left = _make_running_req("left", terminate_after=99)
+        kept = _make_running_req("kept", terminate_after=99)
+        retire.left.append(left)
+        result = _make_result(4, [3, 2], [101, 102, 103, 0, 201, 202, 0, 0])
+
+        retire.processor.process_batch_result_decode(_FakeBatch([left, kept]), result)
+
+        self.assertEqual(retire.processor.metrics_reporter.num_generated_tokens, 2)
+
     def test_running_requests_stream_once(self):
         """Grammar-truncated and plain rows go out at the emit; a row whose
         request already left sends nothing."""

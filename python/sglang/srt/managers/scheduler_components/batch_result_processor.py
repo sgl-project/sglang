@@ -1424,6 +1424,11 @@ class SchedulerBatchResultProcessor:
             batch.reqs, batch.return_logprob, is_idle_batch=True
         )
 
+        # The rank is idle (MLP-sync idle batch): its decode gauges would
+        # otherwise keep the last decode tick's rate/count frozen, inflating
+        # per-rank sums between rotation assignments.
+        self.metrics_reporter.zero_decode_gauges_if_idle()
+
     def process_batch_result_decode(
         self,
         batch: ScheduleBatch,
@@ -1491,8 +1496,13 @@ class SchedulerBatchResultProcessor:
             req: Req
 
             if not still_in_batch_rows[i]:
-                # Left the batch after launch; its over-allocated tokens are
-                # freed in `release_kv_cache`.
+                # The launched batch still includes this row, but it commits
+                # no tokens. Exclude its entire run, including accepted drafts.
+                num_uncommitted_tokens += (
+                    result.accept_lens_cpu[i]
+                    if not batch.spec_algorithm.is_none()
+                    else 1
+                )
                 continue
 
             if result.output_emitted:

@@ -263,6 +263,25 @@ class SchedulerMetricsReporter:
         # cache_hit_rate stats keep their per-report semantics.
         self.recent_cache_hit_rate = 0.0
 
+    def zero_decode_gauges_if_idle(self) -> None:
+        """Publish zero once when a rank stops decoding between stats ticks.
+
+        Idle DP attention ranks can keep participating in MLP sync without
+        reaching either a decode report or the scheduler's regular idle loop.
+        """
+        if not self.current_scheduler_metrics_enabled:
+            return
+        if self.scheduler.running_batch.reqs:
+            return
+        if self.stats.gen_throughput == 0 and self.stats.num_running_reqs.total == 0:
+            return
+        self.stats.gen_throughput = 0
+        self.stats.num_running_reqs = QueueCount.from_reqs(
+            self.scheduler.running_batch.reqs,
+            self.scheduler.enable_priority_scheduling,
+        )
+        self.metrics_collector.log_stats(self.stats)
+
     def _current_gen_throughput(self, now: float) -> float:
         """last_gen_throughput, decayed to 0 once decode-stats stop arriving.
 
@@ -946,7 +965,10 @@ class SchedulerMetricsReporter:
         self.last_gen_throughput = self.num_generated_tokens / gap_latency
 
         self.num_generated_tokens = 0
-        num_running_reqs = len(batch.reqs)
+        # A decode batch can retain rows that finished before this report.
+        # Use the same live requests for the log and the per-priority gauges.
+        running_reqs = [req for req in batch.reqs if not req.finished()]
+        num_running_reqs = len(running_reqs)
 
         pool_stats = self.scheduler.pool_stats_observer.get_pool_stats()
         token_usage_msg = ", ".join(pool_stats.get_decode_usage_msg_parts()) + ", "
@@ -1080,7 +1102,7 @@ class SchedulerMetricsReporter:
 
             # Basics
             self.stats.num_running_reqs = QueueCount.from_reqs(
-                batch.reqs, priority_enabled
+                running_reqs, priority_enabled
             )
             self._update_queue_stats(priority_enabled)
             self.stats.gen_throughput = self.last_gen_throughput
@@ -1115,8 +1137,8 @@ class SchedulerMetricsReporter:
 
             # Routing key metrics
             # (to reduce the overhead, we only compute this when all requests have routing_key)
-            if all(r.routing_key is not None for r in batch.reqs):
-                running_routing_keys = [r.routing_key for r in batch.reqs]
+            if all(r.routing_key is not None for r in running_reqs):
+                running_routing_keys = [r.routing_key for r in running_reqs]
                 waiting_routing_keys = [
                     r.routing_key for r in self.scheduler.waiting_queue
                 ]
