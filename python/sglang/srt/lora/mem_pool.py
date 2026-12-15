@@ -1025,25 +1025,6 @@ class LoRAMemoryPool:
                     # Keep sink experts separate from routed experts for both
                     # packed 3D weights and named per-expert 2D weights.
                     target_module = shared_moe_target
-                    if expert_match:
-                        if temp_A_buffer[target_module] is None:
-                            temp_A_buffer[target_module] = {}
-                            temp_B_buffer[target_module] = {}
-                            temp_A_cache_keys[target_module] = {}
-                            temp_B_cache_keys[target_module] = {}
-                        expert_id = int(expert_match.group(1))
-                        if "lora_A" in name:
-                            temp_A_buffer[target_module][expert_id] = weights
-                            temp_A_cache_keys[target_module][expert_id] = name
-                        else:
-                            temp_B_buffer[target_module][expert_id] = weights
-                            temp_B_cache_keys[target_module][expert_id] = name
-                    elif "lora_A" in name:
-                        temp_A_buffer[target_module] = weights
-                        temp_A_cache_keys[target_module] = name
-                    else:
-                        temp_B_buffer[target_module] = weights
-                        temp_B_cache_keys[target_module] = name
                 elif is_shared_expert and expert_match:
                     # Without a shared-MoE destination, "shared_experts.<id>."
                     # would match "experts.<id>." and overwrite routed weights.
@@ -1051,39 +1032,26 @@ class LoRAMemoryPool:
                         f"Cannot load LoRA weight {name!r}: layer {layer_id} has no "
                         "matching target for indexed shared-expert weights."
                     )
-                elif expert_match:
-                    # Per-expert MoE weight — 2D tensors, one per expert
-                    target_module = target_module + "_moe"
-                    if temp_A_buffer[target_module] is None:
-                        temp_A_buffer[target_module] = {}
-                        temp_B_buffer[target_module] = {}
-                        temp_A_cache_keys[target_module] = {}
-                        temp_B_cache_keys[target_module] = {}
+                elif expert_match or ("experts" in name and weights.dim() == 3):
+                    target_module += "_moe"
 
-                    expert_id = int(expert_match.group(1))
-                    if "lora_A" in name:
-                        temp_A_buffer[target_module][expert_id] = weights
-                        temp_A_cache_keys[target_module][expert_id] = name
-                    else:
-                        temp_B_buffer[target_module][expert_id] = weights
-                        temp_B_cache_keys[target_module][expert_id] = name
-                elif "experts" in name and weights.dim() == 3:
-                    # Shared outer MoE weight — 3D tensor [expert_dim, rank, hidden]
-                    target_module = target_module + "_moe"
-                    if "lora_A" in name:
-                        temp_A_buffer[target_module] = weights
-                        temp_A_cache_keys[target_module] = name
-                    else:
-                        temp_B_buffer[target_module] = weights
-                        temp_B_cache_keys[target_module] = name
+                # A packed outer factor can arrive before its numbered inner
+                # factors. Initialize only the side that owns this weight.
+                if "lora_A" in name:
+                    factors, keys = temp_A_buffer, temp_A_cache_keys
                 else:
-                    # Standard weight — single tensor per module
-                    if "lora_A" in name:
-                        temp_A_buffer[target_module] = weights
-                        temp_A_cache_keys[target_module] = name
-                    else:
-                        temp_B_buffer[target_module] = weights
-                        temp_B_cache_keys[target_module] = name
+                    factors, keys = temp_B_buffer, temp_B_cache_keys
+
+                if expert_match:
+                    if factors[target_module] is None:
+                        factors[target_module] = {}
+                        keys[target_module] = {}
+                    expert_id = int(expert_match.group(1))
+                    factors[target_module][expert_id] = weights
+                    keys[target_module][expert_id] = name
+                else:
+                    factors[target_module] = weights
+                    keys[target_module] = name
 
             # Fuse only after checking the original CLI targets. Each half owns
             # a separate rank block; an untargeted projection contributes zero.
