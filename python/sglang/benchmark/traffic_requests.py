@@ -164,6 +164,16 @@ def _combine_openai_chat_content(message: Dict[str, Any]) -> str:
     return reasoning + (message.get("content") or "")
 
 
+def _record_chat_interruption(choices: List[dict], output: RequestFuncOutput) -> None:
+    # A graceful abort can still be followed by usage and [DONE]. Kimi K3
+    # reports the same outcome as server_interrupted.
+    for choice in choices:
+        reason = choice.get("finish_reason")
+        if reason in ("abort", "server_interrupted"):
+            output.error = f"Chat generation interrupted (finish_reason={reason})"
+            return
+
+
 def wait_for_endpoint(url: str, timeout_sec: int = 60) -> bool:
     """Wait for the server to become ready by polling the given URL."""
     print(f"Waiting up to {timeout_sec}s for {url} to become ready...")
@@ -516,9 +526,10 @@ async def async_request_openai_chat_completions(
                     if args.disable_stream:
                         # Non-streaming response
                         response_json = await response.json()
-                        message = response_json["choices"][0]["message"]
+                        choices = response_json["choices"]
+                        _record_chat_interruption(choices, output)
+                        message = choices[0]["message"]
                         output.generated_text = _combine_openai_chat_content(message)
-                        output.success = True
                         output.latency = time.perf_counter() - st
                         output.ttft = (
                             output.latency
@@ -527,7 +538,7 @@ async def async_request_openai_chat_completions(
                             "completion_tokens", output_len
                         )
                         _record_server_prompt_len(response_json, output)
-                        _meta_info = response_json["choices"][0].get("meta_info") or {}
+                        _meta_info = choices[0].get("meta_info") or {}
                         output.spec_accept_length = (
                             _meta_info.get("spec_accept_length", 0.0) or 0.0
                         )
@@ -562,6 +573,7 @@ async def async_request_openai_chat_completions(
                             choices = data.get("choices") or []
                             if not choices:
                                 continue
+                            _record_chat_interruption(choices, output)
 
                             # Reasoning models stream thoughts via
                             # `reasoning_content`; count them like content.
@@ -573,9 +585,9 @@ async def async_request_openai_chat_completions(
                                 generated_text += content
 
                         output.generated_text = generated_text
-                        output.success = True
                         output.latency = latency
                         output.output_len = output_len
+                    output.success = not output.error
                 else:
                     output.error = (
                         (response.reason or "") + ": " + (await response.text())
