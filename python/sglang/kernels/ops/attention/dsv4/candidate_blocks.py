@@ -290,7 +290,7 @@ def _select_reduced_candidate_keys_kernel(
     _radix_select_candidate_ids(keys.to(tl.uint32), block, OUTPUT, row, K, KEY_BITS)
 
 
-@triton.jit(do_not_specialize=["width", "row_stride"])
+@triton.jit(do_not_specialize=["width", "row_stride", "length"])
 def _select_candidate_block_ids_kernel(
     LOGITS,
     LENGTHS,
@@ -301,9 +301,8 @@ def _select_candidate_block_ids_kernel(
     LENGTH_STRIDE: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    K: tl.constexpr,
+    RADIX_K: tl.constexpr,
     TILE: tl.constexpr,
-    SELECT_ALL: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     blocks = tl.arange(0, TILE)
@@ -321,17 +320,20 @@ def _select_candidate_block_ids_kernel(
     has_nan &= ~is_newest
     valid = (blocks * BLOCK_SIZE < width) & (maxima > -float("inf")) & ~has_nan
 
-    if SELECT_ALL:
+    if RADIX_K == 0:
+        # All blocks fit. The output stride varies with the request even
+        # when the reduction tile stays the same.
+        num_blocks = tl.cdiv(width, BLOCK_SIZE)
         # Keep valid IDs at the front without sorting the block scores.
         count = tl.cumsum(valid.to(tl.int32), axis=0)
         total = tl.sum(valid.to(tl.int32), axis=0)
         dest = tl.where(valid, count - 1, total + blocks - count)
         selected = tl.where(valid, blocks, -1)
-        tl.store(OUTPUT + row * K + dest, selected, blocks < K)
+        tl.store(OUTPUT + row * num_blocks + dest, selected, blocks < num_blocks)
     else:
         KEY_BITS: tl.constexpr = 16 if LOGITS.dtype.element_ty == tl.bfloat16 else 32
         keys = _ordered_candidate_keys(maxima, valid, has_nan, KEY_BITS)
-        _radix_select_candidate_ids(keys, blocks, OUTPUT, row, K, KEY_BITS)
+        _radix_select_candidate_ids(keys, blocks, OUTPUT, row, RADIX_K, KEY_BITS)
 
 
 def select_candidate_block_ids_triton(
@@ -413,9 +415,8 @@ def select_candidate_block_ids_triton(
                 compress_lens.stride(0) if has_lengths else 0,
                 has_lengths,
                 block_size,
-                k,
+                0 if k == num_blocks else k,
                 triton.next_power_of_2(num_blocks),
-                k == num_blocks,
                 num_warps=8,
             )
         return out
