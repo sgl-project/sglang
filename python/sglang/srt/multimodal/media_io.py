@@ -46,6 +46,7 @@ from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
+from sglang.srt import platforms
 from sglang.srt.multimodal.media_budget import (
     MAX_DECODED_BYTES,
     MediaBudgetExceeded,
@@ -1229,10 +1230,10 @@ def load_video(video_file: Union[str, bytes, VideoData], use_gpu: bool = True):
     if source is None:
         raise ValueError(f"Unsupported video input type: {type(video_file)}")
 
-    device = "cuda" if use_gpu else "cpu"
+    device = platforms.current_platform.device_type if use_gpu else "cpu"
     try:
         return VideoDecoderWrapper(source, device=device)
-    except (ImportError, MemoryError):
+    except (ImportError, MemoryError, torch.OutOfMemoryError):
         raise  # missing backend / OOM is not a bad payload
     except Exception as e:
         # Broad on purpose: torchcodec raises RuntimeError, decord its own type.
