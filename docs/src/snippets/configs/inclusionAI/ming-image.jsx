@@ -185,7 +185,6 @@ export const config = {
         match: { hw: s.hw },
         nnodes: Number(s.nodes),
         verified: verifiedRequest,
-        env: s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
         flags,
         builder: {
           topology,
