@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """VDN-H3 sampling params: the 8-NFE grid on the MiniMax-H3 request surface."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
@@ -37,7 +38,7 @@ class VDNH3SamplingParams(MiniMaxH3SamplingParams):
 
     def _validate_ref2va_like_conditions(self) -> None:
         for index, condition in enumerate(self.conditions or ()):
-            if not isinstance(condition, dict):
+            if not isinstance(condition, Mapping):
                 continue  # the canonical request validation reports the shape
             role = condition.get("role")
             cond_type = condition.get("type")
