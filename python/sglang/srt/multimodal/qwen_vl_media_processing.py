@@ -43,6 +43,28 @@ QWEN_VIDEO_PREPROCESS_CONFIG_KEYS = frozenset(
 )
 
 
+def is_qwen4_vl_processor(processor) -> bool:
+    return type(processor).__name__ == "Qwen4VLProcessor"
+
+
+def normalize_qwen_chat_messages(processor, messages, template_kwargs):
+    # Native Qwen4 renders results in tool call order. Jinja templates set their own order.
+    if (
+        not is_qwen4_vl_processor(processor)
+        or processor.tokenizer.chat_template is not None
+    ):
+        return None
+    try:
+        normalize = processor.normalize_messages
+    except AttributeError:
+        return None
+    if not callable(normalize):
+        return None
+    return normalize(
+        messages, preserve_thinking=template_kwargs.get("preserve_thinking", True)
+    )
+
+
 def _get_processor_video_config(video_config, video_metadata):
     if video_metadata and all(metadata is not None for metadata in video_metadata):
         return {
