@@ -12,7 +12,6 @@ import unittest
 from pathlib import Path
 
 from sglang.auto_tune.aiter_comms import (
-    DEFAULT_SKIP,
     AiterScan,
     backend_plan,
     classification_rows,
@@ -37,15 +36,16 @@ XPU = "sglang.srt.distributed.device_communicators.xpu_communicator.XpuCommunica
 CUSTOM = "aiter.dist.device_communicators.custom_all_reduce.CustomAllreduce"
 INT4 = "aiter.ops.flydsl.quick_allreduce_int4.QuickAllReduceInt4"
 
+# Where the scan reads SGLang's communicators, the entry of SCAN_DIRS a fake tree has to use.
+SGLANG_COMMS = "sglang/srt/distributed/device_communicators"
+
 
 class DefaultSkipTest(CustomTestCase):
     def test_nothing_is_left_out_for_its_name(self):
         # The tuner runs on more than one architecture, so these compete and fail per run.
-        self.assertEqual(DEFAULT_SKIP, {})
         for qualname in (V2, HPU, XPU, CUSTOM, INT4):
             with self.subTest(qualname=qualname):
                 self.assertIsNone(skip_reason(qualname))
-                self.assertIsNone(skip_reason(qualname, default_skips=False))
 
     def test_a_named_skip_matches_the_class_name_and_not_a_longer_one(self):
         self.assertEqual(
@@ -64,15 +64,6 @@ class NamedSkipTest(CustomTestCase):
 
     def test_a_full_name_does_not_match_the_same_class_in_another_package(self):
         self.assertIsNone(skip_reason(CUSTOM, ["other.package.CustomAllreduce"]))
-
-    def test_the_run_naming_a_class_is_its_own_reason_even_for_a_default_one(self):
-        self.assertEqual(skip_reason(V2, ["CustomAllReduceV2"]), "named in --skip")
-
-    def test_skip_still_applies_when_the_default_skips_are_off(self):
-        self.assertEqual(
-            skip_reason(INT4, ["QuickAllReduceInt4"], default_skips=False),
-            "named in --skip",
-        )
 
     def test_entries_that_matched_nothing_are_reported(self):
         found = [CUSTOM, INT4]
@@ -95,25 +86,21 @@ class ForwardingClassTest(CustomTestCase):
     )
 
     def scan(self, tmp):
-        comms = Path(tmp) / "sglang" / "comms"
+        comms = Path(tmp) / SGLANG_COMMS
         comms.mkdir(parents=True)
         (comms / "dispatch.py").write_text(self.SOURCE)
-        return scan_sglang(tmp, ["sglang/comms"])
+        return scan_sglang(tmp)
 
-    def test_it_is_planned_and_not_skipped_with_or_without_the_default_skips(self):
+    def test_it_is_planned_and_not_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:
             sglang = self.scan(tmp)
-        for default_skips in (True, False):
-            plan, skipped, _, _ = backend_plan(
-                AiterScan(None, (), (), (), ()),
-                sglang,
-                "FP",
-                default_skips=default_skips,
-            )
-            self.assertEqual(
-                [name.split(".")[-1] for name in plan], ["RoutingCommunicator"]
-            )
-            self.assertEqual(skipped, ())
+        plan, skipped, _, _ = backend_plan(
+            AiterScan(None, (), (), (), ()), sglang, "FP"
+        )
+        self.assertEqual(
+            [name.split(".")[-1] for name in plan], ["RoutingCommunicator"]
+        )
+        self.assertEqual(skipped, ())
 
     def test_the_csv_row_is_planned(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,10 +124,10 @@ class QuickReduceEnvironmentTest(CustomTestCase):
 
     def params(self, source):
         with tempfile.TemporaryDirectory() as tmp:
-            comms = Path(tmp) / "sglang" / "comms"
+            comms = Path(tmp) / SGLANG_COMMS
             comms.mkdir(parents=True)
             (comms / "qr.py").write_text(source)
-            sglang = scan_sglang(tmp, ["sglang/comms"])
+            sglang = scan_sglang(tmp)
         plan, _, _, _ = backend_plan(AiterScan(None, (), (), (), ()), sglang, "FP")
         (spec,) = plan.values()
         return spec["params"]
@@ -153,6 +140,74 @@ class QuickReduceEnvironmentTest(CustomTestCase):
     def test_a_module_that_names_neither_variable_leaves_both_empty(self):
         params = self.params(self.SOURCE.replace("AITER_QUICK_REDUCE", "SOMETHING"))
         self.assertEqual((params["quant_env"], params["cast_env"]), ("", ""))
+
+
+class TwoRegimeTest(CustomTestCase):
+    """A class that offers the regime the sweep asks for and lossless FP competes at both, so that the summary can
+    drop the lossy one with --allow-lossy without the rounds being run again."""
+
+    SOURCE = (
+        "import os\n"
+        "class QuickReduceRegime:\n"
+        "    FP = 0\n"
+        "    FP8 = 1\n"
+        "    INT4 = 2\n"
+        "class QuickAllReduce:\n"
+        "    def __init__(self, group, device):\n"
+        "        self.level = os.environ.get('ROCM_QUICK_REDUCE_QUANTIZATION', 'FP')\n"
+        "    def quick_all_reduce(self, inp):\n"
+        "        return inp\n"
+    )
+
+    def scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            comms = Path(tmp) / SGLANG_COMMS
+            comms.mkdir(parents=True)
+            (comms / "qr.py").write_text(self.SOURCE)
+            return scan_sglang(tmp)
+
+    def plan_at(self, quant):
+        return backend_plan(AiterScan(None, (), (), (), ()), self.scan(), quant)
+
+    def test_a_lossy_sweep_times_it_at_that_regime_and_at_fp_under_two_names(self):
+        plan, _, defaulted, _ = self.plan_at("INT4")
+        self.assertEqual(
+            {
+                name.rsplit(".", 1)[-1]: spec["params"]["quant"]
+                for name, spec in plan.items()
+            },
+            {"QuickAllReduce@INT4": "INT4", "QuickAllReduce@FP": "FP"},
+        )
+        self.assertEqual(
+            defaulted, ()
+        )  # it runs what was asked for, so nothing fell back
+
+    def test_the_class_name_both_are_built_from_stays_the_scanned_one(self):
+        plan, _, _, _ = self.plan_at("INT4")
+        self.assertEqual({spec["params"]["qualname"] for spec in plan.values()}, {"sglang.srt.distributed.device_communicators.qr.QuickAllReduce"})  # fmt: skip
+
+    def test_a_lossless_sweep_times_it_once_under_its_plain_name(self):
+        plan, _, _, _ = self.plan_at("FP")
+        (name,) = plan
+        self.assertTrue(name.endswith(".QuickAllReduce"))
+        self.assertEqual(plan[name]["params"]["quant"], "FP")
+
+    def test_a_regime_it_does_not_offer_falls_back_to_fp_alone(self):
+        plan, _, defaulted, _ = self.plan_at("INT8")
+        ((name, spec),) = plan.items()
+        self.assertTrue(name.endswith(".QuickAllReduce"))
+        self.assertEqual(spec["params"]["quant"], "FP")
+        self.assertIn("runs its default FP", defaulted[0])
+
+    def test_the_csv_has_one_row_per_regime_it_competes_at(self):
+        rows = classification_rows(AiterScan(None, (), (), (), ()), self.scan(), "INT4")
+        self.assertEqual(
+            [(row["class"], row["status"], row["regime"]) for row in rows],
+            [
+                ("QuickAllReduce", "planned", "INT4"),
+                ("QuickAllReduce", "planned", "FP"),
+            ],
+        )
 
 
 class ConstructorRegimeTest(CustomTestCase):
@@ -175,10 +230,10 @@ class ConstructorRegimeTest(CustomTestCase):
     )
 
     def scan(self, tmp):
-        comms = Path(tmp) / "sglang" / "comms"
+        comms = Path(tmp) / SGLANG_COMMS
         comms.mkdir(parents=True)
         (comms / "flydsl.py").write_text(self.SOURCE)
-        return scan_sglang(tmp, ["sglang/comms"])
+        return scan_sglang(tmp)
 
     def plan_at(self, quant):
         with tempfile.TemporaryDirectory() as tmp:

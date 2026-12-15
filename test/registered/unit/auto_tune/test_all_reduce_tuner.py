@@ -6,6 +6,7 @@ started or opened:
 
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from sglang.auto_tune import all_reduce_tuner as tuner_main
@@ -19,12 +20,18 @@ register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 class MainTest(CustomTestCase):
     ARGV = ["--devices", "0,1", "--sizes", "1024", "--n-rounds", "2", "--n-iter", "6", "--modes", "eager", "graph",
-            "--seeds", "1", "2", "--raw-results-dir", "out"]  # fmt: skip
+            "--seeds", "1", "2", "--sglang-dir", "s", "--output-dir", "out"]  # fmt: skip
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.out = tmp.name
+        self.out = str(Path(tmp.name) / "sweep")
+
+    @property
+    def sweep(self):
+        """The one directory the tuner made, ``--output-dir`` with the time it started."""
+        (made,) = Path(self.out).parent.iterdir()
+        return made
 
     def run_main(self, argv, outcomes=None, names=("A", "B")):
         argv = [self.out if word == "out" else word for word in argv]
@@ -67,18 +74,36 @@ class MainTest(CustomTestCase):
         self.assertEqual(
             [m for _, m in pairs[:4]], ["eager", "eager", "graph", "graph"]
         )  # a round finishes a mode first
-        self.assertEqual(self.summarized, [])  # no --output-dir, no summary
 
-    def test_an_output_dir_summarizes_the_raw_results_once_the_rounds_are_done(self):
-        _, code = self.run_main(
-            [*self.ARGV, "--output-dir", "tune_out", "--allow-lossy"]
-        )
+    def test_every_path_of_the_sweep_is_rooted_in_the_stamped_directory(self):
+        started, code = self.run_main([*self.ARGV, "--allow-lossy"])
         self.assertEqual(code, 0)
-        (command,) = self.summarized
-        self.assertEqual(command[1:3], ["-m", "sglang.auto_tune.summary_round"])
-        self.assertEqual(command[3], self.out)
-        self.assertEqual(command[command.index("--output-dir") + 1], "tune_out")
-        self.assertIn("--allow-lossy", command)
+        self.assertEqual(
+            self.sweep.name, f"{Path(self.out).name}_{self.sweep.name[-15:]}"
+        )
+        raw = self.sweep / "raw_results"
+        for command in started:
+            self.assertEqual(command[command.index("--raw-results-dir") + 1], str(raw))
+            self.assertEqual(
+                command[command.index("--stack-dir") + 1], str(raw / "stacks")
+            )
+        # The summary always follows the rounds, over those raw results and into the same directory.
+        (summary,) = self.summarized
+        self.assertEqual(
+            summary[1:4], ["-m", "sglang.auto_tune.summary_round", str(raw)]
+        )
+        self.assertEqual(summary[summary.index("--output-dir") + 1], str(self.sweep))
+        self.assertIn("--allow-lossy", summary)
+
+    def test_a_raw_results_dir_outside_the_sweep_is_refused_before_anything_is_made(
+        self,
+    ):
+        started, code = self.run_main(
+            [*self.ARGV, "--raw-results-dir", "/tmp/elsewhere"]
+        )
+        self.assertEqual(started, [])
+        self.assertNotIn(code, (0, None))
+        self.assertEqual(list(Path(self.out).parent.iterdir()), [])
 
     def test_a_failed_torchrun_does_not_stop_the_sweep_but_fails_the_exit_code(self):
         started, code = self.run_main(
@@ -89,7 +114,7 @@ class MainTest(CustomTestCase):
 
     def test_a_failed_torchrun_is_a_note_in_the_raw_results(self):
         self.run_main(self.ARGV, outcomes=lambda n: "exit code 1" if n == 2 else None)
-        notes = read_notes([self.out])
+        notes = read_notes([self.sweep / "raw_results"])
         self.assertEqual(
             [(n["stage"], n["reason"]) for n in notes], [("run failed", "exit code 1")]
         )
