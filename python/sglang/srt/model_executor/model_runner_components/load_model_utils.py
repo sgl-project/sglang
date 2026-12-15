@@ -502,7 +502,7 @@ def load_model_with_memory_saver(
     if (
         not is_draft_worker
         and get_exec().offload.ple_offload_embedding
-        and device == "cuda"
+        and device in ("cuda", "xpu")
     ):
         current_platform.empty_cache()
     # Cache needs to be cleared after loading model weights (in the loader.load_model function).

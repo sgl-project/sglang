@@ -157,7 +157,12 @@ def _ple_table_is_fp8(
     prefix: str,
 ) -> bool:
     """fp8 PLE shards: declared by config, an fp8 checkpoint, or a ModelOpt
-    MIXED_PRECISION entry for the ngram table (nvidia/*-Flash-Next-NVFP4)."""
+    MIXED_PRECISION entry for the ngram table (nvidia/*-Flash-Next-NVFP4).
+
+    ``ple_embedding_dtype="bfloat16"`` keeps the table bf16 under every quant
+    config, e.g. online fp8 of a bf16 checkpoint, whose rows carry no scale."""
+    if config.ple_embedding_dtype == "bfloat16":
+        return False
     if config.ple_embedding_dtype == "float8_e4m3fn":
         return True
     if quant_config is None:
@@ -812,6 +817,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
                 table_dir=getattr(config, "ple_offload_dir", None),
+                # Only qwen4_moe / qwen4 checkpoints take the exact-size XPU
+                # allocation; native qwen4_exp keeps torch's pinned allocator.
+                xpu_exact_size=config.source_model_type is not None,
             )
         self.ngram_embedding = ngram_embedding
 
@@ -1096,6 +1104,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         *,
         backend: str = "pinned",
         table_dir: Optional[str] = None,
+        xpu_exact_size: bool = False,
     ) -> None:
         nn.Module.__init__(self)
         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
@@ -1123,6 +1132,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             dtype=source_weight.dtype,
             backend=backend,
             table_dir=table_dir,
+            xpu_exact_size=xpu_exact_size,
             # Each TP rank holds a different vocabulary shard of the same shape.
             tag=(
                 f"rows{self.shard_indices.org_vocab_start_index}"

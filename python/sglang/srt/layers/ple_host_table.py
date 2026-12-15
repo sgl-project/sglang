@@ -9,7 +9,9 @@ rows straight from a host pointer. Two backends provide that pointer:
     frees VRAM. On CUDA the table is an anonymous mapping on transparent huge
     pages, page-locked with ``cudaHostRegister`` (on base pages the random-row
     gather is bound by address translation); if that fails, ``cudaHostAlloc``.
-    ``torch.empty(..., pin_memory=True)`` on non-CUDA builds.
+    ``sycl::malloc_host`` on XPU for qwen4_moe / qwen4 checkpoints;
+    ``torch.empty(..., pin_memory=True)`` on other builds and unmarked XPU
+    checkpoints.
 
 ``file``
     A file-backed, shared ``mmap`` of a sparse file under
@@ -36,9 +38,11 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import glob
 import logging
 import os
 import re
+import sys
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -243,8 +247,12 @@ def allocate_ple_host_table(
     backend: str = "pinned",
     table_dir: Optional[str] = None,
     tag: Optional[str] = None,
+    xpu_exact_size: bool = False,
 ) -> torch.Tensor:
     """Return a host tensor of ``shape``/``dtype`` for the PLE table.
+
+    ``xpu_exact_size`` selects the exact-size ``sycl::malloc_host`` table on
+    XPU builds; without it XPU keeps torch's (rounding) pinned allocator.
 
     For the file backend, ``table_dir`` should be private to one checkpoint
     (the server defaults it to ``$SGLANG_CACHE_DIR/ple/<model path>``): the
@@ -262,6 +270,8 @@ def allocate_ple_host_table(
                 if table is not None:
                     return table
             return _alloc_cuda_host_table(tuple(shape), dtype)
+        if torch.version.xpu is not None and xpu_exact_size:
+            return _alloc_xpu_host_table(tuple(shape), dtype)
         return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
 
     numel = 1
@@ -607,6 +617,114 @@ def _huge_page_bytes(start: int, length: int) -> Optional[int]:
     except (OSError, ValueError):
         return None
     return total
+
+
+def _alloc_xpu_host_table(shape: tuple, dtype: torch.dtype) -> torch.Tensor:
+    # torch-xpu's pinned allocator also rounds up to a power of two (a 20 GiB table
+    # pins 32 GiB per rank); sycl::malloc_host pins exactly nbytes of USM host
+    # memory, which device kernels dereference, and is freed with the table.
+    from sglang.srt.mem_cache.pool_host.common import alloc_owned_host_tensor
+
+    runtime = _sycl_runtime()
+
+    def alloc(nbytes: int) -> int:
+        ptr = runtime.malloc_host(
+            ctypes.c_size_t(nbytes),
+            _current_sycl_queue(),
+            ctypes.addressof(_SYCL_NO_CODE_LOCATION),
+        )
+        if not ptr:
+            raise RuntimeError(
+                f"sycl::malloc_host failed for the PLE table: {nbytes / 2**30:.2f} GiB"
+            )
+        return ptr
+
+    def free(ptr: int) -> None:
+        runtime.free(
+            ctypes.c_void_p(ptr),
+            _current_sycl_queue(),
+            ctypes.addressof(_SYCL_NO_CODE_LOCATION),
+        )
+
+    return alloc_owned_host_tensor(dims=shape, dtype=dtype, alloc=alloc, free=free)
+
+
+# sycl::detail::code_location (two strings and two integers, 32 bytes), all zero:
+# it only feeds tracing.
+_SYCL_NO_CODE_LOCATION = (ctypes.c_uint64 * 4)()
+# Itanium names of sycl::_V1::malloc_host / free (size_t|void*, const queue&,
+# const detail::code_location&).
+_SYCL_MALLOC_HOST_SYMBOL = (
+    "_ZN4sycl3_V111malloc_hostEmRKNS0_5queueERKNS0_6detail13code_locationE"
+)
+_SYCL_FREE_SYMBOL = "_ZN4sycl3_V14freeEPvRKNS0_5queueERKNS0_6detail13code_locationE"
+
+
+class _SyclRuntime:
+    def __init__(self, library: ctypes.CDLL) -> None:
+        self.malloc_host = library[_SYCL_MALLOC_HOST_SYMBOL]
+        self.malloc_host.argtypes = [ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+        self.malloc_host.restype = ctypes.c_void_p
+        self.free = library[_SYCL_FREE_SYMBOL]
+        self.free.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        self.free.restype = None
+
+
+_SYCL_RUNTIME: Optional[_SyclRuntime] = None
+
+
+def _libsycl_candidates() -> list:
+    """Paths or sonames of libsycl, the one this process has mapped first.
+
+    torch-xpu finds libsycl through the oneAPI library path, not torch/lib, so the
+    mapped file is the one whose context holds the table."""
+    candidates = []
+    try:
+        torch.xpu.current_stream()  # initialises the XPU runtime, which maps libsycl
+        with open("/proc/self/maps", "r") as f:
+            for line in f:
+                fields = line.split(None, 5)
+                if len(fields) == 6:
+                    path = fields[5].strip()
+                    if (
+                        os.path.basename(path).startswith("libsycl.so")
+                        and path not in candidates
+                    ):
+                        candidates.append(path)
+    except (OSError, RuntimeError, AttributeError):
+        pass
+    candidates += ["libsycl.so.8", "libsycl.so"]
+    lib_dirs = [os.path.join(sys.prefix, "lib")]
+    for root in (os.environ.get("ONEAPI_ROOT"), "/opt/intel/oneapi"):
+        if root:
+            lib_dirs.append(os.path.join(root, "compiler", "latest", "lib"))
+    for lib_dir in lib_dirs:
+        candidates += sorted(glob.glob(os.path.join(lib_dir, "libsycl.so*")))
+    return candidates
+
+
+def _sycl_runtime() -> _SyclRuntime:
+    """The libsycl torch-xpu loaded, so the allocation lands in torch's context."""
+    global _SYCL_RUNTIME
+    if _SYCL_RUNTIME is None:
+        errors = []
+        for candidate in _libsycl_candidates():
+            try:
+                _SYCL_RUNTIME = _SyclRuntime(ctypes.CDLL(candidate))
+                break
+            except (OSError, AttributeError) as exc:
+                errors.append(f"{candidate}: {exc}")
+        else:
+            raise RuntimeError(
+                "cannot allocate the PLE table as exact-size XPU host memory: "
+                f"no libsycl exports sycl::malloc_host ({errors})"
+            )
+    return _SYCL_RUNTIME
+
+
+def _current_sycl_queue() -> ctypes.c_void_p:
+    # torch's Stream.sycl_queue is the address of the stream's sycl::queue.
+    return ctypes.c_void_p(torch.xpu.current_stream().sycl_queue)
 
 
 def _libc() -> Optional[ctypes.CDLL]:
