@@ -968,6 +968,72 @@ class TestGraphBuffers(CustomTestCase):
                         metadata, bs, width, "cpu", num_tokens=bs * width
                     )
 
+    def test_a3_graph_metadata_sizes_dynamically_and_updates_in_place(self):
+        for meta_len in (1024, 2048):
+            with self.subTest(meta_len=meta_len):
+                backend = _low_ratio_backend(ratios=(1, 2))
+                _seed_graph_index_page_tables(backend, bs=4, cols=2)
+                produced = []
+
+                def stub_metadata(*args, batch_size, has_cmp_kv, cmp_ratio, **kwargs):
+                    val = len(produced) + 1
+                    tensor = torch.full(
+                        (meta_len,),
+                        val * 100 + batch_size * 10 + cmp_ratio + int(has_cmp_kv),
+                        dtype=torch.int32,
+                    )
+                    produced.append(tensor)
+                    return tensor
+
+                a3_ops = SimpleNamespace(metadata=stub_metadata)
+                expected_keys = ("win_metadata", "c1a_metadata", "c2a_metadata")
+                with (
+                    patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
+                    patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=a3_ops),
+                ):
+                    meta_bs1 = SimpleNamespace(
+                        block_tables=torch.zeros((1, 2), dtype=torch.int32),
+                        actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+                        actual_seq_lengths_kv=torch.tensor([16], dtype=torch.int32),
+                        kernel_metadata={},
+                    )
+                    backend._init_dsv41_graph_metadata(
+                        meta_bs1, 1, 1, "cpu", num_tokens=1
+                    )
+
+                    self.assertEqual(set(meta_bs1.kernel_metadata), set(expected_keys))
+                    self.assertEqual(len(produced), 3)
+                    captured_bufs = {}
+                    captured_ptrs = {}
+                    for k, expected in zip(expected_keys, produced):
+                        buf = meta_bs1.kernel_metadata[k]
+                        self.assertEqual(buf.shape, (meta_len,))
+                        self.assertEqual(buf.dtype, torch.int32)
+                        self.assertIsNot(buf, expected)
+                        self.assertTrue(torch.equal(buf, expected))
+                        captured_bufs[k] = buf
+                        captured_ptrs[k] = buf.data_ptr()
+
+                    # Refreshing another bucket of the same metadata shape must
+                    # reuse and update the same persistent buffer storage in place.
+                    produced.clear()
+                    meta_bs2 = SimpleNamespace(
+                        block_tables=torch.zeros((2, 2), dtype=torch.int32),
+                        actual_seq_lengths_q_pa=torch.arange(3, dtype=torch.int32),
+                        actual_seq_lengths_kv=torch.tensor([32, 48], dtype=torch.int32),
+                        kernel_metadata={},
+                    )
+                    backend._init_dsv41_graph_metadata(
+                        meta_bs2, 2, 1, "cpu", num_tokens=2
+                    )
+
+                    self.assertEqual(len(produced), 3)
+                    for k, expected in zip(expected_keys, produced):
+                        refreshed = meta_bs2.kernel_metadata[k]
+                        self.assertIs(refreshed, captured_bufs[k])
+                        self.assertEqual(refreshed.data_ptr(), captured_ptrs[k])
+                        self.assertTrue(torch.equal(refreshed, expected))
+
 
 class TestSinks(CustomTestCase):
     def test_missing_sink_becomes_an_explicit_zero_tensor(self):
