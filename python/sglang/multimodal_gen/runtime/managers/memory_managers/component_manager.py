@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Mapping, MutableMapping, Protocol, Sequence
@@ -181,10 +181,16 @@ class ComponentResidencyManager:
 
     @property
     def host_pin_budget(self) -> HostPinBudget:
-        # measure headroom after loading, when the first offload path needs it
+        # measure headroom after loading, when the first offload path needs it;
+        # layerwise stores and weight snapshots spend from this worker's ledger
         if self._host_pin_budget is None:
-            self._host_pin_budget = HostPinBudget(
-                node_local_ranks=self.server_args.node_local_gpu_worker_count
+            ledger = getattr(self.server_args, "host_pin_budget", None)
+            self._host_pin_budget = (
+                ledger()
+                if callable(ledger)
+                else HostPinBudget(
+                    node_local_ranks=self.server_args.node_local_gpu_worker_count
+                )
             )
         return self._host_pin_budget
 
@@ -231,6 +237,61 @@ class ComponentResidencyManager:
             self._strategy_cache.clear()
         self.server_args = server_args
 
+    def invalidate_component_strategies(self, component_names: Iterable[str]) -> None:
+        """Drop cached strategies after residency changed on the same ServerArgs."""
+        for component_name in component_names:
+            self._strategy_cache.pop(component_name, None)
+
+    def declared_stage_uses(
+        self,
+        stages: Sequence[ComponentResidencyStage],
+        server_args: ServerArgs,
+    ) -> tuple[tuple[ComponentUse, ...], ...]:
+        """Resolve the stage timeline without starting a request."""
+        return tuple(
+            tuple(stage.component_uses(server_args, self.stage_name(stage)))
+            for stage in stages
+        )
+
+    def components_with_mixed_use_dtypes(
+        self,
+        stages: Sequence[ComponentResidencyStage] | None = None,
+        server_args: ServerArgs | None = None,
+    ) -> set[str]:
+        """Components whose uses request more than one dtype.
+
+        Layerwise stores keep one fixed dtype while resident placement honors
+        each use's dtype, so switching such a component changes its numerics.
+        """
+        if stages is None:
+            ordered_uses = self._ordered_uses
+        else:
+            server_args = self.server_args if server_args is None else server_args
+            ordered_uses = tuple(
+                use
+                for uses in self.declared_stage_uses(stages, server_args)
+                for use in uses
+            )
+        dtypes_by_component: dict[str, set[torch.dtype | None]] = {}
+        for use in ordered_uses:
+            dtypes_by_component.setdefault(use.component_name, set()).add(
+                use.target_dtype
+            )
+        return {
+            component_name
+            for component_name, dtypes in dtypes_by_component.items()
+            if len(dtypes) > 1
+        }
+
+    def placement_modules(self) -> dict[str, object]:
+        """Every module placement planning can move, including lazily built ones.
+
+        Pipeline-owned modules win over ones seen earlier in the request.
+        """
+        modules = dict(self._modules_seen)
+        modules.update(self.pipeline.modules)
+        return modules
+
     def begin_request(
         self,
         stages: Sequence[ComponentResidencyStage],
@@ -249,10 +310,7 @@ class ComponentResidencyManager:
         self._prefetched_use_keys.clear()
         self._uses_seen.clear()
         self._modules_seen.clear()
-        self._stage_uses_by_index = [
-            tuple(stage.component_uses(server_args, self.stage_name(stage)))
-            for stage in stages
-        ]
+        self._stage_uses_by_index = list(self.declared_stage_uses(stages, server_args))
         self._ordered_uses = tuple(
             use for uses in self._stage_uses_by_index for use in uses
         )

@@ -3667,6 +3667,10 @@ def configure_layerwise_offload_modules(
                 normalized_component_names,
             )
             if component_name not in required_resident
+            and (
+                server_args.auto_residency_mode(component_name) is None
+                or server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
+            )
         ]
 
     if (
@@ -3802,9 +3806,7 @@ def configure_layerwise_offload_modules(
         reverse=True,
     )
     if pin_budget is None:
-        pin_budget = HostPinBudget(
-            node_local_ranks=server_args.node_local_gpu_worker_count
-        )
+        pin_budget = server_args.host_pin_budget()
     logger.info("Layerwise offload host memory: %s", describe_host_memory())
 
     for component_name in selected_pipeline_component_names:
