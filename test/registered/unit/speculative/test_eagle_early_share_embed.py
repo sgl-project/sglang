@@ -70,6 +70,42 @@ class _MockDraftModel(nn.Module):
         self.model.embed_tokens.weight = embed
 
 
+class _MockNemotronHMTPDraftModel(nn.Module):
+    """Simulates NemotronHForCausalLMMTP with _owns_lm_head=True and no set_embed."""
+
+    def __init__(self, vocab: int = 128, hidden: int = 16):
+        super().__init__()
+        self._owns_lm_head = True
+        self.model = SimpleNamespace(
+            embed_tokens=_MockEmbedding(vocab, hidden, torch.bfloat16)
+        )
+        # Packed quantized head (e.g. NVFP4): different dtype and shape from BF16 target
+        packed_head = nn.Module()
+        packed_head.weight = nn.Parameter(
+            torch.zeros(vocab, hidden // 2, dtype=torch.uint8), requires_grad=False
+        )
+        self.lm_head = packed_head
+        self.set_embed_and_head_calls = 0
+        self.set_lm_head_from_target_calls = 0
+
+    def set_embed_and_head(self, embed, head):
+        self.set_embed_and_head_calls += 1
+        if self._owns_lm_head:
+            del self.model.embed_tokens.weight
+            self.model.embed_tokens.weight = embed
+            return
+        del self.model.embed_tokens.weight
+        self.model.embed_tokens.weight = embed
+        del self.lm_head.weight
+        self.lm_head.weight = head
+
+    def set_lm_head_from_target(self, target_lm_head):
+        self.set_lm_head_from_target_calls += 1
+        if self._owns_lm_head:
+            return
+        self.lm_head = target_lm_head
+
+
 def _make_worker(
     target_model: nn.Module,
     draft_model: nn.Module,
@@ -208,6 +244,7 @@ class TestEagleEarlyShareEmbed(CustomTestCase):
         ):
             worker_fp16._maybe_share_embed_before_pool_sizing()
 
+        self.assertFalse(worker_fp16.target_embed_and_head_shared)
         self.assertIs(draft_fp16.model.embed_tokens.weight, orig_e)
         self.assertIs(draft_fp16.lm_head.weight, orig_h)
         self.assertTrue(any("Skipping" in msg for msg in cm2.output))
@@ -236,6 +273,7 @@ class TestEagleEarlyShareEmbed(CustomTestCase):
         ):
             worker._maybe_share_embed_before_pool_sizing()
 
+        self.assertFalse(worker.target_embed_and_head_shared)
         self.assertIs(draft.model.embed_tokens.weight, orig_embed)
         self.assertIs(draft.lm_head.weight, orig_head)
         self.assertTrue(any("Skipping" in msg for msg in cm.output))
@@ -425,6 +463,49 @@ class TestEagleEarlyShareEmbed(CustomTestCase):
             self.assertFalse(worker3.target_embed_and_head_shared)
             with self.assertRaisesRegex(ValueError, "hot_token_id"):
                 worker3._share_target_embed_and_head()
+
+    def test_draft_owning_quantized_lm_head_without_set_embed_shares_embed_only(self):
+        # Simulates NemotronHForCausalLMMTP (_owns_lm_head=True, no set_embed):
+        # BF16 target embed is compatible, but packed quantized draft lm_head differs
+        # in dtype & shape. set_embed_and_head must still be called so the model binds
+        # embed while keeping its own lm_head, and maybe_share_target_lm_head is skipped.
+        target = _MockTargetModel(vocab=128, hidden=16, dtype=torch.bfloat16)
+        draft = _MockNemotronHMTPDraftModel(vocab=128, hidden=16)
+        old_embed_ref = weakref.ref(draft.model.embed_tokens.weight)
+        orig_head_module = draft.lm_head
+        orig_head_weight = draft.lm_head.weight
+        worker = _make_worker(target, draft, SpeculativeAlgorithm.from_string("NEXTN"))
+
+        with (
+            mock.patch.object(
+                eagle_worker_v2,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_token_map=None),
+            ),
+            mock.patch.object(
+                eagle_worker_v2, "get_available_gpu_memory", side_effect=[0.85, 1.35]
+            ),
+            mock.patch.object(
+                eagle_worker_v2.current_platform, "empty_cache"
+            ) as mock_ec,
+            mock.patch.object(eagle_worker_v2, "log_info_on_rank0"),
+            self.assertLogs(eagle_worker_v2.logger, level="DEBUG") as cm,
+        ):
+            worker._maybe_share_embed_before_pool_sizing()
+            # Simulate alloc_memory_pool() guard: must remain idempotent
+            if not worker.target_embed_and_head_shared:
+                worker._share_target_embed_and_head()
+
+        gc.collect()
+        self.assertTrue(worker.target_embed_and_head_shared)
+        self.assertEqual(draft.set_embed_and_head_calls, 1)
+        self.assertEqual(draft.set_lm_head_from_target_calls, 0)
+        self.assertIs(draft.model.embed_tokens.weight, target.model.embed_tokens.weight)
+        self.assertIsNone(old_embed_ref(), "duplicate draft embed_tokens was not freed")
+        self.assertIs(draft.lm_head, orig_head_module)
+        self.assertIs(draft.lm_head.weight, orig_head_weight)
+        mock_ec.assert_called_once()
+        self.assertTrue(any("delegating to" in msg for msg in cm.output))
 
 
 if __name__ == "__main__":

@@ -286,12 +286,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 "Skipping early target/draft embed sharing: target or draft model is None."
             )
             return False
-        if self.speculative_algorithm.is_eagle3():
-            ok = hasattr(draft_model, "set_embed") or hasattr(
-                draft_model, "set_embed_and_head"
-            )
-        else:
-            ok = hasattr(draft_model, "set_embed_and_head")
+        ok = hasattr(draft_model, "set_embed_and_head") or hasattr(
+            draft_model, "set_embed"
+        )
         if not ok:
             logger.debug(
                 "Skipping early target/draft embed sharing: draft model %s lacks sharing hooks.",
@@ -319,11 +316,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
     def _share_target_embed_and_head(self):
         self.init_token_map()
-        self.init_lm_head()
-        # Ensure freed draft weights are returned to CUDA before KV pool sizing
-        # even if the draft model's set_embed_and_head() does not call empty_cache().
-        current_platform.empty_cache()
-        self.target_embed_and_head_shared = True
+        shared = self.init_lm_head()
+        if shared:
+            # Ensure freed draft weights are returned to CUDA before KV pool sizing
+            # even if the draft model's set_embed_and_head() does not call empty_cache().
+            current_platform.empty_cache()
+            self.target_embed_and_head_shared = True
 
     def alloc_memory_pool(
         self,
@@ -483,6 +481,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         draft_head_w = getattr(getattr(draft_model, "lm_head", None), "weight", None)
 
+        shared = False
         if self.speculative_algorithm.is_eagle3():
             # most cases EAGLE3 models don't share lm_head
             # but some models (e.g. nvidia/gpt-oss-120b-Eagle3) shares
@@ -494,10 +493,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             ):
                 draft_model.set_embed_and_head(embed, head)
                 maybe_share_target_lm_head()
+                shared = True
             elif hasattr(
                 draft_model, "set_embed"
             ) and self._is_compatible_shared_tensor(draft_embed_w, embed):
                 draft_model.set_embed(embed)
+                shared = True
 
             # grab hot token ids
             if self.draft_runner.model.hot_token_id is not None:
@@ -522,18 +523,35 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 self.hot_token_id = self.hot_token_id.to(head.device)
                 head.data = head.data[self.hot_token_id]
                 draft_model.set_embed_and_head(embed, head)
+                shared = True
             else:
                 embed_ok = self._is_compatible_shared_tensor(draft_embed_w, embed)
                 head_ok = self._is_compatible_shared_tensor(draft_head_w, head)
-                if hasattr(draft_model, "set_embed_and_head") and embed_ok and head_ok:
-                    draft_model.set_embed_and_head(embed, head)
-                    maybe_share_target_lm_head()
+                if hasattr(draft_model, "set_embed_and_head") and embed_ok:
+                    if head_ok:
+                        draft_model.set_embed_and_head(embed, head)
+                        maybe_share_target_lm_head()
+                    elif hasattr(draft_model, "set_embed"):
+                        logger.debug(
+                            "Skipping shared lm_head binding (incompatible head tensor); "
+                            "sharing embed_tokens only."
+                        )
+                        draft_model.set_embed(embed)
+                    else:
+                        logger.debug(
+                            "Draft lm_head tensor differs from target; delegating to "
+                            "%s.set_embed_and_head() without replacing lm_head module.",
+                            draft_model.__class__.__name__,
+                        )
+                        draft_model.set_embed_and_head(embed, head)
+                    shared = True
                 elif hasattr(draft_model, "set_embed") and embed_ok:
                     logger.debug(
                         "Skipping shared lm_head binding (incompatible head tensor); "
                         "sharing embed_tokens only."
                     )
                     draft_model.set_embed(embed)
+                    shared = True
                 else:
                     logger.debug(
                         "Skipping shared embed_tokens/lm_head binding "
@@ -541,6 +559,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         embed_ok,
                         head_ok,
                     )
+        return shared
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
