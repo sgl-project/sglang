@@ -68,6 +68,7 @@ jobs:
     outputs:
       ppu: ${{ steps.filter.outputs.ppu == 'true' || steps.ppu-tests.outputs.ppu == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
       source-sha: ${{ steps.source.outputs.sha }}
+      legacy-release: ${{ steps.source.outputs.legacy_release }}
     steps:
       # On pull_request_target only the base branch may supply detector code.
       - name: Checkout trusted code
@@ -80,6 +81,7 @@ jobs:
         id: source
         env:
           EVENT_NAME: ${{ github.event_name }}
+          CALLER_REF: ${{ inputs.ref }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [[ "$EVENT_NAME" == 'pull_request_target' ]]; then
@@ -92,6 +94,14 @@ jobs:
             exit 1
           fi
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+          # Release cuts may target a commit from before the broker migration.
+          # Those refs have a manual self-test harness and use local checkpoint paths.
+          if [[ "$EVENT_NAME" == workflow_dispatch && -n "$CALLER_REF" &&
+                -f scripts/ci/ppu/prepare_runtime.py && -f scripts/ci/ppu/run_selftests.sh &&
+                ! -f scripts/ci/ppu/test_ppu_ci.py ]]; then
+            echo "legacy_release=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Determine run mode
         id: run-mode
@@ -210,6 +220,7 @@ jobs:
           persist-credentials: false
 
       - name: Run PPU CI unit tests
+        if: needs.check-changes.outputs.legacy-release != 'true'
         run: python3 -m unittest scripts/ci/ppu/test_ppu_ci.py -v
 
       - name: Build native SAIL wheels
@@ -277,6 +288,8 @@ jobs:
 
       - name: Resolve runtime environment
         id: runtime
+        env:
+          LEGACY_RELEASE: ${{ needs.check-changes.outputs.legacy-release }}
         run: |
           [[ "$(git rev-parse HEAD)" == "$PPU_CI_SOURCE_SHA" ]] || {
             echo "::error::Source SHA mismatch"
@@ -289,13 +302,22 @@ jobs:
           # Forward runner-injected NAS paths into workflow env so cluster-run
           # passes them to the worker pod without exposing values in logs.
           # Do not forward PPU_CI_JIT_CACHE_ROOT: K8s pods use local ephemeral storage.
-          for key in PPU_CI_HF_HUB_DIR PPU_CI_EVAL_CACHE; do
+          keys=(PPU_CI_HF_HUB_DIR PPU_CI_EVAL_CACHE)
+          if [[ "$LEGACY_RELEASE" == true ]]; then
+            keys=(PPU_CI_EVAL_CACHE PPU_CI_TARGET_MODEL_PATH PPU_CI_EAGLE3_MODEL_PATH
+                  PPU_CI_DFLASH_MODEL_PATH PPU_CI_MLA_MODEL_PATH PPU_CI_SMALL_MODEL_PATH)
+          fi
+          for key in "${keys[@]}"; do
             val="${!key:-}"
-            if [[ -n "$val" ]]; then
-              printf '::add-mask::%s\n' "$val"
-              printf '%s=%s\n' "$key" "$val" >> "$GITHUB_ENV"
-            fi
+            [[ -n "$val" ]] || { echo "::error::Missing $key"; exit 1; }
+            printf '::add-mask::%s\n' "$val"
+            printf '%s=%s\n' "$key" "$val" >> "$GITHUB_ENV"
           done
+          if [[ "$LEGACY_RELEASE" == true ]]; then
+            # Older attention tests consumed these aliases from run_test.sh.
+            printf 'SGLANG_TEST_FA3_MODEL=%s\n' "$PPU_CI_TARGET_MODEL_PATH" >> "$GITHUB_ENV"
+            printf 'SGLANG_TEST_MLA_MODEL=%s\n' "$PPU_CI_MLA_MODEL_PATH" >> "$GITHUB_ENV"
+          fi
 
           # Keep broker and worker output outside the checkout and public artifacts.
           log_dir=$(mktemp -d "$RUNNER_TEMP/ppu-cluster.XXXXXX")

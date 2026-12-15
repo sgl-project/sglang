@@ -301,6 +301,38 @@ class TestPPUWorkflowApproval(unittest.TestCase):
             r"continue_on_error:\n(?:        .*\n)+        default: false",
         )
 
+    def test_only_old_release_refs_use_the_legacy_harness(self):
+        source = self.workflow.split("        id: source\n", 1)[1]
+        script = source.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            ppu = Path(tmp) / "scripts/ci/ppu"
+            ppu.mkdir(parents=True)
+            for name in ("run_selftests.sh", "prepare_runtime.py"):
+                (ppu / name).touch()
+            output = Path(tmp) / "output"
+            for event, ref, legacy in (
+                ("pull_request_target", "", False),
+                ("workflow_dispatch", "", False),
+                ("workflow_dispatch", "release/old", True),
+                ("workflow_dispatch", "release/new", False),
+            ):
+                if ref == "release/new":
+                    (ppu / "test_ppu_ci.py").touch()
+                output.write_text("")
+                subprocess.run(
+                    ["bash", "-ec", 'git() { echo "$PR_HEAD_SHA"; }\n' + script],
+                    cwd=tmp,
+                    env=dict(
+                        os.environ,
+                        EVENT_NAME=event,
+                        CALLER_REF=ref,
+                        PR_HEAD_SHA="a" * 40,
+                        GITHUB_OUTPUT=str(output),
+                    ),
+                    check=True,
+                )
+                self.assertEqual("legacy_release=true" in output.read_text(), legacy)
+
     def test_nightly_and_release_callers_grant_read_only_permissions(self):
         nightly = (self.workflows / "nightly-test-ppu.yml").read_text()
         release = (
