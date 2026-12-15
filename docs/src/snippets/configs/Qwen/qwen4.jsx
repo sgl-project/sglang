@@ -275,7 +275,7 @@ export const config = {
     {
       match: { hw: "b300", variant: "35b-a3b", quant: "bf16", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: true,
       env: [],
       flags: [
@@ -320,7 +320,7 @@ export const config = {
     {
       match: { hw: "b300", variant: "35b-a3b", quant: "fp8", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: true,
       env: [],
       flags: [
@@ -414,7 +414,7 @@ export const config = {
     {
       match: { hw: "b200", variant: "35b-a3b", quant: "bf16", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: false,
       verificationStatus: "in-progress",
       env: [],
@@ -461,7 +461,7 @@ export const config = {
     {
       match: { hw: "b200", variant: "35b-a3b", quant: "fp8", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: false,
       verificationStatus: "in-progress",
       env: [],
@@ -553,7 +553,7 @@ export const config = {
     {
       match: { hw: "gb300", variant: "35b-a3b", quant: "bf16", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: true,
       env: [],
       flags: [
@@ -644,7 +644,7 @@ export const config = {
     {
       match: { hw: "gb300", variant: "35b-a3b", quant: "nvfp4", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: true,
       env: [],
       flags: [
@@ -712,7 +712,7 @@ export const config = {
     {
       match: { hw: "b300", variant: "35b-a3b", quant: "nvfp4", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: true,
       env: [],
       flags: [
@@ -782,7 +782,7 @@ export const config = {
     {
       match: { hw: "b200", variant: "35b-a3b", quant: "nvfp4", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: false,
       verificationStatus: "in-progress",
       env: [],
@@ -808,7 +808,7 @@ export const config = {
     {
       match: { hw: "gb300", variant: "35b-a3b", quant: "fp8", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: true,
       env: [],
       flags: [
@@ -1056,7 +1056,7 @@ export const config = {
     {
       match: { hw: "rtxpro6000", variant: "35b-a3b", quant: "fp8", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: true,
       env: [],
       flags: [
@@ -1131,7 +1131,7 @@ export const config = {
     {
       match: { hw: "rtxpro6000", variant: "35b-a3b", quant: "nvfp4", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: true,
       env: [],
       flags: [
@@ -1383,7 +1383,7 @@ export const config = {
     {
       match: { hw: "dgx-spark", variant: "35b-a3b", quant: "fp8", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: true,
       env: [],
       flags: [
@@ -1455,7 +1455,7 @@ export const config = {
     {
       match: { hw: "dgx-spark", variant: "35b-a3b", quant: "nvfp4", strategy: "dflash2" },
       nnodes: 1,
-      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
+      warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache; on Blackwell the target keeps the default FP4 KV.",
       verified: true,
       env: [],
       flags: [
