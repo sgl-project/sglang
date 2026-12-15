@@ -1,6 +1,6 @@
 //! Bit parity with SGLang's Python CPU path on the fixtures `tests/scripts/generate_mm_*parity.py` write.
 
-#![cfg(feature = "mm")]
+#![cfg(all(feature = "mm", feature = "tokenizer"))]
 
 use std::path::{Path, PathBuf};
 
