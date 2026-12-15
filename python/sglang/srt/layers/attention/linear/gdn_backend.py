@@ -1037,10 +1037,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # Pin GDN head dims before advertising packed checkpoints so
             # unsupported geometries keep FLA's per-chunk plan.
             extend_kernel = self.kernel_dispatcher.extend_kernel
-            if isinstance(extend_kernel, TritonGDNKernel) and getattr(
-                extend_kernel, "_opt_gdn_head_k", None
-            ) is None:
-                from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+            if (
+                isinstance(extend_kernel, TritonGDNKernel)
+                and getattr(extend_kernel, "_opt_gdn_head_k", None) is None
+            ):
+                from sglang.srt.layers.radix_linear_attention import (
+                    RadixLinearAttention,
+                )
 
                 for module in self._model_runner.model.modules():
                     if isinstance(module, RadixLinearAttention):
