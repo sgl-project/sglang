@@ -25,14 +25,15 @@ class TestMuseMoeTileBounds(CustomTestCase):
     def test_bf16_verify_tile_range(self):
         from sglang.srt.rocm_muse_spark.muse_moe_flydsl import _pick_flydsl_config
 
-        for m in (33, 64, 65, 128, 129, 160, 320):
-            cfg = _pick_flydsl_config(m, 8, 64, False)
-            with self.subTest(m=m):
-                self.assertEqual({k: cfg.get(k) for k in VERIFY_TILE}, VERIFY_TILE)
-        for m in (32, 321, 352, 512):
-            with self.subTest(m=m):
-                cfg = _pick_flydsl_config(m, 8, 64, False)
-                self.assertNotEqual({k: cfg.get(k) for k in VERIFY_TILE}, VERIFY_TILE)
+        for experts, upper in ((32, 320), (64, 320)):
+            for m in (32, 33, 64, 65, 128, 129, 160, 320, 321, 352, 512, 513):
+                with self.subTest(experts=experts, m=m):
+                    cfg = _pick_flydsl_config(m, 8, experts, False)
+                    tile = {k: cfg.get(k) for k in VERIFY_TILE}
+                    if 32 < m <= upper:
+                        self.assertEqual(tile, VERIFY_TILE)
+                    else:
+                        self.assertNotEqual(tile, VERIFY_TILE)
 
     def test_bf16_wide_prefill_down_tile(self):
         from sglang.srt.rocm_muse_spark.muse_moe_flydsl import _pick_flydsl_config
