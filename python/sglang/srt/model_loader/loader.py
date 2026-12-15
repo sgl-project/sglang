@@ -10,6 +10,7 @@ import concurrent.futures
 import copy
 import dataclasses
 import fnmatch
+import functools
 import gc
 import glob
 import hashlib
@@ -42,7 +43,6 @@ from typing import (
 
 import huggingface_hub
 import numpy as np
-import psutil
 import torch
 
 from sglang.srt.constants import GIB_BYTES
@@ -119,10 +119,12 @@ DEFAULT_GPU_MEMORY_FRACTION_FOR_CALIBRATION = (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
 from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
     _prefetch_all_checkpoints,
     buffered_multi_thread_safetensors_weights_iterator,
+    cooperative_load_unsupported_reason,
     cooperative_safetensors_weights_iterator,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
@@ -137,6 +139,7 @@ from sglang.srt.model_loader.weight_utils import (
     initialize_dummy_weights,
     instanttensor_weights_iterator,
     maybe_add_mtp_safetensors,
+    model_streams_checkpoint_weights,
     multi_thread_pt_weights_iterator,
     np_cache_weights_iterator,
     pt_weights_iterator,
@@ -530,6 +533,11 @@ class DefaultModelLoader(BaseModelLoader):
         extra weights; the model's load_weights still owns mapping and loading.
         """
 
+        streams_checkpoint_weights: Optional[Callable[[], bool]] = None
+        """Whether the model's load_weights streams the weights, so its startup
+        load may use --weight-loader-cooperative (see streams_checkpoint_weights).
+        Deferred: it may read model state that only a constructed model has."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -545,6 +553,9 @@ class DefaultModelLoader(BaseModelLoader):
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
                 is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
+                streams_checkpoint_weights=functools.partial(
+                    model_streams_checkpoint_weights, model
+                ),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -735,8 +746,12 @@ class DefaultModelLoader(BaseModelLoader):
         resolved_source: Optional[ResolvedSource] = None,
         startup_prefetch_started: bool = False,
         startup_prefetch_active: bool = False,
+        allow_cooperative: bool = False,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-        """Get an iterator for the model weights based on the load format."""
+        """Get an iterator for the model weights based on the load format.
+
+        ``allow_cooperative`` lets a startup load use the cooperative loader when
+        the source streams its weights; every TP rank must pass the same value."""
         extra_config = self.load_config.model_loader_extra_config
         use_multithread = extra_config.get("enable_multithread_load", True)
 
@@ -797,6 +812,16 @@ class DefaultModelLoader(BaseModelLoader):
                 get_model().weight_loader_drop_cache_after_load
             )
 
+            # Decided before the per-rank prefetch fallback below: the cooperative
+            # loader is collective, so the whole TP group must take it together.
+            cooperative_group = (
+                _cooperative_load_group(
+                    source=source, hf_weights_files=hf_weights_files
+                )
+                if allow_cooperative and get_model().weight_loader_cooperative
+                else None
+            )
+
             # Prefetch and multi-threaded loading both read the same shards,
             # competing for I/O on shared/network storage. When prefetch is
             # active (mmap path, not FASTSAFETENSORS) and the user didn't
@@ -809,6 +834,7 @@ class DefaultModelLoader(BaseModelLoader):
             # helps.
             if (
                 concurrent_prefetch_active
+                and cooperative_group is None
                 and not weight_loader_disable_mmap
                 and self.load_config.load_format != LoadFormat.FASTSAFETENSORS
                 and use_multithread
@@ -825,7 +851,6 @@ class DefaultModelLoader(BaseModelLoader):
                 )
                 use_multithread = False
 
-            cooperative_group = _cooperative_load_group()
             if self.load_config.load_format == LoadFormat.FASTSAFETENSORS:
                 enable_gds = extra_config.get("enable_gds", True)
                 weights_iterator = fastsafetensors_weights_iterator(
@@ -924,16 +949,22 @@ class DefaultModelLoader(BaseModelLoader):
         self,
         model_config: ModelConfig,
         model: nn.Module,
+        *,
+        allow_cooperative: bool = False,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
         primary_weights = DefaultModelLoader.Source.init_new(model_config, model)
-        yield from self._get_weights_iterator(primary_weights)
+        yield from self._get_weights_iterator(
+            primary_weights, allow_cooperative=allow_cooperative
+        )
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source)
+            yield from self._get_weights_iterator(
+                source, allow_cooperative=allow_cooperative
+            )
 
     def resolve_model_weights(
         self,
@@ -1063,6 +1094,7 @@ class DefaultModelLoader(BaseModelLoader):
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=startup_prefetch_active,
+                    allow_cooperative=True,
                 )
 
         with set_default_torch_dtype(model_config.dtype):
@@ -1183,7 +1215,9 @@ class DefaultModelLoader(BaseModelLoader):
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):
             self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
+                model,
+                self._get_all_weights(model_config, model, allow_cooperative=True),
+                target_device,
             )
         return model.eval()
 
@@ -1723,21 +1757,37 @@ class DummyModelLoader(BaseModelLoader):
         return model.eval()
 
 
-def _cooperative_load_group():
-    """The TP group that splits shard reads under --weight-loader-cooperative,
-    or None when the flag is off or there is nobody to share with."""
-    if not get_model().weight_loader_cooperative:
-        return None
+def _cooperative_load_group(
+    *, source: DefaultModelLoader.Source, hf_weights_files: List[str]
+):
+    """The TP group that splits shard reads under --weight-loader-cooperative, or
+    None when the model does not stream its weights, there is nobody to share
+    with, or the shards cannot be parsed."""
     if not (torch.cuda.is_available() and model_parallel_is_initialized()):
         return None
     group = get_tp_group()
-    return group if group.world_size > 1 else None
+    if group.world_size <= 1:
+        return None
+    if not (
+        source.streams_checkpoint_weights is not None
+        and source.streams_checkpoint_weights()
+    ):
+        reason = "the model's load_weights does not stream its weights"
+    else:
+        reason = cooperative_load_unsupported_reason(hf_weights_files)
+    if reason is not None:
+        logger.info(
+            "--weight-loader-cooperative: using the default loader (%s).", reason
+        )
+        return None
+    return group
 
 
 def _default_cooperative_inflight_bytes() -> int:
-    # Arbitrary: a quarter of the free host memory, split over the host's GPUs,
-    # since every rank of the host pins its read-ahead shards at the same time.
-    return psutil.virtual_memory().available // (4 * torch.cuda.device_count())
+    # Arbitrary: a quarter of the allocatable host memory (cgroup limit included),
+    # split over the node's ranks, since they all pin their read-ahead at once.
+    ranks_on_node = max(1, torch.distributed.get_world_size() // get_parallel().nnodes)
+    return host_memory_headroom_bytes() // (4 * ranks_on_node)
 
 
 def _broadcast_shard(group, tensor: torch.Tensor, src: int) -> None:

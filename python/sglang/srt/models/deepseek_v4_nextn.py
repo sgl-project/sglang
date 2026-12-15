@@ -46,6 +46,7 @@ from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.deepseek_v4_names import (
     remap_weight_name_to_dpsk_hf_format,
 )
+from sglang.srt.model_loader.weight_utils import streams_checkpoint_weights
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models.deepseek_common.utils import _is_cuda, _is_npu
 from sglang.srt.models.deepseek_v4 import (
@@ -320,6 +321,7 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
             hidden_states_before_norm=pre_hc_head,
         )
 
+    @streams_checkpoint_weights()
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)
 

@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pickle
+import struct
 import tarfile
 import tempfile
 import threading
@@ -258,6 +259,12 @@ def _write_legacy_tar_checkpoint(path, payload):
             tar.addfile(info, io.BytesIO(data))
 
 
+def _write_raw_safetensors(path, header, *, data):
+    encoded = json.dumps(header).encode()
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(encoded)) + encoded + data)
+
+
 class TestCooperativeLoadSafetensors(CustomTestCase):
     """--weight-loader-cooperative parses shards itself instead of through safetensors."""
 
@@ -272,6 +279,11 @@ class TestCooperativeLoadSafetensors(CustomTestCase):
         "f.ids": torch.arange(11, dtype=torch.int64),
         "g.scalar": torch.tensor(3.5),
         "h.empty": torch.empty(0, 4, dtype=torch.bfloat16),
+        "i.fp4": torch.randint(0, 255, (6, 4), dtype=torch.uint8).view(
+            torch.float4_e2m1fn_x2
+        ),
+        "j.fnuz": torch.randn(3, 5).to(torch.float8_e4m3fnuz),
+        "k.complex": torch.randn(4, dtype=torch.complex64),
     }
 
     def _assert_same(self, got, ref):
@@ -300,15 +312,18 @@ class TestCooperativeLoadSafetensors(CustomTestCase):
 
     def test_cooperative_load_reads_each_shard_once_and_every_rank_gets_all(self):
         """--weight-loader-cooperative: each shard is read by one rank of the group
-        and broadcast, and every rank still yields every tensor of every shard."""
+        and broadcast, and every rank still yields every tensor of every shard,
+        even when the ranks list the shards in different orders."""
         world_size = 2
         with tempfile.TemporaryDirectory() as tmp:
             paths = []
             for i in range(5):
                 paths.append(os.path.join(tmp, f"model-{i}.safetensors"))
-                safetensors.torch.save_file(
-                    {f"{k}.{i}": v for k, v in self.TENSORS.items()}, paths[-1]
-                )
+                # Distinct contents per shard: a rank handed another shard's
+                # bytes must not pass for the right ones.
+                shard = {f"{k}.{i}": v for k, v in self.TENSORS.items()}
+                shard[f"id.{i}"] = torch.full((3,), i, dtype=torch.int32)
+                safetensors.torch.save_file(shard, paths[-1])
             expected = {}
             for path in paths:
                 expected.update(safetensors.torch.load_file(path))
@@ -336,7 +351,7 @@ class TestCooperativeLoadSafetensors(CustomTestCase):
             def run_rank(rank):
                 results[rank] = dict(
                     weight_utils.cooperative_safetensors_weights_iterator(
-                        paths,
+                        paths if rank == 0 else paths[::-1],
                         max_workers=2,
                         rank=rank,
                         world_size=world_size,
@@ -359,6 +374,42 @@ class TestCooperativeLoadSafetensors(CustomTestCase):
             for rank in range(world_size):
                 with self.subTest(rank=rank):
                     self._assert_same(results[rank], expected)
+
+    def test_rejects_shards_safetensors_rejects(self):
+        """Tensors are cut out of the shard by header offsets alone, so a header whose
+        tensors share bytes or whose sizes do not match shape and dtype must fail."""
+        cases = {
+            "overlap": {
+                "a": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+                "b": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+            },
+            "size": {"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, header in cases.items():
+                path = os.path.join(tmp, f"{case}.safetensors")
+                _write_raw_safetensors(path, header, data=bytes(4))
+                with self.subTest(case=case):
+                    with self.assertRaises(ValueError):
+                        weight_utils._read_safetensors_header(path)
+                    with self.assertRaises(Exception):
+                        safetensors.safe_open(path, framework="pt")
+
+    def test_unparsed_dtype_sends_the_load_to_the_default_loader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = os.path.join(tmp, "good.safetensors")
+            safetensors.torch.save_file(self.TENSORS, good)
+            odd = os.path.join(tmp, "odd.safetensors")
+            _write_raw_safetensors(
+                odd,
+                {"a": {"dtype": "F6_E2M3", "shape": [4], "data_offsets": [0, 3]}},
+                data=bytes(3),
+            )
+            self.assertIsNone(weight_utils.cooperative_load_unsupported_reason([good]))
+            self.assertIn(
+                "F6_E2M3",
+                weight_utils.cooperative_load_unsupported_reason([good, odd]),
+            )
 
     def test_cooperative_read_ahead_stays_within_the_byte_budget(self):
         """Read-ahead pins whole shards: it must stop at max_inflight_bytes (but
