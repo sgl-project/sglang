@@ -136,6 +136,19 @@ fn unsupported_field(field: &str) -> Error {
     Error::Validation(format!("{field} is not supported by the Rust server"))
 }
 
+/// Python `_admit_rids`: the scheduler reads this prefix as a health probe, so
+/// such a request is dropped while it is busy and never answered. Checked on
+/// the RAW string, before `from_client` appends its suffix after the prefix.
+fn reject_reserved_rid(rid: &str) -> Result<(), Error> {
+    use crate::message::ids::HEALTH_CHECK_RID_PREFIX;
+    if rid.starts_with(HEALTH_CHECK_RID_PREFIX) {
+        return Err(Error::Validation(format!(
+            "The rid must not start with the reserved prefix {HEALTH_CHECK_RID_PREFIX:?}."
+        )));
+    }
+    Ok(())
+}
+
 pub fn into_requests(
     req: api_v1::GenerateRequest,
     policy: &GenerationPolicy,
@@ -404,8 +417,12 @@ pub fn into_requests(
     };
     let rids: Vec<Rid> = match rid {
         None => (0..n).map(|_| Rid::default()).collect(),
-        Some(OneOrMany::One(r)) if !is_batch => vec![client_rid(&r)],
+        Some(OneOrMany::One(r)) if !is_batch => {
+            reject_reserved_rid(&r)?;
+            vec![client_rid(&r)]
+        }
         Some(OneOrMany::One(r)) => {
+            reject_reserved_rid(&r)?;
             check_broadcast_budget(r.len(), n, "rid")?;
             // Uniquify AFTER the `_{i}` split, so the split index stays part of
             // the rid the client gets back.
@@ -432,6 +449,9 @@ pub fn into_requests(
                         "duplicate request IDs detected within the request: {duplicates:?}"
                     )));
                 }
+            }
+            for r in &v {
+                reject_reserved_rid(r)?;
             }
             v.iter().map(|r| client_rid(r)).collect()
         }
@@ -2037,6 +2057,26 @@ mod tests {
         let (ps, _) = requests(r#"{"text": ["a", "b"], "rid": "x"}"#).unwrap();
         assert_eq!(ps[0].rid.client_facing(), "x_0");
         assert_eq!(ps[1].rid.client_facing(), "x_1");
+    }
+
+    /// The scheduler treats a `HEALTH_CHECK` rid as a probe: dropped while busy,
+    /// run with the client's parameters when idle. A client may not send one,
+    /// alone, as a batch base, in a list, or on the paths that keep the rid bare.
+    #[test]
+    fn client_rids_with_the_health_check_prefix_are_rejected() {
+        for body in [
+            r#"{"text": "a", "rid": "HEALTH_CHECK_0"}"#,
+            r#"{"text": "a", "rid": "HEALTH_CHECK"}"#,
+            r#"{"text": ["a", "b"], "rid": "HEALTH_CHECK_x"}"#,
+            r#"{"text": ["a", "b"], "rid": ["x", "HEALTH_CHECK_1"]}"#,
+            r#"{"input_ids": [4], "rid": "HEALTH_CHECK_e",
+                "encoder_handoff": {"encoder_url": "http://e:30000"}}"#,
+        ] {
+            let err = requests(body).unwrap_err();
+            assert!(err.to_string().contains("reserved prefix"), "{body}: {err}");
+        }
+        let (ps, _) = requests(r#"{"text": "a", "rid": "xHEALTH_CHECK"}"#).unwrap();
+        assert_eq!(ps[0].rid.client_facing(), "xHEALTH_CHECK");
     }
 
     /// The collision this whole scheme exists to prevent: two CONCURRENT requests
