@@ -205,6 +205,36 @@ class TestLlama32Detector(CustomTestCase):
             )
             self.assertEqual(self._stream_args(text), {"query": query})
 
+    def _stream_calls(self, text, chunk_size=3):
+        detector = Llama32Detector()
+        names, args = {}, {}
+        for i in range(0, len(text), chunk_size):
+            result = detector.parse_streaming_increment(
+                text[i : i + chunk_size], self.tools
+            )
+            for call in result.calls:
+                if call.name:
+                    names[call.tool_index] = call.name
+                if call.parameters:
+                    args[call.tool_index] = (
+                        args.get(call.tool_index, "") + call.parameters
+                    )
+        return [(names[i], json.loads(args[i])) for i in sorted(names)]
+
+    def test_streaming_python_dict_with_space_after_brace(self):
+        text = "<|python_tag|>{ 'name': 'search', 'parameters': {'query': 'hello'}}"
+        self.assertEqual(self._stream_calls(text), [("search", {"query": "hello"})])
+
+    def test_streaming_json_then_python_dict(self):
+        weather = '{"name": "get_weather", "parameters": {"city": "Paris"}}'
+        search = "{'name': 'search', 'parameters': {'query': 'hello'}}"
+        for separator in [";", "; "]:
+            text = "<|python_tag|>" + weather + separator + search
+            self.assertEqual(
+                self._stream_calls(text),
+                [("get_weather", {"city": "Paris"}), ("search", {"query": "hello"})],
+            )
+
 
 if __name__ == "__main__":
     import unittest

@@ -122,8 +122,11 @@ class Llama32Detector(BaseFormatDetector):
         converted_buffer = self._buffer
 
         # Only Python-dict style output needs converting; JSON passes through as is.
+        # Check the first key after the bot token or separator, allowing
+        # whitespace around the brace.
         tool_call_text = converted_buffer.split(self.bot_token)[-1].lstrip()
-        if tool_call_text.startswith("{'"):
+        tool_call_text = tool_call_text.removeprefix(self.tool_call_separator)
+        if re.match(r"\s*\{\s*'", tool_call_text):
             self._python_dict_style = True
         if self._python_dict_style:
             converted_buffer = re.sub(r"'([^']*)':", r'"\1":', converted_buffer)
