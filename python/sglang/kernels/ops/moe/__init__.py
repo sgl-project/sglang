@@ -377,13 +377,11 @@ for _fn in (
         )
     )
 del _fn
-register_kernel(
-    KernelSpec(
-        op="moe.silu_and_mul_sigmoid_gate",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.moe.moe_shared_gate_act:silu_and_mul_sigmoid_gate",
-        capabilities=CUDA_ONLY,
-    )
+_register_op(
+    "moe.silu_and_mul_sigmoid_gate",
+    KernelBackend.TRITON,
+    module="moe_shared_gate_act",
+    capabilities=CUDA_ONLY,
 )
 
 
