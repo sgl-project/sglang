@@ -40,8 +40,11 @@ Set common load options alongside Mooncake connection settings:
 --unified-cache-external-linker-config '{"load_mode":"prefetch","prefetch_policy":"timeout","master_server_address":"HOST:50051"}'
 ```
 
-`load_mode` defaults to `layer_wise`. Prefetch starts at `_prefetch_kvcache()` on
-enqueue and reuses the load thread for concurrent requests. It supports
+`load_mode` defaults to `layer_wise`. In `prefetch` mode, eligible reads start
+on lookup completion by default. Set `--enable-l3-prefetch-window` to issue
+reads in admission order after checking the live GPU prefix and KV capacity.
+The scheduler adjusts the window on each prefill pass within its per-batch
+request limit and `--prefill-max-requests` if set. Prefetch supports
 Full/SWA/Mamba within existing linker layout limits and requires PP=1.
 All attention TP ranks read into private GPU slots; only complete KV confirmed
 successful by every rank joins the radix tree. Failed reads fall back to recomputation.
@@ -56,9 +59,10 @@ Set `prefetch_policy` in the same JSON:
 
 - `best_effort`: use completed KV at admission; otherwise stop waiting and recompute.
 - `wait_complete`: wait until every rank finishes.
-- `timeout` (default): wait from the first blocked admission poll for
-  `prefetch_timeout_base` + tokens / 1024 * `prefetch_timeout_per_ki_token` seconds.
-  These JSON options default to 1 and 0.25 respectively.
+- `timeout` (default): wait up to `prefetch_timeout_base + tokens / 1024 * prefetch_timeout_per_ki_token`
+  seconds from the first blocked admission poll. These JSON options default to 1 and 0.25.
+  With `--enable-l3-prefetch-window`, each read gets the full timeout at submission.
+  Time spent on an asynchronous lookup or waiting for a window slot does not reduce it.
 
 Stopping the wait cancels queued reads. Running reads retain their private slots
 until every rank stops writing, then discard them without publishing. Pending

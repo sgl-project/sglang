@@ -3312,6 +3312,14 @@ class TestSSLArgs(unittest.TestCase):
 
 
 class TestHiCacheArgs(CustomTestCase):
+    def test_l3_prefetch_window_cli(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        args = ["--model-path", "dummy"]
+        self.assertFalse(parser.parse_args(args).enable_l3_prefetch_window)
+        enabled = parser.parse_args([*args, "--enable-l3-prefetch-window"])
+        self.assertTrue(enabled.enable_l3_prefetch_window)
+
     def test_host_receive_speculative_uses_shared_retraction_pool(self):
         """Speculation must still resolve host receive to the shared host pool."""
         for algorithm, threshold in (

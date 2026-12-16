@@ -345,6 +345,7 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
 from sglang.srt.managers.scheduler_components.post_capture_transient import (
     measure_post_capture_transient,
 )
+from sglang.srt.managers.scheduler_components.prefetch_window import PrefetchWindow
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -581,6 +582,7 @@ class Scheduler(
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
+    prefetch_window: Optional[PrefetchWindow] = None
 
     def __init__(
         self,
@@ -792,6 +794,7 @@ class Scheduler(
         self.init_schedule_planner()
         self.init_prefill_delayer()
         self.init_priority_preemption()
+        self.init_prefetch_window()
         self.init_new_token_ratio_tracker()
 
         # Init watchdog, memory saver, input blocker and recv skipper
@@ -1704,6 +1707,23 @@ class Scheduler(
             metrics_collector_context=self.metrics_collector_context,
             metrics_collector=self.metrics_collector,
         )
+
+    def init_prefetch_window(self) -> None:
+        cache = self.tree_cache
+        # PP tickets coordinate reads across pipeline stages independently.
+        if (
+            type(cache) is UnifiedRadixCache
+            and get_memory().enable_l3_prefetch_window
+            and get_parallel().pp_size == 1
+            and self.dllm_config is None
+            and (
+                self.enable_hicache_storage
+                or (cache.linker is not None and cache.linker.load_mode == "prefetch")
+            )
+        ):
+            self.prefetch_window = cache.prefetch_window = PrefetchWindow(
+                cache, self.waiting_queue, self._prefetch_kvcache
+            )
 
     def init_schedule_planner(self):
         self.schedule_planner = SchedulePlanner(
@@ -5326,6 +5346,31 @@ class Scheduler(
             pending += prefill_work(self.tree_cache, req)
         return min(pending, budget)
 
+    def _storage_prefetch_ready(self, req: Req) -> bool:
+        handle = req.cache_request_handle
+        window = self.prefetch_window
+        if window is not None and window.deferred(handle):
+            return False
+        ready = self.tree_cache.check_prefetch_progress(handle)
+        req.time_stats.observe_storage_prefetch_ready(ready)
+        return ready
+
+    def _advance_prefetch_window(self, running_batch: ScheduleBatch) -> None:
+        window = self.prefetch_window
+        if window is None or not window.pending or self.chunked_req is not None:
+            return
+        cap = self.get_admission_cap()
+        window.advance(
+            self.schedule_planner.admission_candidates(self.waiting_queue),
+            limit=min(cap, get_schedule().prefill_max_requests or cap),
+            tokens=min(
+                self.max_prefill_tokens,
+                self.chunked_prefill_size or self.max_prefill_tokens,
+            ),
+            running=running_batch.reqs,
+            ratio=self.new_token_ratio_tracker.current,
+        )
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -5409,6 +5454,10 @@ class Scheduler(
                 ),
             )
         )
+
+        window = self.prefetch_window
+        if window is not None:
+            self._advance_prefetch_window(running_batch)
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -5522,6 +5571,8 @@ class Scheduler(
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        if adder.chunked_req_waits and window is not None:
+            window.yield_capacity()
         if (
             adder.chunked_req_waits
             and self.disaggregation_mode == DisaggregationMode.PREFILL
@@ -5592,12 +5643,7 @@ class Scheduler(
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
             ):
-                prefetch_done = self.tree_cache.check_prefetch_progress(
-                    req.cache_request_handle
-                )
-                req.time_stats.observe_storage_prefetch_ready(prefetch_done)
-                if not prefetch_done:
-                    # skip staging requests that are ongoing prefetch
+                if not self._storage_prefetch_ready(req):
                     if bounded_active:
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
@@ -5648,6 +5694,8 @@ class Scheduler(
                 truncation_align_size=self.truncation_align_size,
             )
             if len(adder.can_run_list) > prev_can_run_len:
+                if window is not None:
+                    window.release(req.cache_request_handle)
                 if req.bidir_prefix_len >= 0:
                     batch_has_bidir = True
                 if req.input_embeds is not None:
@@ -5670,6 +5718,14 @@ class Scheduler(
                     self._drop_unadmitted_match(req)
                     if res == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True
+                    if (
+                        res in (AddReqResult.NO_TOKEN, AddReqResult.UNSCHEDULABLE)
+                        and window is not None
+                        and not adder.can_run_list
+                        and window.retry_admission(req)
+                    ):
+                        running_batch.batch_is_full = False
+                        break
                 if res == AddReqResult.UNSCHEDULABLE and not added:
                     # Nothing holding memory will give it back: waiting would
                     # keep the request queued forever.
@@ -5997,6 +6053,12 @@ class Scheduler(
             # Retained document windows yield to running requests before retraction.
             self.uocr_runtime.free_for_decode(batch)
         kv_full_retract_flag = not batch.check_decode_mem()
+        while (
+            kv_full_retract_flag
+            and self.prefetch_window is not None
+            and self.prefetch_window.yield_capacity()
+        ):
+            kv_full_retract_flag = not batch.check_decode_mem()
         if kv_full_retract_flag and finishing_reqs:
             # The queued result frees the finishing requests' KV at the end of
             # this step; decode the rest next step instead of retracting them.

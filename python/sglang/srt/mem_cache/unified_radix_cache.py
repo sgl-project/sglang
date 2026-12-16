@@ -10,6 +10,7 @@ from array import array
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
+from functools import partial
 from http import HTTPStatus
 from queue import Queue
 from typing import (
@@ -281,6 +282,9 @@ class _OngoingPrefetch(NamedTuple):
 
 
 class UnifiedRadixCache(BasePrefixCache):
+    # Installed by the scheduler when storage reads use a prefetch window.
+    prefetch_window = None
+
     @property
     def supports_media_prefix(self):
         # A configured external linker can reattach to a populated tree after
@@ -611,6 +615,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def reset(self) -> None:
+        if self.prefetch_window is not None:
+            self.prefetch_window.reset()
         if self.linker is not None:
             self.linker.reset()
         self._reset_full()
@@ -3406,17 +3412,21 @@ class UnifiedRadixCache(BasePrefixCache):
             # spend the re-issue budget the admission-time device-hit-loss
             # re-query needs once the device match evicts while queued.
             return
-        if not buffer_mode and self.cache_controller.prefetch_rate_limited():
+        if (
+            self.prefetch_window is None
+            and not buffer_mode
+            and self.cache_controller.prefetch_rate_limited()
+        ):
             stats["declined_rate_limited"] += 1
             # Paced: the limiter clears as transfers finish, not on the next pass.
             self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
             return
 
-        # Buffer mode holds no tree state during the fetch: buffers are
-        # operation-owned, so the anchor needs no pin.
+        # Windowed lookups hold no tree state. The live anchor is pinned
+        # only when the scheduler commits the read.
         anchor_lock_params = (
             None
-            if buffer_mode
+            if buffer_mode or self.prefetch_window is not None
             else self.inc_host_lock_ref(last_host_node_id).to_dec_params()
         )
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
@@ -3506,6 +3516,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if submission.decision is not None:
             return submission.decision
 
+        if self.prefetch_window is not None and wait is not None:
+            # A retry can reuse the handle of an earlier lookup or read.
+            self._storage_prefetch_wait.pop(request)
         self.ongoing_prefetch[request] = _OngoingPrefetch(
             last_host_node_id,
             prefetch_key,
@@ -3524,17 +3537,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 cache_salt=cache_salt,
                 media_identity=media_identity,
             )
-        else:
-            # Cache mode reserves the requested span up front; buffer mode
-            # grants occupancy later at hit-alloc time, sized to the hit.
+        elif self.prefetch_window is None:
+            # Eager cache mode reserves the requested span up front.
             self.cache_controller.prefetch_tokens_occupied += len(prefetch_key)
 
     def _start_storage_prefetch_wait(self, operation: PrefetchOperation) -> None:
+        """Arm once per wait. Windowed reads start at submission, eager reads at admission."""
         if (
             self.prefetch_stop_policy == "timeout"
             and operation.handle not in self._storage_prefetch_wait
         ):
-            # Start at the first blocked admission poll; refetches keep this budget.
             pages = operation.stats_requested_tokens // self.page_size
             wait = _StoragePrefetchWait(
                 timeout_s=self.prefetch_timeout_base
@@ -3633,7 +3645,23 @@ class UnifiedRadixCache(BasePrefixCache):
         return digest
 
     def has_ongoing_prefetch(self, handle: CacheRequestHandle) -> bool:
+        if self.linker is not None:
+            return handle in self.linker.prefetches
         return handle in self.ongoing_prefetch
+
+    def has_pending_device_release(self) -> bool:
+        """A completed request may still own device pages until write acknowledgement."""
+        if self.linker is not None:
+            return bool(self.linker.pending_offloads)
+        if self.buffer_pipeline is not None:
+            return bool(self.buffer_pipeline.ongoing_write_through)
+        return bool(self.queued_backups or self.ongoing_write_through)
+
+    def prefetch_host_capacity(self) -> int | None:
+        """Direct reads bypass the host pool."""
+        if self.linker is not None:
+            return None
+        return self.cache_controller.prefetch_capacity_limit
 
     def bind_prefetch_ticket(self, req_id: str, decision: bool = True) -> None:
         # PP0 also records misses/skips; only hits travel with the request relay.
@@ -3879,9 +3907,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 request, insert_result.prefix_len, reason="already_cached"
             )
 
+        if self.prefetch_window is not None:
+            if completed_tokens and insert_result.inserted_host_node is not None:
+                self.prefetch_window.protect_host(
+                    request, insert_result.inserted_host_node
+                )
+            else:
+                self.prefetch_window.release(request)
         self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
         del self.ongoing_prefetch[request]
-        self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
+        self.cache_controller.prefetch_tokens_occupied -= self._prefetch_occupied_span(
+            prefetch_key, host_indices, operation=operation
+        )
 
         self.prefetch_loaded_tokens_by_reqid[request] = loaded_from_storage
         if loaded_from_storage > 0:
@@ -4110,8 +4147,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def _handle_storage_prefetch_anchor_loss(self, request: CacheRequestHandle) -> None:
         operation = self.ongoing_prefetch[request].operation
         storage_hit_end = operation.storage_start + operation.storage_hit_count
-        self._finish_storage_prefetch(request, fulfilled_tokens=0, reason="anchor_lost")
-        self.revoke_pending_prefetch(request)
+        self.revoke_pending_prefetch(request, reason="anchor_lost")
         self.storage_prefetch_retries.refetch(request.rid, storage_hit_end)
 
     def _log_storage_prefetch_deferred(self, num_tokens: int, reason: str) -> None:
@@ -4166,6 +4202,8 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         self.discard_storage_prefetch_accounting(request)
         if request not in self.ongoing_prefetch:
+            if self.prefetch_window is not None:
+                self.prefetch_window.release(request)
             return
 
         info = self.ongoing_prefetch[request]
@@ -4193,6 +4231,8 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> None:
         """Drop an in-flight prefetch, releasing ``host_indices`` and ``extra_pools``."""
         info = self.ongoing_prefetch.pop(request)
+        if self.prefetch_window is not None:
+            self.prefetch_window.release(request)
         if info.anchor_lock_params is not None:
             self.dec_host_lock_ref(info.anchor_node_id, info.anchor_lock_params)
         if self.buffer_pipeline is not None:
@@ -4318,17 +4358,16 @@ class UnifiedRadixCache(BasePrefixCache):
     def _prefetch_occupied_span(
         self, prefetch_key, host_indices, *, operation=None
     ) -> int:
-        """Occupancy units held by a prefetch: cache mode reserves the
-        requested span at enqueue; buffer mode grants at hit-alloc, sized
-        to the allocation (0 while still querying / parked)."""
-        if self.host_memory_mode == "buffer_only":
-            if (
-                operation is not None
-                and operation.buffer_host_occupied_units is not None
-            ):
-                return operation.buffer_host_occupied_units
-            return len(host_indices) if host_indices is not None else 0
-        return len(prefetch_key)
+        """Only eager cache mode charges the requested span before allocation."""
+        if self.host_memory_mode == "cache" and self.prefetch_window is None:
+            return len(prefetch_key)
+        if (
+            self.host_memory_mode == "buffer_only"
+            and operation is not None
+            and operation.buffer_host_occupied_units is not None
+        ):
+            return operation.buffer_host_occupied_units
+        return len(host_indices) if host_indices is not None else 0
 
     def _alloc_prefetch_aux_staging(
         self, info: _OngoingPrefetch, hit_tokens: int
@@ -4419,8 +4458,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # storage hit there, not device_covered.
         return info, hit_tokens - trim_tokens, original_hit_tokens
 
-    def revoke_pending_prefetch(self, request: CacheRequestHandle) -> None:
-        self._finish_storage_prefetch(request, fulfilled_tokens=0, reason="dropped")
+    def revoke_pending_prefetch(
+        self, request: CacheRequestHandle, *, reason: str = "dropped"
+    ) -> None:
+        self._finish_storage_prefetch(request, fulfilled_tokens=0, reason=reason)
         info = self.ongoing_prefetch.get(request)
         if info is None:
             return
@@ -4434,6 +4475,156 @@ class UnifiedRadixCache(BasePrefixCache):
         self._retire_ongoing_prefetch(
             request, None, [x for xfers in info.comp_xfers.values() for x in xfers]
         )
+
+    def _try_alloc_storage_hit(
+        self, operation: PrefetchOperation, info: Optional[_OngoingPrefetch] = None
+    ) -> bool:
+        """Launch or decline the hit. Return False only for buffer staging pressure."""
+        cc = self.cache_controller
+        request = operation.handle
+        hit_tokens = operation.storage_hit_count
+        if info is None:
+            # A parked or windowed hit may have been superseded by a retry.
+            info = self.ongoing_prefetch.get(request)
+            if info is None or info.operation is not operation:
+                return True
+            if operation.is_terminated():
+                reason = "deadline" if operation.deadline_expired else "dropped"
+                self.revoke_pending_prefetch(request, reason=reason)
+                return True
+
+        if self.host_memory_mode == "buffer_only":
+            if cc.prefetch_rate_limited():
+                # The caller decides whether this known hit can wait for staging.
+                return False
+            # IO commit pins the splice base; a parked op held no pin, so a
+            # moved or vanished anchor is detected (and recovered) here.
+            anchor, full_match_len = self.buffer_pipeline.try_lock_anchor(
+                request, operation.storage_hit_count
+            )
+            if anchor == "anchor_lost":
+                self._prefetch_outcome_stats["declined_anchor_lost"] += 1
+                self._handle_storage_prefetch_anchor_loss(request)
+                return True
+            if anchor == "cap_skip" and self.prefetch_window is not None:
+                # Never issue a speculative read with an unprotected base.
+                self.revoke_pending_prefetch(request, reason="anchor_capacity")
+                return True
+            if anchor == "cap_busy":
+                # Other prefetches hold the budget; ours fits once they
+                # drain, so park rather than launch this one unprotected.
+                return False
+            if anchor == "unservable":
+                # The device prefix is resident but unreadable; the
+                # request recomputes and heals it instead of splicing.
+                self._prefetch_outcome_stats["declined_unservable_prefix"] += 1
+                logger.info(
+                    "HiCache prefetch declined req=%s reason=unservable_prefix "
+                    "device_prefix=%d hit=%d",
+                    request.rid,
+                    full_match_len,
+                    hit_tokens,
+                )
+                self.revoke_pending_prefetch(request, reason="unservable_prefix")
+                return True
+            if self.buffer_pipeline.staged_span_covered(
+                request, operation.storage_hit_count
+            ):
+                # Live tree already covers the span: nothing left to
+                # splice, so skip the storage read.
+                self._prefetch_outcome_stats["declined_device_covered"] += 1
+                self.revoke_pending_prefetch(request, reason="device_covered")
+                return True
+            info, hit_tokens, aux_hit_tokens = self._trim_buffer_prefetch_full_head(
+                request, info, operation, full_match_len, hit_tokens
+            )
+            return self.buffer_pipeline.allocate_and_queue_prefetch(
+                operation, info, hit_tokens, aux_hit_tokens
+            )
+
+        # Hybrid pools (SWA / Mamba) are trailing-window aligned, so a
+        # shortened recovery boundary may be invalid in storage; only
+        # full-only models may truncate the prefix to fit host capacity.
+        allow_partial = not info.comp_xfers
+        rotation_base = self._prefetch_rotation_base(
+            info.anchor_node_id, info.prefetch_key
+        )
+        host_indices, alloc_len = cc.allocate_storage_hit(
+            operation,
+            hit_tokens,
+            allow_partial=allow_partial,
+            min_tokens=self.prefetch_threshold if allow_partial else hit_tokens,
+            evict_host=self.evict_host,
+            start_owner=(
+                rotation_base + operation.storage_start // self.page_size
+                if rotation_base is not None
+                else None
+            ),
+        )
+        if host_indices is None or not self._alloc_prefetch_aux_staging(
+            info, hit_tokens
+        ):
+            if host_indices is not None:
+                # A failed auxiliary allocation leaves no KV staging behind.
+                cc.append_host_mem_release(host_indices=host_indices)
+            self.revoke_pending_prefetch(request, reason="host_capacity")
+            self.storage_prefetch_retries.poll_miss(
+                request.rid, operation.storage_start + operation.storage_hit_count
+            )
+            self._log_storage_prefetch_deferred(
+                max(alloc_len, hit_tokens), "host_capacity"
+            )
+            return True
+
+        self._resolve_storage_prefetch_tokens(
+            request, hit_tokens - alloc_len, reason="host_capacity"
+        )
+        operation.storage_hit_count = alloc_len
+        operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
+        operation.host_indices = host_indices
+        self.ongoing_prefetch[request] = info._replace(
+            host_indices=host_indices, rotation_base=rotation_base
+        )
+        if self.prefetch_window is not None:
+            cc.prefetch_tokens_occupied += len(host_indices)
+        cc.prefetch_buffer.put(operation)
+        return True
+
+    def _start_windowed_read(self, operation: PrefetchOperation, req: Req) -> None:
+        request = operation.handle
+        info = self.ongoing_prefetch.get(request)
+        if info is None or info.operation is not operation:
+            return
+        hit_end = operation.storage_start + operation.storage_hit_count
+        if self.host_memory_mode != "buffer_only" and not operation.is_terminated():
+            # The scheduler just rematched this request. Never dereference
+            # the unpinned node saved at lookup time. Buffer mode rematches
+            # and trims newly resident pages in _try_alloc_storage_hit.
+            matched = req.prefix_len + req.host_hit_length
+            if matched >= hit_end:
+                self.revoke_pending_prefetch(request, reason="already_cached")
+                return
+            anchor = req.last_host_node
+            if matched != operation.storage_start or not (
+                self.is_root(anchor) or self.is_backuped(anchor)
+            ):
+                self._handle_storage_prefetch_anchor_loss(request)
+                return
+            self.prefetch_window.protect_device(request, req.last_node)
+            self.ongoing_prefetch[request] = info._replace(
+                anchor_node_id=anchor,
+                anchor_lock_params=self.inc_host_lock_ref(anchor).to_dec_params(),
+            )
+        if not self._try_alloc_storage_hit(operation):
+            # A parked buffer hit must re-enter through the scheduler,
+            # not bypass the window on the next storage queue drain.
+            self.revoke_pending_prefetch(request, reason="host_capacity")
+            self.storage_prefetch_retries.poll_miss(request.rid, hit_end)
+        elif operation.host_indices is not None:
+            # Both host modes have queued the read. A prior wait for a write
+            # acknowledgement must not consume any of its I/O budget.
+            self._storage_prefetch_wait.pop(request, None)
+            self._start_storage_prefetch_wait(operation)
 
     def _drain_storage_control_queues_impl(
         self,
@@ -4468,145 +4659,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
         buffer_mode = self.host_memory_mode == "buffer_only"
 
-        def _try_alloc_storage_hit(
-            operation, info: Optional[_OngoingPrefetch] = None
-        ) -> bool:
-            """Allocate the hit-sized bounce and launch the transfer.
-            Returns False when staging pressure defers the allocation
-            (buffer mode parks and retries; cache mode revokes)."""
-            request = operation.handle
-            hit_tokens = operation.storage_hit_count
-            if info is None:
-                info = self.ongoing_prefetch.get(request)
-                if info is None or info.operation is not operation:
-                    return (
-                        True  # aborted/cleaned or superseded by retry; nothing to retry
-                    )
-                if operation.is_terminated():
-                    if operation.deadline_expired:
-                        # Cut by the tick vote while parked: same reason as the poll.
-                        self._finish_storage_prefetch(request, 0, reason="deadline")
-                    self.revoke_pending_prefetch(request)
-                    return True
-
-            if buffer_mode and cc.prefetch_rate_limited():
-                # Pool is load-saturated: hold the KNOWN hit until staged
-                # prefetches ahead of us are consumed. The op stays in
-                # ongoing_prefetch, so wait_complete keeps gating admission.
-                return False
-            if buffer_mode:
-                # IO commit pins the splice base; a parked op held no pin, so a
-                # moved or vanished anchor is detected (and recovered) here.
-                anchor, full_match_len = self.buffer_pipeline.try_lock_anchor(
-                    request, operation.storage_hit_count
-                )
-                if anchor == "anchor_lost":
-                    self._prefetch_outcome_stats["declined_anchor_lost"] += 1
-                    self._handle_storage_prefetch_anchor_loss(request)
-                    return True
-                if anchor == "cap_busy":
-                    # Other prefetches hold the budget; ours fits once they
-                    # drain, so park rather than launch this one unprotected.
-                    return False
-                if anchor == "unservable":
-                    # The device prefix is resident but unreadable; the
-                    # request recomputes and heals it instead of splicing.
-                    self._prefetch_outcome_stats["declined_unservable_prefix"] += 1
-                    logger.info(
-                        "HiCache prefetch declined req=%s reason=unservable_prefix "
-                        "device_prefix=%d hit=%d",
-                        request.rid,
-                        full_match_len,
-                        hit_tokens,
-                    )
-                    self._finish_storage_prefetch(
-                        request, fulfilled_tokens=0, reason="unservable_prefix"
-                    )
-                    self.revoke_pending_prefetch(request)
-                    return True
-                if self.buffer_pipeline.staged_span_covered(
-                    request, operation.storage_hit_count
-                ):
-                    # Live tree already covers the span: nothing left to
-                    # splice, so skip the storage read.
-                    self._prefetch_outcome_stats["declined_device_covered"] += 1
-                    self._finish_storage_prefetch(
-                        request, fulfilled_tokens=0, reason="device_covered"
-                    )
-                    self.revoke_pending_prefetch(request)
-                    return True
-                info, hit_tokens, aux_hit_tokens = self._trim_buffer_prefetch_full_head(
-                    request, info, operation, full_match_len, hit_tokens
-                )
-                return self.buffer_pipeline.allocate_and_queue_prefetch(
-                    operation, info, hit_tokens, aux_hit_tokens
-                )
-            aux_hit_tokens = hit_tokens
-
-            # Hybrid pools (SWA / Mamba) are trailing-window aligned, so a
-            # shortened recovery boundary may be invalid in storage; only
-            # full-only models may truncate the prefix to fit host capacity.
-            allow_partial = not info.comp_xfers
-            rotation_base = self._prefetch_rotation_base(
-                info.anchor_node_id, info.prefetch_key
-            )
-            host_indices, alloc_len = cc.allocate_storage_hit(
-                operation,
-                hit_tokens,
-                allow_partial=allow_partial,
-                min_tokens=self.prefetch_threshold if allow_partial else hit_tokens,
-                evict_host=self.evict_host,
-                start_owner=(
-                    rotation_base + operation.storage_start // self.page_size
-                    if rotation_base is not None
-                    else None
-                ),
-            )
-            if host_indices is None:
-                self._finish_storage_prefetch(
-                    request, fulfilled_tokens=0, reason="host_capacity"
-                )
-                self.revoke_pending_prefetch(request)
-                self.storage_prefetch_retries.poll_miss(
-                    request.rid, operation.storage_start + operation.storage_hit_count
-                )
-                self._log_storage_prefetch_deferred(
-                    max(alloc_len, aux_hit_tokens), "host_capacity"
-                )
-                return True
-            if not self._alloc_prefetch_aux_staging(info, aux_hit_tokens):
-                # Same outcome as a KV shortfall: nothing stays staged.
-                cc.append_host_mem_release(host_indices=host_indices)
-                self._finish_storage_prefetch(
-                    request, fulfilled_tokens=0, reason="host_capacity"
-                )
-                self.revoke_pending_prefetch(request)
-                self.storage_prefetch_retries.poll_miss(
-                    request.rid, operation.storage_start + operation.storage_hit_count
-                )
-                self._log_storage_prefetch_deferred(
-                    max(alloc_len, aux_hit_tokens), "host_capacity"
-                )
-                return True
-
-            self._resolve_storage_prefetch_tokens(
-                request, hit_tokens - alloc_len, reason="host_capacity"
-            )
-            operation.storage_hit_count = alloc_len
-            operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
-            operation.host_indices = host_indices
-            self.ongoing_prefetch[request] = info._replace(
-                host_indices=host_indices, rotation_base=rotation_base
-            )
-            cc.prefetch_buffer.put(operation)
-            return True
-
         def _drain_and_alloc_storage_hit():
             # Parked hits first, in line order (buffer only).
             if buffer_mode:
                 parked = self.buffer_pipeline.pending_hit_allocs
                 while parked:
-                    if not _try_alloc_storage_hit(parked[0]):
+                    if not self._try_alloc_storage_hit(parked[0]):
                         break
                     parked.popleft()
             for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
@@ -4649,12 +4707,21 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.revoke_pending_prefetch(request)
                     continue
                 self._account_prefetch_outcome(operation, revoked=False)
+                if self.prefetch_window is not None:
+                    # End the lookup wait before this tick's deadline vote.
+                    self._storage_prefetch_wait.pop(request, None)
+                    self.prefetch_window.offer(
+                        request,
+                        operation.storage_start + hit_tokens,
+                        partial(self._start_windowed_read, operation),
+                    )
+                    continue
                 # A parked hit keeps its turn: a newer hit must not take the
                 # staging or anchor budget the parked head is waiting for.
                 parked_ahead = buffer_mode and bool(
                     self.buffer_pipeline.pending_hit_allocs
                 )
-                if parked_ahead or not _try_alloc_storage_hit(operation, info):
+                if parked_ahead or not self._try_alloc_storage_hit(operation, info):
                     # Counted once at first parking, not per retry tick.
                     self._prefetch_outcome_stats["declined_rate_limited"] += 1
                     self.buffer_pipeline.pending_hit_allocs.append(operation)
