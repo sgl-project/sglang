@@ -143,4 +143,13 @@ for _fn in ("dflash_local_topk", "dflash_select_walk"):
         ),
     )
 
+register_kernel(
+    KernelSpec(
+        op="speculative.stage_draft_replay_inputs",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.draft_replay_inputs:stage_draft_replay_inputs",
+        capabilities=frozenset({CapabilityRequirement.NPU}),
+    )
+)
+
 __all__ = []
