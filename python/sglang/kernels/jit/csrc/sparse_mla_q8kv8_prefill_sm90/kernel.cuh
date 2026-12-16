@@ -228,7 +228,7 @@ struct SparseMlaQ8Kv8PrefillKernel {
     }
 
     __syncthreads();
-    const int topk_length = HAVE_TOPK_LENGTH ? __ldg(params.topk_length + s_q_idx) : params.topk;
+    const int topk_length = HAVE_TOPK_LENGTH ? min(max(__ldg(params.topk_length + s_q_idx), 0), params.topk) : params.topk;
     const int num_topk_blocks = HAVE_TOPK_LENGTH ? ku::ceil_div(topk_length, (int)B_TOPK)
                                                  : (int)((unsigned int)params.topk / (unsigned int)B_TOPK);
 
@@ -830,7 +830,7 @@ struct SparseMlaQ8Kv8PrefillKernel {
             } else {
               is_cur_token_valid = (t >= 0 && t < params.s_kv) && (offs < topk_length);
             }
-            token_indices[buf_idx][local_row] = (int64_t)t * (int64_t)params.stride_kv_s_kv;
+            token_indices[buf_idx][local_row] = is_cur_token_valid ? (int64_t)t * (int64_t)params.stride_kv_s_kv : 0;
             is_token_valid[buf_idx][local_row] = is_cur_token_valid;
           }
         }

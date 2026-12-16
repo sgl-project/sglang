@@ -201,6 +201,14 @@ def _prefetched_source(
     return None
 
 
+def _image_cache_miss_selector(data_embedding_func: DataEmbeddingFunc):
+    """Optional model hook for encoders whose peers must agree on their input."""
+    if getattr(data_embedding_func, "__name__", None) == "get_image_feature":
+        owner = getattr(data_embedding_func, "__self__", None)
+        return getattr(owner, "select_image_cache_miss_encoder", None)
+    return None
+
+
 def _flatten_embedding_result(
     embedding: torch.Tensor | List[torch.Tensor],
 ) -> torch.Tensor:
@@ -342,9 +350,18 @@ def _get_chunked_embedding_full(
             )
             embedding_per_req = None
 
+    encode = data_embedding_func
+    selector = _image_cache_miss_selector(encode)
+    if selector is not None and len(embedding_items_per_req) > 1:
+        misses = (
+            (key, sum(end - start + 1 for start, end in item.offsets))
+            for key, item in zip(item_hashes, embedding_items_per_req)
+        )
+        encode = selector(misses if embedding_per_req is None else ())
+
     if embedding_per_req is None:
         _move_items_to_device(embedding_items_per_req, device, data_embedding_func)
-        embedding = data_embedding_func(embedding_items_per_req)
+        embedding = encode(embedding_items_per_req)
         if isinstance(embedding, list):
             # This path caches the combined per-request embedding, so the
             # per-item form is flattened here.
@@ -452,13 +469,21 @@ def _batch_encode_per_image_misses(
                 unique_misses[cache_key] = (item, expected_token_count)
 
     # Phase 1b: single ViT call for all unique cache misses
+    encode = data_embedding_func
+    selector = _image_cache_miss_selector(encode)
+    if (
+        selector is not None
+        and sum(len(req.overlapping) for req in per_image_requests) > 1
+    ):
+        # The number of candidates is shared even when this rank has no misses.
+        encode = selector(unique_misses)
     if unique_misses:
         ordered_cache_keys = list(unique_misses.keys())
         miss_items = [unique_misses[key][0] for key in ordered_cache_keys]
         token_counts = [unique_misses[key][1] for key in ordered_cache_keys]
 
         _move_items_to_device(miss_items, device, data_embedding_func)
-        all_miss_embedding = data_embedding_func(miss_items)
+        all_miss_embedding = encode(miss_items)
 
         if isinstance(all_miss_embedding, list):
             # Per-item embeddings: no split needed, and each cache entry owns
@@ -537,10 +562,14 @@ def _get_chunked_embedding_by_item(
         else:
             miss_items.append((idx, item, expected_token_count))
 
+    encode = data_embedding_func
+    selector = _image_cache_miss_selector(encode)
+    if selector is not None and len(overlapping) > 1:
+        encode = selector((item.cache_key, count) for _, item, count in miss_items)
     if miss_items:
         miss_item_list = [item for _, item, _ in miss_items]
         _move_items_to_device(miss_item_list, device, data_embedding_func)
-        all_miss_embedding = data_embedding_func(miss_item_list)
+        all_miss_embedding = encode(miss_item_list)
 
         if isinstance(all_miss_embedding, list):
             # Per-item embeddings: no split needed, and each cache entry owns

@@ -295,10 +295,26 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
     }
 
 
+def _sm90_pull_blocks(num_sm: int) -> int:
+    # 64 is tuned on H200 (132 SMs); H20 has 78. Capped at num_sm so every block
+    # of the cross-GPU block barriers is co-resident.
+    raw = os.environ.get("SGLANG_CUSTOM_ALL_REDUCE_V2_PULL_BLOCKS")
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return min(value, num_sm)
+    return 64
+
+
 # SM90 (Hopper, H100/H200). Tuned on 8x H200 (132 SMs, NVLS multicast); every
 # cutoff is the last swept size its algorithm won, in graph and eager mode.
 @cache
 def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
+    num_pull_blocks = _sm90_pull_blocks(num_sm)
+
     def config(
         world_size: int, *, graph: tuple, eager: tuple, two_shot_push: int
     ) -> AllReduceConfig:
@@ -310,7 +326,7 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
                 two_shot_push_threshold=two_shot_push
             ),
             num_push_blocks=num_sm,
-            num_pull_blocks=64,
+            num_pull_blocks=num_pull_blocks,
             num_mc_blocks=None if world_size < 4 else 128 // world_size,
         )
 

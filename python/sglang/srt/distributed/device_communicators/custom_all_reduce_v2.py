@@ -43,7 +43,9 @@ from sglang.kernels.ops.communication.all_reduce import (
     AllReduceAlgo,
     Communicator,
     IPCManager,
+    custom_all_gather,
     custom_all_reduce,
+    custom_reduce_scatter,
     get_all_reduce_module,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
@@ -94,6 +96,7 @@ _is_hip = is_hip()
 
 _ALIGN_BYTES = 1024
 _MAX_GRAPH_INPUTS = 131072
+_PULL_COLLECTIVE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # resolved once at import time; explicit constructor sizes take precedence
 _DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 # forced per-direction workspace sizes; highest priority, override both the
@@ -227,6 +230,14 @@ class _Gfx1250Inbox:
         self._buffer.close()
 
 
+def _allocate_symmetric_memory(nbytes: int, device: torch.device, group: ProcessGroup):
+    import torch.distributed._symmetric_memory as symm_mem
+
+    tensor = symm_mem.empty((nbytes,), dtype=torch.uint8, device=device)
+    symm_buf = symm_mem.rendezvous(tensor, group=group)
+    return tensor, symm_buf
+
+
 def _is_gfx1250(device: torch.device) -> bool:
     index = device.index if device.index is not None else torch.cuda.current_device()
     return torch.cuda.get_device_properties(index).gcnArchName.startswith("gfx1250")
@@ -323,6 +334,9 @@ class CustomAllReduceV2:
         priority and override all of the size parameters above.
         """
         self.disabled = True
+        self._pull_order_last: Optional[
+            Tuple[torch.cuda.Stream, Optional[torch.cuda.Event]]
+        ] = None
         if not can_use_custom_all_reduce_v2(group=group, device=device):
             return
 
@@ -526,6 +540,11 @@ class CustomAllReduceV2:
     def has_multicast(self) -> bool:
         return self._lease.has_multicast
 
+    @property
+    def has_pull_multicast(self) -> bool:
+        """The workspace's group-wide mapping probe also covers its semaphores."""
+        return not self.disabled and self.pull_enabled and self.has_multicast
+
     # ------------------------------------------------------------------
     # Algo selection
     # ------------------------------------------------------------------
@@ -668,6 +687,31 @@ class CustomAllReduceV2:
     # graph inputs are not registered on ROCm: capture takes the same kernel
     all_gather_reg = all_gather_unreg
 
+
+    @contextmanager
+    def _pull_stream_fence(self, is_pull: bool):
+        if not is_pull or self._pull_order_last is None:
+            yield
+            return
+        stream = torch.cuda.current_stream()
+        capturing = torch.cuda.is_current_stream_capturing()
+        last_stream, last_event = self._pull_order_last
+        if last_stream != stream:
+            if capturing:
+                with torch.cuda.stream(last_stream):
+                    last_capturing = torch.cuda.is_current_stream_capturing()
+                if last_capturing:
+                    stream.wait_stream(last_stream)
+            elif last_event is not None:
+                stream.wait_event(last_event)
+        try:
+            yield
+        finally:
+            self._pull_order_last = (
+                stream,
+                None if capturing else stream.record_event(),
+            )
+
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
         if self._inbox is not None and self.forced_algo is None:
@@ -688,7 +732,10 @@ class CustomAllReduceV2:
                     "hier_ring_simple": self._hier_ring,
                 }.get(algo_name, self._hier)
                 return staged.all_reduce(input)
-            out = module.all_reduce(self.obj, input, algo_name, None, use_multicast)
+            with self._pull_stream_fence("pull" in algo_name):
+                out = module.all_reduce(
+                    self.obj, input, algo_name, None, use_multicast
+                )
             return out if isinstance(out, torch.Tensor) else torch.from_dlpack(out)
         if self.forced_algo is not None:
             # TODO: enhance this override pattern
@@ -708,13 +755,116 @@ class CustomAllReduceV2:
         if use_ring:
             return self._ring.all_reduce(input)
         graph_row = self._allocate_graph_row(input, nbytes) if use_graph else None
-        return custom_all_reduce(
-            self.obj,
-            input,
-            algo=algo,
-            graph_params=graph_row,
-            use_multicast=use_multicast,
+        with self._pull_stream_fence(not algo.is_push()):
+            return custom_all_reduce(
+                self.obj,
+                input,
+                algo=algo,
+                graph_params=graph_row,
+                use_multicast=use_multicast,
+            )
+
+    # ------------------------------------------------------------------
+    # Reduce-scatter / all-gather: the two halves of 2shot_pull
+    # ------------------------------------------------------------------
+
+    @property
+    def pull_enabled(self) -> bool:
+        return getattr(self, "_has_pull", False)
+
+    @property
+    def max_pull_size(self) -> int:
+        return getattr(self, "_max_pull_size", 0)
+
+    def can_reduce_scatter(self, input: torch.Tensor, output: torch.Tensor) -> bool:
+        """Whether ``reduce_scatter`` takes this pair. Depends only on shapes,
+        dtype and the capture state, so every rank of a collective agrees."""
+        return (
+            input.is_contiguous()
+            and output.is_contiguous()
+            and output.dtype == input.dtype
+            and output.numel() * self.world_size == input.numel()
+            and self.can_reduce_scatter_input(numel=input.numel(), dtype=input.dtype)
         )
+
+    def can_reduce_scatter_input(self, *, numel: int, dtype: torch.dtype) -> bool:
+        """``can_reduce_scatter`` for a contiguous input of ``numel`` elements and
+        a shard-sized output, decided before either exists (a caller that skips
+        an all-reduce for it must know up front)."""
+        return self._fits_pull_collective(
+            full_numel=numel, dtype=dtype, staged_bytes=numel * dtype.itemsize
+        )
+
+    def all_reduce_sums_in_rank_order(self, *, numel: int, dtype: torch.dtype) -> bool:
+        """Whether the all-reduce of a contiguous ``numel``-element input runs a
+        pull kernel here (1shot_pull, or 2shot_pull without multicast), whose
+        rank-ordered fp32 sum ``reduce_scatter`` repeats bit for bit.
+
+        Not NCCL, not the NVLS multicast reduction, and not the push kernels:
+        their lamport marker remap stores a +0.0 pair as (-0.0, +0.0), so a
+        zero sum can come out as -0.0 where the pull sum gives +0.0.
+        Rank-uniform like ``can_reduce_scatter``."""
+        nbytes = numel * dtype.itemsize
+        if self.disabled or nbytes % 16 != 0:
+            return False
+        if self.forced_algo is not None:
+            return nbytes <= self.max_size and not self.forced_algo.is_push()
+        choice = choose_algo(self.config, nbytes, can_use_graph=self._can_use_graph())
+        return (
+            choice is not None
+            and choice.algo is not None
+            and not choice.algo.is_push()
+            and not choice.use_multicast
+            and not choice.use_hier
+            and not choice.use_ring
+        )
+
+    def can_all_gather(self, input: torch.Tensor, output: torch.Tensor) -> bool:
+        """Whether ``all_gather`` takes this pair; rank-uniform as above."""
+        return (
+            input.is_contiguous()
+            and output.is_contiguous()
+            and output.dtype == input.dtype
+            and input.numel() * self.world_size == output.numel()
+            and self._fits_pull_collective(
+                full_numel=output.numel(),
+                dtype=input.dtype,
+                staged_bytes=input.numel() * input.element_size(),
+            )
+        )
+
+    def reduce_scatter(self, input: torch.Tensor, output: torch.Tensor) -> None:
+        """``output`` = this rank's equal flat shard of the sum of ``input``,
+        bitwise the shard the graph-mode ``2shot_pull`` all-reduce produces."""
+        custom_reduce_scatter(
+            self.obj, input, output, graph_params=self._pull_graph_row(input)
+        )
+
+    def all_gather(self, input: torch.Tensor, output: torch.Tensor) -> None:
+        """``output`` = every rank's ``input``, rank-major along the flat axis."""
+        custom_all_gather(
+            self.obj, input, output, graph_params=self._pull_graph_row(input)
+        )
+
+    def _fits_pull_collective(
+        self, *, full_numel: int, dtype: torch.dtype, staged_bytes: int
+    ) -> bool:
+        if self.disabled or not self.pull_enabled:
+            return False
+        if dtype not in _PULL_COLLECTIVE_DTYPES:
+            return False
+        # Equal shards of whole 16-byte vectors.
+        shard_bytes, rem = divmod(full_numel * dtype.itemsize, self.world_size)
+        if rem != 0 or shard_bytes == 0 or shard_bytes % 16 != 0:
+            return False
+        # Graph mode reads the peers' registered tensors; eager stages through
+        # the pull workspace.
+        return self._can_use_graph() or staged_bytes <= self.max_pull_size
+
+    def _pull_graph_row(self, input: torch.Tensor) -> Optional[torch.Tensor]:
+        if not self._can_use_graph():
+            return None
+        return self._allocate_graph_row(input, input.numel() * input.element_size())
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:
         index = self._num_registered_rows + len(self._pending_graph_inputs)
@@ -742,6 +892,9 @@ class CustomAllReduceV2:
             "Cannot register graph inputs while capturing CUDA graph"
         )
         self._register_graph_inputs()
+
+    def discard_pending_graph_inputs(self) -> None:
+        self._pending_graph_inputs.clear()
 
     def _register_graph_inputs(self) -> None:
         if not self._pending_graph_inputs:

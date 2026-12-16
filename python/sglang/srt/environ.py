@@ -2371,6 +2371,21 @@ class Envs:
     SGLANG_OPT_DSV41_INDEXER_CTAS_PER_SM = EnvInt(0)
     SGLANG_OPT_DSV41_INDEXER_BALANCED_WGMMA = EnvBool(True)
     SGLANG_OPT_DSV41_INDEXER_PRESCORE_HOIST = EnvBool(False)
+    SGLANG_OPT_DSV41_CP_SCATTER_FAST = EnvBool(False)
+    SGLANG_OPT_DSV41_CP_ASYNC_GATHER_BARRIER = EnvBool(True)
+    SGLANG_OPT_DSV41_CP_COALESCED_SHARED_EXPERT = EnvBool(False)
+    SGLANG_OPT_DSV41_CP_SYMM_RAGGED = EnvBool(False)
+    # Quantize only this rank's live rows for the CP gather (the slot tail is
+    # quantized zeros) and pack the routes and row scales in one launch.
+    SGLANG_OPT_DSV41_CP_RAGGED_DUAL_QUANT = EnvBool(False)
+    # Leave the CP8 reduce-scatter's 8 slots unsummed so the MHC post kernel sums
+    # them in registers; bitwise the separate sum_slots launch it replaces.
+    SGLANG_OPT_DSV41_CP_FUSED_SUM_SLOTS_MHC = EnvBool(False)
+    SGLANG_OPT_DSV41_CP_TWO_PHASE_MOE_PULL = EnvBool(False)
+    SGLANG_OPT_DSV41_CP_VEC_MOE_SCATTER = EnvBool(False)
+    SGLANG_OPT_DSV41_CP_DUAL_FP8_QUANT = EnvBool(False)
+    SGLANG_OPT_DSV41_CP_PREFILL_INTRA_OVERLAP = EnvBool(False)
+    SGLANG_OPT_DSV41_SHM_PREFILL_GRAPH_VOTES = EnvBool(False)
 
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
@@ -2380,6 +2395,12 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
+    # Opt-in: bit-exact pipelined CP prefill MoE gather. Splits coalesced peer
+    # runs so the first peer run is <= 2 shards and the remainder <= 5 shards,
+    # writes local quant/side payloads directly into symmetric buffers (zero copy),
+    # overlaps local routing with dual FP8 quantization, and launches NVLink peer
+    # pulls before this rank's own shared-expert shard.
+    SGLANG_OPT_DSV41_CP_PIPELINED_GATHER = EnvBool(False)
     # Opt-in: bit-exact prefill K=288 (9-group) shared-expert SiLU+Mul+block32
     # UE8M0 MN-major quant on M <= 32768 via the zero-waste g1 kernel (grid_y=9).
     SGLANG_OPT_DSV41_PREFILL_SILU_MUL_K288 = EnvBool(False)

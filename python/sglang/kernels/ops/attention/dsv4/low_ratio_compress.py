@@ -108,6 +108,46 @@ def c1_decode_norm_rope_store(
 
 
 @cache_once
+def _jit_c2_cp_pool_module(head_dim: int) -> Module:
+    args = make_cpp_args(
+        head_dim,
+        is_arch_support_pdl(),
+    )
+    return load_jit(
+        make_name("c2_cp_pool"),
+        *args,
+        cuda_files=["deepseek_v4/c2.cuh"],
+        cuda_wrappers=[
+            ("cp_pool_and_store", f"FlashCompress2CpPoolKernel<{args}>::run_cp_pool_and_store"),
+        ],
+    )
+
+
+@cache_once
+def _jit_c2_cp_epilogue_module(
+    head_dim: int,
+    rope_dim: int,
+    page_size: int,
+    layout: KVLayout,
+) -> Module:
+    args = make_cpp_args(
+        head_dim,
+        rope_dim,
+        page_size,
+        layout.cpp_name,
+        is_arch_support_pdl(),
+    )
+    return load_jit(
+        make_name("c2_cp_epilogue"),
+        *args,
+        cuda_files=["deepseek_v4/c2.cuh"],
+        cuda_wrappers=[
+            ("cp_epilogue", f"FlashCompress2Kernel<{args}>::run_cp_epilogue"),
+        ],
+    )
+
+
+@cache_once
 def _jit_c2_module(
     head_dim: int,
     rope_dim: int,
@@ -247,5 +287,86 @@ def c2_prefill_norm_rope_store(
         ring_size,
         extend_start_loc,
         extend_seq_lens,
+    )
+    return out
+
+
+def c2_cp_local_pool_and_store_tail(
+    symm_proj_ptrs: torch.Tensor,
+    kv_state: torch.Tensor,
+    positions: torch.Tensor,
+    req: torch.Tensor,
+    raw_out_loc: torch.Tensor,
+    group_rows_r: torch.Tensor,
+    extend_start_loc: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+    *,
+    ring_size: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """CP interleave Phase 1: pair-pool this rank's ``group_rows_r`` from symmetric
+    peer FP32 projections + local ``kv_state`` into ``[slot_groups, head_dim]`` bf16,
+    then park each request's last ``ring_size`` rows into ``kv_state``.
+    """
+    head_dim = kv_state.shape[-1] // 2
+    slot_groups = group_rows_r.shape[0]
+    if out is None:
+        out = kv_state.new_empty((slot_groups, head_dim), dtype=torch.bfloat16)
+    module = _jit_c2_cp_pool_module(head_dim)
+    module.cp_pool_and_store(
+        symm_proj_ptrs,
+        kv_state,
+        out,
+        positions,
+        req,
+        raw_out_loc,
+        group_rows_r,
+        extend_start_loc,
+        extend_seq_lens,
+        ring_size,
+    )
+    return out
+
+
+def c2_cp_epilogue_norm_rope_store(
+    gathered_bf16: torch.Tensor,
+    norm_weight: torch.Tensor,
+    positions: torch.Tensor,
+    raw_out_loc: torch.Tensor,
+    group_rows: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    k_cache: torch.Tensor,
+    *,
+    slot_groups: int,
+    cp_size: int,
+    page_size: int,
+    layout: Union[KVLayout, str] = KVLayout.V4,
+    compact_output: bool = False,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """CP interleave Phase 2: RMSNorm, pre-RoPE latent output, RoPE and PagedKV store
+    from rank-major ``gathered_bf16`` ``[cp_size * slot_groups, head_dim]`` over the
+    ``group_rows`` ``[num_groups]`` completing C2 rows.
+    """
+    head_dim = gathered_bf16.shape[-1]
+    out_rows = group_rows.shape[0] if compact_output else positions.shape[0]
+    if out is None:
+        out = gathered_bf16.new_empty((out_rows, head_dim), dtype=torch.bfloat16)
+    layout = KVLayout.parse(layout)
+    module = _jit_c2_cp_epilogue_module(head_dim, freqs_cis.shape[-1], page_size, layout)
+    module.cp_epilogue(
+        gathered_bf16,
+        out,
+        norm_weight,
+        positions,
+        raw_out_loc,
+        group_rows,
+        float(eps),
+        freqs_cis,
+        k_cache.view(torch.uint8) if is_hip_runtime() else k_cache,
+        slot_groups,
+        cp_size,
+        bool(compact_output),
     )
     return out

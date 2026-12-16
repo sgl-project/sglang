@@ -213,6 +213,7 @@ def sparse_mla_q8kv8_prefill_fwd(
     out: Optional[torch.Tensor] = None,  # [s_q, h_q, d_v], bfloat16
     max_logits: Optional[torch.Tensor] = None,  # [s_q, h_q], float32
     lse: Optional[torch.Tensor] = None,  # [s_q, h_q], float32
+    validate_topk_length: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run Q8KV8 (FP8) sparse prefill attention on SM90.
 
@@ -238,7 +239,9 @@ def sparse_mla_q8kv8_prefill_fwd(
         raise ValueError("attn_sink requires topk_length to be provided as well")
     if topk_length is not None:
         topk = indices.shape[-1]
-        if torch.any(topk_length < 0).item() or torch.any(topk_length > topk).item():
+        if validate_topk_length and (
+            torch.any(topk_length < 0).item() or torch.any(topk_length > topk).item()
+        ):
             raise ValueError(
                 f"topk_length values must satisfy 0 <= topk_length <= topk ({topk})"
             )
@@ -259,6 +262,9 @@ def sparse_mla_q8kv8_prefill_fwd(
     lse_ptr = lse.data_ptr()
     if out_ptr == ml_ptr or out_ptr == lse_ptr or ml_ptr == lse_ptr:
         raise ValueError("out, max_logits and lse must not alias each other")
+
+    if s_q == 0:
+        return out, max_logits, lse
 
     if attn_sink is not None and topk_length is not None:
         _sparse_mla_q8kv8_prefill_full_op(
@@ -321,7 +327,8 @@ def cast_q_fp8_for_q8kv8_prefill(
     q: torch.Tensor,
     padded_num_heads: Optional[int] = None,
     out: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_scale: bool = True,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Cast DeepSeek-V4 sparse-prefill Q to the Q8KV8 kernel format.
 
     The incoming Q is the model-produced BF16/FP16 tensor already shaped as
@@ -367,5 +374,7 @@ def cast_q_fp8_for_q8kv8_prefill(
             q_fp8[:, num_heads:].zero_()
 
     q_fp8[:, :num_heads].copy_(q)
-    q_scale = torch.ones((), dtype=torch.float32, device=q.device)
+    q_scale = (
+        torch.ones((), dtype=torch.float32, device=q.device) if return_scale else None
+    )
     return q_fp8, q_scale
