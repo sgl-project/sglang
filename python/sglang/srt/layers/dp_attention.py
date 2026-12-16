@@ -727,7 +727,7 @@ def dp_fused_row_moves(tokens: torch.Tensor) -> bool:
     (SGLANG_DP_FUSED_ROW_MOVES)."""
     return (
         not _is_cpu
-        and tokens.dtype.is_floating_point
+        and tokens.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and envs.SGLANG_DP_FUSED_ROW_MOVES.get()
     )
 
@@ -769,6 +769,7 @@ def _dp_gather_via_all_reduce(
         and cp_shard_counts is None
         and local_tokens.shape[0] > 0
         and dp_fused_row_moves(local_tokens)
+        and local_tokens.dtype == global_tokens.dtype
         and (
             addend is None
             or (
@@ -826,11 +827,7 @@ def _dp_gather_via_all_reduce(
         )
     else:
         reduced = tensor_model_parallel_all_reduce(global_tokens)
-        if (
-            take_reduced
-            and reduced is not global_tokens
-            and dp_fused_row_moves(global_tokens)
-        ):
+        if take_reduced and fused and reduced is not global_tokens:
             # An out-of-place all-reduce: hand its output on as it is.
             return reduced
         global_tokens[:] = reduced
@@ -1364,7 +1361,13 @@ def dp_scatter(
     # since local_tokens may be padded for cuda graph
     local_start_pos, local_num_tokens = get_dp_local_info(forward_batch)
 
-    if cp_shard_counts is None and dp_fused_row_moves(local_tokens):
+    # A residual can be FP32 even when the gathered buffer is BF16. The
+    # original copy casts between dtypes; the fused row move does not.
+    if (
+        cp_shard_counts is None
+        and dp_fused_row_moves(local_tokens)
+        and local_tokens.dtype == global_tokens.dtype
+    ):
         assert local_tokens.is_contiguous()
         assert global_tokens.is_contiguous()
         if local_tokens.shape[0] > 0:
