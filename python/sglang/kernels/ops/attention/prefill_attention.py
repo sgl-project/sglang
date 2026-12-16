@@ -180,7 +180,7 @@ def context_attention_fwd(
     else:
         BLOCK = 64
 
-    Lq, Lk, Lv = q.shape[-1], k.shape[-1], v.shape[-1]
+    Lq, Lk = q.shape[-1], k.shape[-1]
 
     if sm_scale is None:
         sm_scale = 1.0 / (Lq**0.5)

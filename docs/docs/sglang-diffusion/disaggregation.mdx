@@ -553,7 +553,7 @@ raise an error; they are not silently reduced to fit.
   <tbody>
     <tr>
       <td><code>--disagg-timeout</code></td>
-      <td><code>600</code></td>
+      <td><code>3600</code></td>
       <td>Timeout (seconds) for pending requests</td>
     </tr>
     <tr>
