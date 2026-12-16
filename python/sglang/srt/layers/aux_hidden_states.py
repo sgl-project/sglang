@@ -88,6 +88,18 @@ class AuxHiddenStatePacker:
     def __len__(self) -> int:
         return self._idx
 
+    @property
+    def buffer(self) -> Optional[torch.Tensor]:
+        """The packed buffer, filled for the captures taken so far."""
+        return self._buffer
+
+    def adopt_packed(self, buffer: torch.Tensor, feature_size: int) -> None:
+        """Take an already-filled ``[tokens, K * feature_size]`` buffer as the
+        packed result of all ``K`` captures."""
+        self._buffer = buffer
+        self._feature_size = int(feature_size)
+        self._idx = self._num_captures
+
     def finalize(self) -> torch.Tensor:
         """Return the packed buffer; callers guard the empty case on ``len()``."""
         if self._feature_size is None or self._idx != self._num_captures:

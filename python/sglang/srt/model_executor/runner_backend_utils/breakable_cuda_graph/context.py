@@ -53,15 +53,21 @@ def enable_breakable_cuda_graph():
 
 @contextmanager
 def suspend_breakable_cuda_graph():
-    """Clear the BCG flag inside an eager graph break, so the enclosed calls
-    dispatch exactly as an eager forward would."""
+    """Run an eager break's body as plain eager code: clear the BCG flag and
+    the active capture recorder until the body returns."""
     global _in_breakable_cuda_graph
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+        _current_capture_var,
+    )
+
     previous = _in_breakable_cuda_graph
+    token = _current_capture_var.set(None)
     _in_breakable_cuda_graph = False
     try:
         yield
     finally:
         _in_breakable_cuda_graph = previous
+        _current_capture_var.reset(token)
 
 
 BCG_FAILURE_HINT = (

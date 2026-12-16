@@ -269,6 +269,26 @@ class DecoderReplayTail:
             )
         )
 
+    def can_run_in_cp_bcg(
+        self, tail: Optional[LateLayerTail], forward_batch: ForwardBatch
+    ) -> bool:
+        """Whether the late layers of a prefill-CP breakable-graph step can replay
+        (or capture) a tail graph from inside their eager break."""
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+            is_unified_kv_triton,
+        )
+
+        return (
+            tail is not None
+            and not get_flags().dp.capturing_prefill_graph
+            and self.runner.warm
+            and not is_unified_kv_triton()
+            and not get_global_expert_distribution_recorder().recording
+            and self._cp_tail_supported(tail, forward_batch)
+            and self._can_capture_moe_bound(forward_batch)
+            and self.runner.bucket_rows(tail.positions.shape[0]) is not None
+        )
+
     def plan(
         self,
         tail: Optional[LateLayerTail],

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Optional, Tuple, Union
 
 if TYPE_CHECKING:
     import torch
@@ -47,6 +47,8 @@ class CPLogitsInputs:
     input_ids: torch.Tensor
     logits_metadata: Union[ForwardBatch, LogitsMetadata]
     hidden_states_token_indices: Optional[torch.Tensor] = None
+    # CP layout of compact output rows; None keeps the batch's full layout.
+    cp_metadata: Optional[Any] = None
 
 
 class CPBoundedTailLogits(ABC):
