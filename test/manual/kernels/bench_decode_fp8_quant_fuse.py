@@ -10,7 +10,8 @@ Arms (the call site as it is with the gate off, and with it on):
 
 Each timing is CUDA events around one graph replay after a 512 MB write (cold L2), arms interleaved with a
 rotating start; the table gives medians of the per-repetition ratios. The kernels of each arm are counted from
-the profiler, and the arms' GEMM outputs must be bitwise equal or the run fails.
+the profiler ("not captured" when its profiled replays recorded no kernel), and the arms' GEMM outputs must be
+bitwise equal or the run fails.
 
   python test/manual/kernels/bench_decode_fp8_quant_fuse.py --out bench.json
 """
@@ -135,8 +136,8 @@ def capture(fn, layers):
 
 
 def kernel_counts(graph, replays=3):
-    """Launches per kernel name in one replay. The profiler can drop events but not invent them, so the most
-    seen over a few profiled replays."""
+    """Launches per kernel name in one replay, or None when no profiled replay recorded a kernel. The profiler
+    can drop events but not invent them, so the most seen over a few profiled replays."""
     counts = {}
     for _ in range(replays):
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
@@ -154,7 +155,14 @@ def kernel_counts(graph, replays=3):
             k: max(counts.get(k, 0), seen.get(k, 0))
             for k in counts.keys() | seen.keys()
         }
-    return counts
+    return counts or None
+
+
+def quant_launches(counts):
+    """The per-token quant launches in *counts*, or None when the profiler recorded no kernel."""
+    if counts is None:
+        return None
+    return sum(n for k, n in counts.items() if "per_token_group_quant" in k)
 
 
 def bench_site(site, tokens, reps, warmup):
@@ -188,10 +196,7 @@ def bench_site(site, tokens, reps, warmup):
                 times[arm].append(start.elapsed_time(end) * 1000.0)
     ratio = lambda a, b: statistics.median(x / y for x, y in zip(times[a], times[b]))
     kernels = {arm: kernel_counts(graphs[arm]) for arm in ("separate", "fused")}
-    quants = {
-        arm: sum(n for k, n in c.items() if "per_token_group_quant" in k)
-        for arm, c in kernels.items()
-    }
+    quants = {arm: quant_launches(c) for arm, c in kernels.items()}
     return {
         "layers": count,
         "us_per_call": {arm: statistics.median(t) / count for arm, t in times.items()},
@@ -227,10 +232,14 @@ def main():
                 continue
             r = results[f"{site}/{t}"] = bench_site(site, t, args.reps, args.warmup)
             us = r["us_per_call"]
+            quants = {
+                arm: "not captured" if n is None else n
+                for arm, n in r["quant_launches_per_replay"].items()
+            }
             print(
                 f"{site:5s} t={t:5d}  separate {us['separate']:7.2f}  fused {us['fused']:7.2f} us/call"
                 f"  fused/separate {r['fused_over_separate']:.4f}  A/A {r['repeat_over_separate']:.4f}"
-                f"  quant launches per replay {r['quant_launches_per_replay']}",
+                f"  quant launches per replay {quants}",
                 flush=True,
             )
     with open(args.out, "w") as f:
