@@ -364,6 +364,11 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    # Qwen4 on SM120: fold each gated hyper-connection combine into the next
+    # stage's mix for 1..16 rows (decode and speculative verify).
+    SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
+    # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
+    SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's
@@ -507,6 +512,8 @@ class Envs:
     SGLANG_TEST_RETRACT = EnvBool(False)
     SGLANG_TEST_RETRACT_INTERVAL = EnvInt(3)
     SGLANG_TEST_RETRACT_NO_PREFILL_BS = EnvInt(2**31)
+    # Probability that the unfinished chunked request is skipped for a pass
+    SGLANG_TEST_FORCE_SKIP_CHUNK_PROB = EnvFloat(0.0)
     # Scheduler: report the mamba state pool full to lazy tracking-slot alloc, so each boundary evicts first
     SGLANG_TEST_MAMBA_LAZY_POOL_FULL = EnvBool(False)
     # KL tests: skip the cache-hit count assertion (e.g. when eviction reduces hits)
@@ -2379,6 +2386,10 @@ class Envs:
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
     SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
+    # SM103a (Blackwell) Early-PDL fused mHC post-combine-norm decode kernel.
+    SGLANG_OPT_USE_EARLY_PDL_MHC_POST = EnvBoolWithAlias(
+        True, deprecated_name="SGLANG_ENABLE_SM103_MHC_POST"
+    )
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
     # Shard the ratio-1/2 index sources' dense prefill scores across the
     # attention-TP group and all-gather the selections, instead of every rank
