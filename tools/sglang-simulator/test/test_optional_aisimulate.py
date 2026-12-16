@@ -13,7 +13,7 @@ import sys
 class BlockAISimulate(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         package = fullname.partition(".")[0]
-        if package in {"aisimulate", "aisim_core"}:
+        if package in {"aisimulate", "aisimulate_core", "aisim_core"}:
             raise ModuleNotFoundError(f"No module named '{package}'", name=package)
 
 sys.meta_path.insert(0, BlockAISimulate())
@@ -35,6 +35,7 @@ def test_replay_without_aisimulate(tmp_path):
     table.write_text('{"[[1, 0]]": 0.125}')
     run_isolated(
         f"""
+        import sglang_simulator.tools.collect_baseline.collect
         from sglang_simulator.simulation import utils
         from sglang_simulator.simulation.manager.config import ConfigManager
         from sglang_simulator.time_predictor import (
@@ -51,6 +52,7 @@ def test_replay_without_aisimulate(tmp_path):
         assert "sglang_simulator.time_predictor.aisimulate" not in sys.modules
         assert "aisimulate" not in sys.modules
         assert "aisim_core" not in sys.modules
+        assert "aisimulate_core" not in sys.modules
         """
     )
 
@@ -73,7 +75,7 @@ def test_aisimulate_missing_dependency_error(operation):
         except ImportError as exc:
             assert "sglang-simulator[aisimulate]" in str(exc)
             assert isinstance(exc.__cause__, ModuleNotFoundError)
-            assert exc.__cause__.name in {"aisimulate", "aisim_core"}
+            assert exc.__cause__.name in {"aisimulate", "aisimulate_core", "aisim_core"}
         else:
             raise AssertionError("Expected a helpful optional dependency error")
         """

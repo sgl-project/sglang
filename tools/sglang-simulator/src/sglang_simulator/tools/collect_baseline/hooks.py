@@ -82,7 +82,7 @@ class CollectionState:
 
     def record_ais_observation(self, metrics: dict[str, Any], wall_time: float) -> None:
         if not math.isfinite(wall_time) or wall_time <= 0:
-            self.ais_error = (
+            self.ais_error = self.ais_error or (
                 f"AIS observation export got invalid wall_time {wall_time!r}; "
                 "the synchronized step timing is broken"
             )
@@ -289,7 +289,7 @@ def _capture_ais_metrics(batch: Any) -> dict[str, Any] | None:
     try:
         return capture_batch_metrics(batch)
     except ValueError as exc:
-        COLLECTION_STATE.ais_error = (
+        COLLECTION_STATE.ais_error = COLLECTION_STATE.ais_error or (
             f"cannot export a step with forward mode {mode!r} as an AIS "
             f"observation: {exc}"
         )
@@ -309,12 +309,12 @@ def _validate_ais_export_request() -> None:
     parallel = get_parallel()
     unsupported = [
         f"{name}={getattr(parallel, name)}"
-        for name in ("pp_size", "attn_dp_size", "attn_cp_size")
-        if getattr(parallel, name) > 1
+        for name in ("pp_size", "attn_dp_size", "attn_cp_size", "dcp_size")
+        if getattr(parallel, name, 1) > 1
     ]
     if unsupported:
         raise RuntimeError(
-            "AIS observation export requires PP=attention-DP=CP=1; got "
+            "AIS observation export requires PP=attention-DP=CP=DCP=1; got "
             + ", ".join(unsupported)
         )
     if get_server_args().speculative_algorithm is not None:
@@ -435,10 +435,27 @@ class SchedulerCollectionHook(BaseHook):
 
             ais_metrics = _capture_ais_metrics(batch)
 
-            lengths = _batch_request_lengths(batch)
+            if ais_metrics is not None:
+                scheduled = ais_metrics["scheduled_requests"]
+                prefill_count = scheduled["num_prefill_requests"]
+                # Beam tails count as work but have no request of their own.
+                lengths = zip(
+                    scheduled["extend_lengths"][: len(requests)],
+                    scheduled["past_kv_lengths"][: len(requests)],
+                    strict=True,
+                )
+            else:
+                try:
+                    lengths = _batch_request_lengths(batch)
+                except (ValueError, TypeError, AttributeError):
+                    if COLLECTION_STATE.ais_error is None:
+                        raise
+                    # The failed snapshot already invalidated this export.
+                    return original_run(self, batch, *args, **kwargs)
+                prefill_count = _batch_prefill_count(batch, len(requests))
             row = {
                 "forward_mode": int(batch.forward_mode),
-                "prefill_count": _batch_prefill_count(batch, len(requests)),
+                "prefill_count": prefill_count,
                 "request_infos": [
                     {
                         "rid": str(req.rid),

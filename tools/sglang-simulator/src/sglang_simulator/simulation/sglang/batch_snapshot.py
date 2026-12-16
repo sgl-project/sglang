@@ -16,10 +16,12 @@ def capture_batch_metrics(batch) -> dict:
     if hasattr(batch, "num_prefill_rows"):
         # SGLang puts decode rows after the leading prefill rows.
         decoding = {id(req) for req in reqs[batch.num_prefill_rows() :]}
-    elif mode == "mixed":
+    elif mode == "mixed" or (
+        mode == "extend" and getattr(batch, "decoding_reqs", None)
+    ):
         decoding = {id(r) for r in (getattr(batch, "decoding_reqs", None) or [])}
         if not decoding or not decoding.issubset({id(r) for r in reqs}):
-            raise ValueError("Mixed batch has missing or inconsistent decoding_reqs")
+            raise ValueError("Batch has missing or inconsistent decoding_reqs")
     seq_lens = getattr(batch, "seq_lens_cpu", None)
     if seq_lens is None:
         seq_lens = getattr(batch, "seq_lens", None)
@@ -38,6 +40,11 @@ def capture_batch_metrics(batch) -> dict:
     # support older SGLang when the batch does not carry them.
     lengths = getattr(batch, "extend_lens", None)
     prefixes = getattr(batch, "prefix_lens", None)
+    # Pure decode may still carry stale vectors from a previous prefill.
+    if mode != "decode" and len(decoding) < len(reqs):
+        for name, vector in (("extend_lens", lengths), ("prefix_lens", prefixes)):
+            if vector is not None and len(vector) != len(reqs):
+                raise ValueError(f"{name} must contain one entry per request")
     for i, req in enumerate(reqs):
         is_decode = mode == "decode" or id(req) in decoding
         if is_decode:

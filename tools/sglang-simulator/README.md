@@ -784,8 +784,6 @@ python3 -m pytest -q tools/sglang-simulator/test/test_simulation_sglang_serving.
 python3 -m pytest -q tools/sglang-simulator/test/test_simulation_cache_hit_ratio.py
 python3 -m pytest -q tools/sglang-simulator/test/test_simulation_offline_blocking.py
 python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_predictor.py
-python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_native.py
-python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_native_runner.py
 ```
 
 Run each file as a separate pytest command because the runner test installs

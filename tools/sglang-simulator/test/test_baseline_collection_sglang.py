@@ -96,7 +96,16 @@ def _collection_server(tmp_path, size=1, extra_args=()):
             else:
                 raise AssertionError(log_path.read_text())
 
-            yield url, output, log_path, size
+            def post(path, payload=None):
+                response = requests.post(
+                    url + path,
+                    json=payload or {},
+                    headers={"Authorization": f"Bearer {ADMIN_API_KEY}"},
+                    timeout=60,
+                )
+                assert response.ok, response.text + "\n" + log_path.read_text()
+
+            yield post, output, size
         finally:
             if server.poll() is None:
                 os.killpg(server.pid, signal.SIGTERM)
@@ -108,16 +117,7 @@ def _collection_server(tmp_path, size=1, extra_args=()):
 
 
 def test_baseline_collection(collection_server, tmp_path):
-    url, output, log_path, size = collection_server
-
-    def post(path, payload=None):
-        response = requests.post(
-            url + path,
-            json=payload or {},
-            headers={"Authorization": f"Bearer {ADMIN_API_KEY}"},
-            timeout=60,
-        )
-        assert response.ok, response.text + "\n" + log_path.read_text()
+    post, output, size = collection_server
 
     post("/start_profile")
     for inputs in ([10] * 256, [20] * 192, [[30] * 128, [40] * 200]):
@@ -189,77 +189,44 @@ def test_baseline_collection(collection_server, tmp_path):
 
 
 def test_ais_observation_export_with_mixed_steps(tmp_path):
-    """--collection-export-ais-observations exports native AIS observations,
-    including real mixed-chunk steps (prefill chunk riding a running decode)."""
     with _collection_server(
         tmp_path,
         extra_args=("--collection-export-ais-observations", "--enable-mixed-chunk"),
-    ) as (url, output, log_path, _):
+    ) as (post, output, _):
 
-        def post(path, payload=None):
-            response = requests.post(
-                url + path,
-                json=payload or {},
-                headers={"Authorization": f"Bearer {ADMIN_API_KEY}"},
-                timeout=60,
+        def generate(token, length, new_tokens):
+            post(
+                "/generate",
+                {
+                    "input_ids": [token] * length,
+                    "sampling_params": {
+                        "max_new_tokens": new_tokens,
+                        "ignore_eos": True,
+                    },
+                },
             )
-            assert response.ok, response.text + "\n" + log_path.read_text()
-            return response
 
         post("/start_profile")
-        # The short request starts decoding while the long request's 1024
-        # tokens are still prefilling in 128-token chunks. future.result()
-        # propagates any request failure into this test.
+        # Keep the short request decoding while the long one prefills in chunks.
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [
-                pool.submit(
-                    post,
-                    "/generate",
-                    {
-                        "input_ids": inputs,
-                        "sampling_params": {
-                            "max_new_tokens": max_new_tokens,
-                            "ignore_eos": True,
-                        },
-                    },
-                )
-                for inputs, max_new_tokens in (([10] * 64, 32), ([20] * 1024, 4))
-            ]
-            for future in futures:
-                future.result()
+            short = pool.submit(generate, 10, 64, 32)
+            long = pool.submit(generate, 20, 1024, 4)
+            short.result()
+            long.result()
         post("/stop_profile")
 
         observations = json.loads((output / "TP0.ais_observations.json").read_text())
-        assert all(isinstance(obs, list) and len(obs) == 1 for obs in observations)
-        assert all(0 < obs[0]["wall_time"] for obs in observations)
-        kinds = [
-            "prefill"
-            if o["num_decode_requests"] == 0
-            else "decode"
-            if o["num_prefill_requests"] == 0
-            else "mixed"
-            for o in (obs[0]["scheduled_requests"] for obs in observations)
-        ]
-        # The observed scheduler work, not the submitted requests.
-        assert "prefill" in kinds and "decode" in kinds
-        assert kinds.count("mixed") >= 1
-        mixed = observations[kinds.index("mixed")][0]["scheduled_requests"]
-        assert mixed["num_prefill_requests"] >= 1
-        assert mixed["num_decode_requests"] >= 1
-        # Aligned per-request arrays cover both phases in scheduler order.
-        assert len(mixed["extend_lengths"]) == (
-            mixed["num_prefill_requests"] + mixed["num_decode_requests"]
-        )
-        assert len(mixed["past_kv_lengths"]) == len(mixed["extend_lengths"])
-
         steps = [
             json.loads(line)
             for line in (output / "TP0.schedule_batch.jsonl").read_text().splitlines()
         ]
-        assert any(step["forward_mode"] == 3 for step in steps)  # MIXED
-        raw = [
-            json.loads(line)
-            for line in (output / "TP0.raw_request.jsonl").read_text().splitlines()
-        ]
-        assert sorted(r["input_length"] for r in raw) == [64, 1024]
-        assert all(r["completed"] for r in raw)
+        active = [step for step in steps if step["request_infos"]]
+        assert {step["forward_mode"] for step in active} == {1, 2, 3}
+        for (obs,), step in zip(observations, active, strict=True):
+            assert obs["wall_time"] == step["iter_latency"] > 0
+            work = obs["scheduled_requests"]
+            assert work["num_prefill_requests"] == step["prefill_count"]
+            assert (
+                work["num_decode_requests"]
+                == len(step["request_infos"]) - step["prefill_count"]
+            )

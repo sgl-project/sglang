@@ -52,9 +52,9 @@ so mixed steps keep their scheduler-order per-request arrays and decode rows
 exclude the current token from prior KV. Beam-tail rows count as computed
 decode rows in the observation, while `schedule_batch.jsonl` request rows stay
 tied to the batch's actual requests. The export requires PP =
-attention-DP = CP = 1, a text-only model, and no speculative decoding;
-unsupported setups fail `start_profile` with a clear error instead of
-exporting misleading samples.
+attention-DP = CP = DCP = 1, a text-only model, and no speculative decoding.
+Unsupported setups fail `start_profile`. If a batch has inconsistent lengths
+or invalid timing, `stop_profile` reports the first error and writes no files.
 Serve it to the AISimulate predictor with the `tune_observations` option (see
 [the ForwardPass guide](../../../../docs/aisimulate_fpm.md)); each TP rank writes
 its own file with duplicated scheduler work, so tune from a single rank

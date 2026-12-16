@@ -60,7 +60,8 @@ def resolve_scheduler_config(
             missing = [k for k in fields if not ais_overrides.get(k)]
             if missing:
                 raise ValueError(
-                    f"Declare the quantized deployment's scheduler fields: {missing}"
+                    f"Declare the quantized deployment's scheduler fields: {missing}. "
+                    "For dense models, use bfloat16 for the unused moe_quant_mode_override."
                 )
         kv_dtype = get_arg("kv_cache_dtype", "auto")
         if kv_dtype not in {"auto", "bf16", "bfloat16", "half", "float16"}:

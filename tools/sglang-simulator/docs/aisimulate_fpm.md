@@ -121,6 +121,11 @@ with the SDK v0.13 dataset CLI; it prints the systems root, but does not collect
 python -m aisimulate_core.sdk.fpm_dataset /path/to/manifest.json PROFILE_KEY --cache-dir /path/to/fpm-cache
 ```
 
+With aisim 0.16, use the same arguments with `python -m aisim_core.sdk.fpm_dataset`.
+If you omit both `systems_paths` and `database_path`, the adapter checks
+`AISIM_SYSTEMS_PATH`, then `AICONFIGURATOR_SYSTEMS_PATH`, then the SDK defaults.
+Separate multiple environment paths with the platform path separator.
+
 The manifest and profile key must match your deployment; see the bundled
 [DeepSeek-V4.1 TP4 example](https://github.com/ai-dynamo/aisimulate/blob/v0.13.0/python/aisimulate/src/aisimulate_core/systems/profiles/dsv41_fpm/four_gpu_hf_dataset.json).
 Use a matching interpolation profile even with SOL. The SGLang observation
@@ -134,19 +139,26 @@ separate profile. Missing data or out-of-domain queries raise errors.
   The SDK estimates it once before pipeline stage weighting. The local
   uneven-prefill correction applies only to single-lane op-level estimates.
 - Observation export currently supports text-only models with PP, attention
-  DP and CP all equal to one and speculative decoding disabled. Use one
+  DP, CP and DCP all equal to one and speculative decoding disabled. Use one
   representative TP file. A whole-forward profile must match its deployment.
 - The SDK does not provide a native FP16 mapping.
 - For quantized checkpoints declare `data_type`, `kv_cache_data_type`,
   `moe_quant_mode_override`, `fmha_quant_mode_override` and
   `comm_quant_mode_override` in `scheduler` to match the deployment.
-  Quantized KV requires the KV and FMHA settings even for unquantized weights.
+  For a dense model, set the unused `moe_quant_mode_override` to `"bfloat16"`
+  to complete the SDK recipe. Quantized KV requires the KV and FMHA settings even for unquantized weights.
 - `prefill_scale_factor` and `decode_scale_factor` (dimensionless) and
   `prefill_min_latency` (milliseconds) are optional post-processing applied to
   the SDK estimate after any learned correction; the defaults `1`/`1`/`0` are
-  neutral.
+  neutral. For uncorrected op-level pipeline estimates with a separate
+  communication breakdown, the floor applies to positive compute time after
+  removing embedded transfers and before splitting compute across stages.
+  `pp_comm_ms` overrides each hop, including when set to zero.
 - `database_path` is an alias for a single-entry `systems_paths`. Setting both
-  fails with an explicit error.
+  fails with an explicit error. Each path in these settings and
+  `tune_observations` must be a nonempty string. The adapter expands `~` and
+  environment variables and resolves relative paths from the configuration
+  file's directory.
 - `enable_oom_check` accepts only `false` (or omitted); `true` is unsupported.
 - `workload_distribution` cannot be passed through this predictor and fails
   with a specific error. Latency estimation uses the SDK's `power_law` default

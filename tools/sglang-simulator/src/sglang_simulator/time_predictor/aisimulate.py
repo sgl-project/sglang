@@ -1,5 +1,6 @@
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
 
 try:
@@ -33,7 +34,12 @@ try:
         from aisimulate.sdk.perf_database import get_systems_paths
         from aisimulate_core.sdk import RustForwardPassPerfModel
 except ModuleNotFoundError as exc:
-    if exc.name not in {"aisimulate_core", "aisim_core", "aisim_core.sdk"}:
+    if exc.name not in {
+        "aisimulate_core",
+        "aisimulate_core.sdk",
+        "aisim_core",
+        "aisim_core.sdk",
+    }:
         raise
     raise ModuleNotFoundError(
         "Install the AISimulate SDK with: "
@@ -191,7 +197,7 @@ def get_perf_model(
         moe_ep_size=sched_config.ep_size,
         attention_dp_size=sched_config.attn_dp_size,
         cp_size=sched_config.cp_size,
-        dcp_size=sched_config.dcp_size,
+        dcp_size=sched_config.dcp_size if sched_config.dcp_size > 1 else None,
         nextn=sched_config.num_proposed_drafts,
         **get_quant_modes(sched_config),
         workload_distribution=workload_distribution,
@@ -211,13 +217,7 @@ _IMBALANCE_MIN_RATIO = 0.4
 
 
 def _prefill_imbalance_ratio(scheduled_requests: dict) -> float:
-    """Actual/mean prefill attention workload ratio of a batch snapshot.
-
-    Takes the metrics dict built by batch_to_fpm_metrics — all aggregates and
-    aligned per-request arrays populated, decode rows ordinary (extend=1) —
-    not arbitrary external calibration records. R uses unrounded means and is
-    applied to the SDK's integer-shaped attention. Decode rows contribute
-    2*p+1 each; remove their aggregate work from the aligned arrays."""
+    """Only the first n rows of batch_to_fpm_metrics are prefill work."""
     n = scheduled_requests["num_prefill_requests"]
     if n <= 1:
         return 1.0
@@ -225,12 +225,9 @@ def _prefill_imbalance_ratio(scheduled_requests: dict) -> float:
     if not total_new:
         return 1.0
     total_past = scheduled_requests["sum_prefill_kv_tokens"]
-    nd = scheduled_requests["num_decode_requests"]
-    total_decode_kv = scheduled_requests["sum_decode_kv_tokens"]
     extends = scheduled_requests["extend_lengths"]
     pasts = scheduled_requests["past_kv_lengths"]
-    num = sum(e * (2 * p + e) for e, p in zip(extends, pasts))
-    num -= 2 * total_decode_kv + nd
+    num = sum(extends[i] * (2 * pasts[i] + extends[i]) for i in range(n))
     return num / (total_new * (2 * total_past + total_new) / n)
 
 
@@ -242,19 +239,19 @@ class AISimulateTimePredictor(InferTimePredictor):
         model: ModelInfo,
         hw: AcceleratorInfo,
         config: SchedulerConfig,
-        *,
+        database_path: str | None = None,
         database_mode: DatabaseMode | str = DatabaseMode.SILICON,
+        prefill_scale_factor: float = 1,
+        decode_scale_factor: float = 1,
+        prefill_min_latency: float = 0,
+        workload_distribution: str | None = None,
+        enable_oom_check: bool = False,
+        *,
         estimation_mode: str = "op_level",
         estimator_config: dict | None = None,
         systems_paths: list[str] | None = None,
         tune_observations: str | None = None,
         worker_type: str = "aggregated",
-        prefill_scale_factor: float = 1,
-        decode_scale_factor: float = 1,
-        prefill_min_latency: float = 0,
-        enable_oom_check: bool = False,
-        database_path: str | None = None,
-        workload_distribution: str | None = None,
         attention_backend: str | None = None,
         **kwargs,
     ):
@@ -339,22 +336,33 @@ class AISimulateTimePredictor(InferTimePredictor):
         if attention_backend:
             fpm_config["attention_backend"] = attention_backend
         self._fpm = RustForwardPassPerfModel.best_available(fpm_config)
-        # The resolved mode (auto picks here) and the validated correction
-        # setting select between the two mutually exclusive calibration
-        # paths in predict_infer_time: SDK correction enabled uses the SDK's
-        # own result as-is, correction disabled keeps the local uneven-prefill
-        # correction on the uncorrected op_level estimate.
-        provenance = self._fpm.diagnostics()["provenance"]
-        self._fpm_mode = provenance["selected_estimation_mode"]
-        correction_config = (provenance["config"].get("estimator_config") or {}).get(
-            "correction", {}
-        )
-        self._correction_enabled = correction_config.get("enabled") is True
-        if tune_observations is not None:
-            # Original observations are passed unchanged; the SDK validates
-            # and trains on them itself.
-            self._fpm.tune_with_fpms(json.loads(Path(tune_observations).read_text()))
-        logger.info("AISimulate: %s", self._fpm.diagnostics())
+        try:
+            if tune_observations is not None:
+                self._fpm.tune_with_fpms(
+                    json.loads(Path(tune_observations).read_text())
+                )
+            diagnostics = self._fpm.diagnostics()
+            provenance = diagnostics["provenance"]
+            self._fpm_mode = provenance["selected_estimation_mode"]
+            estimator = provenance["config"].get("estimator_config") or {}
+            self._correction_enabled = (estimator.get("correction") or {}).get(
+                "enabled"
+            ) is True
+            # A stage and its hop query the same static shape. Only cache the
+            # last shape on this engine, never a mutable batch or fitted latency.
+            self._static_phase = lru_cache(maxsize=1)(
+                self._fpm.static_phase_diagnostics
+            )
+        except Exception:
+            self._fpm.close()
+            raise
+        logger.info("AISimulate: %s", diagnostics)
+
+    def close(self) -> None:
+        if self._fpm is not None:
+            del self._static_phase
+            self._fpm.close()
+            self._fpm = None
 
     def get_metrics(self) -> dict:
         return self._fpm.diagnostics()
@@ -384,7 +392,7 @@ class AISimulateTimePredictor(InferTimePredictor):
             per_req_new = total_new // n
             attention_bs, scale = n, 1
         per_req_past = total_past // n
-        entries = self._fpm.static_phase_diagnostics(
+        entries = self._static_phase(
             batch_size=attention_bs,
             context_length=per_req_new + per_req_past,
             prefix=per_req_past,
@@ -397,15 +405,17 @@ class AISimulateTimePredictor(InferTimePredictor):
         )
         return (ratio - 1.0) * attention_ms / scale if attention_ms else 0.0
 
-    def predict_infer_time(self, batch: ScheduleBatch) -> float:
-        if batch.is_empty():
-            return 0.0
-        metrics = batch_to_fpm_metrics(batch)
+    def _estimate_ms(self, metrics) -> float:
         latency = self._fpm.estimate_forward_pass_time_ms(metrics)
         if latency is None:
             raise RuntimeError(
                 "AISimulate has no ready estimate for this workload; provide matching calibration observations"
             )
+        return latency
+
+    def _forward_ms(self, batch: ScheduleBatch) -> float:
+        metrics = batch_to_fpm_metrics(batch)
+        latency = self._estimate_ms(metrics)
         # SDK correction and local imbalance adjustment are mutually
         # exclusive, even when the SDK is untuned or its factor is 1.
         if self._fpm_mode == "op_level" and not self._correction_enabled:
@@ -413,7 +423,17 @@ class AISimulateTimePredictor(InferTimePredictor):
             ratio = _prefill_imbalance_ratio(scheduled)
             if ratio != 1.0 and ratio >= _IMBALANCE_MIN_RATIO:
                 latency += self._context_attention_delta_ms(scheduled, ratio)
-        return self._scaled_seconds(latency, batch.is_decode())
+        return latency
+
+    def predict_infer_time(self, batch: ScheduleBatch) -> float:
+        if batch.is_empty():
+            return 0.0
+        pp_size = self.config.pp_size
+        if pp_size > 1:
+            compute = self._pp_compute_seconds(batch)
+            hop = self.predict_pp_comm_time(batch, 0, 1, pp_size)
+            return compute + (pp_size - 1) * hop
+        return self._scaled_seconds(self._forward_ms(batch), batch.is_decode())
 
     def predict_infer_latency_dict(self, batch: ScheduleBatch) -> dict:
         """Per-operator op-level debug evidence in milliseconds.
@@ -437,7 +457,7 @@ class AISimulateTimePredictor(InferTimePredictor):
         total_past = sum(r.past_kv_length for r in batch.reqs)
         if batch.is_prefill():
             per_req_past = total_past // size
-            entries = self._fpm.static_phase_diagnostics(
+            entries = self._static_phase(
                 batch_size=size,
                 context_length=total_new // size + per_req_past,
                 prefix=per_req_past,
@@ -446,7 +466,7 @@ class AISimulateTimePredictor(InferTimePredictor):
         else:
             # The SDK evaluates one decode step at context_length + 1; the
             # snapshot's prior KV already excludes the current query token.
-            entries = self._fpm.static_phase_diagnostics(
+            entries = self._static_phase(
                 batch_size=size,
                 context_length=total_past // size,
                 prefill=False,
@@ -465,13 +485,7 @@ class AISimulateTimePredictor(InferTimePredictor):
         if not active:
             return 0.0
         # Preserve empty lanes. The SDK estimates the synchronized step once.
-        latency = self._fpm.estimate_forward_pass_time_ms(
-            [batch_to_fpm_metrics(batch) for batch in batches]
-        )
-        if latency is None:
-            raise ValueError(
-                "AISimulate returned no forward-pass latency for this DP step"
-            )
+        latency = self._estimate_ms([batch_to_fpm_metrics(batch) for batch in batches])
         return self._scaled_seconds(latency, all(batch.is_decode() for batch in active))
 
     def predict_stage_step(self, batches, *, pp_rank=0, pp_size=1):
@@ -485,7 +499,7 @@ class AISimulateTimePredictor(InferTimePredictor):
         )
         return self.predict_step(batches) * weight
 
-    def _embedded_p2p(self, batch):
+    def _embedded_p2p_ms(self, batch):
         # A whole-forward fit or a mixed step has no independent hop breakdown.
         if (
             self._fpm_mode != "op_level"
@@ -495,26 +509,23 @@ class AISimulateTimePredictor(InferTimePredictor):
         ):
             return 0.0
         ops = self.predict_infer_latency_dict(batch)
-        scale = (
-            self.decode_scale_factor if batch.is_decode() else self.prefill_scale_factor
-        )
-        return (
-            scale
-            * sum(value for name, value in ops.items() if "p2p" in name.lower())
-            / 1000
-        )
+        return sum(value for name, value in ops.items() if "p2p" in name.lower())
+
+    def _pp_compute_seconds(self, batch: ScheduleBatch) -> float:
+        # Strip embedded communication before scaling and flooring compute.
+        compute_ms = max(self._forward_ms(batch) - self._embedded_p2p_ms(batch), 0.0)
+        return self._scaled_seconds(compute_ms, batch.is_decode())
 
     def predict_stage_time(self, batch, pp_rank=0, pp_size=1):
         if pp_size <= 1 or batch.is_empty():
             return super().predict_stage_time(batch, pp_rank, pp_size)
-        full = self.predict_infer_time(batch)
         weight = stage_layer_weight(
             getattr(self.model, "num_hidden_layers", None),
             pp_rank,
             pp_size,
             stage_weights=self._stage_weights,
         )
-        return (full - self._embedded_p2p(batch)) * weight
+        return self._pp_compute_seconds(batch) * weight
 
     def predict_pp_comm_time(self, batch, src_stage, dst_stage, pp_size=1):
         if pp_size <= 1 or batch.is_empty():
@@ -523,19 +534,15 @@ class AISimulateTimePredictor(InferTimePredictor):
             batch.is_decode() and self._decode_pp_comm_s is not None
         ):
             return super().predict_pp_comm_time(batch, src_stage, dst_stage, pp_size)
-        return self._embedded_p2p(batch) / (pp_size - 1)
+        scale = (
+            self.decode_scale_factor if batch.is_decode() else self.prefill_scale_factor
+        )
+        return self._embedded_p2p_ms(batch) * scale / (1000 * (pp_size - 1))
 
     def _scaled_seconds(self, infer_time: float, is_decode: bool) -> float:
-        if is_decode:
-            infer_time *= self.decode_scale_factor
-        else:
-            infer_time *= self.prefill_scale_factor
-
-        if not is_decode:
-            infer_time = (
-                max(infer_time, self.prefill_min_latency)
-                if infer_time > 0
-                else infer_time
-            )
-
+        infer_time *= (
+            self.decode_scale_factor if is_decode else self.prefill_scale_factor
+        )
+        if not is_decode and infer_time > 0:
+            infer_time = max(infer_time, self.prefill_min_latency)
         return infer_time / 1e3
