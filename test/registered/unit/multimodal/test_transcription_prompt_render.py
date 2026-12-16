@@ -1,4 +1,4 @@
-"""Unit tests for ``BaseMultimodalProcessor.render_transcription_prompt``.
+"""Unit tests for ``render_transcription_prompt``, through ``BaseMultimodalProcessor``.
 
 The transcription server renders an adapter's ``TranscriptionPrompt`` with the
 model's chat template and sends it as the request text. These tests use a stub
@@ -6,6 +6,7 @@ template to check part order, the inline-string form, the fallback when a
 template drops structured audio, and caching.
 """
 
+import re
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -42,14 +43,16 @@ def _render_text(messages, **_):
     return "".join(f"[{m['role']}]{m['content']}" for m in messages) + "[assistant]"
 
 
-def _make_processor(parts_template=_render_parts, audio_token=AUDIO):
+def _make_processor(parts_template=_render_parts, audio_token=AUDIO, audio_regex=None):
     processor = object.__new__(_Processor)
     hf_processor = MagicMock()
     hf_processor.apply_chat_template.side_effect = parts_template
     hf_processor.tokenizer.apply_chat_template.side_effect = _render_text
     processor._processor = hf_processor
     processor._tokenizer = hf_processor.tokenizer
-    processor.mm_tokens = SimpleNamespace(audio_token=audio_token)
+    processor.mm_tokens = SimpleNamespace(
+        audio_token=audio_token, audio_token_regex=audio_regex
+    )
     return processor
 
 
@@ -84,7 +87,7 @@ class TestRenderTranscriptionPrompt(CustomTestCase):
         drops_audio = lambda messages, **kw: "<user>Transcribe.</user>"  # noqa: E731
         processor = _make_processor(parts_template=drops_audio)
         prompt = TranscriptionPrompt("Transcribe.", content_format="parts")
-        with patch("sglang.srt.multimodal.processors.base_processor.logger") as logger:
+        with patch("sglang.srt.multimodal.transcription_prompt.logger") as logger:
             rendered = processor.render_transcription_prompt(prompt)
         logger.warning.assert_called_once()
         self.assertEqual(rendered, f"[user]{AUDIO}Transcribe.[assistant]")
@@ -98,6 +101,15 @@ class TestRenderTranscriptionPrompt(CustomTestCase):
 
     def test_no_audio_token_is_an_error(self):
         processor = _make_processor(audio_token=None)
+        with self.assertRaises(ValueError):
+            processor.render_transcription_prompt(TranscriptionPrompt("Transcribe."))
+
+    def test_placeholder_the_loader_cannot_match_is_an_error(self):
+        # dots.note.omni names <|audio_comp_pad|> but the loader matches only the
+        # start/pad/end span, so an inlined pad would send the request on without
+        # its audio.
+        span = re.compile(r"<\|start\|><\|pad\|><\|end\|>")
+        processor = _make_processor(audio_token="<|pad|>", audio_regex=span)
         with self.assertRaises(ValueError):
             processor.render_transcription_prompt(TranscriptionPrompt("Transcribe."))
 

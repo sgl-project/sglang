@@ -157,6 +157,15 @@ class TranscriptionAdapter(ABC):
         """
         return text
 
+    def chunk_separator(self, left: str, right: str) -> str:
+        """Text to insert between the transcripts of two adjacent audio chunks.
+
+        The default inserts nothing: Whisper-style decoders emit the boundary
+        whitespace themselves (a leading space for spaced scripts, none for
+        spaceless ones).
+        """
+        return ""
+
     @abstractmethod
     def build_verbose_response(
         self,

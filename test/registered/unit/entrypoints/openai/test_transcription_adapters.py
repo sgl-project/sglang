@@ -216,6 +216,18 @@ class TestTranscriptionPrompt(CustomTestCase):
         )
         self.assertEqual(resp.language, "fr")
 
+    def test_verbose_language_is_the_one_the_prompt_names(self):
+        # "yue" falls back to the language-neutral instruction, so reporting it
+        # would claim a language the model was never told; a Gemma clip over 30 s
+        # goes through the chunked response and must not start echoing the hint.
+        request = self._request(language="yue")
+        resp = Qwen3OmniAdapter().build_verbose_response(request, "x", {}, None, None)
+        self.assertIsNone(resp.language)
+        resp = Gemma4Adapter().build_verbose_response_chunked(
+            self._request(language="fr", duration=65.0), "x", [], [], None, None
+        )
+        self.assertIsNone(resp.language)
+
     def test_gemma4_prompt_and_sampling(self):
         adapter = Gemma4Adapter()
         prompt = adapter.build_prompt(self._request(), tokenizer=None)
@@ -232,6 +244,34 @@ class TestTranscriptionPrompt(CustomTestCase):
         )
         self.assertEqual(adapter.max_audio_clip_s, 30.0)
         self.assertIsNone(SpeechLMAdapter().max_audio_clip_s)
+
+    def test_clip_limited_budget_follows_the_clip(self):
+        # A 5-minute upload is sent as 30 s clips that each reuse these params;
+        # sizing them from the upload asked 4,500 tokens per clip, which a small
+        # context window rejects.
+        params = Gemma4Adapter().build_sampling_params(self._request(duration=300.0))
+        self.assertEqual(params["max_new_tokens"], 30 * _TOKENS_PER_SECOND)
+
+
+class TestChunkSeparator(CustomTestCase):
+    def test_speech_lm_restores_the_space_a_fresh_turn_drops(self):
+        cases = [
+            # Seen on LibriSpeech test-other: chunks glued into "andAfter".
+            (("Good morning", "everyone"), " "),
+            (("and", "After"), " "),
+            (("the end.", "Next"), " "),
+            (("and so", ", then"), ""),
+            (("quoted", "\u201d he said"), ""),
+            (("(", "aside"), ""),
+            (("trailing ", "space"), ""),
+            (("\u4eca\u5929", "\u5929\u6c14"), ""),
+            (("\u0e2a\u0e27\u0e31\u0e2a", "\u0e14\u0e35"), ""),
+            (("", "first"), ""),
+        ]
+        adapter = Gemma4Adapter()
+        for (left, right), separator in cases:
+            with self.subTest(left=left, right=right):
+                self.assertEqual(adapter.chunk_separator(left, right), separator)
 
 
 if __name__ == "__main__":

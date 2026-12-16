@@ -43,6 +43,28 @@ def _language_name(code: Optional[str]) -> str:
     return ISO639_1_SUPPORTED_LANGS.get(code, "") if code else ""
 
 
+# Punctuation that attaches to the word before it, or to the word after it.
+_NO_SPACE_BEFORE = frozenset(".,!?;:)]}%\u2026\u2019\u201d\u00bb")
+_NO_SPACE_AFTER = frozenset("([{\u00bf\u00a1\u2018\u201c\u00ab")
+# Scripts written without spaces between words: Thai, Lao, Myanmar, Khmer, CJK
+# punctuation, kana, CJK ideographs, fullwidth forms.
+_SPACELESS_RANGES = (
+    (0x0E00, 0x0EFF),
+    (0x1000, 0x109F),
+    (0x1780, 0x17FF),
+    (0x3000, 0x30FF),
+    (0x3400, 0x4DBF),
+    (0x4E00, 0x9FFF),
+    (0xF900, 0xFAFF),
+    (0xFF00, 0xFFEF),
+    (0x20000, 0x3FFFF),
+)
+
+
+def _is_spaceless(char: str) -> bool:
+    return any(low <= ord(char) <= high for low, high in _SPACELESS_RANGES)
+
+
 @register_transcription_adapter(_DEFAULT_ADAPTER_KEY)
 class SpeechLMAdapter(TranscriptionAdapter):
     """Transcription for a decoder-only speech LM, configured by class attributes.
@@ -77,6 +99,16 @@ class SpeechLMAdapter(TranscriptionAdapter):
     def build_prompt(
         self, request: TranscriptionRequest, tokenizer
     ) -> TranscriptionPrompt:
+        instruction, _ = self._instruction(request)
+        return TranscriptionPrompt(
+            instruction=instruction,
+            audio_first=self.audio_first,
+            system=self.system_prompt,
+            content_format=self.content_format,
+        )
+
+    def _instruction(self, request: TranscriptionRequest) -> tuple[str, Optional[str]]:
+        """The instruction for ``request``, and the language code it names, if any."""
         code = _language_code(request.language)
         name = _language_name(code)
         if code in self.instruction_by_language:
@@ -88,20 +120,23 @@ class SpeechLMAdapter(TranscriptionAdapter):
             if code is None or ("{language_name}" in instruction and not name):
                 code = None
                 instruction = self.instruction_by_language.get(None, instruction)
-        if code is not None:
-            instruction = instruction.format(language_code=code, language_name=name)
-        return TranscriptionPrompt(
-            instruction=instruction,
-            audio_first=self.audio_first,
-            system=self.system_prompt,
-            content_format=self.content_format,
+        if code is None:
+            return instruction, None
+        formatted = instruction.format(language_code=code, language_name=name)
+        names_language = (
+            code in self.instruction_by_language or formatted != instruction
         )
+        return formatted, code if names_language else None
 
     def build_sampling_params(self, request: TranscriptionRequest) -> dict:
         # ``/v1/audio/transcriptions`` has no request-side length field, so the
         # adapter is the only control. Short clips use the floor; longer clips
         # scale with duration so the transcript is not silently truncated.
         duration_s = request.audio_duration_s or 0.0
+        if self.clip_limit_s is not None:
+            # Longer audio is split into clips of at most this length, and each
+            # clip is its own request with these params.
+            duration_s = min(duration_s, self.clip_limit_s)
         return {
             "temperature": request.temperature,
             "max_new_tokens": max(
@@ -115,6 +150,23 @@ class SpeechLMAdapter(TranscriptionAdapter):
     def max_audio_clip_s(self) -> Optional[float]:
         return self.clip_limit_s
 
+    def chunk_separator(self, left: str, right: str) -> str:
+        # Each chunk is answered in a fresh assistant turn, which starts without
+        # the space a continuation would carry.
+        if not left or not right:
+            return ""
+        last, first = left[-1], right[0]
+        if (
+            last.isspace()
+            or first.isspace()
+            or first in _NO_SPACE_BEFORE
+            or last in _NO_SPACE_AFTER
+            or _is_spaceless(last)
+            or _is_spaceless(first)
+        ):
+            return ""
+        return " "
+
     def build_verbose_response(
         self,
         request: TranscriptionRequest,
@@ -123,8 +175,26 @@ class SpeechLMAdapter(TranscriptionAdapter):
         tokenizer,
         usage: TranscriptionUsage,
     ) -> TranscriptionVerboseResponse:
+        return self._verbose_response(request=request, text=text, usage=usage)
+
+    def build_verbose_response_chunked(
+        self,
+        request: TranscriptionRequest,
+        text: str,
+        rets: list[dict],
+        chunk_offsets_s: list[float],
+        tokenizer,
+        usage: TranscriptionUsage,
+    ) -> TranscriptionVerboseResponse:
+        return self._verbose_response(request=request, text=text, usage=usage)
+
+    def _verbose_response(
+        self, *, request: TranscriptionRequest, text: str, usage: TranscriptionUsage
+    ) -> TranscriptionVerboseResponse:
+        _, prompt_language = self._instruction(request)
+        reported = self.reports_language and prompt_language is not None
         return TranscriptionVerboseResponse(
-            language=request.language if self.reports_language else None,
+            language=request.language if reported else None,
             duration=round(request.audio_duration_s, 2),
             text=text,
             segments=[],

@@ -52,6 +52,7 @@ from sglang.srt.multimodal.serving_preprocessing import (
     resolve_hf_image_token_counts,
     retry_on_cpu_after_gpu_oom,
 )
+from sglang.srt.multimodal.transcription_prompt import render_transcription_prompt
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
     move_feature_to_cpu,
@@ -654,58 +655,13 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         """
         cache = self.__dict__.setdefault("_transcription_prompt_cache", {})
         if prompt not in cache:
-            cache[prompt] = self._render_transcription_prompt(prompt)
+            cache[prompt] = render_transcription_prompt(
+                prompt,
+                processor=self._processor,
+                tokenizer=self._tokenizer,
+                mm_tokens=self.mm_tokens,
+            )
         return cache[prompt]
-
-    def _render_transcription_prompt(self, prompt) -> str:
-        mm_tokens = getattr(self, "mm_tokens", None)
-        audio_token = getattr(mm_tokens, "audio_token", None)
-        system = [{"role": "system", "content": prompt.system}] if prompt.system else []
-
-        if prompt.content_format == "parts":
-            audio_part = {"type": "audio", "audio": ""}
-            text_part = {"type": "text", "text": prompt.instruction}
-            parts = (
-                [audio_part, text_part]
-                if prompt.audio_first
-                else [text_part, audio_part]
-            )
-            rendered = self._processor.apply_chat_template(
-                system + [{"role": "user", "content": parts}],
-                add_generation_prompt=True,
-                tokenize=False,
-            )
-            # A template that drops structured audio leaves no slot for the
-            # encoder features; fall back to the inline form below.
-            if not audio_token or rendered.count(audio_token) == 1:
-                return rendered
-            logger.warning(
-                "Chat template rendered %d audio placeholder(s) for the "
-                "transcription prompt; inlining %r instead.",
-                rendered.count(audio_token),
-                audio_token,
-            )
-
-        if not audio_token:
-            raise ValueError(
-                f"{type(self).__name__} defines no audio token, so it cannot "
-                "build a transcription prompt."
-            )
-        content = (
-            f"{audio_token}{prompt.instruction}"
-            if prompt.audio_first
-            else f"{prompt.instruction}{audio_token}"
-        )
-        tokenizer = getattr(self._processor, "tokenizer", self._tokenizer)
-        try:
-            return tokenizer.apply_chat_template(
-                system + [{"role": "user", "content": content}],
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-        except (AttributeError, ValueError):
-            # No chat template: the bare turn is the prompt.
-            return content
 
     def _preprocessing_competes_with_the_scheduler(self) -> bool:
         return preprocessing_competes_with_the_scheduler(
