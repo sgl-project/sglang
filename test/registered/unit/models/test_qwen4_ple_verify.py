@@ -273,16 +273,9 @@ class TestQwen4OnePassVerifyConvGate(CustomTestCase):
 
     def test_verify_conv_tracks_adaptive_width(self):
         """A layer initialized for one-pass conv must fall back on wider verify batches."""
-        for layer_one_pass, width, expected in (
-            (True, 4, True),
-            (True, 8, False),
-            (False, 4, False),
-        ):
-            with self.subTest(layer_one_pass=layer_one_pass, width=width):
-                self.assertEqual(
-                    qwen4_exp._one_pass_verify_conv_for_batch(layer_one_pass, width),
-                    expected,
-                )
+        for width, expected in ((4, True), (8, False)):
+            with self.subTest(width=width):
+                self.assertEqual(qwen4_exp._one_pass_verify_conv_width(width), expected)
 
 
 if __name__ == "__main__":

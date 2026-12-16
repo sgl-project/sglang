@@ -1043,14 +1043,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
             dst=forward_batch.mamba_track_indices,
         )
 
-    def _maybe_populate_query_start_loc_i64(self, forward_batch: ForwardBatch) -> None:
-        if _needs_query_start_loc_i64(
-            forward_batch, self._extend_wants_int64_query_start_loc
-        ):
-            self.forward_metadata.query_start_loc_i64 = (
-                self.forward_metadata.query_start_loc.to(torch.int64)
-            )
-
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -1065,7 +1057,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
-        self._maybe_populate_query_start_loc_i64(forward_batch)
+        if _needs_query_start_loc_i64(
+            forward_batch, self._extend_wants_int64_query_start_loc
+        ):
+            self.forward_metadata.query_start_loc_i64 = (
+                self.forward_metadata.query_start_loc.to(torch.int64)
+            )
         self._init_target_verify_qkv_routing(forward_batch)
         self.mis_metadata = None
         self.kernel_prefill_metadata = None

@@ -211,6 +211,9 @@ def resolve_bf16_draft_logits_processor(
     return processor if isinstance(processor, LogitsProcessor) else None
 
 
+_NO_BF16_LOGITS = contextlib.nullcontext()
+
+
 @contextlib.contextmanager
 def _keep_decode_logits_dtype(processor: LogitsProcessor):
     processor.keep_decode_logits_dtype = True
@@ -990,7 +993,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         bf16_logits_ctx = (
             _keep_decode_logits_dtype(draft_logits_processor)
             if use_bf16_logits
-            else contextlib.nullcontext()
+            else _NO_BF16_LOGITS
         )
         with (
             bf16_logits_ctx,
