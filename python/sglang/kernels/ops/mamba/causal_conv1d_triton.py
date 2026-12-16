@@ -28,7 +28,7 @@ PAD_SLOT_ID = -1
 CAUSAL_CONV1D_FWD_BLOCK_M = 16
 
 
-@triton.jit(do_not_specialize=["num_cache_lines"])
+@triton.jit(do_not_specialize=["total_tokens", "num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
     # Pointers to matrices
     x_ptr,  # (dim, cu_seqlen) holding `batch` of actual sequences + padded sequences
@@ -625,6 +625,10 @@ def _causal_conv1d_fn_triton(
         stride_o_seq = 0
         stride_o_dim = out.stride(0)
         stride_o_token = out.stride(1)
+        # For one token, empty_like can preserve a sliced projection's row
+        # stride. Only row 0 is written, so reuse the packed multi-token pitch.
+        if not compiling and cu_seqlen == 1 and is_channel_last:
+            stride_o_token = dim
     else:
         stride_o_seq = out.stride(0)
         stride_o_dim = out.stride(1)
