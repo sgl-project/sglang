@@ -1539,6 +1539,9 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../proto/sglang/api/v1/service.proto"
         ));
+        // The file declares other services too; this router serves only this one.
+        let (_, rest) = proto.split_once("service SglangService {").unwrap();
+        let (proto, _) = rest.split_once("\n}").unwrap();
         let mut inspected = 0;
         for line in proto.lines() {
             let Some((method, _)) = line
