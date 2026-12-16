@@ -600,6 +600,10 @@ class TestAutoResidencyLayerwiseHooks:
         monkeypatch.setattr(
             layerwise_offload_mod.current_platform, "device_type", "cpu"
         )
+        # allocate on the CPU, but resolve placement as on an accelerator host
+        monkeypatch.setattr(
+            layerwise_offload_mod.current_platform, "is_cpu", lambda: False
+        )
 
     def test_lazy_layerwise_setup_spends_from_the_managers_ledger(self, monkeypatch):
         monkeypatch.setattr(
