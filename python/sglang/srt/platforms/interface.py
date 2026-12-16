@@ -71,6 +71,10 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     devices decide in ``parallel_state``.
     ``supports_flashinfer``: FlashInfer can run on this platform when the
     package is installed and enabled.
+    ``prefill_only_noop_kv_pool``: the platform builds its plain MHA KV pool
+    through core's ``_build_mha_kv_pool``, so ``--prefill-only-disable-kv-cache``
+    can swap in ``NoOpMHATokenToKVPool``. Read for out-of-tree platforms;
+    in-tree devices qualify by construction.
     """
 
     supports_triton: bool = False
@@ -79,6 +83,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
     supports_flashinfer: bool = False
+    prefill_only_noop_kv_pool: bool = False
 
 
 class SRTPlatform(DeviceMixin):
@@ -129,6 +134,10 @@ class SRTPlatform(DeviceMixin):
     def get_default_speculative_draft_attention_backend(self, algorithm: str) -> str:
         """Return the default draft attention backend for an algorithm."""
         raise NotImplementedError
+
+    def get_dsv4_model_ops(self):
+        """Optional DeepSeek V4 model operations; None keeps the native model path."""
+        return None
 
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.

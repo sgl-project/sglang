@@ -1,6 +1,7 @@
 """M3.1 config resolution, DSpark draft wiring, the deferred MoE handoff and the DP vision encoder."""
 
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -12,8 +13,10 @@ from sglang.srt.configs.minimax_vl import (
     MiniMaxM3VLConfig,
 )
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.models import minimax_m3
 from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 from sglang.srt.models.minimax_m3 import (
+    MiniMaxM3DecoderLayer,
     MiniMaxM3Model,
 )
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
@@ -23,7 +26,7 @@ from sglang.srt.runtime_context import get_parallel, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 ARCH = ["MiniMaxM3SparseForConditionalGeneration"]
 NVFP4 = SimpleNamespace(
@@ -217,6 +220,102 @@ class TestMiniMaxM31Forward(CustomTestCase):
         torch.testing.assert_close(output, torch.full((1, 2), 113.0))
         self.assertEqual(len(captured), 2)
 
+    def test_binding_next_layer_keeps_parameter_names(self):
+        """Binding a layer to the next layer's norm and attention must not register
+        them as its submodules; that renames their parameters and the loader skips them."""
+        layer = object.__new__(MiniMaxM3DecoderLayer)
+        nn.Module.__init__(layer)
+        layer.bind_next_for_mega_moe(nn.LayerNorm(2), nn.Linear(2, 2))
+        self.assertEqual(list(layer.named_parameters()), [])
+
+    def test_router_quant_overlap_passes_pre_quant_with_ready_event(self):
+        from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
+
+        x = torch.ones(2, 16, dtype=torch.bfloat16)
+        fake_event = object()
+        fake_stream = SimpleNamespace(
+            wait_stream=lambda s: None,
+            record_event=lambda: fake_event,
+        )
+        fake_pre_quant = flashinfer_trtllm.Nvfp4PerTokenInputPreQuant(
+            torch.zeros(2, 8, dtype=torch.uint8),
+            torch.zeros(2, 1, dtype=torch.uint8),
+            torch.ones(2, dtype=torch.float32),
+        )
+        seen_pre_quant = []
+
+        class _FakeStreamCtx:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *args):
+                return False
+
+        moe = SimpleNamespace(
+            alt_stream=fake_stream,
+            shared_experts=object(),
+            router_quant_overlap=True,
+            _forward_shared_experts=lambda h: torch.zeros_like(h),
+            _compute_router_logits=lambda h: None,
+            topk=lambda h, logits: None,
+            experts=lambda h, topk, pre_quant_input=None: (
+                seen_pre_quant.append(pre_quant_input) or torch.zeros_like(h)
+            ),
+        )
+        moe._forward_router_experts = partial(
+            minimax_m3.MiniMaxM3MoE._forward_router_experts, moe
+        )
+
+        with (
+            patch.object(
+                minimax_m3,
+                "get_forward",
+                return_value=SimpleNamespace(defer_moe_finalize=False),
+            ),
+            patch.object(minimax_m3, "get_is_capture_mode", return_value=True),
+            patch.object(minimax_m3, "is_in_breakable_cuda_graph", return_value=False),
+            patch.object(
+                minimax_m3, "is_in_tc_piecewise_cuda_graph", return_value=False
+            ),
+            patch.object(torch.cuda, "current_stream", return_value=fake_stream),
+            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(
+                flashinfer_trtllm,
+                "quantize_nvfp4_per_token_input",
+                return_value=fake_pre_quant,
+            ),
+        ):
+            minimax_m3.MiniMaxM3MoE.forward_normal(moe, x)
+        self.assertEqual(len(seen_pre_quant), 1)
+        self.assertIsInstance(
+            seen_pre_quant[0], flashinfer_trtllm.Nvfp4PerTokenInputPreQuant
+        )
+        self.assertIs(seen_pre_quant[0].ready, fake_event)
+
+        # Under TC piecewise CUDA graph, pre_quant must be skipped (not duplicated).
+        seen_pre_quant.clear()
+        with (
+            patch.object(
+                minimax_m3,
+                "get_forward",
+                return_value=SimpleNamespace(defer_moe_finalize=False),
+            ),
+            patch.object(minimax_m3, "get_is_capture_mode", return_value=True),
+            patch.object(minimax_m3, "is_in_breakable_cuda_graph", return_value=False),
+            patch.object(
+                minimax_m3, "is_in_tc_piecewise_cuda_graph", return_value=True
+            ),
+            patch.object(torch.cuda, "current_stream", return_value=fake_stream),
+            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(
+                flashinfer_trtllm,
+                "quantize_nvfp4_per_token_input",
+                side_effect=AssertionError("should not pre-quant under TC piecewise"),
+            ),
+        ):
+            minimax_m3.MiniMaxM3MoE.forward_normal(moe, x)
+        self.assertEqual(seen_pre_quant, [None])
+
     def test_fused_cache_store_leaves_a_scaled_index_k_to_the_pool(self):
         """The fused qk-norm/rope store writes index K unscaled; a non-unit idx_k scale
         must reach the pool's store, which divides by it before the fp8 cast."""
@@ -301,7 +400,7 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
         obj.page_size = obj.idx_head_dim = 128
         obj.req_to_token = torch.arange(1024).reshape(2, 512)
         obj._msa_v1_attention_workspace = None
-        obj._msa_v1_qmul4_available = True
+        obj._msa_v1_q8kv4_decode_available = True
         obj._msa_v1_num_q_heads, obj._msa_v1_num_kv_heads = 32, 2
         obj._msa_v1_num_index_heads = 2
         obj._msa_v1_index_fp8_scratch = None
@@ -364,7 +463,7 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
         obj.page_size = obj.idx_head_dim = 128
         obj.req_to_token = None
         obj._msa_v1_attention_workspace = None
-        obj._msa_v1_qmul4_available = True
+        obj._msa_v1_q8kv4_decode_available = True
         obj._msa_v1_num_q_heads, obj._msa_v1_num_kv_heads = 32, 2
         obj._msa_v1_num_index_heads = 2
         obj._msa_v1_index_fp8_scratch = None

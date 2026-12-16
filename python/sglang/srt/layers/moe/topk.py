@@ -60,7 +60,9 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackendLike,
     RoutingMethodType,
+    current_shared_experts,
     has_per_rank_fused_shared_slots,
+    is_draft_moe_model,
 )
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -68,10 +70,8 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_forward,
     get_lora,
-    get_model,
     get_parallel,
     get_server_args,
 )
@@ -90,6 +90,7 @@ from sglang.srt.utils import (
     is_sail,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -106,7 +107,7 @@ _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 _is_npu = is_npu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_musa = is_musa()
 _is_sail = is_sail()
 
@@ -712,6 +713,9 @@ class TopK(BaseFusedOp):
       by the router (``TopKConfig.num_shared_topk_slots``), or appended by Waterfill.
     --layer_id: global index of the owning layer. Required: routed-experts capture and
       per-layer EPLB state are keyed by it.
+    --shared_experts: the layout of the layer that owns this router; defaults to the
+      model's (``current_shared_experts``). A layer passes the view it read
+      (``SharedExpertsConfig.for_layer``).
     --routed_scaling_factor: the scaling factor for routed experts in topk_weights.
     --fused_shared_experts_scaling_factor: absolute appended weight on the global AITER
       path; otherwise multiplies the router's existing shared weight under standard EP.
@@ -740,6 +744,7 @@ class TopK(BaseFusedOp):
         allow_routed_experts_capture: bool = True,
         sqrtsoftplus_log1p: bool = False,
         fused_gate_packed_ids: bool = False,
+        shared_experts: Optional[SharedExpertsConfig] = None,
     ):
         # NOTE: scoring_func is not used for now, but we keep it for future use
         # see https://github.com/sgl-project/sglang/pull/4505 for more details
@@ -749,12 +754,11 @@ class TopK(BaseFusedOp):
             assert num_expert_group is not None and topk_group is not None
 
         self.layer_id = layer_id
-        self.is_draft = (
-            get_flags().moe.in_speculative_scope if is_draft is None else is_draft
-        )
+        self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
         self._runner_backend_bound = False
 
-        shared_experts = get_model().shared_experts
+        if shared_experts is None:
+            shared_experts = current_shared_experts()
         self.enable_waterfill = shared_experts.use_waterfill
         self.waterfill_balancer = None
         num_shared_slots = shared_experts.num_shared_topk_slots
@@ -1566,6 +1570,16 @@ def grouped_topk_xpu(
     )
 
 
+def _add_correction_bias(
+    scores: torch.Tensor, correction_bias: torch.Tensor
+) -> torch.Tensor:
+    """Add a shared [E] or per-token [T, E] bias to routing scores."""
+    bias = (
+        correction_bias.unsqueeze(0) if correction_bias.ndim == 1 else correction_bias
+    )
+    return scores + bias
+
+
 @_compile_unless_batch_invariant(
     dynamic=True, backend=get_compiler_backend(), disable=_is_npu
 )
@@ -1589,12 +1603,9 @@ def biased_topk_impl(
     elif scoring_func == "sqrtsoftplus":
         scores = torch.nn.functional.softplus(gating_output).sqrt()
 
-    num_token = scores.shape[0]
     num_experts = scores.shape[1]
 
-    scores_for_choice = scores.view(num_token, -1) + correction_bias.view(
-        -1, num_experts
-    )
+    scores_for_choice = _add_correction_bias(scores, correction_bias)
     _, topk_ids = torch.topk(
         scores_for_choice,
         k=topk,
@@ -1787,9 +1798,7 @@ def biased_grouped_topk_impl(
     scores = gating_output.sigmoid()
     num_token = scores.shape[0]
     num_experts = scores.shape[1]
-    scores_for_choice = scores.view(num_token, -1) + correction_bias.view(
-        -1, num_experts
-    )
+    scores_for_choice = _add_correction_bias(scores, correction_bias)
     group_scores = (
         scores_for_choice.view(num_token, num_expert_group, -1)
         .topk(2, dim=-1)[0]
@@ -2012,11 +2021,41 @@ def _zero_topk_weights_padded_region(
     topk_weights[_padded_row_mask(topk_weights, num_token_non_padded), :] = 0.0
 
 
+def _sail_topk_ids_need_int64_masking(topk_ids: torch.Tensor) -> bool:
+    """Whether SAIL's DeepEP-family dispatch left int32 ids to widen and mask.
+
+    Only call this on SAIL: it imports the platform package.
+    """
+    from sglang.srt.hardware_backend.sail.moe.topk_ids import need_int64_masking
+
+    return need_int64_masking(topk_ids)
+
+
+def _mask_topk_ids_padded_region_to_int64(
+    topk_ids: torch.Tensor,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Return masked int64 IDs; int32 inputs on SAIL use the fused kernel."""
+    if num_token_non_padded is not None and _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.topk_ids import (
+            mask_padded_region_to_int64,
+        )
+
+        masked = mask_padded_region_to_int64(topk_ids, num_token_non_padded)
+        if masked is not None:
+            return masked
+    topk_ids = topk_ids.to(torch.int64)
+    _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+    return topk_ids
+
+
 @_compile_unless_batch_invariant(dynamic=True, backend=get_compiler_backend())
 def _biased_grouped_topk_postprocess(
-    topk_ids, expert_location_dispatch_info, num_token_non_padded
+    topk_ids, expert_location_dispatch_info, num_token_non_padded, cast_to_int64=False
 ):
     topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info)
+    if cast_to_int64:
+        return _mask_topk_ids_padded_region_to_int64(topk_ids, num_token_non_padded)
     _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
     return topk_ids
 
@@ -2700,6 +2739,7 @@ def _post_process_topk_ids(
             # ExpertDistributionRecorder tracks only EPLB physical routed experts.
             recorder_topk_ids = routed_cols
         else:
+            cast_to_int64 = _is_sail and _sail_topk_ids_need_int64_masking(topk_ids)
             fused_topk_ids = None
             recorder = get_global_expert_distribution_recorder()
             load_buffer = recorder.get_current_pass_count_buffer()
@@ -2712,8 +2752,26 @@ def _post_process_topk_ids(
                 )
             if fused_topk_ids is not None:
                 topk_ids = fused_topk_ids
-                _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+                if cast_to_int64:
+                    topk_ids = _mask_topk_ids_padded_region_to_int64(
+                        topk_ids, num_token_non_padded
+                    )
+                else:
+                    _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
                 recorder_was_fused = True
+            elif cast_to_int64:
+                # Same padded-row rule as the shared branch below; SAIL also
+                # widens the ids to int64.
+                topk_ids = _biased_grouped_topk_postprocess(
+                    topk_ids,
+                    expert_location_dispatch_info,
+                    (
+                        None
+                        if padded_rows_masked and expert_location_dispatch_info is None
+                        else num_token_non_padded
+                    ),
+                    cast_to_int64=True,
+                )
             else:
                 # A remap table indexed by -1 aliases its last entry, so only the
                 # identity-remap branch may drop the padded-row mask.
