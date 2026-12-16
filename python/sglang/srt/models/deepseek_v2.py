@@ -2474,20 +2474,6 @@ class DeepseekV2AttentionMLA(
         self.is_nextn = is_nextn
         attn_tp_size = get_parallel().attn_tp_size
         self.use_dsa = is_deepseek_dsa(config)
-        if (
-            self.use_dsa
-            and is_mistral_large_4(config)
-            and get_parallel().attn_dcp_size > 1
-            and envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.get()
-            and envs.SGLANG_DSA_FUSE_TOPK.get()
-            and envs.SGLANG_OPT_USE_TOPK_V2.get()
-            and get_exec().kernel.dsa_topk_backend == "sgl-kernel"
-            and not envs.SGLANG_DSA_TOPK_BROADCAST.get()
-            and not get_exec().features.enable_return_indexer_topk
-        ):
-            from sglang.srt.layers.dcp.layout import set_dsa_shards_index_k
-
-            set_dsa_shards_index_k()
         self.defer_cp_decode_attn_tp = (
             self.use_dsa
             and q_lora_rank is not None
