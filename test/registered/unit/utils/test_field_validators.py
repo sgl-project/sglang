@@ -51,6 +51,12 @@ class TestValidateListI64_1d(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "non-int64 element"):
             validate_list_i64_1d([1, 2, 3.5])
 
+    def test_reject_bool_elements(self):
+        for v in ([True], [1, False]):
+            with self.subTest(v=v):
+                with self.assertRaisesRegex(ValueError, "elements must be int"):
+                    validate_list_i64_1d(v)
+
 
 class TestValidateOptionalListI64_1d_2d(CustomTestCase):
     """`validate_optional_list_i64_1d_2d` accepts None | [] | list[int] | list[list[int]]."""
@@ -95,6 +101,10 @@ class TestValidateOptionalListI64_1d_2d(CustomTestCase):
     def test_reject_overflow_in_2d_reports_index(self):
         with self.assertRaisesRegex(ValueError, "row 0:.*non-int64"):
             validate_optional_list_i64_1d_2d([[2**63], [1, 2]])
+
+    def test_reject_bool_in_2d_reports_index(self):
+        with self.assertRaisesRegex(ValueError, "row 1:.*elements must be int"):
+            validate_optional_list_i64_1d_2d([[1, 2], [True]])
 
 
 if __name__ == "__main__":

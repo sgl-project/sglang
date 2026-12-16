@@ -46,8 +46,10 @@ def validate_list_i64_1d(v: Any) -> list[int]:
         raise ValueError(f"must be list; got {type(v).__name__}")
     if not v:
         return v
-    if not isinstance(v[0], int):
+    if type(v[0]) is not int:
         raise ValueError(f"elements must be int; got {type(v[0]).__name__}")
+    if any(type(element) is bool for element in v):
+        raise ValueError("elements must be int; got bool")
     try:
         array("q", v)
     except (TypeError, OverflowError) as e:
