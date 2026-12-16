@@ -81,12 +81,12 @@ class MultiprocessingSerializer:
         return SafeUnpickler(io.BytesIO(data)).load()
 
     @staticmethod
-    def release(data) -> None:
-        """Discard serialized data without opening its CUDA tensors,
-        releasing the sender's reference to each as freeing an opened tensor would."""
+    def release(data):
+        """Load serialized data without opening its CUDA tensors: each loads as None,
+        and its sender's reference is released as freeing an opened tensor would."""
         if isinstance(data, str):
             data = pybase64.b64decode(data, validate=True)
-        _CudaReleasingUnpickler(io.BytesIO(data)).load()
+        return _CudaReleasingUnpickler(io.BytesIO(data)).load()
 
 
 SerializedTensorPayload = Union[str, bytes, bytearray, memoryview]

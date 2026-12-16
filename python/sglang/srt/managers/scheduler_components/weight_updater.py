@@ -360,19 +360,23 @@ class SchedulerWeightUpdaterManager:
     def _refuse_tensor_update(
         self, recv_req: UpdateWeightsFromTensorReqInput, *, message: str
     ) -> UpdateWeightsFromTensorReqOutput:
-        # the sender keeps each tensor until the copy sent to this rank is released
-        self._release_unloaded_copies(
-            named_tensors=self.tp_worker.deserialize_own_rank(
-                recv_req.serialized_named_tensors
-            ),
-            load_format=recv_req.load_format,
-        )
+        # the sender keeps each tensor until the copy sent to this rank is released;
+        # best effort, so a payload this rank cannot read still gets the refusal
+        try:
+            self._release_unloaded_copies(
+                named_tensors=self.tp_worker.release_own_rank(
+                    recv_req.serialized_named_tensors
+                ),
+                load_format=recv_req.load_format,
+            )
+        except Exception as e:
+            logger.warning(f"Could not release a refused tensor update: {e}")
         return UpdateWeightsFromTensorReqOutput(success=False, message=message)
 
     def _release_unloaded_copies(
         self, *, named_tensors, load_format: Optional[str]
     ) -> None:
-        # a flattened bucket's tensor was already opened by deserialize_own_rank
+        # a flattened bucket's tensor is in the payload, which the caller already read
         if load_format != "flattened_bucket":
             release_local_serialized_tensors(
                 named_tensors, device=self.tp_worker.model_runner.device
