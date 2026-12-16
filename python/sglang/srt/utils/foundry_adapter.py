@@ -48,7 +48,7 @@ _GRAPH_PIN_FIELDS = (
 # Version of foundry.integration.sglang.api this adapter calls: same major,
 # at least this minor.
 FOUNDRY_INTEGRATION_API_MAJOR = 2
-FOUNDRY_INTEGRATION_API_MIN_MINOR = 4
+FOUNDRY_INTEGRATION_API_MIN_MINOR = 5
 FOUNDRY_INSTALL_HINT = (
     'Install it with `pip install "sglang[foundry]"` (package foundry-core; see '
     "docs/advanced_features/cuda_graph_persistence)."
