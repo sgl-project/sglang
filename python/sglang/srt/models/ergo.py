@@ -14,7 +14,7 @@ from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
-from sglang.kernels.ops.moe.ergo import pack_shared_routed
+from sglang.kernels.ops.moe.ergo import finalize_local_routes, pack_shared_routed
 from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -55,6 +55,9 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.utils import is_gfx95_supported
+
+_is_gfx95 = is_gfx95_supported()
 
 
 class ErgoModel(nn.Module):
@@ -268,6 +271,9 @@ class ErgoMoEFeedForward(nn.Module):
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
+        # The AITER runner keeps global expert ids and masks the experts of other
+        # ranks, while the per-expert norm indexes this rank's scale table.
+        self.keeps_global_expert_ids = get_moe_runner_backend().is_aiter()
         if get_moe_runner_backend().is_flashinfer_mxfp4():
             raise ValueError(
                 "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
@@ -352,6 +358,20 @@ class ErgoMoEFeedForward(nn.Module):
                 routed_slice,
                 num_tokens=hidden_states.shape[0],
                 combine_shared=combine_shared,
+            )
+        if (
+            _is_gfx95
+            and shared.shape[0] > 0
+            and shared.dtype == routed.dtype == hidden_states.dtype == torch.bfloat16
+            and shared.is_contiguous()
+            and routed.is_contiguous()
+        ):
+            return fused_rmsnorm(
+                shared,
+                self.shared_expert_output_norm.scale,
+                self.rms_norm_eps,
+                inplace=True,
+                post_add=routed,
             )
         shared_normed = _rms_norm_rows_(
             shared, self.shared_expert_output_norm.scale, self.rms_norm_eps
@@ -460,6 +480,15 @@ class ErgoMoEFeedForward(nn.Module):
             combine_input=self._finalize_routes(dispatch_output, routes)
         )
 
+    def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Expert ids as slots of this rank's experts.
+
+        Ids of other ranks' experts fall outside [0, n_local), which the finalize kernels
+        already treat as "not on this rank".
+        """
+        ids = topk_ids.to(torch.int32)
+        return ids - self.first_local_expert_id if self.keeps_global_expert_ids else ids
+
     def _finalize_routes(
         self, d_out: DispatchOutput, routes: CombineInput
     ) -> CombineInput:
@@ -468,7 +497,32 @@ class ErgoMoEFeedForward(nn.Module):
         ]
         if isinstance(routes, StandardCombineInput):
             local_topk = d_out.topk_output
-            local_ids = local_topk.topk_ids.to(torch.int32)
+            rows = routes.hidden_states
+            if (
+                _is_gfx95
+                and self.allreduce_ep
+                and routes.route_index is None
+                and rows.shape[1:] == (8, 8192)
+                and rows.dtype == torch.bfloat16
+                and rows.is_contiguous()
+                and scales.is_contiguous()
+            ):
+                # AITER retains global IDs. Already-local IDs (remote = -1)
+                # must index this rank's scale slice without another offset.
+                first_expert = (
+                    self.first_local_expert_id if self.keeps_global_expert_ids else 0
+                )
+                return StandardCombineInput(
+                    hidden_states=finalize_local_routes(
+                        rows,
+                        local_topk.topk_ids,
+                        local_topk.topk_weights,
+                        scales,
+                        first_expert,
+                        self.rms_norm_eps,
+                    )
+                )
+            local_ids = self._local_expert_ids(local_topk.topk_ids)
             if routes.route_index is not None:
                 return StandardCombineInput(
                     hidden_states=_ep.expert_rmsnorm_weighted_sum_indexed(

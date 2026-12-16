@@ -1422,7 +1422,7 @@ class TestKimiK2Detector(unittest.TestCase):
         ]
 
         for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
+            self.detector.parse_streaming_increment(chunk, self.tools)
 
         # After processing all chunks, the buffer should be empty and current_tool_id should be reset
         self.assertEqual(self.detector._buffer, "")
@@ -3011,6 +3011,52 @@ class TestGptOssDetector(unittest.TestCase):
         self.assertIsInstance(grammar, xgr.Grammar)
 
 
+def _check_glm_todo_arguments(case, separator):
+    """Exercise plain and escaped JSON, including literal backslashes."""
+    tools_with_array = [
+        Tool(
+            type="function",
+            function=Function(
+                name="todo_write",
+                description="Write todos",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "todos": {
+                            "type": "array",
+                            "description": "The updated todo list",
+                        }
+                    },
+                    "required": ["todos"],
+                },
+            ),
+        ),
+    ]
+
+    def check(payload, trailing=""):
+        expected = json.loads(payload)
+        prefix = f"<tool_call>todo_write{separator}<arg_key>todos</arg_key>{separator}<arg_value>"
+        for value in (prefix + payload, json.dumps(prefix + payload)[1:-1]):
+            text = f"{value}</arg_value>{trailing}</tool_call>"
+            result = case.detector.detect_and_parse(text, tools_with_array)
+            case.assertEqual(1, len(result.calls))
+            case.assertEqual("todo_write", result.calls[0].name)
+            params = json.loads(result.calls[0].parameters)
+            case.assertEqual(expected, params["todos"])
+
+    check(
+        '[{"id": "1", "task": "Check for hard-coded issues in the backend code", "status": "in_progress"}, '
+        '{"id": "2", "task": "Check for hard-coded issues in the frontend code", "status": "pending"}, '
+        '{"id": "3", "task": "Check for code violating the Single Responsibility Principle", "status": "pending"}, '
+        '{"id": "4", "task": "Generate a rectification proposal report", "status": "pending"}]',
+        trailing="\n",
+    )
+    check(
+        r'[{"id": "1", "task": "Check file at C:\\Users\\test.txt", "status": "pending"}]'
+    )
+    check(r'[{"id": "1", "task": "Print \\n to see newline","status": "pending"}]')
+
+
 class TestGlm4MoeDetector(CustomTestCase):
     def setUp(self):
         self.tools = [
@@ -3252,7 +3298,7 @@ class TestGlm4MoeDetector(CustomTestCase):
             "</tool_call>",
         ]
         for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
+            self.detector.parse_streaming_increment(chunk, self.tools)
         self.assertEqual(self.detector.current_tool_id, 1)
 
     def test_invalid_tool_call(self):
@@ -3292,107 +3338,7 @@ class TestGlm4MoeDetector(CustomTestCase):
         )
 
     def test_array_argument_with_escaped_json(self):
-        """Test that array arguments with escaped JSON are properly handled without double-escaping."""
-        # Add a tool with array parameter
-        tools_with_array = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="todo_write",
-                    description="Write todos",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "todos": {
-                                "type": "array",
-                                "description": "The updated todo list",
-                            }
-                        },
-                        "required": ["todos"],
-                    },
-                ),
-            ),
-        ]
-
-        def check_params(result):
-            self.assertEqual(1, len(result.calls))
-            self.assertEqual("todo_write", result.calls[0].name)
-            params = json.loads(result.calls[0].parameters)
-            self.assertIsInstance(params["todos"], list)
-            self.assertEqual(4, len(params["todos"]))
-            self.assertEqual("1", params["todos"][0]["id"])
-            self.assertEqual(
-                "Check for hard-coded issues in the backend code",
-                params["todos"][0]["task"],
-            )
-            self.assertEqual("in_progress", params["todos"][0]["status"])
-            self.assertEqual("2", params["todos"][1]["id"])
-            self.assertEqual(
-                "Check for hard-coded issues in the frontend code",
-                params["todos"][1]["task"],
-            )
-            self.assertEqual("pending", params["todos"][1]["status"])
-            self.assertEqual("3", params["todos"][2]["id"])
-            self.assertEqual(
-                "Check for code violating the Single Responsibility Principle",
-                params["todos"][2]["task"],
-            )
-            self.assertEqual("pending", params["todos"][2]["status"])
-            self.assertEqual("4", params["todos"][3]["id"])
-            self.assertEqual(
-                "Generate a rectification proposal report", params["todos"][3]["task"]
-            )
-            self.assertEqual("pending", params["todos"][3]["status"])
-
-        # Simulate the raw response from GLM-4.6 model with normal and escaped JSON in XML
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Check for hard-coded issues in the backend code\", \"status\": \"in_progress\"}, {\"id\": \"2\", \"task\": \"Check for hard-coded issues in the frontend code\", \"status\": \"pending\"}, {\"id\": \"3\", \"task\": \"Check for code violating the Single Responsibility Principle\", \"status\": \"pending\"}, {\"id\": \"4\", \"task\": \"Generate a rectification proposal report\", \"status\": \"pending\"}]</arg_value>
-</tool_call>""",
-            tools_with_array,
-        )
-        check_params(result)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Check for hard-coded issues in the backend code\", \"status\": \"in_progress\"}, {\"id\": \"2\", \"task\": \"Check for hard-coded issues in the frontend code\", \"status\": \"pending\"}, {\"id\": \"3\", \"task\": \"Check for code violating the Single Responsibility Principle\", \"status\": \"pending\"}, {\"id\": \"4\", \"task\": \"Generate a rectification proposal report\", \"status\": \"pending\"}]</arg_value>
-</tool_call>""",
-            tools_with_array,
-        )
-        check_params(result)
-
-        def check_single_todos(tool_result, expected):
-            self.assertEqual(1, len(tool_result.calls))
-            self.assertEqual("todo_write", tool_result.calls[0].name)
-            params = json.loads(tool_result.calls[0].parameters)
-            self.assertIsInstance(params["todos"], list)
-            self.assertEqual(1, len(params["todos"]))
-            self.assertEqual("1", params["todos"][0]["id"])
-            self.assertEqual(expected, params["todos"][0]["task"])
-            self.assertEqual("pending", params["todos"][0]["status"])
-
-        # Test with escaped JSON containing backslashes in content (e.g., Windows paths)
-        expected_path = r"Check file at C:\Users\test.txt"
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Check file at C:\\\\Users\\\\test.txt\", \"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_path)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Check file at C:\\\\Users\\\\test.txt\", \"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_path)
-
-        # Should contain literal \n, not actual newline
-        expected_output = r"Print \n to see newline"
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Print \\\\n to see newline\",\"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_output)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Print \\\\n to see newline\",\"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_output)
+        _check_glm_todo_arguments(self, separator="\n")
 
     def test_empty_function_name_handling(self):
         """Test that empty function name is handled gracefully without assertion error."""
@@ -3774,7 +3720,7 @@ class TestGlm47MoeDetector(unittest.TestCase):
             "</tool_call>",
         ]
         for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
+            self.detector.parse_streaming_increment(chunk, self.tools)
         self.assertEqual(self.detector.current_tool_id, 1)
 
     def test_invalid_tool_call(self):
@@ -3814,107 +3760,7 @@ class TestGlm47MoeDetector(unittest.TestCase):
         )
 
     def test_array_argument_with_escaped_json(self):
-        """Test that array arguments with escaped JSON are properly handled without double-escaping."""
-        # Add a tool with array parameter
-        tools_with_array = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="todo_write",
-                    description="Write todos",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "todos": {
-                                "type": "array",
-                                "description": "The updated todo list",
-                            }
-                        },
-                        "required": ["todos"],
-                    },
-                ),
-            ),
-        ]
-
-        def check_params(result):
-            self.assertEqual(1, len(result.calls))
-            self.assertEqual("todo_write", result.calls[0].name)
-            params = json.loads(result.calls[0].parameters)
-            self.assertIsInstance(params["todos"], list)
-            self.assertEqual(4, len(params["todos"]))
-            self.assertEqual("1", params["todos"][0]["id"])
-            self.assertEqual(
-                "Check for hard-coded issues in the backend code",
-                params["todos"][0]["task"],
-            )
-            self.assertEqual("in_progress", params["todos"][0]["status"])
-            self.assertEqual("2", params["todos"][1]["id"])
-            self.assertEqual(
-                "Check for hard-coded issues in the frontend code",
-                params["todos"][1]["task"],
-            )
-            self.assertEqual("pending", params["todos"][1]["status"])
-            self.assertEqual("3", params["todos"][2]["id"])
-            self.assertEqual(
-                "Check for code violating the Single Responsibility Principle",
-                params["todos"][2]["task"],
-            )
-            self.assertEqual("pending", params["todos"][2]["status"])
-            self.assertEqual("4", params["todos"][3]["id"])
-            self.assertEqual(
-                "Generate a rectification proposal report", params["todos"][3]["task"]
-            )
-            self.assertEqual("pending", params["todos"][3]["status"])
-
-        # Simulate the raw response from GLM-4.6 model with normal and escaped JSON in XML
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Check for hard-coded issues in the backend code\", \"status\": \"in_progress\"}, {\"id\": \"2\", \"task\": \"Check for hard-coded issues in the frontend code\", \"status\": \"pending\"}, {\"id\": \"3\", \"task\": \"Check for code violating the Single Responsibility Principle\", \"status\": \"pending\"}, {\"id\": \"4\", \"task\": \"Generate a rectification proposal report\", \"status\": \"pending\"}]</arg_value>
-</tool_call>""",
-            tools_with_array,
-        )
-        check_params(result)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Check for hard-coded issues in the backend code\", \"status\": \"in_progress\"}, {\"id\": \"2\", \"task\": \"Check for hard-coded issues in the frontend code\", \"status\": \"pending\"}, {\"id\": \"3\", \"task\": \"Check for code violating the Single Responsibility Principle\", \"status\": \"pending\"}, {\"id\": \"4\", \"task\": \"Generate a rectification proposal report\", \"status\": \"pending\"}]</arg_value>
-</tool_call>""",
-            tools_with_array,
-        )
-        check_params(result)
-
-        def check_single_todos(tool_result, expected):
-            self.assertEqual(1, len(tool_result.calls))
-            self.assertEqual("todo_write", tool_result.calls[0].name)
-            params = json.loads(tool_result.calls[0].parameters)
-            self.assertIsInstance(params["todos"], list)
-            self.assertEqual(1, len(params["todos"]))
-            self.assertEqual("1", params["todos"][0]["id"])
-            self.assertEqual(expected, params["todos"][0]["task"])
-            self.assertEqual("pending", params["todos"][0]["status"])
-
-        # Test with escaped JSON containing backslashes in content (e.g., Windows paths)
-        expected_path = r"Check file at C:\Users\test.txt"
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Check file at C:\\\\Users\\\\test.txt\", \"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_path)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Check file at C:\\\\Users\\\\test.txt\", \"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_path)
-
-        # Should contain literal \n, not actual newline
-        expected_output = r"Print \n to see newline"
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Print \\\\n to see newline\",\"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_output)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Print \\\\n to see newline\",\"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_output)
+        _check_glm_todo_arguments(self, separator="")
 
     def test_whitespace_preserved_in_arg_values(self):
         """Test that leading/trailing whitespace in arg values is not stripped."""
@@ -4590,31 +4436,24 @@ class TestJsonArrayParser(unittest.TestCase):
 
     def test_three_tool_calls_separate_chunks_with_commas(self):
         """Test parsing 3 tool calls in separate chunks with commas at the end"""
-        # First tool call: 2 chunks
-        chunk1_1 = '[{"name": "get_weather", "parameters": '
-        result1_1 = self.detector.parse_streaming_increment(chunk1_1, self.tools)
-        chunk1_2 = '{"location": "Tokyo"}},'
-        result1_2 = self.detector.parse_streaming_increment(chunk1_2, self.tools)
-        self.assertIsInstance(result1_2, StreamingParseResult)
-        self.assertGreater(len(result1_2.calls), 0, "Should parse first tool call")
+        weather = '{"name": "get_weather", "parameters": '
+        search = '{"name": "search", "parameters": '
+        chunks = (
+            ("first", "[" + weather, '{"location": "Tokyo"}},'),
+            ("second", search, '{"query": "restaurants"}},'),
+            ("third", weather, '{"location": "Paris"}}]'),
+        )
+        results = []
+        for position, prefix, suffix in chunks:
+            self.detector.parse_streaming_increment(prefix, self.tools)
+            result = self.detector.parse_streaming_increment(suffix, self.tools)
+            self.assertIsInstance(result, StreamingParseResult)
+            self.assertGreater(
+                len(result.calls), 0, f"Should parse {position} tool call"
+            )
+            results.append(result)
 
-        # Second tool call: 2 chunks
-        chunk2_1 = '{"name": "search", "parameters": '
-        result2_1 = self.detector.parse_streaming_increment(chunk2_1, self.tools)
-        chunk2_2 = '{"query": "restaurants"}},'
-        result2_2 = self.detector.parse_streaming_increment(chunk2_2, self.tools)
-        self.assertIsInstance(result2_2, StreamingParseResult)
-        self.assertGreater(len(result2_2.calls), 0, "Should parse second tool call")
-
-        # Third tool call: 2 chunks
-        chunk3_1 = '{"name": "get_weather", "parameters": '
-        result3_1 = self.detector.parse_streaming_increment(chunk3_1, self.tools)
-        chunk3_2 = '{"location": "Paris"}}]'
-        result3_2 = self.detector.parse_streaming_increment(chunk3_2, self.tools)
-        self.assertIsInstance(result3_2, StreamingParseResult)
-        self.assertGreater(len(result3_2.calls), 0, "Should parse third tool call")
-        # Verify all tool calls were parsed correctly
-        total_calls = len(result1_2.calls) + len(result2_2.calls) + len(result3_2.calls)
+        total_calls = sum(len(result.calls) for result in results)
         self.assertEqual(total_calls, 3, "Should have parsed exactly 3 tool calls")
 
 
@@ -6090,6 +5929,85 @@ class TestGemma4Detector(CustomTestCase):
 
         params = json.loads(result.calls[0].parameters)
         self.assertEqual(params["location"], "Tokyo")
+
+    def test_tool_arguments_with_missing_opening_string_delimiter(self):
+        # Bare values with a closing delimiter remain strings, including "42".
+        for args, expected in (
+            ('location:Tokyo<|"|>', {"location": "Tokyo"}),
+            (
+                'location:Paris, France<|"|>,unit:<|"|>celsius<|"|>',
+                {"location": "Paris, France", "unit": "celsius"},
+            ),
+            ('refs:[see [1]<|"|>]', {"refs": ["see [1]"]}),
+            (
+                'code:print(x[0], y)<|"|>,lang:<|"|>py<|"|>',
+                {"code": "print(x[0], y)", "lang": "py"},
+            ),
+            ('url:https://a.com/?q=1,2<|"|>', {"url": "https://a.com/?q=1,2"}),
+            ('refs:see [1]<|"|>', {"refs": "see [1]"}),
+            (
+                'code:print(x[0])<|"|>,lang:<|"|>py<|"|>',
+                {"code": "print(x[0])", "lang": "py"},
+            ),
+            (
+                'code:function f() { return 1; }<|"|>',
+                {"code": "function f() { return 1; }"},
+            ),
+            (
+                'code:f(a, b) { return a; }<|"|>,lang:<|"|>js<|"|>',
+                {"code": "f(a, b) { return a; }", "lang": "js"},
+            ),
+            (
+                'location:42<|"|>,unit:<|"|>celsius<|"|>',
+                {"location": "42", "unit": "celsius"},
+            ),
+            (
+                'filters:[{location:Tokyo<|"|>}],unit:<|"|>celsius<|"|>',
+                {"filters": [{"location": "Tokyo"}], "unit": "celsius"},
+            ),
+        ):
+            with self.subTest(args=args):
+                self.detector = Gemma4Detector()
+                text = f"<|tool_call>call:get_weather{{{args}}}<tool_call|> after"
+                split = text.index('<|"|>') + 2
+                normal_text, calls = self._collect_streaming(
+                    [text[:split], text[split:]]
+                )
+                self.assertTrue(calls[0]["parameters"])
+                self.assertEqual(json.loads(calls[0]["parameters"]), expected)
+                self.assertEqual(normal_text, " after")
+                parsed = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
+
+    def test_unbalanced_call_drops_its_closing_brace(self):
+        for args, expected in (
+            ("location:foo{bar,unit:5", {"location": "foo{bar", "unit": 5}),
+            ('location:Enter name:<|"|>', {"location": "Enter name:"}),
+            ("location:{b:12", {"location": {"b": 12}}),
+            ("location:[12", {"location": [12]}),
+            ("location:[{b:12", {"location": [{"b": 12}]}),
+            ("location:[[12", {"location": [[12]]}),
+        ):
+            with self.subTest(args=args):
+                text = f"<|tool_call>call:get_weather{{{args}}}<tool_call|>"
+                parsed = Gemma4Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
+
+    def test_streaming_recovers_unbalanced_call_before_adjacent_call(self):
+        first = '<|tool_call>call:get_weather{location:Enter name:<|"|>}<tool_call|>'
+        second = (
+            '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|> after'
+        )
+        for chunks in ([first, second], [first + second]):
+            with self.subTest(chunks=len(chunks)):
+                self.detector = Gemma4Detector()
+                text, calls = self._collect_streaming(chunks)
+                self.assertEqual(text, " after")
+                self.assertEqual(sorted(calls), [0, 1])
+                self.assertEqual(
+                    [json.loads(calls[i]["parameters"]) for i in (0, 1)],
+                    [{"location": "Enter name:"}, {"location": "Tokyo"}],
+                )
 
     def test_parse_streaming_increment(self):
         chunks = [
