@@ -7,7 +7,10 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components import dynamic_chunk_sizer as module
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -47,7 +50,7 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
                 full_untruncated_fill_ids=kwargs["origin_input_ids"],
                 init_next_round_input=Mock(),
                 last_node=None,
-                kv=SimpleNamespace(holds_kv=False, holds_mamba=False),
+                kv=ReqKvInfo(),
             )
             reqs.append(req)
             return req
@@ -62,7 +65,8 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
                     raise RuntimeError("synthetic prepare failed before allocation")
                 prepared.append(req.extend_end)
                 live.add(req.rid)
-                req.kv.holds_kv = True
+                req.kv.req_pool_idx = len(prepared)
+                req.kv.set_row_len(req.extend_end)
                 if fail_prepare == "after allocation":
                     raise RuntimeError("synthetic prepare failed after allocation")
 
@@ -75,7 +79,8 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
         def release(req, _cache, *, checkpoint):
             self.assertFalse(checkpoint)
             live.remove(req.rid)
-            req.kv.holds_kv = False
+            req.kv.req_pool_idx = None
+            req.kv.mark_kv_released()
             req.lock = None
 
         runner.forward = Mock(
@@ -189,6 +194,80 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
                     base=512,
                     fail_prepare=fail_prepare,
                 )
+
+
+class TestDynamicChunkSizerUnrecordedRow(CustomTestCase):
+    """A probe whose KV allocation fails after binding its request row, before the
+    row's length is recorded, gives the row back and surfaces its own error. The real
+    ReqKvInfo, request table and release_kv_cache see that state."""
+
+    def test_row_bound_before_a_failed_token_take_goes_back(self):
+        pool = ReqToTokenPool(
+            size=2, row_width=1024, device="cpu", enable_memory_saver=False
+        )
+        allocator = SimpleNamespace(
+            storage=None, state=None, available_size=lambda: 4096
+        )
+        tree_cache = Mock()
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(
+                context_len=1024, hidden_size=2, dtype=torch.float32
+            ),
+            get_pp_proxy_topk_size=lambda: None,
+            get_pp_proxy_residual_num_blocks=lambda: None,
+        )
+        reqs = []
+
+        def make_req(**kwargs):
+            req = SimpleNamespace(
+                rid=kwargs["rid"],
+                full_untruncated_fill_ids=kwargs["origin_input_ids"],
+                init_next_round_input=Mock(),
+                last_node=None,
+                kv=ReqKvInfo(),
+            )
+            reqs.append(req)
+            return req
+
+        def make_batch(batch_reqs, *_args):
+            def prepare():
+                # alloc_for_extend binds the rows, then its token take fails.
+                kv_storage_of(pool, allocator).acquire(batch_reqs)
+                raise RuntimeError("Prefill out of memory")
+
+            return SimpleNamespace(prepare_for_extend=prepare)
+
+        with (
+            patch.object(
+                module, "get_parallel", return_value=SimpleNamespace(pp_rank=0)
+            ),
+            patch.object(module, "Req", side_effect=make_req),
+            patch.object(module.ScheduleBatch, "init_new", side_effect=make_batch),
+            patch.object(module, "is_dp_attention_enabled", return_value=False),
+            patch.object(module, "get_device_module", return_value=Mock()),
+            patch.object(module, "tqdm", side_effect=lambda items, **_kwargs: items),
+        ):
+            sizer = module.DynamicChunkSizer(
+                model_runner=runner,
+                model_config=runner.model_config,
+                tree_cache=tree_cache,
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=allocator,
+                spec_algorithm=Mock(),
+                chunked_prefill_size=512,
+                max_prefill_tokens=1024,
+                page_size=1,
+                device="cpu",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Prefill out of memory"):
+                sizer._profile_prefill_latency()
+
+        (req,) = reqs
+        self.assertFalse(req.kv.holds_kv)
+        self.assertEqual(pool.available_size(), 2)
+        tree_cache.on_release.assert_called_once_with(req, checkpointed=False)
+        tree_cache.unlock.assert_called_once_with(tree_cache.lock.return_value)
+        self.assertIsNone(req.lock)
 
 
 class TestDynamicChunkSizerCacheRelease(CustomTestCase):
