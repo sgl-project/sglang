@@ -865,7 +865,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                         _LOGGED_SM90_MARLIN_FALLBACK = True
                         log_info_on_rank0(
                             logger,
-                            f"Using plain Marlin for SM90 MXFP4 MoE (first fallback layer: {self.prefix}).",
+                            f"Using plain Marlin for SM90 MXFP4 MoE (first fallback layer: {getattr(self, 'prefix', '')}).",
                         )
                 elif not _LOGGED_SM90_MARLIN_FALLBACK:
                     _LOGGED_SM90_MARLIN_FALLBACK = True
@@ -874,10 +874,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                         "Using plain Marlin for SM90 MXFP4 MoE (SGLANG_MXFP4_SM90_HUMMING=0).",
                     )
             if not check_moe_marlin_supports_layer(
-                layer,
-                32,
-                allow_tile_padding=True,
-                has_w13_bias=getattr(layer, "w13_weight_bias", None) is not None,
+                layer, 32, allow_tile_padding=True, has_w13_bias=True
             ):
                 raise RuntimeError(
                     "Current MXFP4 MoE layer is not supported by Marlin."

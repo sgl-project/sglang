@@ -2730,8 +2730,6 @@ class TestErgoServingBundle(CustomTestCase):
     ):
         from sglang.srt.server_args import ServerArgs
 
-        sa = ServerArgs(model_path="dummy", **kw)
-        sa.resolve_once()
         tok = SimpleNamespace(control_protocol=object())
         with (
             override_platform(is_cuda=True, is_sm90=is_sm90, is_sm100=is_sm100),
@@ -2740,6 +2738,8 @@ class TestErgoServingBundle(CustomTestCase):
                 return_value=tok,
             ),
         ):
+            sa = ServerArgs(model_path="dummy", **kw)
+            sa.resolve_once()
             decls = collect_model_override_declarations(
                 "ErgoForCausalLM", sa, hf_config
             )
