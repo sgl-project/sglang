@@ -38,12 +38,18 @@ def load_reply(data: bytes):
 def _schedulers():
     from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
         FlowMatchEulerDiscreteScheduler,
+        LTX2FlowMatchScheduler,
     )
     from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
         FlowUniPCMultistepScheduler,
     )
 
-    return (FlowMatchEulerDiscreteScheduler, FlowUniPCMultistepScheduler)
+    # Scheduler indices are part of the wire format. Append new types only.
+    return (
+        FlowMatchEulerDiscreteScheduler,
+        FlowUniPCMultistepScheduler,
+        LTX2FlowMatchScheduler,
+    )
 
 
 def read_field(req, path):

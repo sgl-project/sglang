@@ -27,6 +27,8 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.coordinator import 
 )
 from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
     capture_request,
+    decode_rank_data,
+    encode_rank_data,
     load_reply,
     pack_fields,
     restore_request,
@@ -51,7 +53,11 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     decode_message,
     encode_message,
+    local_types,
     request_types,
+)
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
+    LTX2FlowMatchScheduler,
 )
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
@@ -795,6 +801,27 @@ def test_stage_rpc_rejects_unregistered_reply_and_closes_socket():
     with pytest.raises(ValueError):
         asyncio.run(rpc(context, "tcp://127.0.0.1:1234", {"method": "ping"}, 5))
     socket.close.assert_called_once()
+
+
+def test_rank_broadcast_preserves_ltx_scheduler():
+    req = Req(prompt="ltx")
+    req.scheduler = LTX2FlowMatchScheduler()
+    req.scheduler.set_timesteps(sigmas=[1.0, 0.5], device="cpu")
+
+    (received,) = decode_rank_data(
+        encode_rank_data([req]), local_types(type(req.sampling_params))
+    )
+    assert type(received.scheduler) is LTX2FlowMatchScheduler
+    torch.testing.assert_close(received.scheduler.sigmas, req.scheduler.sigmas)
+    received.scheduler.set_timesteps(sigmas=[0.4, 0.2], device="cpu")
+    torch.testing.assert_close(received.scheduler.sigmas, torch.tensor([0.4, 0.2, 0.0]))
+
+    class UnregisteredScheduler(LTX2FlowMatchScheduler):
+        pass
+
+    req.scheduler = UnregisteredScheduler()
+    with pytest.raises(TypeError, match="Unsupported media field"):
+        encode_rank_data([req])
 
 
 def test_nested_stage_context_has_separate_contract():
