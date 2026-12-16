@@ -659,6 +659,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         num_local: int,
         tile: int,
         a_stride: int,
+        early: int = 0,
     ) -> None:
         super().__init__(
             num_rows=num_rows,
@@ -690,6 +691,12 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.num_local = num_local
         self.tile = tile
         self.a_stride = a_stride
+        # MOEC2 early PDL trigger (dependents still griddepcontrol.wait for this grid's completion): 0 = every CTA
+        # after its last global access (stock); 1 = the router CTA right after its wait (GEMM / quant CTAs stock);
+        # 2 = every CTA at its start.
+        if early not in (0, 1, 2):
+            raise ValueError(f"early={early}")
+        self.early = early
         self.threads = threads
         self.tok_per_warp = -(-num_rows // k_warps)
         if self.tok_per_warp > 2:
@@ -828,6 +835,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         chunks: cutlass.Constexpr = self.chunks_per_warp
         n0 = cta * N_TILE
         k_warp0 = warp * (chunks * CHUNK)
+        if const_expr(self.use_pdl and self.early == 2):
+            _gdc_launch()
 
         # Router weights are static: loaded before the PDL wait.
         w8 = cute.make_rmem_tensor(cute.make_layout((chunks, 16), stride=(16, 1)), Uint8)
@@ -870,7 +879,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             )
         # This barrier follows the CTA's last global access.
         cute.arch.sync_threads()
-        if const_expr(self.use_pdl):
+        if const_expr(self.use_pdl and self.early != 2):
             _gdc_launch()
 
     @cute.jit
@@ -887,10 +896,14 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         """Block 0 routes from the staging buffer as the GEMM CTAs publish their logits."""
         if tidx < self.num_local:
             _st_shared(sm[0] + tidx * 4, Int32(0))  # token masks (shared memory, before the wait)
+        if const_expr(self.use_pdl and self.early == 2):
+            _gdc_launch()
         if const_expr(self.use_pdl):
             _gdc_wait()
+        if const_expr(self.use_pdl and self.early == 1):
+            _gdc_launch()
         self._route(ids_ptr, wts_ptr, tab_ptr, sync_ptr, local_start, sm, tidx)
-        if const_expr(self.use_pdl):
+        if const_expr(self.use_pdl and self.early == 0):
             _gdc_launch()
 
     @cute.jit
@@ -1145,6 +1158,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         """NVFP4 quantization of x, one 16-element block per thread (linear scale layout)."""
         bpr: cutlass.Constexpr = self.blocks_per_row
         gs = _ld_f32(gs_ptr)  # static (the experts' input scale): before the wait
+        if const_expr(self.use_pdl and self.early == 2):
+            _gdc_launch()
         if const_expr(self.use_pdl):
             _gdc_wait()
         b = qcta * self.threads + tidx
@@ -1160,5 +1175,5 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             _st_v2(xq_ptr + Int64(row) * Int64(self.k_extent // 2) + Int64(cb) * Int64(8), lo, hi)
             _st_u8(xsf_ptr + Int64(row) * Int64(bpr) + Int64(cb), sf)
         cute.arch.sync_threads()
-        if const_expr(self.use_pdl):
+        if const_expr(self.use_pdl and self.early != 2):
             _gdc_launch()

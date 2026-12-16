@@ -1,10 +1,16 @@
 """FP32 sigmoid gate, preserving the shared-expert fused-add reduction."""
 
+import os
+
 import torch
 
 from sglang.kernels.ops.elementwise.elementwise import (
     _fused_gate_sigmoid_mul_add_kernel,
 )
+
+
+# MOEC2 SGLANG_Q38_SHARED_GATE_EARLY (q38_ab key): the gate releases its dependent (the shared gate_up) at its start.
+_EARLY = os.environ.get("SGLANG_Q38_SHARED_GATE_EARLY", "0") == "1"
 
 
 def shared_expert_gate(
@@ -30,6 +36,7 @@ def shared_expert_gate(
         DO_ADD=False,
         USE_PDL=True,
         GATE_ONLY=True,
+        EARLY_LAUNCH=_EARLY,
         num_warps=16,
         launch_pdl=True,
     )

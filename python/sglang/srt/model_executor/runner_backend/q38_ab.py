@@ -178,6 +178,10 @@ KEYS = {
         "sglang.srt.models.qwen4_exp")] + [("sglang.kernels.ops.memory.spec_glue", "ENABLED", _b())],
     # MOEC1: trtllm-gen FC1 / FC2 PDL at MoE TP 1 (TEP4); the SM107 gate reads _EP at each capture
     "SGLANG_TRTLLM_MOE_SM107_PDL_EP": [("sglang.srt.layers.moe.moe_runner.flashinfer_trtllm_pdl", "_EP", _b())],
+    # MOEC2: shared act + down kernel, MoE decode front early trigger mode, shared gate early launch (read at capture)
+    "SGLANG_Q38_SHARED_DOWN_ACT": [("sglang.srt.models.qwen2_moe", "_Q38_SHARED_DOWN", _b())],
+    "SGLANG_Q38_FRONT_EARLY": [("sglang.srt.layers.moe.moe_runner.decode_front", "_EARLY", lambda v: int(v or 0))],
+    "SGLANG_Q38_SHARED_GATE_EARLY": [("sglang.kernels.ops.moe.shared_expert_gate", "_EARLY", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",

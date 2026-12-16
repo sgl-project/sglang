@@ -243,6 +243,8 @@ def get_num_shared_experts(config: PretrainedConfig) -> int:
 
 
 _SHARED_EXPERT_FIRST = os.environ.get("SGLANG_Q38_SHARED_EXPERT_FIRST", "0") == "1"
+# MOEC2: shared-expert act_and_mul + down in one PDL kernel at 1-16 rows (q38_shared_down; q38_ab key).
+_Q38_SHARED_DOWN = os.environ.get("SGLANG_Q38_SHARED_DOWN_ACT", "0") == "1"
 
 
 def can_fuse_shared_expert(
@@ -358,6 +360,12 @@ class Qwen2MoeMLP(nn.Module):
             if act is not None:
                 x, _ = self.down_proj(act)
                 return x
+        if _Q38_SHARED_DOWN:
+            from sglang.kernels.ops.moe.q38_shared_down import forward_mlp
+
+            out = forward_mlp(self, x)
+            if out is not None:
+                return out
         gate_up, _ = self.gate_up_proj(x)
         if self._enable_silu_fp4_quant_fusion and not isinstance(gate_up, tuple):
             x, _ = self.down_proj(self._silu_fp4_quant_fused(gate_up))

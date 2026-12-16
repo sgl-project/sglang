@@ -18,6 +18,8 @@ ROWS = tuple(r for r in range(4, 33, 4) if r <= max(16, int(os.environ.get("SGLA
 _WIDE_LOGGED: set = set()
 E, TOP_K, H, K_WARPS = 512, 10, 2560, 20
 _STATE: dict = {}
+# MOEC2 SGLANG_Q38_FRONT_EARLY (q38_ab key; part of the compile key): MoeDecodeFrontKernel's early PDL trigger mode.
+_EARLY = int(os.environ.get("SGLANG_Q38_FRONT_EARLY", "0") or 0)
 # (router logits placeholder, router weight, hidden states) from defer_router to run
 _PENDING: dict = {}
 
@@ -60,7 +62,8 @@ def _table_sizes(rows, num_local, tile):
 
 
 def _compile(rows, stride, num_local, tile):
-    key = ("fn", rows, stride, num_local, tile)
+    early = _EARLY
+    key = ("fn", rows, stride, num_local, tile, early)
     if key in _STATE:
         return _STATE[key]
     if torch.cuda.is_current_stream_capturing():
@@ -75,7 +78,7 @@ def _compile(rows, stride, num_local, tile):
     fn = None
     if rows * TOP_K <= 32 * K_WARPS and num_local % 32 == 0 and num_local <= 32 * K_WARPS:
         kern = MoeDecodeFrontKernel(num_rows=rows, k_extent=H, k_warps=K_WARPS, use_pdl=True, num_experts=E,
-                                    top_k=TOP_K, num_local=num_local, tile=tile, a_stride=stride)
+                                    top_k=TOP_K, num_local=num_local, tile=tile, a_stride=stride, early=early)
         dev = torch.device("cuda", torch.cuda.current_device())
         a = torch.empty([rows, stride], dtype=torch.bfloat16, device=dev)[:, :H]
         w = torch.empty([E, H], dtype=torch.bfloat16, device=dev)
