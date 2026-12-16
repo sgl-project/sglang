@@ -53,6 +53,7 @@ from sglang.srt.multimodal.media_budget import (
     charge_media_buffer,
     charge_media_bytes,
     check_decoded_bytes,
+    release_media_bytes,
 )
 from sglang.srt.utils.device import is_cuda, is_npu
 from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
@@ -768,26 +769,50 @@ def _decode_forgiving_base64(value: str) -> Optional[bytes]:
         return None
 
 
-def _decode_bare_base64(value: str) -> bytes:
-    # Whitespace removal only shortens the input, so this charge stays an upper bound.
-    charge_base64(value)
+def _exact_base64_size(value: str) -> int:
+    """Decoded size of whitespace-free base64, padded, partially padded or not."""
+    padding = 2 if value.endswith("==") else int(value.endswith("="))
+    return max(0, len(value) * 3 // 4 - padding)
+
+
+def _charge_bare_base64(value: str) -> tuple[str, int]:
+    """Charge the budget for decoding `value`. Return the value to decode and the
+    amount charged."""
     try:
-        return pybase64.b64decode(value, validate=True)
+        return value, charge_base64(value)
+    except MediaBudgetExceeded:
+        pass
+    # The estimate counts whitespace and missing padding as data, so a payload that
+    # only fits without them is charged its decoded size.
+    if any(c in value for c in _ASCII_WHITESPACE):
+        value = value.translate(_DELETE_ASCII_WHITESPACE)
+    size = _exact_base64_size(value)
+    charge_media_bytes(size)
+    return value, size
+
+
+def _decode_bare_base64(value: str) -> bytes:
+    value, charged = _charge_bare_base64(value)
+    try:
+        decoded = pybase64.b64decode(value, validate=True)
     except ValueError as e:
         decoded = _decode_forgiving_base64(value)
-        if decoded is not None:
-            return decoded
-        if not value.startswith("/"):
-            raise
-        # Neither base64 nor an existing local file: say both.
-        hint = (
-            "no such file exists"
-            if _allow_local_media_files
-            else "local media files are not allowed"
-        )
-        raise ValueError(
-            f"Media is not valid base64 ({e}) and {hint}: {shorten_media_source(value)}"
-        ) from e
+        if decoded is None:
+            if not value.startswith("/"):
+                raise
+            # Neither base64 nor an existing local file: say both.
+            hint = (
+                "no such file exists"
+                if _allow_local_media_files
+                else "local media files are not allowed"
+            )
+            raise ValueError(
+                f"Media is not valid base64 ({e}) and {hint}: {shorten_media_source(value)}"
+            ) from e
+    if len(decoded) < charged:
+        # Keep only what the payload decoded to, as for a plain encoding of it.
+        release_media_bytes(charged - len(decoded))
+    return decoded
 
 
 def load_audio(
