@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "device": "NVIDIA H100 NVL",
+    "kda_heads": [8, 16],
+    "head_dim": 128,
+    "selection": "smallest measured (token, head) block count at which the unfused chain is at least as fast as the fused kernel under CUDA graphs: bf16 fused wins at 512 and ties at 640"
+  },
+  "max_blocks": {
+    "bfloat16": 640
+  }
+}

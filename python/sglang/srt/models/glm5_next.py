@@ -189,18 +189,9 @@ _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
 # Measured at 8 and 16 KDA heads per rank: on H200 the fused decode kernel wins
 # below this many (token, head) blocks and the unfused packed chain streams the
 # fp32 state faster from here on; on B200 the fused kernel wins up to 256 tokens.
+# Per-device tables in kernels/ops/attention/configs/kda_fused_decode override it
+# per state dtype.
 _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
-# bf16 state: the fused kernel wins up to the cap above on H200, but on H100 NVL
-# only to 512 blocks, tying the chain at 640.
-_KDA_FUSED_DECODE_MAX_BLOCKS_H100_NVL_BF16 = 640
-
-
-def _kda_fused_decode_max_blocks_sm90() -> int:
-    # The KDA pool's KimiLinearCacheParams take their state dtype from here too.
-    bf16_state = mamba2_state_dtype(None).temporal == torch.bfloat16
-    if bf16_state and torch.cuda.get_device_name() == "NVIDIA H100 NVL":
-        return _KDA_FUSED_DECODE_MAX_BLOCKS_H100_NVL_BF16
-    return _KDA_FUSED_DECODE_MAX_BLOCKS_SM90
 
 
 # The fused input projection runs qkv_proj, f_a_proj and g_a_proj (with b_proj) as
@@ -911,7 +902,13 @@ class Glm5NextLinearAttention(nn.Module):
             float(self.o_norm.eps),
         )
         self._kda_fused_decode_max_tokens = (
-            _kda_fused_decode_max_blocks_sm90() // self.local_num_heads
+            kda_fused_decode.max_fused_blocks(
+                # The KDA pool's KimiLinearCacheParams take their dtype from here too.
+                state_dtype=mamba2_state_dtype(None).temporal,
+                device=torch.cuda.current_device(),
+                default=_KDA_FUSED_DECODE_MAX_BLOCKS_SM90,
+            )
+            // self.local_num_heads
             if _device_sm // 10 == 9
             else math.inf
         )

@@ -10,6 +10,8 @@ dispatch in ``kda_fused_decode.cuh``.
 GLM-5.3-Flash TP8/TP4 add H = 8/16 with its gate lower bound.
 """
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -22,7 +24,6 @@ from sglang.kernels.ops.attention.fla.fused_recurrent import (
     fused_recurrent_kda_packed_decode,
 )
 from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
-from sglang.srt.environ import envs
 from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.models import glm5_next
 from sglang.srt.runtime_context import get_context
@@ -352,27 +353,20 @@ def test_glm5_next_weight_loading_publishes_fused_decode_inputs(
     assert attn._direct_weight_update_error is not None
 
 
-@pytest.mark.parametrize(
-    ("device_name", "state_dtype", "max_blocks"),
-    [
-        ("NVIDIA H200", "float32", 2048),
-        ("NVIDIA H200", "bfloat16", 2048),
-        ("NVIDIA H100 NVL", "float32", 2048),
-        ("NVIDIA H100 NVL", "bfloat16", 640),
-        ("NVIDIA H100 80GB HBM3", "bfloat16", 2048),
-        ("NVIDIA GH200 480GB", "bfloat16", 2048),
-    ],
-)
-def test_glm5_next_sm90_fused_decode_cap(
-    device_name: str, state_dtype: str, max_blocks: int
-):
-    """On H100 NVL the fused kernel with a bf16 state is slower than main's bf16
-    unfused chain from 768 (token, head) blocks; other SM90 parts keep the fp32 cap."""
-    with (
-        patch.object(torch.cuda, "get_device_name", return_value=device_name),
-        envs.SGLANG_MAMBA_SSM_DTYPE.override(state_dtype),
-    ):
-        assert glm5_next._kda_fused_decode_max_blocks_sm90() == max_blocks
+def test_kda_fused_decode_device_tables_are_valid():
+    """A table is looked up by its file name and read per state dtype the kernel
+    accepts; a misnamed file or key silently leaves that device on the default."""
+    config_dir = Path(kda_fused_decode.__file__).parent / "configs" / "kda_fused_decode"
+    paths = sorted(config_dir.glob("device_name=*.json"))
+    assert paths
+    for path in paths:
+        table = json.loads(path.read_text())
+        device = table["meta"]["device"]
+        assert path.name == f"device_name={device.replace(' ', '_')}.json"
+        assert table["max_blocks"]
+        for state_dtype, max_blocks in table["max_blocks"].items():
+            assert state_dtype in ("float32", "bfloat16")
+            assert isinstance(max_blocks, int) and max_blocks > 0
 
 
 if __name__ == "__main__":

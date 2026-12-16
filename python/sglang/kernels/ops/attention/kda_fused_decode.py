@@ -22,6 +22,8 @@ Everything else falls back to the unfused chain.
 
 from __future__ import annotations
 
+import json
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -39,6 +41,32 @@ if TYPE_CHECKING:
 
 SUPPORTED_HEADS = {3, 6, 8, 12, 16}
 _CONV_STATE_W = 3  # kernel width 4 -> 3 cached tokens
+_CONFIG_DIR = os.path.join(os.path.dirname(__file__), "configs", "kda_fused_decode")
+_tables: dict[str, Optional[dict]] = {}
+
+
+def _device_name(device) -> str:
+    return torch.cuda.get_device_name(device).replace(" ", "_").replace("/", "_")
+
+
+def _table(device_name: str) -> Optional[dict]:
+    path = os.path.join(_CONFIG_DIR, f"device_name={device_name}.json")
+    if path not in _tables:
+        table = None
+        if os.path.exists(path):
+            with open(path) as f:
+                table = json.load(f)["max_blocks"]
+        _tables[path] = table
+    return _tables[path]
+
+
+def max_fused_blocks(state_dtype: torch.dtype, device, default: float) -> float:
+    """(token, head) blocks from which the unfused chain is faster on this device,
+    as measured in configs/kda_fused_decode; ``default`` where unmeasured."""
+    table = _table(_device_name(device))
+    if table is None:
+        return default
+    return table.get(str(state_dtype).removeprefix("torch."), default)
 
 
 @cache_once
