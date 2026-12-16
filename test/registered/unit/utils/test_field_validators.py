@@ -1,4 +1,5 @@
 import unittest
+from enum import IntEnum
 
 from sglang.srt.utils.field_validators import (
     validate_list_i64_1d,
@@ -11,7 +12,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestValidateListI64_1d(CustomTestCase):
-    """`validate_list_i64_1d` rejects anything that array('q', v) can't accept."""
+    """`validate_list_i64_1d` accepts strict integers in the int64 range."""
 
     def test_accept_int_list(self):
         v = [1, 2, 3]
@@ -35,10 +36,10 @@ class TestValidateListI64_1d(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "must be list"):
                     validate_list_i64_1d(v)
 
-    def test_reject_non_int_first_element(self):
+    def test_reject_non_int_elements(self):
         for v in ([1.5, 2, 3], ["a", "b"], [None, 1]):
             with self.subTest(v=v):
-                with self.assertRaisesRegex(ValueError, "elements must be int"):
+                with self.assertRaisesRegex(ValueError, "non-int64 element"):
                     validate_list_i64_1d(v)
 
     def test_reject_overflow_int64(self):
@@ -56,6 +57,18 @@ class TestValidateListI64_1d(CustomTestCase):
             with self.subTest(v=v):
                 with self.assertRaisesRegex(ValueError, "elements must be int"):
                     validate_list_i64_1d(v)
+
+    def test_accept_int_enum_in_any_position(self):
+        class TokenId(IntEnum):
+            ONE = 1
+
+        for v in ([TokenId.ONE, 2], [2, TokenId.ONE]):
+            with self.subTest(v=v):
+                self.assertIs(validate_list_i64_1d(v), v)
+
+    def test_accept_long_int_list(self):
+        v = list(range(2, 100_002))
+        self.assertIs(validate_list_i64_1d(v), v)
 
 
 class TestValidateOptionalListI64_1d_2d(CustomTestCase):

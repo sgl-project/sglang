@@ -239,7 +239,7 @@ class GenerateReqInput:
     # The input prompt. It can be a single prompt or a batch of prompts.
     text: Optional[Union[List[str], str]] = None
     # The token ids for text.
-    # Use C-loop validator to replace Pydantic per-element type check for efficiency.
+    # Use a dedicated native-code validator to avoid union-validation overhead.
     input_ids: Annotated[
         Optional[Union[List[List[int]], List[int]]],
         PlainValidator(validate_optional_list_i64_1d_2d),
