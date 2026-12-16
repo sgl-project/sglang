@@ -7,7 +7,6 @@ uint8 scales) and runs MXFP8 matmul at inference.
 from typing import List, Optional
 
 import torch
-import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.models.parameter import (
     GroupQuantScaleParameter,
@@ -71,14 +70,6 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
         layer.register_parameter("weight_scale", weight_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
-        # The SRT kernel pairs UE8M0 scales and pre-transposes weight/scale.
-        # Pad only an odd scale count, preserving the partial checkpoint block;
-        # the extra byte has no corresponding weight element and is not used.
-        scale = layer.weight_scale.data
-        if scale.shape[-1] % 2:
-            layer.weight_scale = torch.nn.Parameter(
-                F.pad(scale, (0, 1), value=0), requires_grad=False
-            )
         self.kernel.process_weights_after_loading(layer)
         # Preserve the offline adapter's per-call bias conversion, including
         # callers that update layer.bias after loading.
