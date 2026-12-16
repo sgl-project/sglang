@@ -35,6 +35,15 @@ FLUX is a strong default when prompt adherence, polished image quality, or refer
 | `black-forest-labs/FLUX.1-dev` | High-quality text-to-image with the lighter FLUX deployment | No native multi-reference editing path |
 | `black-forest-labs/FLUX.2-dev` | Text-to-image, editing, and reference-guided composition in one model | 32B model with a larger memory footprint |
 
+For FLUX.2, the registry also recognizes the following checkpoints. The dev
+recipes below do not validate the memory or sampling settings for these variants.
+
+| Variant | Checkpoint IDs |
+| --- | --- |
+| NVFP4 | `black-forest-labs/FLUX.2-dev-NVFP4` |
+| Klein | `black-forest-labs/FLUX.2-klein-4B`, `black-forest-labs/FLUX.2-klein-9B` |
+| Klein Base | `black-forest-labs/FLUX.2-klein-base-4B`, `black-forest-labs/FLUX.2-klein-base-9B` |
+
 ## 3. Model Deployment
 
 This section provides deployment configurations optimized for different hardware platforms and use cases.
