@@ -39,7 +39,7 @@ def set_cmo_stream(stream):
 def wait_cmo_stream():
     stream = get_cmo_stream()
     if stream is not None:
-        torch.npu.current_stream().wait_stream(stream)
+        _device_module().current_stream().wait_stream(stream)
 
 
 # --- Shared expert streams ---
@@ -80,13 +80,6 @@ shared_expert_on_independent_stream = process_shared_expert
 def get_indexer_weight_stream():
     stream = _streams().get(_STREAM_INDEXER_WEIGHT)
     if stream is None:
-        stream = torch.npu.Stream()
+        stream = _device_module().Stream()
         get_context().set_stream(_STREAM_INDEXER_WEIGHT, stream)
     return stream
-
-
-def clear_npu_streams_for_test() -> None:
-    """Drop NPU named streams from RuntimeContext (unit tests only)."""
-    streams = _streams()
-    for name in (_STREAM_CMO, _STREAM_SHARE, _STREAM_INDEXER_WEIGHT):
-        streams.pop(name, None)
