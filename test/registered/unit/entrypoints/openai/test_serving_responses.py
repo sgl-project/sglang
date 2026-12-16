@@ -44,6 +44,7 @@ from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
     _MediaInputValidationError,
 )
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -1696,6 +1697,90 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert final.channel == "final"
     assert final.content[0].text == "ok"
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
+
+
+def test_undeclared_builtin_recipient_is_reported_not_raised():
+    """A follow-up browser.search on a request that never declared web_search
+    has no browser session, and must not abort the response with a KeyError."""
+    context = HarmonyContext([], {})
+    context.append_output(
+        [
+            Message.from_role_and_content(
+                Role.ASSISTANT, '{"query": "sglang"}'
+            ).with_recipient("browser.search")
+        ]
+    )
+
+    assert context.need_builtin_tool_call()
+    (reply,) = asyncio.run(context.call_tool())
+    assert reply.author.role == Role.TOOL
+    assert "not available" in reply.content[0].text
+
+
+class _ToolHungryContext(SimpleContext):
+    """Asks for one more builtin tool call after every generation turn."""
+
+    def __init__(self):
+        super().__init__()
+        self.tool_calls = 0
+
+    def need_builtin_tool_call(self) -> bool:
+        # Bounded, so dropping the budget check fails the assertion below
+        # instead of looping forever.
+        return self.tool_calls < 3
+
+    async def call_tool(self):
+        self.tool_calls += 1
+        return []
+
+    def render_for_completion(self) -> list[int]:
+        return [1, 2, 3]
+
+
+def test_max_tool_calls_stops_before_the_next_builtin_call():
+    """max_tool_calls=1 must not let one response run a search and then a fetch."""
+    serving = make_serving()
+
+    async def fake_generate(adapted_request, raw_request):
+        yield {"output_ids": [], "meta_info": {}}
+
+    serving.tokenizer_manager.generate_request = fake_generate
+    context = _ToolHungryContext()
+
+    async def drive():
+        async for _ in serving._generate_with_builtin_tools(
+            "rid",
+            None,
+            GenerateReqInput(input_ids=[1, 2, 3], sampling_params={}),
+            {},
+            context,
+            max_tool_calls=1,
+        ):
+            pass
+
+    asyncio.run(drive())
+    assert context.tool_calls == 1
+
+
+def test_web_search_filters_are_rejected_instead_of_dropped():
+    """The built-in browser cannot honor filters.allowed_domains, so a request
+    carrying one must fail instead of searching the whole web."""
+    serving = make_serving()
+    serving.use_harmony = True
+    serving.supports_browsing = True
+    request = ResponsesRequest(
+        model="x",
+        input="Weather?",
+        store=False,
+        tools=[{"type": "web_search", "filters": {"allowed_domains": ["sglang.io"]}}],
+    )
+
+    response = asyncio.run(serving.create_responses(request))
+    assert isinstance(response, ORJSONResponse)
+    assert response.status_code == 400
+    error = meteorjson.loads(response.body)["error"]
+    assert error["param"] == "tools"
+    assert "filters" in error["message"]
 
 
 if __name__ == "__main__":

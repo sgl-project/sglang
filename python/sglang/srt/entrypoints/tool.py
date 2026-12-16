@@ -24,17 +24,15 @@ class Tool(ABC):
 
 class HarmonyBrowserTool(Tool):
     def __init__(self, client: SearchClient | None = None):
-        if client is None:
-            client = create_web_search_backend()
-        self.enabled = client is not None
-        if client is None:
+        self.client = client if client is not None else create_web_search_backend()
+        self.enabled = self.client is not None
+        if not self.enabled:
             print_warning_once(
-                "Native web search is disabled (SGLANG_WEB_SEARCH_PROVIDER=none), "
-                "browsing is disabled"
+                "Native web search is not configured (set SGLANG_WEB_SEARCH_PROVIDER "
+                "or a provider API key), browsing is disabled"
             )
             return
 
-        self.client = client
         print_info_once("Browser tool initialized")
 
     async def get_result(self, context: "ConversationContext") -> Any:
@@ -68,8 +66,10 @@ class HarmonyBrowserTool(Tool):
 
         if recipient == "browser.open":
             url = self._resolve_url(context, args)
-            data = await self.client.contents([url])
-            return self._format_page_contents(context, url, data)
+            page, error = await self._fetch_page(url)
+            if page is None:
+                return error
+            return self._format_page_contents(context, url, page)
 
         if recipient == "browser.find":
             pattern = args.get("pattern")
@@ -80,11 +80,7 @@ class HarmonyBrowserTool(Tool):
         raise ValueError(f"Unknown browser action: {recipient}")
 
     def _browser_state(self, context: "ConversationContext") -> dict[str, Any]:
-        state = getattr(context, "_sglang_browser_state", None)
-        if state is None:
-            state = {"pages": {}, "page_text": {}}
-            setattr(context, "_sglang_browser_state", state)
-        return state
+        return context.tool_state.setdefault("browser", {"pages": {}, "page_text": {}})
 
     def _format_search_results(
         self, context: "ConversationContext", query: str, data: dict[str, Any]
@@ -117,21 +113,30 @@ class HarmonyBrowserTool(Tool):
             lines.append("No results found.")
         return "\n".join(lines)
 
+    async def _fetch_page(self, url: str) -> tuple[dict[str, Any] | None, str | None]:
+        """Return the page for ``url``, or a message explaining the failure.
+
+        A failed fetch never becomes page text: browser.find would otherwise
+        search the error message and match it as page content.
+        """
+        results = (await self.client.contents([url])).get("results") or []
+        if not results:
+            return None, f"No page contents returned for {url}."
+        page = results[0]
+        if page.get("error"):
+            return None, f"Unable to open {url}: {page['error']}"
+        return page, None
+
     def _format_page_contents(
-        self, context: "ConversationContext", url: str, data: dict[str, Any]
+        self, context: "ConversationContext", url: str, page: dict[str, Any]
     ) -> str:
         state = self._browser_state(context)
-        results = data.get("results") or []
-        if not results:
-            return f"No page contents returned for {url}."
-
-        page = results[0]
         cursor = self._cursor_for_url(state, url)
         if cursor:
             state["pages"][cursor] = page
         title = page.get("title") or "Untitled"
         page_url = page.get("url") or url
-        text = page.get("text") or self._best_snippet(page) or page.get("summary") or ""
+        text = self._page_text(page)
         if cursor:
             state["page_text"][cursor] = text
 
@@ -154,25 +159,18 @@ class HarmonyBrowserTool(Tool):
             text = state["page_text"].get(cursor)
             if text is None:
                 url = self._resolve_url(context, args)
-                data = await self.client.contents([url])
-                self._format_page_contents(context, url, data)
+                page, error = await self._fetch_page(url)
+                if page is None:
+                    return error
+                self._format_page_contents(context, url, page)
                 text = state["page_text"].get(cursor, "")
             return self._format_matches(pattern, text)
 
         if args.get("url"):
-            url = self._resolve_url(context, args)
-            data = await self.client.contents([url])
-            results = data.get("results") or []
-            if not results:
-                return f"No page contents returned for {url}."
-            page = results[0]
-            text = (
-                page.get("text")
-                or self._best_snippet(page)
-                or page.get("summary")
-                or ""
-            )
-            return self._format_matches(pattern, text)
+            page, error = await self._fetch_page(self._resolve_url(context, args))
+            if page is None:
+                return error
+            return self._format_matches(pattern, self._page_text(page))
 
         searchable_text = "\n\n".join(
             self._best_snippet(page) for page in state["pages"].values()
@@ -211,6 +209,9 @@ class HarmonyBrowserTool(Tool):
             if page.get("url") == url or page.get("id") == url:
                 return cursor
         return None
+
+    def _page_text(self, page: dict[str, Any]) -> str:
+        return page.get("text") or self._best_snippet(page) or page.get("summary") or ""
 
     def _best_snippet(self, result: dict[str, Any]) -> str:
         highlights = result.get("highlights") or []

@@ -2,7 +2,7 @@
 # Copied from vLLM
 import logging
 from abc import ABC, abstractmethod
-from typing import Union
+from typing import Any, Union
 
 import meteorjson
 
@@ -23,7 +23,31 @@ from sglang.srt.entrypoints.harmony_utils import (
 from sglang.srt.entrypoints.tool import Tool
 
 
+def _builtin_tool_for(recipient: str | None) -> str | None:
+    """Return the builtin tool a Harmony recipient addresses, if any."""
+    if recipient is None:
+        return None
+    if recipient.startswith("browser."):
+        return "browser"
+    if recipient.startswith("python"):
+        return "python"
+    return None
+
+
+def _tool_message(recipient: str, text: str) -> list[Message]:
+    author = Author(role=Role.TOOL, name=recipient)
+    return [
+        Message(
+            author=author, content=[TextContent(text=text)], recipient=Role.ASSISTANT
+        )
+    ]
+
+
 class ConversationContext(ABC):
+    # Scratch space for a Tool to keep its per-request state, since a tool
+    # instance is shared by every request the server serves.
+    tool_state: dict[str, Any]
+
     @abstractmethod
     def append_output(self, output) -> None:
         pass
@@ -44,6 +68,7 @@ class ConversationContext(ABC):
 class SimpleContext(ConversationContext):
     def __init__(self):
         self.last_output = None
+        self.tool_state = {}
 
     def append_output(self, output) -> None:
         self.last_output = output
@@ -68,6 +93,7 @@ class HarmonyContext(ConversationContext):
         # when demo.
         self._messages = messages
         self.tool_sessions = tool_sessions
+        self.tool_state = {}
 
         self.parser = get_streamable_parser_for_assistant()
         self.num_init_messages = len(messages)
@@ -116,27 +142,29 @@ class HarmonyContext(ConversationContext):
     def need_builtin_tool_call(self) -> bool:
         if not self.messages:
             return False
-        last_msg = self.messages[-1]
-        recipient = last_msg.recipient
-        return recipient is not None and (
-            recipient.startswith("browser.") or recipient.startswith("python")
-        )
+        return _builtin_tool_for(self.messages[-1].recipient) is not None
 
     async def call_tool(self) -> list[Message]:
         if not self.messages:
             return []
         last_msg = self.messages[-1]
         recipient = last_msg.recipient
-        if recipient is not None:
-            if recipient.startswith("browser."):
-                return await self.call_search_tool(
-                    self.tool_sessions["browser"], last_msg
-                )
-            elif recipient.startswith("python"):
-                return await self.call_python_tool(
-                    self.tool_sessions["python"], last_msg
-                )
-        raise ValueError("No tool call found")
+        tool_name = _builtin_tool_for(recipient)
+        if tool_name is None:
+            raise ValueError("No tool call found")
+
+        tool_session = self.tool_sessions.get(tool_name)
+        if tool_session is None:
+            # The model called a builtin the request never declared, so no
+            # session was opened. Tell it instead of failing the response.
+            logger.warning("Tool %s is not available for this request", recipient)
+            return _tool_message(
+                recipient, f"The {tool_name} tool is not available for this request."
+            )
+
+        if tool_name == "browser":
+            return await self.call_search_tool(tool_session, last_msg)
+        return await self.call_python_tool(tool_session, last_msg)
 
     def render_for_completion(self) -> list[int]:
         return render_for_completion(self.messages)

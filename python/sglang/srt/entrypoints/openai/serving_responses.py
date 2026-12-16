@@ -388,6 +388,14 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _has_response_tool(request: ResponsesRequest, *tool_types: str) -> bool:
         return any(tool.type in tool_types for tool in (request.tools or []))
 
+    @staticmethod
+    def _has_web_search_filters(request: ResponsesRequest) -> bool:
+        return any(
+            tool.type in ("web_search", "web_search_preview")
+            and (tool.model_extra or {}).get("filters")
+            for tool in (request.tools or [])
+        )
+
     # error helpers dedicated for v1/responses
     def create_error_response(
         self,
@@ -577,16 +585,23 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "structured output (text.format) is not supported with gpt-oss models",
                 param="text",
             )
-        if (
-            self.use_harmony
-            and self._has_response_tool(request, "web_search", "web_search_preview")
-            and not self.supports_browsing
+        if self.use_harmony and self._has_response_tool(
+            request, "web_search", "web_search_preview"
         ):
-            return self.create_error_response(
-                "Built-in web search is not available on this server "
-                "(disabled via SGLANG_WEB_SEARCH_PROVIDER, or configure a browser "
-                "MCP tool server)."
-            )
+            if not self.supports_browsing:
+                return self.create_error_response(
+                    "web_search requires a browser backend. Select a native "
+                    "provider with SGLANG_WEB_SEARCH_PROVIDER (epochal or exa, "
+                    "with that provider's API key) on the SGLang server, or "
+                    "configure a browser MCP tool server.",
+                    param="tools",
+                )
+            if self._has_web_search_filters(request):
+                # Dropping the allowlist would search domains the client ruled out.
+                return self.create_error_response(
+                    "web_search filters are not supported by the built-in browser tool",
+                    param="tools",
+                )
 
         if (
             self.use_harmony
@@ -795,6 +810,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         context,
                         raw_request=raw_request,
                         priority=request.priority,
+                        max_tool_calls=request.max_tool_calls,
                     )
                     generators.append(generator)
             except ValueError as e:
@@ -3824,10 +3840,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         context: ConversationContext,
         raw_request: Optional[Request] = None,
         priority: Optional[int] = None,
+        max_tool_calls: Optional[int] = None,
         **kwargs,
     ) -> AsyncGenerator[Any, None]:
         """Generate with builtin tool support for harmony-based models."""
         orig_priority = priority or 0
+        num_tool_calls = 0
 
         while True:
             # Generate using SGLang's tokenizer manager
@@ -3844,6 +3862,14 @@ class OpenAIServingResponses(OpenAIServingChat):
                 # The model did not ask for a tool call, so we're done.
                 break
 
+            if max_tool_calls is not None and num_tool_calls >= max_tool_calls:
+                # OpenAI's contract: calls past the budget are not processed.
+                logger.info(
+                    f"Reached max_tool_calls={max_tool_calls}, "
+                    f"skipping the remaining built-in tool calls, {request_id=}"
+                )
+                break
+
             if self.is_disaggregated:
                 raise ValueError(
                     "built-in tool calls are not supported with prefill-decode "
@@ -3852,6 +3878,7 @@ class OpenAIServingResponses(OpenAIServingChat):
 
             # Call the tool and update the context with the result.
             tool_output = await context.call_tool()
+            num_tool_calls += 1
             context.append_output(tool_output)
 
             # Prepare for the next generation turn

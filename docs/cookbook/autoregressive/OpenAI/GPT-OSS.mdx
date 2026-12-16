@@ -45,8 +45,8 @@ import { GPTOSSDeployment } from "/src/snippets/autoregressive/gpt-oss-deploymen
 
 ### 3.2 Configuration Tips
 
-- **Native web search:** Built-in web search works out of the box with no API key via [Epochal](https://epochal.com)'s free tier (shared and rate-limited per IP). Set `EPOCHAL_API_KEY` ([console.epochal.com/keys](https://console.epochal.com/keys)) for higher limits, or set `SGLANG_WEB_SEARCH_PROVIDER=none` to disable. No `--tool-server` is required.
-- **Web search defaults:** `num_results=10` (override with `SGLANG_WEB_SEARCH_NUM_RESULTS`).
+- **Native web search:** Opt in with `SGLANG_WEB_SEARCH_PROVIDER=epochal` ([Epochal](https://epochal.com), which also serves a keyless free tier that is shared and rate-limited per IP; set `EPOCHAL_API_KEY` from [console.epochal.com/keys](https://console.epochal.com/keys) for higher limits) or `SGLANG_WEB_SEARCH_PROVIDER=exa` with `EXA_API_KEY` ([dashboard.exa.ai/api-keys](https://dashboard.exa.ai/api-keys)). Setting only `EXA_API_KEY` or `EPOCHAL_API_KEY` selects that provider. Without one of these the server never calls an external search API, and no `--tool-server` is required with them.
+- **Web search defaults:** `num_results=10` (override with `SGLANG_WEB_SEARCH_NUM_RESULTS`). Exa additionally takes `SGLANG_EXA_NUM_RESULTS`, `SGLANG_EXA_SEARCH_TYPE` (`auto`), and `SGLANG_EXA_INCLUDE_HIGHLIGHTS` (`true`), and its requests are tagged with `x-exa-integration: sglang`.
 - **Python tool:** Add `--tool-server demo` to enable the Python interpreter. Runs in a Docker sandbox by default; set `PYTHON_EXECUTION_BACKEND=UV` to run on the host (model-generated code executes locally — use with care).
 - **MCP tool servers:** For production, point SGLang at external MCP SSE servers with `--tool-server ip-1:port-1,ip-2:port-2`.
 - **Responses API:** GPT-OSS supports OpenAI's Responses API (`client.responses.create`) in addition to the standard Chat Completions API (see section 4.2.4).
@@ -438,12 +438,20 @@ The spec-v2 overlap scheduler is enabled by default. It improves performance by 
 
 #### 4.2.4 Responses API and Built-in Tools
 
-GPT-OSS supports the OpenAI Responses API with built-in tool use (web search and Python interpreter). Native web search works out of the box with no API key via [Epochal](https://epochal.com) (optionally set `EPOCHAL_API_KEY` from [console.epochal.com/keys](https://console.epochal.com/keys) for higher limits, or `SGLANG_WEB_SEARCH_PROVIDER=none` to disable). Add `--tool-server demo` only when you also want the Python tool:
+GPT-OSS supports the OpenAI Responses API with built-in tool use (web search and Python interpreter). Native web search is opt-in: select a provider on the server. Add `--tool-server demo` only when you also want the Python tool:
 
 ```shell Command
-# Optional: set EPOCHAL_API_KEY for higher web search rate limits
+# Native web search, Epochal: keyless, or EPOCHAL_API_KEY for higher rate limits
+export SGLANG_WEB_SEARCH_PROVIDER=epochal
 # export EPOCHAL_API_KEY=YOUR_EPOCHAL_KEY
-# Optional: server-side web search tuning (default shown)
+
+# Native web search, Exa: EXA_API_KEY alone also selects this provider
+# export SGLANG_WEB_SEARCH_PROVIDER=exa
+# export EXA_API_KEY=YOUR_EXA_KEY
+# export SGLANG_EXA_SEARCH_TYPE=auto
+# export SGLANG_EXA_INCLUDE_HIGHLIGHTS=true
+
+# Optional: result count for either provider (default shown)
 export SGLANG_WEB_SEARCH_NUM_RESULTS=10
 
 # Optional: run Python tool on host instead of Docker (model code executes locally)
@@ -484,7 +492,7 @@ response = client.responses.create(
 )
 print(response.output_text)
 
-# Web search (enabled out of the box; optionally set EPOCHAL_API_KEY for higher limits)
+# Web search (requires a web search provider configured on the SGLang server)
 response = client.responses.create(
     model="openai/gpt-oss-120b",
     instructions="You are a helpful assistant, you can search the web when needed.",

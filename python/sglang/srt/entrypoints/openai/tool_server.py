@@ -83,9 +83,6 @@ class ToolServer(ABC):
     @abstractmethod
     def get_tool_session(self, tool_name: str) -> AbstractAsyncContextManager[Any]: ...
 
-    def get_web_search_backend(self) -> Any:
-        return None
-
 
 class MCPToolServer(ToolServer):
     def __init__(self):
@@ -177,14 +174,10 @@ class DemoToolServer(ToolServer):
     async def get_tool_session(self, tool_name: str):
         yield self.tools[tool_name]
 
-    def get_web_search_backend(self):
-        browser = self.tools.get("browser")
-        return getattr(browser, "client", None) if browser else None
-
     async def aclose(self):
-        client = self.get_web_search_backend()
-        if client is not None:
-            await client.close()
+        browser = self.tools.get("browser")
+        if browser is not None:
+            await browser.client.close()
 
 
 class NativeToolServer(DemoToolServer):
