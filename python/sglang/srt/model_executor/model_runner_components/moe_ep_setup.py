@@ -43,9 +43,13 @@ def create_moe_load_balancer(*, model_config: ModelConfig):
         "num_logical_experts": model_info.num_logical_experts,
         "num_groups": model_info.num_groups,
     }
-    moe_load_balancer = MoELoadBalancer.from_algorithm(
-        **to_load_balancer_kwargs(context)
-    )
+    kwargs = to_load_balancer_kwargs(context)
+    if "a2a_backend" not in kwargs:
+        raise ImportError(
+            "The installed EvenMoE SGLang adapter lacks a2a_backend support. "
+            "Install EvenMoE with ai-dynamo/evenmoe#19 or later."
+        )
+    moe_load_balancer = MoELoadBalancer.from_algorithm(**kwargs)
     context.resources.moe_load_balancer = moe_load_balancer
     return moe_load_balancer
 

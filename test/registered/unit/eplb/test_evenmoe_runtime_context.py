@@ -152,7 +152,13 @@ class TestEvenMoERuntimeContext(unittest.TestCase):
             resources=SimpleNamespace(mlb_model_info=None, moe_load_balancer=None)
         )
         model_config, mlb = object(), object()
-        kwargs = dict(algorithm="static", ep_size=2, source_rank=1, experts_per_rank=2)
+        kwargs = dict(
+            algorithm="static",
+            ep_size=2,
+            source_rank=1,
+            experts_per_rank=2,
+            a2a_backend="deepep",
+        )
         with (
             patch.object(
                 ModelConfigForExpertLocation,
@@ -179,10 +185,13 @@ class TestEvenMoERuntimeContext(unittest.TestCase):
             ) as create,
         ):
             result = create_moe_load_balancer(model_config=model_config)
+            adapt.return_value = {"algorithm": "static"}
+            with self.assertRaisesRegex(ImportError, "a2a_backend"):
+                create_moe_load_balancer(model_config=model_config)
         self.assertIs(result, mlb)
         self.assertIs(context.resources.moe_load_balancer, mlb)
-        extract.assert_called_once_with(model_config)
-        adapt.assert_called_once_with(context)
+        extract.assert_called_with(model_config)
+        adapt.assert_called_with(context)
         create.assert_called_once_with(**kwargs)
 
     @unittest.skipUnless(
