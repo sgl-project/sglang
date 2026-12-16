@@ -1134,8 +1134,6 @@ class UnifiedCacheLinkerWrapper:
             if future is not None:
                 assert future.done()
         end = len(state.key)
-        # An async lookup can finish without starting a read. Keep explicit
-        # outcomes such as rejection even when no load future was returned.
         if self.metrics is not None and (
             state.load_future is not None or state.stop_reason
         ):
