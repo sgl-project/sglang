@@ -14,9 +14,12 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import _bm
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, fp8_max
 
-F8 = torch.float8_e4m3fn
-F8_MAX = 448.0
+# The arch's FP8 format: e4m3fnuz on gfx94x (aiter's CK a8w8 GEMM and the native MFMA accept no other), e4m3fn
+# elsewhere. Every Muse producer of these per-row / per-channel copies quantizes to F8 against F8_MAX.
+F8 = fp8_dtype
+F8_MAX = fp8_max
 MIN_M = 17
 MAX_M = 128
 # (N, K, BM) -> (BN, BK, SK, warps, stages), tuned on MI355X (bench_fp8_rowmajor.py / bench_fp8w_v2.py).
@@ -86,7 +89,7 @@ def _sum_scaled(P, XS, WS, Y, M, N: tl.constexpr, SK: tl.constexpr, B: tl.conste
 
 @torch.no_grad()
 def quantize_weight(weight: torch.Tensor):
-    """(FP8 e4m3 copy [N, K], FP32 per-output-channel scales [N]) of a BF16 weight, or None for other dtypes; the
+    """(FP8 ``F8`` copy [N, K], FP32 per-output-channel scales [N]) of a BF16 weight, or None for other dtypes; the
     copy also serves ``fp8_prefill_gemm`` (any shape), ``fp8_gemm_applies`` keeps the small-M kernel to its tuned shapes."""
     if weight.dtype != torch.bfloat16 or weight.dim() != 2:
         return None
@@ -95,7 +98,7 @@ def quantize_weight(weight: torch.Tensor):
 
 
 def quantize_rows(x: torch.Tensor):
-    """Per-row FP8 e4m3 of ``x [M, K]`` and its FP32 scales [M] (torch; the fused producers do this in-kernel)."""
+    """Per-row FP8 ``F8`` of ``x [M, K]`` and its FP32 scales [M] (torch; the fused producers do this in-kernel)."""
     scale = x.float().abs().amax(1).clamp_min(1e-12) / F8_MAX
     return (x.float() / scale[:, None]).to(F8), scale
 
