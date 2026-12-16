@@ -270,25 +270,23 @@ class XGrammarThinkingGrammar(XGrammarGrammar):
         self.safe_tokens = safe_tokens
         self.thinking_mask_overrides = thinking_mask_overrides
         self.phase = "thinking"
-        self.accept_modes: List[str] = []
+        self._fallback_start: Optional[int] = None
 
     def is_terminated(self):
         return self.phase != "thinking" and super().is_terminated()
 
     def accept_token(self, token: int):
-        if self.is_terminated():
+        if self.phase != "thinking":
+            super().accept_token(token)
             return
-        if (
-            self.phase == "thinking"
-            and 0 <= token < len(self.safe_tokens)
-            and self.safe_tokens[token]
-        ):
+        if 0 <= token < len(self.safe_tokens) and self.safe_tokens[token]:
             self.current_token = token
             self.accepted_tokens.append(token)
-        else:
-            super().accept_token(token)
-            self.phase = "fallback"
-        self.accept_modes.append(self.phase)
+            return
+        fallback_start = len(self.accepted_tokens)
+        super().accept_token(token)
+        self._fallback_start = fallback_start
+        self.phase = "fallback"
 
     def try_accept_tokens(self, tokens: List[int]) -> bool:
         if self.is_terminated():
@@ -308,7 +306,6 @@ class XGrammarThinkingGrammar(XGrammarGrammar):
             ):
                 self.current_token = token
                 self.accepted_tokens.append(token)
-                self.accept_modes.append("thinking")
             else:
                 # A rejected token leaves the xgrammar matcher state unchanged.
                 if not self.matcher.accept_token(token):
@@ -316,10 +313,11 @@ class XGrammarThinkingGrammar(XGrammarGrammar):
                         self.rollback(accepted)
                     self.current_token = current_token
                     return False
+                if self._fallback_start is None:
+                    self._fallback_start = len(self.accepted_tokens)
+                    self.phase = "fallback"
                 self.current_token = token
                 self.accepted_tokens.append(token)
-                self.phase = "fallback"
-                self.accept_modes.append("fallback")
             accepted += 1
         return True
 
@@ -334,14 +332,18 @@ class XGrammarThinkingGrammar(XGrammarGrammar):
     def rollback(self, k: int):
         if k == 0:
             return
-        if not 0 <= k <= len(self.accept_modes):
-            raise ValueError(f"Cannot roll back {k} of {len(self.accept_modes)} tokens")
-        count = self.accept_modes[-k:].count("fallback")
-        if count:
-            self.matcher.rollback(count)
-        del self.accept_modes[-k:]
+        total = len(self.accepted_tokens)
+        if not 0 <= k <= total:
+            raise ValueError(f"Cannot roll back {k} of {total} tokens")
+        if self._fallback_start is not None:
+            new_len = total - k
+            count = total - max(new_len, self._fallback_start)
+            if count:
+                self.matcher.rollback(count)
+            if new_len <= self._fallback_start:
+                self._fallback_start = None
+                self.phase = "thinking"
         del self.accepted_tokens[-k:]
-        self.phase = self.accept_modes[-1] if self.accept_modes else "thinking"
 
     def copy(self):
         return XGrammarThinkingGrammar(

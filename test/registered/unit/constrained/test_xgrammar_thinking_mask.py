@@ -256,5 +256,118 @@ def test_committed_fallback_survives_request_retraction(grammars):
     assert_same_mask(original, req.grammar)
 
 
+class _CountingMatcher:
+    def __init__(self, inner):
+        self._inner = inner
+        self.is_terminated_calls = 0
+
+    def is_terminated(self):
+        self.is_terminated_calls += 1
+        return self._inner.is_terminated()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_fallback_accept_token_single_termination_check_and_exception_safety(grammars):
+    _, _, fast_template = grammars
+    grammar = fast_template.copy()
+    spy = _CountingMatcher(grammar.matcher)
+    grammar.matcher = spy
+
+    # Safe thinking token touches neither is_terminated nor fallback boundary.
+    grammar.accept_token(ord("a"))
+    assert spy.is_terminated_calls == 0
+    assert grammar.phase == "thinking"
+    assert grammar._fallback_start is None
+
+    # Rejected transition token preserves thinking phase and _fallback_start.
+    with pytest.raises(ValueError):
+        grammar.accept_token(259)
+    assert spy.is_terminated_calls == 0
+    assert grammar.phase == "thinking"
+    assert grammar._fallback_start is None
+    assert grammar.accepted_tokens == [ord("a")]
+
+    # Accepted transition token enters fallback at index 1.
+    grammar.accept_token(256)
+    assert spy.is_terminated_calls == 0
+    assert grammar.phase == "fallback"
+    assert grammar._fallback_start == 1
+
+    # Fallback accept_token checks matcher.is_terminated() exactly once.
+    grammar.accept_token(ord("H"))
+    assert spy.is_terminated_calls == 1
+    assert grammar.phase == "fallback"
+    assert grammar._fallback_start == 1
+
+    # Rejected fallback token raises and leaves _fallback_start/phase intact.
+    spy.is_terminated_calls = 0
+    with pytest.raises(ValueError):
+        grammar.accept_token(0xFF)
+    assert spy.is_terminated_calls == 1
+    assert grammar.phase == "fallback"
+    assert grammar._fallback_start == 1
+    assert grammar.accepted_tokens == [ord("a"), 256, ord("H")]
+
+    # Terminating token and subsequent terminated no-op each check once.
+    spy.is_terminated_calls = 0
+    grammar.accept_token(259)
+    assert spy.is_terminated_calls == 1
+    assert grammar.is_terminated()
+
+    spy.is_terminated_calls = 0
+    grammar.accept_token(ord("x"))
+    assert spy.is_terminated_calls == 1
+    assert grammar.phase == "fallback"
+    assert grammar._fallback_start == 1
+    assert grammar.accepted_tokens == [ord("a"), 256, ord("H"), 259]
+
+
+def test_fallback_boundary_rollback_and_try_accept_tokens(grammars):
+    _, template, fast_template = grammars
+    seq = [ord("a"), ord("b"), 256, ord("H"), ord("i")]
+
+    # Within fallback -> exact boundary -> past boundary -> full rollback.
+    for k, expected_phase, expected_start in [
+        (1, "fallback", 2),
+        (3, "thinking", None),
+        (4, "thinking", None),
+        (5, "thinking", None),
+    ]:
+        g = fast_template.copy()
+        ref = template.copy()
+        for t in seq:
+            g.accept_token(t)
+        g.rollback(k)
+        for t in seq[: len(seq) - k]:
+            ref.accept_token(t)
+        assert g.phase == expected_phase
+        assert g._fallback_start == expected_start
+        assert g.accepted_tokens == seq[: len(seq) - k]
+        assert_same_mask(ref, g)
+
+    # Out-of-range rollback raises ValueError.
+    g = fast_template.copy()
+    g.accept_token(ord("a"))
+    with pytest.raises(ValueError):
+        g.rollback(-1)
+    with pytest.raises(ValueError):
+        g.rollback(2)
+
+    # Failed try_accept_tokens crossing thinking -> fallback restores state cleanly.
+    for failing_probe in ([ord("b"), 256, 0xFF], [ord("b"), 256, 259, ord("H")]):
+        g = fast_template.copy()
+        ref = template.copy()
+        g.accept_token(ord("a"))
+        ref.accept_token(ord("a"))
+        assert not g.try_accept_tokens(failing_probe)
+        assert g.phase == "thinking"
+        assert g._fallback_start is None
+        assert g.accepted_tokens == [ord("a")]
+        assert g.current_token == ord("a")
+        assert_same_mask(ref, g)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
