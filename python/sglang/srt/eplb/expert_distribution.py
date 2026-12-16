@@ -1038,16 +1038,20 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         outputs: Dict[str, Any],
     ):
         super().append(forward_pass_id, gatherer_key, single_pass_data, outputs)
-        # Can optimize if overhead here is large
         # Every layer routed this pass through the placement still live now: a
         # per-layer refresh commits before its layer routes, at most once a pass.
-        logical_count = _convert_global_physical_count_to_logical_count(
-            single_pass_data["global_physical_count"].unsqueeze(0),
-            num_layers=self._expert_location_metadata.num_layers,
-            num_logical_experts=self._expert_location_metadata.num_logical_experts,
-            physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
+        metadata = self._expert_location_metadata
+        # DeepEP normal reports stat_approx as host counts.
+        physical = single_pass_data["global_physical_count"].to(
+            device=metadata.physical_to_logical_map.device, dtype=torch.int32
         )
-        self._logical_count_of_buffered_step.append(logical_count[0])
+        logical = _convert_global_physical_count_to_logical_count(
+            physical,
+            num_layers=metadata.num_layers,
+            num_logical_experts=metadata.num_logical_experts,
+            physical_to_logical_map=metadata.physical_to_logical_map,
+        )
+        self._logical_count_of_buffered_step.append(logical)
 
     def reset(self):
         super().reset()
@@ -1207,26 +1211,17 @@ class _InfiniteBuffer(_Buffer):
 
 
 def _convert_global_physical_count_to_logical_count(
-    # (whatever, num_layers, num_physical_experts)
+    # (..., num_layers, num_physical_experts)
     global_physical_count: torch.Tensor,
     num_layers: int,
     num_logical_experts: int,
     physical_to_logical_map: torch.Tensor,
 ):
-    dim_extra, _, _ = global_physical_count.shape
-    dtype = global_physical_count.dtype
-    device = global_physical_count.device
-    logical_count = torch.zeros(
-        (dim_extra, num_layers, num_logical_experts), dtype=dtype, device=device
+    logical = global_physical_count.new_zeros(
+        (*global_physical_count.shape[:-2], num_layers, num_logical_experts)
     )
-    logical_count.scatter_add_(
-        dim=2,
-        index=physical_to_logical_map.unsqueeze(0)
-        .expand(dim_extra, -1, -1)
-        .to(torch.int64),
-        src=global_physical_count,
-    )
-    return logical_count
+    index = physical_to_logical_map.long().expand_as(global_physical_count)
+    return logical.scatter_add_(-1, index, global_physical_count)
 
 
 def compute_gpu_physical_count(

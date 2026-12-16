@@ -322,6 +322,40 @@ def test_fault_placement_excludes_reserved_ranks(algorithm):
 # ---------------------------------------------------------------------------
 
 
+def test_stat_approx_moves_host_counts_to_the_placement_device():
+    from sglang.srt.eplb import expert_distribution as ed
+
+    # Stand in for a CUDA placement without requiring a GPU on CPU CI.
+    metadata = SimpleNamespace(
+        num_layers=1,
+        num_physical_experts=4,
+        num_local_physical_experts=2,
+        num_logical_experts=2,
+        physical_to_logical_map=torch.empty((1, 4), device="meta", dtype=torch.long),
+    )
+    with (
+        get_context().override_server_args(
+            device="cpu",
+            moe_a2a_backend="deepep",
+            deepep_mode="normal",
+            expert_distribution_recorder_mode="stat_approx",
+            expert_distribution_recorder_buffer_size=1,
+            expert_balancedness_report_mode="off",
+        ),
+        patch("torch.distributed.get_rank", return_value=0),
+    ):
+        gatherer = ed._SinglePassGatherer.init_new(metadata, rank=0)
+        gatherer.on_deepep_dispatch_normal(0, [7, 5], None, None, None)
+        accumulator = ed._StatAccumulator(metadata, rank=0)
+        with patch.object(
+            accumulator._logical_count_of_buffered_step, "append"
+        ) as write:
+            accumulator.append(0, "primary", gatherer.collect(), {})
+    (logical,) = write.call_args.args
+    assert logical.device == metadata.physical_to_logical_map.device
+    assert logical.dtype == torch.int32
+
+
 @pytest.mark.parametrize("buffer_size", [2, -1])
 def test_recorded_counts_survive_a_slot_changing_occupant(buffer_size):
     from sglang.srt.eplb import expert_distribution as ed
