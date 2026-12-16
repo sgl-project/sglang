@@ -17,9 +17,10 @@ import unittest
 import urllib.request
 from multiprocessing import spawn
 from types import SimpleNamespace
+from typing import cast
 from unittest import mock
 
-from uvicorn.config import LOGGING_CONFIG
+from uvicorn.config import LOGGING_CONFIG, STARTUP_FAILURE, Config
 
 from sglang.srt.entrypoints import http_server, uvicorn_worker_spawn
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -76,8 +77,9 @@ def _free_port():
 class TestUvicornWorkerSpawn(CustomTestCase):
     def test_media_worker_slots_survive_replacement_and_scaling(self):
         devices = ((2, "GPU-A"), (1, "GPU-B"), (2, "GPU-A"))
-        app = uvicorn_worker_spawn.MediaWorkerApp("example:app", devices, {})
-        config = SimpleNamespace(app=app, workers=3, timeout_worker_healthcheck=1)
+        config = uvicorn_worker_spawn.MediaWorkerConfig(
+            "example:app", devices, workers=3, log_config=None
+        )
 
         failed_config = None
 
@@ -94,10 +96,10 @@ class TestUvicornWorkerSpawn(CustomTestCase):
         ):
             supervisor = http_server._SigquitForwardingMultiprocess(config, sockets=[])
             supervisor.init_processes()
-            workers = supervisor.processes
+            workers = cast(list[mock.Mock], supervisor.processes)
             configs = [p.config for p in workers]
-            self.assertEqual(tuple(c.app.device for c in configs), devices)
-            self.assertIsNone(app.device)
+            self.assertEqual(tuple(c.device for c in configs), devices)
+            self.assertIsNone(config.device)
 
             first, middle, last = workers
             first.is_alive.return_value = last.is_alive.return_value = False
@@ -124,7 +126,7 @@ class TestUvicornWorkerSpawn(CustomTestCase):
             supervisor.handle_ttin()
             supervisor.handle_ttin()
             self.assertEqual(supervisor.processes_num, 3)
-            self.assertEqual(tuple(p.config.app.device for p in workers), devices)
+            self.assertEqual(tuple(p.config.device for p in workers), devices)
 
     def test_unconfigured_custom_launcher_keeps_original_spawn(self):
         original = spawn.get_preparation_data
@@ -134,14 +136,19 @@ class TestUvicornWorkerSpawn(CustomTestCase):
                 "_launched_by_sglang_entrypoint",
                 return_value=False,
             ),
-            uvicorn_worker_spawn.worker_app("example:app", None, 2) as app,
+            uvicorn_worker_spawn.worker_config(
+                "example:app", None, workers=2, log_config=None
+            ) as config,
         ):
-            self.assertEqual(app, "example:app")
+            self.assertIs(type(config), Config)
+            self.assertEqual(config.app, "example:app")
             self.assertIs(spawn.get_preparation_data, original)
 
     def test_gpu_assignment_count(self):
         with self.assertRaisesRegex(ValueError, "one GPU assignment"):
-            with uvicorn_worker_spawn.worker_app("example:app", ((2, "GPU-A"),), 2):
+            with uvicorn_worker_spawn.worker_config(
+                "example:app", ((2, "GPU-A"),), workers=2, log_config=None
+            ):
                 self.fail("Invalid assignments reached the supervisor")
 
     def test_gpu_mask_precedes_custom_launcher_and_app_import(self):
@@ -162,62 +169,175 @@ class TestUvicornWorkerSpawn(CustomTestCase):
             ),
             mock.patch("ctypes.CDLL") as driver,
             mock.patch.object(spawn, "prepare", side_effect=record),
-            mock.patch("uvicorn.importer.import_from_string", side_effect=record),
-            uvicorn_worker_spawn.worker_app("example:app", devices, 2) as app,
+            mock.patch.object(Config, "load", side_effect=lambda: record(config.app)),
+            uvicorn_worker_spawn.worker_config(
+                "example:app", devices, workers=2, log_config=None
+            ) as config,
         ):
             driver.return_value.cuDeviceGetCount.return_value = 3
+            driver.return_value.cuInit.return_value = 0
             data = spawn.get_preparation_data("worker")
             self.assertFalse(set(data).intersection(_MAIN_KEYS))
-            self.assertTrue(set(app.launcher).intersection(_MAIN_KEYS))
+            assert isinstance(config, uvicorn_worker_spawn.MediaWorkerConfig)
+            self.assertTrue(set(config.launcher).intersection(_MAIN_KEYS))
             self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "0,1,2")
-            app.device = devices[0]
-            app()
+            config.device = devices[0]
+            config.get_loop_factory()
+            self.assertEqual(events, [(config.launcher, "GPU-A")])
+            config.load()
             self.assertEqual(uvicorn_worker_spawn.worker_gpu, devices[0])
             self.assertEqual(
-                events, [(app.launcher, "GPU-A"), ("example:app", "GPU-A")]
+                events, [(config.launcher, "GPU-A"), ("example:app", "GPU-A")]
             )
         self.assertIs(spawn.get_preparation_data, original)
+
+    def test_launcher_cannot_redirect_worker_or_replace_shutdown_handler(self):
+        config = uvicorn_worker_spawn.MediaWorkerConfig(
+            "example:app", ((1, "GPU-B"),), workers=1, log_config=None
+        )
+        config.device = config.devices[0]
+        config.launcher = {"init_main_from_path": "custom.py"}
+        original = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, original)
+
+        def replay(_):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-A"
+
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch.object(uvicorn_worker_spawn, "worker_gpu", None),
+            mock.patch("ctypes.CDLL") as driver,
+            mock.patch.object(spawn, "prepare", side_effect=replay),
+            mock.patch.object(Config, "load") as load,
+        ):
+            driver.return_value.cuDeviceGetCount.return_value = 3
+            driver.return_value.cuInit.return_value = 0
+            with (
+                self.assertLogs("uvicorn.error", level="ERROR") as logs,
+                self.assertRaises(SystemExit),
+            ):
+                config.load()
+            self.assertIn("changed CUDA_VISIBLE_DEVICES", logs.output[0])
+            self.assertIs(signal.getsignal(signal.SIGTERM), original)
+            load.assert_not_called()
+
+    def test_uvicorn_resolves_custom_app_factory(self):
+        async def app(scope, receive, send):
+            pass
+
+        factory = mock.Mock(return_value=app)
+        config = uvicorn_worker_spawn.MediaWorkerConfig(
+            "custom:factory",
+            ((1, "GPU-B"),),
+            workers=1,
+            log_config=None,
+            proxy_headers=False,
+        )
+        with (
+            mock.patch.dict(sys.modules, custom=SimpleNamespace(factory=factory)),
+            mock.patch.dict(os.environ),
+            mock.patch.object(uvicorn_worker_spawn, "worker_gpu", None),
+            mock.patch("ctypes.CDLL") as driver,
+        ):
+            config.device = config.devices[0]
+            driver.return_value.cuDeviceGetCount.return_value = 3
+            driver.return_value.cuInit.return_value = 0
+            config.load()
+        factory.assert_called_once_with()
+        self.assertIs(config.loaded_app, app)
+
+    def test_reject_mask_change_in_app_factory(self):
+        def factory():
+            os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-A"
+            return mock.Mock()
+
+        config = uvicorn_worker_spawn.MediaWorkerConfig(
+            "custom:factory", ((1, "GPU-B"),), workers=1, log_config=None
+        )
+        config.device = config.devices[0]
+        with (
+            mock.patch.dict(sys.modules, custom=SimpleNamespace(factory=factory)),
+            mock.patch.dict(os.environ),
+            mock.patch.object(uvicorn_worker_spawn, "worker_gpu", None),
+            mock.patch("ctypes.CDLL") as driver,
+            self.assertLogs("uvicorn.error", level="ERROR") as logs,
+            self.assertRaises(SystemExit) as failure,
+        ):
+            driver.return_value.cuDeviceGetCount.return_value = 3
+            driver.return_value.cuInit.return_value = 0
+            config.load()
+        self.assertIn("changed CUDA_VISIBLE_DEVICES", logs.output[0])
+        self.assertEqual(failure.exception.code, STARTUP_FAILURE)
+
+    def test_launcher_and_factory_exit_stop_worker_restarts(self):
+        for stage in ("launcher", "factory"):
+            with (
+                self.subTest(stage=stage),
+                mock.patch.dict(os.environ),
+                mock.patch.object(uvicorn_worker_spawn, "worker_gpu", None),
+                mock.patch("ctypes.CDLL") as driver,
+                mock.patch.object(spawn, "prepare", side_effect=SystemExit(2)),
+                mock.patch.object(Config, "load", side_effect=SystemExit(2)) as load,
+            ):
+                driver.return_value.cuDeviceGetCount.return_value = 3
+                driver.return_value.cuInit.return_value = 0
+                config = uvicorn_worker_spawn.MediaWorkerConfig(
+                    "example:app", ((1, "GPU-B"),), workers=1, log_config=None
+                )
+                config.device = config.devices[0]
+                if stage == "launcher":
+                    config.launcher = {"init_main_from_path": "launcher.py"}
+                config.get_loop_factory()
+                with (
+                    self.assertLogs("uvicorn.error", level="ERROR"),
+                    self.assertRaises(SystemExit) as failure,
+                ):
+                    config.load()
+                self.assertEqual(failure.exception.code, STARTUP_FAILURE)
+                self.assertEqual(load.called, stage == "factory")
+                self.assertIsNone(uvicorn_worker_spawn.worker_gpu)
 
     def test_initialized_driver_prevents_late_remap(self):
         with (
             mock.patch("ctypes.CDLL") as driver,
             mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0,1"),
-            uvicorn_worker_spawn.worker_app("example:app", ((1, "GPU-B"),), 1) as app,
+            uvicorn_worker_spawn.worker_config(
+                "example:app", ((1, "GPU-B"),), workers=1, log_config=None
+            ) as config,
         ):
+            assert isinstance(config, uvicorn_worker_spawn.MediaWorkerConfig)
+            config.device = config.devices[0]
             driver.return_value.cuDeviceGetCount.return_value = 0
             with (
                 self.assertLogs("uvicorn.error", level="ERROR") as logs,
                 self.assertRaises(SystemExit),
             ):
-                app()
+                config.load()
             self.assertIn('if __name__ == "__main__":', logs.output[0])
             self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "0,1")
 
     def test_http_server_starts_uvicorn_workers_inside_the_context(self):
         self._check_worker_startup(None)
 
-    def test_http_server_passes_devices_to_worker_factory(self):
+    def test_http_server_passes_devices_to_worker_config(self):
         self._check_worker_startup(((2, "GPU-A"), (1, "GPU-B")))
 
     def _check_worker_startup(self, devices):
         original = spawn.get_preparation_data
         main_keys_seen_by_workers = []
 
-        def fake_run_uvicorn_workers(app_path, **kwargs):
-            def run():
-                data = spawn.get_preparation_data("worker")
-                main_keys_seen_by_workers.append([k for k in _MAIN_KEYS if k in data])
-
+        def fake_run_uvicorn_workers(config, **kwargs):
+            data = spawn.get_preparation_data("worker")
+            main_keys_seen_by_workers.append([k for k in _MAIN_KEYS if k in data])
+            self.assertIsInstance(config.app, str)
+            self.assertFalse(config.factory)
             if devices is None:
-                self.assertIsInstance(app_path, str)
-                self.assertNotIn("factory", kwargs)
-                run()
+                self.assertIs(type(config), Config)
             else:
-                self.assertTrue(kwargs["factory"])
-                self.assertEqual(app_path.devices, devices)
-                run()
-                self.assertIsNone(app_path.device)
-                self.assertEqual(app_path.launcher, {})
+                self.assertEqual(config.devices, devices)
+                self.assertIsNone(config.device)
+                self.assertEqual(config.launcher, {})
 
         serving = SimpleNamespace(
             tokenizer_worker_num=2,

@@ -152,8 +152,8 @@ from sglang.srt.entrypoints.systemone.protocol import (
 )
 from sglang.srt.entrypoints.systemone.serving import SystemOneServing
 from sglang.srt.entrypoints.uvicorn_worker_spawn import (
-    MediaWorkerApp,
-    worker_app,
+    MediaWorkerConfig,
+    worker_config,
 )
 from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
@@ -2971,24 +2971,23 @@ class _SigquitForwardingMultiprocess(Multiprocess):
 
     def _add_media_worker(self) -> None:
         config = copy.copy(self.config)
-        device = config.app.devices[len(self.processes)]
-        config.app = dataclasses.replace(config.app, device=device)
+        assert isinstance(config, MediaWorkerConfig)
+        config.device = config.devices[len(self.processes)]
         # The original supervisor owns the first reserved SO_REUSEPORT socket.
         worker = multiprocess.Process(config, self.sockets)
         worker.start()
         self.processes.append(worker)
 
     def init_processes(self) -> None:
-        if not isinstance(self.config.app, MediaWorkerApp):
+        if not isinstance(self.config, MediaWorkerConfig):
             return super().init_processes()
         for _ in range(self.processes_num):
             self._add_media_worker()
 
     def handle_ttin(self) -> None:
-        app = self.config.app
-        if not isinstance(app, MediaWorkerApp):
+        if not isinstance(self.config, MediaWorkerConfig):
             return super().handle_ttin()
-        if len(self.processes) >= len(app.devices):
+        if len(self.processes) >= len(self.config.devices):
             logger.warning("All configured media worker GPU slots are in use")
             return
         self._add_media_worker()
@@ -3011,12 +3010,12 @@ class _SigquitForwardingMultiprocess(Multiprocess):
             self.processes[index] = view.processes[0]
 
     def restart_all(self) -> None:
-        if not isinstance(self.config.app, MediaWorkerApp):
+        if not isinstance(self.config, MediaWorkerConfig):
             return super().restart_all()
         self._visit_media_workers(Multiprocess.restart_all)
 
     def keep_subprocess_alive(self) -> None:
-        if not isinstance(self.config.app, MediaWorkerApp):
+        if not isinstance(self.config, MediaWorkerConfig):
             return super().keep_subprocess_alive()
         self._visit_media_workers(Multiprocess.keep_subprocess_alive)
 
@@ -3029,12 +3028,9 @@ class _SigquitForwardingMultiprocess(Multiprocess):
 
 
 def _run_uvicorn_workers(
-    app_path: str | MediaWorkerApp,
-    reserved_socket: Optional[socket.socket] = None,
-    **uvicorn_options,
+    config: uvicorn.Config, reserved_socket: Optional[socket.socket] = None
 ) -> None:
     """What ``uvicorn.run()`` does for workers > 1, minus its SIGQUIT trap."""
-    config = uvicorn.Config(app_path, **uvicorn_options)
     if reserved_socket is None:
         sockets = [config.bind_socket()]
     else:
@@ -3597,15 +3593,12 @@ def _setup_and_run_http_server(
                     "ssl_ca_certs": get_serving().ssl_ca_certs,
                     "ssl_keyfile_password": get_serving().ssl_keyfile_password,
                 }
-                with worker_app(
-                    app_path, worker_gpu_devices, uvicorn_options["workers"]
-                ) as worker_target:
-                    if isinstance(worker_target, MediaWorkerApp):
-                        uvicorn_options["factory"] = True
+                with worker_config(
+                    app_path, worker_gpu_devices, **uvicorn_options
+                ) as config:
                     if get_serving().enable_http_worker_reuseport:
                         if reserved_socket is not None:
                             reserved_socket.close()
-                        config = uvicorn.Config(worker_target, **uvicorn_options)
                         supervisor = _ReusePortMultiprocess(config)
                         logger.info(
                             f"Uvicorn running on {config.host}:{config.port} "
@@ -3613,11 +3606,7 @@ def _setup_and_run_http_server(
                         )
                         supervisor.run()
                     else:
-                        _run_uvicorn_workers(
-                            worker_target,
-                            reserved_socket=reserved_socket,
-                            **uvicorn_options,
-                        )
+                        _run_uvicorn_workers(config, reserved_socket=reserved_socket)
             # Close the dedicated metrics server (and its exposition helper) before
             # _shutdown_schedulers_after_http_workers sweeps descendant processes.
             metrics_stack.close()
