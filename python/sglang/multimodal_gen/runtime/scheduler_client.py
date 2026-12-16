@@ -72,6 +72,19 @@ _CONTROL_REQ_TYPES = (
 )
 
 
+def _load_scheduler_reply(server_args, payload):
+    if getattr(server_args, "stage_deployment", None):
+        from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
+            load_reply,
+        )
+
+        reply = load_reply(payload)
+        if not isinstance(reply, OutputBatch):
+            raise ValueError("Invalid deployment scheduler reply")
+        return reply
+    return pickle.loads(payload)
+
+
 def _configure_recv_timeout(socket: Any, timeout_ms: int | None) -> None:
     if timeout_ms is None:
         return
@@ -243,7 +256,12 @@ class SchedulerClient:
                             poll_timeout_ms = min(poll_timeout_ms, remaining_ms)
                         if socket.poll(poll_timeout_ms, zmq.POLLIN):
                             break
-                output_batch = socket.recv_pyobj()
+                if getattr(self.server_args, "stage_deployment", None):
+                    output_batch = _load_scheduler_reply(
+                        self.server_args, socket.recv()
+                    )
+                else:
+                    output_batch = socket.recv_pyobj()
                 _materialize_output_batch_file_refs(output_batch)
                 _materialize_local_cuda_refs(endpoint, output_batch)
                 return output_batch
@@ -300,7 +318,7 @@ class SchedulerClient:
             try:
                 ping_socket.connect(endpoint)
                 ping_socket.send_pyobj({"method": "ping"})
-                ping_socket.recv_pyobj()
+                ping_socket.recv()
             except zmq.error.Again:
                 return False
             finally:
@@ -406,7 +424,7 @@ class AsyncSchedulerClient:
                 socket.connect(endpoint)
                 await socket.send(pickle.dumps(_prepare_local_payload(endpoint, batch)))
                 payload = await socket.recv()
-                output_batch = pickle.loads(payload)
+                output_batch = _load_scheduler_reply(self.server_args, payload)
                 _materialize_output_batch_file_refs(output_batch)
                 _materialize_local_cuda_refs(endpoint, output_batch)
                 return output_batch
