@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import _register_op, register_kernel
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
-    CapabilityRequirement,
+    CUDA_SM12X,
+    CUDA_SM89_PLUS,
+    HIP_ONLY,
     KernelBackend,
     KernelSpec,
 )
@@ -16,14 +18,8 @@ from sglang.kernels.spec import (
 if TYPE_CHECKING:
     import torch
 
-
-register_kernel(
-    KernelSpec(
-        op="quantization.groupwise_int8_dequant",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.quantization.groupwise_int8_dequant:groupwise_int8_dequant",
-        capabilities=CUDA_ONLY,
-    )
+_register_op(
+    "quantization.groupwise_int8_dequant", KernelBackend.TRITON, capabilities=CUDA_ONLY
 )
 
 
@@ -50,14 +46,18 @@ for _name in (
     )
 del _name
 
-register_kernel(
-    KernelSpec(
-        op="quantization.per_token_group_quant",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.quantization.per_token_group_quant:per_token_group_quant",
+_register_op(
+    "quantization.per_token_group_quant", KernelBackend.JIT, capabilities=CUDA_ONLY
+)
+
+for _name in ("pack_moe_fp8", "unpack_moe_fp8"):
+    _register_op(
+        f"quantization.{_name}",
+        KernelBackend.TRITON,
+        module="moe_fp8_packet",
         capabilities=CUDA_ONLY,
     )
-)
+del _name
 
 
 def sgl_per_token_quant_fp8(
@@ -125,89 +125,44 @@ _TRITON_KERNELS = [
     ("mxfp8_amd_gfx95", "mxfp8_e4m3_quantize"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
-    register_kernel(
-        KernelSpec(
-            op=f"quantization.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.quantization.{_mod}:{_fn}",
-        )
-    )
+    _register_op(f"quantization.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
-register_kernel(
-    KernelSpec(
-        op="quantization.mxfp8_quantize_swizzled",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.quantization.mxfp8_swizzled_triton:mxfp8_quantize_swizzled",
-        capabilities=CUDA_ONLY,
-    )
+_register_op(
+    "quantization.mxfp8_quantize_swizzled",
+    KernelBackend.TRITON,
+    module="mxfp8_swizzled_triton",
+    capabilities=CUDA_ONLY,
 )
-
-register_kernel(
-    KernelSpec(
-        op="quantization.mxfp8_group_quant",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.quantization.mxfp8_group_quant:mxfp8_group_quant",
-        capabilities=CUDA_ONLY,
-    )
+_register_op(
+    "quantization.mxfp8_group_quant", KernelBackend.JIT, capabilities=CUDA_ONLY
 )
-
-register_kernel(
-    KernelSpec(
-        op="quantization.mxfp4_dequant",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.quantization.mxfp4_dequant:mxfp4_dequant",
-        capabilities=CUDA_ONLY,
-    )
+_register_op("quantization.mxfp4_dequant", KernelBackend.JIT, capabilities=CUDA_ONLY)
+_register_op(
+    "quantization.quantize_fp4_indexer_tensor",
+    KernelBackend.TRITON,
+    module="fp4_indexer_quant",
 )
-
-register_kernel(
-    KernelSpec(
-        op="quantization.quantize_fp4_indexer_tensor",
-        backend=KernelBackend.TRITON,
-        target=(
-            "sglang.kernels.ops.quantization.fp4_indexer_quant"
-            ":quantize_fp4_indexer_tensor"
-        ),
-    )
+_register_op(
+    "quantization.downcast_to_mxfp4",
+    KernelBackend.TRITON,
+    module="sail_mxfp4",
+    capabilities=CUDA_SM89_PLUS,
 )
-
-register_kernel(
-    KernelSpec(
-        op="quantization.downcast_to_mxfp4",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.quantization.sail_mxfp4:downcast_to_mxfp4",
-        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
-    )
-)
-
-register_kernel(
-    KernelSpec(
-        op="quantization.preprocess_mxfp4_w4a16_mma_scales",
-        backend=KernelBackend.TORCH,
-        target=(
-            "sglang.kernels.ops.quantization.sail_mxfp4"
-            ":preprocess_mxfp4_w4a16_mma_scales"
-        ),
-    )
+_register_op(
+    "quantization.preprocess_mxfp4_w4a16_mma_scales",
+    KernelBackend.TORCH,
+    module="sail_mxfp4",
 )
 
 # act_quant also has a TileLang implementation (act_quant_tilelang, used on HIP);
 # KernelBackend has no TileLang provenance, so only the Triton one is inventoried.
-register_kernel(
-    KernelSpec(
-        op="quantization.act_quant",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.quantization.act_quant_triton:act_quant",
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="quantization.split_fp32_to_bf16x3",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.quantization.bf16x3_split:split_fp32_to_bf16x3",
-        capabilities=CUDA_ONLY,
-    )
+_register_op("quantization.act_quant", KernelBackend.TRITON, module="act_quant_triton")
+_register_op(
+    "quantization.split_fp32_to_bf16x3",
+    KernelBackend.TRITON,
+    module="bf16x3_split",
+    capabilities=CUDA_ONLY,
 )
 
 
@@ -221,13 +176,8 @@ _MUSE_SPARK_GFX950_KERNELS = [
     ),
 ]
 for _mod, _fn, _desc in _MUSE_SPARK_GFX950_KERNELS:
-    register_kernel(
-        KernelSpec(
-            op=f"quantization.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.quantization.{_mod}:{_fn}",
-            capabilities=frozenset({CapabilityRequirement.HIP}),
-        )
+    _register_op(
+        f"quantization.{_fn}", KernelBackend.TRITON, module=_mod, capabilities=HIP_ONLY
     )
 del _mod, _fn, _desc
 register_kernel(
@@ -235,8 +185,18 @@ register_kernel(
         op="quantization.inkling2_mxfp8_weight_scales_sm120",
         backend=KernelBackend.TORCH,
         target="sglang.kernels.ops.quantization.inkling2_mxfp8_scales_sm120:mxfp8_weight_scales",
-        capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))}
-        ),
+        capabilities=CUDA_SM12X,
     )
 )
+# E4M3 rows with one FP32 scale per (token, head), grouped by rank for a Ulysses
+# all-to-all (multimodal_gen's FP8 exchange).
+for _fn in ("quantize_records", "dequantize_records"):
+    register_kernel(
+        KernelSpec(
+            op=f"quantization.ulysses_fp8_{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.quantization.ulysses_fp8:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn

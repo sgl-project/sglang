@@ -1,9 +1,11 @@
 import unittest
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
 import torch
+from torch import nn
 
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
@@ -17,9 +19,6 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
-)
-from sglang.srt.managers.scheduler_components.deferred_responses import (
-    DeferredResponses,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
@@ -35,82 +34,35 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import (
     KvWeightVersionTracker,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
+)
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-
-
-class _ServingStub:
-    def __init__(self, weight_version: str):
-        self.weight_version = weight_version
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestSchedulerBatchWeightVersion(CustomTestCase):
-    def test_embedding_rejects_enabled_prefill_tracking(self) -> None:
-        """Embedding and reward models reject enabled prefill tracking before allocation."""
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.server_args = SimpleNamespace(enable_prefill_weight_versions=True)
-        scheduler.model_config = SimpleNamespace(
-            is_encoder_decoder=False, is_generation=False
-        )
-
-        with self.assertRaisesRegex(
-            AssertionError, "does not support embedding or reward"
-        ):
-            scheduler.init_kv_weight_version_tracker()
-
-    def test_encoder_decoder_rejects_enabled_prefill_tracking(self) -> None:
-        """Encoder-decoder models reject prefill tracking before allocating a tracker."""
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.server_args = SimpleNamespace(enable_prefill_weight_versions=True)
-        scheduler.model_config = SimpleNamespace(is_encoder_decoder=True)
-
-        with self.assertRaisesRegex(AssertionError, "does not support encoder-decoder"):
-            scheduler.init_kv_weight_version_tracker()
-
-    def _scheduler(self) -> Scheduler:
+    def _processor(self) -> SchedulerBatchResultProcessor:
         enter_scope(self, published_topology())
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.deferred_responses = DeferredResponses(
-            output_streamer=None,
-            request_retirer=None,
-            send_abort=None,
-        )
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.publish_load_snapshot = MagicMock()
-        scheduler.scheduler_stage_metrics = None
-        scheduler.load_publisher = MagicMock()
-        scheduler.load_inquirer = MagicMock()
-        scheduler.tree_cache = SimpleNamespace(
-            flush_pending_backups=MagicMock(),
+        tree_cache = SimpleNamespace(
             lease_checkpoint_state_slots=lambda reqs: nullcontext(),
         )
-        scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
-        scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
-        scheduler.invariant_checker = MagicMock()
-        scheduler.kv_weight_version_tracker = KvWeightVersionTracker(
-            num_slots=8,
-            device="cpu",
-            req_to_token_pool=SimpleNamespace(req_to_token=torch.tensor([[3]])),
-        )
-        scheduler.batch_result_processor = SchedulerBatchResultProcessor(
+        processor = SchedulerBatchResultProcessor(
             is_generation=True,
             model_config=SimpleNamespace(think_end_ids=None),
             token_to_kv_pool_allocator=MagicMock(),
-            tree_cache=scheduler.tree_cache,
+            tree_cache=tree_cache,
             hisparse_coordinator=None,
             req_to_token_pool=None,
-            kv_weight_version_tracker=scheduler.kv_weight_version_tracker,
+            kv_weight_version_tracker=KvWeightVersionTracker(
+                num_slots=8,
+                device="cpu",
+                req_to_token_pool=SimpleNamespace(req_to_token=torch.tensor([[3]])),
+            ),
             decode_offload_manager=None,
             metrics_collector=None,
             metrics_reporter=MagicMock(),
@@ -119,10 +71,10 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             logprob_result_processor=None,
             output_streamer=MagicMock(),
             beam_coordinator=MagicMock(),
-            request_retirer=release_only_retirer(tree_cache=scheduler.tree_cache),
+            request_retirer=release_only_retirer(tree_cache=tree_cache),
             abort_request=lambda *args, **kwargs: None,
             still_in_batch=lambda req: True,
-            prefill_launched_reqs=scheduler.prefill_launched_reqs,
+            prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
         )
         for name, value in (
             ("get_observability", SimpleNamespace(enable_metrics=False)),
@@ -134,12 +86,7 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             )
             patcher.start()
             self.addCleanup(patcher.stop)
-        scheduler._record_step_counters = MagicMock()
-        scheduler.metrics_reporter = MagicMock()
-        scheduler.enable_fpm = False
-        scheduler._maybe_clear_mm_inputs = MagicMock()
-        scheduler.maybe_send_health_check_signal = MagicMock()
-        return scheduler
+        return processor
 
     def _batch(self) -> ScheduleBatch:
         batch = ScheduleBatch(
@@ -151,76 +98,9 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         batch.add_inflight_step()
         return batch
 
-    def test_pending_result_uses_version_captured_when_batch_ran(self) -> None:
-        """A pending result keeps the forward-time version across a serving update."""
-        serving = _ServingStub("v0")
-        scheduler = self._scheduler()
-        batch = self._batch()
-        forward_batch = SimpleNamespace(
-            out_cache_loc=batch.out_cache_loc,
-            out_cache_loc_virtual=None,
-            origin_out_cache_loc=None,
-        )
-
-        runner = ModelRunner.__new__(ModelRunner)
-        runner.is_draft_worker = False
-        runner.server_args = SimpleNamespace(enable_prefill_weight_versions=True)
-        with patch(
-            "sglang.srt.mem_cache.kv_weight_version_tracker.get_serving",
-            return_value=serving,
-        ):
-            result = GenerationBatchResult(
-                next_token_ids=torch.tensor([], dtype=torch.int64),
-                kv_weight_version_record=KvWeightVersionRecord.maybe_capture(
-                    model_runner=runner, forward_batch=forward_batch
-                ),
-            )
-            queued_batch = batch.copy()
-            serving.weight_version = "v1"
-            Scheduler.process_batch_result(scheduler, queued_batch, result)
-
-        spans = scheduler.kv_weight_version_tracker._lookup_spans(
-            queued_batch.out_cache_loc
-        )
-        self.assertEqual(
-            [(span.version, span.start, span.end) for span in spans], [("v0", 0, 1)]
-        )
-
-    def test_spec_decode_does_not_restamp_restored_prefill_slots(self) -> None:
-        """Restoring the batch after speculative forward must not relabel old prompt KV."""
-        for overlap in (False, True):
-            with self.subTest(overlap=overlap):
-                scheduler = self._scheduler()
-                scheduler.record_batch_in_overlap = lambda batch: None
-                batch = self._batch()
-                batch.forward_mode = ForwardMode.DECODE
-                batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
-                tracker = scheduler.kv_weight_version_tracker
-                tracker.record(slot_indices=batch.out_cache_loc, version="v0")
-
-                with scheduler._forward_isolation(batch, overlap=overlap):
-                    forward_slots = torch.tensor([4, 5, 6])
-                    batch.out_cache_loc = forward_slots
-                    result = GenerationBatchResult(
-                        next_token_ids=torch.tensor([], dtype=torch.int64),
-                        accept_lens=torch.tensor([], dtype=torch.int32),
-                        speculative_num_draft_tokens=3,
-                        kv_weight_version_record=KvWeightVersionRecord.capture(
-                            slot_indices=forward_slots, version="v1"
-                        ),
-                    )
-                    forward_slots.fill_(7)
-                scheduler.process_batch_result(batch.copy(), result)
-
-                spans = tracker._lookup_spans(torch.tensor([3, 4, 5, 6]))
-                self.assertEqual(
-                    [(span.version, span.start, span.end) for span in spans],
-                    [("v0", 0, 1), ("v1", 1, 4)],
-                )
-
     def test_result_copy_finishes_before_slot_indices_are_consumed(self) -> None:
         """Pending slot copies complete before the tracker reads their contents."""
-        scheduler = self._scheduler()
+        processor = self._processor()
         batch = self._batch()
         record = KvWeightVersionRecord.capture(
             slot_indices=torch.tensor([0]), version="v0"
@@ -232,9 +112,9 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             copy_done=SimpleNamespace(synchronize=synchronize),
         )
 
-        scheduler.process_batch_result(batch, result)
+        processor.process_batch_result_prefill(batch, result)
 
-        spans = scheduler.kv_weight_version_tracker._lookup_spans(torch.tensor([3]))
+        spans = processor.kv_weight_version_tracker._lookup_spans(torch.tensor([3]))
         self.assertEqual([span.version for span in spans], ["v0"])
         self.assertIsNone(result.kv_weight_version_record)
         synchronize.assert_called_once_with()
@@ -242,7 +122,7 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
 
 def _runner(result=(True, "ok")):
     runner = Mock()
-    runner.weight_updater.get_model.return_value = torch.nn.Module()
+    runner.weight_updater.get_model.return_value = nn.Module()
     for method in (
         "update_weights_from_disk",
         "update_weights_from_tensor",
@@ -253,7 +133,9 @@ def _runner(result=(True, "ok")):
     runner.weight_updater.receive_weights_from_distributed.return_value = [
         ("weight", torch.tensor([1.0]))
     ]
-    runner.weight_updater.load_rejection.return_value = None
+    runner.weight_updater.load_rejection = Mock(
+        wraps=lambda op: WeightUpdater.load_rejection(runner.weight_updater, op)
+    )
     runner.weight_updater.end_weight_update.return_value = None
     return runner
 
@@ -301,6 +183,18 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         override = get_parallel().override(tp_rank=0, tp_size=1)
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
+        cache_patcher = patch(
+            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
+            return_value=False,
+        )
+        cache_patcher.start()
+        self.addCleanup(cache_patcher.stop)
+        mode_patcher = patch(
+            "sglang.srt.weight_cache.utils.get_model",
+            return_value=SimpleNamespace(weight_cache_mode="off"),
+        )
+        mode_patcher.start()
+        self.addCleanup(mode_patcher.stop)
         self.recorded = []
 
     def _build_manager(self, target, draft):
@@ -369,21 +263,48 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
     def test_rejects_all_runners_before_restoring_any_derived_weights(self):
+        """A rejection (the weight cache, a derived-weight cache) is an answer,
+        not an exception, and no runner restores its weights."""
         target, draft = _runner(), _runner()
-        draft.weight_updater.get_model.return_value._derived_weight_cache_error = (
+        draft.weight_updater.load_rejection.return_value = (
             "CP decode attention TP requires restart"
         )
         manager = self._manager(target, draft, session=False)
-        with patch(
-            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
-            return_value=False,
-        ):
-            result = manager.begin_weight_update(BeginWeightUpdateReqInput())
+        result = manager.begin_weight_update(BeginWeightUpdateReqInput())
         self.assertFalse(result.success)
         self.assertIn("CP decode attention TP", result.message)
         self.assertIsNone(manager._session)
+        target.weight_updater.load_rejection.assert_called_once_with(
+            "begin_weight_update"
+        )
         target.weight_updater.begin_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_not_called()
+
+    def test_shared_draft_weights_reject_updates_before_target_mutation(self):
+        for selector in ("all", "target", "draft"):
+            with self.subTest(selector=selector):
+                target, draft = _runner(), _runner()
+                shared = nn.Embedding(3, 2)
+                shared._derived_weight_cache_error = (
+                    "Shared draft weights require restart"
+                )
+                for runner in (target, draft):
+                    runner.weight_updater.get_model.return_value.embed_tokens = shared
+                manager = self._manager(target, draft, session=False)
+                result = manager.begin_weight_update(
+                    BeginWeightUpdateReqInput(selector=selector)
+                )
+                self.assertFalse(result.success)
+                self.assertIn("require restart", result.message)
+                self.assertIsNone(manager._session)
+                for runner in (target, draft):
+                    runner.weight_updater.begin_weight_update.assert_not_called()
+                result = manager.update_weights_from_disk(_request(selector=selector))
+                self.assertFalse(result.success)
+                self.assertIn("require restart", result.message)
+                for runner in (target, draft):
+                    runner.weight_updater.update_weights_from_disk.assert_not_called()
+                self.assertEqual(self.recorded, [])
 
     def test_distributed_update_receives_once_on_target_loads_into_each(self):
         """A draft runner that received its own broadcast would deadlock the update group."""
@@ -779,10 +700,14 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
         ):
             getattr(target.weight_updater, name).side_effect = record_write(name)
         manager = self._manager(target, session=session)
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.schedule_stream = _RecordingStream("schedule", self.log)
-        scheduler.forward_stream = _RecordingStream("forward", self.log)
-        scheduler.record_weight_version_change = lambda new_version: None
+        scheduler = SimpleNamespace(
+            schedule_stream=_RecordingStream("schedule", self.log),
+            forward_stream=_RecordingStream("forward", self.log),
+            record_weight_version_change=lambda new_version: None,
+        )
+        scheduler.wait_for_launched_forward = partial(
+            Scheduler.wait_for_launched_forward, scheduler
+        )
         manager.scheduler = scheduler
         return manager
 

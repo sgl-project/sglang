@@ -21,7 +21,7 @@ from sglang.srt.mem_cache.memory_pool import (
     get_tensor_size_bytes,
     unwrap_write_loc,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils import get_bool_env_var
 from sglang.srt.utils.async_probe import maybe_detect_oob
 from sglang.srt.utils.device import is_npu
@@ -29,6 +29,9 @@ from sglang.srt.utils.device import is_npu
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_pool import (
+        HostKVPool,
+    )
     from sglang.srt.layers.radix_attention import RadixAttention
 
 if is_npu():
@@ -729,6 +732,7 @@ class NPUMiniMaxSparseKVPool(MiniMaxSparseKVPool):
 
 class NPUMLATokenToKVPool(MLATokenToKVPool):
     rows_are_dcp_collapsed = False
+    pd_host_pool: Optional["HostKVPool"] = None
 
     # Quantization tile of the packed one-byte DSA record, under the name the
     # CUDA DSATokenToKVPool exposes (pool wrappers forward it). The packer,
@@ -805,6 +809,28 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         self.enable_sparsity_driven_kv_offload = (
             envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
         )
+        disaggregation_mode = None
+        if (
+            self.enable_sparsity_driven_kv_offload
+            and envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.get()
+        ):
+            if is_draft_worker:
+                self.enable_sparsity_driven_kv_offload = False
+            else:
+                disaggregation_mode = get_disagg().disaggregation_mode
+                self.enable_sparsity_driven_kv_offload = (
+                    disaggregation_mode != "prefill"
+                )
+        if disaggregation_mode == "decode":
+            if modelslim_cache_layout is not None or self.use_fia_nz:
+                raise ValueError("Ascend PD split KV requires row-major MLA caches.")
+            from sgl_kernel_npu.operators.attention.fused_scatter_copy_sparse_flash_attention_split import (
+                validate_pd_split_copy_sfa_layout,
+            )
+
+            validate_pd_split_copy_sfa_layout(
+                kv_lora_rank, qk_rope_head_dim, page_size, dtype
+            )
         if self.enable_sparsity_driven_kv_offload and self.index_head_dim is None:
             raise ValueError("Sparsity-driven KV offload requires an index KV cache.")
         if index_head_dim is None:
@@ -1120,7 +1146,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             indices,
             self.dcp_size,
             self.dcp_rank,
-            self.page_size,
         )
         return local_indices[local_indices >= 0]
 
@@ -1312,35 +1337,33 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
 
     def _get_disagg_buffer_entries(self):
         """Return (buffer, uses_global_slots, layer_id) entries in PD transfer order."""
-        self._raise_if_native_kv_cache_disabled()
-        global_kv = self.is_draft_worker
         kv_layer_ids = self._kv_buffer_layer_ids()
-        if self.use_combined_kv_buffer:
-            return [
-                (buffer, global_kv, layer_id)
-                for buffer, layer_id in zip(self.kv_buffer, kv_layer_ids, strict=True)
-            ]
-        entries = [
-            (buffer, global_kv, layer_id)
-            for buffer, layer_id in zip(self.k_buffer, kv_layer_ids, strict=True)
-        ]
-        if not self.dsa_kv_cache_store_c8:
-            entries += [
-                (buffer, global_kv, layer_id)
-                for buffer, layer_id in zip(self.v_buffer, kv_layer_ids, strict=True)
-            ]
-        if self.index_head_dim is not None:
-            entries += [
+        if self.pd_host_pool is not None:
+            # Indexer buffers are registered separately as DSA state.
+            entries = [
                 (buffer, True, layer_id)
-                for buffer, layer_id in zip(
-                    self.index_k_buffer, self.indexer_layer_ids, strict=True
-                )
+                for component in self.pd_host_pool.buffers
+                for buffer, layer_id in zip(component, kv_layer_ids, strict=True)
             ]
-            if self.index_k_scale_buffer is not None:
-                entries += [
-                    (buffer, True, layer_id)
+        else:
+            self._raise_if_native_kv_cache_disabled()
+            global_kv = self.is_draft_worker
+            if self.use_combined_kv_buffer:
+                return [
+                    (buffer, global_kv, layer_id)
                     for buffer, layer_id in zip(
-                        self.index_k_scale_buffer, self.indexer_layer_ids, strict=True
+                        self.kv_buffer, kv_layer_ids, strict=True
+                    )
+                ]
+            entries = [
+                (buffer, global_kv, layer_id)
+                for buffer, layer_id in zip(self.k_buffer, kv_layer_ids, strict=True)
+            ]
+            if not self.dsa_kv_cache_store_c8:
+                entries += [
+                    (buffer, global_kv, layer_id)
+                    for buffer, layer_id in zip(
+                        self.v_buffer, kv_layer_ids, strict=True
                     )
                 ]
         return entries
@@ -1357,12 +1380,21 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             ],
         )
 
-    def get_dcp_remote_decode_layout(self) -> list[bool]:
-        """Whether each PD entry uses allocator-global slots on decode."""
-        return [
-            uses_global_slots
-            for _, uses_global_slots, _ in self._get_disagg_buffer_entries()
-        ]
+    def configure_pd_dcp(self, kv_args):
+        if self.is_draft_worker:
+            return
+        kv_args.kv_buf_groups = self._pd_kv_buffer_groups
+        # This pool keeps Index-K in allocator-global slots on Decode.
+        kv_args.dsa_index_k_replicated_on_decode = self.index_head_dim is not None
+
+    @property
+    def _pd_kv_buffer_groups(self):
+        if self.pd_host_pool is not None:
+            return len(self.pd_host_pool.buffers)
+        packed = self.use_combined_kv_buffer or getattr(
+            self, "dsa_kv_cache_store_fp8", False
+        )
+        return 1 if packed else 2
 
     def get_kv_layer_ids(self):
         """Global layer id per PD entry, aligned with get_contiguous_buf_infos()."""
