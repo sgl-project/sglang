@@ -9,17 +9,25 @@ device has to come from what the worker was handed.
 import asyncio
 import unittest
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import torch
-from transformers import PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizerFast, Qwen2VLConfig, Qwen3VLConfig
 
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
+from sglang.srt.multimodal.qwen_vl_media_processing import (
+    preprocess_video_sync,
+)
+from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
+from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (
+    QwenTokenSpaceProcessStrategy,
+)
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
     TokenSpaceProcessStrategy,
+    concat_media_features,
 )
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
@@ -35,6 +43,7 @@ from sglang.srt.multimodal.transport.feature_transport import (
 )
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -68,7 +77,7 @@ def _make(**fields):
     return processor
 
 
-def _gpu_placement():
+def _gpu_placement(empty_cache=None):
     """Patch placement so the fast image processor picks cuda:0 on any host."""
     return patch.multiple(
         PLACEMENT,
@@ -77,7 +86,9 @@ def _gpu_placement():
         _is_npu=False,
         platforms=SimpleNamespace(
             current_platform=SimpleNamespace(
-                is_cuda_alike=lambda: True, device_type="cuda"
+                is_cuda_alike=lambda: True,
+                device_type="cuda",
+                empty_cache=empty_cache or (lambda: None),
             )
         ),
     )
@@ -245,8 +256,12 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
             pass
 
         class Feature:
-            def to(self, device):
-                events.append(("copy", device))
+            device = SimpleNamespace(type="cuda")
+            nbytes = 4
+
+            def cpu(self):
+                events.append(("copy", "cpu"))
+                return self
 
         feature = Feature()
 
@@ -302,13 +317,38 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
             ["enter", ("call", "cuda:0"), ("copy", "cpu"), "exit"],
         )
 
+    def test_video_call_moved_to_cpu_takes_no_cuda_pool(self):
+        """A video request that runs on the CPU must not hold the image path's
+        CUDA pool for its whole call."""
+        processor, calls, _ = _image_processor_stub()
+        processor.video_preprocessing_device = "cpu"
+        pool_devices = []
+
+        @contextmanager
+        def pool(device):
+            pool_devices.append(device)
+            yield
+
+        processor._temporary_fast_processor_cuda_pool = pool
+        with (
+            _gpu_placement(),
+            patch(f"{BASE}.BaseImageProcessor", _ImageProcessor),
+        ):
+            processor.process_mm_data("test", images=["image"], videos=["video"])
+
+        self.assertEqual(calls, ["cpu"])
+        self.assertEqual(pool_devices, ["cpu"])
+
 
 class _ImageProcessor:
     pass
 
 
-def _image_processor_stub(gpu_error=None, *, retry=True):
-    """A base processor whose HF call raises `gpu_error()` off the CPU, if given."""
+def _image_processor_stub(gpu_error=None, *, retry=None):
+    """A base processor whose HF call raises `gpu_error()` off the CPU, if given.
+
+    `retry=None` keeps the class default of `retry_on_cpu_after_gpu_oom`.
+    """
     calls = []
     held = []
 
@@ -337,7 +377,8 @@ def _image_processor_stub(gpu_error=None, *, retry=True):
     processor._tokenizer = processor._processor.tokenizer
     processor._tokenizer_auto_adds_specials = False
     processor.disable_fast_image_processor = False
-    processor.retry_on_cpu_after_gpu_oom = retry
+    if retry is not None:
+        processor.retry_on_cpu_after_gpu_oom = retry
     processor.video_preprocessing_device = None
     processor.image_config = {}
     processor.video_config = {}
@@ -353,18 +394,173 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
 
     def _run(self, processor, empty_cache=None):
         with (
-            _gpu_placement(),
+            _gpu_placement(empty_cache),
             patch(f"{BASE}.BaseImageProcessor", _ImageProcessor),
             patch(f"{BASE}.torch.cuda.device", return_value=nullcontext()),
             patch(f"{BASE}.torch.cuda.MemPool", return_value="pool"),
             patch(f"{BASE}.torch.cuda.use_mem_pool", return_value=nullcontext()),
-            patch(f"{BASE}.torch.cuda.empty_cache", side_effect=empty_cache),
         ):
             return processor.process_mm_data("test", images=["image"])
 
+    def _qwen_strategy(self, config):
+        """A real HF config keeps the strategy's construction invariants honest."""
+        return QwenTokenSpaceProcessStrategy(config, None)
+
+    def test_image_processor_oom_retries_on_cpu(self):
+        """The stage-2 image processor retries on CPU; its input is reused."""
+        calls, images_seen = [], []
+
+        def image_processor(images, **kwargs):
+            calls.append(kwargs.get("device"))
+            images_seen.append(images[0])
+            if len(calls) == 1:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            return {"pixel_values": torch.zeros(1)}
+
+        image = "raw-image-bytes"
+        output = self._qwen_strategy(Qwen2VLConfig()).process_image(
+            image,
+            SimpleNamespace(image_processor=image_processor),
+            {},
+            device="cuda:0",
+        )
+        self.assertEqual(calls, ["cuda:0", "cpu"])
+        self.assertIs(images_seen[0], image)
+        self.assertIs(images_seen[1], image)
+        self.assertEqual(output, {"pixel_values": torch.zeros(1)})
+
+    def test_video_processor_oom_retries_on_cpu(self):
+        """A stage-2 video processor OOM retries only that call: the frames'
+        prepare runs once and the same frames feed both attempts."""
+        calls, frames_seen = [], []
+
+        class _ValidVideoKwargs:
+            device: str
+            do_resize: bool
+
+        class _VideoProcessor:
+            valid_kwargs = _ValidVideoKwargs
+
+            def __call__(self, videos, video_metadata=None, **kwargs):
+                calls.append(kwargs.get("device"))
+                frames_seen.append(videos[0])
+                if len(calls) == 1:
+                    raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+                return {"pixel_values_videos": torch.zeros(1)}
+
+        video = torch.full((2, 3, 8, 8), 127, dtype=torch.uint8)
+        with patch(
+            "sglang.srt.multimodal.token_space_mm_process.models.qwen_vl"
+            ".preprocess_video_sync",
+            wraps=preprocess_video_sync,
+        ) as prepare:
+            output = self._qwen_strategy(Qwen2VLConfig()).process_video(
+                video,
+                SimpleNamespace(video_processor=_VideoProcessor()),
+                {},
+                device="cuda:0",
+            )
+        self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(calls, ["cuda:0", "cpu"])
+        self.assertIs(frames_seen[0], video)
+        self.assertIs(frames_seen[1], video)
+        self.assertEqual(output, {"pixel_values_videos": torch.zeros(1)})
+
+    def test_qwen3_video_processor_oom_retries_on_cpu(self):
+        """The Qwen3-VL branch retries the same way, reusing its final frames."""
+        calls, frames_seen = [], []
+
+        class _ValidVideoKwargs:
+            device: str
+
+        class _VideoProcessor:
+            valid_kwargs = _ValidVideoKwargs
+            patch_size = 14
+            merge_size = 2
+
+            def __call__(self, videos, video_metadata=None, **kwargs):
+                calls.append(kwargs.get("device"))
+                frames_seen.append(videos[0])
+                if len(calls) == 1:
+                    raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+                return {"pixel_values_videos": torch.zeros(1)}
+
+        # Only the isinstance gate reads the item; the prepare call is patched out.
+        video = VideoDecoderWrapper.__new__(VideoDecoderWrapper)
+        frames = torch.zeros((2, 3, 8, 8))
+        metadata = {"fps": 24.0, "frames_indices": [0, 1]}
+        with patch(
+            "sglang.srt.multimodal.token_space_mm_process.models.qwen_vl"
+            ".preprocess_qwen3_vl_video_sync",
+            return_value=(frames, metadata),
+        ) as prepare:
+            output = self._qwen_strategy(Qwen3VLConfig()).process_video(
+                video,
+                SimpleNamespace(video_processor=_VideoProcessor()),
+                {},
+                device="cuda:0",
+            )
+        self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(calls, ["cuda:0", "cpu"])
+        self.assertIs(frames_seen[0], frames)
+        self.assertIs(frames_seen[1], frames)
+        self.assertEqual(output, {"pixel_values_videos": torch.zeros(1)})
+
+    def test_retry_disabled_propagates_the_oom(self):
+        """Without the strategy flag the OOM fails the item, as before #54445."""
+        calls = []
+
+        def image_processor(images, **kwargs):
+            calls.append(kwargs.get("device"))
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+        strategy = self._qwen_strategy(Qwen2VLConfig())
+        strategy.retry_on_cpu_after_gpu_oom = False
+        with self.assertRaises(torch.cuda.OutOfMemoryError):
+            strategy.process_image(
+                "image",
+                SimpleNamespace(image_processor=image_processor),
+                {},
+                device="cuda:0",
+            )
+        self.assertEqual(calls, ["cuda:0"])
+
+    def test_merge_unites_mixed_device_features_on_cpu(self):
+        """A CPU-recovered item merges with its transport-resident siblings:
+        the mixed field is united on the CPU instead of failing torch.cat."""
+
+        class _GpuResident(torch.Tensor):
+            # A CPU-only stand-in for a sibling the transport keeps on the GPU.
+            @property
+            def device(self):
+                return torch.device("cuda:0")
+
+            def cpu(self):
+                return torch.Tensor(self.tolist())
+
+        gpu_resident = torch.ones(2, 2).as_subclass(_GpuResident)
+        recovered = torch.full((2, 2), 2.0)
+        merged = concat_media_features(
+            [
+                {
+                    "pixel_values_videos": gpu_resident,
+                    "video_grid_thw": torch.tensor([[1, 2, 2]]),
+                },
+                {
+                    "pixel_values_videos": recovered,
+                    "video_grid_thw": torch.tensor([[1, 2, 2]]),
+                },
+            ]
+        )
+        self.assertEqual(merged["pixel_values_videos"].device.type, "cpu")
+        self.assertEqual(merged["pixel_values_videos"].shape, (4, 2))
+        self.assertTrue(torch.equal(merged["pixel_values_videos"][2:], recovered))
+        self.assertEqual(merged["video_grid_thw"].shape, (2, 3))
+
     def test_gpu_oom_retries_on_cpu(self):
-        """A CUDA OOM raised outside the caching allocator (cuBLAS, a kernel
-        launch) arrives as a RuntimeError and must take the CPU retry too."""
+        """A processor that sets nothing retries on CPU; GLM-V did not and
+        answered 500. A CUDA OOM raised outside the caching allocator (cuBLAS,
+        a kernel launch) arrives as a RuntimeError and must take the retry too."""
         for name, error in [
             ("allocator", lambda: torch.cuda.OutOfMemoryError("CUDA out of memory")),
             ("cuda call", lambda: RuntimeError("CUDA error: out of memory")),
@@ -401,6 +597,26 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
         )
         self.assertEqual(released_at_empty_cache, [True])
         self.assertEqual(calls, ["cuda:0", "cpu"])
+
+    def test_non_cuda_accelerator_oom_retries_on_cpu(self):
+        """An XPU or NPU out-of-memory error must reach the CPU retry, and the
+        cache emptied before it must be that accelerator's."""
+        calls = []
+
+        def run():
+            calls.append("xpu:0")
+            raise torch.OutOfMemoryError("XPU out of memory")
+
+        def run_on_cpu():
+            calls.append("cpu")
+            return "features"
+
+        with _gpu_placement(empty_cache=lambda: calls.append("empty_cache")):
+            result = retry_on_cpu_after_gpu_oom(
+                run, run_on_cpu, device="xpu:0", what="Image preprocessing"
+            )
+        self.assertEqual(result, "features")
+        self.assertEqual(calls, ["xpu:0", "empty_cache", "cpu"])
 
 
 if __name__ == "__main__":

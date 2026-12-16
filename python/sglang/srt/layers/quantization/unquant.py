@@ -63,6 +63,7 @@ from sglang.srt.utils import (
     is_xpu,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -81,7 +82,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx115 = _is_hip and is_gfx115_supported()
 # AITER picks the GEMM kernel, tile and split-K by the number of tokens, so
@@ -1146,6 +1147,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
             # AITER GEMMs only take GPU tensors; CPU inputs use F.linear below.
             and x.is_cuda
         ):
+            # Per-layer opt-out of AITER GEMM dispatch.
+            if getattr(layer, "skip_aiter_gemm", False):
+                return F.linear(x, layer.weight, bias)
             if x.dim() == 2 and prefer_hipblaslt(x.shape[0], *layer.weight.shape):
                 return F.linear(x, layer.weight, bias)
             if (
