@@ -679,15 +679,18 @@ def test_single_request_skips_decode_split_preparation():
     ],
 )
 def test_decode_uses_forward_variant_and_restores_request_order(
-    monkeypatch, prepared, q_len, splits, reorder, window_left, expected_launches
+    make_xqa_backend,
+    monkeypatch,
+    prepared,
+    q_len,
+    splits,
+    reorder,
+    window_left,
+    expected_launches,
 ):
-    backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+    backend = make_xqa_backend(None, is_xqa=False)
     # A different backend setting must not override this forward's variant.
     backend.decode_seq_len_splits = 7
-    backend.q_data_type = torch.float32
-    backend.workspace_buffer = backend._multi_ctas_kv_counter_buffer = None
-    backend.max_kv_len = 32
-    backend._full_attn_kv_splits = 0
     lengths = torch.tensor([3, 11, 2, 7], dtype=torch.int32)
     table = torch.tensor([[10], [20], [30], [40]], dtype=torch.int32)
     metadata = backend.forward_metadata = TRTLLMMHAMetadata(

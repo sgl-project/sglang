@@ -73,7 +73,7 @@ def test_attention_graph_variant_hook_is_optional():
 
 
 def test_backend_attention_variant_keeps_model_and_logits_variants_independent():
-    runner = object.__new__(DecodeCudaGraphRunner)
+    runner = _make_runner(DecodeCudaGraphRunner, is_draft_worker=False)
     variant = ("split", 2)
     original_key = runner._make_graph_key
     runner._make_graph_key = lambda size, lora, attention: original_key(
@@ -114,7 +114,7 @@ def test_backend_attention_variant_selects_and_installs_before_metadata_prep():
 
 
 def test_metadata_glue_key_separates_backend_attention_variants():
-    runner = object.__new__(DecodeCudaGraphRunner)
+    runner = _make_runner(DecodeCudaGraphRunner, is_draft_worker=False)
     runner.capture_forward_mode = "decode"
     assert runner._glue_key(32, "decode", None, ("split", 2)) != runner._glue_key(
         32, "decode", None, ("split", 1)
@@ -304,13 +304,13 @@ class TestDraftCaptureWithMultiStepBackend(CustomTestCase):
             TRTLLMHAAttnMultiStepDraftBackend,
         ):
             with self.subTest(backend=backend_cls.__name__):
-                runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+                runner = _make_runner(DecodeCudaGraphRunner, is_draft_worker=True)
                 runner.capture_bs, runner.compile_bs = [1, 2], []
                 runner.captured_req_width, runner.record_nolora_graph = 1, False
                 runner.model_runner = SimpleNamespace(
                     model=None, device="cpu", gpu_id=0, is_draft_worker=True
                 )
-                runner.attn_backend = backend_cls.__new__(backend_cls)
+                runner.attn_backend = mock.Mock(spec=backend_cls)
                 runner.capture_forward_mode = ForwardMode.DECODE
                 runner.attention_graph_variants = None
                 runner.attention_variant_sizes = None
@@ -387,7 +387,7 @@ class TestCaptureOverridesForwardBackendVariant(CustomTestCase):
             BeamDecodeCudaGraphRunner,
         )
 
-        runner = BeamDecodeCudaGraphRunner.__new__(BeamDecodeCudaGraphRunner)
+        runner = _make_runner(BeamDecodeCudaGraphRunner, is_draft_worker=False)
         runner.model_runner = SimpleNamespace(
             model=None, device="cpu", gpu_id=0, is_draft_worker=False
         )
@@ -413,7 +413,7 @@ class TestCaptureOverridesForwardBackendVariant(CustomTestCase):
             (False, False),
         ):
             with self.subTest(tree_draft_mode=tree_draft_mode, tree_mode=tree_mode):
-                runner = UnoDecodeCudaGraphRunner.__new__(UnoDecodeCudaGraphRunner)
+                runner = _make_runner(UnoDecodeCudaGraphRunner, is_draft_worker=False)
                 runner.model_runner = SimpleNamespace(
                     model=None,
                     device="cpu",
