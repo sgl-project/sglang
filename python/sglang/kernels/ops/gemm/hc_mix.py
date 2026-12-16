@@ -1,7 +1,7 @@
 """Fused HC low-rank mix for decode-size batches.
 
 One persistent kernel replaces the five-kernel `GatedResidual._mix_compute` chain.
-One CTA per SM keeps every CTA resident, so the software grid barrier cannot deadlock;
+At most one CTA per SM keeps every CTA resident, so the software grid barrier cannot deadlock;
 the last CTA to finish resets the barrier counters,
 so a captured CUDA graph replays with them in their initial state.
 Row counts beyond ``_FUSED_MIX_MAX_ROWS`` stay on the torch.compile path.
@@ -19,6 +19,20 @@ from sglang.srt.utils import is_npu
 _is_npu = is_npu()
 
 _FUSED_MIX_MAX_ROWS = 16
+
+
+def _balanced_persistent_grid(num_sms: int, down_tiles: int, up_tiles: int) -> int:
+    """Keep both phases' iteration bounds with the fewest resident CTAs.
+
+    Each phase assigns tiles round-robin across the grid. For T tiles and S
+    SMs, ceil(T / S) iterations need only ceil(T / ceil(T / S)) CTAs. Taking
+    the larger grid for the two phases preserves both bounds while reducing
+    the number of participants in the software barriers.
+    """
+    return max(
+        triton.cdiv(tiles, triton.cdiv(tiles, num_sms))
+        for tiles in (down_tiles, up_tiles)
+    )
 
 
 @triton.jit
@@ -196,7 +210,23 @@ def fused_hc_mix(
     lowrank = w_down.shape[0]
     rows_pad = 16
     device = hyper_input_normed.device
-    num_ctas = current_arch().num_sms
+    arch = current_arch()
+    num_ctas = arch.num_sms
+    block_k, block_j, num_warps = 256, 32, 8
+    if (
+        arch.is_sm(12)
+        and hyper_input_normed.dtype == torch.bfloat16
+        and (hc, hs, lowrank) == (4, 2560, 320)
+    ):
+        # Narrower tiles use four warps and spread the up projection across
+        # more SMs. Balance the grid without adding iterations to either
+        # phase; e.g. 800 down / 160 up tiles need 160 CTAs on a 188-SM GPU.
+        block_k, block_j, num_warps = 128, 16, 4
+        num_ctas = _balanced_persistent_grid(
+            num_ctas,
+            triton.cdiv(k, block_k) * triton.cdiv(lowrank, 32),
+            triton.cdiv(hs, block_j),
+        )
     t_raw = torch.empty((rows_pad, lowrank), dtype=torch.float32, device=device)
     out = torch.empty((rows, hs), dtype=hyper_input_normed.dtype, device=device)
     if rows == 0:
@@ -217,9 +247,9 @@ def fused_hc_mix(
         ROWS=rows_pad,
         HC=hc,
         BLOCK_N=32,
-        BLOCK_K=256,
-        BLOCK_J=32,
+        BLOCK_K=block_k,
+        BLOCK_J=block_j,
         BLOCK_R=64,
-        num_warps=8,
+        num_warps=num_warps,
     )
     return out
