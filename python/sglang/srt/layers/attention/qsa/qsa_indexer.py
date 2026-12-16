@@ -63,8 +63,17 @@ _FLASHINFER_PREFILL_TOPK_CONFIG = (
 _FLASHINFER_PREFILL_TOPK_MIN_ROWS = 512
 _FLASHINFER_PREFILL_TOPK_MIN_ROWS_FP8 = 1024
 _FLASHINFER_PREFILL_TOPK_MAX_ROW_KEYS = 512
-# Latched by the first failing FlashInfer call; the TileLang path runs from then on.
+# Latched by a FlashInfer call that fails; the TileLang path runs from then on.
+# A call FlashInfer declines (NotImplementedError) or has no memory for falls
+# back for that call only.
 _flashinfer_prefill_topk_failed = False
+_flashinfer_prefill_topk_logged = set()
+
+
+def _log_flashinfer_prefill_topk_once(key: str, level: int, msg: str, *args) -> None:
+    if key not in _flashinfer_prefill_topk_logged:
+        _flashinfer_prefill_topk_logged.add(key)
+        logger.log(level, msg, *args)
 
 
 @lru_cache(maxsize=None)
@@ -90,6 +99,10 @@ def _use_flashinfer_prefill_topk(
     config: Tuple[int, int, int],
 ) -> bool:
     if _flashinfer_prefill_topk_failed or max_row_keys is None:
+        return False
+    # Deterministic inference keeps the in-tree selection and its fixed
+    # tie-break: this gate depends on what a request is batched with.
+    if is_batch_invariant_mode_enabled():
         return False
     if max_row_keys > _FLASHINFER_PREFILL_TOPK_MAX_ROW_KEYS:
         # The row count of the longest request comes from host lengths; the
@@ -117,42 +130,37 @@ def _use_flashinfer_prefill_topk(
     )
 
 
-def _prefill_longest_request_rows(
-    forward_batch, compress_ratio: int, rows: int
-) -> Optional[int]:
-    """Row count of the request with the most compressed blocks, from host
-    lengths; None when they are missing or do not describe these rows."""
-    seq_lens = getattr(forward_batch, "seq_lens_cpu", None)
-    extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
-    if seq_lens is None or extend_lens is None:
-        return None
-    if isinstance(seq_lens, torch.Tensor):
-        seq_lens = seq_lens.tolist()
-    if len(seq_lens) != len(extend_lens) or sum(extend_lens) != rows:
-        return None
-    blocks = [int(length) // compress_ratio for length in seq_lens]
-    longest = max(blocks)
-    return max(int(n) for b, n in zip(blocks, extend_lens) if b == longest)
-
-
 def _flashinfer_prefill_topk(
     *inputs,
     max_row_keys: int,
     longest_request_rows: Optional[int],
     out: torch.Tensor,
 ) -> bool:
-    """Fill ``out`` with FlashInfer's selection; False latches the route off."""
+    """Fill ``out`` with FlashInfer's selection; on False the TileLang path
+    serves the call."""
     global _flashinfer_prefill_topk_failed
     try:
         _flashinfer_prefill_topk_fn()(
             *inputs, max_row_keys, out=out, longest_request_rows=longest_request_rows
         )
+    except (NotImplementedError, torch.OutOfMemoryError) as err:
+        _log_flashinfer_prefill_topk_once(
+            type(err).__name__,
+            logging.WARNING,
+            "FlashInfer QSA prefill top-k did not take a call (%r); such calls "
+            "use the TileLang indexer.",
+            err,
+        )
+        return False
     except Exception as err:
         _flashinfer_prefill_topk_failed = True
         logger.warning(
             "FlashInfer QSA prefill top-k failed (%r); using the TileLang indexer.", err
         )
         return False
+    _log_flashinfer_prefill_topk_once(
+        "routed", logging.INFO, "QSA prefill top-k: using FlashInfer's fused kernel."
+    )
     return True
 
 
@@ -1024,9 +1032,7 @@ class QSAIndexer(MultiPlatformOp):
             ),
             defer_expansion=layout is not None,
             longest_request_rows=(
-                _prefill_longest_request_rows(
-                    forward_batch, self.compress_ratio, q.shape[0]
-                )
+                indexer_metadata.prefill_longest_request_rows
                 if layout is None
                 else None
             ),
