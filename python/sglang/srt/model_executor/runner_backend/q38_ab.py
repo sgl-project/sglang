@@ -46,6 +46,18 @@ _HC = "sglang.srt.layers.q38_dp.hc_tm64"
 _S1 = "sglang.srt.layers.attention.qsa.qsaf_stage1"
 _QI = "sglang.srt.layers.attention.qsa.qsa_indexer"
 _EPI = "SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE"
+_HF = "sglang.srt.layers.q38_dp.hc_fold"
+_TF = f"{_MR}.hc_decode_tc_first"
+
+
+def _fold(v):
+    return sys.modules.get(_HF) if v == "1" else None
+
+
+def _fold_rows(v):
+    return tuple(int(x) for x in ("17:96" if v is None else v).split(":"))
+
+
 KEYS = {
     _EPI: [(_PX, "GDN_VERIFY_CONV_EPILOGUE", _b()), ("sglang.srt.models.qwen3_5", "_GDN_VERIFY_CONV_EPILOGUE", _b()),
            ("sglang.srt.layers.attention.hybrid_linear_attn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b()),
@@ -76,16 +88,27 @@ KEYS = {
     "SGLANG_Q38_SHARED_EXPERT_FIRST": [("sglang.srt.models.qwen2_moe", "_SHARED_EXPERT_FIRST", _b()),
                                        ("sglang.srt.layers.q38_dp.packed_moe", "SHARED_FIRST", _b())],
     "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": [("sglang.srt.layers.q38_dp.head_shard_peer", "_DIE_LOCAL", _b())],
+    # L49 fold (HC3 L49R): the call sites test their module-level _HC_FOLD handle
+    "SGLANG_Q38_HC_OUT_PROJ_FOLD": [("sglang.srt.models.qwen4_exp", "_HC_FOLD", _fold),
+                                    ("sglang.srt.layers.quantization.unquant", "_HC_FOLD", _fold)],
+    "SGLANG_Q38_HC_OUT_PROJ_FOLD_ROWS": [(_HF, "LO", lambda v: _fold_rows(v)[0]), (_HF, "HI", lambda v: _fold_rows(v)[1])],
+    "SGLANG_Q38_HC_FOLD_L49R": [(_HF, "_L49R", _b())],
+    "SGLANG_Q38_HC_FOLD_EPI_PRE": [(f"{_MR}.mid_rows_mm", "INJ_PRE", _b())],
+    "SGLANG_Q38_HC_SS_PUSH_LANES": [(_TF, "SS_PUSH_LANES", lambda v: int("1" if v is None else v))],
+    "SGLANG_Q38_HC_SS_PUSH_TMA": [(_TF, "SS_PUSH_TMA", _b())],
+    "SGLANG_Q38_MID_ROWS_INPROJ_CTA2": [],  # _INPROJ table: _cta2() below (DENSE3 tree)
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
-            "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": "the die-local shard copy is placed at load"}
+            "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": "the die-local shard copy is placed at load",
+            "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on"}
 
 _cur = 0
 _round = 0
 _switch_round = 0
 _ready = False
 _out0 = None  # mid_rows._OUT at boot (KS8 off)
+_in0 = None  # mid_rows._INPROJ at boot (CTA2 off)
 _blk = None  # [arm, bs, block index, intervals counted, t_first, t_last, ticks after the first, first round]
 _last_t = 0.0
 _pin_seen = (None, None)
@@ -96,6 +119,12 @@ def _ks8(table):
     """mid_rows' SGLANG_Q38_MID_ROWS_OUT_KS8 rewrite of its _OUT table (same expression as the module's import)."""
     plan = type(table[0][3])
     return tuple((lo, hi, mp, plan(8, 4, 9, 2) if (hi <= 28 or 49 <= lo <= 96) else p) for lo, hi, mp, p in table)
+
+
+def _cta2(table):
+    """sglang-d3f mid_rows' SGLANG_Q38_MID_ROWS_INPROJ_CTA2 rewrite of _INPROJ (same expression as its import)."""
+    plan = type(table[-1][2])
+    return table[:-1] + ((144, "fine", table[-1][2]), (224, "fine32", plan(1, 4, 7, 1, 16, 0, 1)), table[-1])
 
 
 def _set(key, value):
@@ -112,11 +141,13 @@ def _set(key, value):
         sys.modules[_S1]._PLANS.clear()  # plans hold KC (kc_for reads KC_MULT); workspaces are keyed by KC
     if key == "SGLANG_Q38_MID_ROWS_OUT_KS8" and _MR in sys.modules:
         sys.modules[_MR]._OUT = _ks8(_out0) if value == "1" else _out0
+    if key == "SGLANG_Q38_MID_ROWS_INPROJ_CTA2" and _MR in sys.modules:
+        sys.modules[_MR]._INPROJ = _cta2(_in0) if value == "1" else _in0
 
 
 def prepare():
     """At the first decode capture: unknown keys and boot-time conflicts fail the boot; parsers checked at boot env."""
-    global _ready, _out0
+    global _ready, _out0, _in0
     if _ready:
         return
     _BOOT.update({k: os.environ.get(k) for a in _ARMS for k in a})
@@ -133,6 +164,12 @@ def prepare():
         import sglang.kernels.ops.gemm.mid_rows as mr  # noqa: F401
 
         _out0 = sys.modules[_MR]._OUT
+    if any("SGLANG_Q38_MID_ROWS_INPROJ_CTA2" in a for a in _ARMS):
+        assert _BOOT["SGLANG_Q38_MID_ROWS_INPROJ_CTA2"] != "1" and os.environ.get("SGLANG_Q38_MID_ROWS_NMW2") != "1", (
+            "boot SGLANG_Q38_MID_ROWS_INPROJ_CTA2 and _NMW2 off (they rewrite _INPROJ)")
+        import sglang.kernels.ops.gemm.mid_rows as mr  # noqa: F401,F811
+
+        _in0 = sys.modules[_MR]._INPROJ
     for k in {k for a in _ARMS for k in a}:
         for mod, attr, parse in KEYS[k]:
             if mod in sys.modules:
@@ -197,6 +234,10 @@ def tick(bs: int) -> None:
     if not _ready:
         return
     t = time.perf_counter()
+    if not _round:  # capture is over: a hook whose module never loaded would be a silent no-op
+        gone = sorted({f"{k}: {m}" for k in _BOOT for m, _, _ in KEYS[k] if m not in sys.modules})
+        if gone:
+            logger.warning("Q38_AB WARN toggled keys whose module is not loaded (no-op there): %s", gone)
     gap = t - _last_t
     _last_t = t
     _round += 1
