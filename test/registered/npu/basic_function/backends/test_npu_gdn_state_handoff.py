@@ -111,6 +111,43 @@ class TestNpuGDNStateHandoff(CustomTestCase):
             state_after_decode, ref_state_decode, 0.01, "conv decode writeback"
         )
 
+        # A fresh prompt takes the vendor's other final-state branch: no
+        # history, so the output is zero-padded and the saved window is
+        # shifted by width - 1. Mixed batches (a fresh prompt batched with a
+        # continuation) are left out until sgl-kernel-npu#1220 is fixed.
+        fresh_len, fresh_slot = 2, 0
+        x_fresh = torch.randn(channels, fresh_len, dtype=dtype, device=device)
+        out_fresh = gdn_backend.causal_conv1d_fn(
+            x_fresh,
+            weight,
+            bias,
+            query_start_loc=torch.tensor(
+                [0, fresh_len], dtype=torch.int32, device=device
+            ),
+            cache_indices=torch.tensor([fresh_slot], dtype=torch.int32, device=device),
+            has_initial_state=torch.tensor([False], device=device),
+            conv_states=conv_pool,
+            activation="silu",
+        )
+        sig_fresh = torch.cat(
+            [torch.zeros(window, channels), x_fresh.float().cpu().T], dim=0
+        )
+        ref_fresh = torch.stack(
+            [
+                torch.nn.functional.silu((sig_fresh[t : t + width] * w.T).sum(0) + b)
+                for t in range(fresh_len)
+            ]
+        ).T
+        self._assert_relative_close(
+            out_fresh.cpu(), ref_fresh, 0.1, "conv fresh output"
+        )
+        self._assert_relative_close(
+            conv_pool[fresh_slot].float().cpu(),
+            sig_fresh[-window:],
+            0.01,
+            "conv fresh writeback",
+        )
+
     def test_ssm_state_extend_decode_handoff(self):
         import torch_npu  # noqa: F401
         from sgl_kernel_npu.operators.attention.gdn import fused_gdn_gating
@@ -130,7 +167,10 @@ class TestNpuGDNStateHandoff(CustomTestCase):
         q = torch.randn(1, tokens, num_k_heads, head_k, dtype=dtype, device=device)
         k = torch.randn(1, tokens, num_k_heads, head_k, dtype=dtype, device=device)
         v = torch.randn(1, tokens, num_v_heads, head_v, dtype=dtype, device=device)
-        a = torch.randn(tokens, num_v_heads, dtype=dtype, device=device)
+        # Weak decay (a - 2) keeps the initial state visible in the written
+        # state: with N(0, 1) gates it fades to ~2% of the final state after
+        # six tokens, so a transposed read would pass the state check.
+        a = torch.randn(tokens, num_v_heads, dtype=dtype, device=device) - 2.0
         b = torch.randn(tokens, num_v_heads, dtype=dtype, device=device)
         a_log = torch.randn(num_v_heads, dtype=torch.float32, device=device) * 0.3
         dt_bias = torch.randn(num_v_heads, dtype=torch.float32, device=device) * 0.05
