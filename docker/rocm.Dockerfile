@@ -760,8 +760,13 @@ PY
 # -----------------------
 # Build Mooncake
 ENV PATH=$PATH:/usr/local/go/bin
+# Match the toolchain required by the pinned Mooncake etcd module.
+ARG MOONCAKE_GO_VERSION="1.26.10"
+# Optional workaround for hosts whose Go HTTP/2 downloads stall.
+ARG MOONCAKE_GODEBUG=""
 
 RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
+     export GODEBUG="${MOONCAKE_GODEBUG}"; \
      apt update && apt install -y zip unzip wget && \
      apt install -y gcc make libtool autoconf  librdmacm-dev rdmacm-utils infiniband-diags ibverbs-utils perftest ethtool  libibverbs-dev rdma-core && \
      apt install -y openssh-server openmpi-bin openmpi-common libopenmpi-dev && \
@@ -771,9 +776,9 @@ RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
      git submodule update --init --recursive && \
      bash dependencies.sh -y && \
      rm -rf /usr/local/go && \
-     wget https://go.dev/dl/go1.22.2.linux-amd64.tar.gz && \
-     tar -C /usr/local -xzf go1.22.2.linux-amd64.tar.gz && \
-     rm go1.22.2.linux-amd64.tar.gz && \
+     wget https://go.dev/dl/go${MOONCAKE_GO_VERSION}.linux-amd64.tar.gz && \
+     tar -C /usr/local -xzf go${MOONCAKE_GO_VERSION}.linux-amd64.tar.gz && \
+     rm go${MOONCAKE_GO_VERSION}.linux-amd64.tar.gz && \
      mkdir -p build && \
      cd build && \
      cmake .. -DUSE_HIP=ON -DUSE_ETCD=ON -DENABLE_MULTI_PROTOCOL=ON -DWITH_STORE=ON -DBUILD_UNIT_TESTS=OFF && \
@@ -782,6 +787,8 @@ RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
 
 # -----------------------
 # Build SGLang
+ARG MAX_JOBS=16
+ENV MAX_JOBS=${MAX_JOBS} CMAKE_BUILD_PARALLEL_LEVEL=${MAX_JOBS}
 ARG BUILD_TYPE=all
 
 # Set version for setuptools_scm if provided (for nightly builds). Only pass in the SGLang
@@ -1234,11 +1241,11 @@ RUN if [ "${BUILD_ROCPROFILER:-0}" = "1" ]; then \
         PKG_CONFIG_PATH="${SYSDEPS}/lib/pkgconfig" cmake -S projects/rocr-runtime -B /tmp/rocr-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${ROCM_HOME};${SYSDEPS}" \
             -DLIBELF_INCLUDE_DIRS="${SYSDEPS}/include" -DLIBELF_LIBRARIES="${SYSDEPS}/lib/libelf.so"; \
-        cmake --build /tmp/rocr-build --parallel "$(nproc)"; \
-        cmake -S projects/rocprofiler-sdk -B /tmp/rocprofiler-sdk-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${ROCM_HOME}" -DROCPROFILER_BUILD_TESTS=OFF \
+        cmake --build /tmp/rocr-build --parallel "${MAX_JOBS}"; \
+        PKG_CONFIG_PATH="${SYSDEPS}/lib/pkgconfig" cmake -S projects/rocprofiler-sdk -B /tmp/rocprofiler-sdk-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${ROCM_HOME};${SYSDEPS}" -DROCPROFILER_BUILD_TESTS=OFF \
             -DROCPROFILER_BUILD_SAMPLES=OFF -DROCPROFILER_BUILD_DOCS=OFF; \
-        cmake --build /tmp/rocprofiler-sdk-build --parallel "$(nproc)"; \
+        CPATH="${SYSDEPS}/include${CPATH:+:$CPATH}" cmake --build /tmp/rocprofiler-sdk-build --parallel "${MAX_JOBS}"; \
         for spec in libhsa-runtime64:/tmp/rocr-build librocprofiler-sdk:/tmp/rocprofiler-sdk-build; do \
             lib="${spec%%:*}"; build="${spec#*:}"; \
             cp -L "$(find "$build" -name "$lib.so.1" -path '*/lib/*' | head -1)" "/tmp/$lib.so.1"; \
