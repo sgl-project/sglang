@@ -20,7 +20,6 @@ the result to an epilogue kernel that takes a ``PartialSum`` (its input loaded
 through ``load_partial_sum``); every other case gets the all-reduced tensor.
 """
 
-from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values,export_peer_tensor,open_peer_tensor
 import logging
 
 import torch
@@ -35,6 +34,11 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a impo
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
     _member_devices,
     _StreamMemOps,
+)
+from sglang.srt.utils.media_collectives import gather_values
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    export_peer_tensor,
+    open_peer_tensor,
 )
 from sglang.multimodal_gen.runtime.layers.linear import (
     RowParallelLinear,

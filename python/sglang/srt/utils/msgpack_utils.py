@@ -14,7 +14,7 @@ _MSGPACK_EXT_TORCH_TENSOR = 2
 _MSGPACK_EXT_NP_ARRAY = 3
 _MSGPACK_EXT_SHM_POINTER_MM_DATA = 4
 # Code 6 was a pickle escape. Never reuse or decode that representation.
-_MSGPACK_EXT_MEDIA_VALUE=7
+_MSGPACK_EXT_MEDIA_VALUE = 7
 _MSGPACK_BUFFER_METADATA_SIZE = struct.Struct(">I")
 # Values that decode from msgpack IPC with the same type and contents.
 _MSGPACK_FAITHFUL_TYPES = frozenset(
@@ -162,26 +162,33 @@ def _is_msgpack_faithful(value: object) -> bool:
     return _is_shm_pointer_mm_data(value)
 
 
-def encode_object_values(values:list)->list:
-    if all(map(_is_msgpack_faithful,values)):
+def encode_object_values(values: list) -> list:
+    if all(map(_is_msgpack_faithful, values)):
         return values
     from sglang.srt.multimodal.wire import LocalEncoder
+
     # A single reference table keeps VMM owners shared across packed views.
-    encoder=LocalEncoder()
-    return [v if _is_msgpack_faithful(v) else msgspec.msgpack.Ext(_MSGPACK_EXT_MEDIA_VALUE,encoder.encode(v)) for v in values]
+    encoder = LocalEncoder()
+    return [
+        v
+        if _is_msgpack_faithful(v)
+        else msgspec.msgpack.Ext(_MSGPACK_EXT_MEDIA_VALUE, encoder.encode(v))
+        for v in values
+    ]
 
 
-def decode_object_values(values:list)->list:
+def decode_object_values(values: list) -> list:
     if not any(type(v) is msgspec.msgpack.Ext for v in values):
         return values
     from sglang.srt.multimodal.wire import LocalDecoder
-    decoder=LocalDecoder()
-    restored=[]
+
+    decoder = LocalDecoder()
+    restored = []
     for v in values:
         if type(v) is msgspec.msgpack.Ext:
-            if v.code!=_MSGPACK_EXT_MEDIA_VALUE:
+            if v.code != _MSGPACK_EXT_MEDIA_VALUE:
                 raise ValueError("Unknown multimodal extension")
-            v=decoder.decode(v.data)
+            v = decoder.decode(v.data)
         restored.append(v)
     return restored
 

@@ -6,92 +6,149 @@ import torch
 from sglang.srt.multimodal.kimi_k3_image_processing import KimiK3DeferredPreprocessing
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.cuda_vmm import (
-    CudaVmmPackedTensorTransportProxy, CudaVmmTensorTransportProxy,
-    _CudaVmmPackedTensorLayout, _CudaVmmPackedTransportOwner,
+    CudaVmmPackedTensorTransportProxy,
+    CudaVmmTensorTransportProxy,
+    _CudaVmmPackedTensorLayout,
+    _CudaVmmPackedTransportOwner,
 )
-from sglang.srt.utils.media_wire import MediaEncoder,MediaDecoder,_dtypes,_check_buffer
+from sglang.srt.utils.media_wire import (
+    MediaDecoder,
+    MediaEncoder,
+    _check_buffer,
+    _dtypes,
+)
 
-_VMM_FIELDS=("fabric_handle","posix_socket_path","allocation_size","data_offset","data_nbytes","control_offset","consumer_count")
-_IPC_FIELDS=("ready_byte_offset","ack_byte_offset","generation","total_consumer_count","transport_name","proxy_state")
+_VMM_FIELDS = (
+    "fabric_handle",
+    "posix_socket_path",
+    "allocation_size",
+    "data_offset",
+    "data_nbytes",
+    "control_offset",
+    "consumer_count",
+)
+_IPC_FIELDS = (
+    "ready_byte_offset",
+    "ack_byte_offset",
+    "generation",
+    "total_consumer_count",
+    "transport_name",
+    "proxy_state",
+)
 
 
-from sglang.srt.utils.msgpack_utils import _is_shm_pointer_mm_data, _decode_shm_pointer_mm_data, _encode_shm_pointer_mm_data
+from sglang.srt.utils.msgpack_utils import (
+    _decode_shm_pointer_mm_data,
+    _encode_shm_pointer_mm_data,
+    _is_shm_pointer_mm_data,
+)
+
 
 class LocalEncoder(MediaEncoder):
-    def pack_record(self,obj):
+    def pack_record(self, obj):
         if _is_shm_pointer_mm_data(obj):
-            return ["shm",self.pack(_encode_shm_pointer_mm_data(obj))]
+            return ["shm", self.pack(_encode_shm_pointer_mm_data(obj))]
         if type(obj) is CudaVmmPackedTensorTransportProxy:
-            owner=obj._packed_owner
+            owner = obj._packed_owner
             if id(owner) not in self._memo:
-                self._memo[id(owner)]=(len(self._memo),owner)
-                ref=["store",self._memo[id(owner)][0],["owner",self.pack({k:vars(owner)[k] for k in _VMM_FIELDS})]]
+                self._memo[id(owner)] = (len(self._memo), owner)
+                ref = [
+                    "store",
+                    self._memo[id(owner)][0],
+                    ["owner", self.pack({k: vars(owner)[k] for k in _VMM_FIELDS})],
+                ]
             else:
-                ref=["ref",self._memo[id(owner)][0]]
-            layout=_CudaVmmPackedTensorLayout(relative_offset=obj._packed_relative_offset,data_nbytes=obj.data_nbytes,shape=obj.shape,dtype=obj.dtype)
-            return ["packed",ref,self.pack(layout)]
+                ref = ["ref", self._memo[id(owner)][0]]
+            layout = _CudaVmmPackedTensorLayout(
+                relative_offset=obj._packed_relative_offset,
+                data_nbytes=obj.data_nbytes,
+                shape=obj.shape,
+                dtype=obj.dtype,
+            )
+            return ["packed", ref, self.pack(layout)]
         if type(obj) is CudaVmmTensorTransportProxy:
-            return ["vmm",self.pack({k:vars(obj)[k] for k in (*_VMM_FIELDS,"shape","dtype")})]
+            return [
+                "vmm",
+                self.pack({k: vars(obj)[k] for k in (*_VMM_FIELDS, "shape", "dtype")}),
+            ]
         if type(obj) is CudaIpcTensorTransportProxy:
-            return ["ipc",self.pack({k:vars(obj)[k] for k in _IPC_FIELDS})]
+            return ["ipc", self.pack({k: vars(obj)[k] for k in _IPC_FIELDS})]
         return super().pack_record(obj)
 
 
 class LocalDecoder(MediaDecoder):
     def __init__(self):
-        super().__init__((KimiK3DeferredPreprocessing,_CudaVmmPackedTensorLayout))
+        super().__init__((KimiK3DeferredPreprocessing, _CudaVmmPackedTensorLayout))
 
-    def unpack_special(self,tag,args):
-        if tag=="shm":
+    def unpack_special(self, tag, args):
+        if tag == "shm":
             return _decode_shm_pointer_mm_data(self.unpack(args[0]))
-        if tag=="packed":
-            owner,layout=args
-            return CudaVmmPackedTensorTransportProxy(owner=self.unpack(owner),layout=self.unpack(layout))
-        if tag in ("owner","vmm"):
-            cls=_CudaVmmPackedTransportOwner if tag=="owner" else CudaVmmTensorTransportProxy
+        if tag == "packed":
+            owner, layout = args
+            return CudaVmmPackedTensorTransportProxy(
+                owner=self.unpack(owner), layout=self.unpack(layout)
+            )
+        if tag in ("owner", "vmm"):
+            cls = (
+                _CudaVmmPackedTransportOwner
+                if tag == "owner"
+                else CudaVmmTensorTransportProxy
+            )
             return cls(**self.unpack(args[0]))
-        if tag=="ipc":
-            state=self.unpack(args[0])
-            if set(state)!=set(_IPC_FIELDS):
+        if tag == "ipc":
+            state = self.unpack(args[0])
+            if set(state) != set(_IPC_FIELDS):
                 raise ValueError("Invalid CUDA IPC metadata")
-            obj=object.__new__(CudaIpcTensorTransportProxy)
-            obj._init_stream_ordered_consumer(**{k:state[k] for k in _IPC_FIELDS[:-1]})
-            obj.proxy_state=state["proxy_state"]
-            obj.reconstruct_tensor=obj._pool_storage=obj._borrowed_storage=None
-            obj._borrowed_base_address=obj._borrowed_device_id=None
+            obj = object.__new__(CudaIpcTensorTransportProxy)
+            obj._init_stream_ordered_consumer(**{k: state[k] for k in _IPC_FIELDS[:-1]})
+            obj.proxy_state = state["proxy_state"]
+            obj.reconstruct_tensor = obj._pool_storage = obj._borrowed_storage = None
+            obj._borrowed_base_address = obj._borrowed_device_id = None
             return obj
-        return super().unpack_special(tag,args)
+        return super().unpack_special(tag, args)
 
 
 class RingEncoder(MediaEncoder):
     def __init__(self):
         super().__init__()
-        self.buffers=[]
+        self.buffers = []
 
-    def pack_buffer(self,obj):
-        if not isinstance(obj,torch.Tensor) or obj.device.type!="cpu":
+    def pack_buffer(self, obj):
+        if not isinstance(obj, torch.Tensor) or obj.device.type != "cpu":
             raise TypeError("Expected a CPU tensor in the multimodal ring")
-        raw=obj.detach().contiguous().reshape(-1).view(torch.uint8).numpy()
+        raw = obj.detach().contiguous().reshape(-1).view(torch.uint8).numpy()
         self.buffers.append(memoryview(raw))
-        return ["ring",len(self.buffers)-1,str(obj.dtype),list(obj.shape)]
+        return ["ring", len(self.buffers) - 1, str(obj.dtype), list(obj.shape)]
 
 
 class RingDecoder(MediaDecoder):
-    def __init__(self,buffers):
-        from sglang.srt.managers.req_types import MultimodalDataItem,MultimodalProcessorOutput
-        from sglang.srt.multimodal.modality import Modality,MultimodalInputFormat
-        super().__init__((MultimodalDataItem,MultimodalProcessorOutput,Modality,MultimodalInputFormat,KimiK3DeferredPreprocessing))
-        self.buffers=buffers
+    def __init__(self, buffers):
+        from sglang.srt.managers.req_types import (
+            MultimodalDataItem,
+            MultimodalProcessorOutput,
+        )
+        from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 
-    def unpack_special(self,tag,args):
-        if tag=="ring":
-            index,name,shape=args
-            if type(index) is not int or not 0<=index<len(self.buffers):
+        super().__init__(
+            (
+                MultimodalDataItem,
+                MultimodalProcessorOutput,
+                Modality,
+                MultimodalInputFormat,
+                KimiK3DeferredPreprocessing,
+            )
+        )
+        self.buffers = buffers
+
+    def unpack_special(self, tag, args):
+        if tag == "ring":
+            index, name, shape = args
+            if type(index) is not int or not 0 <= index < len(self.buffers):
                 raise ValueError("Invalid ring buffer index")
-            buf=self.buffers[index]
-            dtype=_dtypes[name]
-            _check_buffer(shape,dtype.itemsize,buf)
+            buf = self.buffers[index]
+            dtype = _dtypes[name]
+            _check_buffer(shape, dtype.itemsize, buf)
             if not buf:
-                return torch.empty(shape,device="cpu",dtype=dtype)
-            return torch.frombuffer(buf,dtype=dtype).reshape(shape)
-        return super().unpack_special(tag,args)
+                return torch.empty(shape, device="cpu", dtype=dtype)
+            return torch.frombuffer(buf, dtype=dtype).reshape(shape)
+        return super().unpack_special(tag, args)

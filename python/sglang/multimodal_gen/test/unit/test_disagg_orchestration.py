@@ -5,7 +5,6 @@ import base64
 import errno
 import json
 import pickle
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import decode_message, encode_message, request_types, decode_local_reply
 import socket as tcp_socket
 import time
 
@@ -24,6 +23,12 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.codec import (
 from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     decode_transfer_msg,
     encode_transfer_msg,
+)
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    decode_local_reply,
+    decode_message,
+    encode_message,
+    request_types,
 )
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 
@@ -178,22 +183,29 @@ def test_pipeline_transfer_and_slot_reuse(
                 if iteration
                 else None
             )
-            client.send(encode_message(
-                [
-                    Req(
-                        sampling_params=WanT2V_1_3B_SamplingParams(),
-                        request_id=request_id,
-                        prompt="test",
-                        image_path=image_path,
-                    )
-                ]
-            ))
-            req = decode_message(work[roles[0]].recv_multipart()[-1],request_types(WanT2V_1_3B_SamplingParams))[0]
+            client.send(
+                encode_message(
+                    [
+                        Req(
+                            sampling_params=WanT2V_1_3B_SamplingParams(),
+                            request_id=request_id,
+                            prompt="test",
+                            image_path=image_path,
+                        )
+                    ]
+                )
+            )
+            req = decode_message(
+                work[roles[0]].recv_multipart()[-1],
+                request_types(WanT2V_1_3B_SamplingParams),
+            )[0]
             if fault == "duplicate" and iteration == 0:
                 duplicate = socket(zmq.REQ)
                 duplicate.connect(frontend)
                 duplicate.send(encode_message([req]))
-                assert "Duplicate request_id" in decode_local_reply(duplicate.recv()).error
+                assert (
+                    "Duplicate request_id" in decode_local_reply(duplicate.recv()).error
+                )
                 assert server._tracker.get(request_id) is not None
             if split and image_path:
                 assert (

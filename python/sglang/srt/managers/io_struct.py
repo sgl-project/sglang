@@ -67,21 +67,25 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.mm_utils import batch_single_media_input, has_valid_data
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.observability.req_time_stats import APIServerReqTimeStats,DPControllerReqTimeStats,SchedulerOutputTimeStats
+from sglang.srt.observability.req_time_stats import (
+    APIServerReqTimeStats,
+    DPControllerReqTimeStats,
+    SchedulerOutputTimeStats,
+)
 from sglang.srt.runtime_context import uses_multimodal_ipc
-from sglang.srt.utils.media_wire import MediaDecoder,encode_media
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams, validate_n
 from sglang.srt.utils.field_validators import (
     input_embeds_union_tag,
     validate_optional_list_i64_1d_2d,
 )
+from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.srt.utils.msgpack_utils import (
     dec_hook,
-    enc_hook,
-    ext_hook,
-    encode_object_values,
     decode_object_values,
+    enc_hook,
+    encode_object_values,
+    ext_hook,
 )
 from sglang.srt.utils.msgspec_utils import (
     Base64Bytes,
@@ -3127,9 +3131,9 @@ _check_all_req_types()
 
 @dataclass(frozen=True)
 class WorkerPortHandshake:
-    worker_ports:list[int]
-    attn_tp_size:int
-    attn_cp_size:int
+    worker_ports: list[int]
+    attn_tp_size: int
+    attn_cp_size: int
 
 
 def wrap_as_pickle(obj: object) -> object:
@@ -3139,11 +3143,13 @@ def wrap_as_pickle(obj: object) -> object:
         return obj
     if uses_multimodal_ipc():
         # Keep the positional wrapper layout used by the IPC structs.
-        if type(obj) in (APIServerReqTimeStats,DPControllerReqTimeStats):
-            return PickleWrapper(encode_media(("stats",type(obj).__name__,obj.encode_json())))
-        if isinstance(obj, (BaseReq,BaseBatchReq)):
-            return PickleWrapper(encode_media(("message",msgpack_encode(obj))))
-        return PickleWrapper(encode_media(("data",obj)))
+        if type(obj) in (APIServerReqTimeStats, DPControllerReqTimeStats):
+            return PickleWrapper(
+                encode_media(("stats", type(obj).__name__, obj.encode_json()))
+            )
+        if isinstance(obj, (BaseReq, BaseBatchReq)):
+            return PickleWrapper(encode_media(("message", msgpack_encode(obj))))
+        return PickleWrapper(encode_media(("data", obj)))
     return PickleWrapper(pickle.dumps(obj))
 
 
@@ -3157,16 +3163,18 @@ def unwrap_from_pickle(obj: Optional[object]) -> Optional[object]:
         # objects (native-MM `mm_inputs`) without a pickle hop.
         return obj
     if uses_multimodal_ipc():
-        tag,*args=MediaDecoder((WorkerPortHandshake,)).decode(obj.data)
-        if tag=="stats":
-            name,state=args
-            cls={t.__name__:t for t in (APIServerReqTimeStats,DPControllerReqTimeStats)}[name]
-            stats=object.__new__(cls)
+        tag, *args = MediaDecoder((WorkerPortHandshake,)).decode(obj.data)
+        if tag == "stats":
+            name, state = args
+            cls = {
+                t.__name__: t for t in (APIServerReqTimeStats, DPControllerReqTimeStats)
+            }[name]
+            stats = object.__new__(cls)
             stats.decode_json(state)
             return stats
-        if tag=="message":
+        if tag == "message":
             return _msgpack_decoder.decode(args[0])
-        if tag=="data":
+        if tag == "data":
             return args[0]
         raise ValueError("Invalid multimodal IPC field")
     return pickle.loads(obj.data)
@@ -3231,7 +3239,9 @@ def _maybe_wrap_pickle(obj: Any) -> Any:
 
 def _maybe_unwrap_pickle(obj: Any) -> Any:
     if isinstance(obj, PickleWrapper):
-        obj = unwrap_from_pickle(obj) if uses_multimodal_ipc() else pickle.loads(obj.data)
+        obj = (
+            unwrap_from_pickle(obj) if uses_multimodal_ipc() else pickle.loads(obj.data)
+        )
         if envs.SGLANG_LOG_PICKLE_IPC_OBJECTS.get():
             logger.info(f"Object of type {type(obj)} is unwrapped from PickleWrapper.")
         return obj
@@ -3284,24 +3294,35 @@ class RequestBatchWire:
 
     @staticmethod
     def _wire_copy(req):
-        if isinstance(req,(BatchTokenizedGenerateReqInput,BatchTokenizedEmbeddingReqInput)):
-            return msgspec.structs.replace(req,batch=[RequestBatchWire._wire_copy(x) for x in req.batch])
-        if isinstance(req,(TokenizedGenerateReqInput,TokenizedEmbeddingReqInput)):
+        if isinstance(
+            req, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+        ):
+            return msgspec.structs.replace(
+                req, batch=[RequestBatchWire._wire_copy(x) for x in req.batch]
+            )
+        if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
             # Rust may supply native fields. PP relays may already have unpacked them.
-            req=msgspec.structs.replace(req)
-            req.mm_inputs=encode_object_fields(req.mm_inputs)
-            req.positional_embed_overrides=encode_object_fields(req.positional_embed_overrides)
-            if not isinstance(req.time_stats,PickleWrapper):
-                req.time_stats=wrap_as_pickle(req.time_stats)
+            req = msgspec.structs.replace(req)
+            req.mm_inputs = encode_object_fields(req.mm_inputs)
+            req.positional_embed_overrides = encode_object_fields(
+                req.positional_embed_overrides
+            )
+            if not isinstance(req.time_stats, PickleWrapper):
+                req.time_stats = wrap_as_pickle(req.time_stats)
         return req
 
     @staticmethod
     def dumps(reqs):
-        return msgspec.msgpack.encode([msgpack_encode(RequestBatchWire._wire_copy(req)) for req in reqs])
+        return msgspec.msgpack.encode(
+            [msgpack_encode(RequestBatchWire._wire_copy(req)) for req in reqs]
+        )
 
     @staticmethod
     def loads(data):
-        return [msgpack_decode(frame) for frame in msgspec.msgpack.decode(data,type=list[bytes])]
+        return [
+            msgpack_decode(frame)
+            for frame in msgspec.msgpack.decode(data, type=list[bytes])
+        ]
 
 
 def request_batch_wire():

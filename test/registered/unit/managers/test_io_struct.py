@@ -216,28 +216,48 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
     def test_multimodal_wire_overrides_generic_ipc_and_preserves_time_stats(self):
         from types import SimpleNamespace
-        from sglang.srt.runtime_context import get_context
-        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+
         import zmq
-        ctx=zmq.Context()
-        req=TokenizedEmbeddingReqInput(input_text="",input_ids=array("q",[1,2]),
-            mm_inputs=self._make_mm_inputs(),token_type_ids=[0,0],sampling_params=SamplingParams(),
-            time_stats=APIServerReqTimeStats())
-        req.mm_inputs.mm_items[0].model_specific_data["grid"]=[(2,3,4)]
+
+        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+        from sglang.srt.runtime_context import get_context
+
+        ctx = zmq.Context()
+        req = TokenizedEmbeddingReqInput(
+            input_text="",
+            input_ids=array("q", [1, 2]),
+            mm_inputs=self._make_mm_inputs(),
+            token_type_ids=[0, 0],
+            sampling_params=SamplingParams(),
+            time_stats=APIServerReqTimeStats(),
+        )
+        req.mm_inputs.mm_items[0].model_specific_data["grid"] = [(2, 3, 4)]
         try:
-            with ctx.socket(zmq.PAIR) as tx,ctx.socket(zmq.PAIR) as rx,patch.object(
-                get_context(),"_server_args",SimpleNamespace(_model_config=SimpleNamespace(is_multimodal=True))
-            ),patch.object(io_struct,"_USE_PICKLE_IPC",True),patch("pickle.dumps",side_effect=AssertionError),patch("pickle.loads",side_effect=AssertionError):
+            with (
+                ctx.socket(zmq.PAIR) as tx,
+                ctx.socket(zmq.PAIR) as rx,
+                patch.object(
+                    get_context(),
+                    "_server_args",
+                    SimpleNamespace(_model_config=SimpleNamespace(is_multimodal=True)),
+                ),
+                patch.object(io_struct, "_USE_PICKLE_IPC", True),
+                patch("pickle.dumps", side_effect=AssertionError),
+                patch("pickle.loads", side_effect=AssertionError),
+            ):
                 tx.bind("inproc://mm-test")
                 rx.connect("inproc://mm-test")
                 req.wrap_pickle_fields()
-                io_struct.sock_send(tx,req)
-                received=io_struct.sock_recv(rx)
-                codec=io_struct.request_batch_wire()
-                relayed,=codec.loads(codec.dumps([received]))
+                io_struct.sock_send(tx, req)
+                received = io_struct.sock_recv(rx)
+                codec = io_struct.request_batch_wire()
+                (relayed,) = codec.loads(codec.dumps([received]))
                 relayed.unwrap_pickle_fields()
-                self.assertIsInstance(relayed.time_stats,APIServerReqTimeStats)
-                self.assertEqual(relayed.mm_inputs.mm_items[0].model_specific_data["grid"],[(2,3,4)])
+                self.assertIsInstance(relayed.time_stats, APIServerReqTimeStats)
+                self.assertEqual(
+                    relayed.mm_inputs.mm_items[0].model_specific_data["grid"],
+                    [(2, 3, 4)],
+                )
         finally:
             ctx.term()
 

@@ -40,8 +40,9 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     encode_transfer_msg,
     is_transfer_message,
 )
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import (encode_message,
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     decode_single,
+    encode_message,
     request_types,
 )
 from sglang.multimodal_gen.runtime.observability.metrics import init_metrics
@@ -573,7 +574,11 @@ class DiffusionServer:
             # the same ID or leaving a REQ socket waiting forever
             try:
                 frontend.send_multipart(
-                    [client_identity, b"", encode_message(OutputBatch(error=str(error)))],
+                    [
+                        client_identity,
+                        b"",
+                        encode_message(OutputBatch(error=str(error))),
+                    ],
                     zmq.NOBLOCK,
                 )
             except zmq.ZMQError:

@@ -13,7 +13,6 @@ after an intervening spin_wait, which orders the rewrite after the peer's
 read of that slot.
 """
 
-from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values,broadcast_values,export_peer_tensor,open_peer_tensor
 import logging
 import socket
 from collections import OrderedDict
@@ -23,6 +22,12 @@ import torch.distributed as dist
 
 from sglang.kernels.ops.communication.ipc_a2a import load_ipc_a2a_sync
 from sglang.multimodal_gen import envs
+from sglang.srt.utils.media_collectives import gather_values
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    broadcast_values,
+    export_peer_tensor,
+    open_peer_tensor,
+)
 
 logger = logging.getLogger(__name__)
 

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Keep CUDA tensors off the pickle path for local scheduler hops.
+"""Keep CUDA tensors off the control socket for local scheduler hops.
 
 Two hops share the same tree walk:
 
 - ComfyUI / DiffGenerator ↔ rank-0: replace tensors with ``CudaIpcRef``
-  handles before pickle, rebuild with ``UntypedStorage._new_shared_cuda``
-- ComfyUI multi-rank recv: detach tensors for NCCL, pickle the skeleton,
+  handles before encoding, rebuild with ``UntypedStorage._new_shared_cuda``
+- ComfyUI multi-rank recv: detach tensors for NCCL, encode the skeleton,
   attach them again (not the disagg extract path)
 """
 
@@ -50,7 +50,7 @@ def release_retained_producer_tensors() -> None:
 
 @dataclass
 class CudaIpcRef:
-    """Picklable CUDA IPC handle plus enough metadata to rebuild the tensor."""
+    """Serializable CUDA IPC handle plus enough metadata to rebuild the tensor."""
 
     dtype: str
     shape: tuple[int, ...]
@@ -152,7 +152,7 @@ def _spill_one(value: Any) -> Any:
             return CudaIpcRef.from_tensor(value)
         except RuntimeError as exc:
             # cudaMallocAsync (ComfyUI default) cannot export IPC handles.
-            # Leave the tensor in place so pickle falls back to a host copy.
+            # Leave the tensor in place so the encoder falls back to a host copy.
             msg = str(exc)
             if "shareIpcHandle" not in msg and "cudaMallocAsync" not in msg:
                 raise
@@ -160,7 +160,7 @@ def _spill_one(value: Any) -> Any:
             if not _WARNED_ASYNC_ALLOC:
                 _WARNED_ASYNC_ALLOC = True
                 logger.warning(
-                    "CUDA IPC export failed (%s); falling back to a host pickle "
+                    "CUDA IPC export failed (%s); falling back to a host MessagePack "
                     "copy. ComfyUI's default cudaMallocAsync pool cannot export "
                     "IPC handles.",
                     exc,

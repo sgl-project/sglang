@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Execute one stage group while serving peer-to-peer tensor transfers."""
 
-from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values
 import asyncio
 import concurrent.futures
 import threading
@@ -27,10 +26,12 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.transport import (
     bind_router,
     decode_request,
 )
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import (encode_message,
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    encode_message,
     request_types,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_world_group
+from sglang.srt.utils.media_collectives import gather_values
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     resolve_sampling_params_cls,
 )

@@ -436,9 +436,7 @@ class SchedulerDisaggMixin:
 
             self._disagg_sampling_params_cls = resolve_sampling_params_cls(server_args)
             if self._disagg_role.is_input_encoder:
-                self._request_types = request_types(
-                    self._disagg_sampling_params_cls
-                )
+                self._request_types = request_types(self._disagg_sampling_params_cls)
             self._disagg_metrics = DisaggMetrics(role=self._disagg_role.value)
             device = torch.device(f"{current_platform.device_type}:{local_rank}")
             self._transfer_stream = torch.get_device_module().Stream(device=device)
@@ -1464,7 +1462,7 @@ class SchedulerDisaggMixin:
             else:
                 req.generator = torch.Generator(device="cpu").manual_seed(int(seed))
         # Rebuild trace_ctx from the propagated __getstate__ dict so this role's
-        # spans nest under the sender's trace (same mechanism SRT uses via pickle).
+        # spans nest under the sender's trace (same mechanism SRT uses via MessagePack).
         if trace_state and trace_state.get("tracing_enable"):
             try:
                 ctx = object.__new__(TraceReqContext)
@@ -1481,7 +1479,7 @@ class SchedulerDisaggMixin:
 
         Mirrors the monolithic path in ``scheduler._handle_generation``: rebuild
         the thread context under the (potentially remote) root_span_context that
-        was propagated in via ``_trace_state`` / pickle, then emit a
+        was propagated in via ``_trace_state`` / MessagePack, then emit a
         ``scheduler_dispatch`` span for this role with ``thread_finish_flag``
         so the thread span closes when compute returns. If tracing is disabled
         (TraceNullContext), everything is a no-op.

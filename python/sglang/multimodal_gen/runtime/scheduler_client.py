@@ -1,7 +1,6 @@
 import asyncio
 import itertools
 import math
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import encode_message, decode_message, local_types,decode_local_reply
 import time
 import zlib
 from typing import Any, Callable, Optional
@@ -9,6 +8,12 @@ from typing import Any, Callable, Optional
 import zmq
 import zmq.asyncio
 
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    decode_local_reply,
+    decode_message,
+    encode_message,
+    local_types,
+)
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
     materialize_cuda_refs,
     release_retained_producer_tensors,
@@ -73,7 +78,10 @@ _CONTROL_REQ_TYPES = (
 
 
 def local_types_for_server(server_args):
-    from sglang.multimodal_gen.runtime.entrypoints.openai.utils import resolve_sampling_params_cls
+    from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+        resolve_sampling_params_cls,
+    )
+
     if not vars(server_args).get("model_path"):
         return local_types()
     return local_types(resolve_sampling_params_cls(server_args))
@@ -435,7 +443,9 @@ class AsyncSchedulerClient:
                 if identity is not None:
                     socket.setsockopt(zmq.IDENTITY, identity)
                 _connect_scheduler(socket, endpoint, self.server_args)
-                await socket.send(encode_message(_prepare_local_payload(endpoint, batch)))
+                await socket.send(
+                    encode_message(_prepare_local_payload(endpoint, batch))
+                )
                 payload = await socket.recv()
                 output_batch = (
                     _load_stage_result(payload)

@@ -804,13 +804,14 @@ class PythonMmFallback:
     @classmethod
     def wrap(cls, output) -> bytes:
         from sglang.srt.multimodal.wire import RingEncoder
-        encoder=RingEncoder()
-        metadata=encoder.encode(output)
-        raws=encoder.buffers
-        lengths=(raw.nbytes for raw in raws)
-        header=struct.pack(f"<{2+len(raws)}Q",len(raws),len(metadata),*lengths)
-        parts=[header,metadata]
-        offset=len(header)+len(metadata)
+
+        encoder = RingEncoder()
+        metadata = encoder.encode(output)
+        raws = encoder.buffers
+        lengths = (raw.nbytes for raw in raws)
+        header = struct.pack(f"<{2 + len(raws)}Q", len(raws), len(metadata), *lengths)
+        parts = [header, metadata]
+        offset = len(header) + len(metadata)
         for raw in raws:
             pad = -offset % cls.PAYLOAD_ALIGN
             parts += (bytes(pad), raw)
@@ -823,8 +824,9 @@ class PythonMmFallback:
         and no torch unpickling on the scheduler thread."""
         payload = memoryview(buffers["mm.feature.0"]).cast("B")
         from sglang.srt.multimodal.wire import RingDecoder
+
         count, meta_len = struct.unpack_from("<2Q", payload)
-        if 16+8*count+meta_len>len(payload):
+        if 16 + 8 * count + meta_len > len(payload):
             raise ValueError("Truncated MM ring metadata")
         lengths = struct.unpack_from(f"<{count}Q", payload, 16)
         start = 16 + 8 * count
@@ -832,8 +834,8 @@ class PythonMmFallback:
         oob = []
         for length in lengths:
             offset += -offset % cls.PAYLOAD_ALIGN
-            if offset+length>len(payload):
+            if offset + length > len(payload):
                 raise ValueError("Truncated MM tensor")
             oob.append(payload[offset : offset + length])
             offset += length
-        return RingDecoder(oob).decode(payload[start:start+meta_len])
+        return RingDecoder(oob).decode(payload[start : start + meta_len])

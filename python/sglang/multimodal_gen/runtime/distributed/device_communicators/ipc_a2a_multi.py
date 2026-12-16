@@ -16,7 +16,6 @@ it has consumed the slot in stream order. The pipelined attention needs one set
 of slots (see ``_PipelinePool``).
 """
 
-from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values,export_peer_tensor,open_peer_tensor
 import dataclasses
 import functools
 import logging
@@ -35,6 +34,11 @@ from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a import (
     _Unsupported,
     ipc_shareable_zeros,
+)
+from sglang.srt.utils.media_collectives import gather_values
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    export_peer_tensor,
+    open_peer_tensor,
 )
 
 logger = logging.getLogger(__name__)

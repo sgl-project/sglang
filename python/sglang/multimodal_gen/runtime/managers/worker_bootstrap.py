@@ -79,23 +79,26 @@ def _warn_if_runtime_imported_early() -> None:
     )
 
 
-@dataclass(frozen=True,slots=True)
+@dataclass(frozen=True, slots=True)
 class ServerArgsPayload:
     """Defer configuration imports until after backend activation."""
-    data:bytes=field(repr=False)
-    bindings:tuple[tuple[str,str],...]=field(repr=False)
+
+    data: bytes = field(repr=False)
+    bindings: tuple[tuple[str, str], ...] = field(repr=False)
 
     @classmethod
-    def capture(cls,server_args:ServerArgs)->ServerArgsPayload:
+    def capture(cls, server_args: ServerArgs) -> ServerArgsPayload:
         from sglang.multimodal_gen.runtime.managers.config_wire import ConfigEncoder
-        encoder=ConfigEncoder()
-        data=encoder.encode(server_args)
-        return cls(data,tuple(encoder.bindings))
 
-    def materialize(self)->ServerArgs:
-        from sglang.multimodal_gen.runtime.server_args import ServerArgs
+        encoder = ConfigEncoder()
+        data = encoder.encode(server_args)
+        return cls(data, tuple(encoder.bindings))
+
+    def materialize(self) -> ServerArgs:
         from sglang.multimodal_gen.runtime.managers.config_wire import ConfigDecoder
-        server_args=ConfigDecoder(self.bindings).decode(self.data)
+        from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+        server_args = ConfigDecoder(self.bindings).decode(self.data)
         if not isinstance(server_args, ServerArgs):
             raise TypeError("Bootstrap payload did not contain diffusion ServerArgs")
         return server_args

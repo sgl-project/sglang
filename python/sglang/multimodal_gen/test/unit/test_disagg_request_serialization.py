@@ -19,7 +19,10 @@ from sglang.multimodal_gen.runtime.disaggregation.scheduler_mixin import (
     SchedulerDisaggMixin,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    decode_message,encode_message,decode_single,local_types,
+    decode_message,
+    decode_single,
+    encode_message,
+    local_types,
     request_types,
 )
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
@@ -70,8 +73,9 @@ def test_server_owned_plugin_contract():
     payload = encode_message([req])
     restored = decode_message(payload, request_types(_PluginSamplingParams))[0]
     assert restored.sampling_params.nested == _NestedParams()
-    with pytest.raises(ValueError,match="Unexpected media record"):
-        decode_message(payload,request_types(SamplingParams))
+    with pytest.raises(ValueError, match="Unexpected media record"):
+        decode_message(payload, request_types(SamplingParams))
+
 
 @pytest.mark.parametrize("as_list", [False, True])
 def test_encoder_drops_invalid_work_then_runs_valid_request(as_list):
@@ -149,13 +153,16 @@ def test_request_media_and_metadata():
 @pytest.mark.parametrize("protocol", [4, 5])
 def test_rejects_legacy_request_without_fallback(protocol):
     with pytest.raises(ValueError):
-        decode_message(pickle.dumps([Req(prompt="example")], protocol=protocol), request_types())
+        decode_message(
+            pickle.dumps([Req(prompt="example")], protocol=protocol), request_types()
+        )
 
 
 def test_reject_file_references_inside_diffusion_package():
     from sglang.multimodal_gen.runtime.ipc_array import NumpyArrayFileRef
-    with pytest.raises(ValueError,match="Unexpected media record"):
-        decode_message(encode_message(NumpyArrayFileRef("test")),request_types())
+
+    with pytest.raises(ValueError, match="Unexpected media record"):
+        decode_message(encode_message(NumpyArrayFileRef("test")), request_types())
 
 
 if __name__ == "__main__":

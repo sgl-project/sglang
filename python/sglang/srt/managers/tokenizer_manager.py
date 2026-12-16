@@ -148,11 +148,11 @@ from sglang.srt.managers.io_struct import (
     async_sock_recv,
     async_sock_send,
     build_flat_top_logprobs_arrays,
+    decode_object_fields,
     flat_top_logprobs_layout,
     row_output_ids,
     sock_send,
     unwrap_from_pickle,
-    decode_object_fields,
 )
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,

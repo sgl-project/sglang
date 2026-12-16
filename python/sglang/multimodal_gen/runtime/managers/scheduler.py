@@ -2,7 +2,6 @@
 
 # SPDX-License-Identifier: Apache-2.0
 import dataclasses
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import encode_message,decode_message,local_types
 import threading
 import time
 from collections import deque
@@ -18,6 +17,11 @@ import zmq
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.scheduler_mixin import (
     SchedulerDisaggMixin,
+)
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    decode_message,
+    encode_message,
+    local_types,
 )
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
     materialize_cuda_refs,
@@ -152,8 +156,11 @@ class Scheduler(
         port_args: PortArgs,
         local_rank: int | None = None,
     ):
-        from sglang.multimodal_gen.runtime.scheduler_client import local_types_for_server
-        self._local_types=local_types_for_server(server_args)
+        from sglang.multimodal_gen.runtime.scheduler_client import (
+            local_types_for_server,
+        )
+
+        self._local_types = local_types_for_server(server_args)
         self.server_args = server_args
 
         # local_rank is the physical GPU index for torch.cuda.set_device.
@@ -1488,13 +1495,13 @@ class Scheduler(
             return [(identity, reqs)]
         return [(identity, req) for req in reqs]
 
-    _local_types=local_types()
+    _local_types = local_types()
 
     def recv_reqs(self) -> List[tuple[bytes, Any]]:
         """
         For non-main schedulers, reqs are broadcasted from main using
         broadcast_pyobj. ``comfyui_mode`` multi-rank instead keeps CUDA
-        tensors on NCCL so per-step latents do not pickle onto the gloo group.
+        tensors on NCCL so per-step latents do not travel through the gloo group.
         """
         if self.receiver is not None:
             poll_cancellations()
@@ -1525,7 +1532,11 @@ class Scheduler(
                     try:
                         with self._socket_lock:
                             self.receiver.send_multipart(
-                                [identity, b"", encode_message(OutputBatch(error=error))],
+                                [
+                                    identity,
+                                    b"",
+                                    encode_message(OutputBatch(error=error)),
+                                ],
                                 zmq.NOBLOCK,
                             )
                     except zmq.ZMQError:

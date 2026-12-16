@@ -25,10 +25,10 @@ from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import (
-    request_batch_wire,
     CheckpointReqInput,
     CheckpointReqType,
     FlushCacheReqInput,
+    request_batch_wire,
 )
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
@@ -1194,7 +1194,11 @@ class SchedulerPPMixin:
         return work
 
     def _pp_send_pyobj_to_next_stage(
-        self: Scheduler, data, async_send: bool = False, tag: int = 0, requests: bool = False
+        self: Scheduler,
+        data,
+        async_send: bool = False,
+        tag: int = 0,
+        requests: bool = False,
     ):
         p2p_work = []
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
@@ -1213,7 +1217,7 @@ class SchedulerPPMixin:
                 + dp_offset,
                 async_send=async_send,
                 tag=tag,
-                **({"codec":request_batch_wire()} if requests else {}),
+                **({"codec": request_batch_wire()} if requests else {}),
             )
         return p2p_work
 

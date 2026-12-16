@@ -48,10 +48,10 @@ from sglang.srt.managers.io_struct import (
     ScaleElasticEPReqInput,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
+    WorkerPortHandshake,
     sock_recv,
     sock_send,
     unwrap_from_pickle,
-    WorkerPortHandshake,
     wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader

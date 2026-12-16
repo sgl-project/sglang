@@ -103,11 +103,11 @@ def attn_cp_tp_broadcast_pyobj(data: Any, **kwargs) -> Any:
     cp_group = get_attn_cp_group()
     if cp_group.world_size > 1 and tp_group.rank_in_group == 0:
         data = broadcast_pyobj(
-            data, cp_group.rank, cp_group.cpu_group, src=cp_group.ranks[0],**kwargs
+            data, cp_group.rank, cp_group.cpu_group, src=cp_group.ranks[0], **kwargs
         )
     if tp_group.world_size > 1:
         data = broadcast_pyobj(
-            data, tp_group.rank, tp_group.cpu_group, src=tp_group.ranks[0],**kwargs
+            data, tp_group.rank, tp_group.cpu_group, src=tp_group.ranks[0], **kwargs
         )
     return data
 

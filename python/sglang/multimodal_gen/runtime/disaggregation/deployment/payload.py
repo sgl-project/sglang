@@ -4,8 +4,8 @@
 import base64
 import copy
 import json
-from types import SimpleNamespace
 from functools import lru_cache
+from types import SimpleNamespace
 
 import torch
 from diffusers.configuration_utils import FrozenDict
@@ -21,15 +21,30 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.codec import (
     dtype_to_str,
     str_to_dtype,
 )
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import (RequestEncoder,RequestDecoder,decode_message,REPLIES,request_types)
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    REPLIES,
+    RequestDecoder,
+    RequestEncoder,
+    decode_message,
+    request_types,
+)
+
+
 def load_reply(data: bytes):
     return decode_message(data, REPLIES)
 
+
 @lru_cache
 def _schedulers():
-    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
-    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import FlowUniPCMultistepScheduler
-    return (FlowMatchEulerDiscreteScheduler,FlowUniPCMultistepScheduler)
+    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
+        FlowMatchEulerDiscreteScheduler,
+    )
+    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
+        FlowUniPCMultistepScheduler,
+    )
+
+    return (FlowMatchEulerDiscreteScheduler, FlowUniPCMultistepScheduler)
+
 
 def read_field(req, path):
     if path == "result.output":
@@ -85,55 +100,58 @@ def fork_request(req):
 class _ContextEncoder(RequestEncoder):
     def __init__(self):
         super().__init__()
-        self.tensors={}
+        self.tensors = {}
 
-    def pack_buffer(self,obj):
-        key=str(len(self.tensors))
-        rng=isinstance(obj,torch.Generator)
-        self.tensors[key]=obj.get_state() if rng else obj
-        return ["rng_ref" if rng else "tensor_ref",key,obj.device.type]
+    def pack_buffer(self, obj):
+        key = str(len(self.tensors))
+        rng = isinstance(obj, torch.Generator)
+        self.tensors[key] = obj.get_state() if rng else obj
+        return ["rng_ref" if rng else "tensor_ref", key, obj.device.type]
 
-    def pack_record(self,obj):
+    def pack_record(self, obj):
         if type(obj) is FrozenDict:
-            return ["config",self.pack(dict(obj))]
+            return ["config", self.pack(dict(obj))]
         if type(obj) is SimpleNamespace:
-            return ["namespace",self.pack(vars(obj))]
+            return ["namespace", self.pack(vars(obj))]
         if type(obj) in _schedulers():
-            return ["schedule",_schedulers().index(type(obj)),self.pack(vars(obj))]
-        if isinstance(obj,torch.nn.Module):
+            return ["schedule", _schedulers().index(type(obj)), self.pack(vars(obj))]
+        if isinstance(obj, torch.nn.Module):
             raise TypeError("Model modules cannot cross a request-context boundary")
         return super().pack_record(obj)
 
 
 class _ContextDecoder(RequestDecoder):
-    def __init__(self,tensors,device,sampling_params_cls):
+    def __init__(self, tensors, device, sampling_params_cls):
         super().__init__((*request_types(sampling_params_cls), *REPLIES))
-        self.tensors=tensors
-        self.device=device
+        self.tensors = tensors
+        self.device = device
 
-    def unpack_special(self,tag,args):
-        if tag in ("rng_ref","tensor_ref"):
-            key,kind=args
-            tensor=self.tensors[key]
-            if tag=="rng_ref":
-                return torch.Generator(device=self.device if kind=="cuda" else kind).set_state(tensor.cpu())
-            return tensor.cpu() if kind=="cpu" else tensor
-        if tag=="config":
+    def unpack_special(self, tag, args):
+        if tag in ("rng_ref", "tensor_ref"):
+            key, kind = args
+            tensor = self.tensors[key]
+            if tag == "rng_ref":
+                return torch.Generator(
+                    device=self.device if kind == "cuda" else kind
+                ).set_state(tensor.cpu())
+            return tensor.cpu() if kind == "cpu" else tensor
+        if tag == "config":
             return FrozenDict(self.unpack(args[0]))
-        if tag=="namespace":
+        if tag == "namespace":
             return SimpleNamespace(**self.unpack(args[0]))
-        if tag=="schedule":
-            index,state=args
-            if type(index) is not int or not 0<=index<len(_schedulers()):
+        if tag == "schedule":
+            index, state = args
+            if type(index) is not int or not 0 <= index < len(_schedulers()):
                 raise ValueError("Unsupported stage scheduler")
-            cls=_schedulers()[index]
-            obj=object.__new__(cls)
-            values=self.unpack(state)
+            cls = _schedulers()[index]
+            obj = object.__new__(cls)
+            values = self.unpack(state)
             if any(k.startswith("__") or callable(vars(cls).get(k)) for k in values):
                 raise ValueError("Invalid scheduler attribute")
             vars(obj).update(values)
             return obj
-        return super().unpack_special(tag,args)
+        return super().unpack_special(tag, args)
+
 
 def capture_request(req):
     """snapshot request-owned state, excluding worker-local instrumentation/modules"""
@@ -158,15 +176,22 @@ def capture_request(req):
         raise TypeError("Request modules must remain local to their pipeline worker")
     encoder = _ContextEncoder()
     try:
-        structure=encoder.encode(state)
+        structure = encoder.encode(state)
     except TypeError as exc:
-        raise TypeError(f"Request contains non-transferable runtime state: {exc}") from exc
-    return {"structure":base64.b64encode(structure).decode("ascii"),"tensors":encoder.tensors}
+        raise TypeError(
+            f"Request contains non-transferable runtime state: {exc}"
+        ) from exc
+    return {
+        "structure": base64.b64encode(structure).decode("ascii"),
+        "tensors": encoder.tensors,
+    }
 
 
 def restore_request(req, context, device, sampling_params_cls=SamplingParams):
-    data=base64.b64decode(context["structure"],validate=True)
-    state=_ContextDecoder(context["tensors"],device,sampling_params_cls).decode(data)
+    data = base64.b64decode(context["structure"], validate=True)
+    state = _ContextDecoder(context["tensors"], device, sampling_params_cls).decode(
+        data
+    )
     if not isinstance(state, dict) or state.keys() & {
         "modules",
         "trace_ctx",
@@ -212,31 +237,31 @@ def unpack_fields(tensors, scalar, device="cpu"):
 
 
 class _RankEncoder(_ContextEncoder):
-    def pack_buffer(self,obj):
+    def pack_buffer(self, obj):
         if isinstance(obj, torch.Generator):
-            return ["rank_rng",obj.device.type,self.pack(obj.get_state())]
-        return ["rank_tensor",obj.device.type,RequestEncoder.pack_buffer(self,obj)]
+            return ["rank_rng", obj.device.type, self.pack(obj.get_state())]
+        return ["rank_tensor", obj.device.type, RequestEncoder.pack_buffer(self, obj)]
 
 
 class _RankDecoder(_ContextDecoder):
-    def __init__(self,types):
-        RequestDecoder.__init__(self,types)
+    def __init__(self, types):
+        RequestDecoder.__init__(self, types)
 
-    def unpack_special(self,tag,args):
-        if tag=="rank_tensor":
-            kind,tensor=args
+    def unpack_special(self, tag, args):
+        if tag == "rank_tensor":
+            kind, tensor = args
             return self.unpack(tensor).to(kind)
-        if tag=="rank_rng":
-            kind,state=args
+        if tag == "rank_rng":
+            kind, state = args
             return torch.Generator(device=kind).set_state(self.unpack(state))
-        if tag in ("tensor_ref","rng_ref"):
+        if tag in ("tensor_ref", "rng_ref"):
             raise ValueError("Rank message references an external tensor")
-        return super().unpack_special(tag,args)
+        return super().unpack_special(tag, args)
 
 
 def encode_rank_data(data):
     return _RankEncoder().encode(data)
 
 
-def decode_rank_data(data,types):
-    return _RankDecoder((*types,*REPLIES)).decode(data)
+def decode_rank_data(data, types):
+    return _RankDecoder((*types, *REPLIES)).decode(data)

@@ -1,6 +1,5 @@
 import asyncio
 import pickle
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import encode_message,decode_local_reply,decode_message,local_types
 import threading
 import uuid
 from pathlib import Path
@@ -17,6 +16,12 @@ from sglang.multimodal_gen.runtime import (
     ipc_array,
 )
 from sglang.multimodal_gen.runtime import scheduler_client as scheduler_client_module
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    decode_local_reply,
+    decode_message,
+    encode_message,
+    local_types,
+)
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ReleaseRealtimeSessionReq,
@@ -61,16 +66,18 @@ def test_session_release_reaches_owner_over_zmq(client_type):
         async def serve(replica):
             socket, cache = servers[replica], caches[replica]
             while True:
-                request = decode_message(await socket.recv(),local_types())
+                request = decode_message(await socket.recv(), local_types())
                 released = None
                 if isinstance(request, ReleaseRealtimeSessionReq):
                     released = cache.release(request.session_id)
                 else:
                     for req in request:
                         cache.attach(req)
-                await socket.send(encode_message(
-                    OutputBatch(output={"replica": replica, "released": released})
-                ))
+                await socket.send(
+                    encode_message(
+                        OutputBatch(output={"replica": replica, "released": released})
+                    )
+                )
 
         async def forward(request):
             if client_type is SchedulerClient:
@@ -684,7 +691,9 @@ def test_broker_serves_next_request_after_job_error(monkeypatch, failure):
             run_zeromq_broker(SimpleNamespace(broker_port=port))
         )
         try:
-            payload = b"invalid pickle" if failure == "decode" else encode_message("bad")
+            payload = (
+                b"invalid pickle" if failure == "decode" else encode_message("bad")
+            )
             await socket.send(payload)
             error = decode_local_reply(await asyncio.wait_for(socket.recv(), 5))
             assert error["status"] == "error" and error["message"]

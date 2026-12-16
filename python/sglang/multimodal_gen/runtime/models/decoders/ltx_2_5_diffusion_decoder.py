@@ -11,7 +11,6 @@ that shifts inward at the grid borders. Prefers NATTEN's fused `na3d` like
 upstream, falling back to a FlexAttention block mask when NATTEN is missing.
 """
 
-from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values
 import math
 
 import torch
@@ -26,6 +25,7 @@ from sglang.kernels.ops.diffusion import (
 from sglang.multimodal_gen.configs.models.decoders.ltx_2_5_diffusion_decoder import (
     LTX25DiffusionDecoderConfig,
 )
+from sglang.srt.utils.media_collectives import gather_values
 from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     timestep_embedding,
 )

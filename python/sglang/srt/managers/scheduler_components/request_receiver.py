@@ -30,9 +30,9 @@ from sglang.srt.managers.io_struct import (
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     num_input_tokens,
+    request_batch_wire,
     sock_recv,
     tokenized_requests,
-    request_batch_wire,
 )
 from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.mm_utils import (
@@ -53,9 +53,9 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 )
 from sglang.srt.runtime_context import (
     get_disagg,
-    uses_multimodal_ipc,
     get_parallel,
     is_control_broadcast_local,
+    uses_multimodal_ipc,
 )
 from sglang.srt.utils import (
     broadcast_pyobj,
@@ -240,7 +240,9 @@ class SchedulerRequestReceiver:
                 work_reqs = None
                 control_reqs = None
 
-            work_reqs = attn_cp_tp_broadcast_pyobj(work_reqs,codec=request_batch_wire())
+            work_reqs = attn_cp_tp_broadcast_pyobj(
+                work_reqs, codec=request_batch_wire()
+            )
 
             # When dp_attention_local_control_broadcast is enabled, each DP
             # group leader already receives control messages from the DP

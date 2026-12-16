@@ -2,7 +2,6 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values
 from abc import ABC, abstractmethod
 from functools import lru_cache
 from math import isqrt, prod
@@ -30,6 +29,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_sp_world_size,
     model_parallel_is_initialized,
 )
+from sglang.srt.utils.media_collectives import gather_values
 from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,

@@ -20,7 +20,8 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.transport import (
 from sglang.multimodal_gen.runtime.disaggregation.dispatch_policy import (
     create_dispatch_policy,
 )
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import (encode_message,
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    encode_message,
     request_types,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req

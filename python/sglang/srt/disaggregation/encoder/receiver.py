@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.json_response import ORJSONResponse
+from sglang.srt.utils.media_collectives import gather_errors
 from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.srt.utils.network import (
     NetworkAddress,
@@ -2451,7 +2452,7 @@ class MMReceiverBase(ABC):
         if self.tp_size <= 1 or self.tp_group is None:
             return
 
-        gathered = self.tp_group.all_gather_object(
+        gathered = gather_errors(self.tp_group,
             (waiting_req.error_msg, waiting_req.error_code)
         )
         best_msg = waiting_req.error_msg
@@ -2562,7 +2563,7 @@ class MMReceiverBase(ABC):
                 rank_errors = (
                     [local_error]
                     if self.tp_size <= 1
-                    else self.tp_group.all_gather_object(local_error)
+                    else gather_errors(self.tp_group,local_error)
                 )
                 failed_ranks = [
                     rank for rank, error in enumerate(rank_errors) if error is not None

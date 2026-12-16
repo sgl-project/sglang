@@ -25,8 +25,9 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
 from sglang.multimodal_gen.runtime.disaggregation.transport.manager import (
     DiffusionTransferManager,
 )
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import (encode_message,
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     decode_message,
+    encode_message,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.srt.utils.network import NetworkAddress, restrict_zmq_peers, zmq_connect

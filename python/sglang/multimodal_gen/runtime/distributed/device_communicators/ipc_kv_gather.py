@@ -35,7 +35,6 @@ A one-sided fallback would post a different collective on the NCCL group. A
 staging miss during CUDA graph capture falls back for that call only.
 """
 
-from sglang.multimodal_gen.runtime.distributed.rank_wire import broadcast_values
 import ctypes
 import logging
 from collections import OrderedDict
@@ -44,6 +43,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.distributed.rank_wire import broadcast_values
 from sglang.multimodal_gen.runtime.layers.utils import register_custom_op
 
 logger = logging.getLogger(__name__)

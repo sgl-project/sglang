@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_to_rank,broadcast_values
 from typing import TYPE_CHECKING
 
 from sglang.multimodal_gen.runtime.distributed import (
     get_tp_rank,
     get_tp_world_size,
     get_world_group,
+)
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    broadcast_values,
+    gather_to_rank,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import compute_weights_checksum
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
@@ -15,12 +18,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 from sglang.multimodal_gen.runtime.post_training.tensor_update_checker import (
     TensorUpdateChecker,
 )
+from sglang.multimodal_gen.runtime.post_training.weight_wire import decode_named_tensors
 from sglang.multimodal_gen.runtime.post_training.weights_updater import (
     WeightsUpdater,
     get_updatable_modules,
 )
 from sglang.srt.platforms import current_platform
-from sglang.multimodal_gen.runtime.post_training.weight_wire import decode_named_tensors
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
@@ -104,8 +107,6 @@ class GPUWorkerPostTrainingMixin:
         )
         if self.sp_group.world_size == 1:
             return result
-
-        import torch
 
         is_sp_root = self.sp_group.rank_in_group == 0
         gathered_results = [None] * self.sp_group.world_size if is_sp_root else None

@@ -73,6 +73,7 @@ from sglang.srt.runtime_context import (
     publish,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.media_collectives import gather_errors
 from sglang.srt.utils.media_wire import encode_media
 from sglang.srt.utils.network import (
     NetworkAddress,
@@ -1316,7 +1317,7 @@ class MMEncoder:
             return statuses
 
         errors = (
-            tp_group.all_gather_object(
+            gather_errors(tp_group,
                 str(local_error) if local_error is not None else None
             )
             if tp_group.world_size > 1

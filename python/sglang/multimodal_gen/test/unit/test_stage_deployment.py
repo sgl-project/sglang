@@ -5,9 +5,9 @@ import asyncio
 import base64
 import json
 import pickle
-from dataclasses import dataclass
 import sys
 import threading
+from dataclasses import dataclass
 from graphlib import CycleError
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -49,7 +49,9 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
     TransferTensorBuffer,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    request_types,decode_message,encode_message,
+    decode_message,
+    encode_message,
+    request_types,
 )
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
@@ -514,7 +516,11 @@ def test_coordinator_parallel_join_and_cleanup():
             async def control_peer():
                 while True:
                     frames = await control.recv_multipart()
-                    await server._handle(control, frames[:-1], decode_message(frames[-1],request_types()))
+                    await server._handle(
+                        control,
+                        frames[:-1],
+                        decode_message(frames[-1], request_types()),
+                    )
 
             tasks.append(asyncio.create_task(control_peer()))
             descriptor = await rpc(
@@ -604,7 +610,7 @@ def test_client_failure_cancels_outstanding_rpc(monkeypatch, error):
             first = True
             while True:
                 frames = await socket.recv_multipart()
-                message = decode_message(frames[-1],request_types())
+                message = decode_message(frames[-1], request_types())
                 if message["method"] == "encode":
                     if not first:
                         continue
