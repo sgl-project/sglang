@@ -426,6 +426,16 @@ def check_indexer_topk_capture_compat(cfg: Any) -> None:
                 cfg.enable_unified_cache_external_linker,
                 "external KV transfers omit the captured indexer rows",
             ),
+            (
+                "--enable-lmcache",
+                cfg.enable_lmcache,
+                "LMCache restores KV without the captured indexer rows",
+            ),
+            (
+                "FlexKV",
+                cfg.enable_flexkv or cfg.radix_cache_backend == "flexkv",
+                "FlexKV restores KV without the captured indexer rows",
+            ),
         )
         if on
     ]

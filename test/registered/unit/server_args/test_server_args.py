@@ -4139,6 +4139,9 @@ class TestIndexerTopkCaptureCompat(CustomTestCase):
             disaggregation_mode="null",
             enable_hierarchical_cache=False,
             enable_unified_cache_external_linker=False,
+            enable_lmcache=False,
+            enable_flexkv=False,
+            radix_cache_backend=None,
         )
         cfg.update(overrides)
         return SimpleNamespace(**cfg)
@@ -4153,6 +4156,9 @@ class TestIndexerTopkCaptureCompat(CustomTestCase):
             (dict(enable_two_batch_overlap=True), "--enable-two-batch-overlap"),
             (dict(disaggregation_mode="decode"), "PD disaggregation"),
             (dict(enable_hierarchical_cache=True), "--enable-hierarchical-cache"),
+            (dict(enable_lmcache=True), "--enable-lmcache"),
+            (dict(enable_flexkv=True), "FlexKV"),
+            (dict(radix_cache_backend="flexkv"), "FlexKV"),
             (
                 dict(enable_unified_cache_external_linker=True),
                 "--enable-unified-cache-external-linker",
