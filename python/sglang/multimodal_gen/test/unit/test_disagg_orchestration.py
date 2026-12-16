@@ -5,6 +5,7 @@ import base64
 import errno
 import json
 import pickle
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import decode_message, encode_message, request_types, decode_local_reply
 import socket as tcp_socket
 import time
 
@@ -148,7 +149,7 @@ def test_pipeline_transfer_and_slot_reuse(
             payload = (
                 b"invalid pickle"
                 if fault == "pickle"
-                else pickle.dumps(
+                else encode_message(
                     []
                     if fault == "empty"
                     else [Req(request_id="a"), Req(request_id="b")]
@@ -157,14 +158,14 @@ def test_pipeline_transfer_and_slot_reuse(
             if fault == "invalid_id":
                 invalid = Req(request_id="invalid")
                 invalid.request_id = []
-                payload = pickle.dumps([invalid])
+                payload = encode_message([invalid])
             if fault == "unsafe_pickle":
-                payload = pickle.dumps(eval)
+                payload = pickle.dumps([Req()])
             client.send(payload)
-            error = client.recv_pyobj().error
+            error = decode_local_reply(client.recv()).error
             assert error
             if fault == "unsafe_pickle":
-                assert "Blocked unsafe global" in error
+                assert server._thread.is_alive()
             assert server._thread.is_alive()
         reference = tmp_path / "head-only.png"
         reference.write_bytes(b"head-local image upload")
@@ -179,7 +180,7 @@ def test_pipeline_transfer_and_slot_reuse(
                 if iteration
                 else None
             )
-            client.send_pyobj(
+            client.send(encode_message(
                 [
                     Req(
                         sampling_params=WanT2V_1_3B_SamplingParams(),
@@ -188,13 +189,13 @@ def test_pipeline_transfer_and_slot_reuse(
                         image_path=image_path,
                     )
                 ]
-            )
-            req = pickle.loads(work[roles[0]].recv_multipart()[-1])[0]
+            ))
+            req = decode_message(work[roles[0]].recv_multipart()[-1],request_types(WanT2V_1_3B_SamplingParams))[0]
             if fault == "duplicate" and iteration == 0:
                 duplicate = socket(zmq.REQ)
                 duplicate.connect(frontend)
-                duplicate.send_pyobj([req])
-                assert "Duplicate request_id" in duplicate.recv_pyobj().error
+                duplicate.send(encode_message([req]))
+                assert "Duplicate request_id" in decode_local_reply(duplicate.recv()).error
                 assert server._tracker.get(request_id) is not None
             if split and image_path:
                 assert (
@@ -312,7 +313,7 @@ def test_pipeline_transfer_and_slot_reuse(
                     {"audio" if fault == "audio" else "output": torch.ones(1, 3, 2, 2)},
                     {"request_id": request_id},
                 )
-            output = client.recv_pyobj()
+            output = decode_local_reply(client.recv())
             # the reply can arrive before the head finishes request cleanup
             deadline = time.monotonic() + 5
             while server._tracker.get(request_id) is not None:

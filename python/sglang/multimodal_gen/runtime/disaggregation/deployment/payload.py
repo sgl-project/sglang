@@ -3,9 +3,8 @@
 
 import base64
 import copy
-import io
 import json
-import pickle
+from types import SimpleNamespace
 from functools import lru_cache
 
 import torch
@@ -22,47 +21,15 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.codec import (
     dtype_to_str,
     str_to_dtype,
 )
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    RequestUnpickler,
-    request_pickle_globals,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
-    MemorySnapshot,
-    RequestMetrics,
-)
-
-_REPLY_GLOBALS = {
-    (cls.__module__, cls.__qualname__): cls
-    for cls in (OutputBatch, RequestMetrics, MemorySnapshot)
-}
-
-
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (RequestEncoder,RequestDecoder,decode_message,REPLIES,request_types)
 def load_reply(data: bytes):
-    """Replies carry results and metrics, never sampling classes or schedulers."""
-    return RequestUnpickler(data, _REPLY_GLOBALS).load()
-
+    return decode_message(data, REPLIES)
 
 @lru_cache
-def _context_globals(sampling_params_cls):
-    # These runtime objects are only part of automatic context transfer.
-    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
-        FlowMatchEulerDiscreteScheduler,
-    )
-    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
-        FlowUniPCMultistepScheduler,
-    )
-
-    allowed = request_pickle_globals(sampling_params_cls)
-    for cls in (
-        OutputBatch,
-        FrozenDict,
-        FlowMatchEulerDiscreteScheduler,
-        FlowUniPCMultistepScheduler,
-    ):
-        allowed[cls.__module__, cls.__qualname__] = cls
-    return allowed
-
+def _schedulers():
+    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
+    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import FlowUniPCMultistepScheduler
+    return (FlowMatchEulerDiscreteScheduler,FlowUniPCMultistepScheduler)
 
 def read_field(req, path):
     if path == "result.output":
@@ -115,71 +82,62 @@ def fork_request(req):
     return fork
 
 
-class _ContextPickler(pickle.Pickler):
-    """encode trusted Python state while keeping tensor storage out of control metadata"""
+class _ContextEncoder(RequestEncoder):
+    def __init__(self):
+        super().__init__()
+        self.tensors={}
 
-    def __init__(self, stream):
-        super().__init__(stream, protocol=pickle.HIGHEST_PROTOCOL)
-        self.tensors = {}
-        self.tensor_ids = {}
-        self.generators = {}
+    def pack_buffer(self,obj):
+        key=str(len(self.tensors))
+        rng=isinstance(obj,torch.Generator)
+        self.tensors[key]=obj.get_state() if rng else obj
+        return ["rng_ref" if rng else "tensor_ref",key,obj.device.type]
 
-    def _tensor(self, tensor):
-        identity = id(tensor)
-        if identity not in self.tensor_ids:
-            key = str(len(self.tensors))
-            self.tensor_ids[identity] = key
-            self.tensors[key] = tensor
-        return self.tensor_ids[identity]
-
-    def persistent_id(self, value):
-        if isinstance(value, torch.Tensor):
-            return "tensor", self._tensor(value), value.device.type
-        if isinstance(value, torch.Generator):
-            # shared generators retain identity and consumed state, not just their seed
-            identity = id(value)
-            if identity not in self.generators:
-                self.generators[identity] = self._tensor(value.get_state())
-            return "generator", self.generators[identity], value.device.type
-        if isinstance(value, torch.device):
-            return "device", value.type
-        if isinstance(value, torch.nn.Module):
+    def pack_record(self,obj):
+        if type(obj) is FrozenDict:
+            return ["config",self.pack(dict(obj))]
+        if type(obj) is SimpleNamespace:
+            return ["namespace",self.pack(vars(obj))]
+        if type(obj) in _schedulers():
+            return ["schedule",_schedulers().index(type(obj)),self.pack(vars(obj))]
+        if isinstance(obj,torch.nn.Module):
             raise TypeError("Model modules cannot cross a request-context boundary")
-        return None
+        return super().pack_record(obj)
 
 
-class _ContextUnpickler(RequestUnpickler):
-    """restore original CPU semantics and remap CUDA state to the receiving worker"""
+class _ContextDecoder(RequestDecoder):
+    def __init__(self,tensors,device,sampling_params_cls):
+        super().__init__((*request_types(sampling_params_cls), *REPLIES))
+        self.tensors=tensors
+        self.device=device
 
-    def __init__(self, data, tensors, device, sampling_params_cls):
-        super().__init__(data, _context_globals(sampling_params_cls))
-        self.tensors = tensors
-        self.device = device
-        self.generators = {}
-
-    def persistent_load(self, reference):
-        kind, *fields = reference
-        if kind == "device":
-            return torch.device(self.device if fields[0] == "cuda" else fields[0])
-        key, device_type = fields
-        tensor = self.tensors[key]
-        if kind == "tensor":
-            if device_type == "cpu" and tensor.device.type != "cpu":
-                tensor = self.tensors[key] = tensor.cpu()
-            return tensor
-        if kind == "generator":
-            if key not in self.generators:
-                device = self.device if device_type == "cuda" else device_type
-                self.generators[key] = torch.Generator(device=device).set_state(
-                    tensor.cpu()
-                )
-            return self.generators[key]
-        raise ValueError(f"Unknown request-context reference: {kind}")
-
+    def unpack_special(self,tag,args):
+        if tag in ("rng_ref","tensor_ref"):
+            key,kind=args
+            tensor=self.tensors[key]
+            if tag=="rng_ref":
+                return torch.Generator(device=self.device if kind=="cuda" else kind).set_state(tensor.cpu())
+            return tensor.cpu() if kind=="cpu" else tensor
+        if tag=="config":
+            return FrozenDict(self.unpack(args[0]))
+        if tag=="namespace":
+            return SimpleNamespace(**self.unpack(args[0]))
+        if tag=="schedule":
+            index,state=args
+            if type(index) is not int or not 0<=index<len(_schedulers()):
+                raise ValueError("Unsupported stage scheduler")
+            cls=_schedulers()[index]
+            obj=object.__new__(cls)
+            values=self.unpack(state)
+            if any(k.startswith("__") or callable(vars(cls).get(k)) for k in values):
+                raise ValueError("Invalid scheduler attribute")
+            vars(obj).update(values)
+            return obj
+        return super().unpack_special(tag,args)
 
 def capture_request(req):
     """snapshot request-owned state, excluding worker-local instrumentation/modules"""
-    # tensors, including those nested inside scheduler state, never enter pickle
+    # tensors, including those nested inside scheduler state, travel separately from state
     state = {
         name: value
         for name, value in vars(req).items()
@@ -198,26 +156,17 @@ def capture_request(req):
         state["extra"]["_deployment_result"] = result
     if req.modules:
         raise TypeError("Request modules must remain local to their pipeline worker")
-    stream = io.BytesIO()
-    encoder = _ContextPickler(stream)
+    encoder = _ContextEncoder()
     try:
-        encoder.dump(state)
-    except (TypeError, pickle.PicklingError) as exc:
-        raise TypeError(
-            f"Request contains non-transferable runtime state: {exc}"
-        ) from exc
-    return {
-        "structure": base64.b64encode(stream.getvalue()).decode("ascii"),
-        "tensors": encoder.tensors,
-    }
+        structure=encoder.encode(state)
+    except TypeError as exc:
+        raise TypeError(f"Request contains non-transferable runtime state: {exc}") from exc
+    return {"structure":base64.b64encode(structure).decode("ascii"),"tensors":encoder.tensors}
 
 
 def restore_request(req, context, device, sampling_params_cls=SamplingParams):
-    # The nested structure has its own pickle stream and tensor references.
-    data = base64.b64decode(context["structure"], validate=True)
-    state = _ContextUnpickler(
-        data, context["tensors"], device, sampling_params_cls
-    ).load()
+    data=base64.b64decode(context["structure"],validate=True)
+    state=_ContextDecoder(context["tensors"],device,sampling_params_cls).decode(data)
     if not isinstance(state, dict) or state.keys() & {
         "modules",
         "trace_ctx",
