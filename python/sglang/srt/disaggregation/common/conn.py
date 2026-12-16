@@ -3326,6 +3326,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self.abort_notified: bool = False
         self._abort_generation: Optional[int] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
+        self.prefill_info: Optional[PrefillServerInfo] = None
         self._owns_bootstrap_room = not (
             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
         )
@@ -3541,6 +3542,12 @@ class CommonKVReceiver(BaseKVReceiver):
                 if self.kv_mgr.connection_pool.get(bootstrap_key) is bootstrap_infos:
                     del self.kv_mgr.connection_pool[bootstrap_key]
             self._connection_pool_entries.clear()
+            if (
+                self.prefill_info is not None
+                and self.kv_mgr.prefill_info_table.get(self.bootstrap_addr)
+                is self.prefill_info
+            ):
+                del self.kv_mgr.prefill_info_table[self.bootstrap_addr]
 
     def _get_bootstrap_info_from_server(
         self, prefill_dp_rank, prefill_cp_rank, target_tp_rank, target_pp_rank

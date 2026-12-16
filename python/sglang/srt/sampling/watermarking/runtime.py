@@ -71,8 +71,12 @@ def pd_watermark_policy(engine: Optional[WatermarkEngine]) -> Optional[str]:
     ).hexdigest()
 
 
-def seed_pd_watermark(engine: WatermarkEngine, reqs: Sequence[Req]) -> None:
-    marked = [req for req in reqs if watermark_pool_values(req)[0]]
+def seed_pd_watermark(
+    engine: WatermarkEngine,
+    reqs: Sequence[Req],
+    candidates_host: np.ndarray,
+) -> None:
+    marked = [req for req in reqs if candidates_host[req.kv.req_pool_idx]]
     if marked:
         engine.seed_disagg_decode(marked, get_exec().features)
 

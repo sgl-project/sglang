@@ -4440,7 +4440,11 @@ class SchedulerDisaggregationDecodeMixin:
             self.forward_stream.wait_stream(self.schedule_stream)
         with self.forward_stream_ctx if nonblocking else contextlib.nullcontext():
             if get_exec().features.enable_watermark:
-                seed_pd_watermark(self.tp_worker.model_runner.watermark, batch.reqs)
+                seed_pd_watermark(
+                    self.tp_worker.model_runner.watermark,
+                    batch.reqs,
+                    self.sampling_params_pool.watermark_candidates_host,
+                )
             batch.process_prebuilt(self.future_map)
         if nonblocking:
             batch.req_pool_indices.record_stream(self.forward_stream)

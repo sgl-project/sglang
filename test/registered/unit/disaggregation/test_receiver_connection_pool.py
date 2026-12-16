@@ -139,6 +139,22 @@ class TestReceiverConnectionPool(CustomTestCase):
         self.assertEqual(receiver._check_waiting_timeout(), KVPoll.Failed)
         self.assertEqual(receiver.kv_mgr.connection_pool, {})
 
+    def test_invalidation_drops_only_matching_prefill_info_generation(self):
+        stale_info = object()
+        fresh_info = object()
+        prefill_info_table = {"prefill:8998": stale_info}
+        receiver = _receiver({}, {})
+        receiver.bootstrap_addr = "prefill:8998"
+        receiver.prefill_info = stale_info
+        receiver.kv_mgr.prefill_info_table = prefill_info_table
+
+        receiver.invalidate_cached_bootstrap_infos()
+        self.assertNotIn("prefill:8998", prefill_info_table)
+
+        prefill_info_table["prefill:8998"] = fresh_info
+        receiver.invalidate_cached_bootstrap_infos()
+        self.assertIs(prefill_info_table["prefill:8998"], fresh_info)
+
 
 class TestReceiverControlMessages(CustomTestCase):
     @classmethod
