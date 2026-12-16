@@ -747,5 +747,231 @@ class TestNgramRelayAndVerifyInputStride(CustomTestCase):
             self.assertEqual(rows[2][: lens[2]], [31])
 
 
+class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
+    """Verify steps == 0 (draft_token_num == 1) routes TARGET_VERIFY through decode kernels."""
+
+    def test_triton_single_token_verify_uses_decode_metadata_and_kernel(self):
+        from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+        from sglang.srt.layers.radix_attention import AttentionType
+
+        backend = object.__new__(TritonAttnBackend)
+        backend.runs_decode = True
+        backend.is_draft_runner = False
+        backend.is_encoder_decoder = False
+        backend.target_verify_num_tokens_per_req = 1
+        backend.dcp_size = 1
+        backend.num_head = 4
+        backend.max_kv_splits = 8
+        backend.v_head_dim = 64
+        backend.extra_v_head_dims = ()
+        backend.max_kv_len = 64
+        backend.lean_total_programs = 1
+        backend.lean_block_m = 16
+        backend.device = "cpu"
+        backend.dllm_attention = None
+        backend.kv_indptr = torch.zeros((9,), dtype=torch.int32)
+        backend.cuda_graph_attn_logits = torch.zeros((8, 4, 8, 64), dtype=torch.float32)
+        backend.cuda_graph_extra_attn_logits = {}
+        backend.cuda_graph_attn_lse = torch.zeros((8, 4, 8), dtype=torch.float32)
+        backend.cuda_graph_num_kv_splits = torch.full((8,), 8, dtype=torch.int32)
+        backend.cuda_graph_kv_indices = torch.zeros((8 * 64,), dtype=torch.int64)
+        backend.cuda_graph_lean_Mp = torch.zeros((1, 16), dtype=torch.float32)
+        backend.cuda_graph_lean_Lp = torch.zeros((1, 16), dtype=torch.float32)
+        backend.cuda_graph_lean_Op = torch.zeros((1, 16, 64), dtype=torch.float32)
+        backend.cuda_graph_lean_locks = torch.zeros((1,), dtype=torch.int32)
+        backend.cuda_graph_uneven_batch = torch.zeros((1,), dtype=torch.int32)
+
+        spec1 = NgramVerifyInput(
+            draft_token_num=1, new_seq_lens=torch.tensor([10, 20], dtype=torch.int64)
+        )
+        spec4 = NgramVerifyInput(
+            draft_token_num=4, new_seq_lens=torch.tensor([10, 20], dtype=torch.int64)
+        )
+        self.assertTrue(
+            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, spec1)
+        )
+        self.assertFalse(
+            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, spec4)
+        )
+        self.assertFalse(backend._is_single_token_verify(ForwardMode.EXTEND, spec1))
+
+        # 1) Eager init_forward_metadata builds decode metadata over seq_lens + 1.
+        recorded_fill = []
+        recorded_splits = []
+        backend._fill_kv_indptr_and_indices = Mock(
+            side_effect=lambda plan, bs, seq_lens, req_idx, kv_indices: (
+                recorded_fill.append((bs, seq_lens.tolist(), kv_indices.numel()))
+                or torch.tensor([0, 11, 32], dtype=torch.int32)
+            )
+        )
+        backend._window_rails = Mock(return_value={})
+        backend._set_window_write_ids = Mock()
+        backend.get_num_kv_splits = Mock(
+            side_effect=lambda out, lens, uneven: recorded_splits.append(lens.tolist())
+        )
+
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=2,
+            seq_lens=torch.tensor([10, 20], dtype=torch.int64),
+            seq_lens_sum=30,
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
+            iteration_ids=None,
+            spec_info=spec1,
+            bidir_blocks=None,
+            out_cache_loc=torch.tensor([5, 6], dtype=torch.int64),
+        )
+        backend.init_forward_metadata(fb)
+        self.assertEqual(recorded_fill, [(2, [11, 21], 32)])
+        self.assertEqual(recorded_splits, [[11, 21]])
+        self.assertIsNotNone(backend.forward_metadata.num_kv_splits)
+        self.assertIsNone(backend.forward_metadata.qo_indptr)
+        self.assertIsNone(backend.forward_metadata.custom_mask)
+
+        # 2) CUDA-graph metadata capture + replay uses decode buffers over seq_lens + 1.
+        recorded_cg = []
+        backend._update_decode_kv_buffers = Mock(
+            side_effect=lambda plan, bs, seq_lens, req_idx: (
+                recorded_cg.append((bs, seq_lens.tolist()))
+                or (backend.kv_indptr[: bs + 1], seq_lens)
+            )
+        )
+        backend._update_target_verify_buffers = Mock()
+        backend._graph_window_rails = Mock(return_value={})
+
+        backend._apply_cuda_graph_metadata(
+            plan=None,
+            bs=2,
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
+            seq_lens=torch.tensor([10, 20], dtype=torch.int64),
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=spec1,
+        )
+        self.assertEqual(recorded_cg, [(2, [11, 21])])
+        backend._update_target_verify_buffers.assert_not_called()
+
+        cg_meta = backend._build_cuda_graph_forward_metadata(
+            bs=2,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=spec1,
+            out_cache_locs={},
+        )
+        self.assertIs(cg_meta.attn_logits, backend.cuda_graph_attn_logits)
+        self.assertIs(cg_meta.num_kv_splits, backend.cuda_graph_num_kv_splits)
+        self.assertIsNone(cg_meta.qo_indptr)
+        self.assertIsNone(cg_meta.custom_mask)
+
+        # 3) forward_extend delegates directly to forward_decode at d == 1.
+        backend.forward_metadata = cg_meta
+        sentinel = torch.zeros((2, 64))
+        backend.forward_decode = Mock(return_value=sentinel)
+        layer = SimpleNamespace(
+            is_cross_attention=False, attn_type=AttentionType.DECODER
+        )
+        q = torch.zeros((2, 64))
+        k = torch.zeros((2, 64))
+        v = torch.zeros((2, 64))
+        out = backend.forward_extend(q, k, v, layer, fb, save_kv_cache=True)
+        self.assertIs(out, sentinel)
+        backend.forward_decode.assert_called_once()
+
+    def test_flashinfer_single_token_verify_uses_decode_wrappers_and_fast_plan(self):
+        from sglang.srt.layers.attention import flashinfer_backend as fi
+
+        backend = object.__new__(fi.FlashInferAttnBackend)
+        backend.is_draft_runner = False
+        backend.is_encoder_decoder = False
+        backend.decode_uses_dequant_workspace = False
+        backend.num_draft_tokens = 1
+        backend.use_sliding_window_kv_pool = False
+        backend.disable_cuda_graph_kv_split = False
+        backend.decode_split_tile_size = None
+        backend.prefill_backend = "fa2"
+        backend.dispatch_reason = None
+        backend.decode_wrappers = [SimpleNamespace(name="eager_decode_wrapper")]
+        backend.decode_cuda_graph_metadata = {}
+        backend.prefill_cuda_graph_metadata = {}
+        backend.indices_updater_decode = SimpleNamespace(update=Mock())
+        backend.indices_updater_prefill = SimpleNamespace(update=Mock())
+
+        cg_wrapper = SimpleNamespace(name="cg_decode_wrapper", begin_forward=Mock())
+        backend._create_decode_wrappers = Mock(return_value=[cg_wrapper])
+
+        spec1 = NgramVerifyInput(
+            draft_token_num=1, new_seq_lens=torch.tensor([10, 20], dtype=torch.int64)
+        )
+        spec4 = NgramVerifyInput(
+            draft_token_num=4, new_seq_lens=torch.tensor([10, 20], dtype=torch.int64)
+        )
+        self.assertTrue(
+            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, spec1)
+        )
+        self.assertFalse(
+            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, spec4)
+        )
+
+        # 1) Eager init_forward_metadata plans decode_wrappers over seq_lens + 1.
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=2,
+            seq_lens=torch.tensor([10, 20], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([10, 20], dtype=torch.int64),
+            seq_lens_sum=30,
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
+            positions=torch.tensor([10, 20], dtype=torch.int64),
+            encoder_lens=None,
+            iteration_ids=None,
+            spec_info=spec1,
+            ragged_verify_layout=None,
+            out_cache_loc=torch.tensor([5, 6], dtype=torch.int64),
+        )
+        backend.init_forward_metadata(fb)
+        self.assertIsInstance(backend.forward_metadata, fi.DecodeMetadata)
+        backend.indices_updater_prefill.update.assert_not_called()
+        args, kwargs = backend.indices_updater_decode.update.call_args
+        self.assertEqual(args[0].tolist(), [11, 21])
+        self.assertEqual(args[1].tolist(), [11, 21])
+        self.assertEqual(args[2], 32)
+        self.assertIsNone(kwargs["spec_info"])
+        self.assertIs(kwargs["decode_wrappers"], backend.decode_wrappers)
+
+        # 2) CUDA-graph capture creates decode wrappers & installs fast_decode_plan.
+        fake_fast_plan = Mock()
+        backend.indices_updater_decode.update.reset_mock()
+        with patch.object(fi, "fast_decode_plan", fake_fast_plan, create=True):
+            backend.init_forward_metadata_out_graph(fb, in_capture=True)
+        self.assertIn(2, backend.decode_cuda_graph_metadata)
+        self.assertIsInstance(backend.forward_metadata, fi.DecodeMetadata)
+        self.assertIs(cg_wrapper.begin_forward.func, fake_fast_plan)
+        args, kwargs = backend.indices_updater_decode.update.call_args
+        self.assertEqual(args[0].tolist(), [11, 21])
+        self.assertEqual(args[1].tolist(), [11, 21])
+        self.assertEqual(args[2], 32)
+        self.assertIsNone(kwargs["spec_info"])
+        self.assertEqual(kwargs["decode_wrappers"], [cg_wrapper])
+
+        # 2b) CUDA-graph replay reuses decode_cuda_graph_metadata[bs] over seq_lens + 1.
+        backend.indices_updater_decode.update.reset_mock()
+        backend.init_forward_metadata_out_graph(fb, in_capture=False)
+        args, kwargs = backend.indices_updater_decode.update.call_args
+        self.assertEqual(args[0].tolist(), [11, 21])
+        self.assertIsNone(kwargs["spec_info"])
+        self.assertEqual(kwargs["decode_wrappers"], [cg_wrapper])
+
+        # 3) forward_extend delegates to forward_decode when DecodeMetadata is active.
+        sentinel = torch.zeros((2, 64))
+        backend.forward_decode = Mock(return_value=sentinel)
+        out = backend.forward_extend(
+            torch.zeros((2, 64)),
+            torch.zeros((2, 64)),
+            torch.zeros((2, 64)),
+            SimpleNamespace(),
+            fb,
+            save_kv_cache=True,
+        )
+        self.assertIs(out, sentinel)
+        backend.forward_decode.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

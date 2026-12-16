@@ -446,9 +446,10 @@ class TritonAttnBackend(AttentionBackend):
         if _is_hip:
             _hip.init_inkling2_state(self, model_runner, max_bs)
 
+        self.is_encoder_decoder = model_runner.model_config.is_encoder_decoder
         assert not (
             model_runner.sliding_window_size is not None
-            and model_runner.model_config.is_encoder_decoder
+            and self.is_encoder_decoder
         ), "Sliding window and cross attention are not supported together"
 
         # TODO(Jianan Ji): verify behavior when kv_indptr_buf is provided and sliding window is enabled
@@ -849,6 +850,26 @@ class TritonAttnBackend(AttentionBackend):
             return self.target_verify_num_tokens_per_req
         return spec_info.num_tokens_per_req
 
+    def _is_single_token_verify(
+        self, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
+    ) -> bool:
+        """True when TARGET_VERIFY has 1 query token per request (steps == 0).
+
+        A 1-node verify tree has no draft tokens or branching mask: each query
+        attends to its prefix plus itself (``seq_lens + 1``), identical to plain
+        decode, so it can run the split-KV ``forward_decode`` path instead of
+        the serial ``extend_attention_fwd`` kernel in both eager and CUDA-graph
+        modes.
+        """
+        return (
+            forward_mode.is_target_verify()
+            and type(self) is TritonAttnBackend
+            and not self.is_draft_runner
+            and self.runs_decode
+            and not self.is_encoder_decoder
+            and self._target_verify_num_tokens_per_req(spec_info) == 1
+        )
+
     def _draft_extend_num_tokens_per_req(
         self, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
     ) -> int:
@@ -1174,15 +1195,27 @@ class TritonAttnBackend(AttentionBackend):
         lean_Mp = lean_Lp = lean_Op = lean_locks = None
         uneven_batch = None
 
-        if forward_batch.forward_mode.is_decode_or_idle():
-            if spec_info is None or spec_info.kv_indptr is None:
+        is_single_verify = self._is_single_token_verify(
+            forward_batch.forward_mode, spec_info
+        )
+        if forward_batch.forward_mode.is_decode_or_idle() or is_single_verify:
+            kv_seq_lens = (
+                forward_batch.seq_lens + 1
+                if is_single_verify
+                else forward_batch.seq_lens
+            )
+            if (
+                is_single_verify
+                or spec_info is None
+                or spec_info.kv_indptr is None
+            ):
                 # kv_indptr is None for draft-extend's idle batch; build from seq_lens.
                 if self.dcp_size > 1:
                     # DCP: per-rank sharded KV indices, else each rank reads the
                     # whole KV instead of its owner shard.
                     kv_indptr, kv_indices, _ = self._dcp_kv_indices(
                         forward_batch.req_pool_indices,
-                        forward_batch.seq_lens,
+                        kv_seq_lens,
                         self.kv_indptr,
                     )
                 else:
@@ -1190,20 +1223,22 @@ class TritonAttnBackend(AttentionBackend):
                     seq_lens_sum = forward_batch.seq_lens_sum
                     if seq_lens_sum is None:
                         seq_lens_sum = bs * self.max_kv_len
+                    elif is_single_verify:
+                        seq_lens_sum = seq_lens_sum + bs
                     kv_indices = torch.empty(
                         seq_lens_sum, dtype=torch.int64, device=self.device
                     )
                     kv_indptr = self._fill_kv_indptr_and_indices(
                         forward_batch.iteration_ids,
                         bs,
-                        forward_batch.seq_lens,
+                        kv_seq_lens,
                         forward_batch.req_pool_indices,
                         kv_indices,
                     )
                 windows = self._window_rails(
                     forward_batch.iteration_ids,
                     bs,
-                    forward_batch.seq_lens,
+                    kv_seq_lens,
                     forward_batch.req_pool_indices,
                     with_offsets=False,
                 )
@@ -1237,9 +1272,9 @@ class TritonAttnBackend(AttentionBackend):
             self.get_num_kv_splits(
                 num_kv_splits,
                 (
-                    self._dcp_lens(forward_batch.seq_lens).clamp_min(1)
+                    self._dcp_lens(kv_seq_lens).clamp_min(1)
                     if self.dcp_size > 1
-                    else forward_batch.seq_lens
+                    else kv_seq_lens
                 ),
                 uneven_batch,
             )
@@ -1542,7 +1577,9 @@ class TritonAttnBackend(AttentionBackend):
         GPU memory addresses are stable. ``out_cache_locs`` are the rails'
         pre-allocated write-target buffer views, by sub-pool.
         """
-        if forward_mode.is_decode_or_idle():
+        if forward_mode.is_decode_or_idle() or self._is_single_token_verify(
+            forward_mode, spec_info
+        ):
             return ForwardMetadata(
                 attn_logits=self.cuda_graph_attn_logits,
                 attn_lse=self.cuda_graph_attn_lse,
@@ -1635,10 +1672,16 @@ class TritonAttnBackend(AttentionBackend):
         Public entry: :py:meth:`init_forward_metadata_out_graph`.
         """
         # NOTE: encoder_lens expected to be zeros or None
-        if forward_mode.is_decode_or_idle():
-            assert spec_info is None, "Multi-step cuda graph init is not done here."
+        is_single_verify = self._is_single_token_verify(forward_mode, spec_info)
+        if forward_mode.is_decode_or_idle() or is_single_verify:
+            if is_single_verify:
+                bs = len(req_pool_indices)
+                kv_seq_lens = seq_lens[:bs] + 1
+            else:
+                assert spec_info is None, "Multi-step cuda graph init is not done here."
+                kv_seq_lens = seq_lens
             _, num_kv_splits_lens = self._update_decode_kv_buffers(
-                plan, bs, seq_lens, req_pool_indices
+                plan, bs, kv_seq_lens, req_pool_indices
             )
             self.get_num_kv_splits(
                 self.cuda_graph_num_kv_splits[:bs],
@@ -1968,6 +2011,32 @@ class TritonAttnBackend(AttentionBackend):
         """gate_sink=(gate, sinks): Inkling2's o * sigmoid(gate) * sigmoid(lse - sink),
         applied in the relative-bias split-KV reduction; the output is then in q's
         dtype."""
+        if (
+            self._is_single_token_verify(
+                forward_batch.forward_mode, forward_batch.spec_info
+            )
+            and self.forward_metadata.num_kv_splits is not None
+            and not layer.is_cross_attention
+            and layer.attn_type == AttentionType.DECODER
+            and getattr(forward_batch, "_attn_output", None) is None
+            and not (save_kv_cache and (k is None or v is None))
+        ):
+            return self.forward_decode(
+                q,
+                k,
+                v,
+                layer,
+                forward_batch,
+                save_kv_cache=save_kv_cache,
+                sinks=sinks,
+                score_mod=score_mod,
+                aux_tensors=aux_tensors,
+                rel_bias=rel_bias,
+                return_lse=return_lse,
+                rel_bias_scale_after_add=rel_bias_scale_after_add,
+                pack_gqa=pack_gqa,
+                gate_sink=gate_sink,
+            )
         if _is_hip:
             _hip.check_extend(self, rel_bias, sinks, layer, gate_sink)
         score_mod, aux_tensors = rel_bias_score_mod(rel_bias, score_mod, aux_tensors)

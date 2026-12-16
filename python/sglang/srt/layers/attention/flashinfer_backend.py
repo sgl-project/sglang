@@ -5,6 +5,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_spec,
 )
 
 """
@@ -444,9 +445,12 @@ class FlashInferAttnBackend(AttentionBackend):
         self.page_size = model_runner.page_size
         self.skip_prefill = skip_prefill
         self.is_multimodal = model_runner.model_config.is_multimodal
+        self.is_encoder_decoder = model_runner.model_config.is_encoder_decoder
+        self.is_draft_runner = model_runner.is_draft_worker
+        self.num_draft_tokens = get_spec().speculative_num_draft_tokens
         assert not (
             model_runner.sliding_window_size is not None
-            and model_runner.model_config.is_encoder_decoder
+            and self.is_encoder_decoder
         ), "Sliding window and cross attention are not supported together"
 
         if model_runner.sliding_window_size is not None:
@@ -911,6 +915,31 @@ class FlashInferAttnBackend(AttentionBackend):
             max_item_len_ptr=max_item_len_ptr.to(device, non_blocking=True),
         )
 
+    def _is_single_token_verify(
+        self, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
+    ) -> bool:
+        """True when TARGET_VERIFY has 1 query token per request (steps == 0).
+
+        Routes 1-node verify through FlashInfer's BatchDecode wrappers (with
+        fast_decode_plan on CUDA graphs) over ``seq_lens + 1`` instead of
+        BatchPrefill with a trivial custom mask.
+        """
+        if (
+            not forward_mode.is_target_verify()
+            or type(self) is not FlashInferAttnBackend
+            or self.is_draft_runner
+            or self.is_encoder_decoder
+            or self.decode_uses_dequant_workspace
+            or not self.decode_wrappers
+        ):
+            return False
+        width = (
+            spec_info.num_tokens_per_req
+            if spec_info is not None and spec_info.num_tokens_per_req > 0
+            else self.num_draft_tokens
+        )
+        return width == 1
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -938,17 +967,40 @@ class FlashInferAttnBackend(AttentionBackend):
             num_tokens = forward_batch.positions.numel()
             self._prepare_cuda_graph_metadata(bs, num_tokens, forward_mode, spec_info)
 
-        if forward_mode.is_decode_or_idle():
+        is_single_verify = self._is_single_token_verify(forward_mode, spec_info)
+        if forward_mode.is_decode_or_idle() or is_single_verify:
+            kv_seq_lens = seq_lens[:bs] + 1 if is_single_verify else seq_lens[:bs]
+            if seq_lens_cpu is not None:
+                sliced_cpu = seq_lens_cpu[:bs]
+                if is_single_verify:
+                    kv_seq_lens_cpu = (
+                        sliced_cpu + 1
+                        if torch.is_tensor(sliced_cpu)
+                        else torch.tensor(
+                            [int(x) + 1 for x in sliced_cpu], dtype=torch.int64
+                        )
+                    )
+                else:
+                    kv_seq_lens_cpu = sliced_cpu
+            else:
+                kv_seq_lens_cpu = None
+            kv_seq_lens_sum = (
+                seq_lens_sum + bs
+                if is_single_verify and seq_lens_sum is not None
+                else seq_lens_sum
+            )
             self.indices_updater_decode.update(
-                seq_lens[:bs],
-                seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
-                seq_lens_sum,
+                kv_seq_lens,
+                kv_seq_lens_cpu,
+                kv_seq_lens_sum,
                 decode_wrappers=self.decode_cuda_graph_metadata[bs],
                 encoder_lens=encoder_lens[:bs] if encoder_lens is not None else None,
-                spec_info=spec_info,
+                spec_info=None if is_single_verify else spec_info,
                 fixed_split_size=None,
                 disable_split_kv=self.disable_cuda_graph_kv_split,
-                req_pool_indices=req_pool_indices,
+                req_pool_indices=(
+                    req_pool_indices[:bs] if is_single_verify else req_pool_indices
+                ),
                 plan=forward_batch.iteration_ids,
             )
         elif forward_mode.is_target_verify():
@@ -1012,7 +1064,7 @@ class FlashInferAttnBackend(AttentionBackend):
         else:
             raise ValueError("Invalid forward mode")
 
-        if in_capture and forward_mode.is_decode_or_idle():
+        if in_capture and (forward_mode.is_decode_or_idle() or is_single_verify):
             # fast_decode_plan needs _cached_module from the initial begin_forward
             # above, so install it only after that first plan has run.
             for w in self.decode_cuda_graph_metadata[bs]:
@@ -1034,6 +1086,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
         if (
             in_capture
+            and not is_single_verify
             and forward_mode.is_target_verify()
             and spec_info is not None
             and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
@@ -1060,6 +1113,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
         if (
             in_capture
+            and not is_single_verify
             and envs.SGLANG_OPT_FLASHINFER_VERIFY_HOST_PLAN.get()
             and forward_mode.is_target_verify()
             and spec_info is not None
@@ -1181,14 +1235,44 @@ class FlashInferAttnBackend(AttentionBackend):
                 forward_batch, IdSpaceKind.SLIDING_WINDOW
             )
 
-        if forward_batch.forward_mode.is_decode_or_idle():
+        is_single_verify = self._is_single_token_verify(
+            forward_batch.forward_mode, forward_batch.spec_info
+        )
+        if forward_batch.forward_mode.is_decode_or_idle() or is_single_verify:
+            kv_seq_lens = (
+                forward_batch.seq_lens + 1
+                if is_single_verify
+                else forward_batch.seq_lens
+            )
+            if forward_batch.seq_lens_cpu is not None:
+                if is_single_verify:
+                    kv_seq_lens_cpu = (
+                        forward_batch.seq_lens_cpu + 1
+                        if torch.is_tensor(forward_batch.seq_lens_cpu)
+                        else torch.tensor(
+                            [int(x) + 1 for x in forward_batch.seq_lens_cpu],
+                            dtype=torch.int64,
+                        )
+                    )
+                else:
+                    kv_seq_lens_cpu = forward_batch.seq_lens_cpu
+            else:
+                kv_seq_lens_cpu = None
+            if is_single_verify:
+                kv_seq_lens_sum = (
+                    forward_batch.seq_lens_sum + forward_batch.batch_size
+                    if forward_batch.seq_lens_sum is not None
+                    else int(kv_seq_lens.sum().item())
+                )
+            else:
+                kv_seq_lens_sum = forward_batch.seq_lens_sum
             self.indices_updater_decode.update(
-                forward_batch.seq_lens,
-                forward_batch.seq_lens_cpu,
-                forward_batch.seq_lens_sum,
+                kv_seq_lens,
+                kv_seq_lens_cpu,
+                kv_seq_lens_sum,
                 decode_wrappers=self.decode_wrappers,
                 encoder_lens=forward_batch.encoder_lens,
-                spec_info=forward_batch.spec_info,
+                spec_info=None if is_single_verify else forward_batch.spec_info,
                 fixed_split_size=self.decode_split_tile_size,
                 disable_split_kv=False,
                 req_pool_indices=forward_batch.req_pool_indices,
@@ -1509,7 +1593,9 @@ class FlashInferAttnBackend(AttentionBackend):
     ) -> None:
         # Variants share the wrappers replay replans; replacing them leaves
         # earlier graphs with stale or freed workspaces.
-        if forward_mode.is_decode_or_idle():
+        if forward_mode.is_decode_or_idle() or self._is_single_token_verify(
+            forward_mode, spec_info
+        ):
             decode_wrappers = self.decode_cuda_graph_metadata.get(bs)
             if decode_wrappers is None:
                 decode_wrappers = self._create_decode_wrappers(bs, num_tokens)
@@ -1568,6 +1654,10 @@ class FlashInferAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         save_kv_cache=True,
     ):
+        if isinstance(self.forward_metadata, DecodeMetadata):
+            return self.forward_decode(
+                q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache
+            )
         cp_wrapper = self.forward_metadata.cp_wrapper
         if cp_wrapper is not None:
             cp_strategy = get_cp_strategy()
