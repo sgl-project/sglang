@@ -49,9 +49,11 @@ from sglang.srt.models.nemotron_shortcut_vision import (  # noqa: E402
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.processors.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutMMProcessor,
+    VideoLayout,
     VideoSampling,
     evs_video_prompt,
     sample_training_frames,
+    splice_videos,
     video_prompt_ids,
 )
 
@@ -457,16 +459,19 @@ class TestImageRows(CustomTestCase):
 
 
 class _Video:
-    """Stand-in for the decoder: frame i is filled with the value i."""
+    """Stand-in for the decoder: frame i is filled with the value i. Frames are
+    already at the video side, so no resize (and no OpenCV) is needed."""
 
-    def __init__(self, num_frames, fps):
-        self.num_frames, self.avg_fps = num_frames, fps
+    def __init__(self, num_frames, fps, side):
+        self.num_frames, self.avg_fps, self.side = num_frames, fps, side
 
     def __len__(self):
         return self.num_frames
 
     def get_frames_at(self, indices):
-        return np.stack([np.full((30, 40, 3), i, np.uint8) for i in indices])
+        return np.stack(
+            [np.full((self.side, self.side, 3), i, np.uint8) for i in indices]
+        )
 
 
 class _Tokenizer:
@@ -493,6 +498,15 @@ class TestVideo(CustomTestCase):
             num_frames=18000, fps=30.0, sampling=VideoSampling()
         )
         self.assertEqual(len(long), 64)
+        # Under 1 s the training times are negative, so every index clamps to
+        # frame 0 and the labels stay negative, as in the checkpoint's rule.
+        sub_second, sub_second_times = sample_training_frames(
+            num_frames=20, fps=30.0, sampling=VideoSampling()
+        )
+        self.assertEqual(sub_second, [0] * 8)
+        self.assertEqual(
+            [f"{t:.2f}" for t in sub_second_times[::7]], ["-0.02", "-0.31"]
+        )
 
     def test_prompt_has_one_grid_per_frame(self):
         ids, rows = video_prompt_ids(
@@ -511,24 +525,28 @@ class TestVideo(CustomTestCase):
         self.assertEqual(rows, [(1, 3), (5, 7), (10, 12), (14, 16)])
 
     def test_videos_are_spliced_and_images_move(self):
-        processor = NemotronShortcutMMProcessor.__new__(NemotronShortcutMMProcessor)
-        processor.IM_TOKEN_ID, processor.VIDEO_TOKEN_ID = 18, 30
-        processor.video_token = "<nemo:video>"
-        processor._img_break_id, processor._img_end_id = 20, 19
-        processor._video_side, processor._video_grid = 56, 2
-        processor._video_sampling = VideoSampling()
-        processor._video_pruning_rate = 0.0
-        processor._processor = SimpleNamespace(
-            tokenizer=_Tokenizer(),
-            image_processor=SimpleNamespace(
-                rescale_factor=1 / 255, image_mean=[0.5] * 3, image_std=[0.5] * 3
-            ),
+        layout = VideoLayout(
+            video_token_id=30,
+            image_token_id=18,
+            break_token_id=20,
+            end_token_id=19,
+            side=56,
+            grid=2,
+            sampling=VideoSampling(),
+            pruning_rate=0.0,
+            rescale_factor=1 / 255,
+            image_mean=(0.5,) * 3,
+            image_std=(0.5,) * 3,
         )
         image = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(4, 5)])
         items = [image]
         # 3 frames at 30 fps: fewer than min_frames, so every frame is kept.
-        out = processor._splice_videos(
-            [1, 30, 2, 3, 18, 18, 4], [_Video(3, 30.0)], items
+        out = splice_videos(
+            input_ids=[1, 30, 2, 3, 18, 18, 4],
+            videos=[_Video(3, 30.0, side=56)],
+            mm_items=items,
+            tokenizer=_Tokenizer(),
+            layout=layout,
         )
         video = items[1]
         self.assertEqual(video.modality, Modality.VIDEO)

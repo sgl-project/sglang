@@ -19,7 +19,6 @@ import bisect
 import math
 from typing import Any, Callable, List, Sequence, Tuple, Union
 
-import cv2
 import msgspec
 import numpy as np
 import torch
@@ -41,6 +40,7 @@ from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
 # Training video geometry: a square of 1024 patches (32 x 32, 448 px at patch 14),
 # the aspect ratio not kept.
 _VIDEO_TARGET_NUM_PATCHES = 1024
+_VIDEO_TOKEN = "<nemo:video>"
 
 
 class VideoSampling(msgspec.Struct, frozen=True):
@@ -86,6 +86,10 @@ def video_frame_pixels(
     """
     pixels = frame.astype(np.float32) / np.float32(1.0 / rescale_factor)
     if pixels.shape[:2] != (side, side):
+        # OpenCV is optional (the diffusion extra); the checkpoint's image
+        # processor requires it too.
+        import cv2
+
         pixels = cv2.resize(pixels, (side, side), interpolation=cv2.INTER_AREA)
     pixels = torch.from_numpy(np.ascontiguousarray(pixels)).permute(2, 0, 1)
     mean = torch.tensor(mean, dtype=torch.float32)[:, None, None]
@@ -159,6 +163,120 @@ def evs_video_prompt(
     )
 
 
+class VideoLayout(msgspec.Struct, frozen=True):
+    """The checkpoint's video settings for splicing frames into a prompt."""
+
+    video_token_id: int
+    image_token_id: int
+    break_token_id: int
+    end_token_id: int
+    side: int  # frame side in pixels
+    grid: int  # rows of image tokens per frame, and tokens per row
+    sampling: VideoSampling
+    pruning_rate: float
+    rescale_factor: float
+    image_mean: Tuple[float, ...]
+    image_std: Tuple[float, ...]
+
+
+def splice_videos(
+    *,
+    input_ids: List[int],
+    videos: List[Any],
+    mm_items: List[MultimodalDataItem],
+    tokenizer,
+    layout: VideoLayout,
+) -> List[int]:
+    """Replace each <nemo:video> id by its frames; appends one VIDEO item per video."""
+    positions = [i for i, t in enumerate(input_ids) if t == layout.video_token_id]
+    if len(positions) != len(videos):
+        raise ValueError(
+            f"Prompt has {len(positions)} {_VIDEO_TOKEN} tokens for "
+            f"{len(videos)} videos"
+        )
+    out: List[int] = []
+    growth: List[int] = []
+    cursor = 0
+    for pos, video in zip(positions, videos):
+        out += input_ids[cursor:pos]
+        ids, rows, pixels = _video_frames(video, tokenizer=tokenizer, layout=layout)
+        item_data = {"image_sizes": [(layout.side, layout.side)] * pixels.shape[0]}
+        grid_tokens = layout.grid * layout.grid
+        num_kept = compute_retained_tokens_count(
+            grid_tokens, pixels.shape[0], layout.pruning_rate
+        )
+        if num_kept < grid_tokens * pixels.shape[0]:
+            evs = evs_video_prompt(
+                ids=ids,
+                rows=rows,
+                grid_rows=layout.grid,
+                num_kept=num_kept,
+                image_token_id=layout.image_token_id,
+            )
+            ids, rows = evs.ids, [evs.span]
+            item_data.update(
+                evs_labels=evs.labels,
+                image_break_id=layout.break_token_id,
+                image_end_id=layout.end_token_id,
+            )
+        mm_items.append(
+            MultimodalDataItem(
+                modality=Modality.VIDEO,
+                feature=pixels,
+                offsets=[(len(out) + s, len(out) + e) for s, e in rows],
+                model_specific_data=item_data,
+            )
+        )
+        out += ids
+        growth.append(len(out) - pos - 1)
+        cursor = pos + 1
+    out += input_ids[cursor:]
+
+    def moved(index: int) -> int:
+        before = bisect.bisect_left(positions, index)
+        return index + (growth[before - 1] if before else 0)
+
+    for item in mm_items:
+        if item.modality == Modality.IMAGE:
+            item.offsets = [(moved(s), moved(e)) for s, e in item.offsets]
+    return out
+
+
+def _video_frames(
+    video: Any, *, tokenizer, layout: VideoLayout
+) -> Tuple[List[int], List[Tuple[int, int]], torch.Tensor]:
+    """Prompt ids, image-token row spans and [frames, 3, side, side] pixels."""
+    indices, times = sample_training_frames(
+        num_frames=len(video), fps=video.avg_fps, sampling=layout.sampling
+    )
+    unique = sorted(set(indices))
+    decoded = video.get_frames_at(unique)
+    frame_of = {index: decoded[k] for k, index in enumerate(unique)}
+    pixels = torch.stack(
+        [
+            video_frame_pixels(
+                frame_of[index],
+                side=layout.side,
+                rescale_factor=layout.rescale_factor,
+                mean=layout.image_mean,
+                std=layout.image_std,
+            )
+            for index in indices
+        ]
+    )
+    ids, rows = video_prompt_ids(
+        encode=lambda text: tokenizer.encode(text, add_special_tokens=False),
+        times=times,
+        grid_rows=layout.grid,
+        grid_cols=layout.grid,
+        image_token_id=layout.image_token_id,
+        break_token_id=layout.break_token_id,
+        end_token_id=layout.end_token_id,
+    )
+    # The tower casts to its weight dtype; bf16 halves the transport.
+    return ids, rows, pixels.to(torch.bfloat16)
+
+
 class NemotronShortcutMMProcessor(PixtralProcessor):
     models = [Nemotron4ForConditionalGeneration]
     gpu_image_decode = False
@@ -176,12 +294,8 @@ class NemotronShortcutMMProcessor(PixtralProcessor):
         self._merged_patch = _processor.patch_size * _processor.spatial_merge_size
         self._longest_edge = _processor.image_processor.size.longest_edge
         tokenizer = _processor.tokenizer
-        self.video_token = "<nemo:video>"
+        self.video_token = _VIDEO_TOKEN
         self.VIDEO_TOKEN_ID = tokenizer.convert_tokens_to_ids(self.video_token)
-        self._img_break_id = tokenizer.convert_tokens_to_ids(
-            _processor.image_break_token
-        )
-        self._img_end_id = tokenizer.convert_tokens_to_ids(_processor.image_end_token)
         if hf_config.video_temporal_patch_size != 1:
             raise NotImplementedError(
                 "Nemotron Shortcut video needs video_temporal_patch_size 1, got "
@@ -189,10 +303,22 @@ class NemotronShortcutMMProcessor(PixtralProcessor):
             )
         side_patches = math.isqrt(_VIDEO_TARGET_NUM_PATCHES)
         side_patches -= side_patches % _processor.spatial_merge_size
-        self._video_side = side_patches * _processor.patch_size
-        self._video_grid = side_patches // _processor.spatial_merge_size
-        self._video_sampling = msgspec.convert(self.video_config, VideoSampling)
-        self._video_pruning_rate = video_pruning_rate(hf_config)
+        image_processor = _processor.image_processor
+        self._video_layout = VideoLayout(
+            video_token_id=self.VIDEO_TOKEN_ID,
+            image_token_id=self.IM_TOKEN_ID,
+            break_token_id=tokenizer.convert_tokens_to_ids(
+                _processor.image_break_token
+            ),
+            end_token_id=tokenizer.convert_tokens_to_ids(_processor.image_end_token),
+            side=side_patches * _processor.patch_size,
+            grid=side_patches // _processor.spatial_merge_size,
+            sampling=msgspec.convert(self.video_config, VideoSampling),
+            pruning_rate=video_pruning_rate(hf_config),
+            rescale_factor=image_processor.rescale_factor,
+            image_mean=tuple(image_processor.image_mean),
+            image_std=tuple(image_processor.image_std),
+        )
         self.mm_tokens = MultimodalSpecialTokens(
             image_token=self.image_token,
             image_token_id=self.IM_TOKEN_ID,
@@ -246,97 +372,13 @@ class NemotronShortcutMMProcessor(PixtralProcessor):
         mm_items: List[MultimodalDataItem],
         processor=None,
     ) -> List[int]:
-        """Replace each <nemo:video> id by its frames; appends one VIDEO item per video."""
-        positions = [i for i, t in enumerate(input_ids) if t == self.VIDEO_TOKEN_ID]
-        if len(positions) != len(videos):
-            raise ValueError(
-                f"Prompt has {len(positions)} {self.video_token} tokens for "
-                f"{len(videos)} videos"
-            )
-        tokenizer = (processor or self._processor).tokenizer
-        out: List[int] = []
-        growth: List[int] = []
-        cursor = 0
-        for pos, video in zip(positions, videos):
-            out += input_ids[cursor:pos]
-            ids, rows, pixels = self._video_frames(video, tokenizer=tokenizer)
-            item_data = {
-                "image_sizes": [(self._video_side, self._video_side)] * pixels.shape[0]
-            }
-            grid_tokens = self._video_grid * self._video_grid
-            num_kept = compute_retained_tokens_count(
-                grid_tokens, pixels.shape[0], self._video_pruning_rate
-            )
-            if num_kept < grid_tokens * pixels.shape[0]:
-                evs = evs_video_prompt(
-                    ids=ids,
-                    rows=rows,
-                    grid_rows=self._video_grid,
-                    num_kept=num_kept,
-                    image_token_id=self.IM_TOKEN_ID,
-                )
-                ids, rows = evs.ids, [evs.span]
-                item_data.update(
-                    evs_labels=evs.labels,
-                    image_break_id=self._img_break_id,
-                    image_end_id=self._img_end_id,
-                )
-            mm_items.append(
-                MultimodalDataItem(
-                    modality=Modality.VIDEO,
-                    feature=pixels,
-                    offsets=[(len(out) + s, len(out) + e) for s, e in rows],
-                    model_specific_data=item_data,
-                )
-            )
-            out += ids
-            growth.append(len(out) - pos - 1)
-            cursor = pos + 1
-        out += input_ids[cursor:]
-
-        def moved(index: int) -> int:
-            before = bisect.bisect_left(positions, index)
-            return index + (growth[before - 1] if before else 0)
-
-        for item in mm_items:
-            if item.modality == Modality.IMAGE:
-                item.offsets = [(moved(s), moved(e)) for s, e in item.offsets]
-        return out
-
-    def _video_frames(
-        self, video: Any, *, tokenizer
-    ) -> Tuple[List[int], List[Tuple[int, int]], torch.Tensor]:
-        """Prompt ids, image-token row spans and [frames, 3, side, side] pixels."""
-        indices, times = sample_training_frames(
-            num_frames=len(video), fps=video.avg_fps, sampling=self._video_sampling
+        return splice_videos(
+            input_ids=input_ids,
+            videos=videos,
+            mm_items=mm_items,
+            tokenizer=(processor or self._processor).tokenizer,
+            layout=self._video_layout,
         )
-        unique = sorted(set(indices))
-        decoded = video.get_frames_at(unique)
-        frame_of = {index: decoded[k] for k, index in enumerate(unique)}
-        image_processor = self._processor.image_processor
-        pixels = torch.stack(
-            [
-                video_frame_pixels(
-                    frame_of[index],
-                    side=self._video_side,
-                    rescale_factor=image_processor.rescale_factor,
-                    mean=image_processor.image_mean,
-                    std=image_processor.image_std,
-                )
-                for index in indices
-            ]
-        )
-        ids, rows = video_prompt_ids(
-            encode=lambda text: tokenizer.encode(text, add_special_tokens=False),
-            times=times,
-            grid_rows=self._video_grid,
-            grid_cols=self._video_grid,
-            image_token_id=self.IM_TOKEN_ID,
-            break_token_id=self._img_break_id,
-            end_token_id=self._img_end_id,
-        )
-        # The tower casts to its weight dtype; bf16 halves the transport.
-        return ids, rows, pixels.to(torch.bfloat16)
 
     def _get_image_nrows(self, images: List[Any]) -> List[int]:
         """Rows of image tokens per image: one contiguous run per row."""
