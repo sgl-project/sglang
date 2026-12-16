@@ -1,6 +1,8 @@
+import asyncio
 import concurrent.futures
 import ctypes
 import dataclasses
+import json
 import os
 import struct
 import threading
@@ -18,12 +20,24 @@ import torch
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
-from sglang.srt.disaggregation.common.conn import CommonKVManager
-from sglang.srt.disaggregation.common.header import TransportId, WireCodec
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVBootstrapServer,
+    CommonKVManager,
+    CommonKVReceiver,
+    KVTransferError,
+    PrefillServerInfo,
+)
+from sglang.srt.disaggregation.common.header import (
+    MsgType,
+    TransportId,
+    WireCodec,
+    has_wire_header,
+)
 from sglang.srt.disaggregation.common.messages import (
     AbortNotification,
     KvStatus,
     StagingReq,
+    WireAuxData,
 )
 from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.staging_buffer import (
@@ -45,6 +59,7 @@ from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.conn import (
     FailedSessionProbe,
     MooncakeKVManager,
+    MooncakeKVReceiver,
     PeerBuffers,
 )
 from sglang.srt.disaggregation.mooncake.peer_info import (
@@ -92,7 +107,7 @@ from sglang.srt.mem_cache.qsa_kv_pool import (
     QSATokenToKVPool,
 )
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.speculative.eagle_disaggregation import (
     build_eagle_disagg_draft_input,
@@ -914,6 +929,194 @@ class TestDisaggregationWire(unittest.TestCase):
                             ValueError, "metadata buffer layout mismatch"
                         ):
                             manager.validate_aux_buffers(dst_ptrs, peer_lens)
+
+    def test_decode_refuses_incompatible_prefill_aux_layout_at_init(self):
+        with patch.object(CommonKVBootstrapServer, "run"):
+            server = CommonKVBootstrapServer("127.0.0.1", 0)
+
+        def route_put(aux_item_lens, *, tp_rank, backend="mooncake"):
+            payload = {
+                "attn_tp_size": 2,
+                "attn_tp_rank": tp_rank,
+                "attn_cp_size": 1,
+                "attn_cp_rank": 0,
+                "attn_dp_size": 1,
+                "attn_dp_rank": 0,
+                "pp_size": 1,
+                "pp_rank": 0,
+                "system_dp_size": 1,
+                "system_dp_rank": 0,
+                "rank_ip": "127.0.0.1",
+                "rank_port": 1000 + tp_rank,
+                "page_size": 4,
+                "kv_cache_dtype": "bfloat16",
+                "transfer_backend": backend,
+                "header_vers": [0],
+                "transport_vers": [[0, 0]],
+            }
+            if aux_item_lens is not None:
+                payload["aux_item_lens"] = aux_item_lens
+
+            async def _json():
+                return payload
+
+            return asyncio.run(server._handle_route_put(SimpleNamespace(json=_json)))
+
+        prefill_lens = [8, 64, 128, 64]
+        self.assertEqual(route_put(prefill_lens, tp_rank=0).status, 200)
+        self.assertEqual(route_put([8, 64], tp_rank=1).status, 400)
+        self.assertEqual(route_put(prefill_lens, tp_rank=1, backend="nixl").status, 400)
+        self.assertEqual(route_put(prefill_lens, tp_rank=1).status, 200)
+        resp = asyncio.run(
+            server._handle_route_get(
+                SimpleNamespace(
+                    query={
+                        "prefill_dp_rank": "-1",
+                        "prefill_cp_rank": "-1",
+                        "target_tp_rank": "-1",
+                        "target_pp_rank": "-1",
+                    }
+                )
+            )
+        )
+        self.assertEqual(resp.status, 200)
+        info = json.loads(resp.text)
+        self.assertEqual(info["aux_item_lens"], prefill_lens)
+        self.assertEqual(info["transfer_backend"], "mooncake")
+        self.assertEqual(info["header_vers"], [0])
+        self.assertEqual(info["transport_vers"], [[0, 0]])
+
+        reg_mgr = _construct_common_kv_manager(
+            self,
+            mode=DisaggregationMode.PREFILL,
+            aux_item_lens=[8, 64, 128, 64, 64],
+        )
+        for exchange, checksum, expected_aux in (
+            (False, False, [8, 64, 128, 64, 64]),
+            (True, False, [8, 64, 128, 64, 64]),
+            (True, True, [8, 64, 128, 64]),
+        ):
+            reg_mgr.exchange_aux_item_lens = exchange
+            with (
+                get_context().override_server_args(
+                    disaggregation_enable_kv_checksum=checksum
+                ),
+                patch(
+                    "sglang.srt.disaggregation.common.conn.requests.put",
+                    return_value=SimpleNamespace(status_code=200),
+                ) as put_mock,
+            ):
+                reg_mgr.register_to_bootstrap()
+            sent = put_mock.call_args.kwargs["json"]
+            self.assertEqual(sent["aux_item_lens"], expected_aux)
+
+        def init_receiver(
+            *,
+            prefill_aux,
+            decode_aux,
+            decode_exchange=True,
+            decode_checksum=False,
+        ):
+            mgr = _construct_common_kv_manager(
+                self,
+                aux_item_lens=decode_aux,
+                exchange_aux_item_lens=decode_exchange,
+            )
+            mgr.prefill_info_table = {
+                "prefill:8998": PrefillServerInfo(
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    dp_size=1,
+                    pp_size=1,
+                    page_size=4,
+                    kv_cache_dtype="bfloat16",
+                    follow_bootstrap_room=True,
+                    aux_item_lens=prefill_aux,
+                    target_tp_rank=0,
+                    target_tp_ranks=[0],
+                    target_cp_ranks=[0],
+                    target_pp_ranks=[0],
+                    required_dst_info_num=1,
+                    required_prefill_response_num=1,
+                )
+            }
+            receiver = CommonKVReceiver(mgr, "prefill:8998", 11)
+            with (
+                get_context().override_server_args(
+                    disaggregation_enable_kv_checksum=decode_checksum,
+                    disaggregation_decode_allocation_policy="early",
+                ),
+                patch.object(receiver, "_setup_bootstrap_infos") as setup,
+            ):
+                receiver.init(0)
+            return receiver, mgr, setup
+
+        hidden_states = MetadataBuffers.hidden_states_buffer_index(False, False)
+        for name, kwargs, accepted in (
+            (
+                "prefill sends no aux_item_lens",
+                {"prefill_aux": None, "decode_aux": [8, 64, 128, 64]},
+                False,
+            ),
+            (
+                "decode with a longer row",
+                {"prefill_aux": [8, 64, 128, 64], "decode_aux": [8, 64, 256, 64]},
+                False,
+            ),
+            (
+                "decode with a longer hidden-states row",
+                {
+                    "prefill_aux": [64] * hidden_states + [64, 64],
+                    "decode_aux": [64] * hidden_states + [128, 64],
+                },
+                True,
+            ),
+            (
+                "prefill extra buffer hidden by decode checksum",
+                {
+                    "prefill_aux": [8, 64, 128, 64, 64],
+                    "decode_aux": [8, 64, 128, 64, 64],
+                    "decode_checksum": True,
+                },
+                False,
+            ),
+            (
+                "decode checksum buffer is not compared",
+                {
+                    "prefill_aux": [8, 64, 128, 64],
+                    "decode_aux": [8, 64, 128, 64, 64],
+                    "decode_checksum": True,
+                },
+                True,
+            ),
+            (
+                "decode-only DSA row precedes the room marker at default settings",
+                {
+                    "prefill_aux": [64] * hidden_states + [64, 64],
+                    "decode_aux": [64] * hidden_states + [64, 128, 64],
+                    "decode_exchange": False,
+                },
+                False,
+            ),
+            (
+                "legacy prefill omits sizes at default settings",
+                {
+                    "prefill_aux": None,
+                    "decode_aux": [8, 64, 128, 64],
+                    "decode_exchange": False,
+                },
+                True,
+            ),
+        ):
+            with self.subTest(name=name):
+                receiver, mgr, setup = init_receiver(**kwargs)
+                if accepted:
+                    self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+                    setup.assert_called_once()
+                else:
+                    self.assertEqual(receiver.poll(), KVPoll.Failed)
+                    self.assertIn("layout mismatch", mgr.failure_records[11])
+                    setup.assert_not_called()
 
     def test_sampling_mask_alone_requires_matching_aux_rows(self):
         with (
@@ -2638,6 +2841,103 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
         self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])
 
 
+class TestMooncakePPStaging(unittest.TestCase):
+    @staticmethod
+    def _send_two_layer_stage(
+        *, start, dst_num_layers, src_ids=(), dst_ids=(), num_draft_entries=0
+    ):
+        """Stage a PP stage of 2 layers from `start` and return the decode writes.
+
+        A layer slot is 128 bytes: 4 tokens x 2 heads x 16 B.
+        """
+        tensor = SimpleNamespace(shape=(1, 2, 8), element_size=lambda: 2)
+        manager = object.__new__(MooncakeKVManager)
+        manager.kv_buffer_tensors = {
+            "k_buffers": [tensor, tensor],
+            "v_buffers": [tensor, tensor],
+            "page_size": 2,
+            "slot_layer_ids": [],
+        }
+        manager.attn_tp_size = 1
+        manager.pp_size = 2
+        manager.kv_args = SimpleNamespace(
+            engine_rank=0,
+            gpu_id=0,
+            total_kv_head_num=2,
+            kv_head_num=2,
+            kv_layer_ids=list(src_ids),
+            prefill_start_layer=start,
+        )
+        writes = Mock(return_value=0)
+        attach_mooncake_transport(
+            manager,
+            engine_writes(writes),
+            staging=[0x9000],
+            peer_staging=0x100000,
+            sessions=("peer",),
+        )
+        manager.decode_kv_args_table = {
+            "peer": SimpleNamespace(
+                staging_base_ptr=0x100000,
+                dst_kv_ptrs=list(range(2 * dst_num_layers + num_draft_entries)),
+                num_draft_entries=num_draft_entries,
+            )
+        }
+        ret = manager.send_kvcache_staged(
+            "peer",
+            np.array([1, 2], dtype=np.int32),
+            dst_staging_ptr=0x100000,
+            dst_staging_size=1 << 20,
+            dst_tp_rank=0,
+            dst_attn_tp_size=1,
+            dst_kv_item_len=128,
+            dst_layer_ids=list(dst_ids),
+            staging_buffer=SimpleNamespace(
+                fits=lambda size: True, get_ptr=lambda: 0x9000
+            ),
+            dst_slot_layer_ids=[],
+        )
+        assert ret == 0
+        return writes
+
+    @patch(
+        "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
+    )
+    def test_pp_stage_without_layer_ids_writes_positional_slots(self, gather):
+        """A PP stage over a pool without layer ids (plain MHA) must still stage its
+        layers: at their global slots on a decode holding every layer, else in place."""
+        for dst_num_layers, dst_slots in ((4, [2, 3, 6, 7]), (2, [0, 1, 2, 3])):
+            with self.subTest(dst_num_layers=dst_num_layers):
+                writes = self._send_two_layer_stage(
+                    start=2, dst_num_layers=dst_num_layers
+                )
+                writes.assert_called_once_with(
+                    "peer",
+                    [
+                        (0x9000 + i * 128, 0x100000 + slot * 128, 128)
+                        for i, slot in enumerate(dst_slots)
+                    ],
+                )
+
+    def test_pp_stage_with_layer_ids_on_one_peer_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "both PD peers or neither"):
+            self._send_two_layer_stage(start=2, dst_num_layers=4, src_ids=[2, 3, 2, 3])
+
+    def test_pp_stage_outside_the_positional_layout_is_rejected(self):
+        """Without layer ids, a stage past the decode's layers or a decode with
+        draft entries must raise instead of writing into a shifted slot."""
+        for start, num_draft_entries in ((3, 0), (2, 2)):
+            with self.subTest(start=start, num_draft_entries=num_draft_entries):
+                with self.assertRaisesRegex(
+                    RuntimeError, "Positional staging pairing does not cover"
+                ):
+                    self._send_two_layer_stage(
+                        start=start,
+                        dst_num_layers=4,
+                        num_draft_entries=num_draft_entries,
+                    )
+
+
 def _wire_type_name(kind):
     # Built from the type's parts, not str(), which renders
     # Optional[X] as "X | None" from Python 3.14.
@@ -2989,6 +3289,7 @@ class TestNixlWireHv1Tv1(CustomTestCase):
             kv_data_ptrs=[0x1000, 0x2000],
             kv_data_lens=[4096, 4096],
             kv_item_lens=[64, 64],
+            dsa_kv_format=None,
             kv_data_mem_kinds=["VRAM", "DRAM"],
             kv_layer_ids=[0, 1],
             aux_data_ptrs=[0x3000],
@@ -3056,6 +3357,17 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                 self.assertEqual(
                     info.dst_unified_layout,
                     manager._unified_wire_layout() if unified else None,
+                )
+
+        manager.kv_args.dsa_kv_format = "raw_fp8:512:64"
+        for version in (LEGACY_WIRE, self.HV1_TV1, WireVersion(1, 2)):
+            with self.subTest(version=version):
+                info = manager._parse_prefill_inbound(
+                    manager.build_registration_frames(version=version)
+                )
+                self.assertEqual(
+                    info.dst_dsa_kv_format,
+                    None if version == self.HV1_TV1 else manager.kv_args.dsa_kv_format,
                 )
 
     def test_transfer_is_the_same_in_both_versions(self):
@@ -3193,6 +3505,8 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         )
         for name, msg in bad.items():
             with self.subTest(name):
+                peer = manager._parse_prefill_inbound(register())
+                manager.decode_kv_args_table = {peer.agent_name: peer}
                 inbox = iter([msg, good])
 
                 def recv():
@@ -3208,13 +3522,20 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                         recv, manager._parse_prefill_inbound, handled.append
                     )
                 self.assertEqual(handled, [AbortNotification(room=2)])
-                self.assertEqual(manager._peer_agents, {})
+                if name == "abort_not_utf8":
+                    self.assertIsNone(peer.layout_error)
+                else:
+                    self.assertIsNotNone(peer.layout_error)
+                    self.assertEqual(manager._peer_agents, {})
 
     def test_tv1_export_is_frozen(self):
         """NIXL's Transport Ver 1 (tv1) is on the wire: it speaks exactly the
         shared tv1 bodies, whose schema the Mooncake test pins, plus its own
         export. Change either with a new Transport Ver."""
-        self.assertEqual(NixlKVManager.wire_bodies, common_v1.shared_bodies(1))
+        self.assertEqual(
+            NixlKVManager.wire_bodies,
+            {**common_v1.shared_bodies(1), **common_v1.shared_bodies(2)},
+        )
         self.assertEqual(
             {
                 "export": _describe_wire_struct(NixlExport),
@@ -3415,6 +3736,416 @@ class TestMoriLegacyControlMessages(_MoriTestCase):
                     engine_desc=b"peer-engine", descs={"kv": b"bad"}
                 )
         engine.register_remote_engine.assert_not_called()
+
+
+class _FakeMoriDesc(msgspec.Struct, frozen=True):
+    """Stands in for mori.io's EngineDesc: unpack keeps the packed bytes as
+    the engine key."""
+
+    packed: bytes
+
+    @classmethod
+    def unpack(cls, packed: bytes) -> "_FakeMoriDesc":
+        return cls(packed)
+
+    @property
+    def key(self) -> str:
+        return self.packed.decode()
+
+
+class TestMoriWireHv1Tv1(_MoriTestCase):
+    """Mori's (hv1, tv1) frames parse to what its frozen legacy frames do."""
+
+    HV1_TV1 = WireVersion(header_ver=1, transport_ver=1)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from sglang.srt.disaggregation.mori.buffers import BufferKeys as MoriKeys
+        from sglang.srt.disaggregation.mori.wire import v1 as mori_v1
+
+        cls.mori_keys = MoriKeys
+        cls.mori_v1 = mori_v1
+        for module in (cls.mori_legacy, mori_v1):
+            patcher = patch.object(module, "EngineDesc", _FakeMoriDesc)
+            patcher.start()
+            cls.addClassCleanup(patcher.stop)
+
+    def _manager(self):
+        manager = object.__new__(self.mori_conn.MoriKVManager)
+        manager.kv_args = SimpleNamespace(
+            gpu_id=3,
+            engine_rank=1,
+            kv_item_lens=[64, 64],
+            aux_item_lens=[64],
+            state_item_lens=[[8, 16]],
+            state_dim_per_tensor=[[1, 2]],
+            state_layer_ids=[[0, 1]],
+            kv_layer_ids=[0, 1],
+        )
+        keys = self.mori_keys.for_buffers(
+            [0x1000, 0x2000], [0x3000], [[0x4000, 0x5000]]
+        )
+        manager._local_keys = keys
+        # The second state buffer is zero-length, so it has no MemoryDesc.
+        descs = {
+            keys.kv[0]: b"kv0",
+            keys.kv[1]: b"kv1",
+            keys.aux[0]: b"aux0",
+            keys.state[0][0]: b"state0",
+            keys.state[0][1]: None,
+        }
+        manager.transport = SimpleNamespace(
+            engine_key="decode-engine",
+            engine_desc_blob=b"decode-engine",
+            mem_desc_blobs=lambda buffer_keys: [descs[key] for key in buffer_keys],
+        )
+        manager.attn_tp_size = 2
+        manager.dcp_size = 2
+        manager.dcp_rank = 1
+        manager.local_ip = "10.0.0.2"
+        manager.rank_port = 7000
+        manager.enable_deferred_decode_kv_release = False
+        manager._peer_engines = {}
+        manager.wire_codec = WireCodec(
+            transport=TransportId.MORI,
+            versions=self.mori_conn.MoriKVManager.supported_versions,
+            bodies=self.mori_conn.MoriKVManager.wire_bodies,
+        )
+        return manager
+
+    def test_registration_is_the_same_in_both_versions(self):
+        manager = self._manager()
+        manager._add_remote_peer = Mock()
+        infos = []
+        for version in (LEGACY_WIRE, self.HV1_TV1):
+            frames = manager.build_registration_frames(version=version)
+            info = manager._parse_prefill_inbound(frames)
+            self.assertIsInstance(info, self.mori_conn.KVArgsRegisterInfo)
+            self.assertEqual(manager.peer_wire_version("10.0.0.2", 7000), version)
+            manager._on_prefill_inbound(info)
+            infos.append(info)
+        # Mori prefill never reads gpu_id; tv1 omits it from MoriExport.
+        self.assertEqual(infos[0].gpu_id, 3)
+        self.assertIsNone(infos[1].gpu_id)
+        self.assertEqual(dataclasses.replace(infos[0], gpu_id=None), infos[1])
+        # An hv1 TRANSFER from this rank resolves to its engine key once
+        # _add_remote_peer accepts the registration.
+        self.assertEqual(manager._peer_engines, {("10.0.0.2", 7000): "decode-engine"})
+        info = infos[1]
+        self.assertEqual(info.engine_key, "decode-engine")
+        self.assertEqual(info.engine_desc, b"decode-engine")
+        self.assertEqual(info.dst_kv_mem_descs, [b"kv0", b"kv1"])
+        self.assertEqual(info.dst_aux_mem_descs, [b"aux0"])
+        self.assertEqual(info.dst_aux_item_lens, [64])
+        self.assertEqual(info.dst_state_mem_descs, [[b"state0", None]])
+        self.assertEqual((info.decode_tp_size, info.decode_tp_rank), (2, 1))
+        self.assertEqual((info.dst_dcp_size, info.dst_dcp_rank), (2, 1))
+
+    def test_rejected_register_leaves_peer_unregistered(self):
+        """A decode whose hv1 REGISTER fails in _add_remote_peer must not enter
+        _peer_engines or overwrite an earlier valid mapping, so its hv1
+        TRANSFER fails through drop_from_unregistered."""
+        manager = self._manager()
+        manager._add_remote_peer = Mock(side_effect=RuntimeError("KV geometry differs"))
+        manager.drop_from_unregistered = Mock()
+        register_frames = manager.build_registration_frames(version=self.HV1_TV1)
+        transfer_frames = manager.build_transfer_frames(
+            version=self.HV1_TV1,
+            bootstrap_room=5,
+            required_dst_info_num=1,
+            kv_indices=np.array([1], dtype=np.int32),
+            aux_index=0,
+            state_indices=None,
+            decode_prefix_len=None,
+            is_dummy=False,
+        )
+        self._serve(
+            manager,
+            manager._parse_prefill_inbound,
+            [register_frames, transfer_frames],
+            manager._on_prefill_inbound,
+        )
+        self.assertEqual(manager._peer_engines, {})
+        (dropped,), _ = manager.drop_from_unregistered.call_args
+        self.assertEqual(
+            (dropped.room, dropped.host, dropped.port), (5, "10.0.0.2", 7000)
+        )
+
+        # A failing re-registration on the same address keeps the prior mapping.
+        manager._peer_engines[("10.0.0.2", 7000)] = "existing-engine"
+        self._serve(
+            manager,
+            manager._parse_prefill_inbound,
+            [register_frames],
+            manager._on_prefill_inbound,
+        )
+        self.assertEqual(manager._peer_engines, {("10.0.0.2", 7000): "existing-engine"})
+
+    def test_transfer_is_the_same_in_both_versions(self):
+        manager = self._manager()
+        manager._peer_engines = {("10.0.0.2", 7000): "decode-engine"}
+        fields = dict(
+            bootstrap_room=2**63 - 5,
+            required_dst_info_num=2,
+            kv_indices=np.array([3, 4, 5], dtype=np.int32),
+            aux_index=7,
+            # A component with no indices travels as an empty list in both.
+            state_indices=[[9], None, [1, 2]],
+            device_kv_indices=np.array([8], dtype=np.int32),
+        )
+
+        def parse(version, **more):
+            frames = manager.build_transfer_frames(version=version, **fields, **more)
+            return frames, manager._parse_prefill_inbound(frames)
+
+        for is_dummy, decode_prefix_len in ((False, 128), (False, None), (True, None)):
+            with self.subTest(is_dummy=is_dummy, decode_prefix_len=decode_prefix_len):
+                (_, legacy_info), (tv1_frames, tv1_info) = (
+                    parse(
+                        version, is_dummy=is_dummy, decode_prefix_len=decode_prefix_len
+                    )
+                    for version in (LEGACY_WIRE, self.HV1_TV1)
+                )
+                for info in (legacy_info, tv1_info):
+                    self.assertIsInstance(info, self.mori_conn.TransferInfo)
+                    self.assertEqual(
+                        (info.room, info.endpoint, info.dst_port, info.engine_key),
+                        (2**63 - 5, "10.0.0.2", 7000, "decode-engine"),
+                    )
+                    self.assertEqual(info.is_dummy, is_dummy)
+                    self.assertEqual(info.decode_prefix_len, decode_prefix_len)
+                    self.assertEqual(info.required_dst_info_num, 2)
+                self.assertEqual(
+                    legacy_info.dst_kv_indices.tolist(),
+                    tv1_info.dst_kv_indices.tolist(),
+                )
+                self.assertEqual(legacy_info.dst_aux_index, tv1_info.dst_aux_index)
+                self.assertEqual(
+                    [indices.tolist() for indices in legacy_info.dst_state_indices],
+                    [indices.tolist() for indices in tv1_info.dst_state_indices],
+                )
+                if not is_dummy:
+                    # State blobs are read as zero-copy views over the ZMQ frames.
+                    for indices, blob in zip(
+                        tv1_info.dst_state_indices, tv1_frames[2:], strict=True
+                    ):
+                        self.assertIs(indices.base, blob)
+        # A legacy TRANSFER has no dummy flag, so a dummy rank with a decode
+        # prefix parses as not dummy there; hv1 carries the flag.
+        _, tv1_info = parse(self.HV1_TV1, is_dummy=True, decode_prefix_len=128)
+        self.assertTrue(tv1_info.is_dummy)
+        self.assertEqual(tv1_info.dst_aux_index, -1)
+
+    def test_aux_data_is_the_same_in_both_versions(self):
+        """A prefill sends AUX_DATA in the version its decode peer last spoke."""
+        manager = self._manager()
+        sent = []
+        manager._send_multipart_locked = lambda endpoint, parts, is_ipv6=False: (
+            sent.append(parts)
+        )
+        auxes = []
+        for version in (LEGACY_WIRE, self.HV1_TV1):
+            manager.note_peer_wire_version("10.0.0.3", 7100, version)
+            manager._send_aux_data_to_endpoint(
+                remote="10.0.0.3",
+                dst_port=7100,
+                room=42,
+                buffer_index=1,
+                aux_index=9,
+                data=b"\x00row",
+            )
+            self.assertEqual(has_wire_header(sent[-1][0]), version.header_ver > 0)
+            auxes.append(manager._parse_decode_inbound(sent[-1]))
+        self.assertEqual(auxes[0], auxes[1])
+        self.assertEqual(
+            auxes[1],
+            self.mori_legacy.AuxData(
+                room=42, buffer_index=1, aux_index=9, data=b"\x00row"
+            ),
+        )
+
+    def test_hv1_bytes_are_pinned(self):
+        """The exact frames Mori's hv1/tv1 puts on the wire, which a round trip
+        alone does not catch a change to when both of its ends move together."""
+        manager = self._manager()
+        sent = []
+        manager._send_multipart_locked = lambda endpoint, parts, is_ipv6=False: (
+            sent.append(parts)
+        )
+        manager.note_peer_wire_version("10.0.0.3", 7100, self.HV1_TV1)
+        manager._send_aux_data_to_endpoint(
+            remote="10.0.0.3",
+            dst_port=7100,
+            room=42,
+            buffer_index=1,
+            aux_index=9,
+            data=b"\x00row",
+        )
+        frames = {
+            "REGISTER": manager.build_registration_frames(version=self.HV1_TV1),
+            "TRANSFER": manager.build_transfer_frames(
+                version=self.HV1_TV1,
+                bootstrap_room=2**63 - 5,
+                required_dst_info_num=2,
+                kv_indices=np.array([3, 4, 5], dtype=np.int32),
+                aux_index=7,
+                state_indices=[[9], None, [1, 2]],
+                decode_prefix_len=128,
+                is_dummy=False,
+                device_kv_indices=np.array([8], dtype=np.int32),
+            ),
+            "AUX_DATA": sent[0],
+        }
+        # Header: marker, Header Ver 1, Mori, Msg Type, Transport Ver 1,
+        # Reserved; then the msgpack body, then one frame per blob. Mori drops
+        # device KV indices, and a zero-length state buffer exports nil.
+        expected = {
+            "REGISTER": [
+                "ff 01 03 01 0001 0000"
+                " dc0016 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
+                " 90 9140 91920810 91920102 920001 91920001 02 01 c2 c0 c3 00 90",
+                "92 c40d6465636f64652d656e67696e65"
+                " 95 c4036b7630 c4036b7631 c40461757830 c406737461746530 c0",
+            ],
+            "TRANSFER": [
+                "ff 01 03 02 0001 0000"
+                " 9a cf7ffffffffffffffb a831302e302e302e32 cd1b58 02 c2 00 07"
+                " 93010203 cc80 c0",
+                "03000000 04000000 05000000",
+                "09000000",
+                "",
+                "01000000 02000000",
+            ],
+            "AUX_DATA": ["ff 01 03 0a 0001 0000 94 2a 01 09 00", "00726f77"],
+        }
+        for name, sent_frames in frames.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    [frame.hex() for frame in sent_frames],
+                    [bytes.fromhex(frame).hex() for frame in expected[name]],
+                )
+
+    def test_malformed_message_is_dropped(self):
+        """An hv1 message that does not decode, or a REGISTER whose export does
+        not match its counts, is dropped and the control thread keeps serving;
+        an hv1 TRANSFER from a rank with no hv1 REGISTER fails its room."""
+        manager = self._manager()
+        mori_v1 = self.mori_v1
+        body, (export_blob,) = mori_v1.encode_register(manager._registration())
+        export = mori_v1.decode_export(export_blob)
+
+        def register(export=export, **fields):
+            return manager.wire_codec.encode(
+                msgspec.structs.replace(body, **fields),
+                version=self.HV1_TV1,
+                blobs=[mori_v1.encode_export(export)],
+            )
+
+        def with_descs(*mem_descs):
+            return register(export=msgspec.structs.replace(export, mem_descs=mem_descs))
+
+        transfer_body, transfer_blobs = common_v1.encode_transfer(
+            room=5,
+            host="10.0.0.2",
+            port=7000,
+            kv_indices=np.array([1], dtype=np.int32),
+            aux_index=0,
+            state_indices=[[9]],
+            required_dst_info_num=1,
+            decode_prefix_len=None,
+            is_dummy=False,
+        )
+
+        def bad_transfer(*, blobs=transfer_blobs, **fields):
+            return manager.wire_codec.encode(
+                msgspec.structs.replace(transfer_body, **fields),
+                version=self.HV1_TV1,
+                blobs=blobs,
+            )
+
+        bad_registers = {
+            # decode_ip is the lone byte 0xEB, which is not UTF-8.
+            "abort_not_utf8": [
+                bytes.fromhex("ff 01 03 04 0001 0000 94 01 a1eb cd1b58 c0")
+            ],
+            "export_missing": register()[:1],
+            "export_not_msgpack": register()[:1] + [b"\xc1"],
+            "descs_count": register(num_kv_buffers=3),
+            # The total still matches, so only the sign rejects it.
+            "negative_count": register(num_kv_buffers=4, num_aux_buffers=-1),
+            "kv_without_desc": with_descs(b"kv0", None, b"aux0", b"state0", None),
+            "aux_without_desc": with_descs(b"kv0", b"kv1", None, b"state0", None),
+        }
+        bad_transfers = {
+            "transfer_no_kv": bad_transfer(kv_indices=None),
+            "transfer_no_aux": bad_transfer(aux_index=None),
+            "transfer_bad_state_ref": bad_transfer(state_indices=[5]),
+            "transfer_misaligned_state": bad_transfer(
+                blobs=[transfer_blobs[0], b"\x01"]
+            ),
+        }
+        good = manager.wire_codec.encode(
+            AbortNotification(room=2), version=self.HV1_TV1
+        )
+        for name, msg in bad_registers.items():
+            with self.subTest(name):
+                manager._peer_engines = {}
+                handled = []
+                records = self._serve(
+                    manager, manager._parse_prefill_inbound, [msg, good], handled.append
+                )
+                self.assertEqual(handled, [AbortNotification(room=2)])
+                self.assertEqual(manager._peer_engines, {})
+                for record in records:
+                    self.assertIn("Dropping a PD control message", record.getMessage())
+                    self.assertIsNone(record.exc_info)
+
+        for name, msg in bad_transfers.items():
+            with self.subTest(name):
+                manager._peer_engines = {("10.0.0.2", 7000): "decode-engine"}
+                handled = []
+                records = self._serve(
+                    manager, manager._parse_prefill_inbound, [msg, good], handled.append
+                )
+                self.assertEqual(handled, [AbortNotification(room=2)])
+                for record in records:
+                    self.assertIn("Dropping a PD control message", record.getMessage())
+                    self.assertIsNone(record.exc_info)
+
+        manager._peer_engines = {}
+        manager.drop_from_unregistered = Mock()
+        transfer = manager.build_transfer_frames(
+            version=self.HV1_TV1,
+            bootstrap_room=5,
+            required_dst_info_num=1,
+            kv_indices=np.array([1], dtype=np.int32),
+            aux_index=0,
+            state_indices=None,
+            decode_prefix_len=None,
+            is_dummy=False,
+        )
+        self.assertIsNone(manager._parse_prefill_inbound(transfer))
+        (dropped,), _ = manager.drop_from_unregistered.call_args
+        self.assertEqual(
+            (dropped.room, dropped.host, dropped.port), (5, "10.0.0.2", 7000)
+        )
+
+    def test_tv1_export_is_frozen(self):
+        """Mori's Transport Ver 1 (tv1) is on the wire: it speaks the shared tv1
+        bodies and AUX_DATA, whose schema the Mooncake test pins, plus its own
+        export. Change either with a new Transport Ver."""
+        self.assertEqual(
+            self.mori_conn.MoriKVManager.wire_bodies,
+            {**common_v1.shared_bodies(1), (MsgType.AUX_DATA, 1): WireAuxData},
+        )
+        self.assertEqual(
+            _describe_wire_struct(self.mori_v1.MoriExport),
+            [
+                "engine_desc: bytes",
+                "mem_descs: List[Optional[bytes]]",
+            ],
+        )
 
 
 class TestEagleDsaSeedTransfer(CustomTestCase):
@@ -3960,6 +4691,174 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
         )
         with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
             self.assertEqual(pool.get_kv_layer_ids(), [])
+
+
+def _construct_common_kv_manager(
+    test_case,
+    *,
+    manager_cls=CommonKVManager,
+    mode=DisaggregationMode.DECODE,
+    aux_item_lens=(),
+    aux_data_ptrs=(),
+    page_size=4,
+    exchange_aux_item_lens=None,
+    transfer_backend="mooncake",
+):
+    kv_args = SimpleNamespace(
+        kv_cache_dtype_str="bfloat16",
+        kv_layout=None,
+        kv_item_lens=[],
+        state_item_lens=[],
+        state_types=[],
+        system_dp_rank=0,
+        pp_rank=0,
+        page_size=page_size,
+        aux_data_ptrs=list(aux_data_ptrs),
+        aux_item_lens=list(aux_item_lens),
+    )
+
+    class _TestManager(manager_cls):
+        def __init__(self, args, disaggregation_mode, server_args):
+            CommonKVManager.__init__(self, args, disaggregation_mode, server_args)
+
+    with (
+        get_context().override_server_args(
+            host="127.0.0.1",
+            disaggregation_bootstrap_port=8998,
+            disaggregation_transfer_backend=transfer_backend,
+            disaggregation_decode_allocation_policy="early",
+            speculative_algorithm=None,
+            enable_kv_cache_sharding=False,
+        ),
+        get_parallel().override(
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+            attn_dcp_size=1,
+            attn_dcp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            dp_size=1,
+            pp_size=1,
+            pp_group=None,
+            dist_init_addr=None,
+            enable_kv_cache_sharding=False,
+            enable_cp_tp_group_sharing=False,
+        ),
+        patch(
+            "sglang.srt.disaggregation.common.conn.get_local_ip_auto",
+            return_value="127.0.0.1",
+        ),
+        patch(
+            "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+            return_value=(1000, Mock()),
+        ),
+        patch.object(CommonKVManager, "register_to_bootstrap"),
+    ):
+        mgr = _TestManager(kv_args, mode, SimpleNamespace())
+    test_case.addCleanup(mgr._zmq_ctx.destroy, linger=0)
+    if exchange_aux_item_lens is not None:
+        mgr.exchange_aux_item_lens = exchange_aux_item_lens
+    return mgr
+
+
+class TestTcpDroppedAuxRow(CustomTestCase):
+    def test_mori(self):
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            self.addCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager, MoriKVReceiver
+        from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
+
+        def deliver(manager, frames):
+            manager._on_decode_inbound(mori_legacy.parse_aux_data(frames))
+
+        self.check_room_lifecycle(MoriKVManager, MoriKVReceiver, deliver, "mori")
+
+    def test_mooncake(self):
+        def deliver(manager, frames):
+            manager._on_decode_inbound(mooncake_legacy.parse_aux_data(frames))
+
+        self.check_room_lifecycle(
+            MooncakeKVManager, MooncakeKVReceiver, deliver, "mooncake"
+        )
+
+    def check_room_lifecycle(
+        self, manager_type, receiver_type, deliver, transfer_backend
+    ):
+        rows, markers = (ctypes.c_uint64 * 3)(), (ctypes.c_uint64 * 3)()
+        manager = _construct_common_kv_manager(
+            self,
+            manager_cls=manager_type,
+            aux_data_ptrs=[ctypes.addressof(rows), ctypes.addressof(markers)],
+            aux_item_lens=[8, 8],
+            transfer_backend=transfer_backend,
+        )
+        manager.request_status = {
+            0: KVPoll.Success,
+            11: KVPoll.Success,
+            13: KVPoll.Failed,
+            15: KVPoll.Success,
+            17: KVPoll.Success,
+        }
+        receiver = receiver_type(manager, "prefill:8998", 0)
+        other = receiver_type(manager, "prefill:8998", 13)
+        marker_receiver = receiver_type(manager, "prefill:8998", 15)
+        # Cache Success before the dropped TCP rows arrive.
+        self.assertEqual(receiver.poll(), KVPoll.Success)
+        self.assertEqual(marker_receiver.poll(), KVPoll.Success)
+        self.assertFalse(other._dropped_aux_row())
+
+        def receive(room, buffer_index, aux_index, data):
+            deliver(
+                manager,
+                [
+                    mooncake_legacy.AUX_DATA_TAG,
+                    str(room).encode("ascii"),
+                    str(buffer_index).encode("ascii"),
+                    str(aux_index).encode("ascii"),
+                    struct.pack(">I", len(data)),
+                    data,
+                ],
+            )
+
+        record_failure = manager.record_failure
+
+        def record_while_owned(room, reason):
+            self.assertTrue(manager._status_lock.locked())
+            record_failure(room, reason)
+
+        with patch.object(manager, "record_failure", side_effect=record_while_owned):
+            receive(0, 0, 0, b"\x01" * 16)
+        self.assertEqual(manager.request_status[0], KVPoll.Failed)
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+        self.assertIn("AUX_DATA rejected", manager.failure_records[0])
+        receive(0, 1, 0, struct.pack("Q", 1))
+        receive(11, 1, 1, struct.pack("Q", 11))
+        # Room 9 was cleared and slot 1 now belongs to room 11.
+        receive(9, 1, 1, struct.pack("Q", 9))
+        # Room 13 failed for another reason and still owns slot 2.
+        receive(13, 0, 2, struct.pack("Q", 5))
+        receive(9, 0, 1, b"\x01" * 16)
+        # The marker row itself is the row that does not fit.
+        receive(15, 1, 2, b"\x01" * 16)
+        self.assertEqual(manager.request_status[15], KVPoll.Failed)
+        self.assertEqual(marker_receiver.poll(), KVPoll.Failed)
+        self.assertIn("does not fit buffer 1", manager.failure_records[15])
+        # Out-of-range buffer_index fails the room instead of crashing the thread.
+        receive(17, 2, 0, struct.pack("Q", 17))
+        self.assertEqual(manager.request_status[17], KVPoll.Failed)
+        self.assertIn("out of range", manager.failure_records[17])
+        self.assertNotIn(9, manager.failure_records)
+        self.assertEqual((list(rows), list(markers)), ([0, 0, 5], [0, 11, 0]))
+        self.assertTrue(receiver._dropped_aux_row())
+        with self.assertRaisesRegex(KVTransferError, "AUX_DATA rejected"):
+            receiver.failure_exception()
+        replacement = receiver_type(manager, "prefill:8998", 0)
+        self.assertFalse(replacement._dropped_aux_row())
+        self.assertNotIn(0, manager.failure_records)
 
 
 if __name__ == "__main__":

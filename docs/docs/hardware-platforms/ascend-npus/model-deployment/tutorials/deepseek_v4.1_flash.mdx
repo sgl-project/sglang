@@ -1,7 +1,7 @@
 ---
 title: "DeepSeek-V4.1-Flash"
 metatags:
-  description: "Deploy DeepSeek-V4.1-Flash on Ascend A3 Series and 950PR/DT Series NPUs with SGLang."
+  description: "Deploy DeepSeek-V4.1-Flash on Ascend A3 Series and 950PR/DT Series NPUs with SGLang, including DSpark Static/Compact speculative decoding, Mooncake PD, and HiCache."
 tag: NEW
 ---
 
@@ -13,8 +13,13 @@ and activates 8B parameters per token during prefill and 16B during decode. This
 so image inputs are not enabled. For more model details, see the
 [DeepSeek-V4.1-Flash technical report](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
 
-This guide covers DeepSeek-V4.1-Flash deployment on A3 Series and 950PR/DT Series (A5) NPUs with SGLang.
-This guide includes a unified service setup and an optional Mooncake Prefill-Decode (PD) setup.
+This guide covers DeepSeek-V4.1-Flash deployment on A3 Series and 950PR/DT Series (A5) NPUs with SGLang, including
+a unified service setup with optional DSpark Static or Compact speculative decoding, an optional Mooncake
+Prefill-Decode (PD) setup, and HiCache L3.
+
+Compact combines confidence estimates with a profiled steps-per-second (SPS) cost table to select per-request
+draft-prefix lengths and pack them for target verification, reducing logical verification work. The Compact workflow
+in this document is scoped to single-node unified deployment on A3 Series and 950PR/DT Series (A5) NPUs.
 
 ## Configuration summary
 
@@ -31,8 +36,8 @@ The following table summarizes the A3 and A5 script settings. For parameter deta
 | MoE communication | `--moe-a2a-backend deepep` and `--deepep-mode auto` | `--moe-a2a-backend deepep` and `--deepep-mode auto` |
 | DP language-model head | `--enable-dp-lm-head` | `--enable-dp-lm-head` |
 | NPU graph decode batch sizes | `--cuda-graph-bs-decode 1 2 4 8 16 25` | `--cuda-graph-bs-decode 1 2 4 8 16 25` |
-| DSpark | Disabled by default. When enabled, also sets draft-model quantization to `modelslim` and draft KV cache dtype to `bf16`. | Disabled by default; optional arguments are included in the script. |
-
+| DSpark (Static) | Disabled by default (`ENABLE_DSPARK=1` to enable). Also sets draft-model quantization to `modelslim` and draft KV cache dtype to `bf16`. | Disabled by default (`ENABLE_DSPARK=1` to enable); optional arguments are included in the script. |
+| DSpark Compact | `ENABLE_DSPARK=1 SGLANG_RAGGED_VERIFY_MODE=compact` with `--speculative-dspark-sps-table-path`. See [DSpark Compact](#dspark-compact-optional). | `ENABLE_DSPARK=1 SGLANG_RAGGED_VERIFY_MODE=compact` with `--speculative-dspark-sps-table-path`. See [DSpark Compact](#dspark-compact-optional). |
 
 ## Prerequisites
 
@@ -45,7 +50,7 @@ backend. Keep the same SGLang revision and model checkpoint available at the sam
 
 ### Model weights
 
-Select the checkpoint for your hardware: [DeepSeek-V4.1-Flash-1017-W8A8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8)
+Select the checkpoint for your hardware: [DeepSeek-V4.1-Flash-1017-w4a8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8)
 for A3, or the [DeepSeek-V4.1-Flash-1017 checkpoint](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017)
 for A5 (950PR/DT Series). Set `MODEL_PATH` to the directory containing the selected checkpoint. Replace the placeholder
 path in the script with the checkpoint directory available in your environment. For multi-node deployments, make the
@@ -62,7 +67,7 @@ The dependencies required for the NPU runtime environment are integrated into pl
 <Tabs>
   <Tab title="A3 Series">
 
-```bash
+```shell
 
 NAME=sglang-deepseek-v4.1-flash
 
@@ -87,7 +92,7 @@ docker exec -it "$NAME" bash
   </Tab>
   <Tab title="950PR/DT Series">
 
-```bash
+```shell
 
 NAME=sglang-deepseek-v4.1-flash
 
@@ -116,6 +121,13 @@ docker exec -it "$NAME" bash
 - If the model weights are stored on the host, mount their directory into the container, for example: `-v /path/to/models:/models`.
 - Set `NAME` to your preferred container name before running the commands.
 </Tip>
+
+<Note>
+DSpark Compact requires an SGLang build that includes NPU V4.1 ragged verification and
+`sglang.benchmark.dspark_sps_profiler`, together with `sgl_kernel_npu >= 2026.12.0.post3` and matching CANN, TorchNPU,
+and Triton-Ascend dependencies. Compact also needs confidence estimates, supplied by trained Confidence Head weights
+or an online acceptance estimator supported by the runtime.
+</Note>
 
 ## Online service deployment
 
@@ -161,9 +173,9 @@ docker exec -it "$NAME" bash
 <Tabs>
   <Tab title="A3 Series">
 
-This script supports both single-node and multi-node deployments. Configure `NODE_IPS`, `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME` as described above. Replace the SGLang source and model checkpoint paths with paths available in your environment.
+Save as `launch_dsv41_a3.sh`. This script supports both single-node and multi-node deployments. Configure `NODE_IPS`, `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME` as described above. Replace the model checkpoint path with the path available in your environment.
 
-```bash command
+```shell
 # Host settings
 if [[ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
   echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor >/dev/null
@@ -209,7 +221,7 @@ export SGLANG_OPT_USE_TILELANG_MHC_POST=False
 export SGLANG_OPT_FP8_WO_A_GEMM=False
 
 # Model and distributed deployment settings
-export MODEL_PATH="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
+export MODEL_PATH="${MODEL_PATH:-/path/to/DeepSeek-V4.1-Flash-1017-w4a8}"
 SERVED_MODEL_NAME="dsv41"
 NUM_NPUS_PER_NODE=16
 PORT=30000
@@ -235,8 +247,7 @@ DSPARK_ARGS=()
 # Speculative decoding (DSpark)
 ENABLE_DSPARK="${ENABLE_DSPARK:-0}"
 if [[ "$ENABLE_DSPARK" == "1" ]]; then
-  export SGLANG_ENABLE_SPEC_V2=1
-  export SGLANG_RAGGED_VERIFY_MODE=static
+  export SGLANG_RAGGED_VERIFY_MODE="${SGLANG_RAGGED_VERIFY_MODE:-static}"
   export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
   DSPARK_ARGS+=(
@@ -278,15 +289,16 @@ python3 -m sglang.launch_server \
   --deepep-mode auto \
   --enable-metrics \
   --cuda-graph-bs-decode 1 2 4 8 16 25 \
-  "${DSPARK_ARGS[@]}"
+  "${DSPARK_ARGS[@]}" \
+  "$@"
 ```
 
   </Tab>
   <Tab title="950PR/DT Series">
 
-This script runs prefill and decode together in one SGLang service; it does not use PD disaggregation. Each node has 8 NPUs. Before launching, update the script's model path, node IP list, node rank, and HCCL and GLOO interfaces as described above. Set `NNODES` from the number of IP addresses in `NODE_IPS`; the script calculates `TP_SIZE` and `DP_SIZE` from the total number of NPUs. For a multi-node deployment, run the configured script on every node, using the same `NODE_IPS` list and the appropriate `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME` for each node.
+Save as `launch_dsv41_a5.sh`. This script runs prefill and decode together in one SGLang service; it does not use PD disaggregation. Each node has 8 NPUs. Before launching, update the script's model path, node IP list, node rank, and HCCL and GLOO interfaces as described above. Set `NNODES` from the number of IP addresses in `NODE_IPS`; the script calculates `TP_SIZE` and `DP_SIZE` from the total number of NPUs. For a multi-node deployment, run the configured script on every node, using the same `NODE_IPS` list and the appropriate `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME` for each node.
 
-```bash
+```shell
 
 # Host settings
 if [[ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
@@ -332,7 +344,7 @@ export SGLANG_OPT_USE_TILELANG_MHC_POST=False
 export SGLANG_OPT_FP8_WO_A_GEMM=False
 
 # Model and distributed deployment settings
-export MODEL_PATH="/path/to/DeepSeek-V4.1-Flash-1017"
+export MODEL_PATH="${MODEL_PATH:-/path/to/DeepSeek-V4.1-Flash-1017}"
 SERVED_MODEL_NAME="dsv41"
 NUM_NPUS_PER_NODE=8
 PORT=30000
@@ -358,8 +370,7 @@ DSPARK_ARGS=()
 # Speculative decoding (DSpark)
 ENABLE_DSPARK="${ENABLE_DSPARK:-0}"
 if [[ "$ENABLE_DSPARK" == "1" ]]; then
-  export SGLANG_ENABLE_SPEC_V2=1
-  export SGLANG_RAGGED_VERIFY_MODE=static
+  export SGLANG_RAGGED_VERIFY_MODE="${SGLANG_RAGGED_VERIFY_MODE:-static}"
   export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
   DSPARK_ARGS+=(
@@ -399,11 +410,121 @@ python3 -m sglang.launch_server \
   --deepep-mode auto \
   --enable-metrics \
   --cuda-graph-bs-decode 1 2 4 8 16 25 \
-  "${DSPARK_ARGS[@]}"
+  "${DSPARK_ARGS[@]}" \
+  "$@"
 ```
 
   </Tab>
 </Tabs>
+
+#### DSpark Compact (optional)
+
+When `ENABLE_DSPARK=1`, Static verification is the default. For the profiler's default one-dimensional sweep, first run a Static DSpark server, then generate an SPS table, stop the server, and restart in Compact mode with that table. The profiler connects to the running server; it does not launch one. Profile a separate table for each hardware, checkpoint, quantization, parallelism, draft width, and graph configuration that changes step cost.
+
+Keep NPU decode graphs enabled, pipeline parallelism at one, and attention context parallelism at one for these examples. With DP attention, retain `--enable-dp-lm-head`. Compact needs trained confidence weights or the runtime's supported online estimator; Static alone does not require a trained Confidence Head.
+
+**1. Start the Static profiling server.** First start a Static DSpark service using the unified launch script for your hardware (`ENABLE_DSPARK=1`); then generate the SPS table in the next step. The default diagonal profiler requires `SGLANG_DSPARK_ENABLE_SPS_RECORD=1` and `SGLANG_SIMULATE_ACC_LEN=1.0`; these are profiling settings, not accuracy-evaluation or production defaults.
+
+<Tabs>
+  <Tab title="A3 Series">
+
+```bash
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8 \
+ENABLE_DSPARK=1 \
+SGLANG_RAGGED_VERIFY_MODE=static \
+SGLANG_DSPARK_ENABLE_SPS_RECORD=1 \
+SGLANG_SIMULATE_ACC_LEN=1.0 \
+bash launch_dsv41_a3.sh
+```
+
+  </Tab>
+  <Tab title="950PR/DT Series">
+
+```bash
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017 \
+ENABLE_DSPARK=1 \
+SGLANG_RAGGED_VERIFY_MODE=static \
+SGLANG_DSPARK_ENABLE_SPS_RECORD=1 \
+SGLANG_SIMULATE_ACC_LEN=1.0 \
+bash launch_dsv41_a5.sh
+```
+
+  </Tab>
+</Tabs>
+
+Wait until the server is ready before starting the profiler. Use a dedicated instance: profiling flushes caches and aborts its generated load between measurement rounds.
+
+**2. Generate the SPS table.** Keep the Static service running. Use the same SGLang installation to run the profiler against its endpoint (`http://127.0.0.1:30000`) and save the generated JSON table to the output path below.
+
+<Tabs>
+  <Tab title="A3 Series">
+
+```bash
+SPS_TABLE_PATH=/path/to/output/dspark_sps_dsv41_a3.json
+mkdir -p "$(dirname "${SPS_TABLE_PATH}")"
+
+python3 -m sglang.benchmark.dspark_sps_profiler all \
+    --base-url http://127.0.0.1:30000 \
+    --batch-size 1 2 4 8 16 25 \
+    --out "${SPS_TABLE_PATH}"
+```
+
+  </Tab>
+  <Tab title="950PR/DT Series">
+
+```bash
+SPS_TABLE_PATH=/path/to/output/dspark_sps_dsv41_a5.json
+mkdir -p "$(dirname "${SPS_TABLE_PATH}")"
+
+python3 -m sglang.benchmark.dspark_sps_profiler all \
+    --base-url http://127.0.0.1:30000 \
+    --batch-size 1 2 4 8 16 25 \
+    --out "${SPS_TABLE_PATH}"
+```
+
+  </Tab>
+</Tabs>
+
+`all` collects measurements, fits the JSON table, and performs the read-back self-check.
+
+Both examples pass `--batch-size 1 2 4 8 16 25` to match `--cuda-graph-bs-decode`, measured **per DP rank**. Current upstream skips points that exceed the running-request limit reported by the server. With `--max-running-requests 200`, 950PR/DT Series (DP=8) measures through `25`, whereas A3 Series (DP=16) measures through `8` and skips `16` (256 requests) and `25` (400 requests). To measure `16` or `25` on A3, raise `--max-running-requests` accordingly and verify sufficient memory. The sweep must also fit the captured graph range.
+
+**3. Restart in Compact mode.** After the SPS table has been generated, stop the Static service. Clear the profiling overrides, then restart the matching script in Compact mode with the generated table path:
+
+```bash
+unset SGLANG_SIMULATE_ACC_LEN
+unset SGLANG_DSPARK_ENABLE_SPS_RECORD
+unset SGLANG_DSPARK_DEBUG_DUMP
+```
+
+<Tabs>
+  <Tab title="A3 Series">
+
+```bash
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8 \
+ENABLE_DSPARK=1 \
+SGLANG_RAGGED_VERIFY_MODE=compact \
+bash launch_dsv41_a3.sh \
+    --speculative-dspark-sps-table-path /path/to/output/dspark_sps_dsv41_a3.json
+```
+
+  </Tab>
+  <Tab title="950PR/DT Series">
+
+```bash
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017 \
+ENABLE_DSPARK=1 \
+SGLANG_RAGGED_VERIFY_MODE=compact \
+bash launch_dsv41_a5.sh \
+    --speculative-dspark-sps-table-path /path/to/output/dspark_sps_dsv41_a5.json
+```
+
+  </Tab>
+</Tabs>
+
+**4. Verify serving and scheduling.** Check the startup log for `DSpark ragged-verify scheduler enabled`, `mode=compact`, and the intended SPS-table path. The runtime warns when the cost table is uninitialized and the budget degenerates to verify-all; selecting the mode alone is not evidence of token-budget savings. Send requests with the same API examples used for Static, then compare scheduled verification lengths, actual graph sizes, acceptance, TTFT, TPOT, throughput, and completed-request counts.
+
+For a five-token draft block, each Static window contains six positions including the anchor. With three requests, Compact lengths `[6, 4, 2]` contain 12 logical verification positions instead of 18. Graph padding and DP agreement can still keep the executed graph size unchanged. Keep prompts, sampling, thinking settings, concurrency, output limits, and warmup fixed between Static and Compact; leave simulated acceptance unset during these checks.
 
 ### Mooncake PD disaggregation
 
@@ -879,9 +1000,6 @@ started the service with a different `--host` or `--port`, replace the address i
 
 Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests. For more testing examples (health checks, Generate, Chat Completions, and port usage), see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
 
-For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
-see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
-
 ## Accuracy evaluation
 
 A quick accuracy check on GSM8K with `sgl-eval`:
@@ -899,9 +1017,12 @@ in the FAQ. For multi-node deployment, use the service address reachable from th
 
 For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
 
-### Accuracy Tests
+For Static/Compact accuracy comparisons, leave `SGLANG_SIMULATE_ACC_LEN` unset and keep prompts, sampling parameters,
+reasoning settings, and generation limits identical. Confirm normal completion, cancellation, and subsequent requests.
 
-DeepSeek-V4.1 accuracy scores on Ascend A3 Series and 950PR/DT Series (A5):
+### Accuracy tests
+
+DeepSeek-V4.1-Flash accuracy scores on Ascend A3 Series and 950PR/DT Series (A5):
 
 <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed" }}>
   <colgroup>
@@ -938,7 +1059,6 @@ The A5 results were obtained with DSPark and decode graph enabled. The A3 scores
 corresponding launch settings were not provided; they are accuracy results only. The Cookbook A3 cell is
 marked **Verified** on its cookbook page.
 
-
 ## Performance
 
 A quick performance benchmark with random input/output lengths:
@@ -966,10 +1086,15 @@ DeepSeek-V4.1-Flash A3 or A5 performance results.
 
 For performance data and benchmark commands, see [Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
 
+Compare Static and Compact with the same workload, warmup, cache settings, and concurrency. Record acceptance,
+verification lengths, executed graph sizes, TTFT, TPOT, throughput, and completed-request counts. Fewer logical verify
+tokens do not guarantee a smaller graph or lower end-to-end latency.
+
 ## Performance tuning
 
 Use the Ascend [optimization and parameter tuning guide](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning)
 to understand the launch parameters and tune them for your workload.
+
 ## FAQ
 
 For common Ascend environment, installation, and runtime issues, see the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).
