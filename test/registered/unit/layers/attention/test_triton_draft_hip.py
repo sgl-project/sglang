@@ -6,15 +6,13 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.layers.attention.triton_backend import (
-    ForwardMetadata,
-    TritonAttnBackend,
-)
+from sglang.srt.layers.attention.triton_backend import ForwardMetadata
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.kernels.triton_draft import make_triton_backend
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -64,6 +62,7 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
 
         pool = SimpleNamespace(
             start_layer=0,
+            layer_num=1,
             layer_transfer_counter=None,
             set_kv_buffer=_store,
             get_key_buffer=lambda _lid: k_cache,
@@ -72,25 +71,14 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
         )
         pool.layer_router = PlainPoolRouter(pool, IdSpaceKind.FULL)
 
-        backend = object.__new__(TritonAttnBackend)
-        backend.dcp_size = 1
-        backend.topk = 1
-        backend.sliding_window_size = 2047
-        backend.enable_deterministic = False
-        backend.use_mla = False
-        backend.use_dense_fp8_chunked_prefill = False
+        backend = make_triton_backend(window=2047, pool=pool)
         backend.use_verify_gfx115 = False
         backend.use_verify_shared_kv = True
         backend.use_verify_splitkv = True
         backend.verify_shared_kv_fwd = lambda *_args, **_kwargs: False
         backend.verify_mla_draft_fwd = None
-        backend.page_size = 1
         backend.dllm_attention = None
         backend.allow_bidirectional_attention_in_extend = False
-        backend.is_gfx950_m31_draft = False
-        backend.token_to_kv_pool = pool
-        backend.req_to_token_pool = SimpleNamespace(size=4)
-        backend.window_write_sub_pools = frozenset()
         backend.forward_metadata = ForwardMetadata(
             attn_logits=None,
             attn_lse=None,
