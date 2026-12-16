@@ -25,26 +25,26 @@ from sglang.kernels.selector import get_kernel
 _DOMAIN = b"sglang-mm-structured-identity-v1"
 # Arbitrary; large enough that thread dispatch is a small share of the hash.
 _PARALLEL_HASH_MIN_BYTES = 1 << 20
-_SINGLE_THREADED = contextvars.ContextVar("mm_digest_single_threaded", default=False)
+_THREAD_LIMIT = contextvars.ContextVar("mm_digest_thread_limit", default=None)
 
 
 @contextlib.contextmanager
-def single_threaded():
-    """Hash on the calling thread only, leaving the other cores to work that runs alongside."""
-    token = _SINGLE_THREADED.set(True)
+def thread_limit(max_threads: int):
+    """Cap the threads of each hash, leaving the other cores to work that runs alongside."""
+    token = _THREAD_LIMIT.set(max_threads)
     try:
         yield
     finally:
-        _SINGLE_THREADED.reset(token)
+        _THREAD_LIMIT.reset(token)
 
 
 def _blake3(data) -> bytes:
     # BLAKE3 digests do not depend on the thread count.
-    large = memoryview(data).nbytes >= _PARALLEL_HASH_MIN_BYTES
-    parallel = large and not _SINGLE_THREADED.get()
-    return blake3.blake3(
-        data, max_threads=blake3.blake3.AUTO if parallel else 1
-    ).digest()
+    if memoryview(data).nbytes < _PARALLEL_HASH_MIN_BYTES:
+        max_threads = 1
+    else:
+        max_threads = _THREAD_LIMIT.get() or blake3.blake3.AUTO
+    return blake3.blake3(data, max_threads=max_threads).digest()
 
 
 def _frame(tag: bytes, *parts: bytes) -> bytes:

@@ -36,6 +36,10 @@ def _set_pad_values(items: list[MultimodalDataItem]) -> None:
         item.set_pad_value()
 
 
+# Measured on a 128-core host, 18.6 MiB items: 4 threads hash one in 2.1 ms and slow the
+# SHM copy by 0.5 ms; one thread often misses dispatch, AUTO slows five copies by 6 ms.
+_BACKGROUND_HASH_THREADS = 4
+
 # Runtime-only attribute of a MultimodalProcessorOutput; neither pickle nor msgspec sends it.
 _PENDING_IDENTITIES = "_pending_host_identities"
 
@@ -68,8 +72,7 @@ def _identify(
 ) -> Optional[list[tuple[bytes, int]]]:
     try:
         identities = []
-        # Multithreaded BLAKE3 slows the SHM copy it overlaps; one thread still finishes first.
-        with digest.single_threaded():
+        with digest.thread_limit(_BACKGROUND_HASH_THREADS):
             for item in snapshots:
                 if abandoned.is_set():
                     return None
