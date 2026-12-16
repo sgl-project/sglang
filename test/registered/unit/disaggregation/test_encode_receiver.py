@@ -692,6 +692,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
             mm_inputs=[mm_inputs1],
             extend_prefix_lens_cpu=[0],
             extend_seq_lens_cpu=[64],
+            rids=None,
         )
         lang_model = SimpleNamespace(get_input_embeddings=lambda: Mock())
 
