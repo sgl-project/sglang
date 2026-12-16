@@ -139,7 +139,7 @@ def _prepare_mla_kv_format(
         raise ValueError(
             "MXFP4 MLA requires unit byte columns and BF16-aligned rows with stride >= 400."
         )
-    hardware_unpack = q_nope.is_cuda and _mxfp4_hw_unpack_supported(q_nope.device.index)
+    hardware_unpack = _mxfp4_hw_unpack_supported(q_nope.device)
     return kv, False, False, kv.stride(0), hardware_unpack
 
 
@@ -254,9 +254,9 @@ def _load_kv_tail(
 
 
 @functools.lru_cache(maxsize=None)
-def _mxfp4_hw_unpack_supported(device: int) -> bool:
+def _mxfp4_hw_unpack_supported(device: torch.device) -> bool:
     """The native FP4 pair converter is available on gfx950 only."""
-    if torch.version.hip is None:
+    if device.type != "cuda" or torch.version.hip is None:
         return False
     arch = torch.cuda.get_device_properties(device).gcnArchName
     return arch.split(":", 1)[0] == "gfx950"
@@ -1980,6 +1980,77 @@ _HIP_SPLIT_MIN_ROWS = 16
 _HIP_SPLIT_MAX_ROWS = 512
 
 
+def _try_gfx950_hip_mxfp4_sparse_mla_fwd(
+    q_nope,
+    q_rope,
+    kv,
+    indices,
+    sm_scale,
+    d_v,
+    topk_length,
+    max_topk_length,
+    return_lse,
+    *,
+    split,
+    short_topk,
+):
+    from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_mxfp4_gfx950 import (
+        sparse_mla_mxfp4_decode_splits,
+        sparse_mla_prefill_mxfp4_gfx950,
+        sparse_mla_split_mxfp4_gfx950,
+        supports_sparse_mla_prefill_mxfp4_gfx950,
+    )
+
+    seq, topk = q_nope.shape[0], indices.shape[-1]
+    if (
+        topk == 0
+        or (
+            topk_length is not None
+            and (
+                topk_length.shape != (seq,)
+                or topk_length.dtype != torch.int32
+                or topk_length.device != q_nope.device
+                or not topk_length.is_contiguous()
+            )
+        )
+        or not supports_sparse_mla_prefill_mxfp4_gfx950(q_nope, q_rope, kv, d_v)
+    ):
+        return None
+    if topk_length is None and short_topk:
+        indices_2d = indices.squeeze(1) if indices.dim() == 3 else indices
+        if indices_2d.stride(1) != 1:
+            indices_2d = indices_2d.contiguous()
+        topk_length = q8kv8_topk_length_from_indices(indices_2d)
+
+    if split:
+        split_topk = (
+            min(topk, max_topk_length)
+            if topk_length is not None and max_topk_length is not None
+            else topk
+        )
+        return sparse_mla_split_mxfp4_gfx950(
+            q_nope,
+            q_rope,
+            kv,
+            indices,
+            sm_scale,
+            sparse_mla_mxfp4_decode_splits(seq, split_topk),
+            d_v=d_v,
+            return_lse=return_lse,
+            topk_length=topk_length,
+        )
+    return sparse_mla_prefill_mxfp4_gfx950(
+        q_nope,
+        q_rope,
+        kv,
+        indices,
+        sm_scale,
+        d_v=d_v,
+        return_lse=return_lse,
+        topk_length=topk_length,
+    )
+
+
 def triton_sparse_mla_fwd(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
@@ -2020,7 +2091,7 @@ def triton_sparse_mla_fwd(
     optimize_gfx950_fp8 = _is_gfx950_sparse_mla_fp8(
         kv.dtype, H, d_v, q_rope.shape[-1], kv.shape[-1]
     )
-    use_topk_length = (kv_mxfp4 and topk_length is not None) or (
+    use_topk_length = (
         optimize_gfx950_fp8
         and topk >= 2048
         and topk % 128 == 0
@@ -2070,75 +2141,91 @@ def triton_sparse_mla_fwd(
                 kv_splits=decode_splits,
                 decode_tuned=True,
             )
-    if _HIP_SPLIT_MIN_ROWS <= seq <= _HIP_SPLIT_MAX_ROWS and is_gfx95_supported():
-        if kv_mxfp4:
-            from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_mxfp4_gfx950 import (
-                sparse_mla_mxfp4_decode_splits,
-                sparse_mla_split_mxfp4_gfx950,
-                supports_sparse_mla_prefill_mxfp4_gfx950,
-            )
-
-            if topk > 0 and supports_sparse_mla_prefill_mxfp4_gfx950(
-                q_nope, q_rope, kv, d_v
-            ):
-                return sparse_mla_split_mxfp4_gfx950(
-                    q_nope,
-                    q_rope,
-                    kv,
-                    indices,
-                    sm_scale,
-                    sparse_mla_mxfp4_decode_splits(seq, topk),
-                    d_v=d_v,
-                    return_lse=return_lse,
-                )
-        else:
-            from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
-                sparse_mla_decode_splits,
-                sparse_mla_split_gfx950,
-                supports_sparse_mla_prefill_gfx950,
-            )
-
-            if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
-                return sparse_mla_split_gfx950(
-                    q_nope,
-                    q_rope,
-                    kv,
-                    indices,
-                    sm_scale,
-                    sparse_mla_decode_splits(seq),
-                    d_v=d_v,
-                    return_lse=return_lse,
-                )
-    if base_ctas > num_cu and is_gfx95_supported():
-        if kv_mxfp4:
-            from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_mxfp4_gfx950 import (
-                sparse_mla_prefill_mxfp4_gfx950,
-                supports_sparse_mla_prefill_mxfp4_gfx950,
-            )
-
-            if topk > 0 and supports_sparse_mla_prefill_mxfp4_gfx950(
-                q_nope, q_rope, kv, d_v
-            ):
-                return sparse_mla_prefill_mxfp4_gfx950(
-                    q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
-                )
+    hip_mxfp4 = kv_mxfp4 and _mxfp4_hw_unpack_supported(q_nope.device)
+    short_mxfp4_topk = (
+        hip_mxfp4
+        and topk >= 2048
+        and topk % 128 == 0
+        and max_topk_length is not None
+        and max_topk_length <= 512
+        and indices.dtype == torch.int32
+    )
+    hip_split = _HIP_SPLIT_MIN_ROWS <= seq <= _HIP_SPLIT_MAX_ROWS
+    if hip_mxfp4 and (hip_split or base_ctas > num_cu):
+        result = _try_gfx950_hip_mxfp4_sparse_mla_fwd(
+            q_nope,
+            q_rope,
+            kv,
+            indices,
+            sm_scale,
+            d_v,
+            topk_length,
+            max_topk_length,
+            return_lse,
+            split=hip_split,
+            short_topk=short_mxfp4_topk,
+        )
+        if result is not None:
+            return result
+        if base_ctas > num_cu:
             print_info_once(
                 "gfx950 sparse MLA MXFP4 prefill takes only 400-byte mxfp4_ds_mla rows and at "
                 "most 16 heads; long prefill stays on Triton"
             )
-        else:
-            from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
-                sparse_mla_prefill_gfx950,
-                supports_sparse_mla_prefill_gfx950,
-            )
+    if not kv_mxfp4 and hip_split and is_gfx95_supported():
+        from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
+            sparse_mla_decode_splits,
+            sparse_mla_split_gfx950,
+            supports_sparse_mla_prefill_gfx950,
+        )
 
-            if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
-                return sparse_mla_prefill_gfx950(
-                    q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
-                )
-            print_info_once(
-                "gfx950 sparse MLA prefill takes only 656-byte fp8_ds_mla rows and at "
-                "most 16 heads; long prefill stays on Triton"
+        if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
+            return sparse_mla_split_gfx950(
+                q_nope,
+                q_rope,
+                kv,
+                indices,
+                sm_scale,
+                sparse_mla_decode_splits(seq),
+                d_v=d_v,
+                return_lse=return_lse,
+            )
+    if not kv_mxfp4 and base_ctas > num_cu and is_gfx95_supported():
+        from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
+            sparse_mla_prefill_gfx950,
+            supports_sparse_mla_prefill_gfx950,
+        )
+
+        if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
+            return sparse_mla_prefill_gfx950(
+                q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
+            )
+        print_info_once(
+            "gfx950 sparse MLA prefill takes only 656-byte fp8_ds_mla rows and at "
+            "most 16 heads; long prefill stays on Triton"
+        )
+    if kv_mxfp4 and (
+        topk_length is not None or (short_mxfp4_topk and base_ctas * 2 >= num_cu)
+    ):
+        indices_2d = (
+            indices.squeeze(1) if indices.dim() == 3 else indices
+        ).contiguous()
+        if topk_length is None:
+            topk_length = q8kv8_topk_length_from_indices(indices_2d)
+        with _no_async_copy():
+            return _triton_sparse_mla_fwd_splitk(
+                q_nope,
+                q_rope,
+                kv,
+                indices_2d.unsqueeze(1),
+                sm_scale,
+                d_v,
+                kv_splits=1,
+                topk_length=topk_length,
+                use_topk_length=True,
+                return_lse=return_lse,
+                bf16_dot=bf16_dot,
+                kv_format=kv_format,
             )
     if base_ctas > num_cu:
         # The single-pass kernel needs H <= 16 or a power of two (DCP decode
@@ -2170,7 +2257,12 @@ def triton_sparse_mla_fwd(
         )
     kv_splits = min(
         _kv_splits_heuristic(
-            seq, H, BLOCK_H, target_wg_per_cu=1.0, max_kv_splits=max_kv_splits
+            seq,
+            H,
+            BLOCK_H,
+            num_cu=num_cu if kv_mxfp4 else None,
+            target_wg_per_cu=1.0,
+            max_kv_splits=max_kv_splits,
         ),
         max_kv_splits,
     )

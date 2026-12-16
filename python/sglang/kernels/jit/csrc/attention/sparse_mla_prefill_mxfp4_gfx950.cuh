@@ -29,6 +29,7 @@ using fp8::xmax32;
 using fp8::xsum16;
 using fp8::xsum32;
 
+using bf16x4 = __bf16 __attribute__((ext_vector_type(4)));
 constexpr int kRow = 400;
 constexpr int kScaleOff = 256;
 constexpr int kRopeOff = 272;
@@ -57,8 +58,9 @@ SGL_DEVICE bf16x8 cvt_fp4(uint32_t v, float scale) {
 
 // kStages tiles of KV rows live in LDS; wave w fetches rows [8w, 8w + 8) of each tile with
 // LDS DMA (one row per instruction for wide pools, two for narrow pools).
-template <bool kSplit, bool kWideRows>
-__global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(const Params p, int64_t kv_stride_b) {
+template <bool kSplit, bool kWideRows, bool kHasTopkLength>
+__global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(
+    const Params p, int64_t kv_stride_b, const int32_t* topk_length) {
   __shared__ __attribute__((aligned(16))) uint8_t s_kv[kStages][kTileBytes];
   __shared__ __attribute__((aligned(16))) float s_mask[kStages][kKeys];  // 0 or -inf per key
   __shared__ floatx4 s_red[kWaves][2][64];
@@ -80,17 +82,50 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(cons
   const int n = l & 15;  // head
   const int g = l >> 4;
   // this CTA's key tiles: [j0, j0 + ntiles)
+  int row_topk = p.topk;
+  if constexpr (kHasTopkLength) {
+    row_topk = __builtin_amdgcn_readfirstlane(min(max(topk_length[t], 0), p.topk));
+  }
+  const int total_tiles = (row_topk + kKeys - 1) / kKeys;
   int j0 = 0;
-  int ntiles = (p.topk + kKeys - 1) / kKeys;
+  int j1 = total_tiles;
   if constexpr (kSplit) {
-    j0 = static_cast<int>(blockIdx.y) * p.tiles_per_split;
-    ntiles = max(0, min(ntiles - j0, p.tiles_per_split));
+    const int tiles_per_split = kHasTopkLength
+                                    ? (total_tiles + static_cast<int>(gridDim.y) - 1) / static_cast<int>(gridDim.y)
+                                    : p.tiles_per_split;
+    j0 = static_cast<int>(blockIdx.y) * tiles_per_split;
+    j0 = min(j0, total_tiles);
+    j1 = min(j0 + tiles_per_split, total_tiles);
+  }
+  const int ntiles = j1 - j0;
+  const bool head_ok = n < p.H;
+  if (ntiles <= 0) {
+    if (!head_ok) return;
+    if constexpr (kSplit) {
+      // The FP8 combine kernel reads every split's partial, so empty splits must write zeros/-inf.
+      const int64_t ps = (static_cast<int64_t>(t) * gridDim.y + blockIdx.y) * p.H + n;
+      float* ap = p.part_acc + ps * kDv + w * 128 + g * 4;
+#pragma unroll
+      for (int nb = 0; nb < 8; ++nb)
+        *reinterpret_cast<floatx4*>(ap + nb * 16) = floatx4{0, 0, 0, 0};
+      if (w == 0 && g == 0) {
+        p.part_m[ps] = -INFINITY;
+        p.part_l[ps] = 0.0f;
+      }
+      return;
+    }
+    __bf16* op = p.out + (static_cast<int64_t>(t) * p.H + n) * kDv + w * 128 + g * 4;
+    const bf16x4 zero4 = {};
+#pragma unroll
+    for (int nb = 0; nb < 8; ++nb)
+      *reinterpret_cast<bf16x4*>(op + nb * 16) = zero4;
+    if (p.store_lse && w == 0 && g == 0) p.lse[static_cast<int64_t>(t) * p.H + n] = -INFINITY;
+    return;
   }
   const int32_t* idx_row = p.idx + static_cast<int64_t>(t) * p.topk;
 
   // Q^T as the QK B operand: col = head n, k = dims (g * 8 + j) of each 32-dim step.
   const bf16x8 zero8 = {};
-  const bool head_ok = n < p.H;
   bf16x8 qn[4];
   bf16x8 qr = zero8;
   const int rks = w & 1;   // this wave's RoPE k-step
@@ -109,7 +144,7 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(cons
   auto load_idx = [&](int j) -> int {
     const int k = (j0 + j) * kKeys + kRowsPerWave * w + (l & 7);
     const int v = idx_row[min(k, p.topk - 1)];
-    return k < p.topk ? v : -1;
+    return k < row_topk ? v : -1;
   };
   // Out-of-range buffer loads write zeros to LDS.
   const uint32_t kv_span =
@@ -311,7 +346,6 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(cons
   __bf16* op = p.out + (static_cast<int64_t>(t) * p.H + n) * kDv + w * 128 + g * 4;
 #pragma unroll
   for (int nb = 0; nb < 8; ++nb) {
-    typedef __bf16 bf16x4 __attribute__((ext_vector_type(4)));
     const uint32_t o_u32[2] = {
         pack_bf16x2(acc[nb][0] * inv, acc[nb][1] * inv), pack_bf16x2(acc[nb][2] * inv, acc[nb][3] * inv)};
     *reinterpret_cast<bf16x4*>(op + nb * 16) = __builtin_bit_cast(bf16x4, o_u32);
@@ -332,15 +366,16 @@ struct SparseMlaPrefillMxfp4Gfx950Kernel {
       tvm::ffi::TensorView indices,
       tvm::ffi::TensorView out,
       const tvm::ffi::Optional<tvm::ffi::TensorView> lse,
-      double sm_scale) {
+      double sm_scale,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> topk_length) {
     using namespace host;
     namespace k = sparse_mla_prefill_mxfp4_gfx950;
     const auto p = make_params(q_nope, q_rope, kv, indices, out, lse, sm_scale);
+    const int32_t* tl_ptr = topk_length_ptr(topk_length, q_nope);
     const int64_t T = q_nope.size(0);
     if (T == 0) return;
-    const auto kernel = wide_rows(kv) ? k::sparse_mla_prefill_mxfp4_kernel<false, true>
-                                      : k::sparse_mla_prefill_mxfp4_kernel<false, false>;
-    LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(kernel, p, kv.stride(0));
+    const auto kernel = select_kernel<false>(wide_rows(kv), tl_ptr != nullptr);
+    LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(kernel, p, kv.stride(0), tl_ptr);
   }
 
   static void run_split(
@@ -353,12 +388,17 @@ struct SparseMlaPrefillMxfp4Gfx950Kernel {
       tvm::ffi::TensorView part_acc,
       tvm::ffi::TensorView part_ml,
       double sm_scale,
-      int64_t splits) {
+      int64_t splits,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> topk_length) {
     using namespace host;
     namespace k = sparse_mla_prefill_mxfp4_gfx950;
     auto p = make_params(q_nope, q_rope, kv, indices, out, lse, sm_scale);
+    const int32_t* tl_ptr = topk_length_ptr(topk_length, q_nope);
     const int64_t T = q_nope.size(0);
     RuntimeCheck(splits >= 1 && splits <= 65535, "splits must fit grid.y");
+    RuntimeCheck(
+        static_cast<uint64_t>(T) * static_cast<uint64_t>(p.H) <= UINT32_MAX / 128,
+        "T * H exceeds combine HIP grid X limit");
     const int64_t parts = T * splits * p.H;
     RuntimeCheck(part_acc.numel() >= parts * k::kDv && part_ml.numel() >= 2 * parts, "workspace");
     if (T == 0) return;
@@ -368,15 +408,41 @@ struct SparseMlaPrefillMxfp4Gfx950Kernel {
     p.part_m = static_cast<float*>(part_ml.data_ptr());
     p.part_l = p.part_m + parts;
     const DLDevice dev = q_nope.device();
-    const auto kernel = wide_rows(kv) ? k::sparse_mla_prefill_mxfp4_kernel<true, true>
-                                      : k::sparse_mla_prefill_mxfp4_kernel<true, false>;
+    const auto kernel = select_kernel<true>(wide_rows(kv), tl_ptr != nullptr);
     LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-        kernel, p, kv.stride(0));
+        kernel, p, kv.stride(0), tl_ptr);
     LaunchKernel(static_cast<uint32_t>(T * p.H), 128, dev)(
         sparse_mla_prefill_gfx950::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
   }
 
  private:
+  using KernelFn = void (*)(const sparse_mla_prefill_gfx950::Params, int64_t, const int32_t*);
+
+  template <bool kSplit>
+  static KernelFn select_kernel(bool wide, bool has_topk_length) {
+    namespace k = sparse_mla_prefill_mxfp4_gfx950;
+    if (wide) {
+      return has_topk_length ? k::sparse_mla_prefill_mxfp4_kernel<kSplit, true, true>
+                             : k::sparse_mla_prefill_mxfp4_kernel<kSplit, true, false>;
+    }
+    return has_topk_length ? k::sparse_mla_prefill_mxfp4_kernel<kSplit, false, true>
+                           : k::sparse_mla_prefill_mxfp4_kernel<kSplit, false, false>;
+  }
+  static const int32_t*
+  topk_length_ptr(const tvm::ffi::Optional<tvm::ffi::TensorView> topk_length, const tvm::ffi::TensorView q_nope) {
+    using namespace host;
+    if (!topk_length.has_value()) return nullptr;
+    const auto tl = topk_length.value();
+    const DLDevice dev = q_nope.device();
+    RuntimeCheck(
+        tl.device().device_type == dev.device_type && tl.device().device_id == dev.device_id,
+        "topk_length must be on q_nope device");
+    RuntimeCheck(
+        is_type<int32_t>(tl.dtype()) && tl.ndim() == 1 && tl.size(0) == q_nope.size(0) &&
+            (tl.size(0) <= 1 || tl.stride(0) == 1),
+        "topk_length must be contiguous int32 [T]");
+    return static_cast<const int32_t*>(tl.data_ptr());
+  }
   static bool wide_rows(const tvm::ffi::TensorView kv) {
     namespace k = sparse_mla_prefill_mxfp4_gfx950;
     constexpr int64_t kMaxI31 = 0x7fffffffLL;
@@ -400,7 +466,7 @@ struct SparseMlaPrefillMxfp4Gfx950Kernel {
     const int64_t T = q_nope.size(0);
     const int64_t H = q_nope.size(1);
     RuntimeCheck(H >= 1 && H <= 16, "1..16 heads");
-    RuntimeCheck(T <= max_byte / H, "query grid too large");
+    RuntimeCheck(T >= 0 && T <= static_cast<int64_t>(UINT32_MAX / k::kThreads), "T exceeds HIP grid X limit");
     RuntimeCheck(
         q_rope.ndim() == 3 && q_rope.size(0) == T && q_rope.size(1) == H && q_rope.size(2) == 64 &&
             q_rope.stride(2) == 1,

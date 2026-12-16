@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 _ROW_BYTES = 400
+_MAX_GRID_WORK_ITEMS = (1 << 32) - 1
 
 
 @cache_once
@@ -50,20 +51,34 @@ def supports_sparse_mla_prefill_mxfp4_gfx950(
     )
 
 
-def _prepare(q_nope, q_rope, kv, indices, d_v, return_lse):
-    if not q_nope.is_cuda or not supports_sparse_mla_prefill_mxfp4_gfx950(
-        q_nope, q_rope, kv, d_v
+def _prepare(q_nope, q_rope, kv, indices, d_v, return_lse, topk_length, *, split=False):
+    if (
+        d_v != 512
+        or not q_nope.is_cuda
+        or q_nope.device != q_rope.device
+        or q_nope.device != kv.device
+        or q_nope.dtype != torch.bfloat16
+        or q_rope.dtype != torch.bfloat16
     ):
         raise ValueError("Unsupported native MXFP4 prefill query or KV layout")
     seq, heads, _ = q_nope.shape
-    idx = indices.squeeze(1) if indices.ndim == 3 else indices
-    if (
-        idx.ndim != 2
-        or idx.shape[0] != seq
-        or idx.shape[1] == 0
-        or idx.device != q_nope.device
+    if seq > _MAX_GRID_WORK_ITEMS // 256:
+        raise ValueError("T exceeds HIP grid X limit")
+    if split and seq * heads > _MAX_GRID_WORK_ITEMS // 128:
+        raise ValueError("T * H exceeds combine HIP grid X limit")
+    if topk_length is not None and (
+        topk_length.ndim != 1
+        or topk_length.shape[0] != seq
+        or topk_length.dtype != torch.int32
+        or topk_length.device != q_nope.device
+        or not topk_length.is_contiguous()
     ):
-        raise ValueError("Expected indices [T, 1, topk] or [T, topk] on query device")
+        raise ValueError(
+            "Expected contiguous 1-D int32 topk_length [T] on query device"
+        )
+    idx = indices.squeeze(1) if indices.ndim == 3 else indices
+    if idx.device != q_nope.device:
+        raise ValueError("Expected indices on query device")
     idx = idx.to(torch.int32).contiguous()
     out = torch.empty((seq, heads, d_v), device=q_nope.device, dtype=torch.bfloat16)
     lse = (
@@ -82,14 +97,16 @@ def sparse_mla_prefill_mxfp4_gfx950(
     sm_scale: float,
     d_v: int = 512,
     return_lse: bool = False,
+    topk_length: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Return [1,T,H,512] BF16 and optionally [T,H] FP32 natural-log LSE.
 
     The uint8 KV view is [N,1,400], possibly with padded physical rows.
-    Indices [T,1,topk] or [T,topk] use -1 for masked keys.
+    Indices [T,1,topk] or [T,topk] use -1 for masked keys. Optional contiguous
+    int32 topk_length [T] clamps per-row active keys to [0, topk].
     """
-    idx, out, lse = _prepare(q_nope, q_rope, kv, indices, d_v, return_lse)
-    _jit_module().run(q_nope, q_rope, kv, idx, out, lse, float(sm_scale))
+    idx, out, lse = _prepare(q_nope, q_rope, kv, indices, d_v, return_lse, topk_length)
+    _jit_module().run(q_nope, q_rope, kv, idx, out, lse, float(sm_scale), topk_length)
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
 
 
@@ -108,11 +125,17 @@ def sparse_mla_split_mxfp4_gfx950(
     splits: int,
     d_v: int = 512,
     return_lse: bool = False,
+    topk_length: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Native MXFP4 attention with split-key CTAs and FP32 partial combine."""
+    """Native MXFP4 attention with split-key CTAs and FP32 partial combine.
+
+    Optional contiguous int32 topk_length [T] clamps per-row active keys to [0, topk].
+    """
     if not 1 <= splits <= 65535:
         raise ValueError("splits must fit grid.y")
-    idx, out, lse = _prepare(q_nope, q_rope, kv, indices, d_v, return_lse)
+    idx, out, lse = _prepare(
+        q_nope, q_rope, kv, indices, d_v, return_lse, topk_length, split=True
+    )
     seq, heads, _ = q_nope.shape
     part_acc = torch.empty(
         (seq, splits, heads, d_v), device=q_nope.device, dtype=torch.float32
@@ -131,5 +154,6 @@ def sparse_mla_split_mxfp4_gfx950(
         part_ml,
         float(sm_scale),
         splits,
+        topk_length,
     )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)

@@ -76,9 +76,8 @@ def supports_sparse_mla_decode_mxfp4_gfx950(
 
 
 def _num_splits_for(rows: int, heads: int, expected_topk: int) -> int:
-    # Measured on MI355X (H=96, expected_topk=256): S=4 beats FP8's S=8 across
-    # every active key count for 4 <= R <= 16; R >= 32 stays on S=1 to avoid
-    # short-row combine regressions.
+    # On MI355X (H=96, expected_topk=256), S=4 beats the inherited FP8 S=8
+    # for R=4..8. R=9..16 already picks S=4; R>=32 stays on S=1.
     if heads == 96 and expected_topk == 256 and 4 <= rows <= 16:
         return 4
     return num_splits_for(rows, expected_topk)
@@ -107,24 +106,10 @@ def sparse_mla_decode_mxfp4_gfx950(
 
     R, H, _ = q_nope.shape
     idx = indices.squeeze(1) if indices.ndim == 3 else indices
-    if (
-        idx.ndim != 2
-        or idx.shape[0] != R
-        or idx.dtype != torch.int32
-        or idx.device != q_nope.device
-    ):
-        raise ValueError(
-            "Expected int32 indices [R, 1, topk] or [R, topk] on query device"
-        )
-    if (
-        topk_length.ndim != 1
-        or topk_length.shape[0] < R
-        or topk_length.dtype != torch.int32
-        or topk_length.device != q_nope.device
-    ):
-        raise ValueError(
-            "Expected 1-D int32 topk_length with length >= R on query device"
-        )
+    if idx.ndim != 2 or idx.device != q_nope.device:
+        raise ValueError("Expected indices [R, 1, topk] or [R, topk] on query device")
+    if topk_length.device != q_nope.device:
+        raise ValueError("Expected topk_length on query device")
 
     idx = idx.contiguous()
     topk_length = topk_length.contiguous()
