@@ -243,6 +243,33 @@ class SchedulerWeightUpdaterManager:
             runners += self.draft_worker.weight_update_runners()
         return runners
 
+    def _derived_copy_write_error(
+        self,
+        runners: List[Tuple[str, Any]],
+        named_tensors: List[Tuple[str, Any]],
+        load_format: Optional[str],
+        selector: str,
+    ) -> Optional[str]:
+        """A direct write of a weight the draft only derives from the target is
+        dropped on the draft and re-derived after the update, so writing the draft
+        without the target would silently keep the old weights."""
+        if load_format != "direct" or "target" in _parse_runner_selector(selector):
+            return None
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            derived_weight_copy_names,
+        )
+
+        sent = {name for name, _ in named_tensors}
+        for _, runner in runners:
+            derived = derived_weight_copy_names(runner.model) & sent
+            if derived:
+                return (
+                    f"update_weights_from_tensor: {', '.join(sorted(derived))} "
+                    "is derived from the target weights, so a draft-only direct "
+                    "update cannot change it; send it with selector='all'."
+                )
+        return None
+
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
         if "draft" in _parse_runner_selector(selector):
             error = getattr(self.draft_worker, "_draft_weight_update_error", None)
@@ -333,6 +360,10 @@ class SchedulerWeightUpdaterManager:
                 recv_req.serialized_named_tensors
             )
             runners = self._select_runners(recv_req.selector)
+            if error := self._derived_copy_write_error(
+                runners, named_tensors, recv_req.load_format, recv_req.selector
+            ):
+                return UpdateWeightsFromTensorReqOutput(success=False, message=error)
             # A PP stage hosting none of the selected runners must not open the handles.
             if runners and recv_req.load_format != "flattened_bucket":
                 named_tensors = unwrap_local_serialized_tensors(

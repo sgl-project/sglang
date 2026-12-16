@@ -287,6 +287,29 @@ class TestDraftWeightCopiesRefresh(_WeightUpdaterManagerTestBase):
         manager.end_weight_update(EndWeightUpdateReqInput())
         refresh.assert_called_once_with()
 
+    def test_draft_only_direct_write_of_a_derived_weight_is_rejected(self):
+        """A direct write the draft derives from the target is dropped and later
+        re-derived, so draft-only must fail instead of reporting success."""
+        draft = _runner()
+        draft.model = nn.Module()
+        packed = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+        packed.derived_weight_copy = True
+        draft.model.lm_head = nn.Module()
+        draft.model.lm_head.weight = packed
+        manager = self._manager(_runner(), draft, session=True)
+        named = [("lm_head.weight", torch.zeros(2, 2))]
+        runners = [("draft", draft)]
+        error = manager._derived_copy_write_error(runners, named, "direct", "draft")
+        self.assertIn("selector='all'", error)
+        # The same write with the target selected is skipped on the draft, not rejected.
+        self.assertIsNone(
+            manager._derived_copy_write_error(runners, named, "direct", "all")
+        )
+        # Only direct writes bypass the model's loader.
+        self.assertIsNone(
+            manager._derived_copy_write_error(runners, named, None, "draft")
+        )
+
     def test_stage_without_a_draft_skips_the_refresh(self):
         manager = self._manager(_runner(), session=False)
         self.assertTrue(manager.update_weights_from_disk(_request()).success)

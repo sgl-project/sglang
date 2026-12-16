@@ -1327,6 +1327,24 @@ class TestDFlashHotVocabulary(CustomTestCase):
         ids, _ = model.compute_candidates(torch.ones(6, 8))
         self.assertEqual(ids.tolist(), [[10, 9, 7]] * 6)
 
+    def test_sharded_head_over_another_group_is_rejected_once(self):
+        """The TP-group check runs only for a vocab-sharded head (one head-type
+        check per proposal), and still rejects a head sharded elsewhere."""
+        from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
+
+        head = SimpleNamespace(
+            weight=torch.zeros(8, 4),
+            tp_size=2,
+            org_vocab_size=8,
+            shard_indices=SimpleNamespace(num_org_elements=4, org_vocab_start_index=0),
+        )
+        with mock.patch(
+            "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
+            return_value=SimpleNamespace(tp_size=4),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "enable-dp-lm-head"):
+                candidate_topk(torch.zeros(2, 4), head, 2)
+
     def test_hot_head_copy_lives_in_the_weights_region(self):
         """With the memory saver, releasing the weights must release the copy too."""
         regions = []

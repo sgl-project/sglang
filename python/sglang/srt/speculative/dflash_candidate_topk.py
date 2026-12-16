@@ -185,24 +185,17 @@ def candidate_topk(
             "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
             "or a supported lm_head.quant_method."
         )
-    # A head tied to a plain nn.Embedding (Gemma-4) holds the whole vocabulary on
-    # every rank, so it has no tp_size, org_vocab_size or shard_indices.
-    replicated = isinstance(lm_head, nn.Embedding)
-    if (
-        not replicated
-        and lm_head.tp_size > 1
-        and lm_head.tp_size != get_parallel().tp_size
-    ):
-        raise RuntimeError(
-            "DFlash candidate top-k: the target lm_head is vocab-sharded over a "
-            "group other than the draft's; with dp attention, pass "
-            "--enable-dp-lm-head."
-        )
     whole_vocab = unsharded_head_vocab_size(lm_head)
     tp = whole_vocab is not None
     if tp:
         num_org = whole_vocab
     else:
+        if lm_head.tp_size != get_parallel().tp_size:
+            raise RuntimeError(
+                "DFlash candidate top-k: the target lm_head is vocab-sharded over a "
+                "group other than the draft's; with dp attention, pass "
+                "--enable-dp-lm-head."
+            )
         num_org = int(lm_head.shard_indices.num_org_elements)
     logits = _project_candidate_logits(
         hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
