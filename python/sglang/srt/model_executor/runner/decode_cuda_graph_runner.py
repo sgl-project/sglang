@@ -284,6 +284,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     _draft_glue_logged = 0
     _batched_small_copy = False
+    _afd_unsplit_max_bs = 0
 
     dllm_input_preparation = None
     dllm_attention = None
@@ -429,6 +430,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             gathered_buffer_required=self.require_gathered_buffer,
         )
         self.max_bs = max(self.capture_bs)
+        if (
+            self.enable_two_batch_overlap
+            and get_disagg().afd_config is not None
+            and model_runner.model_config.hf_config.model_type == "deepseek_v4"
+        ):
+            # Capture each size once. Never round a small live batch across
+            # the overlap threshold into a two-child replay.
+            minimum = envs.SGLANG_NPU_AFD_DBO_DECODE_MIN_TOKENS.get()
+            self._afd_unsplit_max_bs = max(
+                (bs for bs in self.capture_bs if bs < minimum), default=0
+            )
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
         # a target megakernel's verify variants, unless SGLang captures its own
@@ -1003,8 +1015,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             or (
                 get_disagg().afd_config is not None
                 and forward_batch.forward_mode.is_decode()
-                and forward_batch.batch_size
-                >= envs.SGLANG_NPU_AFD_DBO_DECODE_MIN_TOKENS.get()
+                and (
+                    forward_batch.batch_size <= self._afd_unsplit_max_bs
+                    or forward_batch.batch_size
+                    >= envs.SGLANG_NPU_AFD_DBO_DECODE_MIN_TOKENS.get()
+                )
             )
         )
 
@@ -1459,7 +1474,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         with forward_context(
             ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
         ):
-            self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)
+            if bs > self._afd_unsplit_max_bs:
+                self.tbo_plugin.capture_one_batch_size(
+                    forward_batch, num_tokens=num_tokens
+                )
 
             if forward_batch.lora_ids is not None:
                 self.model_runner.lora_manager.prepare_lora_batch(forward_batch)
@@ -1814,7 +1832,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # from the planner already padded to the tier, invalid slots zeroed.
         self._set_dp_real_num_tokens(raw_num_token)
         self._set_dp_real_rows(forward_batch)
-        if self.enable_two_batch_overlap:
+        if self.enable_two_batch_overlap and bs > self._afd_unsplit_max_bs:
             self.tbo_plugin.replay_prepare(
                 forward_mode=self.capture_forward_mode,
                 bs=bs,
@@ -1952,6 +1970,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """The replay metadata prep through the replay ForwardBatch view: the glue
         graph's warm-ups and capture (``glue_key``), or the eager prep (None)."""
         attn_backend = self.attn_backend
+        if bs <= self._afd_unsplit_max_bs:
+            # The V4 graph only reads the primary backend in these buckets.
+            attn_backend = attn_backend.primary
         fb_view = build_replay_fb_view(
             forward_batch=forward_batch,
             buffers=self.buffers,

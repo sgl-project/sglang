@@ -442,6 +442,16 @@ class TestAFD(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "prefill graph"):
                 validate_attention(SimpleNamespace(**(full | bad)), self.model)
+        sync_dbo = full | {
+            "enable_two_batch_overlap": True,
+            "disable_prefill_cuda_graph": True,
+        }
+        validate_attention(SimpleNamespace(**sync_dbo), self.model)
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            validate_attention(
+                SimpleNamespace(**(full | {"enable_two_batch_overlap": True})),
+                self.model,
+            )
         with self.assertRaisesRegex(ValueError, "overlap"):
             validate_attention(
                 SimpleNamespace(**(graph | {"enable_two_batch_overlap": True})),

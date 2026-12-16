@@ -107,7 +107,7 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_FULL_GRAPH` | 0 | V4 TP1 CAMP2P preset for single-segment prefill, decode and FFN graph replay. |
 | `AFD_PREFILL_MAX_REQUESTS` | 1 | Prefill requests per batch with `AFD_FULL_GRAPH=1`. Up to eight requests can replay together. |
 | `AFD_V41` | 0 | Use the text-only V4.1 Flash W4A8 configuration below. |
-| `AFD_DBO` | 0 | TP1 two-batch overlap without speculation. V4 Async CAM and BF16 V2 also support decode graphs. |
+| `AFD_DBO` | 0 | TP1 two-batch overlap without speculation. V4 Async CAM, V4 CAMP2P with FFN graphs and BF16 V2 also support decode graphs. |
 
 With overlap enabled, SGLang partitions the attention batch and splits the
 full, SWA, C4 and C128 slot lists. Each layer sends one microbatch's routed
@@ -121,17 +121,20 @@ can increase latency substantially on small decode batches.
 With DBO enabled, set `SGLANG_NPU_AFD_DBO_PREFILL_MIN_TOKENS` and
 `SGLANG_NPU_AFD_DBO_DECODE_MIN_TOKENS` on attention workers to choose
 the minimum token count for a local split. Both default to 2 and must be
-at least 2. For example, a decode minimum of 16 leaves batches of 1–15
-requests unsplit even when the graph bucket holds 16. These batches run
-eagerly because the decode graphs capture two microbatches. A prefill
-minimum counts new tokens across the batch. Existing split alignment
-requirements still apply.
+at least 2. V4 captures each decode bucket once. Buckets below the minimum
+run a single batch. Larger buckets run two microbatches. A small batch
+that would pad across the threshold runs eagerly. For example, with
+buckets 8, 16 and 32, a minimum of 16 leaves sizes 9–15 eager. Set the
+minimum to 17 to replay those sizes on the unsplit 16 graph. The prefill
+minimum counts new tokens across the batch. Split alignment still applies.
 
-V4 Async CAM can also combine `AFD_DBO=1` and `AFD_DECODE_GRAPH=1`.
+V4 can combine `AFD_DBO=1` and `AFD_DECODE_GRAPH=1` on Async CAM or
+on CAMP2P with `AFD_FFN_GRAPH=1`.
 Graph replay divides the padded batch at the capture-time cut. Each half
 receives the live SWA slots and the compact C4/C128 slots for requests
 crossing the corresponding token boundary. Padded rows consume no slots.
-Use eager prefill. V4 CAMP2P still requires eager attention for DBO.
+Use eager prefill on any worker that enables DBO. A separate prefill
+worker can still use its own graph with DBO disabled.
 
 The fused activation requires Triton-Ascend (tested with
 `3.6.0+dev20261105160244`). It reads the current expert counts on device
@@ -221,7 +224,9 @@ padding the request axis. Check for one segment and zero eager breaks per
 variant. Batches above eight requests or the largest token bucket run eagerly.
 Compare throughput and generated answers with the default on your workload.
 
-Use TP1, static EP, no DBO or speculation and `AFD_SUBMIT_BATCH_SIZE=1`.
+Use TP1, static EP, no speculation and `AFD_SUBMIT_BATCH_SIZE=1`.
+For P/D, enable DBO only on the decode worker. For mixed mode, leave
+DBO off when using the prefill graph.
 For eager prefill with graph decode and graph FFN, use
 `AFD_TRANSPORT=camp2p AFD_DECODE_GRAPH=1 AFD_FFN_GRAPH=1` without the preset.
 

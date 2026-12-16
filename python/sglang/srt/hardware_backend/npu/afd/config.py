@@ -324,14 +324,17 @@ def validate_attention(args, model):
         args.tp_size != 1
         or args.speculative_algorithm is not None
         or (
-            not args.disable_decode_cuda_graph and not bf16 and cfg.transport != "async"
+            not args.disable_decode_cuda_graph
+            and not bf16
+            and cfg.transport == "camp2p"
+            and not cfg.graph
         )
         or not args.disable_prefill_cuda_graph
         or (bf16 and shape.dense < 1)
     ):
         raise ValueError(
             "AFD two-batch overlap needs TP1 without speculation and eager "
-            "prefill, plus Async CAM for V4 decode graphs or a V2 dense prefix"
+            "prefill, plus an FFN graph for V4 CAMP2P decode graphs or a V2 dense prefix"
         )
     if overlap:
         from sglang.srt.environ import envs
