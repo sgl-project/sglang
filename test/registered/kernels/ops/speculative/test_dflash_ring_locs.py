@@ -22,17 +22,7 @@ DEVICE = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
 
 @pytest.mark.parametrize("dcp", [1, 8])
 def test_block_locs_match_ring_locs(dcp):
-    ring = DFlashDraftKVRing(
-        rows_per_req=draft_kv_ring_rows_per_req(
-            window_left=1023, block_size=BLOCK, dcp_size=dcp
-        ),
-        dcp_size=dcp,
-        req_to_token_rows=9,
-        device=DEVICE,
-        window_left=1023,
-        dcp_rank=0,
-        pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
-    )
+    ring = _unpaged_ring(dcp)
     req_pool_indices = torch.tensor([3, 7, 1, 8], dtype=torch.int32, device=DEVICE)
     prefix = torch.tensor([5000, 700, 3, 0], dtype=torch.int64, device=DEVICE)
     positions = (prefix.unsqueeze(1) + torch.arange(BLOCK, device=DEVICE)).reshape(-1)
@@ -48,8 +38,20 @@ def test_block_locs_match_ring_locs(dcp):
 
 
 def test_paged_block_locs_match_ring_locs():
+    ring = _paged_ring()
+    req_pool_indices = torch.tensor([3, 7, 1, 8], dtype=torch.int64, device=DEVICE)
+    ring.min_pos[req_pool_indices] = torch.tensor(
+        [4000, 0, 3, 13], dtype=torch.int32, device=DEVICE
+    )
+    prefix = torch.tensor([5000, 700, 3, 9000], dtype=torch.int64, device=DEVICE)
+    positions = (prefix.unsqueeze(1) + torch.arange(BLOCK, device=DEVICE)).reshape(-1)
+    expected = ring.locs(req_pool_indices.repeat_interleave(BLOCK), positions)
+    assert torch.equal(ring.block_locs(req_pool_indices, positions, BLOCK), expected)
+
+
+def _paged_ring():
     page = 64
-    ring = DFlashDraftKVRing(
+    return DFlashDraftKVRing(
         rows_per_req=draft_kv_ring_paged_rows_per_req(
             window_left=2047, block_size=BLOCK, page_size=page
         ),
@@ -61,38 +63,15 @@ def test_paged_block_locs_match_ring_locs():
         pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
         page_size=page,
     )
-    req_pool_indices = torch.tensor([3, 7, 1, 8], dtype=torch.int64, device=DEVICE)
-    ring.min_pos[req_pool_indices] = torch.tensor(
-        [4000, 0, 3, 13], dtype=torch.int32, device=DEVICE
-    )
-    prefix = torch.tensor([5000, 700, 3, 9000], dtype=torch.int64, device=DEVICE)
-    positions = (prefix.unsqueeze(1) + torch.arange(BLOCK, device=DEVICE)).reshape(-1)
-    expected = ring.locs(req_pool_indices.repeat_interleave(BLOCK), positions)
-    assert torch.equal(ring.block_locs(req_pool_indices, positions, BLOCK), expected)
 
 
-def _paged_ring(page=64, rows=9):
-    return DFlashDraftKVRing(
-        rows_per_req=draft_kv_ring_paged_rows_per_req(
-            window_left=2047, block_size=BLOCK, page_size=page
-        ),
-        dcp_size=1,
-        req_to_token_rows=rows,
-        device=DEVICE,
-        window_left=2047,
-        dcp_rank=0,
-        pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
-        page_size=page,
-    )
-
-
-def _unpaged_ring(dcp, rows=9):
+def _unpaged_ring(dcp):
     return DFlashDraftKVRing(
         rows_per_req=draft_kv_ring_rows_per_req(
             window_left=1023, block_size=BLOCK, dcp_size=dcp
         ),
         dcp_size=dcp,
-        req_to_token_rows=rows,
+        req_to_token_rows=9,
         device=DEVICE,
         window_left=1023,
         dcp_rank=0,
