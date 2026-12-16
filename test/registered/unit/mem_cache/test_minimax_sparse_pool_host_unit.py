@@ -7,6 +7,7 @@ import torch
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseMHAMainPool
 from sglang.srt.mem_cache.memory_pool import MHATokenToKOnlyPool, MiniMaxSparseKVPool
 from sglang.srt.mem_cache.pool_host.base import HICACHE_HOST_MEMORY_RESERVE_BYTES
+from sglang.srt.mem_cache.pool_host import mha as mha_pool_host
 from sglang.srt.mem_cache.pool_host.mha import (
     HiSparseMHATokenToKVPoolHost,
     MHATokenToKOnlyPoolHost,
@@ -557,12 +558,20 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
                         autospec=True,
                         side_effect=MHATokenToKVPoolHost.backup_from_device_all_layer,
                     ) as batched,
+                    patch.object(
+                        mha_pool_host,
+                        "jit_transfer_hicache_all_layer",
+                        wraps=mha_pool_host.jit_transfer_hicache_all_layer,
+                    ) as jit_transfer,
                 ):
                     host_pool.backup_from_device_all_layer(
                         device_pool, host_idx, dev_idx, "kernel"
                     )
                 batched.assert_called_once()
                 per_layer.assert_not_called()
+                if host_pool.can_use_jit:
+                    jit_transfer.assert_called_once()
+                    self.assertIs(jit_transfer.call_args.kwargs["layer_major"], True)
                 _, _, dst, src, _ = batched.call_args.args
                 self.assertIs(dst, host_idx)
                 self.assertIs(src, dev_idx)
