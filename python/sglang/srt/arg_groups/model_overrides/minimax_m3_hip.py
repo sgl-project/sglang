@@ -189,9 +189,9 @@ def _require_attention_tp_within_kv_heads(
     if attn_tp <= kv_heads or (allow_kv_replication and attn_tp == 2 * kv_heads):
         return
     if allow_kv_replication:
-        detail = f"its KV heads are replicated only at attention TP {2 * kv_heads}"
+        detail = f"KV-head replication is enabled only at attention TP {2 * kv_heads}"
     else:
-        detail = "this checkpoint does not replicate KV heads"
+        detail = "KV-head replication is not enabled for this checkpoint"
     dp_hint = (
         f", or divide the attention TP with --attn-dp-size {cfg.tp_size // kv_heads}"
         if cfg.tp_size % kv_heads == 0

@@ -1,4 +1,4 @@
-"""On gfx950 only the MiniMax-M3.1 Quark export replicates KV heads, and only 2x."""
+"""On gfx950, KV-head replication is enabled only for the M3.1 Quark export, at 2x."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -60,13 +60,15 @@ class TestMiniMaxM3Gfx950AttentionTp(CustomTestCase):
         ):
             with self.subTest(tp_size=tp_size):
                 with self.assertRaisesRegex(
-                    ValueError, "replicated only at attention TP 8"
+                    ValueError, "replication is enabled only at attention TP 8"
                 ) as raised:
                     _keeps_custom_all_reduce(tp_size)
                 self.assertTrue(str(raised.exception).endswith(hint), raised.exception)
 
     def test_quark_mxfp4_refuses_replication(self):
-        with self.assertRaisesRegex(ValueError, "does not replicate KV heads"):
+        with self.assertRaisesRegex(
+            ValueError, "replication is not enabled for this checkpoint"
+        ):
             _keeps_custom_all_reduce(8, quantization="quark_mxfp4")
 
 
