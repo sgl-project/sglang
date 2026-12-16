@@ -15,7 +15,7 @@ import { PopularModels } from "/src/snippets/_popular_models.jsx";
 
 ## Guides
 
-SGLang Diffusion covers image, video, audio, and action generation; its recipes,
+SGLang Diffusion covers image, video, audio, 3D, and action generation; its recipes,
 robot action policies included, are in [Diffusion Models](/cookbook/diffusion/intro).
 
 <CardGroup cols={2}>

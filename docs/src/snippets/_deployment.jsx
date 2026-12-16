@@ -113,6 +113,10 @@
 //                      A recipe is keyed by page path + hw, match-dim and applied
 //                      overlay-dim ids (ratingKey), so renaming any of them
 //                      resets that recipe's ratings
+// Recipe broadcast: the panel dispatches a "sglang-deploy-recipe" window event
+// ({tags, command}: the selection as ratingKey tags and the shown command with
+// placeholders unfilled) and leaves the latest on window.__sglangDeployRecipe.
+// The Community notes section (_community.jsx) reads it.
 // Component props besides `config` / `benchmarks`:
 //   agenticLink        optional — heading id of the page's agentic long-context
 //                      section; adds a footer link to it under the Playground link
@@ -1704,6 +1708,25 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       }
     : env;
   const command = renderCommand(cellWithRatio, sel, commandEnv, activeRunMode);
+  // Broadcast the recipe for the Community notes section (_community.jsx): the
+  // selection as note tags (the dims the recipe key uses) and the command with
+  // placeholders unfilled, so a note never carries the reader's own values.
+  const recipeTags = (() => {
+    if (!cell || commandBuilder) return {};
+    const out = {};
+    for (const kv of ratingKey(sel).split("&")) {
+      const [k, v] = kv.split("=");
+      if (/^[A-Za-z0-9_]{1,40}$/.test(k) && /^[A-Za-z0-9_.+-]{1,60}$/.test(v || "")) out[k] = v;
+    }
+    return out;
+  })();
+  const recipeCommand = cell && !cell.redirect ? renderCommand(cellWithRatio, sel, {}, activeRunMode) : "";
+  const recipeTagsKey = JSON.stringify(recipeTags);
+  useEffect(() => {
+    const detail = { tags: recipeTags, command: recipeCommand };
+    window.__sglangDeployRecipe = detail;
+    window.dispatchEvent(new CustomEvent("sglang-deploy-recipe", { detail }));
+  }, [recipeTagsKey, recipeCommand]);
   // Speculative-decoding hint on the EFFECTIVE flags — speculation can arrive via
   // the Spec Decode overlay as well as the cell. SGLang resets
   // --max-running-requests to 48 when spec is on and it's unset; verified for both
