@@ -160,10 +160,7 @@ class TestDoCpBalanceAttn(CustomTestCase):
 
 class TestForwardFp8Sparse(CustomTestCase):
     def test_requires_bf16_queries(self):
-        backend = _bare(
-            forward_metadata=_meta(block_tables=torch.zeros(1, 4)),
-            qk_rope_head_dim=4,
-        )
+        backend = _bare(qk_rope_head_dim=4)
         with self.assertRaises(AssertionError):
             backend._forward_fp8_sparse(
                 torch.zeros(2, 1, 8, dtype=torch.float32),
@@ -173,14 +170,15 @@ class TestForwardFp8Sparse(CustomTestCase):
                 SimpleNamespace(scaling=0.1),
                 torch.tensor([1, 2], dtype=torch.int32),
                 torch.tensor([2, 3], dtype=torch.int32),
+                block_table=torch.zeros(2, 4, dtype=torch.int32),
             )
 
     def test_calls_quant_kernel(self):
         backend = _bare(
-            forward_metadata=_meta(block_tables=torch.zeros(1, 4)),
             qk_rope_head_dim=4,
             token_to_kv_pool=SimpleNamespace(),
         )
+        block_table = torch.zeros(2, 4, dtype=torch.int32)
         out = torch.zeros(2, 1, 8)
         with patch.object(
             ab,
@@ -195,10 +193,12 @@ class TestForwardFp8Sparse(CustomTestCase):
                 SimpleNamespace(scaling=0.1),
                 torch.tensor([1, 2], dtype=torch.int32),
                 torch.tensor([2, 3], dtype=torch.int32),
+                block_table=block_table,
             )
         self.assertIs(result, out)
         kernel.assert_called_once()
         _, kwargs = kernel.call_args
+        self.assertIs(kwargs["block_table"], block_table)
         self.assertEqual(kwargs["key_quant_mode"], 2)
 
 

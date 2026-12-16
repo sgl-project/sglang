@@ -9,10 +9,10 @@ import torch
 
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.runtime_context import get_context, get_parallel
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
+register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
 
 def _make_pool():
@@ -204,13 +204,19 @@ class TestPDSplitKVPool(CustomTestCase):
         decode.k_buffer = decode.v_buffer = None
 
         ptrs, lens, page_bytes = decode.get_contiguous_buf_infos()
-        self.assertEqual(
-            ptrs, [t.data_ptr() for t in k + v + list(decode.index_k_buffer)]
-        )
+        self.assertEqual(ptrs, [t.data_ptr() for t in k + v])
         self.assertEqual((lens, page_bytes), prefill.get_contiguous_buf_infos()[1:])
-        self.assertEqual(page_bytes, [131072] * 2 + [16384] * 2 + [512] * 2)
-        self.assertEqual(prefill.get_kv_layer_ids(), [4, 5] * 3)
+        self.assertEqual(page_bytes, [131072] * 2 + [16384] * 2)
+        self.assertEqual(prefill.get_kv_layer_ids(), [4, 5] * 2)
         self.assertEqual(decode.get_kv_layer_ids(), prefill.get_kv_layer_ids())
+        self.assertEqual(
+            decode.get_state_buf_infos()[0],
+            [t.data_ptr() for t in decode.index_k_buffer],
+        )
+        self.assertEqual(
+            decode.get_state_buf_infos()[1:], prefill.get_state_buf_infos()[1:]
+        )
+        self.assertEqual(decode.get_state_layer_ids(), [4, 5])
 
     def test_host_group_partitions_by_shared_memory(self):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_pool import (
@@ -389,9 +395,7 @@ class TestPDSplitKVPool(CustomTestCase):
         )
         package = ModuleType("memfabric_hybrid")
         package.offload = offload
-        row_module = ModuleType(
-            "sgl_kernel_npu.sparsity_driven_kv_offload.row_metadata"
-        )
+        row_module = ModuleType("sgl_kernel_npu.operators.mem_cache.copy_rows_metadata")
         row_module.copy_rows_metadata = lambda s, d, si, di, valid: (
             s,
             d,

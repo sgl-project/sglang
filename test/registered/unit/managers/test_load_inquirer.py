@@ -244,6 +244,44 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                 self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 0)
                 inquirer.get_waiting_storage_span.assert_not_called()
 
+    def test_pd_prefill_bootstrap_queue_uncached_token_estimation(self):
+        matched_handle = CacheRequestHandle("boot_matched", 0)
+        storage_handle = CacheRequestHandle("boot_storage", 0)
+        unmatched_handle = CacheRequestHandle("boot_unmatched", 0)
+        bootstrap_reqs = [
+            # Prefetch matched prefix tokens directly.
+            SimpleNamespace(
+                seqlen=200,
+                num_matched_prefix_tokens=150,
+                cache_request_handle=matched_handle,
+            ),
+            # Prefetch confirmed a storage span without L1 match.
+            SimpleNamespace(
+                seqlen=200,
+                num_matched_prefix_tokens=0,
+                cache_request_handle=storage_handle,
+            ),
+            # No storage/linker prefetch: falls back to recent cache miss rate (0.25).
+            SimpleNamespace(
+                seqlen=200,
+                num_matched_prefix_tokens=0,
+                cache_request_handle=unmatched_handle,
+            ),
+        ]
+        spans = {storage_handle: (0, 120)}
+        inquirer = replace(
+            self.make_inquirer(
+                waiting_queue_prefix_matched=True,
+                disaggregation_mode=DisaggregationMode.PREFILL,
+            ),
+            get_waiting_queue=lambda: [],
+            get_chunked_req=lambda: None,
+            get_request_lists=lambda: {ListKind.PD_BOOTSTRAP: bootstrap_reqs},
+            get_waiting_storage_span=lambda handle: spans.get(handle),
+        )
+        # (200 - 150) + (200 - 120) + int(200 * 0.25) = 50 + 80 + 50 = 180.
+        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 180)
+
     def test_loads_report_the_requests_taken_in_from_the_frontend(self):
         """The snapshot carries the generation requests, and their input tokens
         (or embedding rows), that a TokenizerManager counts as sent to this

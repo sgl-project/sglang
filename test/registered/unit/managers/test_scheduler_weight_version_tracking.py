@@ -1,5 +1,6 @@
 import unittest
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
@@ -18,9 +19,6 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
-)
-from sglang.srt.managers.scheduler_components.deferred_responses import (
-    DeferredResponses,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
@@ -48,40 +46,23 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestSchedulerBatchWeightVersion(CustomTestCase):
-    def _scheduler(self) -> Scheduler:
+    def _processor(self) -> SchedulerBatchResultProcessor:
         enter_scope(self, published_topology())
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.deferred_responses = DeferredResponses(
-            output_streamer=None,
-            request_retirer=None,
-            send_abort=None,
-        )
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.publish_load_snapshot = MagicMock()
-        scheduler.scheduler_stage_metrics = None
-        scheduler.load_publisher = MagicMock()
-        scheduler.load_inquirer = MagicMock()
-        scheduler.tree_cache = SimpleNamespace(
-            flush_pending_backups=MagicMock(),
+        tree_cache = SimpleNamespace(
             lease_checkpoint_state_slots=lambda reqs: nullcontext(),
         )
-        scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
-        scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
-        scheduler.invariant_checker = MagicMock()
-        scheduler.kv_weight_version_tracker = KvWeightVersionTracker(
-            num_slots=8,
-            device="cpu",
-            req_to_token_pool=SimpleNamespace(req_to_token=torch.tensor([[3]])),
-        )
-        scheduler.batch_result_processor = SchedulerBatchResultProcessor(
+        processor = SchedulerBatchResultProcessor(
             is_generation=True,
             model_config=SimpleNamespace(think_end_ids=None),
             token_to_kv_pool_allocator=MagicMock(),
-            tree_cache=scheduler.tree_cache,
+            tree_cache=tree_cache,
             hisparse_coordinator=None,
             req_to_token_pool=None,
-            kv_weight_version_tracker=scheduler.kv_weight_version_tracker,
+            kv_weight_version_tracker=KvWeightVersionTracker(
+                num_slots=8,
+                device="cpu",
+                req_to_token_pool=SimpleNamespace(req_to_token=torch.tensor([[3]])),
+            ),
             decode_offload_manager=None,
             metrics_collector=None,
             metrics_reporter=MagicMock(),
@@ -90,10 +71,10 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             logprob_result_processor=None,
             output_streamer=MagicMock(),
             beam_coordinator=MagicMock(),
-            request_retirer=release_only_retirer(tree_cache=scheduler.tree_cache),
+            request_retirer=release_only_retirer(tree_cache=tree_cache),
             abort_request=lambda *args, **kwargs: None,
             still_in_batch=lambda req: True,
-            prefill_launched_reqs=scheduler.prefill_launched_reqs,
+            prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
         )
         for name, value in (
             ("get_observability", SimpleNamespace(enable_metrics=False)),
@@ -105,12 +86,7 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             )
             patcher.start()
             self.addCleanup(patcher.stop)
-        scheduler._record_step_counters = MagicMock()
-        scheduler.metrics_reporter = MagicMock()
-        scheduler.enable_fpm = False
-        scheduler._maybe_clear_mm_inputs = MagicMock()
-        scheduler.maybe_send_health_check_signal = MagicMock()
-        return scheduler
+        return processor
 
     def _batch(self) -> ScheduleBatch:
         batch = ScheduleBatch(
@@ -124,7 +100,7 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
 
     def test_result_copy_finishes_before_slot_indices_are_consumed(self) -> None:
         """Pending slot copies complete before the tracker reads their contents."""
-        scheduler = self._scheduler()
+        processor = self._processor()
         batch = self._batch()
         record = KvWeightVersionRecord.capture(
             slot_indices=torch.tensor([0]), version="v0"
@@ -136,9 +112,9 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             copy_done=SimpleNamespace(synchronize=synchronize),
         )
 
-        scheduler.process_batch_result(batch, result)
+        processor.process_batch_result_prefill(batch, result)
 
-        spans = scheduler.kv_weight_version_tracker._lookup_spans(torch.tensor([3]))
+        spans = processor.kv_weight_version_tracker._lookup_spans(torch.tensor([3]))
         self.assertEqual([span.version for span in spans], ["v0"])
         self.assertIsNone(result.kv_weight_version_record)
         synchronize.assert_called_once_with()
@@ -724,10 +700,14 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
         ):
             getattr(target.weight_updater, name).side_effect = record_write(name)
         manager = self._manager(target, session=session)
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.schedule_stream = _RecordingStream("schedule", self.log)
-        scheduler.forward_stream = _RecordingStream("forward", self.log)
-        scheduler.record_weight_version_change = lambda new_version: None
+        scheduler = SimpleNamespace(
+            schedule_stream=_RecordingStream("schedule", self.log),
+            forward_stream=_RecordingStream("forward", self.log),
+            record_weight_version_change=lambda new_version: None,
+        )
+        scheduler.wait_for_launched_forward = partial(
+            Scheduler.wait_for_launched_forward, scheduler
+        )
         manager.scheduler = scheduler
         return manager
 

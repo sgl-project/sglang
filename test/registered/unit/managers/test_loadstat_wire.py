@@ -7,7 +7,10 @@ only the Python side):
     ["LoadStat", num_running_reqs, num_waiting_reqs, num_tokens,
      max_total_num_tokens, attn_dp_rank,
      num_waiting_uncached_tokens, num_total_tokens, max_running_requests,
-     total_prefill_uncached_tokens, total_prefill_busy_us]
+     total_prefill_uncached_tokens, total_prefill_busy_us,
+     num_waiting_prefetch_tokens, total_prefetch_tokens, total_prefetch_busy_us,
+     total_prefill_steps, total_decode_steps, total_decode_busy_us,
+     total_prefetch_reqs]
 
 carried as the payload of a three-frame message ``[b"load", BE-i64 seq,
 payload]``. A field reorder or rename is a silent cross-language break, so
@@ -47,7 +50,10 @@ class TestLoadStatWire(CustomTestCase):
                 attn_dp_rank=2,
             )
         )
-        self.assertEqual(raw.hex(), "9ba84c6f6164537461740703cd0400cd2000020000000000")
+        self.assertEqual(
+            raw.hex(),
+            "dc0012a84c6f6164537461740703cd0400cd200002000000000000000000000000",
+        )
 
 
 ZMQ_ENDPOINT = '{"publisher": "zmq", "endpoint": "tcp://*:5557"}'
@@ -120,6 +126,12 @@ class TestLoadPublisherGating(CustomTestCase):
                 max_running_requests=7,
                 total_prefill_uncached_tokens=8,
                 total_prefill_busy_us=9,
+                num_waiting_prefetch_tokens=10,
+                total_prefetch_tokens=11,
+                total_prefetch_busy_us=12,
+                total_prefill_steps=13,
+                decode_moments=[14.0, 0.0, 15.0],
+                total_prefetch_reqs=16,
             )
         )
 
@@ -134,7 +146,7 @@ class TestLoadPublisherGating(CustomTestCase):
         self.assertEqual(seq, (0).to_bytes(8, "big"))
         self.assertEqual(
             msgspec.msgpack.Decoder().decode(payload),
-            ["LoadStat", 1, 2, 3, 4, 0, 5, 6, 7, 8, 9],
+            ["LoadStat", 1, 2, 3, 4, 0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         )
 
     def test_unchanged_stat_is_deduped_to_the_heartbeat(self):
@@ -227,6 +239,12 @@ class TestLoadStatIntegration(CustomTestCase):
             max_running_requests=64,
             total_prefill_uncached_tokens=20_000,
             total_prefill_busy_us=2_000_000,
+            num_waiting_prefetch_tokens=1024,
+            total_prefetch_tokens=4096,
+            total_prefetch_busy_us=50_000,
+            total_prefill_steps=12,
+            decode_moments=[30.0, 0.0, 300_000.0],
+            total_prefetch_reqs=4,
         )
         # PUB/SUB drops messages sent before the subscription propagates, so
         # re-publish until one lands (heartbeat reset each pass).
@@ -244,7 +262,26 @@ class TestLoadStatIntegration(CustomTestCase):
         self.assertEqual(len(seq), 8)
         self.assertEqual(
             msgspec.msgpack.Decoder().decode(payload),
-            ["LoadStat", 7, 3, 1024, 8192, 0, 512, 4096, 64, 20_000, 2_000_000],
+            [
+                "LoadStat",
+                7,
+                3,
+                1024,
+                8192,
+                0,
+                512,
+                4096,
+                64,
+                20_000,
+                2_000_000,
+                1024,
+                4096,
+                50_000,
+                12,
+                30,
+                300_000,
+                4,
+            ],
         )
 
 

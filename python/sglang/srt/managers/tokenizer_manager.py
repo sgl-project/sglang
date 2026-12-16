@@ -76,7 +76,7 @@ from sglang.srt.configs.nemotron_decision import (
     nemotron_decision_packing_error,
     validate_packed_decision_request,
 )
-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
@@ -647,7 +647,7 @@ _NO_SCHEDULER_TIME_STATS = SchedulerOutputTimeStats()
 def _scheduler_time_stats(
     request_stats: RequestOutputStats,
 ) -> SchedulerOutputTimeStats:
-    # Embedding requests, and requests whose own metrics are off, carry none.
+    # Embedding requests carry none.
     return request_stats.time_stats or _NO_SCHEDULER_TIME_STATS
 
 
@@ -677,6 +677,50 @@ def _requested_token_ids(obj: GenerateReqInput) -> Optional[list]:
     if obj.token_ids_logprob is not None:
         return obj.token_ids_logprob
     return obj.token_ids_logprob_rows
+
+
+def has_health_check_rid(rid: Union[str, List[str], None]) -> bool:
+    if isinstance(rid, list):
+        return any(is_health_check_request(one) for one in rid)
+    return is_health_check_request(rid)
+
+
+class HealthCheckRids:
+    """Probe rids minted for ``/health_generate`` and not yet admitted: the only
+    rids a request may carry with the reserved prefix.
+
+    The scheduler reads the prefix as a probe, skips it while busy, acknowledges
+    it instead of answering, and never removes it from ``rid_to_state``; a
+    client rid with the prefix would be handled the same way, so only a rid
+    minted here is admitted with it, and only once.
+    """
+
+    def __init__(self) -> None:
+        self._minted: Set[str] = set()
+
+    def mint(self) -> str:
+        rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+        self._minted.add(rid)
+        return rid
+
+    def admit(self, rid: Union[str, List[str], None]) -> None:
+        for one in rid if isinstance(rid, list) else [rid]:
+            if not is_health_check_request(one):
+                continue
+            if one in self._minted:
+                self._minted.discard(one)
+                continue
+            raise ValueError(
+                f"The rid must not start with the reserved prefix "
+                f"{HEALTH_CHECK_RID_PREFIX!r}."
+            )
+
+    def finish(self, rid: str) -> None:
+        # A probe cancelled before admission is still minted; forget it too.
+        self._minted.discard(rid)
+
+    def __len__(self) -> int:
+        return len(self._minted)
 
 
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
@@ -1039,6 +1083,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def init_running_status(self):
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
+        self._health_check_rids = HealthCheckRids()
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
@@ -1285,6 +1330,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
+        if has_health_check_rid(obj.rid):
+            # Before any state is created for the request.
+            self._health_check_rids.admit(obj.rid)
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
@@ -1375,6 +1423,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         finally:
             for state in request_states.values():
                 self._release_unsent(state)
+
+    def create_health_check_rid(self) -> str:
+        return self._health_check_rids.mint()
+
+    def finish_health_check(self, rid: str) -> None:
+        self._health_check_rids.finish(rid)
+        self.rid_to_state.pop(rid, None)
 
     def _count_unsent(self, states: Iterable[ReqState]) -> None:
         """Count the newly accepted requests ``states`` in ``unsent_to_ranks``
@@ -3932,7 +3987,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "num_retractions": request_stats.retraction_count,
             }
 
-            if self.enable_metrics:
+            # Scheduler timings are reported whether or not Prometheus
+            # metrics are enabled, matching the Rust frontend's terminal
+            # response. With metrics off, merge them only on the terminal
+            # row: the cached snapshot does not change between streamed
+            # rows, so rebuilding and sending it on every row is wasted
+            # work and bandwidth.
+            if self.enable_metrics or (
+                recv_obj.finished_reasons[i] is not None
+                and request_stats.time_stats is not None
+            ):
                 meta_info.update(_scheduler_time_stats(request_stats).to_meta_info())
 
             if getattr(state.obj, "return_logprob", False):
@@ -5365,12 +5429,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             unique_lora_paths = set(obj.lora_path)
 
         if (
-            get_lora().max_loaded_loras is not None
-            and len(unique_lora_paths) > get_lora().max_loaded_loras
+            get_lora().max_host_loras is not None
+            and len(unique_lora_paths) > get_lora().max_host_loras
         ):
             raise ValueError(
                 f"Received request with {len(unique_lora_paths)} unique loras requested "
-                f"but max loaded loras is {get_lora().max_loaded_loras}"
+                f"but --max-host-loras is {get_lora().max_host_loras}"
             )
 
         # Reload all existing LoRA adapters that have been dynamically unloaded
