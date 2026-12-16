@@ -2094,8 +2094,8 @@ class SchedulerDisaggregationPrefillMixin:
         if (req := self.chunked_req) is not None:
             reqs_to_exclude.add(req)
             if not hold_chunk:
-                # A parked chunk (add_chunked_req found no budget) leaves extend_end
-                # at prefix_len: it computed no new KV to checkpoint or send.
+                # A chunk that waited or was skipped leaves extend_end at
+                # prefix_len: it computed no new KV to checkpoint or send.
                 computed = req.extend_end > req.prefix_len
                 if computed:
                     self.checkpoint_disagg_prefill(req)
