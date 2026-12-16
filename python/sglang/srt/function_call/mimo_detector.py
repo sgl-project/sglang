@@ -19,7 +19,6 @@ import re
 from typing import Any, Dict, List
 
 from sglang.srt.entrypoints.openai.protocol import Tool
-from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import StreamingParseResult, _GetInfoFunc
 from sglang.srt.function_call.utils import (
@@ -164,36 +163,22 @@ class MiMoDetector(BaseFormatDetector):
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """Parse complete text for tool calls."""
-        idx = text.find(self.bot_token)
-        if idx == -1:
+        if not self.has_tool_call(text):
             return StreamingParseResult(normal_text=text, calls=[])
 
-        normal_text = text[:idx]
-        tool_indices = self._get_tool_indices(tools)
-
         calls = []
-        last_end = idx
-
+        parts = []
+        last_end = 0
         for match in self.tool_call_regex.finditer(text):
-            tool_call_body = match.group(1)
+            parsed = self._parse_tool_call(match.group(1), tools)
+            items = self.parse_base_json(parsed, tools) if parsed else []
+            if items:
+                parts.append(text[last_end : match.start()])
+                calls.extend(items)
+                last_end = match.end()
 
-            parsed = self._parse_tool_call(tool_call_body, tools)
-
-            if parsed:
-                func_name = parsed.get("name")
-                if func_name not in tool_indices:
-                    # Unknown function
-                    logger.warning(f"Unknown function: {func_name}")
-                    if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
-                        # Return tool call block as normal text
-                        normal_text += text[last_end : match.end()]
-                        last_end = match.end()
-                        continue
-                calls.extend(self.parse_base_json(parsed, tools))
-
-            last_end = match.end()
-
-        return StreamingParseResult(normal_text=normal_text, calls=calls)
+        parts.append(text[last_end:])
+        return StreamingParseResult(normal_text="".join(parts), calls=calls)
 
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
