@@ -103,13 +103,26 @@ def _restore_original_tensors(
         # copies already queued on this stream still write the device tensors dropped below
         torch.get_device_module().current_stream().synchronize()
     if not _point_at_original_tensors(*original_tensors):
+        device_bytes = sum(
+            map(_non_host_nbytes, chain(module.parameters(), module.buffers()))
+        )
         logger.warning(
             "Could not point %s back at its original tensors after a failed device "
-            "move; copying it to the host instead.",
+            "move; copying the %.2f GiB already on the device back to the host, "
+            "which allocates a new anonymous host copy of it.",
             type(module).__name__,
+            device_bytes / 1024**3,
         )
         module.to("cpu", non_blocking=False)
     _empty_device_cache()
+
+
+def _non_host_nbytes(tensor: torch.Tensor) -> int:
+    # a wrapper subclass reports its logical size; the copy allocates its inner tensors
+    if is_traceable_wrapper_subclass(tensor):
+        inner_names, _ = tensor.__tensor_flatten__()
+        return sum(_non_host_nbytes(getattr(tensor, name)) for name in inner_names)
+    return 0 if tensor.device.type == "cpu" else tensor.nbytes
 
 
 def _point_at_original_tensors(
