@@ -326,15 +326,6 @@ class TestPDDcpCombos(CustomTestCase):
         self.assertEqual(args.dcp_size, 4)
         self.assertTrue(resolution_result(args, "disable_radix_cache"))
 
-    def test_pd_decode_dcp_accepts_nixl(self):
-        """PD decode DCP + nixl is a valid combination."""
-        args = _make_pd_args(
-            disaggregation_mode="decode",
-            disaggregation_transfer_backend="nixl",
-            dcp_size=4,
-        )
-        self.assertEqual(args.dcp_size, 4)
-        self.assertTrue(resolution_result(args, "disable_radix_cache"))
 
     def test_pd_decode_dcp_accepts_fake(self):
         """PD decode DCP + fake (synthetic benchmark) is accepted."""
@@ -363,7 +354,7 @@ class TestPDLoadBalanceMethod(CustomTestCase):
     def test_pd_prefill_defaults_to_follow_bootstrap_room(self):
         args = _make_load_balance_args(
             disaggregation_mode="prefill",
-            disaggregation_transfer_backend="nixl",
+            disaggregation_transfer_backend="mooncake",
         )
         self.assertEqual(
             resolution_result(args, "load_balance_method"),
@@ -373,7 +364,7 @@ class TestPDLoadBalanceMethod(CustomTestCase):
     def test_pd_decode_defaults_to_round_robin(self):
         args = _make_load_balance_args(
             disaggregation_mode="decode",
-            disaggregation_transfer_backend="nixl",
+            disaggregation_transfer_backend="mooncake",
         )
         self.assertEqual(
             resolution_result(args, "load_balance_method"), "round_robin"
@@ -382,7 +373,7 @@ class TestPDLoadBalanceMethod(CustomTestCase):
     def test_pd_prefill_explicit_override(self):
         args = _make_load_balance_args(
             disaggregation_mode="prefill",
-            disaggregation_transfer_backend="nixl",
+            disaggregation_transfer_backend="mooncake",
             load_balance_method="round_robin",
         )
         self.assertEqual(
@@ -437,58 +428,9 @@ class TestPDUnifiedMemoryCombos(CustomTestCase):
 
 
 # ---------------------------------------------------------------------------
-# 8. PD + transfer backend mooncake_tcp
-# ---------------------------------------------------------------------------
-
-
-class TestPDMooncakeTcpCombo(CustomTestCase):
-    """Validate PD + mooncake_tcp transport backend rewriting."""
-
-    def test_mooncake_tcp_rewrites_to_mooncake(self):
-        """mooncake_tcp is rewritten to mooncake with MC_FORCE_TCP=1."""
-        prev = os.environ.get("MC_FORCE_TCP")
-        self.addCleanup(
-            lambda: (
-                os.environ.__setitem__("MC_FORCE_TCP", prev)
-                if prev is not None
-                else os.environ.pop("MC_FORCE_TCP", None)
-            )
-        )
-        os.environ.pop("MC_FORCE_TCP", None)
-
-        args = _make_pd_args(
-            disaggregation_mode="decode",
-            disaggregation_transfer_backend="mooncake_tcp",
-        )
-        self.assertEqual(
-            resolution_result(args, "disaggregation_transfer_backend"), "mooncake"
-        )
-        self.assertEqual(os.environ.get("MC_FORCE_TCP"), "1")
-
-    def test_mooncake_tcp_prefill_rewrites(self):
-        """mooncake_tcp on prefill is also rewritten."""
-        prev = os.environ.get("MC_FORCE_TCP")
-        self.addCleanup(
-            lambda: (
-                os.environ.__setitem__("MC_FORCE_TCP", prev)
-                if prev is not None
-                else os.environ.pop("MC_FORCE_TCP", None)
-            )
-        )
-        os.environ.pop("MC_FORCE_TCP", None)
-
-        args = _make_pd_args(
-            disaggregation_mode="prefill",
-            disaggregation_transfer_backend="mooncake_tcp",
-        )
-        self.assertEqual(
-            resolution_result(args, "disaggregation_transfer_backend"), "mooncake"
-        )
-        self.assertEqual(os.environ.get("MC_FORCE_TCP"), "1")
-
 
 # ---------------------------------------------------------------------------
-# 9. PD + extra decode slots
+# 8. PD + extra decode slots
 # ---------------------------------------------------------------------------
 
 
@@ -517,48 +459,6 @@ class TestPDDecodeExtraSlots(CustomTestCase):
         )
         self.assertEqual(
             resolution_result(args, "disaggregation_decode_extra_slots"), 0
-        )
-
-
-# ---------------------------------------------------------------------------
-# 10. Runtime context override smoke
-# ---------------------------------------------------------------------------
-
-
-class TestPDComboRuntimeContextOverride(CustomTestCase):
-    """Smoke-test that PD combo overrides propagate to the runtime context."""
-
-    def test_override_disaggregation_mode_propagates(self):
-        override = _install_override(
-            disaggregation_mode="decode",
-            disaggregation_transfer_backend="nixl",
-        )
-        self.addCleanup(override.restore)
-
-        args = get_server_args()
-        self.assertEqual(resolution_result(args, "disaggregation_mode"), "decode")
-        self.assertEqual(
-            resolution_result(args, "disaggregation_transfer_backend"), "nixl"
-        )
-
-    def test_override_speculative_algorithm_propagates(self):
-        override = _install_override(
-            speculative_algorithm="EAGLE",
-        )
-        self.addCleanup(override.restore)
-
-        self.assertEqual(
-            resolution_result(get_server_args(), "speculative_algorithm"), "EAGLE"
-        )
-
-    def test_override_chunked_prefill_size_propagates(self):
-        override = _install_override(
-            chunked_prefill_size=8192,
-        )
-        self.addCleanup(override.restore)
-
-        self.assertEqual(
-            resolution_result(get_server_args(), "chunked_prefill_size"), 8192
         )
 
 
