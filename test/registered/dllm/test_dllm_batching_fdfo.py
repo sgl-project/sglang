@@ -4,12 +4,11 @@ register_cuda_ci(est_time=173, stage="extra-a", runner_config="1-gpu-large")
 register_amd_ci(est_time=330, suite="extra-a-test-1-gpu-large-amd")
 
 import unittest
-from types import SimpleNamespace
 
 import requests
 
 from sglang.srt.utils import is_hip
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.send_one import BenchArgs, send_one_prompt
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -93,15 +92,7 @@ class TestBatchingFDFO(CustomTestCase):
                 self.assertNotIn(156895, result["output_ids"])
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(f"{metrics=}")
 
