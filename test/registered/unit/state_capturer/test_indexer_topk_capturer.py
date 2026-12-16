@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.state_capturer.base import ALLOC_MEMORY_FUNCS
+from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
 from sglang.srt.state_capturer.indexer_topk import (
     IndexerTopkCapturer,
     create_indexer_capturer,
