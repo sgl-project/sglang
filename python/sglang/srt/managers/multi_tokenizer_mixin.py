@@ -40,6 +40,7 @@ import zmq
 import zmq.asyncio
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -50,6 +51,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenIDOutput,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
+    EncoderRegistryUpdateReq,
     FreezeGCReq,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
@@ -74,7 +76,12 @@ from sglang.srt.managers.mm_utils import discard_shm_features
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
-from sglang.srt.runtime_context import get_observability, get_parallel
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_observability,
+    get_parallel,
+    get_serving,
+)
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
     configure_logger,
@@ -439,6 +446,13 @@ class MultiTokenizerRouter:
             get_parallel().num_dp_ranks,
             create=True,
         )
+        # Worker IPC names for pause/continue and encoder registry broadcasting.
+        # Initialized before the loop thread starts so workers registering early
+        # never race with router_worker_obj / handle_loop.
+        self.all_worker_ipcs: set[str] = set()
+        self.pending_aborts = PendingAbortTable()
+        # Shared socket mapping (both coroutines run on self._loop, so safe)
+        self.socket_mapping = SocketMapping()
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
@@ -462,12 +476,39 @@ class MultiTokenizerRouter:
             self._loop.call_soon_threadsafe(self._register_load_snapshot_reader)
 
         self.disaggregation_bootstrap_server = start_disagg_service()
+        self._init_encoder_registry()
 
-        # Worker IPC names for pause/continue broadcasting
-        self.all_worker_ipcs: set[str] = set()
-        self.pending_aborts = PendingAbortTable()
-        # Shared socket mapping (both coroutines run on self._loop, so safe)
-        self.socket_mapping = SocketMapping()
+    def _init_encoder_registry(self) -> None:
+        # The workers cannot each bind the encoder bootstrap port: the router
+        # owns the registry and pushes versioned snapshots to every worker.
+        self.encoder_bootstrap_server = None
+        if get_disagg().language_only and dsv41_sm90_on("epd"):
+            from sglang.srt.disaggregation.encoder.receiver import (
+                EncoderBootstrapServer,
+            )
+
+            self.encoder_bootstrap_server = EncoderBootstrapServer(
+                host=get_serving().host,
+                port=get_disagg().encoder_bootstrap_port,
+                urls=list(get_disagg().encoder_urls),
+                on_change=self._on_encoder_registry_change,
+            )
+
+    def _on_encoder_registry_change(self, version: int, urls: List[str]) -> None:
+        # Runs on the bootstrap server's thread; the sockets belong to self._loop.
+        self._loop.call_soon_threadsafe(self._broadcast_encoder_registry, version, urls)
+
+    def _broadcast_encoder_registry(self, version: int, urls: List[str]) -> None:
+        update = EncoderRegistryUpdateReq(version=version, urls=urls)
+        for ipc_name in self.all_worker_ipcs:
+            self.socket_mapping.send_output(ipc_name, update)
+
+    def _send_encoder_registry(self, ipc_name: str) -> None:
+        if self.encoder_bootstrap_server is not None:
+            version, urls = self.encoder_bootstrap_server.snapshot()
+            self.socket_mapping.send_output(
+                ipc_name, EncoderRegistryUpdateReq(version=version, urls=urls)
+            )
 
     def set_startup_time(self, startup_time: Dict[str, Any]) -> None:
         self.startup_time = startup_time
@@ -510,6 +551,9 @@ class MultiTokenizerRouter:
                         f"Router registered worker IPC: {recv_obj.worker_ipc_name} "
                         f"(total: {len(self.all_worker_ipcs)})"
                     )
+                # A worker that joins after a registration, or restarts, gets
+                # the current snapshot, even an empty one.
+                self._send_encoder_registry(recv_obj.worker_ipc_name)
                 continue
 
             if isinstance(

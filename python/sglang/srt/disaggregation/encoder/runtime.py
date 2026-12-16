@@ -16,8 +16,9 @@ import sys
 import time
 import traceback
 import uuid
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
+from functools import partial
 from http import HTTPStatus
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -36,6 +37,7 @@ from sglang.srt.disaggregation.encoder.server import (
 )
 from sglang.srt.entrypoints.server_utils import set_prometheus_multiproc_dir
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.managers.io_struct import (
     ProfileReq,
     ProfileReqType,
@@ -66,13 +68,159 @@ from sglang.srt.utils.network import NetworkAddress, get_free_port, get_zmq_sock
 logger = logging.getLogger(__name__)
 
 
-class PendingRequest:
-    __slots__ = ("request", "future", "submit_time")
+class _PrefetchBudgetContention(Exception):
+    """Internal signal raised when an in-progress prefetch exceeds the byte budget."""
 
-    def __init__(self, request: dict, loop: asyncio.AbstractEventLoop):
+    def __init__(self, needed_bytes: int):
+        super().__init__()
+        self.needed_bytes = int(needed_bytes)
+
+
+class _PrefetchByteBudget:
+    """Limit staged HTTP bytes. A single oversize request may proceed alone."""
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max_bytes
+        self.used_bytes = 0
+        self._changed = asyncio.Event()
+        self._reserve_waiters: OrderedDict[asyncio.Future, int] = OrderedDict()
+
+    def has_room(self) -> bool:
+        return self.max_bytes <= 0 or (
+            not self._reserve_waiters and self.used_bytes < self.max_bytes
+        )
+
+    async def wait_for_room(self) -> None:
+        while not self.has_room():
+            self._changed.clear()
+            await self._changed.wait()
+
+    def _wake_waiters(self) -> None:
+        while self._reserve_waiters:
+            fut, size = next(iter(self._reserve_waiters.items()))
+            if (
+                not fut.cancelled()
+                and self.used_bytes
+                and self.used_bytes + size > self.max_bytes
+            ):
+                break
+            self._reserve_waiters.pop(fut)
+            if not fut.cancelled():
+                self.used_bytes += size
+                fut.set_result(None)
+        if self.has_room():
+            self._changed.set()
+
+    async def reserve(self, size: int) -> None:
+        # FIFO reservations let a partially downloaded request retry without
+        # holding its earlier images while waiting for the remaining bytes.
+        fut = asyncio.get_running_loop().create_future()
+        self._reserve_waiters[fut] = size
+        self._wake_waiters()
+        try:
+            await fut
+        except asyncio.CancelledError:
+            self._reserve_waiters.pop(fut, None)
+            if not fut.cancelled():  # Granted just before cancellation.
+                self.used_bytes -= size
+            self._wake_waiters()
+            raise
+
+    def release(self, size: int) -> None:
+        if size:
+            self.used_bytes -= size
+            self._wake_waiters()
+
+
+class _PrefetchAttempt:
+    def __init__(self, budget: _PrefetchByteBudget, reserved: int):
+        self.budget = budget
+        self.held = reserved
+        self.loaded = 0
+
+    def charge_image(self, size: int) -> None:
+        if self.budget.max_bytes <= 0:
+            return
+        needed = self.loaded + size
+        extra = max(0, needed - self.held)
+        if (
+            extra
+            and self.budget.used_bytes > self.held
+            and self.budget.used_bytes + extra > self.budget.max_bytes
+        ):
+            raise _PrefetchBudgetContention(needed)
+        self.budget.used_bytes += extra
+        self.held += extra
+        self.loaded = needed
+
+
+class PendingRequest:
+    def __init__(self, request: dict, budget: _PrefetchByteBudget):
         self.request = request
-        self.future: asyncio.Future = loop.create_future()
+        self.future = asyncio.get_running_loop().create_future()
         self.submit_time = time.time()
+        self.queue_enter_time = self.submit_time
+        self.prefetched_mm_items = None
+        self.prefetched_bytes = 0
+        self._budget = budget
+        self._listeners = {}
+        self._watched_scopes = ()
+        self._cache = None
+        self._task = None
+        self.aborted_scope = None
+        self.dispatched = False
+
+    def release_prefetched(self) -> None:
+        self.prefetched_mm_items = None
+        self._budget.release(self.prefetched_bytes)
+        self.prefetched_bytes = 0
+
+    def watch_scopes(self, cache, scopes, task) -> None:
+        self._task = task
+        self._cache = cache
+        self._watched_scopes = tuple(scopes)
+        loop = asyncio.get_running_loop()
+        for scope in self._watched_scopes:
+            callback = partial(self._abort, scope)
+            if not cache.add_scope_abort_listener(scope, loop, callback):
+                self._abort(scope)
+                break
+            self._listeners[scope] = callback
+
+    def _abort(self, scope) -> None:
+        if self._task is not None:
+            self.aborted_scope = scope
+            self.release_prefetched()
+            self._task.cancel()
+
+    def close_listeners(self) -> None:
+        self._task = None
+        for scope, callback in self._listeners.items():
+            self._cache.remove_scope_abort_listener(
+                scope, asyncio.get_running_loop(), callback
+            )
+        self._listeners.clear()
+
+    def check_live(self) -> bool:
+        if self.aborted_scope is None and self._cache is not None:
+            for scope in self._watched_scopes:
+                if self._cache.is_scope_aborted(scope):
+                    self.aborted_scope = scope
+                    self.release_prefetched()
+                    if not self.future.done():
+                        self.future.set_exception(
+                            server_module.BadRequestError(
+                                f"Request image scope aborted: {scope}"
+                            )
+                        )
+                    break
+        return self.aborted_scope is None and not self.future.done()
+
+    def begin_dispatch(self) -> bool:
+        # A release from an I/O thread can precede its scheduled loop callback.
+        self.close_listeners()
+        self.dispatched = self.check_live()
+        return self.dispatched
 
 
 # VIDEO excluded: per-video preprocess kwargs (do_sample_frames, video_metadata)
@@ -147,6 +295,13 @@ MINIMUM_PNG_PICTURE_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACX
 MINIMUM_WAV_SILENCE_BASE64 = "UklGRmQBAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
 
 
+def _fail_pending(group: List["PendingRequest"], error: BaseException) -> None:
+    for p in group:
+        p.release_prefetched()
+        if not p.future.done():
+            p.future.set_exception(error)
+
+
 class EncoderScheduler:
     """Aggregate concurrent /encode requests into bounded image/audio batches."""
 
@@ -157,6 +312,8 @@ class EncoderScheduler:
         max_batch_size: int,
         coalesce_same_turn: bool = False,
         request_timeout: float = server_module.ENCODER_REQ_TIMEOUT,
+        max_prefetch_bytes: Optional[int] = None,
+        max_prefetch_concurrency: Optional[int] = None,
     ):
         self.encoder = encoder
         self.send_sockets = send_sockets
@@ -165,8 +322,45 @@ class EncoderScheduler:
         self.request_timeout = max(1.0, float(request_timeout))
         self.pending_queue: asyncio.Queue[PendingRequest] = asyncio.Queue()
         self._worker_task: Optional[asyncio.Task] = None
+        # With the V4.1 switch on and no TP followers (no collective fixes the
+        # dispatch order), a batch preprocesses while the previous one runs the
+        # forward: one group in the forward, one preprocessing behind it.
+        self.pipelined = not send_sockets and encoder.dsv41_epd
+        self._group_slots = asyncio.Semaphore(2) if encoder.dsv41_epd else None
+        self._group_tasks: Optional[Set[asyncio.Task]] = (
+            set() if encoder.dsv41_epd else None
+        )
+        preprocessor = getattr(encoder, "preprocessor", None)
+        if max_prefetch_bytes is None:
+            cache = getattr(preprocessor, "request_image_cache", None)
+            if cache is not None and cache.max_bytes > 0:
+                max_prefetch_bytes = cache.max_bytes
+            else:
+                configured_mb = envs.SGLANG_ENCODER_REQUEST_IMAGE_CACHE_MB.get()
+                max_prefetch_bytes = (
+                    configured_mb if configured_mb > 0 else 256
+                ) * 1024 * 1024
+        self._prefetch_budget = _PrefetchByteBudget(max_prefetch_bytes)
+        if max_prefetch_concurrency is None:
+            remote_exec = getattr(preprocessor, "remote_io_executor", None) or getattr(
+                preprocessor, "io_executor", None
+            )
+            remote_workers = getattr(remote_exec, "_max_workers", None)
+            max_prefetch_concurrency = (
+                int(remote_workers)
+                if isinstance(remote_workers, int) and remote_workers > 0
+                else 32
+            )
+        self._prefetch_concurrency = (
+            asyncio.Semaphore(max_prefetch_concurrency)
+            if max_prefetch_concurrency > 0
+            else contextlib.nullcontext()
+        )
+        self._prepare_tasks: Set[asyncio.Task] = set()
+        self._stopped = False
 
     def start(self) -> None:
+        self._stopped = False
         if self._worker_task is None:
             self._worker_task = asyncio.create_task(self._batch_worker())
             logger.info(
@@ -176,36 +370,128 @@ class EncoderScheduler:
             )
 
     async def stop(self) -> None:
+        self._stopped = True
+        for task in list(self._prepare_tasks):
+            task.cancel()
+        if self._prepare_tasks:
+            await asyncio.gather(*self._prepare_tasks, return_exceptions=True)
         if self._worker_task is not None:
             self._worker_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker_task
             self._worker_task = None
+        if self._group_tasks is not None:
+            for task in list(self._group_tasks):
+                task.cancel()
+            await asyncio.gather(*self._group_tasks, return_exceptions=True)
         # Reject any requests still queued so their HTTP handlers don't hang.
         while True:
             try:
                 pending = self.pending_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            pending.release_prefetched()
             if not pending.future.done():
                 pending.future.set_exception(RuntimeError("EncoderScheduler stopped"))
 
-    async def submit(self, request: dict) -> Tuple:
-        pending = PendingRequest(request, asyncio.get_running_loop())
-        await self.pending_queue.put(pending)
+    async def _prefetch_images(self, pending, leaves) -> None:
+        budget = self._prefetch_budget
+        reserved = 0
+        pinned_hashes = {}
         try:
-            return await asyncio.wait_for(pending.future, timeout=self.request_timeout)
+            while True:
+                if not reserved:
+                    await budget.wait_for_room()
+                async with self._prefetch_concurrency:
+                    if not reserved and not budget.has_room():
+                        continue
+                    attempt = _PrefetchAttempt(budget, reserved)
+                    reserved = 0
+                    try:
+                        pending.prefetched_mm_items = (
+                            await self.encoder.preprocessor.prefetch_request_images(
+                                leaves,
+                                on_image_loaded=attempt.charge_image,
+                                pinned_hashes=pinned_hashes,
+                            )
+                        )
+                    except _PrefetchBudgetContention as exc:
+                        needed = exc.needed_bytes
+                    else:
+                        pending.prefetched_bytes = attempt.loaded
+                        return
+                    finally:
+                        budget.release(attempt.held - pending.prefetched_bytes)
+                await budget.reserve(needed)
+                reserved = needed
+        finally:
+            budget.release(reserved)
+
+    async def _prepare_and_queue(self, pending, leaves):
+        if leaves is not None:
+            await self._prefetch_images(pending, leaves)
+        if self._stopped:
+            pending.release_prefetched()
+            raise RuntimeError("EncoderScheduler stopped")
+        pending.queue_enter_time = time.time()
+        self.pending_queue.put_nowait(pending)
+        return await pending.future
+
+    async def submit(self, request: dict) -> Tuple:
+        if self._stopped:
+            raise RuntimeError("EncoderScheduler stopped")
+        pending = PendingRequest(request, self._prefetch_budget)
+        preprocessor = getattr(self.encoder, "preprocessor", None)
+        leaves, scopes = None, ()
+        if (
+            getattr(self.encoder, "dsv41_epd", False)
+            and preprocessor is not None
+            and validate_encode_request(request) is None
+            and Modality.from_str(request["modality"]) == Modality.IMAGE
+        ):
+            leaves, scopes = preprocessor.remote_image_inputs(request["mm_items"])
+            if self.send_sockets:
+                # TP followers must process the same original inputs as rank 0.
+                leaves = None
+        try:
+            if leaves is not None or scopes:
+                task = asyncio.create_task(self._prepare_and_queue(pending, leaves))
+                self._prepare_tasks.add(task)
+                task.add_done_callback(self._prepare_tasks.discard)
+                if scopes:
+                    pending.watch_scopes(preprocessor.request_image_cache, scopes, task)
+            else:
+                pending.queue_enter_time = time.time()
+                self.pending_queue.put_nowait(pending)
+                task = pending.future
+            return await asyncio.wait_for(task, timeout=self.request_timeout)
+        except asyncio.CancelledError:
+            if not pending.future.done():
+                pending.future.cancel()
+            if pending.aborted_scope is not None:
+                raise server_module.BadRequestError(
+                    f"Request image scope aborted: {pending.aborted_scope}"
+                ) from None
+            raise
         except asyncio.TimeoutError:
             if not pending.future.done():
                 pending.future.cancel()
             req_id = request.get("req_id")
-            # Free anything the abandoned batch may still stage for this rid.
+            record_failure = getattr(self.encoder, "record_early_failure", None)
+            if callable(record_failure):
+                record_failure(
+                    req_id, "encoder batch timed out", int(HTTPStatus.GATEWAY_TIMEOUT)
+                )
             await self.encoder.release_request(req_id)
             logger.error(
                 f"EncoderScheduler.submit timed out after {self.request_timeout}s "
                 f"for req_id={req_id}"
             )
             raise
+        finally:
+            pending.close_listeners()
+            if not pending.dispatched:
+                pending.release_prefetched()
 
     async def _collect_batch(self) -> List[PendingRequest]:
         batch = [await self.pending_queue.get()]
@@ -238,19 +524,37 @@ class EncoderScheduler:
                         Modality.from_str(p.request.get("modality", "image"))
                     ].append(p)
                 for modality, group in groups.items():
-                    await self._dispatch_group(group, modality)
+                    if self.pipelined:
+                        await self._start_group(group, modality)
+                    else:
+                        await self._dispatch_group(group, modality)
             except asyncio.CancelledError:
-                for p in batch:
-                    if not p.future.done():
-                        p.future.set_exception(RuntimeError("EncoderScheduler stopped"))
+                _fail_pending(batch, RuntimeError("EncoderScheduler stopped"))
                 raise
             except Exception as e:
                 logger.error(
                     f"Error in EncoderScheduler batch worker: {e}", exc_info=True
                 )
-                for p in batch:
-                    if not p.future.done():
-                        p.future.set_exception(e)
+                _fail_pending(batch, e)
+
+    async def _start_group(self, group: List[PendingRequest], modality: Modality):
+        """Hand a group to its own task once a pipeline slot is free."""
+        await self._group_slots.acquire()
+        task = asyncio.create_task(self._run_group(group, modality))
+        self._group_tasks.add(task)
+        task.add_done_callback(self._group_tasks.discard)
+
+    async def _run_group(self, group: List[PendingRequest], modality: Modality):
+        try:
+            await self._dispatch_group(group, modality)
+        except asyncio.CancelledError:
+            _fail_pending(group, RuntimeError("EncoderScheduler stopped"))
+            raise
+        except Exception as e:
+            logger.error(f"EncoderScheduler group failed: {e}", exc_info=True)
+            _fail_pending(group, e)
+        finally:
+            self._group_slots.release()
 
     async def _dispatch_group(
         self,
@@ -259,15 +563,31 @@ class EncoderScheduler:
         *,
         observe_queue_wait: bool = True,
     ) -> None:
-        # A request may time out while queued. Never start work that no caller
-        # can observe, or its eventual staged embedding would have no owner.
-        group = [pending for pending in group if not pending.future.done()]
+        # A request may time out or have its scope aborted while queued. Never
+        # start work that no caller can observe, or its eventual staged
+        # embedding would have no owner.
+        active: List[PendingRequest] = []
+        for pending in group:
+            is_live = (
+                pending.begin_dispatch() if self.pipelined else pending.check_live()
+            )
+            if is_live:
+                active.append(pending)
+            else:
+                pending.close_listeners()
+                pending.release_prefetched()
+        group = active
         if not group:
             return
 
         # Video can't fuse (per-video preprocess kwargs vary).
         if modality not in _BATCHABLE_MODALITIES:
-            await self._dispatch_per_request(group, modality)
+            try:
+                await self._dispatch_per_request(group, modality)
+            finally:
+                for p in group:
+                    p.close_listeners()
+                    p.release_prefetched()
             return
 
         # Drop structurally-bad requests before broadcasting; otherwise TP
@@ -280,88 +600,150 @@ class EncoderScheduler:
                 valid.append(p)
                 continue
             logger.error(f"Dropping req_id={p.request.get('req_id')} from batch: {err}")
+            p.close_listeners()
+            p.release_prefetched()
             if not p.future.done():
                 p.future.set_exception(server_module.BadRequestError(err))
         if not valid:
             return
         group = valid
-
-        requests = [p.request for p in group]
+        orig_group = list(group)
         start = time.time()
         modality_str = modality.name.lower()
         if observe_queue_wait and server_module.encoder_metrics_collector is not None:
             for p in group:
                 server_module.encoder_metrics_collector.observe_queue_wait(
-                    max(0.0, start - p.submit_time), modality=modality_str
+                    max(0.0, start - p.queue_enter_time), modality=modality_str
                 )
         try:
-            # The scheduler is the sole owner of batched dispatch order. Keep
-            # the collective broadcast and rank-0 execution under the same
-            # lock, while allowing concurrent HTTP handlers to enqueue before
-            # waiting on their individual futures.
-            async with self.encoder.encode_dispatch_lock:
-                for sock in self.send_sockets:
-                    sock_send(
-                        sock,
-                        wrap_as_pickle(
-                            {
-                                "type": "batch_encode",
-                                "modality": modality.name,
-                                "requests": requests,
-                                "enter_time": start,
-                            }
-                        ),
+            try:
+                if self.pipelined:
+                    requests = [p.request for p in group]
+                    prefetched_per_req = [p.prefetched_mm_items for p in group]
+                    has_prefetched = any(
+                        items is not None for items in prefetched_per_req
                     )
+                    logger.info(
+                        f"Dispatching batch of {len(group)} {modality.name} requests"
+                    )
+                    # The lock covers the forward only: health probes and the
+                    # previous batch still exclude it, preprocessing does not.
+                    extra_kwargs = (
+                        {"prefetched_mm_items": prefetched_per_req}
+                        if has_prefetched
+                        else {}
+                    )
+                    results = await self.encoder.batch_encode(
+                        requests,
+                        modality,
+                        compute_lock=self.encoder.encode_dispatch_lock,
+                        **extra_kwargs,
+                    )
+                else:
+                    group, results = await self._dispatch_under_lock(
+                        group,
+                        modality,
+                        start,
+                    )
+                    if not group:
+                        return
+                if len(group) > 1:
+                    logger.info(
+                        f"Batch of {len(group)} {modality.name} requests completed in "
+                        f"{(time.time() - start) * 1000:.1f}ms"
+                    )
+            except Exception as e:
+                # batch_encode normally catches and returns errors via _stage_errors.
+                # If it raised, rank-0 may have skipped a collective broadcast, leaving
+                # TP workers stuck. Don't try to recover — fail every pending future
+                # and let the client retry. Re-broadcasting would risk a deadlock.
+                logger.error(f"batch_encode raised: {e}", exc_info=True)
+                for p in group:
+                    if not p.future.done():
+                        p.future.set_exception(e)
+                return
 
-                logger.info(
-                    f"Dispatching batch of {len(group)} {modality.name} requests"
+            if len(results) != len(group):
+                err = RuntimeError(
+                    f"batch_encode returned {len(results)} results for {len(group)} requests"
                 )
+                logger.error(str(err))
+                for p in group:
+                    if not p.future.done():
+                        p.future.set_exception(err)
+                return
+
+            if len(group) > 1 and all(
+                result[3] is not None
+                and result[4] is not None
+                and int(result[4]) == HTTPStatus.BAD_REQUEST
+                for result in results
+            ):
+                logger.warning(
+                    f"Retrying failed {modality.name} batch as {len(group)} "
+                    "individual requests"
+                )
+                for pending in group:
+                    await self._dispatch_group(
+                        [pending], modality, observe_queue_wait=False
+                    )
+                return
+
+            for p, result in zip(group, results):
+                if not p.future.done():
+                    p.future.set_result(result)
+        finally:
+            for p in orig_group:
+                p.close_listeners()
+                p.release_prefetched()
+
+    async def _dispatch_under_lock(
+        self,
+        group: List[PendingRequest],
+        modality: Modality,
+        start: float,
+    ) -> Tuple[List[PendingRequest], List[Tuple]]:
+        # The scheduler is the sole owner of batched dispatch order. Keep the
+        # collective broadcast and rank-0 execution under the same lock, while
+        # allowing concurrent HTTP handlers to enqueue before waiting on their
+        # individual futures.
+        async with self.encoder.encode_dispatch_lock:
+            live: List[PendingRequest] = []
+            for p in group:
+                if p.begin_dispatch():
+                    live.append(p)
+                else:
+                    p.release_prefetched()
+            if not live:
+                return [], []
+
+            requests = [p.request for p in live]
+            prefetched_per_req = [p.prefetched_mm_items for p in live]
+            has_prefetched = any(items is not None for items in prefetched_per_req)
+
+            for sock in self.send_sockets:
+                sock_send(
+                    sock,
+                    wrap_as_pickle(
+                        {
+                            "type": "batch_encode",
+                            "modality": modality.name,
+                            "requests": requests,
+                            "enter_time": start,
+                        }
+                    ),
+                )
+
+            logger.info(
+                f"Dispatching batch of {len(requests)} {modality.name} requests"
+            )
+            if has_prefetched and not self.send_sockets:
+                results = await self.encoder.batch_encode(
+                    requests, modality, prefetched_mm_items=prefetched_per_req
+                )
+            else:
                 results = await self.encoder.batch_encode(requests, modality)
-            if len(group) > 1:
-                logger.info(
-                    f"Batch of {len(group)} {modality.name} requests completed in "
-                    f"{(time.time() - start) * 1000:.1f}ms"
-                )
-        except Exception as e:
-            # batch_encode normally catches and returns errors via _stage_errors.
-            # If it raised, rank-0 may have skipped a collective broadcast, leaving
-            # TP workers stuck. Don't try to recover — fail every pending future
-            # and let the client retry. Re-broadcasting would risk a deadlock.
-            logger.error(f"batch_encode raised: {e}", exc_info=True)
-            for p in group:
-                if not p.future.done():
-                    p.future.set_exception(e)
-            return
-
-        if len(results) != len(group):
-            err = RuntimeError(
-                f"batch_encode returned {len(results)} results for {len(group)} requests"
-            )
-            logger.error(str(err))
-            for p in group:
-                if not p.future.done():
-                    p.future.set_exception(err)
-            return
-
-        if len(group) > 1 and all(
-            result[3] is not None
-            and result[4] is not None
-            and int(result[4]) == HTTPStatus.BAD_REQUEST
-            for result in results
-        ):
-            logger.warning(
-                f"Retrying failed {modality.name} batch as {len(group)} "
-                "individual requests"
-            )
-            for pending in group:
-                await self._dispatch_group(
-                    [pending], modality, observe_queue_wait=False
-                )
-            return
-
-        for p, result in zip(group, results):
-            if not p.future.done():
-                p.future.set_result(result)
+            return live, results
 
     async def _dispatch_per_request(
         self,
@@ -370,7 +752,8 @@ class EncoderScheduler:
     ) -> None:
         modality_str = modality.name.lower()
         for p in group:
-            if p.future.done():
+            if not p.check_live():
+                p.release_prefetched()
                 continue
             req = p.request
             try:
@@ -379,18 +762,33 @@ class EncoderScheduler:
                 start = time.time()
                 if server_module.encoder_metrics_collector is not None:
                     server_module.encoder_metrics_collector.observe_queue_wait(
-                        max(0.0, start - p.submit_time), modality=modality_str
+                        max(0.0, start - p.queue_enter_time), modality=modality_str
                     )
-                for sock in self.send_sockets:
-                    sock_send(sock, wrap_as_pickle(req))
-                result = await self.encoder.encode(
-                    mm_items=req["mm_items"],
-                    modality=modality,
-                    req_id=req["req_id"],
-                    num_parts=req["num_parts"],
-                    part_idx=req["part_idx"],
-                    hashes=req.get("hashes"),
-                )
+                if self.pipelined:
+                    result = await self.encoder.encode(
+                        mm_items=req["mm_items"],
+                        modality=modality,
+                        req_id=req["req_id"],
+                        num_parts=req["num_parts"],
+                        part_idx=req["part_idx"],
+                        hashes=req.get("hashes"),
+                        compute_lock=self.encoder.encode_dispatch_lock,
+                    )
+                else:
+                    async with self.encoder.encode_dispatch_lock:
+                        if not p.begin_dispatch():
+                            p.release_prefetched()
+                            continue
+                        for sock in self.send_sockets:
+                            sock_send(sock, wrap_as_pickle(req))
+                        result = await self.encoder.encode(
+                            mm_items=req["mm_items"],
+                            modality=modality,
+                            req_id=req["req_id"],
+                            num_parts=req["num_parts"],
+                            part_idx=req["part_idx"],
+                            hashes=req.get("hashes"),
+                        )
                 if not p.future.done():
                     p.future.set_result(result)
             except Exception as e:
@@ -450,6 +848,10 @@ class DPDispatcher:
         ]
         self.req_id_to_rank: Dict[str, int] = {}
         self._mapping_condition = asyncio.Condition()
+        # Bounded history of recent failed /encode req_ids -> (status_code, msg)
+        # so a racing or slightly late /scheduler_receive_url fails fast with the
+        # encoder's original 400/504 instead of waiting 5s and returning 404.
+        self._recent_encode_errors: OrderedDict[str, Tuple[int, str]] = OrderedDict()
         self._rr_counter = 0
         self._broadcast_counter = 0
         self._metadata_counter = 0
@@ -508,6 +910,16 @@ class DPDispatcher:
             task = asyncio.create_task(coro)
             self.background_tasks.add(task)
             task.add_done_callback(self.background_tasks.discard)
+
+    def _record_recent_encode_error(
+        self, req_id: str, error_code: int, error_msg: str
+    ) -> None:
+        if not req_id:
+            return
+        self._recent_encode_errors[req_id] = (int(error_code), error_msg)
+        self._recent_encode_errors.move_to_end(req_id)
+        while len(self._recent_encode_errors) > server_module._MAX_EARLY_RELEASED_RIDS:
+            self._recent_encode_errors.popitem(last=False)
 
     def _drop_pending_and_mapping(self, rank: int, req_id: str) -> None:
         # dispatch / broadcast failure: no follow-up /send expected.
@@ -619,6 +1031,12 @@ class DPDispatcher:
         rank = candidates[self._rr_counter % len(candidates)]
         self._rr_counter += 1
         req_id = request["req_id"]
+        dp_type = (
+            request.get("_dp_type", "encode") if dsv41_sm90_on("epd") else "encode"
+        )
+        # Only an encode leaves state on the worker; releasing anything else
+        # (preprocess_meta) would park its req_id in the abandoned set for good.
+        releases_on_abandon = dp_type == "encode"
         future = asyncio.get_running_loop().create_future()
         self.pending_futures[rank][req_id] = future
         self._update_pending_gauge()
@@ -635,6 +1053,8 @@ class DPDispatcher:
             # They share one PUSH socket, so releasing the condition after send
             # preserves the required order.
             async with self._mapping_condition:
+                if dp_type == "encode":
+                    self._recent_encode_errors.pop(req_id, None)
                 self.req_id_to_rank[req_id] = rank
                 try:
                     await async_sock_send(
@@ -652,16 +1072,22 @@ class DPDispatcher:
                 future, timeout=server_module.ENCODER_REQ_TIMEOUT
             )
         except asyncio.TimeoutError:
-            if dispatched:
+            reason = (
+                f"Encoder DP rank={rank} timed out after "
+                f"{server_module.ENCODER_REQ_TIMEOUT}s"
+            )
+            if dispatched and releases_on_abandon:
                 self._release_abandoned_encode(rank, req_id)
             self._drop_pending_and_mapping(rank, req_id)
-            return self._timeout_envelope(
-                req_id,
-                "encode",
-                f"Encoder DP rank={rank} timed out after {server_module.ENCODER_REQ_TIMEOUT}s",
-            )
+            if dp_type == "encode":
+                self._record_recent_encode_error(
+                    req_id, int(HTTPStatus.GATEWAY_TIMEOUT), reason
+                )
+                async with self._mapping_condition:
+                    self._mapping_condition.notify_all()
+            return self._timeout_envelope(req_id, dp_type, reason)
         except BaseException:
-            if dispatched:
+            if dispatched and releases_on_abandon:
                 self._release_abandoned_encode(rank, req_id)
             self._drop_pending_and_mapping(rank, req_id)
             raise
@@ -672,6 +1098,14 @@ class DPDispatcher:
         deadline = time.monotonic() + min(5.0, server_module.ENCODER_REQ_TIMEOUT)
         async with self._mapping_condition:
             while req_id not in self.req_id_to_rank:
+                recent_err = self._recent_encode_errors.get(req_id)
+                if recent_err is not None:
+                    err_code, err_msg = recent_err
+                    return {
+                        "req_id": req_id,
+                        "_error": err_msg,
+                        "_error_code": err_code,
+                    }
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return {
@@ -739,6 +1173,14 @@ class DPDispatcher:
         deadline = time.monotonic() + min(5.0, server_module.ENCODER_REQ_TIMEOUT)
         async with self._mapping_condition:
             while req_id not in self.req_id_to_rank:
+                recent_err = self._recent_encode_errors.get(req_id)
+                if recent_err is not None:
+                    err_code, err_msg = recent_err
+                    return {
+                        "req_id": req_id,
+                        "_error": err_msg,
+                        "_error_code": err_code,
+                    }
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return {
@@ -1050,6 +1492,13 @@ class DPDispatcher:
                 self._pending_send_at[req_id] = time.monotonic()
             if not keep_mapping:
                 self.req_id_to_rank.pop(req_id, None)
+            if dp_type == "encode" and msg.get("_error") is not None:
+                err_code = int(
+                    msg.get("_error_code") or HTTPStatus.INTERNAL_SERVER_ERROR
+                )
+                self._record_recent_encode_error(req_id, err_code, str(msg["_error"]))
+                async with self._mapping_condition:
+                    self._mapping_condition.notify_all()
             try:
                 future.set_result(msg)
 
@@ -1200,10 +1649,14 @@ def _record_pipeline_result(modality: Modality, status: str) -> None:
         )
 
 
-async def _publish_pipeline_error(req_id: str, error_msg: str) -> bool:
+async def _publish_pipeline_error(
+    req_id: str, error_msg: str, error_code: Optional[int]
+) -> bool:
     """Report a request error without letting reporting block cleanup."""
     try:
-        await server_module.meta_registry.publish(req_id, 0, 0, 0, error=error_msg)
+        await server_module.meta_registry.publish(
+            req_id, 0, 0, 0, error=error_msg, error_code=error_code
+        )
         return True
     except Exception:
         logger.exception("Failed to publish encoder error for req_id=%s", req_id)
@@ -1257,6 +1710,7 @@ async def execute_encode_pipeline(
     """
     if err := validate_encode_request(request):
         raise server_module.BadRequestError(err)
+    request.pop("_prefetched_mm_items", None)
     req_id = request["req_id"]
     time_stats_json = request.pop("time_stats_json", None)
     time_stats = EncoderReqTimeStats()
@@ -1268,6 +1722,12 @@ async def execute_encode_pipeline(
     time_stats.modality = modality_str
     time_stats.set_metrics_collector(server_module.encoder_metrics_collector)
     backend = enc.transfer_backend
+    clear_early = getattr(enc, "_clear_early_released", None)
+    if callable(clear_early):
+        clear_early(req_id)
+    image_cache = enc.request_image_cache
+    if image_cache is not None and modality == Modality.IMAGE:
+        image_cache.track_request(req_id, request["mm_items"], "encode")
 
     if server_module.encoder_metrics_collector is not None:
         server_module.encoder_metrics_collector.inc_requests_received(
@@ -1308,7 +1768,12 @@ async def execute_encode_pipeline(
     except asyncio.TimeoutError:
         error_msg = "encoder batch timed out"
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
-        error_published = await _publish_pipeline_error(req_id, error_msg)
+        record_failure = getattr(enc, "record_early_failure", None)
+        if callable(record_failure):
+            record_failure(req_id, error_msg, int(HTTPStatus.GATEWAY_TIMEOUT))
+        error_published = await _publish_pipeline_error(
+            req_id, error_msg, HTTPStatus.GATEWAY_TIMEOUT
+        )
         await _release_failed_request(
             enc,
             req_id,
@@ -1318,8 +1783,16 @@ async def execute_encode_pipeline(
         raise
     except Exception as e:
         error_msg = str(e)
+        err_code = int(
+            e.code if isinstance(e, MMError) else HTTPStatus.INTERNAL_SERVER_ERROR
+        )
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
-        error_published = await _publish_pipeline_error(req_id, error_msg)
+        record_failure = getattr(enc, "record_early_failure", None)
+        if callable(record_failure):
+            record_failure(req_id, error_msg, err_code)
+        error_published = await _publish_pipeline_error(
+            req_id, error_msg, e.code if isinstance(e, MMError) else None
+        )
         await _release_failed_request(
             enc,
             req_id,
@@ -1331,7 +1804,14 @@ async def execute_encode_pipeline(
     nbytes, embedding_len, embedding_dim, error_msg, error_code = result
     if error_msg:
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
-        error_published = await _publish_pipeline_error(req_id, error_msg)
+        record_failure = getattr(enc, "record_early_failure", None)
+        if callable(record_failure):
+            record_failure(
+                req_id,
+                error_msg,
+                int(error_code or HTTPStatus.INTERNAL_SERVER_ERROR),
+            )
+        error_published = await _publish_pipeline_error(req_id, error_msg, error_code)
         if backend == "mooncake":
             await _release_failed_request(
                 enc,
@@ -1457,6 +1937,20 @@ async def _dp_worker_handle_request(
             content = await _dp_worker_handle_profile(enc, dp_rank, dp_type, request)
         elif dp_type == "health_encode":
             content = await _dp_worker_health_encode(enc)
+        elif dp_type == "release_request_images":
+            if not enc.dsv41_epd or enc.preprocessor.request_image_cache is None:
+                raise MMError(
+                    "request image cache is disabled", code=HTTPStatus.NOT_FOUND
+                )
+            cache = enc.preprocessor.request_image_cache
+            cache.release_scope(request["scope"])
+            content = cache.stats()
+        elif dp_type == "preprocess_meta":
+            if not enc.dsv41_epd:
+                raise MMError(
+                    "preprocess_meta is disabled", code=HTTPStatus.NOT_FOUND
+                )
+            content = await enc.preprocess_meta(request)
         elif dp_type == "register_destinations":
             await enc.register_embedding_destinations(
                 request["req_id"],
@@ -1509,22 +2003,31 @@ async def _dp_worker_handle_request(
         if dp_type == "wait_metadata" and request.get("_dp_metadata_key") is not None:
             envelope["_dp_metadata_key"] = request["_dp_metadata_key"]
     except Exception as e:
+        is_timeout = isinstance(e, asyncio.TimeoutError) and not isinstance(e, MMError)
+        err_msg = (
+            "encoder batch timed out"
+            if is_timeout
+            else (str(e) or type(e).__name__)
+        )
         logger.error(
             f"DP worker {dp_rank} error on {dp_type} "
-            f"req_id={request.get('req_id', '?')}: {e}",
+            f"req_id={request.get('req_id', '?')}: {err_msg}",
             exc_info=True,
         )
         # Only MMError carries an HTTP status in this protocol. Third-party
         # exceptions may expose a callable ``code`` attribute (for example
         # gRPC errors), which must not make error reporting fail a second time.
-        err_code = int(
-            e.code if isinstance(e, MMError) else HTTPStatus.INTERNAL_SERVER_ERROR
-        )
+        if isinstance(e, MMError):
+            err_code = int(e.code)
+        elif is_timeout:
+            err_code = int(HTTPStatus.GATEWAY_TIMEOUT)
+        else:
+            err_code = int(HTTPStatus.INTERNAL_SERVER_ERROR)
         envelope = {
             "req_id": request.get("req_id", ""),
             "_dp_type": dp_type,
             "content": None,
-            "_error": str(e),
+            "_error": err_msg,
             "_error_type": type(e).__name__,
             "_error_code": err_code,
         }

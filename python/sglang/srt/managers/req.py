@@ -687,6 +687,12 @@ class Req(ReqDllmMixin):
         # The number of cached tokens that were already cached in the KV cache
         self.cached_tokens = 0
         self.already_computed = 0
+        # EPD: this is the text-only prefill of an image request's leading text.
+        self.epd_prefix_prewarm = False
+        # EPD: the prefix prewarm this image request stopped waiting for, if any.
+        self.epd_late_prewarm = None
+        # EPD: already_computed holds the tokens this request's own prewarm computed.
+        self.epd_prewarmed = False
 
         # Detailed breakdown of cached tokens by source (for HiCache)
         self.cached_tokens_device = 0  # Tokens from device cache (GPU)

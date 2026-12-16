@@ -69,6 +69,7 @@ from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
+from sglang.srt.disaggregation.encoder.prefix_prewarm import settle_late_prewarm
 from sglang.srt.environ import envs
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.req import Req
@@ -158,6 +159,22 @@ def split_cached_prefix_by_tier(
         host = 0 if host_hit_is_storage else host_hit_len - storage_in_host
     device = prefix_len - host - storage
     return device, host, storage
+
+
+def drop_tokens_from_tiers(
+    tiers: tuple[int, int, int], *, num_tokens: int
+) -> tuple[int, int, int]:
+    """Take ``num_tokens`` off a (device, host, storage) split, device first.
+
+    Used for the prefix an EPD image request's own prewarm computed: not a cache
+    hit, and the newest KV, so device resident.
+    """
+    out = []
+    for tier_tokens in tiers:
+        taken = min(tier_tokens, num_tokens)
+        out.append(tier_tokens - taken)
+        num_tokens -= taken
+    return tuple(out)
 
 
 class _MambaRadixCacheV2TrackEntry(NamedTuple):
@@ -1029,11 +1046,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Only calculate cached_tokens once. Once retracted, the 'retracted_stain'
             # flag will always True
             if not req.retracted_stain:
+                if req.epd_late_prewarm is not None:
+                    settle_late_prewarm(req)
                 new_cached = pre_len - req.already_computed
-                if req.is_dllm():
+                if req.is_dllm() or req.epd_prewarmed:
                     # Denoising revisits the current block while only earlier
                     # blocks are a reusable prefix. Recomputing that block must
-                    # not subtract its size from cross-request cache hits.
+                    # not subtract its size from cross-request cache hits. An image
+                    # request's match can be shorter than what its prewarm computed.
                     new_cached = max(0, new_cached)
                 req.cached_tokens += new_cached
 
@@ -1043,17 +1063,22 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 if not req._cache_breakdown_computed:
                     # storage_hit_length is set after pop_prefetch_loaded_span()
                     # returns a completed prefetch.
-                    (
-                        req.cached_tokens_device,
-                        req.cached_tokens_host,
-                        req.cached_tokens_storage,
-                    ) = split_cached_prefix_by_tier(
+                    tiers = split_cached_prefix_by_tier(
                         prefix_len=req.prefix_len,
                         host_hit_len=req.materialized_host_hit_len(),
                         storage_hit_len=req.storage_hit_length,
                         storage_hit_start=req.storage_hit_start,
                         host_hit_is_storage=req.host_hit_is_storage,
                     )
+                    if req.epd_prewarmed:
+                        tiers = drop_tokens_from_tiers(
+                            tiers, num_tokens=pre_len - new_cached
+                        )
+                    (
+                        req.cached_tokens_device,
+                        req.cached_tokens_host,
+                        req.cached_tokens_storage,
+                    ) = tiers
                     req._cache_breakdown_computed = True
 
                 req.already_computed = seq_len

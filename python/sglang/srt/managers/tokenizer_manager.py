@@ -71,7 +71,14 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+from sglang.srt.disaggregation.encoder.prefix_prewarm import EpdPrefixPrewarmLauncher
+from sglang.srt.disaggregation.encoder.receiver import (
+    EncodeDispatch,
+    MMReceiverBase,
+    create_mm_receiver,
+    epd_decode_uses_meta_only,
+    epd_meta_covers_request,
+)
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
 from sglang.srt.elastic_ep.topology import (
@@ -122,6 +129,7 @@ from sglang.srt.managers.io_struct import (
     ElasticScaleUpdateReq,
     EmbeddingReqInput,
     EncoderDispatchErrorReq,
+    EncoderRegistryUpdateReq,
     FreezeGCReq,
     GenerateReqInput,
     HealthCheckOutput,
@@ -668,6 +676,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     tokenized_generate_req_type = TokenizedGenerateReqInput
     batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
     canary_info_hook: Optional[CanaryInfoTokenizerManagerHook] = None
+    # Set by init_disaggregation on a language-only server.
+    mm_receiver: Optional[MMReceiverBase] = None
+    # Set by maybe_init_epd_prefix_prewarm on an EPD P under the SM90 switch.
+    epd_prefix_prewarm: Optional[EpdPrefixPrewarmLauncher] = None
 
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
@@ -799,6 +811,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
         self.maybe_init_router_registration()
+        self.maybe_init_encoder_registry_subscription()
+
+    def maybe_init_encoder_registry_subscription(self):
+        """Subscribe an idle multi-tokenizer worker to the router's encoder
+        snapshots; a lazily started receive loop would deliver the first one
+        only after a request's dispatch."""
+        if self.encoder_registry_ready is not None:
+            self.auto_create_handle_loop()
 
     def init_model_config(self):
         server_args = self.server_args
@@ -824,6 +844,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def init_tokenizer_and_processor(self):
         server_args = self.server_args
+        if self.model_config.is_multimodal or dsv41_sm90_on("runtime"):
+            # Avoid nested parallelism when HTTP workers offload long-prompt
+            # encodes or multimodal language-only workers load a text tokenizer.
+            os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
         # Initialize tokenizer and processor
         if self.model_config.is_multimodal and not get_disagg().language_model_only:
@@ -971,6 +995,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
+        self.encoder_dispatches: Dict[str, EncodeDispatch] = {}
         self.event_loop = None
         self.asyncio_tasks = set()
         # Keep pending LoRA release tasks alive.
@@ -1088,6 +1113,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Encoder Disaggregation
         self.encoder_bootstrap_server = None
+        # Set only on a multi-tokenizer worker, whose registry the router owns.
+        self.encoder_registry_ready: Optional[asyncio.Event] = None
+        self._encoder_registry_version = -1
+        self.epd_decode_meta_only = False
         self.mm_needs_remote_encoder = (
             get_disagg().language_only
             and is_encoderless_language_only_model(
@@ -1104,16 +1133,42 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # list.  Pre-populated with static --encoder-urls so the legacy
             # CLI flag still works (alongside dynamic registrations).
             self.encoder_urls: List[str] = list(get_disagg().encoder_urls)
-            self.encoder_bootstrap_server = EncoderBootstrapServer(
-                host=get_serving().host,
-                port=get_disagg().encoder_bootstrap_port,
-                urls=self.encoder_urls,
-            )
+            if start_pd_bootstrap_service or not dsv41_sm90_on("epd"):
+                self.encoder_bootstrap_server = EncoderBootstrapServer(
+                    host=get_serving().host,
+                    port=get_disagg().encoder_bootstrap_port,
+                    urls=self.encoder_urls,
+                )
+            else:
+                # MultiTokenizerRouter binds the registration port and sends
+                # versioned snapshots over the result IPC.
+                self.encoder_registry_ready = asyncio.Event()
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,
                 hf_config=self.model_config.hf_config,
                 encode_urls=self.encoder_urls,
+            )
+            self.epd_decode_meta_only = epd_decode_uses_meta_only(
+                get_disagg(), self.mm_receiver
+            )
+            self.maybe_init_epd_prefix_prewarm()
+
+    def maybe_init_epd_prefix_prewarm(self):
+        """EPD prefill: prefill an image request's leading text while it encodes."""
+        image_token_id = getattr(self.model_config.hf_config, "image_token_id", None)
+        if (
+            dsv41_sm90_on("epd")
+            and dsv41_sm90_role() == "prefill"
+            and image_token_id is not None
+            # Only these keep the image request in the scheduler, whose receiver
+            # holds it and keeps the prewarm's radix insert.
+            and get_disagg().encoder_transfer_backend
+            in ("zmq_to_scheduler", "mooncake")
+        ):
+            self.epd_prefix_prewarm = EpdPrefixPrewarmLauncher(
+                image_token_id=image_token_id,
+                page_size=get_schedule().page_size,
             )
 
     def init_metric_collector_watchdog(self):
@@ -1179,6 +1234,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 (ActiveRanksOutput, self.update_active_ranks),
                 (ElasticScaleUpdateReq, self.forward_elastic_scale_update),
                 (PauseContinueBroadcastReq, self._handle_pause_continue_broadcast),
+                (EncoderRegistryUpdateReq, self._handle_encoder_registry_update),
             ]
         )
         self.init_communicators()
@@ -1249,6 +1305,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             state.waiting_at_pause_gate = True
         try:
             if get_disagg().language_only:
+                await self._wait_for_encoder_registry(obj)
                 self._handle_epd_disaggregation_encode_request(obj)
 
             # Log the request
@@ -1272,6 +1329,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state = self.rid_to_state[obj.rid]
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
+                    if self.epd_prefix_prewarm is not None and isinstance(
+                        obj, GenerateReqInput
+                    ):
+                        self.epd_prefix_prewarm.maybe_launch(
+                            obj, tokenized_obj, self.generate_request
+                        )
                     await self._send_with_disconnect_monitor(
                         self._send_one_request(tokenized_obj), obj, request
                     )
@@ -1629,17 +1692,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     in ["zmq_to_scheduler", "mooncake"]
                     and not obj.need_wait_for_mm_inputs
                 ):
-                    # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
-                    # to encoder (e.g., only one image), process locally like non-language_only mode
-                    _reject_local_mm_without_encoder(
-                        mm_needs_remote_encoder=self.mm_needs_remote_encoder
-                    )
-                    mm_inputs = await self.mm_processor.process_mm_data_async(
-                        image_data=obj.image_data,
-                        audio_data=obj.audio_data,
-                        input_text=mm_processor_input,
-                        request_obj=obj,
-                    )
+                    if self._epd_fetches_meta(obj) and self._epd_should_dispatch(obj):
+                        mm_inputs = await self._fetch_epd_decode_mm_inputs(
+                            obj, mm_processor_input
+                        )
+                    if mm_inputs is None and not obj.need_wait_for_mm_inputs:
+                        # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
+                        # to encoder (e.g., only one image), process locally like non-language_only mode
+                        _reject_local_mm_without_encoder(
+                            mm_needs_remote_encoder=self.mm_needs_remote_encoder
+                        )
+                        mm_inputs = await self.mm_processor.process_mm_data_async(
+                            image_data=obj.image_data,
+                            audio_data=obj.audio_data,
+                            input_text=mm_processor_input,
+                            request_obj=obj,
+                        )
 
                 if mm_inputs and mm_inputs.input_ids is not None:
                     input_ids = mm_inputs.input_ids
@@ -1678,6 +1746,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             isinstance(obj, GenerateReqInput) and bool(obj.need_wait_for_mm_inputs)
         )
         self._validate_one_request(obj, input_ids, is_multimodal=is_multimodal)
+        await self._await_encoder_routing(obj)
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
@@ -2385,11 +2454,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 routing_key=obj.routing_key,
                 token_type_ids=token_type_ids,
                 need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
+                encoder_req_id=obj.encoder_req_id,
                 num_items_assigned=obj.num_items_assigned,
+                mm_encoder_spans=obj.mm_encoder_spans,
                 multi_item_delimiter_indices=obj.multi_item_delimiter_indices,
                 token_indices_to_pool=obj.token_indices_to_pool,
                 encoder_urls=obj.encoder_urls,
                 mm_routing_labels=obj.mm_routing_labels_by_modality(),
+                epd_prefix_prewarm=obj.epd_prefix_prewarm,
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
@@ -3356,6 +3428,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Not registered yet: the request may still be in the HTTP backlog.
                 self.pending_aborts.record(rid)
                 return
+        if self.mm_receiver is not None:
+            self.mm_receiver.release_aborted_images(
+                self.rid_to_state.values(), rid, abort_all
+            )
         req = AbortReq(
             rid=rid,
             abort_all=abort_all,
@@ -3443,6 +3519,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if self._pause_continue_future and not self._pause_continue_future.done():
             self._pause_continue_future.set_result(True)
             self._pause_continue_future = None
+
+    def _handle_encoder_registry_update(self, obj: EncoderRegistryUpdateReq):
+        if obj.version <= self._encoder_registry_version:
+            return
+        self._encoder_registry_version = obj.version
+        # In place: the MM receiver holds this same list.
+        self.encoder_urls[:] = obj.urls
+        if self.encoder_registry_ready is not None:
+            self.encoder_registry_ready.set()
+        logger.info(
+            "Encoder registry synchronized: version=%s, encoders=%s",
+            obj.version,
+            obj.urls,
+        )
 
     async def update_weights_from_disk(
         self,
@@ -3592,10 +3682,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Abort the request if the client is disconnected.
         async def abort_request():
             await asyncio.sleep(2)
-            rids = [obj.rid] if obj.is_single else obj.rid
-            for rid in rids:
-                if rid in self.rid_to_state:
-                    self.abort_request(rid)
+            owners = [obj] if obj.is_single else [obj[i] for i in range(len(obj.rid))]
+            for owner in owners:
+                state = self.rid_to_state.get(owner.rid)
+                # A finished stream's delayed cleanup can run after the client
+                # reused its rid: cancel only this handler's own request.
+                if state is not None and state.obj is owner:
+                    self.abort_request(owner.rid)
 
         background_tasks = BackgroundTasks()
         background_tasks.add_task(abort_request)
@@ -3682,265 +3775,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     index=i,
                 )
 
-            # Build meta_info and return value
-            meta_info = {
-                "id": rid,
-                "finish_reason": recv_obj.finished_reasons[i],
-                "prompt_tokens": request_stats.prompt_tokens,
-                "weight_version": self.config_value("weight_version"),
-                "num_retractions": request_stats.retraction_count,
-            }
-
-            if self.enable_metrics:
-                meta_info.update(_scheduler_time_stats(request_stats).to_meta_info())
-
-            if getattr(state.obj, "return_logprob", False):
-                self.convert_logprob_style(
-                    meta_info,
-                    state,
-                    state.obj.top_logprobs_num,
-                    _requested_token_ids(state.obj),
-                    state.obj.return_text_in_logprobs and not self.skip_tokenizer_init,
-                    recv_obj,
-                    i,
-                    finished=recv_obj.finished_reasons[i] is not None,
+            try:
+                out_dict = self._build_batch_output_item(
+                    recv_obj=recv_obj,
+                    i=i,
+                    rid=rid,
+                    state=state,
+                    customized_info=customized_info,
+                    request_stats=request_stats,
                 )
-            if (
-                isinstance(state.obj, GenerateReqInput)
-                and state.obj.return_sampling_mask
-            ):
-                output_sampling_mask = recv_obj.output_token_sampling_mask
-                _add_sampling_mask_to_meta_info(
-                    meta_info,
-                    state,
-                    None if output_sampling_mask is None else output_sampling_mask[i],
-                    finished=recv_obj.finished_reasons[i] is not None,
-                )
-
-            if not isinstance(recv_obj, BatchEmbeddingOutput):
-                meta_info.update(
-                    {
-                        "reasoning_tokens": recv_obj.reasoning_tokens[i],
-                        "completion_tokens": recv_obj.completion_tokens[i],
-                        "cached_tokens": request_stats.cached_tokens,
-                    }
-                )
-                if (
-                    recv_obj.weight_versions is not None
-                    and (spans := recv_obj.weight_versions[i]) is not None
-                ):
-                    add_weight_versions_to_meta_info(
-                        meta_info,
-                        spans,
-                        num_output_tokens=recv_obj.completion_tokens[i],
+            except Exception:
+                # handle_loop serves every request and kills the server on any
+                # exception, so a request whose output cannot be built fails alone.
+                state.out_list.append(
+                    self._fail_request_on_output_error(
+                        recv_obj=recv_obj, i=i, rid=rid, state=state
                     )
-                if recv_obj.prefill_weight_versions and (
-                    prefill_spans := recv_obj.prefill_weight_versions[i]
-                ):
-                    meta_info["prefill_weight_versions"] = weight_version_spans_to_json(
-                        prefill_spans
-                    )
-                meta_info["cached_tokens_details"] = request_stats.cached_tokens_details
-                if customized_info is not None:
-                    self.update_request_meta_info(
-                        meta_info,
-                        state,
-                        customized_info,
-                        i,
-                        recv_obj.finished_reasons[i],
-                    )
-
-                # Add multimodal prompt token counts only for requests that
-                # actually consumed them, so plain-text meta_info stays unchanged.
-                if request_stats.image_tokens:
-                    meta_info["image_tokens"] = request_stats.image_tokens
-                if request_stats.audio_tokens:
-                    meta_info["audio_tokens"] = request_stats.audio_tokens
-                if request_stats.video_tokens:
-                    meta_info["video_tokens"] = request_stats.video_tokens
-
-            if getattr(recv_obj, "output_hidden_states", None):
-                hidden_states = recv_obj.output_hidden_states[i]
-                if hidden_states is not None:
-                    meta_info["hidden_states"] = hidden_states
-            if getattr(recv_obj, "routed_experts", None):
-                val = recv_obj.routed_experts[i]
-                if val is not None:
-                    # BatchStrOutput is pre-encoded by the detokenizer;
-                    # BatchTokenIDOutput (skip_tokenizer_init) bypasses it.
-                    if isinstance(val, torch.Tensor):
-                        val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
-                    meta_info["routed_experts"] = val
-            if getattr(recv_obj, "indexer_topk", None):
-                val = recv_obj.indexer_topk[i]
-                if val is not None:
-                    if isinstance(val, torch.Tensor):
-                        val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
-                    meta_info["indexer_topk"] = val
-            if getattr(recv_obj, "dp_ranks", None):
-                meta_info["dp_rank"] = recv_obj.dp_ranks[i]
-
-            state.finished = recv_obj.finished_reasons[i] is not None
-
-            # Must run after meta_info is fully populated.
-            beam_out_dict = try_build_beam_search_out_dict(recv_obj, i, meta_info)
-
-            if beam_out_dict is not None:
-                out_dict = beam_out_dict
-            elif isinstance(recv_obj, BatchStrOutput):
-                # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
-                is_stream = getattr(state.obj, "stream", False)
-                incremental = is_stream and self.incremental_streaming_output
-                delta_text = recv_obj.output_strs[i]
-                delta_output_ids = list(row_output_ids(recv_obj, i))
-                output_offset = state.last_output_offset
-                state.append_text(delta_text)
-                state.output_ids.extend(delta_output_ids)
-
-                if is_stream:
-                    if incremental:
-                        output_token_ids = delta_output_ids
-                        _slice_streaming_output_meta_info(
-                            meta_info,
-                            output_offset,
-                            state.customized_info_accumulated.keys(),
-                        )
-                        state.last_output_offset = len(state.output_ids)
-                        out_dict = {
-                            "text": delta_text,
-                            "output_ids": output_token_ids,
-                            "meta_info": meta_info,
-                        }
-                    elif state.finished:
-                        out_dict = {
-                            "text": state.get_text(),
-                            "output_ids": state.output_ids.copy(),
-                            "meta_info": meta_info,
-                        }
-                    else:
-                        # Non-incremental intermediate: pass reference (no
-                        # copy) and defer text to _wait_one_response to avoid
-                        # O(n) per-step cost that compounds to O(n^2).
-                        out_dict = {
-                            "text": None,
-                            "output_ids": state.output_ids,
-                            "meta_info": meta_info,
-                        }
-                elif state.finished:
-                    out_dict = {
-                        "text": state.get_text(),
-                        "output_ids": state.output_ids.copy(),
-                        "meta_info": meta_info,
-                    }
-                else:
-                    out_dict = None
-                if out_dict is not None and state.prompt_token_ids is not None:
-                    out_dict["prompt_token_ids"] = state.prompt_token_ids
-            elif isinstance(recv_obj, BatchTokenIDOutput):
-                is_stream = getattr(state.obj, "stream", False)
-                incremental = is_stream and self.incremental_streaming_output
-                delta_output_ids = list(row_output_ids(recv_obj, i))
-                output_offset = state.last_output_offset
-                state.output_ids.extend(delta_output_ids)
-
-                if is_stream:
-                    if incremental:
-                        output_token_ids = delta_output_ids
-                        _slice_streaming_output_meta_info(
-                            meta_info,
-                            output_offset,
-                            state.customized_info_accumulated.keys(),
-                        )
-                        state.last_output_offset = len(state.output_ids)
-                        out_dict = {
-                            "output_ids": output_token_ids,
-                            "meta_info": meta_info,
-                        }
-                    elif state.finished:
-                        out_dict = {
-                            "output_ids": state.output_ids.copy(),
-                            "meta_info": meta_info,
-                        }
-                    else:
-                        out_dict = {
-                            "output_ids": state.output_ids,
-                            "meta_info": meta_info,
-                        }
-                elif state.finished:
-                    out_dict = {
-                        "output_ids": state.output_ids.copy(),
-                        "meta_info": meta_info,
-                    }
-                else:
-                    out_dict = None
-                if out_dict is not None and state.prompt_token_ids is not None:
-                    out_dict["prompt_token_ids"] = state.prompt_token_ids
-            else:
-                assert isinstance(recv_obj, BatchEmbeddingOutput)
-                embedding = recv_obj.embeddings[i]
-                if (
-                    recv_obj.tensor_embeddings is not None
-                    and recv_obj.tensor_embeddings[i] is not None
-                ):
-                    embedding = recv_obj.tensor_embeddings[i]
-                out_dict = {
-                    "embedding": embedding,
-                    "meta_info": meta_info,
-                }
-                # Unpack pooled hidden states (PHS).
-                # See paired sender logic in output_streamer.py.
-                #   Stacked:     len == 1 and N > 1 → unwrap the tensor
-                #   Non-stacked: len == N → index directly
-                pooled_hidden_states = recv_obj.pooled_hidden_states
-                if pooled_hidden_states is not None:
-                    if len(pooled_hidden_states) == 1 and len(recv_obj.rids) > 1:
-                        pooled_hidden_states = pooled_hidden_states[0]
-                    if pooled_hidden_states[i] is not None:
-                        out_dict["pooled_hidden_state"] = pooled_hidden_states[i]
-
-            # Set first_token_time on the first output batch.
-            # This is the single write point for first_token_time.
-            first_output_time = None
-            if state.time_stats.first_token_time == 0.0:
-                first_output_time = time.perf_counter()
-                state.time_stats.set_first_token_time(
-                    ts=self._get_scheduler_first_token_time(state, request_stats)
-                    or first_output_time
                 )
-                state.time_stats.set_last_time(ts=first_output_time)
-
-            if state.finished:
-                span_attrs = (
-                    self.convert_to_span_attrs(state, recv_obj, i, request_stats)
-                    if state.time_stats.trace_ctx.tracing_enable
-                    else None
-                )
-                # Reuse the first batch's arrival time: a streaming request that
-                # finishes in its first output has no decode interval.
-                state.time_stats.set_finished_time(
-                    ts=first_output_time, span_attrs=span_attrs
-                )
-                meta_info["e2e_latency"] = state.time_stats.get_e2e_latency()
-
-                if get_spec().speculative_algorithm:
-                    self._calculate_spec_decoding_metrics(meta_info, recv_obj, i)
-                if self.enable_metrics:
-                    completion_tokens = (
-                        recv_obj.completion_tokens[i]
-                        if not isinstance(recv_obj, BatchEmbeddingOutput)
-                        else 0
-                    )
-                    meta_info.update(
-                        state.time_stats.convert_to_output_meta_info(
-                            _scheduler_time_stats(request_stats),
-                            completion_tokens,
-                            num_retractions=request_stats.retraction_count,
-                        )
-                    )
-
-                del self.rid_to_state[rid]
-
-                self._release_lora_once(state)
+                pending_notify[rid] = state
+                continue
 
             if out_dict is not None:
                 state.out_list.append(out_dict)
@@ -3965,6 +3818,329 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # handle_loop awaits next recv immediately
         for s in pending_notify.values():
             s.event.set()
+
+    def _build_batch_output_item(
+        self,
+        *,
+        recv_obj: Union[
+            BatchStrOutput,
+            BatchEmbeddingOutput,
+            BatchTokenIDOutput,
+        ],
+        i: int,
+        rid: str,
+        state: ReqState,
+        customized_info: Optional[dict],
+        request_stats: RequestOutputStats,
+    ) -> Optional[dict]:
+        """Update one request's state from a batch output; return what its waiter gets."""
+        # Build meta_info and return value
+        meta_info = {
+            "id": rid,
+            "finish_reason": recv_obj.finished_reasons[i],
+            "prompt_tokens": request_stats.prompt_tokens,
+            "weight_version": self.config_value("weight_version"),
+            "num_retractions": request_stats.retraction_count,
+        }
+
+        if self.enable_metrics:
+            meta_info.update(_scheduler_time_stats(request_stats).to_meta_info())
+
+        if getattr(state.obj, "return_logprob", False):
+            self.convert_logprob_style(
+                meta_info,
+                state,
+                state.obj.top_logprobs_num,
+                _requested_token_ids(state.obj),
+                state.obj.return_text_in_logprobs and not self.skip_tokenizer_init,
+                recv_obj,
+                i,
+                finished=recv_obj.finished_reasons[i] is not None,
+            )
+        if isinstance(state.obj, GenerateReqInput) and state.obj.return_sampling_mask:
+            output_sampling_mask = recv_obj.output_token_sampling_mask
+            _add_sampling_mask_to_meta_info(
+                meta_info,
+                state,
+                None if output_sampling_mask is None else output_sampling_mask[i],
+                finished=recv_obj.finished_reasons[i] is not None,
+            )
+
+        if not isinstance(recv_obj, BatchEmbeddingOutput):
+            meta_info.update(
+                {
+                    "reasoning_tokens": recv_obj.reasoning_tokens[i],
+                    "completion_tokens": recv_obj.completion_tokens[i],
+                    "cached_tokens": request_stats.cached_tokens,
+                }
+            )
+            if (
+                recv_obj.weight_versions is not None
+                and (spans := recv_obj.weight_versions[i]) is not None
+            ):
+                add_weight_versions_to_meta_info(
+                    meta_info,
+                    spans,
+                    num_output_tokens=recv_obj.completion_tokens[i],
+                )
+            if recv_obj.prefill_weight_versions and (
+                prefill_spans := recv_obj.prefill_weight_versions[i]
+            ):
+                meta_info["prefill_weight_versions"] = weight_version_spans_to_json(
+                    prefill_spans
+                )
+            meta_info["cached_tokens_details"] = request_stats.cached_tokens_details
+            if customized_info is not None:
+                self.update_request_meta_info(
+                    meta_info,
+                    state,
+                    customized_info,
+                    i,
+                    recv_obj.finished_reasons[i],
+                )
+
+            # Add multimodal prompt token counts only for requests that
+            # actually consumed them, so plain-text meta_info stays unchanged.
+            if request_stats.image_tokens:
+                meta_info["image_tokens"] = request_stats.image_tokens
+            if request_stats.audio_tokens:
+                meta_info["audio_tokens"] = request_stats.audio_tokens
+            if request_stats.video_tokens:
+                meta_info["video_tokens"] = request_stats.video_tokens
+
+        if getattr(recv_obj, "output_hidden_states", None):
+            hidden_states = recv_obj.output_hidden_states[i]
+            if hidden_states is not None:
+                meta_info["hidden_states"] = hidden_states
+        if getattr(recv_obj, "routed_experts", None):
+            val = recv_obj.routed_experts[i]
+            if val is not None:
+                # BatchStrOutput is pre-encoded by the detokenizer;
+                # BatchTokenIDOutput (skip_tokenizer_init) bypasses it.
+                if isinstance(val, torch.Tensor):
+                    val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
+                meta_info["routed_experts"] = val
+        if getattr(recv_obj, "indexer_topk", None):
+            val = recv_obj.indexer_topk[i]
+            if val is not None:
+                if isinstance(val, torch.Tensor):
+                    val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
+                meta_info["indexer_topk"] = val
+        if getattr(recv_obj, "dp_ranks", None):
+            meta_info["dp_rank"] = recv_obj.dp_ranks[i]
+
+        state.finished = recv_obj.finished_reasons[i] is not None
+
+        # Must run after meta_info is fully populated.
+        beam_out_dict = try_build_beam_search_out_dict(recv_obj, i, meta_info)
+
+        if beam_out_dict is not None:
+            out_dict = beam_out_dict
+        elif isinstance(recv_obj, BatchStrOutput):
+            # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
+            is_stream = getattr(state.obj, "stream", False)
+            incremental = is_stream and self.incremental_streaming_output
+            delta_text = recv_obj.output_strs[i]
+            delta_output_ids = list(row_output_ids(recv_obj, i))
+            output_offset = state.last_output_offset
+            state.append_text(delta_text)
+            state.output_ids.extend(delta_output_ids)
+
+            if is_stream:
+                if incremental:
+                    output_token_ids = delta_output_ids
+                    _slice_streaming_output_meta_info(
+                        meta_info,
+                        output_offset,
+                        state.customized_info_accumulated.keys(),
+                    )
+                    state.last_output_offset = len(state.output_ids)
+                    out_dict = {
+                        "text": delta_text,
+                        "output_ids": output_token_ids,
+                        "meta_info": meta_info,
+                    }
+                elif state.finished:
+                    out_dict = {
+                        "text": state.get_text(),
+                        "output_ids": state.output_ids.copy(),
+                        "meta_info": meta_info,
+                    }
+                else:
+                    # Non-incremental intermediate: pass reference (no
+                    # copy) and defer text to _wait_one_response to avoid
+                    # O(n) per-step cost that compounds to O(n^2).
+                    out_dict = {
+                        "text": None,
+                        "output_ids": state.output_ids,
+                        "meta_info": meta_info,
+                    }
+            elif state.finished:
+                out_dict = {
+                    "text": state.get_text(),
+                    "output_ids": state.output_ids.copy(),
+                    "meta_info": meta_info,
+                }
+            else:
+                out_dict = None
+            if out_dict is not None and state.prompt_token_ids is not None:
+                out_dict["prompt_token_ids"] = state.prompt_token_ids
+        elif isinstance(recv_obj, BatchTokenIDOutput):
+            is_stream = getattr(state.obj, "stream", False)
+            incremental = is_stream and self.incremental_streaming_output
+            delta_output_ids = list(row_output_ids(recv_obj, i))
+            output_offset = state.last_output_offset
+            state.output_ids.extend(delta_output_ids)
+
+            if is_stream:
+                if incremental:
+                    output_token_ids = delta_output_ids
+                    _slice_streaming_output_meta_info(
+                        meta_info,
+                        output_offset,
+                        state.customized_info_accumulated.keys(),
+                    )
+                    state.last_output_offset = len(state.output_ids)
+                    out_dict = {
+                        "output_ids": output_token_ids,
+                        "meta_info": meta_info,
+                    }
+                elif state.finished:
+                    out_dict = {
+                        "output_ids": state.output_ids.copy(),
+                        "meta_info": meta_info,
+                    }
+                else:
+                    out_dict = {
+                        "output_ids": state.output_ids,
+                        "meta_info": meta_info,
+                    }
+            elif state.finished:
+                out_dict = {
+                    "output_ids": state.output_ids.copy(),
+                    "meta_info": meta_info,
+                }
+            else:
+                out_dict = None
+            if out_dict is not None and state.prompt_token_ids is not None:
+                out_dict["prompt_token_ids"] = state.prompt_token_ids
+        else:
+            assert isinstance(recv_obj, BatchEmbeddingOutput)
+            embedding = recv_obj.embeddings[i]
+            if (
+                recv_obj.tensor_embeddings is not None
+                and recv_obj.tensor_embeddings[i] is not None
+            ):
+                embedding = recv_obj.tensor_embeddings[i]
+            out_dict = {
+                "embedding": embedding,
+                "meta_info": meta_info,
+            }
+            # Unpack pooled hidden states (PHS).
+            # See paired sender logic in output_streamer.py.
+            #   Stacked:     len == 1 and N > 1 → unwrap the tensor
+            #   Non-stacked: len == N → index directly
+            pooled_hidden_states = recv_obj.pooled_hidden_states
+            if pooled_hidden_states is not None:
+                if len(pooled_hidden_states) == 1 and len(recv_obj.rids) > 1:
+                    pooled_hidden_states = pooled_hidden_states[0]
+                if pooled_hidden_states[i] is not None:
+                    out_dict["pooled_hidden_state"] = pooled_hidden_states[i]
+
+        # Set first_token_time on the first output batch.
+        # This is the single write point for first_token_time.
+        first_output_time = None
+        if state.time_stats.first_token_time == 0.0:
+            first_output_time = time.perf_counter()
+            state.time_stats.set_first_token_time(
+                ts=self._get_scheduler_first_token_time(state, request_stats)
+                or first_output_time
+            )
+            state.time_stats.set_last_time(ts=first_output_time)
+
+        if state.finished:
+            span_attrs = (
+                self.convert_to_span_attrs(state, recv_obj, i, request_stats)
+                if state.time_stats.trace_ctx.tracing_enable
+                else None
+            )
+            # Reuse the first batch's arrival time: a streaming request that
+            # finishes in its first output has no decode interval.
+            state.time_stats.set_finished_time(
+                ts=first_output_time, span_attrs=span_attrs
+            )
+            meta_info["e2e_latency"] = state.time_stats.get_e2e_latency()
+
+            if get_spec().speculative_algorithm:
+                self._calculate_spec_decoding_metrics(meta_info, recv_obj, i)
+            if self.enable_metrics:
+                completion_tokens = (
+                    recv_obj.completion_tokens[i]
+                    if not isinstance(recv_obj, BatchEmbeddingOutput)
+                    else 0
+                )
+                meta_info.update(
+                    state.time_stats.convert_to_output_meta_info(
+                        _scheduler_time_stats(request_stats),
+                        completion_tokens,
+                        num_retractions=request_stats.retraction_count,
+                    )
+                )
+
+            if self.mm_receiver is not None:
+                self.mm_receiver.release_completed_images(state.obj)
+            del self.rid_to_state[rid]
+
+            self._release_lora_once(state)
+
+        return out_dict
+
+    def _fail_request_on_output_error(
+        self,
+        *,
+        recv_obj: Union[
+            BatchStrOutput,
+            BatchEmbeddingOutput,
+            BatchTokenIDOutput,
+        ],
+        i: int,
+        rid: str,
+        state: ReqState,
+    ) -> dict:
+        """Finish a request whose batch output raised with an internal error; the
+        scheduler is told to abort it when it is still running there."""
+        logger.error(
+            f"Failed to process the output of request {rid=}; aborting it.\n"
+            f"{traceback.format_exc()}"
+        )
+        if rid in self.rid_to_state:
+            if recv_obj.finished_reasons[i] is None:
+                self.abort_request(rid)
+            del self.rid_to_state[rid]
+            self._release_lora_once(state)
+        state.finished = True
+        if not state.time_stats.finished_time:
+            state.time_stats.set_finished_time()
+        meta_info = {
+            "id": rid,
+            "finish_reason": {
+                "type": "abort",
+                "message": f"Internal error processing the output of request {rid}",
+                "status_code": HTTPStatus.INTERNAL_SERVER_ERROR,
+                "err_type": "InternalServerError",
+            },
+            "weight_version": self.config_value("weight_version"),
+            "e2e_latency": state.time_stats.get_e2e_latency(),
+            "completion_tokens": len(state.output_ids),
+        }
+        incremental = (
+            getattr(state.obj, "stream", False) and self.incremental_streaming_output
+        )
+        return {
+            "text": "" if incremental else state.get_text(),
+            "output_ids": [] if incremental else state.output_ids.copy(),
+            "meta_info": meta_info,
+        }
 
     @staticmethod
     def _get_scheduler_first_token_time(
@@ -4704,6 +4880,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 recv_obj.rid,
             )
             return
+        if self.mm_receiver is not None:
+            self.mm_receiver.release_aborted_images((state,), recv_obj.rid)
         state.finished = True
         state.time_stats.set_finished_time()
 
@@ -5238,14 +5416,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             "Failed to abort request %s during cleanup", rid
                         )
                 else:
+                    if self.mm_receiver is not None:
+                        self.mm_receiver.release_aborted_images((state,), rid)
                     del self.rid_to_state[rid]
                     self._release_lora_once(state)
+            self.encoder_dispatches.pop(rid, None)
             dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
             if dispatch_ready is not None:
                 dispatch_ready.set()
 
     def _forward_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
-        if error.rid in self.rid_to_state:
+        state = self.rid_to_state.get(error.rid)
+        # A reused rid's new request must not take its predecessor's error.
+        if state is not None and (
+            error.encoder_req_id is None
+            or error.encoder_req_id == state.obj.encoder_req_id
+        ):
             self._dispatch_to_scheduler(error)
 
     def _schedule_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
@@ -5278,37 +5464,106 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
         return total_mm_items >= envs.SGLANG_ENCODER_DISPATCH_MIN_ITEMS.get()
 
+    def _epd_should_dispatch(self, obj: GenerateReqInput) -> bool:
+        if get_disagg().enable_adaptive_dispatch_to_encoder:
+            return self._should_dispatch_to_encoder(obj)
+        return True
+
+    def _epd_fetches_meta(self, obj: GenerateReqInput) -> bool:
+        return self.epd_decode_meta_only and epd_meta_covers_request(obj)
+
+    async def _fetch_epd_decode_mm_inputs(self, obj: GenerateReqInput, prompt):
+        """Rebuild decode mm_inputs from encoder metadata; when that fails,
+        dispatch the encode so the layout still comes from the encoder that
+        prefill used, never from tokenizer-local preprocessing."""
+        mm_inputs = await self.mm_receiver.fetch_mm_meta_inputs(
+            request_obj=obj,
+            mm_processor=self.mm_processor,
+            prompt=prompt,
+        )
+        if mm_inputs is None:
+            logger.warning(
+                "Encoder preprocess meta not available for %s, "
+                "dispatching the encode instead",
+                obj.rid,
+            )
+            self._dispatch_epd_encode(obj)
+        return mm_inputs
+
+    def _dispatch_epd_encode(self, obj: GenerateReqInput) -> None:
+        obj.need_wait_for_mm_inputs = True
+        if get_disagg().encoder_transfer_backend not in [
+            "zmq_to_scheduler",
+            "mooncake",
+        ]:
+            return
+        time_stats_json = None
+        if self.enable_trace:
+            state = self.rid_to_state.get(obj.rid)
+            if state is not None:
+                time_stats_json = state.time_stats.encode_json()
+
+        dispatch = self.mm_receiver.send_encode_request(
+            obj,
+            time_stats_json=time_stats_json,
+            on_dispatch_error=self._schedule_encoder_dispatch_error,
+        )
+        if dispatch is not None:
+            self.encoder_dispatch_ready[obj.rid] = dispatch.scheduler_ready
+            self.encoder_dispatches[obj.rid] = dispatch
+        elif self.mm_receiver.dsv41_epd:
+            # No encoder is registered (none yet, or all evicted). A V4.1
+            # language-only server builds no vision tower: processing the
+            # images locally failed the scheduler and took the server down.
+            raise fastapi.HTTPException(
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                detail="No encoder is available for this multimodal request.",
+            )
+
+    async def _await_encoder_routing(self, obj) -> None:
+        """Hold the scheduler copy until every /encode part is on a connected
+        encoder, so a part moved after a failed connect is looked up there."""
+        dispatch = self.encoder_dispatches.pop(obj.rid, None)
+        if dispatch is not None and not await dispatch.wait_for_routing():
+            logger.warning(
+                "Encoder dispatch for %s did not settle; scheduling with the "
+                "routing as planned",
+                obj.rid,
+            )
+
+    async def _wait_for_encoder_registry(self, obj) -> None:
+        """A worker's first multimodal request waits for the router's first
+        encoder snapshot instead of reading an empty registry."""
+        if (
+            self.encoder_registry_ready is not None
+            and not self.encoder_registry_ready.is_set()
+            and isinstance(obj, GenerateReqInput)
+            and obj.contains_mm_input()
+            and self._epd_should_dispatch(obj)
+        ):
+            try:
+                await asyncio.wait_for(self.encoder_registry_ready.wait(), timeout=10)
+            except asyncio.TimeoutError as exc:
+                raise fastapi.HTTPException(
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    detail="The encoder registry has not reached this tokenizer worker.",
+                ) from exc
+
     def _handle_epd_disaggregation_encode_request(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ):
         """Handle EPD-disaggregation mode encoding request."""
         if isinstance(obj, GenerateReqInput) and obj.contains_mm_input():
-            # dispatch to encoder by default
-            should_dispatch = True
-            if get_disagg().enable_adaptive_dispatch_to_encoder:
-                should_dispatch = self._should_dispatch_to_encoder(obj)
+            should_dispatch = self._epd_should_dispatch(obj)
 
             # Set need_wait_for_mm_inputs flag based on whether we dispatch to encoder
             # This flag will be used in _tokenize_one_request to determine processing path
-            if should_dispatch:
-                obj.need_wait_for_mm_inputs = True
-                if get_disagg().encoder_transfer_backend in [
-                    "zmq_to_scheduler",
-                    "mooncake",
-                ]:
-                    time_stats_json = None
-                    if self.enable_trace:
-                        state = self.rid_to_state.get(obj.rid)
-                        if state is not None:
-                            time_stats_json = state.time_stats.encode_json()
-
-                    dispatch_ready = self.mm_receiver.send_encode_request(
-                        obj,
-                        time_stats_json=time_stats_json,
-                        on_dispatch_error=self._schedule_encoder_dispatch_error,
-                    )
-                    if dispatch_ready is not None:
-                        self.encoder_dispatch_ready[obj.rid] = dispatch_ready
+            if should_dispatch and self._epd_fetches_meta(obj):
+                # Decode fetches preprocess metadata in _tokenize_one_request
+                # and dispatches the encode there only if that fails.
+                obj.need_wait_for_mm_inputs = False
+            elif should_dispatch:
+                self._dispatch_epd_encode(obj)
             else:
                 obj.need_wait_for_mm_inputs = False
 

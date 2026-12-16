@@ -53,6 +53,7 @@ import uvloop
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
+    model_config_of,
     resolved_view,
     resolving_view,
 )
@@ -68,6 +69,11 @@ from sglang.srt.entrypoints.server_utils import (
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import (
+    apply_dsv41_sm90_launch_env,
+    dsv41_sm90_on,
+    initialize_dsv41_sm90,
+)
 from sglang.srt.managers.data_parallel_controller import (
     SCHEDULER_PIDS_ARG,
     run_data_parallel_controller_process,
@@ -155,6 +161,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cuda,
     is_mnnvl_fabric_device,
+    jit_manifest,
     kill_process_tree,
     maybe_reindex_device_id,
     normalize_serialized_named_tensor_payloads,
@@ -1265,6 +1272,18 @@ class Engine(EngineScoreMixin, EngineBase):
             restore_context(context_before_publish)
             raise
 
+        # Resolve before tokenizer/bootstrap construction, including opt-out
+        # rebuilds after a previous Engine enabled the process-local flags.
+        initialize_dsv41_sm90(
+            model_config=(
+                model_config_of(server_args)
+                if envs.SGLANG_OPT_DSV41_SM90.get()
+                else None
+            )
+        )
+        if dsv41_sm90_on("startup"):
+            jit_manifest.start_replay()
+
         # Launch scheduler processes
         # Passed only when there is one: this hook is an override point, and a
         # subclass written against the three-argument signature must keep working.
@@ -1479,6 +1498,13 @@ class Engine(EngineScoreMixin, EngineBase):
         )
         publish(server_args, role="tokenizer")
         self = cls.__new__(cls)
+        initialize_dsv41_sm90(
+            model_config=(
+                model_config_of(server_args)
+                if envs.SGLANG_OPT_DSV41_SM90.get()
+                else None
+            )
+        )
         self._attached = True
         self.server_args = server_args
         self.port_args = port_args
@@ -1939,6 +1965,13 @@ class Engine(EngineScoreMixin, EngineBase):
 
 def _set_envs_and_config(server_args: ServerArgs):
     cfg = resolving_view(server_args)
+    if envs.SGLANG_OPT_DSV41_SM90.get():
+        apply_dsv41_sm90_launch_env(
+            model_config=model_config_of(server_args),
+            disaggregation_mode=cfg.disaggregation_mode,
+            encoder_only=cfg.encoder_only,
+            attn_dp_size=cfg.attn_dp_size,
+        )
     # Set global environments
     # MNNVL fabric (GB200/GB300) multi-node: cross-node NVLink needs NCCL's
     # cuMem-based buffers and MNNVL transport. Default them on (user-set

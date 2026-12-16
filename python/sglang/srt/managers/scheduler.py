@@ -3895,9 +3895,13 @@ class Scheduler(
             ):
                 for item in recv_req.mm_inputs.mm_items:
                     mm_cleanup.callback(item.release_transport_proxies)
-            self._handle_generate_request(
-                recv_req, mm_cleanup, mm_input_error=mm_input_error
-            )
+            try:
+                self._handle_generate_request(
+                    recv_req, mm_cleanup, mm_input_error=mm_input_error
+                )
+            finally:
+                if self.mm_receiver is not None:
+                    self.mm_receiver.prewarm_registry.discard_for(recv_req)
 
     def _handle_generate_request(
         self,
@@ -4284,6 +4288,13 @@ class Scheduler(
             # the request now owns cleanup, including rejection after padding
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
+
+        # Settle prewarm accounting only after both elastic extra_key and
+        # multimodal cache namespace (mm_radix_ids / cache_salt) are bound.
+        if (
+            session_id is None or radix_native_session
+        ) and self.mm_receiver is not None:
+            self.mm_receiver.prewarm_registry.on_new_req(req, recv_req)
 
         # initialize before returning
         self.init_req_max_new_tokens(req)

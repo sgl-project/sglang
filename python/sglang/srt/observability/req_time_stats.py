@@ -417,6 +417,7 @@ class APIServerReqTimeStats(ReqTimeStatsBase):
     api_server_dispatch_time: float = 0.0
     api_server_dispatch_finish_time: float = 0.0
     response_sent_to_client_time: float = 0.0
+    mm_dispatch_time: float = 0.0
 
     def set_created_time(self, ts=None):
         ts = ts or time.perf_counter()
@@ -496,6 +497,9 @@ class APIServerReqTimeStats(ReqTimeStatsBase):
     def get_interval(self):
         return time.perf_counter() - self.last_time
 
+    def set_mm_dispatch_time(self, ts=None):
+        self.mm_dispatch_time = ts or time.perf_counter()
+
     def get_first_token_latency(self):
         return self.first_token_time - self.created_time
 
@@ -573,6 +577,14 @@ class APIServerReqTimeStats(ReqTimeStatsBase):
         if scheduler_time_stats is not None:
             meta_info.update(
                 self.get_ttft_breakdown(scheduler_time_stats, num_retractions)
+            )
+        mm_embedding_ready_time = getattr(
+            scheduler_time_stats, "mm_embedding_ready_time", None
+        )
+        if self.mm_dispatch_time > 0.0 and mm_embedding_ready_time is not None:
+            meta_info["encoder_time"] = (
+                mm_embedding_ready_time
+                - convert_time_to_realtime(self.mm_dispatch_time)
             )
         return meta_info
 
@@ -654,6 +666,7 @@ class SchedulerOutputTimeStats(
     forward_entry_time: Optional[float] = None
     prefill_finished_time: Optional[float] = None
     queue_time: float = 0.0
+    mm_embedding_ready_time: Optional[float] = None
 
     def to_meta_info(self) -> Dict[str, float]:
         return {
@@ -709,6 +722,9 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     # bootstrap sub-phase tracking (PD disagg)
     bootstrap_done_time: float = 0.0
 
+    # EPD: all encoder embedding parts received.
+    mm_embedding_ready_time: float = 0.0
+
     # only for request tracing
     scheduler_recv_time: float = 0.0
     last_chunked_prefill_finish_time: float = 0.0
@@ -739,11 +755,20 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def to_output_time_stats(self) -> Optional[SchedulerOutputTimeStats]:
         if not self.enable_metrics:
-            return None
+            return (
+                SchedulerOutputTimeStats(
+                    mm_embedding_ready_time=_stamped_realtime(
+                        self.mm_embedding_ready_time
+                    )
+                )
+                if self.mm_embedding_ready_time > 0.0
+                else None
+            )
         return SchedulerOutputTimeStats(
             queue_time=self.get_queueing_time(),
             forward_entry_time=_stamped_realtime(self.forward_entry_time),
             prefill_finished_time=_stamped_realtime(self.prefill_finished_time),
+            mm_embedding_ready_time=_stamped_realtime(self.mm_embedding_ready_time),
             storage_prefetch_wait=_finished_wait(
                 self.storage_prefetch_wait_s, self._storage_prefetch_wait
             ),

@@ -78,6 +78,7 @@ from fastapi.routing import APIRoute
 from pydantic import SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
+from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
@@ -154,9 +155,15 @@ from sglang.srt.entrypoints.systemone.serving import SystemOneServing
 from sglang.srt.entrypoints.uvicorn_worker_spawn import (
     skip_main_reimport_in_spawned_workers,
 )
-from sglang.srt.entrypoints.warmup import execute_warmups
+from sglang.srt.entrypoints.warmup import (
+    execute_warmups,
+    execute_warmups_once,
+    startup_warmup_names,
+    warmup_launch_key,
+)
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on, initialize_dsv41_sm90
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -295,6 +302,10 @@ async def init_multi_tokenizer() -> ServerArgs:
     port_args: PortArgs
 
     publish(server_args, role="tokenizer")
+    if envs.SGLANG_OPT_DSV41_SM90.get():
+        # The launcher resolved it for its own process only; the tokenizer
+        # manager built below reads it.
+        initialize_dsv41_sm90(model_config=model_config_of(server_args))
 
     # Create a new ipc name for the current process
     port_args.tokenizer_ipc_name = (
@@ -462,7 +473,26 @@ async def lifespan(fast_api_app: FastAPI):
         )
 
     # Execute custom warmups
-    if get_serving().warmups is not None:
+    if dsv41_sm90_on("startup"):
+        # The role's serving shapes compile before readiness, once per launch.
+        warmup_names = startup_warmup_names(
+            explicit=get_serving().warmups,
+            disaggregation_mode=get_disagg().disaggregation_mode,
+        )
+        if warmup_names:
+            await execute_warmups_once(
+                get_disagg().disaggregation_mode,
+                warmup_names,
+                _global_state.tokenizer_manager,
+                explicit=get_serving().warmups is not None,
+                launch_key=(
+                    None
+                    if getattr(fast_api_app, "is_single_tokenizer_mode", False)
+                    else warmup_launch_key(get_main_process_id())
+                ),
+            )
+            logger.info("Warmup ended")
+    elif get_serving().warmups is not None:
         await execute_warmups(
             get_disagg().disaggregation_mode,
             get_serving().warmups.split(","),

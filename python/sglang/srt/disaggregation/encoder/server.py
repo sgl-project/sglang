@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import contextlib
 import ctypes
 import hashlib
 import logging
@@ -8,7 +9,9 @@ import pickle
 import time
 import traceback
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import cached_property
 from http import HTTPStatus
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -22,16 +25,28 @@ from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import is_health_check_request
+from sglang.srt.disaggregation.encoder.mm_meta import (
+    MMMetaCache,
+    batch_leaves,
+    batch_meta_entries,
+    compute_mm_meta,
+)
 from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessor,
     EncoderPreprocessResult,
+    _build_mm_aux_data as _build_mm_aux_data,
     _convert,
     _mm_grid_attrs,
 )
 from sglang.srt.disaggregation.encoder.receiver import (
     EmbeddingData,
     is_epd_accelerator,
-    video_meta_attrs_for,
+)
+from sglang.srt.disaggregation.encoder.request_image_cache import (
+    RequestDigestCapacityError,
+    RequestImageCache,
+    RequestImageContentChangedError,
+    RequestScopeAbortedError,
 )
 from sglang.srt.distributed.parallel_state import (
     create_custom_parallel_group,
@@ -45,6 +60,7 @@ from sglang.srt.layers.dp_attention import (
     init_dp_gathered_buffer,
     initialize_dp_attention_flags,
 )
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on, initialize_dsv41_sm90
 from sglang.srt.managers.io_struct import (
     ProfileReq,
     ProfileReqType,
@@ -80,8 +96,10 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import (
     NetworkAddress,
     config_socket,
+    configure_zmq_tcp_keepalive,
     get_local_ip_auto,
     get_zmq_socket,
+    is_zmq_endpoint_ipv6,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,6 +155,29 @@ async def await_task_completion_on_cancel(task: asyncio.Future, operation: str):
                 exc_info=task.exception(),
             )
         raise
+
+
+async def _wait_zmq_tracker(tracker, timeout: float) -> None:
+    """Await a ZMQ MessageTracker without consuming a ThreadPoolExecutor thread.
+
+    With ``zmq_to_scheduler`` fan-out across TP ranks (e.g. 8 sends per part),
+    ``asyncio.to_thread(tracker.wait, ...)`` easily saturates Python's default
+    executor. Polling ``tracker.done`` keeps the zero-copy buffer pinned until
+    libzmq releases it while using zero worker threads.
+    """
+    if not hasattr(tracker, "done"):
+        await asyncio.get_running_loop().run_in_executor(None, tracker.wait, timeout)
+        return
+    if tracker.done:
+        return
+    deadline = time.monotonic() + timeout
+    poll_interval = 0.001
+    while not tracker.done:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise zmq.NotDone()
+        await asyncio.sleep(min(poll_interval, remaining))
+        poll_interval = min(poll_interval * 2.0, 0.01)
 
 
 class EncoderMetaRegistry:
@@ -221,6 +262,7 @@ class EncoderMetaRegistry:
         embedding_len: int,
         embedding_dim: int,
         error: Optional[str] = None,
+        error_code: Optional[int] = None,
     ) -> None:
         """Publish per-part metadata (or an error), wake waiters, arm the sweep."""
         meta = (
@@ -232,6 +274,8 @@ class EncoderMetaRegistry:
                 "embedding_dim": embedding_dim,
             }
         )
+        if error is not None and error_code is not None:
+            meta["error_code"] = int(error_code)
         async with rid_lock:
             self._rid_to_meta[req_id] = meta
             self._touch(req_id)
@@ -490,44 +534,45 @@ def _get_mm_feature(mm_inputs, modality):
     )
 
 
-def _normalize_aux_value(val):
-    """Normalize aux values to pickle types compatible with safe_pickle_loads.
+# Media items whose preprocess metadata /encode keeps for decode's
+# /preprocess_meta. Arbitrary; entries are a few hundred bytes.
+_MM_META_CACHE_ENTRIES = 4096
 
-    HF multimodal processors (e.g. Qwen3-VL/Omni) emit numpy arrays for
-    fields like ``video_timestamps`` / ``second_per_grid_ts``. ``numpy.*`` is
-    not in SafeUnpickler's allowlist, so the receiver would refuse to load
-    those payloads. Convert numpy values to torch tensors (numeric) or plain
-    Python lists (object dtype) before pickling.
+# Pinned relay for Mooncake sends of shm-cache hits; 4 GiB holds dozens of
+# full-size image spans. Arbitrary.
+_GC_SEND_STAGING_BYTES = 4096 * 1024 * 1024
+
+
+# Bound on a payload-free ZMQ ack; arbitrary, well above a live receiver's latency.
+_ENCODER_ACK_SEND_TIMEOUT_S = 10.0
+
+# Bounded history of req_ids released before/after encode so a racing
+# /scheduler_receive_url fails fast instead of waiting ENCODER_REQ_TIMEOUT.
+_MAX_EARLY_RELEASED_RIDS = 4096
+
+def configure_encoder_cpu_threads() -> None:
+    """Cap torch's intra-op threads for this encoder process.
+
+    At torch's default (one thread per core, ~190 on an H20 node) each encoder
+    spun 46-49 cores, and encoders sharing a pod ran into its CFS quota.
     """
-    if val is None:
-        return None
-    if isinstance(val, np.ndarray):
-        if val.dtype == object:
-            return val.tolist()
-        return torch.from_numpy(np.ascontiguousarray(val))
-    if isinstance(val, np.generic):
-        return val.item()
-    if isinstance(val, (list, tuple)):
-        return type(val)(_normalize_aux_value(v) for v in val)
-    if isinstance(val, dict):
-        return {k: _normalize_aux_value(v) for k, v in val.items()}
-    return val
-
-
-def _build_mm_aux_data(mm_inputs, model_type=None):
-    # Video aux metadata, scoped to model_type's video-meta attrs.
-    aux = {
-        attr: _normalize_aux_value(mm_inputs.get(attr))
-        for attr in video_meta_attrs_for(model_type)
-    }
-    if model_type in ("kimi_k3", "kimi_k31"):
-        aux["original_image_sizes"] = _normalize_aux_value(
-            mm_inputs.get("original_image_sizes")
-        )
-    return aux
+    if (
+        not envs.SGLANG_ENCODER_TORCH_NUM_THREADS.is_set()
+        and "OMP_NUM_THREADS" in os.environ
+    ):
+        return
+    torch.set_num_threads(envs.SGLANG_ENCODER_TORCH_NUM_THREADS.get())
 
 
 class MMEncoder:
+    # Class-level default for instances built without running __init__.
+    dsv41_epd = False
+    last_embedding_completed_at: Optional[float] = None
+
+    @property
+    def request_image_cache(self) -> Optional[RequestImageCache]:
+        return getattr(getattr(self, "preprocessor", None), "request_image_cache", None)
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -603,6 +648,13 @@ class MMEncoder:
         initialize_model_parallel()
         initialize_dp_attention_flags(server_args)
         init_dp_gathered_buffer(self.model_config)
+        # No scheduler runs here; the encoder resolves the switch for its own role.
+        initialize_dsv41_sm90(model_config=self.model_config)
+        # Decode workers' /preprocess_meta and its cache, filled by /encode; the
+        # ViT forward off the event loop, and EncoderScheduler pipelining.
+        self.dsv41_epd = dsv41_sm90_on("epd")
+        if self.dsv41_epd:
+            configure_encoder_cpu_threads()
 
         self.model = load_model(
             model_config=self.model_config,
@@ -619,6 +671,11 @@ class MMEncoder:
             server_args=server_args,
             model_config=self.model_config,
             model_preprocessor=getattr(self.model, "preprocess_mm_for_encoder", None),
+            model_meta_preprocessor=(
+                getattr(self.model, "preprocess_mm_meta_for_encoder", None)
+                if self.dsv41_epd
+                else None
+            ),
             encoder_media_processor_config=encoder_media_processor_config,
         )
         self.cache_namespace = build_processor_fingerprint(
@@ -631,8 +688,10 @@ class MMEncoder:
         self.sync_context = zmq.Context()  # Reuse sync context for thread pool
         self.scheduler_send_sockets = {}
         self.scheduler_send_locks = {}
-        self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=10)
-
+        self.executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=10,
+            thread_name_prefix="encoder-zmq-send",
+        )
         embedding_cache_size = int(os.environ.get("SGLANG_VLM_CACHE_SIZE_MB", "4096"))
         self.mm_cache = MultiModalStaticCache(embedding_cache_size * 1024 * 1024)
         self.mm_cache_lock = asyncio.Lock()
@@ -652,6 +711,9 @@ class MMEncoder:
             [], dtype=self._embedding_dtype
         ).element_size()
         self._embedding_dims = self._infer_embedding_dims()
+        self.mm_meta_cache = (
+            MMMetaCache(_MM_META_CACHE_ENTRIES) if self.dsv41_epd else None
+        )
 
         self._init_global_cache()
 
@@ -686,6 +748,23 @@ class MMEncoder:
             self.encode_dispatch_lock = asyncio.Lock()
 
             if get_disagg().encoder_transfer_backend == "mooncake":
+                # Sends from the shm cache come from unregistered host memory, and
+                # a per-send registration does not take on this transfer engine
+                # (register returns 0, transferSync then fails): relay them
+                # through one buffer registered here.
+                self._gc_send_staging = None
+                self._gc_send_lock = asyncio.Lock()
+                if (
+                    self.mm_global_cache is not None
+                    and get_mm().mm_global_cache_backend == "shm"
+                ):
+                    self._gc_send_staging = torch.empty(
+                        _GC_SEND_STAGING_BYTES, dtype=torch.uint8, pin_memory=True
+                    )
+                    self.engine.register(
+                        self._gc_send_staging.data_ptr(),
+                        self._gc_send_staging.nbytes,
+                    )
                 self.delivery = MooncakeDelivery(self)
                 # Embeddings live here, so registry cleanup uses the common release.
                 meta_registry.on_release = self.release_request
@@ -724,11 +803,23 @@ class MMEncoder:
         from sglang.srt.mem_cache.embedding_cache_controller import (
             EmbeddingCacheController,
         )
-        from sglang.srt.mem_cache.embedding_store import EmbeddingStoreFactory
+        from sglang.srt.mem_cache.embedding_store import (
+            EmbeddingStoreFactory,
+            model_fingerprint,
+        )
 
         embedding_store = EmbeddingStoreFactory.create_backend(
             get_mm().mm_global_cache_backend,
         )
+        if self.dsv41_epd and get_mm().mm_global_cache_backend == "shm":
+            embedding_store.bind_model(
+                model_fingerprint(
+                    model_path=get_model().model_path,
+                    revision=get_model().revision,
+                    dtype=self._embedding_dtype,
+                    dims_by_modality=self._embedding_dims,
+                )
+            )
         self.mm_global_cache = EmbeddingCacheController(
             embedding_store=embedding_store,
             hidden_dims=self._embedding_dims,
@@ -768,10 +859,56 @@ class MMEncoder:
             raise InternalError(f"Request state has no active encode work: {req_id}")
         return state
 
+    @cached_property
+    def compute_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        return concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="encoder-gpu"
+        )
+
+    @cached_property
+    def _early_released_rids(self) -> OrderedDict:
+        # A destination registration can arrive after its encode has failed.
+        return OrderedDict()
+
+    def _mark_early_released(
+        self,
+        req_id: str,
+        *,
+        error_msg: Optional[str] = None,
+        error_code: Optional[int] = None,
+    ) -> None:
+        if not req_id or is_health_check_request(req_id):
+            return
+        rids = self._early_released_rids
+        if error_code is not None or req_id not in rids:
+            rids[req_id] = (error_code, error_msg)
+        rids.move_to_end(req_id)
+        while len(rids) > _MAX_EARLY_RELEASED_RIDS:
+            rids.popitem(last=False)
+
+    def record_early_failure(
+        self, req_id: str, error_msg: str, error_code: int
+    ) -> None:
+        """Record the original failure status/reason before releasing req_id."""
+        if getattr(self, "rank", 0) == 0:
+            self._mark_early_released(
+                req_id, error_msg=error_msg, error_code=int(error_code)
+            )
+
+    def _clear_early_released(self, req_id: str) -> None:
+        self._early_released_rids.pop(req_id, None)
+
+    def _raise_inactive_request_error(self, req_id: str) -> None:
+        code, message = self._early_released_rids.get(req_id, (None, None))
+        if code is not None:
+            raise MMError(message or f"Encoder request failed: {req_id}", code=code)
+        raise BadRequestError(f"Encoder request is not active: {req_id}")
+
     def _acquire_encode_ref(self, req_id: str) -> Optional[ReqState]:
         """Acquire a rank 0 encode ref before preprocessing can suspend."""
         if self.rank != 0:
             return None
+        self._clear_early_released(req_id)
         state = self.req_states.get(req_id)
         if state is None:
             state = ReqState(req_id)
@@ -860,8 +997,15 @@ class MMEncoder:
         self, req_id: str, *, preserve_metadata: bool = False
     ) -> None:
         """Release backend resources, then the embedding, through one path."""
+        image_cache = self.request_image_cache
+        if image_cache is not None:
+            image_cache.finish_request(req_id, cancelled=True)
         state = self.req_states.get(req_id)
         if state is None:
+            if getattr(self, "rank", 0) == 0:
+                self._mark_early_released(req_id)
+                async with encode_state_condition:
+                    encode_state_condition.notify_all()
             if not preserve_metadata:
                 await meta_registry.discard(req_id)
             return
@@ -882,6 +1026,10 @@ class MMEncoder:
             if self.req_states.get(req_id) is not state:
                 return
             self.req_states.pop(req_id, None)
+        if getattr(self, "rank", 0) == 0:
+            self._mark_early_released(req_id)
+            async with encode_state_condition:
+                encode_state_condition.notify_all()
         await self.delivery.release(state)
         state.embedding_data = None
         if not state.preserve_metadata_on_release:
@@ -895,12 +1043,15 @@ class MMEncoder:
     ) -> None:
         state = self.req_states.get(req_id)
         if state is None:
+            if req_id in self._early_released_rids:
+                self._raise_inactive_request_error(req_id)
             # registration can beat /encode or its queued batch; only encode creates state
             try:
                 async with encode_state_condition:
                     await asyncio.wait_for(
                         encode_state_condition.wait_for(
                             lambda: req_id in self.req_states
+                            or req_id in self._early_released_rids
                         ),
                         timeout=ENCODER_REQ_TIMEOUT,
                     )
@@ -911,11 +1062,11 @@ class MMEncoder:
                 ) from exc
             state = self.req_states.get(req_id)
         if state is None:
-            raise BadRequestError(f"Encoder request is not active: {req_id}")
+            self._raise_inactive_request_error(req_id)
 
         async with state.lifecycle_condition:
             if self.req_states.get(req_id) is not state or state.release_requested:
-                raise BadRequestError(f"Encoder request is not active: {req_id}")
+                self._raise_inactive_request_error(req_id)
             async with rid_lock:
                 if req_id not in rid_to_receive_endpoint:
                     rid_to_receive_endpoint[req_id] = set()
@@ -1020,16 +1171,49 @@ class MMEncoder:
         )
 
         forward_start = time.perf_counter()
-        with torch.inference_mode():
-            new_embeddings = get_feature_fn(mm_items)
-            if new_embeddings.ndim != 2:
-                new_embeddings = new_embeddings.reshape(-1, new_embeddings.shape[-1])
+        new_embeddings = self._run_feature_forward(
+            get_feature_fn, mm_items, keep_on_gpu=True, reshape_2d=True
+        )
         if encoder_metrics_collector is not None:
             encoder_metrics_collector.observe_model_forward(
                 time.perf_counter() - forward_start, modality=modality.name.lower()
             )
 
         return self.slice_embedding(new_embeddings, (token_counts[i] for i in indices))
+
+    @staticmethod
+    def _run_feature_forward(
+        get_feature_fn, mm_items, keep_on_gpu: bool, *, reshape_2d: bool = False
+    ):
+        with torch.inference_mode():
+            embedding = get_feature_fn(mm_items)
+            if not keep_on_gpu:
+                embedding = embedding.cpu()
+            if reshape_2d and embedding.ndim != 2:
+                embedding = embedding.reshape(-1, embedding.shape[-1])
+        return embedding
+
+    def _on_encoder_device(self, fn, *args):
+        # The current device is per-thread: pin this encoder's GPU first.
+        device = getattr(self, "device", None)
+        if device is not None:
+            device_module = torch.get_device_module(device)
+            if hasattr(device_module, "set_device"):
+                device_module.set_device(self.gpu_id)
+        return fn(*args)
+
+    async def _feature_forward_off_loop(self, fn, *args):
+        """Run a blocking GPU step on the dedicated compute worker when the V4.1
+        switch is on: a forward takes hundreds of ms per image, and the loop
+        must keep answering /health and the language side's metadata pulls."""
+        if self.dsv41_epd:
+            return await asyncio.get_running_loop().run_in_executor(
+                self.compute_executor,
+                self._on_encoder_device,
+                fn,
+                *args,
+            )
+        return fn(*args)
 
     def _build_model_mm_items(
         self,
@@ -1131,15 +1315,24 @@ class MMEncoder:
         *,
         use_global_cache: bool,
         is_health_check: bool = False,
+        prefetched_mm_items: Optional[List[Optional[List]]] = None,
     ) -> EncodeContext:
         """Flatten a batch of requests into one EncodeContext (single = N of 1)."""
         modality_str = modality.name.lower()
         preprocess_start = time.perf_counter()
         try:
-            (
-                preprocess_result,
-                items_per_req,
-            ) = await self.preprocessor.process_batch_mm_items(requests, modality)
+            if prefetched_mm_items is not None:
+                (
+                    preprocess_result,
+                    items_per_req,
+                ) = await self.preprocessor.process_batch_mm_items(
+                    requests, modality, prefetched_mm_items=prefetched_mm_items
+                )
+            else:
+                (
+                    preprocess_result,
+                    items_per_req,
+                ) = await self.preprocessor.process_batch_mm_items(requests, modality)
         except MMError:
             raise
         except NotImplementedError as e:
@@ -1202,9 +1395,31 @@ class MMEncoder:
                         )
             if self.rank == 0:
                 # Caller hints cannot replace the actual encoder-input identity.
-                mm_hashes = self._calculate_hashes_from_features(
-                    mm_feature, preprocess_result, modality
-                )
+                if self.dsv41_epd:
+                    preproc_exec = getattr(
+                        getattr(self, "preprocessor", None), "preproc_executor", None
+                    )
+                    if preproc_exec is not None:
+                        mm_hashes = await asyncio.get_running_loop().run_in_executor(
+                            preproc_exec,
+                            self._on_encoder_device,
+                            self._calculate_hashes_from_features,
+                            mm_feature,
+                            preprocess_result,
+                            modality,
+                        )
+                    else:
+                        mm_hashes = await asyncio.to_thread(
+                            self._on_encoder_device,
+                            self._calculate_hashes_from_features,
+                            mm_feature,
+                            preprocess_result,
+                            modality,
+                        )
+                else:
+                    mm_hashes = self._calculate_hashes_from_features(
+                        mm_feature, preprocess_result, modality
+                    )
                 # Embedding stores use string cache keys.
                 str_mm_hashes = [h.hex() for h in mm_hashes]
 
@@ -1229,6 +1444,7 @@ class MMEncoder:
         *,
         use_global_cache: bool,
         is_health_check: bool = False,
+        prefetched_mm_items: Optional[List[Optional[List]]] = None,
     ) -> EncodeContext:
         """Prepare one context consistently before TP ranks enter model forward."""
         ctx = None
@@ -1240,6 +1456,7 @@ class MMEncoder:
                 modality,
                 use_global_cache=use_global_cache,
                 is_health_check=is_health_check,
+                prefetched_mm_items=prefetched_mm_items,
             )
         except Exception as e:
             local_error = e
@@ -1348,6 +1565,8 @@ class MMEncoder:
         message = f"{phase} failed on TP rank {rank}: {errors[rank]}"
         if failure_code == HTTPStatus.BAD_REQUEST:
             raise BadRequestError(message)
+        if failure_code != HTTPStatus.INTERNAL_SERVER_ERROR:
+            raise MMError(message, code=failure_code)
         raise InternalError(message)
 
     def _broadcast_global_cache_mask(self, mask_tensor: torch.Tensor):
@@ -1637,7 +1856,8 @@ class MMEncoder:
 
         new_slices = []
         if missing_indices:
-            new_slices = self._encode_missing(
+            new_slices = await self._feature_forward_off_loop(
+                self._encode_missing,
                 ctx.mm_feature,
                 ctx.preprocess_result,
                 missing_indices,
@@ -1665,7 +1885,8 @@ class MMEncoder:
                 f"Req {ctx.req_id}: All ranks running ViT fallback "
                 f"for {len(fallback_indices)} items."
             )
-            fallback_slices = self._encode_missing(
+            fallback_slices = await self._feature_forward_off_loop(
+                self._encode_missing,
                 ctx.mm_feature,
                 ctx.preprocess_result,
                 fallback_indices,
@@ -1691,7 +1912,8 @@ class MMEncoder:
                             ctx, fallback_indices, fallback_slices
                         )
                     )
-                mm_embedding = self._assemble_global_cache_gpu(
+                mm_embedding = await self._feature_forward_off_loop(
+                    self._assemble_global_cache_gpu,
                     ctx,
                     missing_indices,
                     fallback_indices,
@@ -1699,7 +1921,8 @@ class MMEncoder:
                     fallback_slices,
                 )
             else:
-                mm_embedding = self._assemble_global_cache_cpu(
+                mm_embedding = await self._feature_forward_off_loop(
+                    self._assemble_global_cache_cpu,
                     ctx,
                     hit_indices,
                     missing_indices,
@@ -1759,10 +1982,12 @@ class MMEncoder:
 
             if mm_embedding is None:
                 forward_start = time.perf_counter()
-                with torch.inference_mode():
-                    mm_embedding: torch.Tensor = ctx.get_feature_fn(mm_items)
-                    if not keep_on_gpu:
-                        mm_embedding = mm_embedding.cpu()
+                mm_embedding: torch.Tensor = await self._feature_forward_off_loop(
+                    self._run_feature_forward,
+                    ctx.get_feature_fn,
+                    mm_items,
+                    keep_on_gpu,
+                )
                 if len(mm_embedding.shape) != 2:
                     mm_embedding = mm_embedding.reshape(-1, mm_embedding.shape[-1])
                 if encoder_metrics_collector is not None and not ctx.is_health_check:
@@ -1930,14 +2155,31 @@ class MMEncoder:
 
             # Fall back to a per-send registration only if the shared one failed.
             mr_already_registered = mm_data._mr_ptr == embedding.data_ptr()
-            if not mr_already_registered:
+            staging = self._gc_send_staging
+            use_staging = (
+                not mr_already_registered
+                and staging is not None
+                and embedding.nbytes <= staging.nbytes
+            )
+            per_send_mr = not mr_already_registered and not use_staging
+            if use_staging:
+                await self._gc_send_lock.acquire()
+            elif per_send_mr:
                 self.engine.register(embedding.data_ptr(), embedding.nbytes)
             transfer_error = None
             try:
+                if use_staging:
+                    src = embedding.reshape(-1).contiguous().view(torch.uint8)
+                    staging[: embedding.nbytes].copy_(src)
+                    if embedding.is_cuda:
+                        torch.cuda.current_stream(embedding.device).synchronize()
+                    send_ptr = staging.data_ptr()
+                else:
+                    send_ptr = embedding.data_ptr()
                 _t_xfer_start = time.monotonic()
                 xfer_ret = await self._run_mooncake_transfer(
                     session_id,
-                    embedding.data_ptr(),
+                    send_ptr,
                     buffer_address,
                     embedding.nbytes,
                 )
@@ -1945,7 +2187,9 @@ class MMEncoder:
                 transfer_error = error
                 raise
             finally:
-                if not mr_already_registered:
+                if use_staging:
+                    self._gc_send_lock.release()
+                if per_send_mr:
                     try:
                         self.engine.deregister(embedding.data_ptr())
                     except Exception:
@@ -2007,7 +2251,11 @@ class MMEncoder:
                 sock = self.scheduler_send_sockets.get(endpoint)
                 if sock is None:
                     sock = self.context.socket(zmq.PUSH)
+                    if is_zmq_endpoint_ipv6(endpoint):
+                        sock.setsockopt(zmq.IPV6, 1)
                     config_socket(sock, zmq.PUSH)
+                    configure_zmq_tcp_keepalive(sock)
+                    sock.setsockopt(zmq.RECONNECT_IVL_MAX, 5000)
                     sock.setsockopt(zmq.IMMEDIATE, 1)
                     sock.setsockopt(zmq.SNDTIMEO, int(self.send_timeout * 1000))
                     sock.connect(endpoint)
@@ -2032,8 +2280,8 @@ class MMEncoder:
             # ownership independently so libzmq can pipeline the connection.
             try:
                 await await_task_completion_on_cancel(
-                    asyncio.get_running_loop().run_in_executor(
-                        None, tracker.wait, self.send_timeout
+                    asyncio.ensure_future(
+                        _wait_zmq_tracker(tracker, self.send_timeout)
                     ),
                     f"ZMQ transfer for req_id={mm_data.req_id}",
                 )
@@ -2052,11 +2300,19 @@ class MMEncoder:
 
         # Per-request sockets remain for zmq_to_tokenizer and legacy direct
         # scheduler sends. Scheduler URL sends use persistent sockets above.
+        # A gone receiver would hold a payload-free ack's thread for the whole
+        # send timeout.
+        send_timeout = (
+            self.send_timeout
+            if buffer is not None or not self.dsv41_epd
+            else min(self.send_timeout, _ENCODER_ACK_SEND_TIMEOUT_S)
+        )
+
         def send_with_socket():
             sock = self.sync_context.socket(zmq.PUSH)
             config_socket(sock, zmq.PUSH)
             sock.setsockopt(zmq.IMMEDIATE, 1)
-            sock.setsockopt(zmq.SNDTIMEO, int(self.send_timeout * 1000))
+            sock.setsockopt(zmq.SNDTIMEO, int(send_timeout * 1000))
             try:
                 sock.connect(endpoint)
                 if buffer is not None:
@@ -2067,7 +2323,7 @@ class MMEncoder:
                     tracker = sock.send_multipart(
                         [serialized_data], copy=False, track=True
                     )
-                tracker.wait(timeout=self.send_timeout)
+                tracker.wait(timeout=send_timeout)
             finally:
                 sock.close(linger=5000)
 
@@ -2196,6 +2452,8 @@ class MMEncoder:
             if keep_on_gpu and is_epd_accelerator(mm_embedding.device):
                 current_platform.synchronize()
             self._stage_embedding_batch(staged_embeddings)
+            if self.dsv41_epd:
+                self.last_embedding_completed_at = time.monotonic()
             return results
         except BaseException:
             for mm_data in staged_embeddings:
@@ -2227,45 +2485,166 @@ class MMEncoder:
         return [(0, 0, 0, msg, code)] * len(requests)
 
     async def batch_encode(
-        self, requests: List[dict], modality: Modality
+        self,
+        requests: List[dict],
+        modality: Modality,
+        *,
+        compute_lock: Optional[asyncio.Lock] = None,
+        prefetched_mm_items: Optional[List[Optional[List]]] = None,
     ) -> List[Tuple[int, int, int, Optional[str], Optional[int]]]:
         """Encode requests through one fused pipeline; encode() is the N=1 case.
 
         Fuse-or-not is EncoderScheduler policy, not an API fork. Health probes
         bypass caches and stage on CPU so completion confirms a model forward.
+        ``compute_lock`` is held only around the forward and staging, so another
+        batch can preprocess meanwhile; callers with TP followers hold their own
+        lock around the whole call instead.
         """
+        image_cache = self.request_image_cache
+        if image_cache is not None and modality == Modality.IMAGE:
+            for req in requests:
+                image_cache.track_request(req["req_id"], req["mm_items"], "encode")
         states = [self._acquire_encode_ref(req["req_id"]) for req in requests]
         is_health_check = all(
             is_health_check_request(req["req_id"]) for req in requests
         )
         keep_on_gpu = self.use_mooncake and not is_health_check
         use_global_cache = self.mm_global_cache_enabled and not is_health_check
+        results = [None] * len(requests)
         try:
             if self.rank == 0:
                 async with encode_state_condition:
                     encode_state_condition.notify_all()
+            prepare_kwargs = (
+                {"prefetched_mm_items": prefetched_mm_items}
+                if prefetched_mm_items is not None
+                else {}
+            )
             ctx = await self._prepare_encode_context_on_all_ranks(
                 requests,
                 modality,
                 use_global_cache=use_global_cache,
                 is_health_check=is_health_check,
+                **prepare_kwargs,
             )
-            mm_embedding = await self._compute_embedding(ctx, keep_on_gpu=keep_on_gpu)
+            self._cache_preprocess_meta(ctx, requests)
+            async with (
+                compute_lock if compute_lock is not None else contextlib.nullcontext()
+            ):
+                mm_embedding = await self._compute_embedding(
+                    ctx, keep_on_gpu=keep_on_gpu
+                )
 
-            for _ in requests:
-                self.profiler.step()
+                if self.profiler is not None:
+                    for _ in requests:
+                        self.profiler.step()
 
-            return self._stage_embeddings(
-                ctx, requests, mm_embedding, keep_on_gpu=keep_on_gpu
-            )
+                results = self._stage_embeddings(
+                    ctx, requests, mm_embedding, keep_on_gpu=keep_on_gpu
+                )
+                return results
         except Exception as e:
-            return self._stage_errors(requests, modality, e)
+            results = self._stage_errors(requests, modality, e)
+            return results
         finally:
+            if image_cache is not None and modality == Modality.IMAGE:
+                for req, result in zip(requests, results):
+                    image_cache.finish_request(
+                        req["req_id"], cancelled=result is None or bool(result[3])
+                    )
             for state in states:
                 await self._release_encode_ref(state)
 
+    def _cache_preprocess_meta(self, ctx: EncodeContext, requests: List[dict]) -> None:
+        if (
+            self.rank != 0
+            or ctx.is_health_check
+            or self.mm_meta_cache is None
+            or self.mm_meta_cache.capacity == 0
+        ):
+            return
+        # Leaves are read now: the pipeline drops a request's mm_items after encode.
+        leaves = batch_leaves(self.preprocessor, requests)
+        self._create_background_task(self._store_preprocess_meta(ctx, leaves))
+
+    async def _store_preprocess_meta(self, ctx: EncodeContext, leaves: List) -> None:
+        """Key and slice the batch off the event loop, then fill the cache on it."""
+        try:
+            entries = await asyncio.to_thread(
+                batch_meta_entries,
+                preprocessor=self.preprocessor,
+                model_type=self.model_type,
+                modality=ctx.modality,
+                leaves=leaves,
+                result=ctx.preprocess_result,
+                aux=ctx.aux_data,
+            )
+        except Exception:
+            logger.warning("Failed to cache preprocess meta", exc_info=True)
+            return
+        for key, meta in entries:
+            self.mm_meta_cache.put(key, meta)
+
+    async def preprocess_meta(self, request: dict) -> dict:
+        """Preprocess-only metadata for decode workers; no forward, no collective."""
+        modality = Modality.from_str(request["modality"])
+        if (
+            modality == Modality.VIDEO
+            and (
+                self.server_args.mm_enable_dp_encoder
+                if hasattr(self, "server_args")
+                else get_mm().mm_enable_dp_encoder
+            )
+            and get_parallel().attn_tp_size > 1
+        ):
+            # Only this rank serves the request, so TP peers never join the
+            # sharded video decode's collective.
+            raise MMError(
+                "preprocess_meta does not support TP-sharded video decode",
+                code=HTTPStatus.NOT_IMPLEMENTED,
+            )
+        image_cache = self.request_image_cache
+        if image_cache is not None and modality == Modality.IMAGE:
+            image_cache.track_request(request["req_id"], request["mm_items"], "meta")
+        succeeded = False
+        try:
+            result = await compute_mm_meta(
+                preprocessor=self.preprocessor,
+                cache=self.mm_meta_cache,
+                model_type=self.model_type,
+                embedding_dim=self._embedding_dims[modality],
+                request=request,
+            )
+            succeeded = True
+            return result
+        except RequestDigestCapacityError as e:
+            raise MMError(
+                f"Failed to preprocess mm metadata: {e}",
+                code=HTTPStatus.SERVICE_UNAVAILABLE,
+            ) from e
+        except (
+            OSError,
+            TypeError,
+            ValueError,
+            RequestScopeAbortedError,
+            RequestImageContentChangedError,
+        ) as e:
+            # Match /encode's client-error semantics for unreadable media,
+            # aborted scopes, mutated URLs, and invalid preprocess inputs.
+            raise BadRequestError(f"Failed to preprocess mm metadata: {e}") from e
+        finally:
+            if image_cache is not None and modality == Modality.IMAGE:
+                image_cache.finish_request(request["req_id"], cancelled=not succeeded)
+
     async def encode(
-        self, mm_items, modality: Modality, req_id, num_parts, part_idx, hashes=None
+        self,
+        mm_items,
+        modality: Modality,
+        req_id,
+        num_parts,
+        part_idx,
+        hashes=None,
+        compute_lock: Optional[asyncio.Lock] = None,
     ):
         """Encode one request: the batch-of-1 case of batch_encode."""
         results = await self.batch_encode(
@@ -2279,6 +2658,7 @@ class MMEncoder:
                 }
             ],
             modality,
+            compute_lock=compute_lock,
         )
         return results[0]
 

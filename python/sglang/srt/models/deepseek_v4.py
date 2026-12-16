@@ -39,6 +39,7 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
     fused_rope_wo_a_bf16,
 )
 from sglang.kernels.ops.attention.flash_mla_sm120 import SM120_DECODE_MAX_TOKENS
+from sglang.kernels.ops.embeddings.vision_span import pack_vision_span
 from sglang.kernels.ops.gemm.dsv4_wo_a import (
     wo_a_bf16_gemv,
     wo_a_bf16_small_batch,
@@ -265,6 +266,15 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     image_token_types,
     materialize_image_gpu,
+)
+from sglang.srt.multimodal.deepseek_v41_mm_inputs import (
+    VISION_WEIGHT_PREFIXES,
+    encoder_image_meta,
+    image_preprocess_pool,
+    iter_vision_weights,
+    prepare_encoder_images,
+    resolve_image_backend,
+    vision_weight_allow_patterns,
 )
 from sglang.srt.multimodal.deepseek_v41_vision_parallel import (
     encode_images_parallel,
@@ -6514,8 +6524,29 @@ class DeepseekV4ForCausalLM(
         self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
 
     def _init_encoder_only(self, config) -> None:
-        raise NotImplementedError(
-            "DeepSeek-V4.1 encoder-only EPD support is added in the EPD commit"
+        """EPD encode server: the vision tower alone, no language model."""
+        if not (config.model_type == "deepseek_v41" and config.vision_n_layers > 0):
+            raise ValueError(
+                "--encoder-only needs a DeepSeek-V4.1 checkpoint with a vision tower"
+            )
+        self._init_vision(config)
+        self.encoder_image_backend, self.encoder_cpu_patchify = resolve_image_backend()
+        # The encode server runs this model's preprocessing off its event loop,
+        # the images of a batch concurrently on a pool of single-threaded workers.
+        self.encoder_media_processor_config = EncoderMediaProcessorConfig(
+            preprocess_off_event_loop=True
+        )
+        self.encoder_image_pool = image_preprocess_pool(
+            envs.SGLANG_ENCODER_PREPROC_WORKERS.get()
+        )
+        # DefaultModelLoader reads only the shards these patterns match.
+        self.allow_patterns_overrides = vision_weight_allow_patterns(
+            get_model().model_path
+        )
+        log_info_on_rank0(
+            logger,
+            f"DeepSeek-V4.1 encoder-only: image backend {self.encoder_image_backend}, "
+            f"weight shards {self.allow_patterns_overrides or 'all'}",
         )
 
     @torch.inference_mode()
@@ -6616,6 +6647,15 @@ class DeepseekV4ForCausalLM(
         features = self.aligner(self.vision(patches, h, w), h, w)
         r = self.config.vision_downsample_ratio
         n_llm_h, n_llm_w = (h + r - 1) // r, (w + r - 1) // r
+        if self.vision.fused:
+            return pack_vision_span(
+                features.to(dtype),
+                self.image_start,
+                self.image_newline,
+                self.image_end,
+                n_llm_h,
+                n_llm_w,
+            )
         types = image_token_types(n_llm_h, n_llm_w).to(device)
         span = torch.empty(
             (len(types), self.config.hidden_size), device=device, dtype=dtype
@@ -6625,6 +6665,29 @@ class DeepseekV4ForCausalLM(
         span[types == 2] = self.image_newline
         span[types == 3] = self.image_end
         return span
+
+    def preprocess_mm_for_encoder(self, mm_data, modality, config):
+        """Encode-server preprocessing into the local V4.1 processor's items."""
+        if modality != Modality.IMAGE:
+            raise ValueError("DeepSeek-V4.1 encoder mode supports image input only")
+        return prepare_encoder_images(
+            mm_data,
+            hf_config=self.config,
+            backend=self.encoder_image_backend,
+            cpu_patchify=self.encoder_cpu_patchify,
+            executor=self.encoder_image_pool,
+        )
+
+    def preprocess_mm_meta_for_encoder(self, mm_data, modality, config):
+        """/preprocess_meta: preprocess_mm_for_encoder's grids and token counts
+        from the image headers (raw bytes), without decoding."""
+        if modality != Modality.IMAGE:
+            raise ValueError("DeepSeek-V4.1 encoder mode supports image input only")
+        return encoder_image_meta(
+            mm_data,
+            hf_config=self.config,
+            apply_exif_orientation=self.encoder_media_processor_config.apply_exif_orientation,
+        )
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):
         # Keep scheduler hash IDs intact: the shared embedder clamps its input in place.
@@ -7178,6 +7241,20 @@ class DeepseekV4ForCausalLM(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
             )
 
+    @torch.no_grad()
+    def _prewarm_vision_kernels(self) -> None:
+        """Compile the fused ViT and span kernels before the first image arrives."""
+        self.vision.prewarm_fused_kernels()
+        # The span kernel specializes on the hidden size and dtype only.
+        features = torch.zeros(
+            (4, self.config.hidden_size),
+            device=self.image_start.device,
+            dtype=self.image_start.dtype,
+        )
+        pack_vision_span(
+            features, self.image_start, self.image_newline, self.image_end, 2, 2
+        )
+        torch.cuda.synchronize(self.image_start.device)
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.
 
@@ -7402,7 +7479,7 @@ class DeepseekV4ForCausalLM(
                     if not is_dsv41:
                         pass
                     elif self.vision is None and name.startswith(
-                        ("vision.", "aligner.", "image_start", "image_end", "image_newline")
+                        VISION_WEIGHT_PREFIXES
                     ):
                         skip_group = "vision"
                     elif not self.takes_image_inputs and name.endswith(
@@ -7700,9 +7777,20 @@ class DeepseekV4ForCausalLM(
             self._prewarm_mhc_kernels()
 
     def _load_encoder_only_weights(self, weights) -> None:
-        raise NotImplementedError(
-            "DeepSeek-V4.1 encoder-only EPD support is added in the EPD commit"
-        )
+        params_dict = dict(self.named_parameters())
+        loaded: Set[str] = set()
+        for name, loaded_weight in iter_vision_weights(weights):
+            if name not in params_dict:
+                raise ValueError(f"Unexpected vision checkpoint tensor {name}")
+            param = params_dict[name]
+            weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            weight_loader(param, loaded_weight)
+            loaded.add(name)
+        missing = sorted(params_dict.keys() - loaded)
+        if missing:
+            raise ValueError(f"Checkpoint lacks vision weights: {missing}")
+        if self.vision.fused:
+            self._prewarm_vision_kernels()
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

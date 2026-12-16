@@ -7,23 +7,32 @@ GPU tensor operations remain in :mod:`server.MMEncoder`.
 """
 
 import asyncio
+import base64
 import concurrent.futures
 import functools
 import logging
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 from transformers import AutoProcessor
 
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.disaggregation.encoder.receiver import video_meta_attrs_for
+from sglang.srt.disaggregation.encoder.request_image_cache import (
+    RequestDigestCapacityError,
+    RequestImageCache,
+    RequestImageContentChangedError,
+    RequestScopeAbortedError,
+)
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.cache import parse_content_hash, snapshot_media
 from sglang.srt.multimodal.encoder_preprocessing import (
     EncoderMediaProcessorConfig,
     EncoderPreprocessOutput,
+    get_encoder_preprocessed_token_counts,
     invoke_encoder_preprocessor,
 )
 from sglang.srt.multimodal.media_budget import decoding_admitted_media
@@ -95,6 +104,82 @@ def _get_original_image_size(image):
     raise TypeError(f"Cannot determine original image size from {type(image)}")
 
 
+def _normalize_aux_value(val):
+    """Normalize aux values to pickle types compatible with safe_pickle_loads.
+
+    HF multimodal processors (e.g. Qwen3-VL/Omni) emit numpy arrays for
+    fields like ``video_timestamps`` / ``second_per_grid_ts``. ``numpy.*`` is
+    not in SafeUnpickler's allowlist, so the receiver would refuse to load
+    those payloads. Convert numpy values to torch tensors (numeric) or plain
+    Python lists (object dtype) before pickling.
+    """
+    if val is None:
+        return None
+    if isinstance(val, np.ndarray):
+        if val.dtype == object:
+            return val.tolist()
+        return torch.from_numpy(np.ascontiguousarray(val))
+    if isinstance(val, np.generic):
+        return val.item()
+    if isinstance(val, (list, tuple)):
+        return type(val)(_normalize_aux_value(v) for v in val)
+    if isinstance(val, dict):
+        return {k: _normalize_aux_value(v) for k, v in val.items()}
+    return val
+
+
+def _build_mm_aux_data(mm_inputs, model_type=None):
+    # Video aux metadata, scoped to model_type's video-meta attrs.
+    aux = {
+        attr: _normalize_aux_value(mm_inputs.get(attr))
+        for attr in video_meta_attrs_for(model_type)
+    }
+    if model_type in ("kimi_k3", "kimi_k31"):
+        aux["original_image_sizes"] = _normalize_aux_value(
+            mm_inputs.get("original_image_sizes")
+        )
+    return aux
+
+
+def _inline_image_bytes(item) -> Optional[bytes]:
+    """Raw bytes of an inline image item (data URL or snapshot bytes), else None."""
+    url = item.get("url") if isinstance(item, dict) else item
+    if isinstance(url, (bytes, bytearray)):
+        return bytes(url)
+    if isinstance(url, str) and url.startswith("data:"):
+        header, _, payload = url.partition(",")
+        return base64.b64decode(payload) if ";base64" in header else None
+    return None
+
+
+def _is_http_url(data) -> bool:
+    return isinstance(data, str) and data.startswith(("http://", "https://"))
+
+
+async def _gather_or_cancel(coros):
+    """Run coroutines concurrently, cancelling siblings on first failure/cancel."""
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    if not tasks:
+        return []
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+@dataclass(slots=True)
+class _PrefetchedImageItem:
+    """Compressed bytes prefetched for an HTTP(S) image leaf prior to batching."""
+
+    data: bytes
+    media_metadata: dict
+    source_url: str
+
+
 @dataclass
 class EncoderPreprocessResult:
     mm_inputs: dict
@@ -121,16 +206,25 @@ class EncoderPreprocessor:
         modality.
     """
 
+    # Class defaults for instances built without __init__ (tests); see __init__.
+    _model_meta_preprocessor: Optional[Callable] = None
+    request_image_cache: Optional[RequestImageCache] = None
+    remote_io_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+
     def __init__(
         self,
         server_args: ServerArgs,
         model_config: ModelConfig,
         encoder_media_processor_config: EncoderMediaProcessorConfig,
         model_preprocessor: Optional[Callable] = None,
+        model_meta_preprocessor: Optional[Callable] = None,
     ):
         self.server_args = server_args
         self.model_config = model_config
         self._model_preprocessor = model_preprocessor
+        # Header-only image metadata for /preprocess_meta (model hook
+        # ``preprocess_mm_meta_for_encoder``); None runs the full preprocessing.
+        self._model_meta_preprocessor = model_meta_preprocessor
         self.encoder_media_processor_config = encoder_media_processor_config
         self.model_type = getattr(
             model_config.hf_config, "model_type", "unknown"
@@ -158,11 +252,31 @@ class EncoderPreprocessor:
         logger.info(f"Resolved model audio sample rate: {self.model_audio_sr} Hz")
 
         self.preproc_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=envs.SGLANG_ENCODER_PREPROC_WORKERS.get()
+            max_workers=envs.SGLANG_ENCODER_PREPROC_WORKERS.get(),
+            thread_name_prefix="encoder-preproc",
         )
+        from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
+
+        mm_load_workers = envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get()
         self.io_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get()
+            max_workers=mm_load_workers,
+            thread_name_prefix="encoder-mm-io",
         )
+        if dsv41_sm90_on("epd"):
+            self.request_image_cache = RequestImageCache(
+                envs.SGLANG_ENCODER_REQUEST_IMAGE_CACHE_MB.get() * 1024 * 1024,
+                ttl=envs.SGLANG_ENCODER_REQUEST_IMAGE_CACHE_TTL.get(),
+                capacity=envs.SGLANG_ENCODER_REQUEST_IMAGE_CACHE_MAX_ENTRIES.get(),
+            )
+            # Dedicated pool for blocking HTTP(S) downloads so slow/unreachable
+            # remote URLs cannot starve local/base64 image/video/audio decoding.
+            self.remote_io_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(32, mm_load_workers * 4),
+                thread_name_prefix="encoder-http-io",
+            )
+        else:
+            self.request_image_cache = None
+            self.remote_io_executor = None
 
     # ------------------------------------------------------------------
     # HF Processor Loading
@@ -302,6 +416,163 @@ class EncoderPreprocessor:
     # Media I/O
     # ------------------------------------------------------------------
 
+    def _get_remote_io_executor(self):
+        return self.remote_io_executor or self.io_executor
+
+    def snapshot_request_image(self, data, scope=None):
+        """I/O-thread entry shared by encode and metadata-only preprocessing."""
+        if self.request_image_cache is None:
+            return snapshot_media(data)
+        return self.request_image_cache.get(scope, data, snapshot_media)
+
+    async def snapshot_request_image_async(self, data, scope=None):
+        """Async entry that runs HTTP fetches on remote_io_executor and never
+        holds a worker thread while waiting on an in-flight cache owner."""
+        executor = (
+            self._get_remote_io_executor() if _is_http_url(data) else self.io_executor
+        )
+        if self.request_image_cache is None:
+            return await asyncio.get_running_loop().run_in_executor(
+                executor, snapshot_media, data
+            )
+        return await self.request_image_cache.get_async(
+            scope, data, snapshot_media, executor
+        )
+
+    async def _prefetch_image_leaf(
+        self,
+        item,
+        *,
+        leaf_idx: int = 0,
+        on_image_loaded: Optional[Callable[[int], None]] = None,
+        pinned_hashes: Optional[Dict[int, str]] = None,
+    ):
+        from sglang.srt.disaggregation.encoder.server import BadRequestError, MMError
+
+        media_metadata = {}
+        content_hash = None
+        request_scope = None
+        if isinstance(item, dict):
+            if "url" not in item or not _is_http_url(item["url"]):
+                return item
+            media_metadata = {key: value for key, value in item.items() if key != "url"}
+            if self.request_image_cache is not None:
+                request_scope = media_metadata.pop("_request_image_scope", None)
+            raw_url = item["url"]
+            try:
+                content_hash = parse_content_hash(item.get("content_hash"))
+            except (TypeError, ValueError) as e:
+                raise BadRequestError(f"Failed to process mm items: {e}") from e
+        elif _is_http_url(item):
+            raw_url = item
+        else:
+            return item
+
+        try:
+            snapshot = await self.snapshot_request_image_async(raw_url, request_scope)
+            if content_hash is not None and snapshot.content_digest != content_hash:
+                raise BadRequestError(
+                    "Encoder media content hash mismatch: "
+                    f"expected {content_hash}, got {snapshot.content_digest}"
+                )
+            if pinned_hashes is not None:
+                expected_pinned = pinned_hashes.get(leaf_idx)
+                if (
+                    expected_pinned is not None
+                    and snapshot.content_digest != expected_pinned
+                ):
+                    raise BadRequestError(
+                        "Encoder media content changed while waiting for prefetch budget: "
+                        f"expected {expected_pinned}, got {snapshot.content_digest}"
+                    )
+                pinned_hashes[leaf_idx] = snapshot.content_digest
+        except (RequestScopeAbortedError, RequestImageContentChangedError) as e:
+            raise BadRequestError(str(e)) from e
+        except RequestDigestCapacityError as e:
+            raise MMError(str(e), code=HTTPStatus.SERVICE_UNAVAILABLE) from e
+        except MMError:
+            raise
+        except CLIENT_MEDIA_EXCEPTIONS as e:
+            raise BadRequestError(f"Error while loading data {raw_url}: {e}") from e
+        except Exception as e:
+            raise RuntimeError(f"Error while loading data {raw_url}: {e}") from e
+
+        if on_image_loaded is not None:
+            nbytes = (
+                len(snapshot.data)
+                if isinstance(snapshot.data, (bytes, bytearray))
+                else 0
+            )
+            try:
+                on_image_loaded(nbytes)
+            except BaseException:
+                # Drop compressed bytes from this frame before raising so a
+                # traceback cannot retain image payloads while waiting on budget.
+                snapshot = None
+                raise
+
+        return _PrefetchedImageItem(
+            data=snapshot.data,
+            media_metadata=media_metadata,
+            source_url=raw_url,
+        )
+
+    def remote_image_inputs(self, mm_items):
+        """Find HTTP inputs and the cache scopes that can cancel their prefetch."""
+        leaves = self._flatten_nested_items(mm_items)
+        has_remote = False
+        scopes = set()
+        for leaf in leaves:
+            url = leaf.get("url") if isinstance(leaf, dict) else leaf
+            if not _is_http_url(url):
+                continue
+            has_remote = True
+            if isinstance(leaf, dict) and self.request_image_cache is not None:
+                scope = leaf.get("_request_image_scope")
+                if RequestImageCache.eligible(scope, url):
+                    scopes.add(scope)
+        return (leaves if has_remote else None), scopes
+
+    def remote_fetch_limit(self) -> int:
+        remote_exec = self._get_remote_io_executor()
+        remote_workers = getattr(remote_exec, "_max_workers", None)
+        return (
+            max(4, int(remote_workers) // 4)
+            if isinstance(remote_workers, int) and remote_workers > 0
+            else 8
+        )
+
+    async def prefetch_request_images(self, leaves, *, on_image_loaded, pinned_hashes):
+        # Cap per-request leaf fan-out below remote_io_executor capacity so a
+        # single multi-image (e.g. 100-URL) request with stalled URLs cannot
+        # monopolize every HTTP download worker thread at once.
+        per_req_limit = self.remote_fetch_limit()
+        leaf_sem = (
+            asyncio.Semaphore(per_req_limit)
+            if len(leaves) > per_req_limit
+            else None
+        )
+
+        async def _guarded_prefetch(idx: int, leaf):
+            if leaf_sem is None:
+                return await self._prefetch_image_leaf(
+                    leaf,
+                    leaf_idx=idx,
+                    on_image_loaded=on_image_loaded,
+                    pinned_hashes=pinned_hashes,
+                )
+            async with leaf_sem:
+                return await self._prefetch_image_leaf(
+                    leaf,
+                    leaf_idx=idx,
+                    on_image_loaded=on_image_loaded,
+                    pinned_hashes=pinned_hashes,
+                )
+
+        return await _gather_or_cancel(
+            _guarded_prefetch(idx, leaf) for idx, leaf in enumerate(leaves)
+        )
+
     def _load_single_item(
         self,
         data,
@@ -312,24 +583,45 @@ class EncoderPreprocessor:
 
         media_metadata = {}
         content_hash = None
-        if isinstance(data, dict):
+        request_scope = None
+        prefetched = False
+        error_label = data
+        if isinstance(data, _PrefetchedImageItem):
+            media_metadata = data.media_metadata
+            error_label = data.source_url
+            data = data.data
+            prefetched = True
+        elif isinstance(data, dict):
             if "url" not in data:
                 return data
             media_metadata = {key: value for key, value in data.items() if key != "url"}
+            request_scope = media_metadata.pop("_request_image_scope", None)
             content_hash = parse_content_hash(data.get("content_hash"))
             data = data["url"]
+            error_label = data
         try:
             if modality == Modality.IMAGE:
-                if content_hash is not None:
-                    snapshot = snapshot_media(data)
-                    if snapshot.content_digest != content_hash:
+                if not prefetched and (
+                    content_hash is not None
+                    or (
+                        self.request_image_cache is not None
+                        and RequestImageCache.eligible(request_scope, data)
+                    )
+                ):
+                    snapshot = self.snapshot_request_image(data, request_scope)
+                    if (
+                        content_hash is not None
+                        and snapshot.content_digest != content_hash
+                    ):
                         raise BadRequestError(
                             "Encoder media content hash mismatch: "
                             f"expected {content_hash}, got {snapshot.content_digest}"
                         )
                     data = snapshot.data
                 gpu_image_decode = (
-                    self.encoder_media_processor_config.image_decode_mode
+                    getattr(
+                        self.encoder_media_processor_config, "image_decode_mode", False
+                    )
                     if self.use_image_processor_gpu
                     else False
                 )
@@ -339,8 +631,10 @@ class EncoderPreprocessor:
                     img, _ = load_image(
                         data,
                         gpu_image_decode,
-                        apply_exif_orientation=(
-                            self.encoder_media_processor_config.apply_exif_orientation
+                        apply_exif_orientation=getattr(
+                            self.encoder_media_processor_config,
+                            "apply_exif_orientation",
+                            True,
                         ),
                     )
                 if (
@@ -349,9 +643,10 @@ class EncoderPreprocessor:
                     and img.mode != "RGB"
                 ):
                     img = img.convert("RGB")
-                if (
-                    media_metadata
-                    and self.encoder_media_processor_config.preserve_media_metadata
+                if media_metadata and getattr(
+                    self.encoder_media_processor_config,
+                    "preserve_media_metadata",
+                    False,
                 ):
                     return {
                         "type": "image",
@@ -361,9 +656,10 @@ class EncoderPreprocessor:
                 return img
             elif modality == Modality.VIDEO:
                 vid = load_video(data, use_gpu=False)
-                if (
-                    media_metadata
-                    and self.encoder_media_processor_config.preserve_media_metadata
+                if media_metadata and getattr(
+                    self.encoder_media_processor_config,
+                    "preserve_media_metadata",
+                    False,
                 ):
                     return {
                         "type": "video",
@@ -374,15 +670,60 @@ class EncoderPreprocessor:
             elif modality == Modality.AUDIO:
                 return load_audio(data, self.model_audio_sr)
 
+        except (RequestScopeAbortedError, RequestImageContentChangedError) as e:
+            raise BadRequestError(str(e)) from e
+        except RequestDigestCapacityError as e:
+            raise MMError(str(e), code=HTTPStatus.SERVICE_UNAVAILABLE) from e
         except MMError:
             raise
         except CLIENT_MEDIA_EXCEPTIONS as e:
-            error, cause = media_load_error(BadRequestError, modality, data, e)
+            error, cause = media_load_error(BadRequestError, modality, error_label, e)
         except Exception as e:
-            error, cause = media_load_error(RuntimeError, modality, data, e)
+            error, cause = media_load_error(RuntimeError, modality, error_label, e)
         else:
             return None
         raise error from cause
+
+    async def _load_single_image_async(self, item):
+        loop = asyncio.get_running_loop()
+        if isinstance(item, _PrefetchedImageItem):
+            return await loop.run_in_executor(
+                self.io_executor,
+                self._load_single_item,
+                item,
+                Modality.IMAGE,
+            )
+        raw_url = item["url"] if isinstance(item, dict) and "url" in item else item
+        if _is_http_url(raw_url):
+            request_scope = (
+                item.get("_request_image_scope") if isinstance(item, dict) else None
+            )
+            has_content_hash = (
+                isinstance(item, dict) and item.get("content_hash") is not None
+            )
+            if has_content_hash or (
+                self.request_image_cache is not None
+                and RequestImageCache.eligible(request_scope, raw_url)
+            ):
+                prefetched = await self._prefetch_image_leaf(item)
+                return await loop.run_in_executor(
+                    self.io_executor,
+                    self._load_single_item,
+                    prefetched,
+                    Modality.IMAGE,
+                )
+            return await loop.run_in_executor(
+                self._get_remote_io_executor(),
+                self._load_single_item,
+                item,
+                Modality.IMAGE,
+            )
+        return await loop.run_in_executor(
+            self.io_executor,
+            self._load_single_item,
+            item,
+            Modality.IMAGE,
+        )
 
     def _submit_data_loading_tasks(self, items, modalities):
         futures = []
@@ -434,7 +775,29 @@ class EncoderPreprocessor:
             return await asyncio.gather(*async_futures)
 
     async def _flatten_and_load_images(self, mm_items):
-        return await self._flatten_and_load_data_by_modality(mm_items, Modality.IMAGE)
+        if not isinstance(mm_items, (list, tuple)):
+            return await self._load_single_image_async(mm_items)
+
+        if len(mm_items) > 0 and isinstance(mm_items[0], (list, tuple)):
+            flat_data = []
+            flat_indices = []
+            for group_idx, item_group in enumerate(mm_items):
+                for item in item_group:
+                    flat_data.append(item)
+                    flat_indices.append(group_idx)
+
+            results = await _gather_or_cancel(
+                self._load_single_image_async(item) for item in flat_data
+            )
+
+            nested_results = [[] for _ in range(len(mm_items))]
+            for idx, result in zip(flat_indices, results):
+                nested_results[idx].append(result)
+            return nested_results
+
+        return await _gather_or_cancel(
+            self._load_single_image_async(item) for item in mm_items
+        )
 
     @staticmethod
     def _close_video_decoders(video_items) -> None:
@@ -673,35 +1036,88 @@ class EncoderPreprocessor:
         else:
             raise ValueError(f"Unsupported modality: {modality}")
         grid_thw = self._get_mm_grid_dim(mm_inputs, modality)
-        token_counts = [self.get_num_tokens(grid, modality) for grid in grid_thw]
+        token_counts = get_encoder_preprocessed_token_counts(mm_inputs)
+        if token_counts is None:
+            token_counts = [self.get_num_tokens(grid, modality) for grid in grid_thw]
         return EncoderPreprocessResult(
             mm_inputs=mm_inputs,
             grid_thw=grid_thw,
             token_counts=token_counts,
         )
 
+    async def process_mm_items_meta(
+        self, mm_items, modality: Modality
+    ) -> EncoderPreprocessResult:
+        """process_mm_items for metadata consumers: the model's header-only hook
+        gives the same grids and token counts without decoding or resizing;
+        items it cannot read inline fall back to the full preprocessing."""
+        payloads = (
+            [_inline_image_bytes(item) for item in mm_items]
+            if modality == Modality.IMAGE and self._model_meta_preprocessor is not None
+            else None
+        )
+        if payloads is None or any(p is None for p in payloads):
+            return await self.process_mm_items(mm_items, modality)
+        mm_inputs = await asyncio.get_running_loop().run_in_executor(
+            self.preproc_executor,
+            functools.partial(
+                invoke_encoder_preprocessor,
+                self._model_meta_preprocessor,
+                payloads,
+                modality,
+                self.vision_config,
+            ),
+        )
+        return EncoderPreprocessResult(
+            mm_inputs=mm_inputs,
+            grid_thw=self._get_mm_grid_dim(mm_inputs, modality),
+            token_counts=get_encoder_preprocessed_token_counts(mm_inputs),
+        )
+
     def supports_modality(self, modality: Modality) -> bool:
         return modality in self._supported_modalities
 
     async def process_batch_mm_items(
-        self, requests: List[dict], modality: Modality
+        self,
+        requests: List[dict],
+        modality: Modality,
+        *,
+        prefetched_mm_items: Optional[List[Optional[List]]] = None,
     ) -> tuple[EncoderPreprocessResult, List[int]]:
         """Flatten requests, run the processor once, and return batch layout."""
-        flat_items, items_per_req = self._flatten_batch_requests(requests, modality)
+        flat_items, items_per_req = self._flatten_batch_requests(
+            requests, modality, prefetched_mm_items=prefetched_mm_items
+        )
         result = await self.process_mm_items(flat_items, modality)
         return result, items_per_req
 
     def _flatten_batch_requests(
-        self, requests: List[dict], modality: Modality
+        self,
+        requests: List[dict],
+        modality: Modality,
+        *,
+        prefetched_mm_items: Optional[List[Optional[List]]] = None,
     ) -> tuple[List, List[int]]:
         # items_per_req counts grid entries (post-expansion) so per-request
         # slicing of grid_dim/final_slices stays aligned for processors that
         # expand one leaf into multiple grids (e.g. Kimi-VL/K2.5/K3 dict-of-images).
+        # Never read prefetched items from the untrusted request dict itself;
+        # only accept server-owned prefetched lists passed out-of-band.
         flat_items = []
         items_per_req = []
-        for req in requests:
+        for idx, req in enumerate(requests):
             leaves = self._flatten_nested_items(req["mm_items"])
-            flat_items.extend(leaves)
+            prefetched = (
+                prefetched_mm_items[idx]
+                if modality == Modality.IMAGE
+                and prefetched_mm_items is not None
+                and idx < len(prefetched_mm_items)
+                else None
+            )
+            if prefetched is not None and len(prefetched) == len(leaves):
+                flat_items.extend(prefetched)
+            else:
+                flat_items.extend(leaves)
             items_per_req.append(sum(self._grid_count_per_leaf(leaves, modality)))
         return flat_items, items_per_req
 

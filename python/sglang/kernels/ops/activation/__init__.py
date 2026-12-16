@@ -323,3 +323,11 @@ register_kernel(
         capabilities=_SM12X,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="activation.vision_swiglu",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.activation.vision_swiglu:vision_swiglu",
+        capabilities=CUDA_ONLY,
+    )
+)
