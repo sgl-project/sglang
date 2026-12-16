@@ -258,6 +258,7 @@ class SchedulerWeightUpdaterManager:
                 source_dir=recv_req.source_dir,
                 target_version=recv_req.target_version,
                 pre_read_hook=server_args.custom_pull_weights_pre_read_hook,
+                stream_id=recv_req.stream_id,
             )
             success, message = True, "Success."
         except Exception:

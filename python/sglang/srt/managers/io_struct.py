@@ -2297,6 +2297,9 @@ class PullWeightsReqInput(BaseReq, kw_only=True):
     source_dir: str
     # The version to bring the local checkpoint up to.
     target_version: int
+    # The publisher's stream target_version belongs to. A local checkpoint left
+    # by another stream is re-seeded instead of compared by version number.
+    stream_id: Optional[str] = None
 
 
 class PullWeightsReqOutput(BaseReq, kw_only=True):
