@@ -600,13 +600,12 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         import torch
 
         input_ids_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
-        attention_mask = torch.ones_like(input_ids_tensor)
         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
             input_ids=input_ids_tensor,
             hf_config=self.hf_config,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
-            attention_mask=attention_mask,
+            attention_mask=None,
         )
         return mrope_positions.squeeze(1), mrope_position_delta
 
