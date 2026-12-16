@@ -460,7 +460,6 @@ def _build_ergo(ctx: ChatEncodingAdapterContext) -> Optional[ChatEncodingAdapter
     )
 
 
-
 _BUILDERS: dict[
     str,
     dict[
