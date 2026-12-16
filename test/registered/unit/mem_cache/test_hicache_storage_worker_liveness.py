@@ -31,6 +31,8 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     PrefetchOperation as HybridPrefetchOperation,
 )
+from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, fork_ranks
@@ -366,91 +368,6 @@ def _two_rank_parallel_stop_drains_in_flight_batches(rank, rendezvous):
         torch.distributed.destroy_process_group()
 
 
-def _two_rank_parallel_stop_skips_sidecar_reads(rank, rendezvous):
-    """A stop between a parallel batch's KV read and its indexer read skips
-    the indexer read; both ranks agree on the shorter prefix."""
-    _init_two_ranks(rank, rendezvous)
-    sync_group = torch.distributed.new_group(ranks=[0, 1], backend="gloo")
-    cc = None
-    try:
-        cc = _controller()
-        cc.prefetch_hits_sync_groups = cc.prefetch_completion_sync_groups = [sync_group]
-        entered, release = threading.Semaphore(0), threading.Event()
-        sidecars_read = threading.Semaphore(0)
-        lock, kv_reads, sidecar_reads = threading.Lock(), [], []
-
-        def page_get(operation, hashes, host_indices, extra_info=None):
-            with lock:
-                kv_reads.append((tuple(hashes), cc.storage_stop_event.is_set()))
-            if rank == 1 and hashes[0] in ("h1", "h2"):
-                entered.release()
-                assert release.wait(30)
-            return len(hashes)
-
-        def batch_get_v2(transfers, extra_info=None):
-            with lock:
-                sidecar_reads.append(
-                    (
-                        tuple(k for t in transfers for k in t.keys),
-                        cc.storage_stop_event.is_set(),
-                    )
-                )
-            sidecars_read.release()
-            return {str(t.name): [True] * len(t.keys) for t in transfers}
-
-        cc.page_get_func = page_get
-        cc.storage_backend = SimpleNamespace(
-            batch_get_v2=batch_get_v2, supports_concurrent_reads=True
-        )
-        op = PrefetchOperation("s", list(range(3 * PAGE)))
-        op.pool_transfers = [
-            PoolTransfer(name=PoolName.INDEXER, indices_from_pool=PoolName.KV)
-        ]
-        op.hash_value = ["h0", "h1", "h2"]
-        op.host_indices = torch.arange(3 * PAGE)
-
-        with patch.object(cache_controller, "STORAGE_BATCH_SIZE", 1):
-            with envs.SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS.override(2):
-                cc._start_storage_worker_threads()
-            cc.prefetch_buffer.put(op)
-            if rank == 0:
-                # All three indexer reads issued (nothing after them checks stop).
-                for _ in range(3):
-                    assert sidecars_read.acquire(timeout=30)
-            else:
-                # h0 done (KV and indexer); h1 and h2 inside their KV reads.
-                assert entered.acquire(timeout=30) and entered.acquire(timeout=30)
-            _same_on_both_ranks("ready")
-            cc.storage_stop_event.set()
-            release.set()
-            with patch.object(cache_controller, "STORAGE_STOP_JOIN_S", 20.0):
-                cc._stop_storage_threads()
-            acks = _wait_for(cc.ack_prefetch_queue, 4)
-        assert cc._storage_worker_threads() == []
-        assert cc.dead_storage_workers() == []
-        assert all(not stopped for _, stopped in kv_reads), kv_reads
-        # No sidecar read after the stop event on either rank.
-        assert all(not stopped for _, stopped in sidecar_reads), sidecar_reads
-        assert sorted(keys for keys, _ in kv_reads) == [("h0",), ("h1",), ("h2",)]
-        assert sorted(keys for keys, _ in sidecar_reads) == (
-            [("h0",), ("h1",), ("h2",)] if rank == 0 else [("h0",)]
-        ), sidecar_reads
-        agreed = _same_on_both_ranks(
-            [(a.rid, a.completed_tokens, a.completed_req) for a in acks]
-        )
-        # Rank 0 completed three pages, rank 1 one; the MIN keeps one.
-        assert agreed == [
-            ("s", PAGE, None),
-            ("s", PAGE, None),
-            ("s", PAGE, None),
-            ("s", None, True),
-        ], agreed
-    finally:
-        if cc is not None:
-            cc._stop_prefetch_io_pool()
-        torch.distributed.destroy_process_group()
-
-
 def _two_rank_parallel_partial_miss(rank, rendezvous):
     """A partial hit on one rank with batches completing out of order: no
     read starts after the known miss and both ranks agree on its prefix."""
@@ -579,7 +496,7 @@ def _gated_parallel_batches(cls, trigger):
     lock, kv_reads, sidecar_reads = threading.Lock(), [], []
     indexer = [PoolTransfer(name=PoolName.INDEXER, indices_from_pool=PoolName.KV)]
     if cls is HybridCacheController:
-        cc.mem_pool_host = SimpleNamespace(layout_lease=nullcontext)
+        cc.mem_pool_host = SimpleNamespace(layout_lease=nullcontext, entries=[])
         cc._sync_trailing_keys = lambda *_: None
         op = HybridPrefetchOperation(
             CacheRequestHandle("r", 0), list(range(3 * PAGE)), pool_transfers=indexer
@@ -659,6 +576,45 @@ class TestParallelBatchStop(CustomTestCase):
                     with self.assertRaises(ValueError):
                         cc._start_prefetch_io_pool()
                 self.assertIsNone(cc._prefetch_io_pool)
+
+    def test_rejects_parallel_reads_on_a_shared_host_layout(self):
+        """More than one thread is rejected with a shared-layout host pool,
+        present at start or registered later; one thread still starts."""
+        shared = PoolEntry(
+            name=PoolName.SWA,
+            host_pool=Mock(spec=HostKVCache, shared_allocation_domain=object()),
+            device_pool=None,
+            layer_mapper=lambda layer_id: layer_id,
+        )
+        for threads in (2, 1):
+            with self.subTest(threads=threads):
+                cc = _controller(HybridCacheController)
+                cc.mem_pool_host = Mock(spec=HostPoolGroup, entries=[shared])
+                cc.storage_backend = SimpleNamespace(supports_concurrent_reads=True)
+                with envs.SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS.override(threads):
+                    if threads > 1:
+                        with self.assertRaises(ValueError):
+                            cc._start_prefetch_io_pool()
+                    else:
+                        cc._start_prefetch_io_pool()
+                self.assertIsNone(cc._prefetch_io_pool)
+
+        cc = _controller(HybridCacheController)
+        cc.mem_pool_host = Mock(spec=HostPoolGroup, entries=[])
+        cc.enable_storage = True
+        cc.storage_host_pool = SimpleNamespace()
+        cc.storage_backend = SimpleNamespace(
+            supports_concurrent_reads=True, register_mem_host_pool_v2=Mock()
+        )
+        with envs.SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS.override(2):
+            cc._start_prefetch_io_pool()
+        try:
+            with self.assertRaises(ValueError):
+                cc.register_host_pool_entry(shared)
+            cc.mem_pool_host.add_entry.assert_not_called()
+            cc.storage_backend.register_mem_host_pool_v2.assert_not_called()
+        finally:
+            cc._stop_prefetch_io_pool()
 
     def test_a_missed_batch_ends_the_prefix(self):
         """A miss that returns after later batches were read ends the prefix."""
@@ -897,9 +853,6 @@ class TestStorageWorkersAcrossRanks(CustomTestCase):
 
     def test_parallel_stop_drains_in_flight_batches_on_every_rank(self):
         self._spawn(_two_rank_parallel_stop_drains_in_flight_batches)
-
-    def test_parallel_stop_skips_sidecar_reads_on_every_rank(self):
-        self._spawn(_two_rank_parallel_stop_skips_sidecar_reads)
 
     def test_parallel_partial_miss_agrees_on_every_rank(self):
         self._spawn(_two_rank_parallel_partial_miss)

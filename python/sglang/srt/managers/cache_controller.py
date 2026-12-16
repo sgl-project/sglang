@@ -367,6 +367,7 @@ class PrefetchOperation(StorageOperation):
         prefix_keys: Optional[List[str]] = None,
     ):
         self.request_id = request_id
+        self.pool_transfers: Optional[List[PoolTransfer]] = None
 
         self._lock = threading.Lock()
         self._terminated_flag = False
@@ -1639,8 +1640,7 @@ class HiCacheController:
     def _kv_derived_transfers(operation: PrefetchOperation) -> List[PoolTransfer]:
         return [
             transfer
-            # Only the hybrid controller's PrefetchOperation has pool_transfers.
-            for transfer in getattr(operation, "pool_transfers", None) or []
+            for transfer in operation.pool_transfers or []
             if transfer.indices_from_pool == PoolName.KV
         ]
 

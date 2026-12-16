@@ -995,7 +995,8 @@ class Envs:
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)
     # Threads per rank reading one prefetch's storage batches in parallel; 1 reads
-    # them in order. A value > 1 needs a thread-safe backend batch get.
+    # them in order. Values above 1 need a backend with concurrent reads (built in:
+    # file, mooncake).
     SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS = EnvInt(1)
     SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR = EnvStr(None)
     # NIXL plugin to use when --hicache-storage-backend-extra-config marks none
