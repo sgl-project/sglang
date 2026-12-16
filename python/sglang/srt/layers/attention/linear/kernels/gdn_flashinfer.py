@@ -5,6 +5,7 @@ Both SM90 and SM100 use the same pool layout: [pool, HV, V, K] (K-last).
 
 from __future__ import annotations
 
+from functools import lru_cache
 import logging
 import os
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -192,6 +193,64 @@ def _get_flashinfer_gdn_kernels():
 # Upper bound on the sequence counts the prewarm runs on the context-parallel
 # kernel; FlashInfer sends only batches of few sequences there.
 _MAX_PREWARM_CP_SEQUENCES = 64
+_SKEW_CP_MIN_MAX_SEQLEN = 4096
+# Empirical CP-vs-non-CP per-token overhead factor across SM90-SM120 GPUs:
+# forces CP only when the straggler dominates non-CP time past CP's 2-pass fixup
+# cost, avoiding regressions on balanced batches and lower-SM GPUs.
+_SKEW_CP_OVERHEAD_FACTOR = 4.0
+
+
+@lru_cache(maxsize=8)
+def _device_sm_count(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
+def _should_force_skew_cp(
+    extend_seq_lens_cpu,
+    *,
+    num_heads: int,
+    num_sms: int,
+    num_state_checkpoints: int,
+) -> bool:
+    if (
+        extend_seq_lens_cpu is None
+        or num_state_checkpoints != 0
+        or num_sms <= 0
+        or num_heads <= 0
+    ):
+        return False
+    num_seqs = len(extend_seq_lens_cpu)
+    if num_seqs < 2 or num_seqs > _MAX_PREWARM_CP_SEQUENCES:
+        return False
+    max_seq_len = max(extend_seq_lens_cpu)
+    total_seq = sum(extend_seq_lens_cpu)
+    return (
+        max_seq_len >= _SKEW_CP_MIN_MAX_SEQLEN
+        and total_seq > 0
+        and max_seq_len * num_sms > _SKEW_CP_OVERHEAD_FACTOR * total_seq * num_heads
+    )
+
+
+def _select_prefill_use_cp(
+    q_fi: torch.Tensor,
+    *,
+    num_v_heads: int,
+    extend_seq_lens_cpu,
+    num_state_checkpoints: int,
+) -> str | bool:
+    if extend_seq_lens_cpu is None or not q_fi.is_cuda:
+        return "auto"
+    dev_idx = (
+        torch.cuda.current_device() if q_fi.device.index is None else q_fi.device.index
+    )
+    if _should_force_skew_cp(
+        extend_seq_lens_cpu,
+        num_heads=max(q_fi.shape[1], num_v_heads),
+        num_sms=_device_sm_count(dev_idx),
+        num_state_checkpoints=num_state_checkpoints,
+    ):
+        return True
+    return "auto"
 
 
 def _context_parallel_sequence_counts(num_heads: int, device: torch.device) -> list:
@@ -600,19 +659,44 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             if num_state_checkpoints > 0
             else None
         )
-        output_fi, output_state_fi = self._run_prefill(
-            q=q_fi,
-            k=k_fi,
-            v=v_fi,
-            alpha=alpha_fi,
-            beta=beta_fi,
-            initial_state=initial_state_fi,
-            cu_seqlens=cu_seqlens,
-            output=output_fi,
-            state_checkpoints=state_checkpoints,
-            checkpoint_cu_starts=state_checkpoint_cu_starts,
-            checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
+        use_cp = _select_prefill_use_cp(
+            q_fi,
+            num_v_heads=num_v_heads,
+            extend_seq_lens_cpu=kwargs.get("extend_seq_lens_cpu"),
+            num_state_checkpoints=num_state_checkpoints,
         )
+        try:
+            output_fi, output_state_fi = self._run_prefill(
+                q=q_fi,
+                k=k_fi,
+                v=v_fi,
+                alpha=alpha_fi,
+                beta=beta_fi,
+                initial_state=initial_state_fi,
+                cu_seqlens=cu_seqlens,
+                output=output_fi,
+                state_checkpoints=state_checkpoints,
+                checkpoint_cu_starts=state_checkpoint_cu_starts,
+                checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
+                use_cp=use_cp,
+            )
+        except ValueError:
+            if use_cp is not True:
+                raise
+            output_fi, output_state_fi = self._run_prefill(
+                q=q_fi,
+                k=k_fi,
+                v=v_fi,
+                alpha=alpha_fi,
+                beta=beta_fi,
+                initial_state=initial_state_fi,
+                cu_seqlens=cu_seqlens,
+                output=output_fi,
+                state_checkpoints=state_checkpoints,
+                checkpoint_cu_starts=state_checkpoint_cu_starts,
+                checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
+                use_cp="auto",
+            )
 
         # Write back state to pool
         scatter_pool_states(ssm_states, ssm_cache_indices, live_rows, output_state_fi)
