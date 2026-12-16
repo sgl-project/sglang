@@ -187,3 +187,51 @@ def test_tree_walk_reaches_tensors_nested_in_req_extra() -> None:
         "output": ["ref"],
     }
     assert holder.extra["comfyui_control"]["input"][0] is residual
+
+
+def _check_weight_payload(payload):
+    from sglang.multimodal_gen.runtime.post_training.weight_wire import (
+        decode_named_tensors,
+    )
+
+    pairs = dict(decode_named_tensors(payload))
+    view = pairs["view"]
+    assert view.is_cuda and view.dtype == torch.float32
+    assert view is pairs["alias"]
+    assert view.shape == (1024, 512)
+    assert (view[0, 0].item(), view[-1, -1].item()) == (512, 1025 * 512 - 1)
+    assert torch.equal(pairs["transposed"], view.T)
+    assert pairs["cpu"].device.type == "cpu"
+
+
+def test_weight_update_uses_ipc_for_cuda_only():
+    _require_cuda()
+    from sglang.multimodal_gen.runtime.post_training.weight_wire import (
+        decode_named_tensors,
+        encode_named_tensors,
+    )
+
+    view = torch.arange(1025 * 512, device="cuda", dtype=torch.float32).view(1025, 512)[
+        1:
+    ]
+    weights = [
+        ("view", view),
+        ("alias", view),
+        ("transposed", view.T),
+        ("cpu", torch.ones(2)),
+    ]
+    inline = encode_named_tensors(weights, use_cuda_ipc=False)
+    restored = dict(decode_named_tensors(inline))
+    torch.testing.assert_close(restored["view"], view.cpu())
+    assert restored["view"] is restored["alias"]
+
+    payload = encode_named_tensors(weights, output_str=True)
+    assert len(payload) < 2048
+    ctx = torch.multiprocessing.get_context("spawn")
+    proc = ctx.Process(target=_check_weight_payload, args=(payload,))
+    proc.start()
+    proc.join(timeout=60)
+    if proc.is_alive():
+        proc.kill()
+        proc.join()
+    assert proc.exitcode == 0

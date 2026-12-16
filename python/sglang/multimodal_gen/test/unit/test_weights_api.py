@@ -68,3 +68,50 @@ def test_weight_messagepack_round_trip(as_text):
     assert restored["transformer"][0][1] is restored["bucket"]["flattened_tensor"]
     with pytest.raises(ValueError):
         decode_named_tensors(b"legacy-input")
+
+
+def test_weight_messagepack_rejects_invalid_cuda_view_before_ipc():
+    import msgspec
+
+    from sglang.multimodal_gen.runtime.post_training.weight_wire import (
+        decode_named_tensors,
+    )
+
+    # Two float32 elements cannot fit in four bytes.
+    ref = [
+        [2],
+        0,
+        "torch.float32",
+        bytes(66),
+        4,
+        0,
+        b"/torch_1_2_3",
+        0,
+        bytes(64),
+        True,
+    ]
+    payload = msgspec.msgpack.encode(
+        {"version": 1, "value": ["list", [["cuda_weight", ref]]]}
+    )
+    with patch(
+        "sglang.multimodal_gen.runtime.distributed.rank_wire.open_peer_tensor"
+    ) as open_peer:
+        with pytest.raises(ValueError, match="Invalid CUDA weight metadata"):
+            decode_named_tensors(payload)
+        open_peer.assert_not_called()
+
+
+def test_shared_weight_failure_skips_broadcast():
+    import torch
+
+    from sglang.multimodal_gen.runtime.post_training import weight_wire
+
+    payload = weight_wire.encode_named_tensors([("x", torch.ones(4))])
+    group = SimpleNamespace(rank_in_group=1, cpu_group=object())
+    with patch.object(
+        weight_wire.dist,
+        "all_reduce",
+        side_effect=lambda status, group: status.fill_(1),
+    ):
+        with pytest.raises(ValueError, match="Another worker"):
+            weight_wire.decode_named_tensors(payload, shared_group=group)

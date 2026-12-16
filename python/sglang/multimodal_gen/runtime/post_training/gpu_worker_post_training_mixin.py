@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
+
 from sglang.multimodal_gen.runtime.distributed import (
     get_tp_rank,
     get_tp_world_size,
@@ -74,20 +76,30 @@ class GPUWorkerPostTrainingMixin:
             return False, error
 
         try:
-            named_tensors = decode_named_tensors(payload)
+            shared_group = None
+            if req.payload_gpu_uuids is None and len(req.serialized_named_tensors) == 1:
+                world = get_world_group()
+                if world.world_size > 1:
+                    shared_group = world
+            named_tensors = decode_named_tensors(payload, shared_group=shared_group)
         except Exception as e:
             return False, f"Failed to deserialize serialized_named_tensors: {e}"
 
         self._restore_server_lora()
         updater = WeightsUpdater(self.pipeline)
-        return updater.update_weights_from_tensor(
-            named_tensors=named_tensors,
-            load_format=req.load_format,
-            target_modules=req.target_modules,
-            weight_update_mode=req.weight_update_mode,
-            lora_alpha=req.lora_alpha,
-            lora_rank=req.lora_rank,
-        )
+        try:
+            return updater.update_weights_from_tensor(
+                named_tensors=named_tensors,
+                load_format=req.load_format,
+                target_modules=req.target_modules,
+                weight_update_mode=req.weight_update_mode,
+                lora_alpha=req.lora_alpha,
+                lora_rank=req.lora_rank,
+            )
+        finally:
+            # Keep the IPC mapping alive through the last device copy.
+            if torch.cuda.is_available():
+                torch.cuda.current_stream().synchronize()
 
     def update_weights_from_tensor_checker(
         self,
