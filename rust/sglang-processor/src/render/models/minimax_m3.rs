@@ -756,6 +756,10 @@ mod tests {
             );
         }
         let string_format = checkpoint("{% for m in messages %}{{ m.content }}|{% endfor %}");
+        assert_eq!(
+            string_format.media_placeholders(),
+            MediaPlaceholders::default()
+        );
         assert!(matches!(
             render_images(&string_format, user(json!([image("a")]))),
             Err(TemplateError::NeedsRenderFallback { .. })

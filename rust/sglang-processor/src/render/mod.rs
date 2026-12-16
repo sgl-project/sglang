@@ -287,7 +287,10 @@ impl ChatFormatter {
     /// for formatters that decline media.
     pub fn media_placeholders(&self) -> MediaPlaceholders {
         match self {
-            ChatFormatter::MiniMaxM3 { .. } => MediaPlaceholders {
+            ChatFormatter::MiniMaxM3 {
+                content_parts: Some(true),
+                ..
+            } => MediaPlaceholders {
                 image: Some(MINIMAX_M3_IMAGE_TOKEN),
                 ..MediaPlaceholders::default()
             },

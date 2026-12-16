@@ -34,8 +34,11 @@ impl MediaRef {
             }),
             Value::Object(map) => {
                 let source = map.get("url")?.as_str()?.to_owned();
-                let mut options = map.clone();
-                options.remove("url");
+                let options = map
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "url")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
                 Some(Self {
                     kind: MediaKind::Image,
                     source,
