@@ -375,7 +375,7 @@ class TestQwenVLCpuFallback(CustomTestCase):
             self.assertEqual(first_metadata, metadata_i)
 
     def test_resize_oom_retries_on_cpu(self):
-        """A GPU resize OOM redoes the already-resized frames on CPU."""
+        """A resize that OOMs whole and in chunks is redone on CPU."""
         import torchvision.transforms.functional as TF
 
         from sglang.srt.multimodal.qwen_vl_media_processing import _resize_frames
@@ -385,6 +385,8 @@ class TestQwenVLCpuFallback(CustomTestCase):
             device=torch.device("cuda"),
             shape=(16, 3, 224, 224),
         )
+        chunk = Mock(spec=torch.Tensor, device=torch.device("cuda"))
+        video.split.return_value = (chunk,)
         cpu_video = Mock(spec=torch.Tensor, device=torch.device("cpu"))
         video.cpu.return_value = cpu_video
         resized = torch.zeros(16, 3, 224, 224)
@@ -392,7 +394,7 @@ class TestQwenVLCpuFallback(CustomTestCase):
 
         def fake_resize(tensor, size, **kw):
             resize_inputs.append(tensor)
-            if len(resize_inputs) == 1:
+            if tensor.device.type == "cuda":
                 raise torch.cuda.OutOfMemoryError("CUDA out of memory")
             return resized
 
@@ -403,9 +405,9 @@ class TestQwenVLCpuFallback(CustomTestCase):
         ):
             result = _resize_frames(video, [224, 224], True)
 
-        # The retry reruns the resize on the CPU copy; the helper empties the
-        # platform cache before run_on_cpu.
-        self.assertEqual(resize_inputs, [video, cpu_video])
+        # The chunked retry OOMs too, so the resize reruns on the CPU copy;
+        # the helper empties the platform cache before run_on_cpu.
+        self.assertEqual(resize_inputs, [video, chunk, cpu_video])
         self.assertIs(result, resized)
         video.cpu.assert_called_once_with()
         empty_cache.assert_called()
@@ -461,6 +463,43 @@ class TestQwenVLCpuFallback(CustomTestCase):
         self.assertEqual(metadata["fps"], 8.0)
         self.assertTrue(empty_cache.called)
 
+    def test_resize_oom_retries_in_chunks_with_the_same_frames(self):
+        """A resize OOM retries a chunk of frames at a time, without a CPU copy."""
+        import torchvision.transforms.functional as TF
+
+        from sglang.srt.multimodal import qwen_vl_media_processing
+        from sglang.srt.multimodal.qwen_vl_media_processing import _resize_frames
+
+        chunk_frames = qwen_vl_media_processing._RESIZE_RETRY_CHUNK_FRAMES
+        video = torch.randint(
+            0, 256, (2 * chunk_frames + 5, 3, 40, 56), dtype=torch.uint8
+        )
+        kwargs = dict(interpolation=TF.InterpolationMode.BICUBIC, antialias=True)
+        expected = TF.resize(video, [28, 42], **kwargs)
+        real_resize = TF.resize
+        batch_sizes = []
+
+        def resize_up_to_one_chunk(tensor, size, **kw):
+            batch_sizes.append(len(tensor))
+            if len(tensor) > chunk_frames:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            return real_resize(tensor, size, **kw)
+
+        empty_cache = Mock()
+        with (
+            patch.object(TF, "resize", side_effect=resize_up_to_one_chunk),
+            self._platforms_with_empty_cache(empty_cache),
+        ):
+            for retry_on_cpu in (True, False):
+                batch_sizes.clear()
+                with self.subTest(retry_on_cpu=retry_on_cpu):
+                    result = _resize_frames(video, [28, 42], retry_on_cpu, **kwargs)
+                    self.assertTrue(torch.equal(result, expected))
+                    self.assertEqual(
+                        batch_sizes, [len(video), chunk_frames, chunk_frames, 5]
+                    )
+        empty_cache.assert_not_called()
+
     def test_resize_oom_flag_off(self):
         """Without the flag an OOM propagates: no CPU copy, no empty_cache."""
         import torchvision.transforms.functional as TF
@@ -472,6 +511,7 @@ class TestQwenVLCpuFallback(CustomTestCase):
             device=torch.device("cuda"),
             shape=(16, 3, 224, 224),
         )
+        video.split.return_value = (video,)
 
         def fake_resize(tensor, size, **kw):
             raise torch.cuda.OutOfMemoryError("CUDA out of memory")

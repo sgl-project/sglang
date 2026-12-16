@@ -19,6 +19,9 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
 
+# 32 of 400 720p frames take 1 GiB to resize where all of them take 6 GiB
+_RESIZE_RETRY_CHUNK_FRAMES = 32
+
 IMAGE_FACTOR = 28
 MIN_PIXELS = 4 * 28 * 28
 MAX_PIXELS = envs.SGLANG_IMAGE_MAX_PIXELS.get()
@@ -218,10 +221,33 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
 
 
 def _resize_frames(video, size, retry_on_cpu_after_gpu_oom, **resize_kwargs):
-    """Resize frames, retrying on CPU after a GPU OOM when enabled."""
+    """Resize frames, retrying a chunk of frames at a time after a GPU OOM.
+
+    Frames resize independently, so the chunked retry returns the same frames
+    with a fraction of the workspace. If it runs out of memory too, the resize
+    retries on CPU when enabled.
+    """
+
+    def resize(frames):
+        return torchvision.transforms.functional.resize(frames, size, **resize_kwargs)
 
     def run():
-        return torchvision.transforms.functional.resize(video, size, **resize_kwargs)
+        try:
+            return resize(video)
+        except RuntimeError as error:
+            if not is_cuda_out_of_memory(error):
+                raise
+        # outside the except block, so the failed attempt's workspace is freed first
+        logger.info(
+            "Video resize %s -> %s ran out of GPU memory on %s; retrying %d frames at a time",
+            tuple(video.shape),
+            size,
+            video.device,
+            _RESIZE_RETRY_CHUNK_FRAMES,
+        )
+        return torch.cat(
+            [resize(frames) for frames in video.split(_RESIZE_RETRY_CHUNK_FRAMES)]
+        )
 
     def run_on_cpu():
         return torchvision.transforms.functional.resize(
