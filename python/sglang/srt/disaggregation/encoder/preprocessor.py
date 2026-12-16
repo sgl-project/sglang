@@ -37,6 +37,7 @@ from sglang.srt.multimodal.media_io import (
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.glm4v import (
     _glm_effective_presize_budget,
+    _glm_video_metadata,
     _merge_glm_video_configs,
     glm_budget_kwargs,
     glm_decode_frames_at,
@@ -513,6 +514,10 @@ class EncoderPreprocessor:
 
         video_processor_kwargs["do_sample_frames"] = False
         video_processor_kwargs["return_metadata"] = True
+        # Each rank decodes a shard, but prefill needs timestamps for the full clip.
+        video_processor_kwargs["video_metadata"] = [
+            _glm_video_metadata(len(vr), video_fps, duration, global_indices)
+        ]
         # Preserve the same per-frame spatial budget as the unsharded request.
         if global_indices and local_indices:
             budget = video_config.get("max_image_tokens")
@@ -624,6 +629,9 @@ class EncoderPreprocessor:
                                 glm_sample_and_decode_sync,
                                 video,
                                 video_configs[index],
+                                self.video_processor
+                                if self.model_type == "glm5_next"
+                                else None,
                             )
                             for index, video in enumerate(video_items)
                         ]
@@ -778,7 +786,13 @@ class EncoderPreprocessor:
             ),
         )
 
-        if (
+        if self.model_type == "glm5_next":
+            # Keep the original sampling metadata as plain values for the wire.
+            # GLM5Next uses the first timestamp of each temporal group.
+            processor_input["glm_video_metadata"] = video_processor_kwargs.get(
+                "video_metadata"
+            )
+        elif (
             self.model_type
             in [
                 "qwen3_vl",
