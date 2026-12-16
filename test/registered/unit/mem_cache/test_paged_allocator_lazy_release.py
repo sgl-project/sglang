@@ -1,13 +1,16 @@
 """need_sort (PD) allocators stage released pages, merge only under allocation
-pressure, and keep the head of the free list for KV receives."""
+pressure, and take decode steps from the tail of the free list."""
 
 import unittest
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
+from sglang.srt.mem_cache import allocation
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -74,7 +77,10 @@ class TestPagedAllocatorLazyRelease(CustomTestCase):
         allocator = _make_allocator(need_sort=True)
         running = allocator.alloc(4)
         first = allocator.alloc(4)
-        _alloc_decode_page(allocator, seq_len=5, last_loc=int(running[-1]))
+        self.assertEqual(
+            _alloc_decode_page(allocator, seq_len=5, last_loc=int(running[-1])),
+            NUM_PAGES,
+        )
         second = allocator.alloc(4)
         allocator.free(first)
         allocator.free(second)
@@ -116,7 +122,7 @@ class TestPagedAllocatorLazyRelease(CustomTestCase):
 
 
 class TestReceiveRangesStayContiguous(CustomTestCase):
-    def test_page_size_one_receive_takes_the_head_and_the_rest_the_tail(self):
+    def test_page_size_one_receive_takes_the_head_and_decode_the_tail(self):
         """A received range must not interleave with decode slots taken between
         receives, or a later receive straddles them."""
         allocator = TokenToKVPoolAllocator(
@@ -124,9 +130,71 @@ class TestReceiveRangesStayContiguous(CustomTestCase):
         )
         storage = StaticKVStorage(None, allocator)
         received = storage.take_tokens(4, make_room=lambda _: None, receive=True)
-        decoded = storage.take_tokens(2, make_room=lambda _: None)
+        decoded = storage.take_tokens(2, make_room=lambda _: None, decode=True)
         self.assertEqual(received.tolist(), [1, 2, 3, 4])
         self.assertEqual(decoded.tolist(), [15, 16])
+        later = storage.take_tokens(10, make_room=lambda _: None, receive=True)
+        self.assertEqual(later.tolist(), list(range(5, 15)))
+
+    def test_page_size_one_decode_and_spec_decode_take_the_tail(self):
+        """Decode steps reach the allocator through `alloc_for_decode` and
+        `alloc_for_spec_decode`; either one back at the head splits receives."""
+        allocator = TokenToKVPoolAllocator(
+            16, torch.float16, "cpu", None, need_sort=True
+        )
+        table = ReqToTokenPool(
+            size=2, row_width=8, device="cpu", enable_memory_saver=False
+        )
+        tree_cache = SimpleNamespace(
+            req_to_token_pool=table,
+            token_to_kv_pool_allocator=allocator,
+            page_size=1,
+            supports_prefix_sharing=lambda: False,
+        )
+        rows = torch.tensor([1])
+        seq_lens = torch.tensor([4])
+        req = SimpleNamespace(kv=MagicMock())
+        batch = SimpleNamespace(
+            reqs=[req],
+            device="cpu",
+            tree_cache=tree_cache,
+            req_to_token_pool=table,
+            req_pool_indices=rows,
+            req_pool_indices_cpu=rows,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens,
+            model_config=SimpleNamespace(is_encoder_decoder=False),
+            maybe_evict_swa=lambda: None,
+        )
+        self.assertEqual(allocation.alloc_for_decode(batch, 1).tolist(), [16])
+
+        # The row write needs Triton on a GPU build: read the slots it is handed.
+        with patch.object(allocation, "assign_req_to_token_pool_func") as write:
+            allocation.alloc_for_spec_decode(
+                tree_cache,
+                table,
+                reqs=[req],
+                req_pool_indices=rows,
+                cur_kv_lens=seq_lens + 1,
+                cur_kv_lens_cpu=seq_lens + 1,
+                nxt_kv_lens=seq_lens + 3,
+                nxt_kv_lens_cpu=seq_lens + 3,
+                num_needed_tokens=2,
+            )
+        self.assertEqual(write.call_args.args[4].tolist(), [14, 15])
+
+    def test_page_size_one_prefill_extends_a_cached_prefix_in_one_range(self):
+        """A PD prefill server sends a cached prefix one descriptor per
+        contiguous slot range; the slots of successive turns must stay adjacent."""
+        allocator = TokenToKVPoolAllocator(
+            16, torch.float16, "cpu", None, need_sort=True
+        )
+        storage = StaticKVStorage(None, allocator)
+        first_turn = storage.take_tokens(4, make_room=lambda _: None)
+        second_turn = storage.take_tokens(4, make_room=lambda _: None)
+        self.assertEqual(
+            torch.cat((first_turn, second_turn)).tolist(), list(range(1, 9))
+        )
 
     def test_page_size_one_without_need_sort_takes_the_head(self):
         allocator = TokenToKVPoolAllocator(
@@ -135,7 +203,8 @@ class TestReceiveRangesStayContiguous(CustomTestCase):
         storage = StaticKVStorage(None, allocator)
         storage.take_tokens(4, make_room=lambda _: None, receive=True)
         self.assertEqual(
-            storage.take_tokens(2, make_room=lambda _: None).tolist(), [5, 6]
+            storage.take_tokens(2, make_room=lambda _: None, decode=True).tolist(),
+            [5, 6],
         )
 
 
