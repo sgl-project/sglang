@@ -84,6 +84,37 @@ def test_npu_staging_buffer_reuses_and_bypasses_on_stream_capture(monkeypatch):
         usp_mod._A2A_STAGING_BUFFERS.clear()
 
 
+@pytest.mark.parametrize(
+    "case", ["capturing", "missing_module", "missing_query", "error", "unknown"]
+)
+def test_npu_staging_bypasses_capture_or_unknown_status(monkeypatch, case):
+    def query():
+        if case == "error":
+            raise RuntimeError("capture query unavailable")
+        return True if case == "capturing" else None
+
+    def get_device_module(device):
+        if case == "missing_module":
+            raise RuntimeError("device module unavailable")
+        if case == "missing_query":
+            return SimpleNamespace()
+        return SimpleNamespace(is_current_stream_capturing=query)
+
+    device = _FakeNpuDevice()
+    key = ("usp_format_src", torch.uint8, device.index)
+    cached = torch.empty(8, dtype=torch.uint8)
+    monkeypatch.setattr(usp_mod, "_A2A_STAGING_BUFFERS", {key: cached})
+    monkeypatch.setattr(torch, "get_device_module", get_device_module)
+    monkeypatch.setattr(torch, "empty", _cpu_empty_for_fake_npu(torch.empty))
+
+    with torch.no_grad():
+        first = usp_mod._a2a_staging_buffer(key[0], (8,), key[1], device)
+        second = usp_mod._a2a_staging_buffer(key[0], (8,), key[1], device)
+
+    assert len({cached.data_ptr(), first.data_ptr(), second.data_ptr()}) == 3
+    assert usp_mod._A2A_STAGING_BUFFERS[key] is cached
+
+
 def test_npu_never_enters_cuda_packed_qkv_a2a_4d(monkeypatch):
     assert "npu" not in usp_mod._A2A_DEVICE_TYPES
     monkeypatch.setattr(usp_mod.current_platform, "is_cpu", lambda: False)

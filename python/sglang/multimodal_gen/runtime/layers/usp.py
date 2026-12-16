@@ -67,16 +67,17 @@ _A2A_DEVICE_TYPES = ("cuda", "xpu")
 _A2A_STAGING_DEVICE_TYPES = ("cuda", "xpu", "npu")
 
 
-def _is_stream_capturing(device: torch.device) -> bool:
-    """Return True when ``device`` is currently recording a device graph."""
+def _is_stream_capturing(device: torch.device) -> bool | None:
+    """Return the stream capture status, or None if it cannot be determined."""
     if device.type == "cpu":
         return False
     try:
         device_module = torch.get_device_module(device)
+        fn = getattr(device_module, "is_current_stream_capturing", None)
+        status = fn() if callable(fn) else None
     except (RuntimeError, AttributeError):
-        return False
-    fn = getattr(device_module, "is_current_stream_capturing", None)
-    return bool(fn()) if callable(fn) else False
+        return None
+    return status if isinstance(status, bool) else None
 
 
 def drop_a2a_staging_buffers() -> None:
@@ -113,7 +114,8 @@ def _a2a_staging_buffer(
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
         or device.type not in _A2A_STAGING_DEVICE_TYPES
-        or _is_stream_capturing(device)
+        # Two captured graphs must not retain the same staging address.
+        or _is_stream_capturing(device) is not False
     ):
         return torch.empty(shape, dtype=dtype, device=device)
     device_index = device.index
