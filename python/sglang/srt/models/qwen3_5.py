@@ -1672,7 +1672,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
-            if _fp8_tuple_input(self.o_proj, attn_output.shape[0], attn_output.dtype):
+            # the gate quantizes only for the small-M GEMM; this PR widens the GDN norm's hand-off only
+            if _fp8_tuple_input(
+                self.o_proj, attn_output.shape[0], attn_output.dtype
+            ) and _smallm_fp8_gemm_takes(self.o_proj, attn_output.shape[0]):
                 attn_output = fused_sigmoid_mul(attn_output, gate, quant=True)
             elif not _is_npu:
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)

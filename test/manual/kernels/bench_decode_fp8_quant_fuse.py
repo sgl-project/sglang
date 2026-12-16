@@ -1,8 +1,7 @@
 """Benchmark the decode-size FP8 activation quant fusion of Qwen3.8-Flash-Next (TP1) on gfx950.
 
-Two call sites, each a chain of distinct layers (own inputs and weights) captured in one CUDA graph:
+The GDN call site, a chain of distinct layers (own inputs and weights) captured in one CUDA graph:
   gdn   gated RMSNorm (48 heads x 128, sigmoid gate) -> out_proj [2560, 6144]; 36 layers, those of a verify step
-  attn  output gate (24 heads x 256)                 -> o_proj   [2560, 6144]; 12 layers
 
 Arms (the call site as it is with the gate off, and with it on):
   separate  the producer writes BF16; apply_fp8_linear quantizes it per token, then the GEMM
@@ -29,7 +28,6 @@ from sglang.kernels.ops.attention.fla.layernorm_gated import (
     quant_heads_num_warps,
     rms_norm_gated,
 )
-from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.layers.quantization.fp8_utils import (
     apply_fp8_linear,
     use_aiter_bpreshuffle_gemm,
@@ -37,11 +35,10 @@ from sglang.srt.layers.quantization.fp8_utils import (
 
 HIDDEN = 2560
 GDN_HEADS, GDN_DIM = 48, 128
-ATTN_HEADS, ATTN_DIM = 24, 256
-K = 6144  # GDN_HEADS * GDN_DIM == ATTN_HEADS * ATTN_DIM
-LAYERS = {"gdn": 36, "attn": 12}
-# verify rows of 12 and 44 requests of 4 tokens; the attention gate also runs on the 12 and 44 draft rows
-TOKENS = {"gdn": (48, 176), "attn": (12, 44, 48, 176)}
+K = GDN_HEADS * GDN_DIM
+LAYERS = {"gdn": 36}
+# verify rows of 12 and 44 requests of 4 tokens
+TOKENS = {"gdn": (48, 176)}
 SWEEP = (1, 4, 16, 22, 256, 384, 512, 1024, 2048)
 ARMS = ("separate", "fused", "repeat")
 FLUSH_BYTES = 512 * 2**20
@@ -83,22 +80,6 @@ def gdn_layers(tokens, count):
     ]
 
 
-def attn_layers(tokens, count):
-    g = torch.Generator(device="cuda").manual_seed(1)
-
-    def rand(*shape, scale):
-        return (torch.randn(*shape, device="cuda", generator=g) * scale).bfloat16()
-
-    return [
-        (
-            rand(tokens, K, scale=0.5),
-            rand(tokens, K, scale=2.0),
-            linear_weights(HIDDEN, K, 100 + i),
-        )
-        for i in range(count)
-    ]
-
-
 def gdn_separate(x, z, w, weights):
     norm = rms_norm_gated(
         x=x,
@@ -126,17 +107,8 @@ def gdn_fused(x, z, w, weights):
     return linear(pair, weights)
 
 
-def attn_separate(a, gate, weights):
-    return linear(fused_sigmoid_mul(a, gate), weights)
-
-
-def attn_fused(a, gate, weights):
-    return linear(fused_sigmoid_mul(a, gate, quant=True), weights)
-
-
 SITES = {
     "gdn": (gdn_layers, gdn_separate, gdn_fused),
-    "attn": (attn_layers, attn_separate, attn_fused),
 }
 
 _flush = None

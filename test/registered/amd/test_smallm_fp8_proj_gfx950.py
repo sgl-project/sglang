@@ -1,5 +1,5 @@
 """gfx950 small-M W8A8 FP8 GEMM and fused output-side FP8 quant, Qwen3.5 AttnFP8 TP4 and TP2 shapes,
-and the same quant fusion for Qwen3.8-Flash-Next's 48-head GDN and 24-head attention at TP1 and TP2."""
+and the GDN norm's fused quant for Qwen3.8-Flash-Next's 48 GDN heads at TP1 to TP8."""
 
 import contextlib
 import itertools
@@ -160,8 +160,8 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
 
         scheme = _per_token_scheme()
         fwd = types.SimpleNamespace(sp_active=False)
-        # weight is [K, N] after Quark loading; Qwen3.8 TP1 o_proj (N, K) = (2560, 6144), outside SHAPES
-        o_proj = types.SimpleNamespace(
+        # weight is [K, N] after Quark loading; Qwen3.8 TP1 GDN out_proj (N, K) = (2560, 6144), outside SHAPES
+        out_proj = types.SimpleNamespace(
             scheme=scheme, weight=torch.empty(6144, 2560), weight_scale=torch.empty(1)
         )
         dequantized = types.SimpleNamespace(
@@ -169,17 +169,19 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
         )
         with patch.object(qwen3_5, "get_forward", return_value=fwd):
             fp8_in, bf16 = qwen3_5._fp8_tuple_input, torch.bfloat16
-            self.assertTrue(fp8_in(o_proj, 1, bf16))
-            self.assertTrue(fp8_in(o_proj, 256, bf16))
-            self.assertFalse(fp8_in(o_proj, 257, bf16))  # past the token cap
-            self.assertFalse(fp8_in(o_proj, 4, torch.float16))  # the GEMM returns BF16
+            self.assertTrue(fp8_in(out_proj, 1, bf16))
+            self.assertTrue(fp8_in(out_proj, 256, bf16))
+            self.assertFalse(fp8_in(out_proj, 257, bf16))  # past the token cap
+            self.assertFalse(
+                fp8_in(out_proj, 4, torch.float16)
+            )  # the GEMM returns BF16
             self.assertFalse(fp8_in(dequantized, 4, bf16))  # served dequantized
             self.assertFalse(fp8_in(torch.nn.Linear(8, 8), 4, bf16))  # BF16 MTP layer
             with _off():
-                self.assertTrue(fp8_in(o_proj, 4, bf16))  # no small-M kernel needed
+                self.assertTrue(fp8_in(out_proj, 4, bf16))  # no small-M kernel needed
             with patch.object(qwen3_5, "_is_gfx95", False):
                 self.assertFalse(
-                    fp8_in(o_proj, 4, bf16)
+                    fp8_in(out_proj, 4, bf16)
                 )  # the launches are checked on gfx950
 
     def producers(self, t, trial=0, tp=4, heads=(64, 32), activation="swish"):
@@ -224,14 +226,17 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
 
     def test_fused_quant_bit_exact(self):
         """The codes and scales the producers hand the GEMM are the separate quant's, for Qwen3.5-397B (swish
-        gate, 8 to 32 GDN heads a rank) and Qwen3.8-Flash-Next (sigmoid gate, 6 to 48 heads a rank: 48 in a
-        64-row tile, 12 in a 16-row one), up to the served 176 tokens. The norm is fused from the token counts
-        of norm_floor, for 256 CUs."""
-        # (value heads, attention heads), the TP sizes, the GDN norm's gate
-        models = (((64, 32), (8, 4, 2), "swish"), ((48, 24), (8, 4, 2, 1), "sigmoid"))
+        gate, 8 to 32 GDN heads a rank; GDN norm and attention gate) and Qwen3.8-Flash-Next (sigmoid gate, 6 to
+        48 heads a rank: 48 in a 64-row tile, 12 in a 16-row one; GDN norm), up to the served 176 tokens. The
+        norm is fused from the token counts of norm_floor, for 256 CUs."""
+        # (value heads, attention heads), the TP sizes, the GDN norm's gate, the producers checked
+        models = (
+            ((64, 32), (8, 4, 2), "swish", (0, 1)),
+            ((48, 24), (8, 4, 2, 1), "sigmoid", (0,)),
+        )
         # value heads per rank: the first token count at which the norm fuses
         norm_floor = {6: 1, 8: 1, 12: 1, 16: 1, 24: 22, 32: 17, 48: 22}
-        for (heads, tps, activation), t in itertools.product(
+        for (heads, tps, activation, checked), t in itertools.product(
             models, (1, 4, 16, 21, 22, 33, 40, 48, 176)
         ):
             for tp in tps:
@@ -240,7 +245,7 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
                 for trial in range(5):
                     fused, unfused, _ = self.producers(t, trial, tp, heads, activation)
                     for i, (f, (rq, rs)) in enumerate(zip(fused, unfused)):
-                        if i == 0 and not norm_fuses:
+                        if i not in checked or (i == 0 and not norm_fuses):
                             continue
                         with self.subTest(heads=heads, tp=tp, t=t, trial=trial, i=i):
                             q, s = f()
@@ -279,44 +284,6 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
             lambda *a, **k: calls.append(1) or real(*a, **k),
         ):
             return thunk(), len(calls)
-
-    def test_qwen4_attention_gate_hands_o_proj_the_fp8_pair(self):
-        """Qwen4ExpAttentionDecoderLayer.self_attention: o_proj takes the gate's (fp8, scale), not a BF16 tensor
-        it quantizes itself, and its output is the BF16 path's; past decode sizes it is the BF16 path."""
-        from sglang.srt.models import qwen3_5, qwen4_exp
-
-        n_heads, head_dim, hidden = 24, 256, 2560  # Qwen3.8-Flash-Next TP1
-        no_sp = types.SimpleNamespace(sp_active=False)
-        with _single_rank(), patch.object(qwen3_5, "get_forward", return_value=no_sp):
-            layer = types.SimpleNamespace(
-                is_qsa=False,
-                alt_stream=None,
-                kv_fp4_quant=False,
-                o_proj=_quark_row_linear(n_heads * head_dim, hidden),
-            )
-            layer.self_attention = types.MethodType(
-                qwen4_exp.Qwen4ExpAttentionDecoderLayer.self_attention, layer
-            )
-            for t in (1, 48, 176, 256, 257):
-                attn = (
-                    torch.randn(t, n_heads * head_dim, device="cuda") * 0.5
-                ).bfloat16()
-                gate = torch.randn(t, n_heads, 2 * head_dim, device="cuda").bfloat16()
-                layer._prepare_qkv_gate = lambda **_: (
-                    None,
-                    None,
-                    None,
-                    gate[..., head_dim:],
-                )
-                layer.attn = lambda *_: attn.clone()
-                run = lambda: layer.self_attention(None, None, None)
-                # _fp8_tuple_input, which qwen4_exp calls, says no without aiter
-                with patch.object(qwen3_5, "_use_aiter", False):
-                    ref, ref_quants = self.quant_launches(run)
-                got, got_quants = self.quant_launches(run)
-                with self.subTest(t=t):
-                    self.assertEqual((ref_quants, got_quants), (1, int(t > 256)))
-                    self.assertTrue(torch.equal(got, ref))
 
     def test_gdn_forward_fuses_the_norm_quant_above_the_floor(self):
         """Qwen3_5GatedDeltaNet.forward: out_proj takes the norm's (fp8, scale) where the norm's launch rounds
