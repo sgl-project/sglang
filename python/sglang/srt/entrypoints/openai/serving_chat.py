@@ -746,8 +746,10 @@ class OpenAIServingChat(OpenAIServingBase):
     _default_sampling_params_logged = False
 
     async def handle_request(self, request, raw_request):
-        if isinstance(request, ChatCompletionRequest) and self._web_search_requested(
-            request
+        if (
+            isinstance(request, ChatCompletionRequest)
+            and request.web_search_options is not None
+            and request.tool_choice != "none"
         ):
             rejection = self._reject_web_search_request(request)
             if rejection is not None:
@@ -756,10 +758,6 @@ class OpenAIServingChat(OpenAIServingBase):
         elif self._doc_splitter is not None:
             return await self._doc_splitter.handle_request(request, raw_request)
         return await super().handle_request(request, raw_request)
-
-    @staticmethod
-    def _web_search_requested(request: ChatCompletionRequest) -> bool:
-        return request.web_search_options is not None and request.tool_choice != "none"
 
     def _reject_web_search_request(
         self, request: ChatCompletionRequest
@@ -778,9 +776,6 @@ class OpenAIServingChat(OpenAIServingBase):
                 "web_search_options is only supported with n=1"
             )
         if request.input_ids is not None:
-            # Every turn after the first re-renders the messages with the tool
-            # results appended, which a prompt the caller tokenized itself
-            # cannot carry; honoring both would silently drop every result.
             return self.create_error_response(
                 "web_search_options cannot be combined with input_ids: the "
                 "server appends tool results to the messages and re-renders "
@@ -838,10 +833,9 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> ChatCompletionRequest:
         """Build the chat request for a continuation turn of the web tool loop."""
         session = request._web_tools
-        # The wrap-up turn hides the built-in tools from the prompt so the model
-        # answers instead of calling them again, but the output parser keeps
-        # them: a parser that meets a name it does not know drops the call it
-        # had buffered into content, markup and arguments and all.
+        # The built-ins stay declared even on a wrap-up turn that hides them
+        # from the prompt: a parser that meets a name it does not know leaks
+        # the call it had buffered into content, markup and arguments and all.
         updates: dict[str, Any] = {
             "messages": list(messages),
             "tools": session.user_tools + session.builtin_tools,
@@ -882,7 +876,7 @@ class OpenAIServingChat(OpenAIServingBase):
         session = request._web_tools
         config = session.config
         budget = WebToolBudget()
-        max_turns = config.effective_max_calls
+        max_turns = config.max_calls
         working_messages = list(request.messages)
         all_executions: list[WebToolExecution] = []
         usage = _WebSearchUsage()
@@ -910,10 +904,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 return response
 
             last_response = response
+            turn_completion_tokens = usage.add_response(response.usage)
             if remaining_tokens is not None:
-                remaining_tokens -= usage.add_response(response.usage)
-            else:
-                usage.add_response(response.usage)
+                remaining_tokens -= turn_completion_tokens
             out_of_tokens = remaining_tokens is not None and remaining_tokens <= 0
 
             if not response.choices:
@@ -1004,7 +997,7 @@ class OpenAIServingChat(OpenAIServingBase):
         session = request._web_tools
         config = session.config
         budget = WebToolBudget()
-        max_turns = config.effective_max_calls
+        max_turns = config.max_calls
         working_messages = list(request.messages)
         usage = _WebSearchUsage()
         remaining_tokens = request.effective_max_tokens
@@ -1014,6 +1007,16 @@ class OpenAIServingChat(OpenAIServingBase):
         streamed_any = False
         final_finish_reason = "stop"
 
+        def sse_chunk(**fields: Any) -> str:
+            chunk = {
+                "id": stream_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": request.model,
+                **fields,
+            }
+            return f"data: {meteorjson.dumps(chunk).decode()}\n\n"
+
         def sse_frame(
             delta: dict[str, Any],
             *,
@@ -1021,27 +1024,22 @@ class OpenAIServingChat(OpenAIServingBase):
             logprobs: Any = None,
             turn_usage: dict[str, Any] | None = None,
         ) -> str:
-            chunk: dict[str, Any] = {
-                "id": stream_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": request.model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": delta,
-                        "logprobs": logprobs,
-                        "finish_reason": finish_reason,
-                    }
-                ],
+            choice = {
+                "index": 0,
+                "delta": delta,
+                "logprobs": logprobs,
+                "finish_reason": finish_reason,
             }
-            if session.continuous_usage_stats:
-                # The totals this frame sees: the turns already closed plus
-                # whatever the running turn has reported so far.
-                running = msgspec.structs.replace(usage)
-                running.add_stream_chunk(turn_usage)
-                chunk["usage"] = running.to_usage_info().model_dump(exclude_none=True)
-            return f"data: {meteorjson.dumps(chunk).decode()}\n\n"
+            if not session.continuous_usage_stats:
+                return sse_chunk(choices=[choice])
+            # The totals this frame sees: the turns already closed plus
+            # whatever the running turn has reported so far.
+            running = msgspec.structs.replace(usage)
+            running.add_stream_chunk(turn_usage)
+            return sse_chunk(
+                choices=[choice],
+                usage=running.to_usage_info().model_dump(exclude_none=True),
+            )
 
         for turn in range(max_turns + 1):
             allow_builtins = turn < max_turns and not budget.exhausted(config)
@@ -1146,10 +1144,9 @@ class OpenAIServingChat(OpenAIServingBase):
                     streamed_any = True
                     yield sse_frame({"tool_calls": held_back}, turn_usage=turn_usage)
 
+                turn_completion_tokens = usage.add_stream_chunk(turn_usage)
                 if remaining_tokens is not None:
-                    remaining_tokens -= usage.add_stream_chunk(turn_usage)
-                else:
-                    usage.add_stream_chunk(turn_usage)
+                    remaining_tokens -= turn_completion_tokens
                 out_of_tokens = remaining_tokens is not None and remaining_tokens <= 0
 
                 final_finish_reason = turn_finish_reason
@@ -1200,15 +1197,9 @@ class OpenAIServingChat(OpenAIServingBase):
 
         yield sse_frame({}, finish_reason=final_finish_reason)
         if session.client_include_usage:
-            usage_chunk = {
-                "id": stream_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": request.model,
-                "choices": [],
-                "usage": usage.to_usage_info().model_dump(exclude_none=True),
-            }
-            yield f"data: {meteorjson.dumps(usage_chunk).decode()}\n\n"
+            yield sse_chunk(
+                choices=[], usage=usage.to_usage_info().model_dump(exclude_none=True)
+            )
         yield "data: [DONE]\n\n"
 
     def __init__(
