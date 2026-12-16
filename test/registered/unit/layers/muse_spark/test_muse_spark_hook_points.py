@@ -232,6 +232,45 @@ class TestMoESteps(CustomTestCase):
         self.assertEqual(moe.gate.call_count, 1)
         self.assertEqual(moe.gate.forward_split2.call_count, 1)
 
+    def test_forward_experts_runs_the_three_steps(self):
+        hidden = torch.ones(2, 8)
+        expert_in = torch.zeros(2, 16)
+        moe = SimpleNamespace(
+            nvfp4_checkpoint=False,
+            sp_gathers=False,
+            pre_expert_norm=None,
+            sp_buffers=None,
+            router_input=Mock(return_value=(False, "router_in")),
+            expert_input=Mock(return_value=expert_in),
+            route=Mock(return_value=("logits", "scores", "ids", "packed")),
+            _run_local_experts=Mock(return_value="out"),
+        )
+        with (
+            patch.object(muse_spark, "_is_cpu", True),
+            patch.object(
+                muse_spark, "get_forward", return_value=SimpleNamespace(sp_active=False)
+            ),
+            patch.object(muse_spark, "get_global_experts_capturer", return_value=None),
+        ):
+            out = MuseSpark1xMoE._forward_experts(
+                moe, hidden, "given", ar_workspace="ws"
+            )
+        self.assertEqual(out, "out")
+        moe.router_input.assert_called_once_with(hidden, "given")
+        moe.expert_input.assert_called_once_with(hidden, sp_active=False)
+        moe.route.assert_called_once_with(
+            hidden, "router_in", use_split2=False, router_logits=None
+        )
+        moe._run_local_experts.assert_called_once_with(
+            expert_in,
+            "scores",
+            "ids",
+            prepared_input=None,
+            packed_topk_ids="packed",
+            ar_workspace="ws",
+            pre_normed=False,
+        )
+
 
 def _model(num_layers=4, captured=()):
     def layer(idx):
@@ -357,6 +396,28 @@ class TestModelSteps(CustomTestCase):
         torch.testing.assert_close(hidden, torch.full((2, 4), 2.0, dtype=torch.float16))
         self.assertEqual(taps, "packed")
         model.pack_taps.assert_called_once_with(["tap"])
+
+    def test_causal_lm_forward_gathers_taps_through_the_step(self):
+        model = Mock(return_value=("hidden", ["tap"]))
+        model.language_model = SimpleNamespace(rows_out=None)
+        lm = SimpleNamespace(
+            model=model,
+            capture_aux_hidden_states=True,
+            exit_gather_taps=Mock(return_value="gathered"),
+            lm_head="lm_head",
+            logits_processor=Mock(return_value="logits"),
+        )
+        ids, fb = torch.zeros(6, dtype=torch.long), _batch()
+        with (
+            patch.object(muse_spark.layernorm_sp, "runs_sp", return_value=True),
+            patch.object(muse_spark, "pack_aux_hidden_states", return_value="packed"),
+        ):
+            out = MuseSparkTextForCausalLM.forward(lm, ids, "pos", fb)
+        self.assertEqual(out, "logits")
+        lm.exit_gather_taps.assert_called_once_with("packed", num_tokens=6)
+        lm.logits_processor.assert_called_once_with(
+            ids, "hidden", "lm_head", fb, "gathered"
+        )
 
 
 class TestFirstLayerInputLifetime(CustomTestCase):
