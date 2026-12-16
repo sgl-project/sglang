@@ -55,7 +55,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: lmsysorg/sglang
+          images: lmsysorg/sglang-npu-nightly
           tags: |
             type=ref,event=pr
             type=ref,event=branch
@@ -108,7 +108,7 @@ jobs:
 
       - name: Compute base image
         run: |
-          echo "IMAGE=lmsysorg/sglang:${GITHUB_REF_NAME}-cann${{ matrix.cann_version }}-${{ matrix.device_type }}" >> "$GITHUB_ENV"
+          echo "IMAGE=lmsysorg/sglang-npu-nightly:${GITHUB_REF_NAME}-cann${{ matrix.cann_version }}-${{ matrix.device_type }}" >> "$GITHUB_ENV"
 
       - name: Create multi-arch manifest
         run: |

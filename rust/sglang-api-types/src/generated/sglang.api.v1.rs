@@ -694,7 +694,7 @@ pub struct AnthropicSignatureDelta {
 /// `/set_internal_state`: numeric scheduler knobs to override at runtime.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SetInternalStateRequest {
-    /// Python's `SetInternalStateReq.server_args: Dict\[str, int | float\]`. The
+    /// Python's `SetInternalStateReq.server_args: Dict\[str, int | float | None\]`. The
     /// key set is the scheduler's (`Scheduler.set_internal_state` rejects
     /// unknown keys), so the object passes through as JSON text.
     #[prost(string, optional, tag = "1")]
