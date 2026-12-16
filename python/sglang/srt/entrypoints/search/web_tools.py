@@ -63,15 +63,17 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
     blocked_domains: list[str] | None = None
     location: str | dict[str, Any] | None = None
     num_results: int | None = None
-    # Responses ``max_tool_calls``; None takes the server-wide default, and 0
+    # Responses ``max_tool_calls``; None takes the server-wide cap, and 0
     # allows no built-in call at all.
     max_tool_calls: int | None = None
 
     @property
     def max_calls(self) -> int:
-        if self.max_tool_calls is not None:
-            return max(0, self.max_tool_calls)
-        return max(1, envs.SGLANG_WEB_SEARCH_MAX_CALLS.get())
+        """The operator's cap is the hard upper bound; a request only lowers it."""
+        server_cap = max(1, envs.SGLANG_WEB_SEARCH_MAX_CALLS.get())
+        if self.max_tool_calls is None:
+            return server_cap
+        return min(max(0, self.max_tool_calls), server_cap)
 
     def allowed_domains_for(self, kind: Literal["search", "fetch"]) -> list[str] | None:
         """A fetch takes its own allowlist only when the request set one; a

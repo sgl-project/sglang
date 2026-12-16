@@ -6,14 +6,25 @@ import unittest
 
 import pytest
 from test_chat_web_search import mock_search_backend
-from utils import collect_stream_events, event_payloads, event_types, make_serving
+from utils import (
+    collect_stream_events,
+    engine_chunk,
+    event_payloads,
+    event_types,
+    make_serving,
+)
 
 from sglang.srt.entrypoints.openai.protocol import (
     MessageProcessingResult,
     ResponsesRequest,
     ResponsesResponse,
 )
-from sglang.srt.entrypoints.search.web_tools import extract_responses_web_tool_config
+from sglang.srt.entrypoints.search.web_tools import (
+    WebToolConfig,
+    extract_responses_web_tool_config,
+)
+from sglang.srt.environ import envs
+from sglang.srt.parser.beam import BeamReasoningDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -84,6 +95,47 @@ def _reply_with(serving, turn_outputs, *, finish_reason="stop", completion_token
     serving.tokenizer_manager.generate_request.side_effect = fake_generate
 
 
+def _beam_serving(backend):
+    """A beam /v1/responses handler: it renders its own wire form and owns a
+    tool adapter, which the built-in web tools must not step on."""
+    serving = make_serving(model_type="beam")
+    serving.web_search_backend = backend
+    serving.reasoning_parser = serving.tool_call_parser = "beam"
+    serving._reasoning_detector = BeamReasoningDetector()
+    serving.template_manager.chat_template_name = None
+    tokenizer = serving.tokenizer_manager.tokenizer
+    tokenizer.response_template = None
+    tokenizer.init_kwargs = {}
+    tokenizer.decode.return_value = "<|start|>assistant"
+    serving._apply_jinja_template = lambda request, tools, is_multimodal: (
+        MessageProcessingResult(
+            prompt="<|start|>assistant",
+            prompt_ids=[1, 2, 3],
+            image_data=None,
+            audio_data=None,
+            video_data=None,
+            modalities=[],
+            stop=[],
+        )
+    )
+    return serving
+
+
+def _beam_call(recipient: str, parameter: str, value: str) -> str:
+    return (
+        f"<|start|>assistant to={recipient}<|channel|>analysis "
+        f'<|constrain|>xml<|message|><rfl:parameter name="{parameter}">\n'
+        f"{value}\n</rfl:parameter><|call|>"
+    )
+
+
+def _reply_once(serving, raw: str) -> None:
+    async def generate(request, *args):
+        yield engine_chunk(raw, len(raw), finish=True)
+
+    serving.tokenizer_manager.generate_request = generate
+
+
 def _web_request(**kwargs) -> ResponsesRequest:
     return ResponsesRequest(
         model="x", input="Does SGLang support web search?", **kwargs
@@ -123,6 +175,12 @@ class TestResponsesWebToolConfig(unittest.TestCase):
             _web_request(tools=[{"type": "web_search"}]).tools, set(), max_tool_calls=0
         )
         self.assertEqual(config.max_calls, 0)
+
+    def test_client_max_tool_calls_cannot_raise_the_operator_cap(self):
+        with envs.SGLANG_WEB_SEARCH_MAX_CALLS.override(1):
+            self.assertEqual(WebToolConfig(max_tool_calls=2).max_calls, 1)
+            self.assertEqual(WebToolConfig(max_tool_calls=0).max_calls, 0)
+            self.assertEqual(WebToolConfig().max_calls, 1)
 
 
 class TestResponsesWebSearch(unittest.IsolatedAsyncioTestCase):
@@ -295,6 +353,100 @@ class TestResponsesWebSearch(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsInstance(declined, ResponsesResponse)
             self.assertEqual(seen, [])
+
+    async def test_namespaced_client_tool_named_web_search_is_not_intercepted(self):
+        """A namespace member's bare name can match a built-in; the server must
+        hand that call to the caller instead of running it as its own search."""
+        async with mock_search_backend() as (client, seen):
+            serving = _beam_serving(client)
+            _reply_once(serving, _beam_call("local__web_search", "query", "client"))
+
+            response = await serving.create_responses(
+                _web_request(
+                    tools=[
+                        {
+                            "type": "namespace",
+                            "name": "local",
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "name": "web_search",
+                                    "parameters": {"type": "object"},
+                                }
+                            ],
+                        },
+                        {"type": "web_search"},
+                    ]
+                )
+            )
+
+            self.assertEqual(seen, [])
+            call = response.output[-1]
+            self.assertEqual(call.type, "function_call")
+            self.assertEqual(call.name, "web_search")
+            self.assertEqual(call.model_extra["namespace"], "local")
+
+    async def test_streaming_items_carry_the_tool_adapter_shape(self):
+        """The item events and the terminal response must agree: a beam shell
+        call is a shell_call in both, never a bash function_call in one."""
+        async with mock_search_backend() as (client, _):
+            serving = _beam_serving(client)
+            _reply_once(serving, _beam_call("bash", "command", "ls"))
+
+            stream = await serving.create_responses(
+                _web_request(
+                    stream=True,
+                    tools=[
+                        {"type": "shell", "environment": {"type": "local"}},
+                        {"type": "web_search"},
+                    ],
+                )
+            )
+            payloads = event_payloads(await collect_stream_events(stream))
+
+            items = [
+                (event["type"], event["item"]["type"], event["item"]["id"])
+                for event in payloads
+                if isinstance(event.get("item"), dict)
+                and event["item"]["type"] != "reasoning"
+            ]
+            self.assertEqual(
+                items,
+                [
+                    ("response.output_item.added", "shell_call", items[0][2]),
+                    ("response.output_item.done", "shell_call", items[0][2]),
+                ],
+            )
+            self.assertEqual(
+                [
+                    (item["type"], item["id"])
+                    for item in payloads[-1]["response"]["output"]
+                    if item["type"] != "reasoning"
+                ],
+                [("shell_call", items[0][2])],
+            )
+
+    async def test_model_may_be_omitted_when_streaming(self):
+        """``model`` is optional, and a stream must not open with HTTP 200 and
+        then die building a response body that needs a model name."""
+        async with mock_search_backend() as (client, _):
+            serving, _prompts = _web_serving(client)
+            _reply_with(serving, [ANSWER])
+
+            stream = await serving.create_responses(
+                ResponsesRequest(input="q", tools=[{"type": "web_search"}], stream=True)
+            )
+            payloads = event_payloads(await collect_stream_events(stream))
+
+            self.assertEqual(payloads[-1]["type"], "response.completed")
+            self.assertEqual(
+                {
+                    event["response"]["model"]
+                    for event in payloads
+                    if "response" in event
+                },
+                {serving.tokenizer_manager.served_model_name},
+            )
 
     async def test_truncated_turn_does_not_dispatch_its_call(self):
         async with mock_search_backend() as (client, seen):

@@ -434,7 +434,7 @@ def _web_tool_item_events(item: Any, send_event, emitted_items: list) -> Iterato
         if index is None:
             index = len(emitted_items)
             emitted_items.append(item)
-            yield send_event(
+            yield from send_event(
                 "response.output_item.added",
                 output_index=index,
                 item=item.model_dump(),
@@ -443,12 +443,12 @@ def _web_tool_item_events(item: Any, send_event, emitted_items: list) -> Iterato
             emitted_items[index] = item
         common = {"output_index": index, "item_id": item.id}
         if item.status == "in_progress":
-            yield send_event("response.web_search_call.in_progress", **common)
-            yield send_event("response.web_search_call.searching", **common)
+            yield from send_event("response.web_search_call.in_progress", **common)
+            yield from send_event("response.web_search_call.searching", **common)
             return
         if item.status == "completed":
-            yield send_event("response.web_search_call.completed", **common)
-        yield send_event(
+            yield from send_event("response.web_search_call.completed", **common)
+        yield from send_event(
             "response.output_item.done", output_index=index, item=item.model_dump()
         )
         return
@@ -456,16 +456,16 @@ def _web_tool_item_events(item: Any, send_event, emitted_items: list) -> Iterato
     index = len(emitted_items)
     emitted_items.append(item)
     if not isinstance(item, ResponseOutputMessage):
-        yield send_event(
+        yield from send_event(
             "response.output_item.added", output_index=index, item=item.model_dump()
         )
-        yield send_event(
+        yield from send_event(
             "response.output_item.done", output_index=index, item=item.model_dump()
         )
         return
 
     opening = item.model_copy(update={"content": [], "status": "in_progress"})
-    yield send_event(
+    yield from send_event(
         "response.output_item.added", output_index=index, item=opening.model_dump()
     )
     for content_index, part in enumerate(item.content or []):
@@ -474,20 +474,22 @@ def _web_tool_item_events(item: Any, send_event, emitted_items: list) -> Iterato
             "item_id": item.id,
             "content_index": content_index,
         }
-        yield send_event(
+        yield from send_event(
             "response.content_part.added",
             **common,
             part=part.model_copy(update={"text": ""}).model_dump(),
         )
         if part.text:
-            yield send_event(
+            yield from send_event(
                 "response.output_text.delta", **common, delta=part.text, logprobs=[]
             )
-        yield send_event(
+        yield from send_event(
             "response.output_text.done", **common, text=part.text, logprobs=[]
         )
-        yield send_event("response.content_part.done", **common, part=part.model_dump())
-    yield send_event(
+        yield from send_event(
+            "response.content_part.done", **common, part=part.model_dump()
+        )
+    yield from send_event(
         "response.output_item.done", output_index=index, item=item.model_dump()
     )
 
@@ -699,6 +701,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         model_error = self._validate_model(request.model)
         if model_error is not None:
             return model_error
+        if request.model is None:
+            # ``model`` is optional here and means "whatever is loaded", but the
+            # chat request a turn renders and the response body both need a name.
+            request = request.model_copy(
+                update={"model": self.tokenizer_manager.served_model_name}
+            )
 
         # FIXME: If the engine is dead, raise an error
         # This is required for the streaming case
@@ -4286,6 +4294,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 is_builtin = (
                     isinstance(item, ResponseFunctionToolCall)
                     and item.name in builtin_names
+                    # A namespace member carries the same bare name; only the
+                    # server's own un-namespaced call is its to run.
+                    and "namespace" not in (item.model_extra or {})
                 )
                 (web_calls if is_builtin else visible).append(item)
             for item in visible:
@@ -4492,14 +4503,22 @@ class OpenAIServingResponses(OpenAIServingChat):
     ) -> AsyncGenerator[str, None]:
         sequence_number = 0
         emitted_items: list[Any] = []
+        translate_event = (
+            tool_adapter.event if tool_adapter and tool_adapter.builtins else None
+        )
 
-        def send_event(event_type: str, **fields) -> str:
+        def send_event(event_type: str, **fields) -> Iterator[str]:
+            """The SSE frame for one event, or nothing when the adapter drops it."""
             nonlocal sequence_number
             payload = {"type": event_type, "sequence_number": sequence_number, **fields}
+            if translate_event is not None:
+                # An event the adapter suppresses takes no sequence number.
+                payload = translate_event(payload)
+                if payload is None:
+                    return
+                event_type = payload["type"]
             sequence_number += 1
-            return (
-                f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
-            )
+            yield f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
 
         initial_response = ResponsesResponse.from_request(
             request,
@@ -4510,8 +4529,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             status="in_progress",
             usage=None,
         ).model_dump()
-        yield send_event("response.created", response=initial_response)
-        yield send_event("response.in_progress", response=initial_response)
+        for event_type in ("response.created", "response.in_progress"):
+            for frame in send_event(event_type, response=initial_response):
+                yield frame
 
         try:
             async for item in turns:
@@ -4531,7 +4551,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                 usage=None,
             )
             failed_response.error = {"code": "server_error", "message": str(e)}
-            yield send_event("response.failed", response=failed_response.model_dump())
+            for frame in send_event(
+                "response.failed", response=failed_response.model_dump()
+            ):
+                yield frame
             return
 
         final_response = await self._finish_web_tool_response(
@@ -4541,9 +4564,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_adapter=tool_adapter,
             request_metadata=request_metadata,
         )
-        yield send_event(
+        for frame in send_event(
             f"response.{final_response.status}", response=final_response.model_dump()
-        )
+        ):
+            yield frame
 
     async def _finish_web_tool_response(
         self,
