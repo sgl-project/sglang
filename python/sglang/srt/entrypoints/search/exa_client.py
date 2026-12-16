@@ -7,7 +7,6 @@ from sglang.srt.entrypoints.search.base import (
     SearchClient,
     SearchClientError,
     resolve_domain_filters,
-    truncate_error_body,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils import print_warning_once
@@ -61,6 +60,9 @@ class ExaSearchConfig(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class ExaClient(SearchClient):
+    provider = "Exa"
+    error_class = ExaClientError
+
     def __init__(
         self,
         api_key: str,
@@ -124,7 +126,7 @@ class ExaClient(SearchClient):
         exclude_domains: list[str] | None = None,
         location: str | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        del location  # Exa search API does not take a structured location parameter.
+        del location  # Exa search takes no structured location.
         payload = self._search_payload(
             query,
             num_results=num_results,
@@ -138,15 +140,3 @@ class ExaClient(SearchClient):
 
     async def contents(self, urls: list[str]) -> dict[str, Any]:
         return await self._post("/contents", self._contents_payload(urls))
-
-    def _format_error(self, status: int, response_text: str) -> ExaClientError:
-        return ExaClientError(
-            f"Exa API request failed with status {status}: "
-            f"{truncate_error_body(response_text)}",
-            status_code=status,
-        )
-
-    def _decode_error(self, response_text: str) -> ExaClientError:
-        return ExaClientError(
-            f"Failed to decode Exa API response: {truncate_error_body(response_text)}"
-        )
