@@ -2636,18 +2636,43 @@ class OpenAIServingResponses(OpenAIServingChat):
                 msg.get("reasoning_content") or msg.get("tool_calls") for msg in turns
             )
 
-        def _flush_instruction() -> None:
-            """Place a pending instruction that arrives after the last user turn
-            (either trailing or before the next assistant turn on replay).
+        def _after_completed_tool_result() -> bool:
+            if not other_msgs or not isinstance(other_msgs[-1], dict):
+                return False
+            if other_msgs[-1].get("role") != "tool":
+                return False
+            idx = len(other_msgs) - 1
+            while (
+                idx >= 0
+                and isinstance(other_msgs[idx], dict)
+                and other_msgs[idx].get("role") == "tool"
+            ):
+                idx -= 1
+            if (
+                idx < 0
+                or not isinstance(other_msgs[idx], dict)
+                or other_msgs[idx].get("role") != "assistant"
+            ):
+                return False
+            tool_calls = other_msgs[idx].get("tool_calls") or []
+            return len(other_msgs) - 1 - idx == len(tool_calls)
+
+        def _flush_instruction(*, trailing: bool) -> None:
+            """Place a pending instruction that arrives after the last user turn.
 
             A user turn keeps the generation marker the encoder writes for the answer
             that follows it, and folds into the user turn before it so no template
             sees two in a row. Where that would rewrite an earlier assistant block the
             prefix matters more: a system message renders in place, is not counted as
-            a user turn, and leaves the thinking boundary where it is."""
+            a user turn, and leaves the thinking boundary where it is. On replay
+            (trailing=False), only a completed tool result re-opens <think>/</think>
+            in encoding_dsv32, so a developer update after a reasoned text reply stays
+            a user turn to preserve the assistant boundary."""
             if not pending_instructions:
                 return
-            if _moves_thinking_boundary():
+            if _moves_thinking_boundary() and (
+                trailing or _after_completed_tool_result()
+            ):
                 content = _take_pending()
                 if content:
                     other_msgs.append({"role": "system", "content": content})
@@ -2698,9 +2723,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                     content = _append_user_message(_take_pending(), m.get("content"))
                     _append_to_prev_or_new_user(content, m)
                     continue
-                _flush_instruction()
+                _flush_instruction(trailing=False)
                 other_msgs.append(m)
-        _flush_instruction()
+        _flush_instruction(trailing=True)
         if system_chunks:
             return [
                 {"role": "system", "content": "\n\n".join(system_chunks)}

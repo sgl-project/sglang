@@ -2169,6 +2169,39 @@ def test_late_instruction_after_a_plain_reply_keeps_the_generation_marker():
     assert prompt.startswith(render(without))
     assert "thinking it over" in prompt
 
+    # On replay after a reasoned text reply, dsv32 only re-opens <think> after a
+    # completed tool result, so the developer update becomes a user turn to keep
+    # the assistant boundary intact (never gluing "Prefer short answersplan</think>").
+    replayed_reasoned = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            store=False,
+            instructions="Stable instructions",
+            input=reasoned_history
+            + [
+                update,
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "plan"}],
+                },
+                {"role": "assistant", "content": "Next"},
+            ],
+        )
+    )
+    assert [m["role"] for m in replayed_reasoned] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    replayed_prompt = render(replayed_reasoned)
+    assert "Prefer short answersplan</think>" not in replayed_prompt
+    assert (
+        "<｜User｜>Developer instructions:\nPrefer short answers<｜Assistant｜><think>plan</think>Next"
+        in replayed_prompt
+    )
+
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_completion_preserves_cancelled_response(response_serving, stream):
