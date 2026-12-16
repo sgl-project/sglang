@@ -325,14 +325,22 @@ class TestIntegratedDeviceAvailableMemory(CustomTestCase):
     On unified-memory APUs (e.g. gfx1151 behind a GTT cap) the host can have
     more RAM available than the device pool, so the raw psutil figure is e.g.
     122 GiB on a 108 GiB device. That value feeds the KV cache budget, so it
-    is bounded by the device total instead.
+    is bounded by the device total instead. A smaller device total alone does
+    not establish a partition quota: small GTT carve-outs look the same.
+    Partitioned quotas need a reliable signal and weight-aware budgeting,
+    which this test deliberately does not claim to cover.
     """
 
-    TOTAL = 108 * (1 << 30)
-    HOST_AVAILABLE = 122 * (1 << 30)
+    GIB = 1 << 30
+    TOTAL = 108 * GIB
+    HOST_AVAILABLE = 122 * GIB
 
-    def _call(self, *, available, total, is_integrated, mem_free):
+    def _call(self, *, available, total, is_integrated, mem_free, host_total=None):
         props = mock.Mock(total_memory=total, is_integrated=is_integrated)
+        virtual_memory = mock.Mock(
+            total=self.TOTAL if host_total is None else host_total,
+            available=available,
+        )
         with (
             mock.patch.object(torch.cuda, "device_count", return_value=1),
             mock.patch.object(torch.cuda, "current_device", return_value=0),
@@ -342,7 +350,7 @@ class TestIntegratedDeviceAvailableMemory(CustomTestCase):
             ),
             mock.patch(
                 "sglang.srt.utils.device.psutil.virtual_memory",
-                return_value=mock.Mock(available=available),
+                return_value=virtual_memory,
             ),
         ):
             return get_available_gpu_memory("cuda", 0, empty_cache=False)
@@ -369,6 +377,25 @@ class TestIntegratedDeviceAvailableMemory(CustomTestCase):
             ),
             available / (1 << 30),
         )
+
+    def test_small_gtt_is_not_treated_as_a_partition_quota(self):
+        available = 40 * self.GIB
+        cases = (
+            (64 * self.GIB, 128 * self.GIB),
+            (self.TOTAL, int(124.94 * self.GIB)),
+        )
+        for total, host_total in cases:
+            with self.subTest(total=total, host_total=host_total):
+                self.assertEqual(
+                    self._call(
+                        available=available,
+                        total=total,
+                        is_integrated=True,
+                        mem_free=30 * self.GIB,
+                        host_total=host_total,
+                    ),
+                    available / self.GIB,
+                )
 
     def test_discrete_device_ignores_host_availability(self):
         free = 50 * (1 << 30)
