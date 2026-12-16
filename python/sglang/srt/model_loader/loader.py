@@ -1014,9 +1014,7 @@ class DefaultModelLoader(BaseModelLoader):
                     broadcast=lambda tensor, src: _broadcast_shard(
                         group=group, tensor=tensor, src=src
                     ),
-                    max_inflight_bytes=extra_config.get(
-                        "max_inflight_bytes", _default_cooperative_inflight_bytes()
-                    ),
+                    max_inflight_bytes=_cooperative_inflight_bytes(extra_config),
                 )
             elif use_multithread:
                 weights_iterator = buffered_multi_thread_safetensors_weights_iterator(
@@ -1921,11 +1919,23 @@ def _cooperative_load_group(
     return group
 
 
-def _default_cooperative_inflight_bytes() -> int:
+def _cooperative_inflight_bytes(extra_config: dict) -> int:
+    if "max_inflight_bytes" in extra_config:
+        return extra_config["max_inflight_bytes"]
+    try:
+        headroom = host_memory_headroom_bytes()
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(
+            "--weight-loader-cooperative cannot size its read-ahead from the "
+            "container memory limit; set max_inflight_bytes (bytes per rank) in "
+            "--model-loader-extra-config."
+        ) from exc
     # Arbitrary: a quarter of the allocatable host memory (cgroup limit included),
-    # split over the node's ranks, since they all pin their read-ahead at once.
-    ranks_on_node = max(1, torch.distributed.get_world_size() // get_parallel().nnodes)
-    return host_memory_headroom_bytes() // (4 * ranks_on_node)
+    # split over the node's ranks, since they all pin their read-ahead at once;
+    # each --dp-size replica is a separate world of its own.
+    ranks = torch.distributed.get_world_size() * get_parallel().dp_size
+    ranks_on_node = max(1, ranks // get_parallel().nnodes)
+    return headroom // (4 * ranks_on_node)
 
 
 def _broadcast_shard(group, tensor: torch.Tensor, src: int) -> None:

@@ -1838,10 +1838,15 @@ def cooperative_safetensors_weights_iterator(
                         )
                 del host
                 broadcast(buffer, owner)
+                # A view kept past the next yield pins the whole shard copy; loaders
+                # copy tensors they keep when marked like RunAI's reused buffers.
+                setattr(buffer.untyped_storage(), RUNAI_STREAMER_TENSOR_ATTR, True)
                 views = _safetensors_views(buffer, header=header, base=base)
                 del buffer
                 for name in sorted(views):
-                    yield name, views.pop(name)
+                    tensor = views.pop(name)
+                    setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
+                    yield name, tensor
     finally:
         if pin_memory:
             _release_cached_pinned_memory()

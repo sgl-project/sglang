@@ -369,6 +369,15 @@ class TestCooperativeLoadSafetensors(CustomTestCase):
             for rank in range(world_size):
                 with self.subTest(rank=rank):
                     self._assert_same(results[rank], expected)
+                    # Loaders copy marked tensors they keep across yields; a kept
+                    # unmarked view would pin its whole GPU shard copy.
+                    for name, tensor in results[rank].items():
+                        self.assertTrue(
+                            getattr(
+                                tensor, weight_utils.RUNAI_STREAMER_TENSOR_ATTR, False
+                            ),
+                            name,
+                        )
 
     def test_rejects_shards_safetensors_rejects(self):
         """Tensors are cut out of the shard by header offsets alone, so a header whose
