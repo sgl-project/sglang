@@ -453,7 +453,7 @@ def reserve_for_pp_copy_engine_mb(server_args: Any) -> float:
     # The PP copy-engine staging slots are symmetric memory that the scheduler
     # allocates after KV-cache sizing, so no measurement sees them; reserve them.
     cfg = resolving_view(server_args)
-    if cfg.enable_pp_copy_engine_transport and cfg.pp_size > 1:
+    if cfg.pp_transport_backend == "copy_engine" and cfg.pp_size > 1:
         return PP_COPY_ENGINE_NUM_SLOTS * cfg.pp_copy_engine_slot_mb
     return 0.0
 
