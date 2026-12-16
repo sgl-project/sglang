@@ -1014,6 +1014,28 @@ the corresponding pool chunk is ready.
 
 To store the tables in HBM again, remove the `--engram-config` line and restart the server.
 
+### Prefill context parallelism
+
+Prefill context parallelism (CP) splits a long input sequence across multiple NPU ranks during
+the prefill phase. Each rank processes part of the prompt, which can reduce the per-rank prefill
+workload for long inputs. For DeepSeek-V4.1, SGLang automatically derives the attention CP size
+as `TP_SIZE / ATTN_DP_SIZE` when prefill CP is enabled.
+
+#### Usage
+
+Add these two options to the DeepSeek-V4.1 launch command to enable prefill CP with the
+`interleave` strategy:
+
+```bash
+  --enable-prefill-cp \
+  --cp-strategy interleave \
+```
+
+For example, with `--tp-size 16` and `--attn-dp-size 8`, SGLang sets the attention CP size to 2.
+The TP size must be divisible by the attention DP size. CP applies to prefill and does not change
+the configured TP or attention DP sizes. Check the startup log for `attn_cp_size` to confirm the
+resolved CP size.
+
 ## Functional verification
 
 After the service starts, invoke the model by sending a prompt. Before running the command, set `HOST` to the server host address and `PORT` to the service port. For a multi-node deployment, use the address of the service endpoint reachable from the client, typically the rank-0 node (`MASTER_ADDR`).
