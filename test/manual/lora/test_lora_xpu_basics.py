@@ -64,7 +64,7 @@ TEST_PROMPTS = [
 ]
 
 # > 0 enables the scheduler's LoRADrainer, which frees slots for starving
-# adapters once max_loras_per_batch fills. Must not change outputs.
+# adapters once max_device_loras fills. Must not change outputs.
 LORA_DRAIN_WAIT_THRESHOLD = 0.1
 
 
@@ -322,9 +322,7 @@ def isolated_reference(slots):
 
     paths = synth_slot_paths(slots)
     adapters = [p for p in paths if p is not None]
-    with lora_runner(
-        lora_paths=adapters, max_loras_per_batch=len(adapters) + 1
-    ) as runner:
+    with lora_runner(lora_paths=adapters, max_device_loras=len(adapters) + 1) as runner:
         outputs = generate(runner, paths)
     empty_gpu_cache()
 
@@ -363,7 +361,7 @@ class TestLoRAAccuracy(CustomTestCase):
         with lora_runner(
             backend=backend,
             lora_paths=[self.lora_path],
-            max_loras_per_batch=1,
+            max_device_loras=1,
             **extra,
         ) as runner:
             srt_outputs = runner.forward(
@@ -423,12 +421,12 @@ class _RoutingTestCase(CustomTestCase):
     and any extra server args; the batched run and its reference share the rest,
     and the assertion lives here so the two halves cannot drift apart.
 
-    max_loras_per_batch below the slot count is how the drainer case forces a
+    max_device_loras below the slot count is how the drainer case forces a
     running adapter out for a starving one.
     """
 
     SLOTS = [ADAPTER_A, ADAPTER_B, BASE_SLOT]
-    MAX_LORAS_PER_BATCH = 3
+    MAX_DEVICE_LORAS = 3
     BACKENDS = BACKENDS
     RUNNER_ARGS = {}
     DISABLE_RADIX = True
@@ -445,7 +443,7 @@ class _RoutingTestCase(CustomTestCase):
             backend=backend,
             disable_radix=self.DISABLE_RADIX,
             lora_paths=adapters,
-            max_loras_per_batch=self.MAX_LORAS_PER_BATCH,
+            max_device_loras=self.MAX_DEVICE_LORAS,
             sleep_on_idle=True,
             **self.RUNNER_ARGS,
         ) as runner:
@@ -484,7 +482,7 @@ class TestLoRADrainWaitThreshold(_RoutingTestCase):
     runs, never which adapter it uses -- so routing must be unaffected."""
 
     SLOTS = [ADAPTER_A, ADAPTER_B, ADAPTER_C]  # no base: 3 through 2 slots
-    MAX_LORAS_PER_BATCH = 2
+    MAX_DEVICE_LORAS = 2
     RUNNER_ARGS = {"lora_drain_wait_threshold": LORA_DRAIN_WAIT_THRESHOLD}
 
     def test_routing(self):
@@ -496,10 +494,10 @@ class TestLoRAOverlapLoading(_RoutingTestCase):
     concurrently with compute. It changes only how/when weights are staged, never
     the numerics, so the routing check applies unchanged.
 
-    max_loaded_loras is required with overlap loading, within
-    [max_loras_per_batch, 2x]."""
+    max_host_loras is required with overlap loading, within
+    [max_device_loras, 2x]."""
 
-    RUNNER_ARGS = {"enable_lora_overlap_loading": True, "max_loaded_loras": 6}
+    RUNNER_ARGS = {"enable_lora_overlap_loading": True, "max_host_loras": 6}
 
     def test_routing(self):
         self._check_routing()
@@ -535,7 +533,7 @@ class TestLoRARadixCacheHit(CustomTestCase):
     def test_radix_cache_hit_reproduces_and_keys_on_adapter(self):
         paths = synth_slot_paths([ADAPTER_A, ADAPTER_B])
         with lora_runner(
-            disable_radix=False, lora_paths=paths, max_loras_per_batch=2
+            disable_radix=False, lora_paths=paths, max_device_loras=2
         ) as runner:
             (a_first,) = generate(runner, paths[:1])
             (a_second,) = generate(runner, paths[:1])  # cache hit
@@ -579,8 +577,8 @@ class TestDynamicLoRAUpdate(CustomTestCase):
             lora_paths=None,
             enable_lora=True,
             max_lora_rank=SYNTH_MAX_LORA_RANK,
-            max_loras_per_batch=2,
-            max_loaded_loras=2,
+            max_device_loras=2,
+            max_host_loras=2,
         ) as runner:
             load_a = runner.load_lora_adapter(
                 lora_name="adapter_a", lora_path=synth_adapter_path(ADAPTER_A)
@@ -654,9 +652,9 @@ class TestPinnedLoRAAdapters(CustomTestCase):
             lora_paths=None,
             enable_lora=True,
             max_lora_rank=SYNTH_MAX_LORA_RANK,
-            max_loras_per_batch=2,
+            max_device_loras=2,
             # Roomy so eviction is driven by the per-batch pool, not this cap.
-            max_loaded_loras=4,
+            max_host_loras=4,
         ) as runner:
             pinned = runner.load_lora_adapter(
                 lora_name="pinned_a",
@@ -719,8 +717,8 @@ class TestLoRAEvictionEndToEnd(CustomTestCase):
         with lora_runner(
             backend=backend,
             lora_paths=paths,
-            max_loras_per_batch=1,
-            lora_eviction_policy=policy,
+            max_device_loras=1,
+            device_lora_eviction_policy=policy,
         ) as runner:
             (a_first,) = generate(runner, paths[:1])
             (b_first,) = generate(runner, paths[1:])  # evicts A
@@ -798,7 +796,7 @@ class TestEmbeddingLoRA(CustomTestCase):
             backend=backend,
             model_type="embedding",
             lora_paths=paths,
-            max_loras_per_batch=3,
+            max_device_loras=3,
         ) as runner:
 
             def encode(lora_path):
@@ -895,7 +893,7 @@ class TestDrainerWithRadixCache(_RoutingTestCase):
     while every slot shares one prompt (maximal prefix contention)."""
 
     SLOTS = [ADAPTER_A, ADAPTER_B, ADAPTER_C]
-    MAX_LORAS_PER_BATCH = 2
+    MAX_DEVICE_LORAS = 2
     RUNNER_ARGS = {"lora_drain_wait_threshold": LORA_DRAIN_WAIT_THRESHOLD}
     DISABLE_RADIX = False
 
@@ -906,15 +904,13 @@ class TestDrainerWithRadixCache(_RoutingTestCase):
 class TestOverlapLoadingWithDrainer(_RoutingTestCase):
     """B2. Overlap loading x drainer. Overlap loading stages weights on a side
     stream while the drainer concurrently displaces adapters, so a staged copy can
-    land in a slot the drainer has already reclaimed. This is the graph-OFF twin
-    of C5 in test_lora_comb_xpu.py -- if that fails and this passes, the fault is
-    graph capture rather than the interaction."""
+    land in a slot the drainer has already reclaimed."""
 
     SLOTS = [ADAPTER_A, ADAPTER_B, ADAPTER_C]
-    MAX_LORAS_PER_BATCH = 2
+    MAX_DEVICE_LORAS = 2
     RUNNER_ARGS = {
         "enable_lora_overlap_loading": True,
-        "max_loaded_loras": 4,
+        "max_host_loras": 4,
         "lora_drain_wait_threshold": LORA_DRAIN_WAIT_THRESHOLD,
     }
 
@@ -934,9 +930,9 @@ class TestOverlapLoadingWithEviction(CustomTestCase):
         with lora_runner(
             backend=backend,
             lora_paths=paths,
-            max_loras_per_batch=1,
+            max_device_loras=1,
             enable_lora_overlap_loading=True,
-            max_loaded_loras=2,
+            max_host_loras=2,
         ) as runner:
             (a_first,) = generate(runner, paths[:1])
             (b_first,) = generate(runner, paths[1:])  # evicts A while staging B
@@ -980,8 +976,8 @@ class TestPinnedAdapterWithDrainer(CustomTestCase):
             lora_paths=None,
             enable_lora=True,
             max_lora_rank=SYNTH_MAX_LORA_RANK,
-            max_loras_per_batch=2,
-            max_loaded_loras=4,
+            max_device_loras=2,
+            max_host_loras=4,
             lora_drain_wait_threshold=LORA_DRAIN_WAIT_THRESHOLD,
         ) as runner:
             pinned = runner.load_lora_adapter(
@@ -1028,8 +1024,8 @@ class TestDynamicLoadWithRadixCache(CustomTestCase):
             lora_paths=None,
             enable_lora=True,
             max_lora_rank=SYNTH_MAX_LORA_RANK,
-            max_loras_per_batch=1,  # one slot: B must reuse A's
-            max_loaded_loras=2,
+            max_device_loras=1,  # one slot: B must reuse A's
+            max_host_loras=2,
         ) as runner:
             load_a = runner.load_lora_adapter(
                 lora_name="adapter_a", lora_path=synth_adapter_path(ADAPTER_A)
