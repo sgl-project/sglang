@@ -20,8 +20,7 @@ from sglang.multimodal_gen.runtime.post_training.weights_updater import (
     get_updatable_modules,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import MultiprocessingSerializer
-from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+from sglang.multimodal_gen.runtime.post_training.weight_wire import decode_named_tensors
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
@@ -71,9 +70,8 @@ class GPUWorkerPostTrainingMixin:
         if error is not None:
             return False, error
 
-        monkey_patch_torch_reductions()
         try:
-            named_tensors = MultiprocessingSerializer.deserialize(payload)
+            named_tensors = decode_named_tensors(payload)
         except Exception as e:
             return False, f"Failed to deserialize serialized_named_tensors: {e}"
 

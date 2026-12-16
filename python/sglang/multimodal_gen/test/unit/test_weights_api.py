@@ -44,3 +44,19 @@ def test_failed_handler_reply_is_reported_with_its_message(endpoint, body):
 
     assert response.status_code == 500
     assert "handler raised: out of memory" in response.text
+
+@pytest.mark.parametrize("as_text",[True,False])
+def test_weight_messagepack_round_trip(as_text):
+    import torch
+    from sglang.multimodal_gen.runtime.post_training.weight_wire import encode_named_tensors,decode_named_tensors
+    from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorMetadata
+    weights=torch.arange(6,dtype=torch.bfloat16).reshape(2,3)
+    meta=FlattenedTensorMetadata("proj",weights.shape,weights.dtype,0,6,6)
+    data={"transformer":[("proj",weights)],"bucket":{"flattened_tensor":weights,"metadata":[meta]}}
+    restored=decode_named_tensors(encode_named_tensors(data,output_str=as_text))
+    assert restored["bucket"]["metadata"]==[meta]
+    torch.testing.assert_close(restored["transformer"][0][1],weights)
+    assert restored["transformer"][0][1] is restored["bucket"]["flattened_tensor"]
+    with pytest.raises(ValueError):
+        decode_named_tensors(b"legacy-input")
+
