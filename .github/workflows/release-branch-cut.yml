@@ -213,6 +213,13 @@ jobs:
 
   run-pr-tests-xpu:
     needs: cut-release-branch
+    # What pr-test-xpu.yml asks for (statuses: read for its gate).
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
     uses: ./.github/workflows/pr-test-xpu.yml
     with:
       ref: ${{ needs.cut-release-branch.outputs.branch_name }}

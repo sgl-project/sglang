@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from array import array
 from collections import deque
 from contextlib import nullcontext
@@ -51,6 +52,7 @@ from typing import (
 )
 
 import fastapi
+import msgspec
 import numpy as np
 import pybase64
 import torch
@@ -74,9 +76,9 @@ from sglang.srt.configs.nemotron_decision import (
     nemotron_decision_packing_error,
     validate_packed_decision_request,
 )
-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
@@ -110,6 +112,7 @@ from sglang.srt.managers.embedding_truncation import (
     truncate_embedding_input,
 )
 from sglang.srt.managers.io_struct import (
+    TENSOR_LORA_PATH,
     AbortReq,
     ActiveRanksOutput,
     BaseBatchReq,
@@ -163,6 +166,8 @@ from sglang.srt.managers.multimodal_processor import get_mm_processor, import_pr
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
     get_request_return_hidden_states_mode,
 )
 from sglang.srt.managers.scheduler_input_blocker import input_blocker_guard_region
@@ -642,7 +647,7 @@ _NO_SCHEDULER_TIME_STATS = SchedulerOutputTimeStats()
 def _scheduler_time_stats(
     request_stats: RequestOutputStats,
 ) -> SchedulerOutputTimeStats:
-    # Embedding requests, and requests whose own metrics are off, carry none.
+    # Embedding requests carry none.
     return request_stats.time_stats or _NO_SCHEDULER_TIME_STATS
 
 
@@ -672,6 +677,50 @@ def _requested_token_ids(obj: GenerateReqInput) -> Optional[list]:
     if obj.token_ids_logprob is not None:
         return obj.token_ids_logprob
     return obj.token_ids_logprob_rows
+
+
+def has_health_check_rid(rid: Union[str, List[str], None]) -> bool:
+    if isinstance(rid, list):
+        return any(is_health_check_request(one) for one in rid)
+    return is_health_check_request(rid)
+
+
+class HealthCheckRids:
+    """Probe rids minted for ``/health_generate`` and not yet admitted: the only
+    rids a request may carry with the reserved prefix.
+
+    The scheduler reads the prefix as a probe, skips it while busy, acknowledges
+    it instead of answering, and never removes it from ``rid_to_state``; a
+    client rid with the prefix would be handled the same way, so only a rid
+    minted here is admitted with it, and only once.
+    """
+
+    def __init__(self) -> None:
+        self._minted: Set[str] = set()
+
+    def mint(self) -> str:
+        rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+        self._minted.add(rid)
+        return rid
+
+    def admit(self, rid: Union[str, List[str], None]) -> None:
+        for one in rid if isinstance(rid, list) else [rid]:
+            if not is_health_check_request(one):
+                continue
+            if one in self._minted:
+                self._minted.discard(one)
+                continue
+            raise ValueError(
+                f"The rid must not start with the reserved prefix "
+                f"{HEALTH_CHECK_RID_PREFIX!r}."
+            )
+
+    def finish(self, rid: str) -> None:
+        # A probe cancelled before admission is still minted; forget it too.
+        self._minted.discard(rid)
+
+    def __len__(self) -> int:
+        return len(self._minted)
 
 
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
@@ -773,6 +822,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Init model config
         self.init_model_config()
         self._validate_cuda_vmm_feature_transport_support()
+        self.init_pd_decode_mm_feature_support()
 
         # Initialize tokenizer and multimodalprocessor
         self.init_tokenizer_and_processor()
@@ -921,6 +971,51 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"{model_class.__name__}"
             )
 
+    def init_pd_decode_mm_feature_support(self) -> None:
+        self._pd_decode_metadata_only_mm_inputs = (
+            self._resolve_pd_decode_mm_feature_support()
+        )
+
+    def _resolve_pd_decode_mm_feature_support(self) -> bool:
+        disagg = get_disagg()
+        spec = get_spec()
+        if (
+            disagg.disaggregation_mode != "decode"
+            or disagg.disaggregation_transfer_backend == "fake"
+            or disagg.language_only
+            or disagg.enable_pd_role_switch
+            or not self.model_config.is_multimodal
+            or envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get()
+            or envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0
+            or spec.speculative_algorithm not in (None, "EAGLE", "EAGLE3")
+        ):
+            return False
+
+        from sglang.srt.model_loader.utils import (
+            supports_pd_decode_metadata_only_mm_inputs,
+        )
+
+        try:
+            if not supports_pd_decode_metadata_only_mm_inputs(self.model_config):
+                return False
+            if spec.speculative_algorithm is None:
+                return True
+
+            draft_config = ModelConfig.from_server_args(
+                self.server_args,
+                model_path=spec.speculative_draft_model_path,
+                model_revision=spec.speculative_draft_model_revision,
+                is_draft_model=True,
+                context_length=self.model_config.context_len,
+            )
+            return supports_pd_decode_metadata_only_mm_inputs(draft_config)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            # Fail closed on missing/invalid configs, optional deps, or unknown archs.
+            logger.debug(
+                "Could not resolve PD decode multimodal support", exc_info=True
+            )
+            return False
+
     def init_ipc_channels(self, port_args: PortArgs):
         context = zmq.asyncio.Context(2)
         self.recv_from_detokenizer = get_zmq_socket(
@@ -988,6 +1083,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def init_running_status(self):
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
+        self._health_check_rids = HealthCheckRids()
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
@@ -1059,8 +1155,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_update_tmp: List[UpdateWeightFromDiskReqOutput] = []
         self.is_pause = False
         self.is_pause_cond = asyncio.Condition()
-        # Future for awaiting pause/continue broadcast confirmation
-        self._pause_continue_future: Optional[asyncio.Future] = None
+        # Waiters keyed by internal control_id for pause/continue broadcasts
+        self._pause_continue_waiters: Dict[str, asyncio.Future] = {}
         # Serializes checkpoint prepare and restore within this process.
         self.checkpoint_lock = asyncio.Lock()
         # Whether the last checkpoint reply had a rank outside RUNNING, so
@@ -1234,6 +1330,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
+        if has_health_check_rid(obj.rid):
+            # Before any state is created for the request.
+            self._health_check_rids.admit(obj.rid)
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
@@ -1324,6 +1423,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         finally:
             for state in request_states.values():
                 self._release_unsent(state)
+
+    def create_health_check_rid(self) -> str:
+        return self._health_check_rids.mint()
+
+    def finish_health_check(self, rid: str) -> None:
+        self._health_check_rids.finish(rid)
+        self.rid_to_state.pop(rid, None)
 
     def _count_unsent(self, states: Iterable[ReqState]) -> None:
         """Count the newly accepted requests ``states`` in ``unsent_to_ranks``
@@ -1703,13 +1809,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     attach_mm_routing_labels(
                         mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
                     )
-                if (
-                    envs.SGLANG_MM_PRECOMPUTE_HASH.get()
-                    and mm_inputs
-                    and mm_inputs.mm_items
-                ):
-                    await self.mm_processor.hash_executor.set_pad_values(
-                        mm_inputs.mm_items
+                if mm_inputs and mm_inputs.mm_items:
+                    mm_inputs = await self._prepare_mm_features_for_dispatch(
+                        obj, mm_inputs
                     )
         else:
             mm_inputs = None
@@ -1725,6 +1827,91 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
+        )
+
+    async def _prepare_mm_features_for_dispatch(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        mm_inputs: MultimodalProcessorOutput,
+    ) -> MultimodalProcessorOutput:
+        strippable_items = (
+            [
+                item
+                for item in mm_inputs.mm_items
+                if self._can_strip_decode_mm_item(item)
+            ]
+            if self._can_strip_decode_mm_features(obj)
+            else []
+        )
+        if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
+            await self.mm_processor.hash_executor.set_pad_values(mm_inputs.mm_items)
+        elif strippable_items:
+            await self.mm_processor.hash_executor.set_pad_values(strippable_items)
+
+        if not strippable_items:
+            return mm_inputs
+
+        # Padding and the radix namespace still depend on the full media identity.
+        strippable_ids = {
+            id(item)
+            for item in strippable_items
+            if item.identity is not None and item.pad_value is not None
+        }
+        if not strippable_ids:
+            return mm_inputs
+
+        return msgspec.structs.replace(
+            mm_inputs,
+            mm_items=[
+                (
+                    msgspec.structs.replace(
+                        item, feature=None, precomputed_embeddings=None
+                    )
+                    if id(item) in strippable_ids
+                    else item
+                )
+                for item in mm_inputs.mm_items
+            ],
+        )
+
+    def _can_strip_decode_mm_features(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+    ) -> bool:
+        disagg = get_disagg()
+        if (
+            disagg.disaggregation_mode != "decode"
+            or disagg.disaggregation_transfer_backend == "fake"
+            or disagg.language_only
+            or disagg.enable_pd_role_switch
+            or not isinstance(obj, GenerateReqInput)
+            or obj.bootstrap_room in (None, 0)
+            or not obj.bootstrap_host
+            or obj.bootstrap_host == FAKE_BOOTSTRAP_HOST
+            or obj.need_wait_for_mm_inputs
+            or obj.session_id is not None
+            or obj.session_params is not None
+        ):
+            return False
+
+        return (
+            self._pd_decode_metadata_only_mm_inputs
+            and not envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get()
+            and envs.SGLANG_MM_BUFFER_SIZE_MB.get() <= 0
+        )
+
+    @staticmethod
+    def _can_strip_decode_mm_item(item: MultimodalDataItem) -> bool:
+        # Published GPU transports need their normal receiver-side lease cleanup.
+        if (
+            (item.feature is None and item.precomputed_embeddings is None)
+            or item.keep_device_embedding
+            or item.has_cuda_ipc_proxy()
+        ):
+            return False
+        return all(
+            value is None or (isinstance(value, torch.Tensor) and value.is_cpu)
+            for value in (item.feature, item.precomputed_embeddings)
         )
 
     @staticmethod
@@ -3516,10 +3703,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _pause_continue_through_router(
         self, obj: Union[PauseGenerationReqInput, ContinueGenerationReqInput]
     ):
+        # A control request can reach a worker that has never served generation.
+        # Its receive loop must consume the router's broadcast acknowledgement.
+        self.auto_create_handle_loop()
         loop = asyncio.get_event_loop()
-        self._pause_continue_future = loop.create_future()
-        self._dispatch_to_scheduler(obj)
-        await self._pause_continue_future
+        # Always mint a fresh internal correlation ID per dispatch so overlapping
+        # control calls (even with caller-reused IDs) never overwrite a waiter.
+        control_id = uuid.uuid4().hex
+        dispatch_obj = copy.copy(obj)
+        dispatch_obj.control_id = control_id
+        future = loop.create_future()
+        self._pause_continue_waiters[control_id] = future
+        try:
+            self._dispatch_to_scheduler(dispatch_obj)
+            await future
+        finally:
+            self._pause_continue_waiters.pop(control_id, None)
 
     def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
         """Called from handle_loop when a broadcast arrives from the router."""
@@ -3535,10 +3734,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.is_pause = False
                 self.is_pause_cond.notify_all()
 
-        # Resolve the pending future if this worker initiated the pause/continue
-        if self._pause_continue_future and not self._pause_continue_future.done():
-            self._pause_continue_future.set_result(True)
-            self._pause_continue_future = None
+        # Resolve only the pending waiter whose internal control_id matches.
+        if obj.control_id is not None:
+            future = self._pause_continue_waiters.pop(obj.control_id, None)
+            if future is not None and not future.done():
+                future.set_result(True)
 
     async def update_weights_from_disk(
         self,
@@ -3787,7 +3987,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "num_retractions": request_stats.retraction_count,
             }
 
-            if self.enable_metrics:
+            # Scheduler timings are reported whether or not Prometheus
+            # metrics are enabled, matching the Rust frontend's terminal
+            # response. With metrics off, merge them only on the terminal
+            # row: the cached snapshot does not change between streamed
+            # rows, so rebuilding and sending it on every row is wasted
+            # work and bandwidth.
+            if self.enable_metrics or (
+                recv_obj.finished_reasons[i] is not None
+                and request_stats.time_stats is not None
+            ):
                 meta_info.update(_scheduler_time_stats(request_stats).to_meta_info())
 
             if getattr(state.obj, "return_logprob", False):
@@ -5220,12 +5429,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             unique_lora_paths = set(obj.lora_path)
 
         if (
-            get_lora().max_loaded_loras is not None
-            and len(unique_lora_paths) > get_lora().max_loaded_loras
+            get_lora().max_host_loras is not None
+            and len(unique_lora_paths) > get_lora().max_host_loras
         ):
             raise ValueError(
                 f"Received request with {len(unique_lora_paths)} unique loras requested "
-                f"but max loaded loras is {get_lora().max_loaded_loras}"
+                f"but --max-host-loras is {get_lora().max_host_loras}"
             )
 
         # Reload all existing LoRA adapters that have been dynamically unloaded
@@ -5242,8 +5451,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"All loaded adapters: {self.lora_ref_cache.keys()}."
                 )
 
-            logger.info(f"Reloading evicted adapter: {lora_path}")
             new_lora_ref = self.lora_ref_cache[lora_path]
+            if new_lora_ref.lora_path == TENSOR_LORA_PATH:
+                raise ValueError(
+                    f"LoRA adapter {lora_path} was loaded from tensors and is no "
+                    "longer loaded; load it from tensors again before using it."
+                )
+            logger.info(f"Reloading evicted adapter: {lora_path}")
             load_result = await self.load_lora_adapter(
                 LoadLoRAAdapterReqInput(
                     lora_name=new_lora_ref.lora_name,
