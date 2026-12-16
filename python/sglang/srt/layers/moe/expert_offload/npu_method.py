@@ -57,6 +57,10 @@ def _pin(tensor: torch.Tensor) -> torch.Tensor:
 class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
     """Unquantized BF16/FP16 MoE whose expert weights are paged from pinned host memory."""
 
+    # Expert weights stay on the host; staging them to the device for post-load
+    # processing would move the whole layer's experts into HBM and copy them back.
+    post_load_device_staging = False
+
     def __init__(self, base_method=None):
         self.base_method = base_method
         self.runner = None
@@ -118,19 +122,23 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_weight", w2)
         set_weight_attrs(w13, extra_weight_attrs)
         set_weight_attrs(w2, extra_weight_attrs)
+        # Keep references to the pinned host storage itself: a loader may stage the
+        # parameter's .data elsewhere before process_weights_after_loading runs.
+        self.host_tables = {"w13": w13.data, "w2": w2.data}
 
     def create_moe_runner(self, layer, moe_runner_config) -> None:
         self.runner = None
 
     def process_weights_after_loading(self, layer) -> None:
+        if self.engine is not None:
+            self.shutdown()
         manager = get_offload_manager()
         config = manager.config()
-        self.host_tables = {
-            "w13": _pin(layer.w13_weight.data),
-            "w2": _pin(layer.w2_weight.data),
-        }
-        layer.w13_weight.data = self.host_tables["w13"]
-        layer.w2_weight.data = self.host_tables["w2"]
+        host = {"w13": layer.w13_weight.data, "w2": layer.w2_weight.data}
+        if all(tensor.device.type == "cpu" for tensor in host.values()):
+            self.host_tables = {
+                name: _pin(tensor) for name, tensor in host.items()
+            }
         page_bytes = sum(
             table[0].numel() * table.element_size()
             for table in self.host_tables.values()
@@ -351,6 +359,8 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
         if self.engine is not None:
             self.engine.close()
             self.engine = None
+        self.device_tables = {}
+        self.cache = None
         if self._registered:
             self._registered = False
 
