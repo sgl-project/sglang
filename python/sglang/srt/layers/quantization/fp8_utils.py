@@ -2779,6 +2779,8 @@ def flashinfer_mxfp8_blockscaled_linear(
         # The specialized kernel sums in a different order than CuTe-DSL, so a row's
         # bits would depend on M under the deterministic mode.
         and not mode_on
+        # A pinned tactic keeps a row's bits independent of M; the route would not.
+        and not pin_tactic
         and _sm107_specialized_mxfp8(
             q_input=q_input,
             weight_t=weight.t(),

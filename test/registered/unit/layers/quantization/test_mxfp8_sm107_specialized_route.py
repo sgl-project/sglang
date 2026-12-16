@@ -28,8 +28,11 @@ def _fake_flashinfer(refusal):
     """`flashinfer.gemm.mxfp8_smallm_sm107` with a probe that answers `refusal`."""
     probe = types.ModuleType("flashinfer.gemm.mxfp8_smallm_sm107")
     probe.specialized_mm_mxfp8_eligible = mock.Mock(return_value=refusal)
+    autotuner = types.ModuleType("flashinfer.autotuner")
+    autotuner.autotune = mock.MagicMock()
     return {
         "flashinfer": types.ModuleType("flashinfer"),
+        "flashinfer.autotuner": autotuner,
         "flashinfer.gemm": types.ModuleType("flashinfer.gemm"),
         "flashinfer.gemm.mxfp8_smallm_sm107": probe,
     }
@@ -44,6 +47,7 @@ class TestSm107SpecializedMxfp8Route(CustomTestCase):
         refusal=None,
         device_sm=107,
         deterministic=False,
+        pin_tactic=False,
     ):
         """The backend the linear hands to FlashInfer's mm_mxfp8 for one call."""
         m, n, k = mnk
@@ -72,7 +76,7 @@ class TestSm107SpecializedMxfp8Route(CustomTestCase):
             override_platform(device_sm=device_sm),
         ):
             fp8_utils.flashinfer_mxfp8_blockscaled_linear(
-                x, weight, scale, backend=backend
+                x, weight, scale, backend=backend, pin_tactic=pin_tactic
             )
         return gemm.call_args.kwargs["backend"]
 
@@ -91,6 +95,11 @@ class TestSm107SpecializedMxfp8Route(CustomTestCase):
         """With FlashInfer's batch-invariant kernels opted out, the deterministic
         mode must not switch kernels by M."""
         self.assertEqual(self._backend(deterministic=True), "cute-dsl")
+
+    def test_pinned_tactic_keeps_cute_dsl(self):
+        """A pinned tactic must not switch kernels by M, also outside the
+        deterministic mode."""
+        self.assertEqual(self._backend(pin_tactic=True), "cute-dsl")
 
     def test_unloaded_kernel_keeps_cute_dsl(self):
         self.assertEqual(self._backend(loaded=False), "cute-dsl")
