@@ -160,6 +160,8 @@ KEYS = {
     # AR1 PUB1 split-K GEMM publish + reduce-only TP sum (linear.py / unquant.py / tep_tp_sum.py read it per call;
     # compile happens at eager calls with the key on, so boot it at 1)
     "SGLANG_Q38_TEP_PUB": [],
+    # HCK2: hcpf_kern P' fold gate before the cluster poll (finalize) / branch-free after it (TP sum); bitwise
+    "SGLANG_Q38_HC_GE": [],
     # LLK2 TP1 small-M route pack (fork a179ecd41a6): route_for reads TP1_SERVE per call, _mtp_fc reads _MTP_FC_ROUTE
     "SGLANG_Q38_TP1_LOWM_ROUTES": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "TP1_SERVE", _b())],
     "SGLANG_Q38_MTP_FC_ROUTE": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_FC_ROUTE", _b())],
