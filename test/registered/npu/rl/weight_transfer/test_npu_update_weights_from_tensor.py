@@ -90,9 +90,6 @@ class _TensorSuite:
             for name, _, _ in cls.manifest
             if ".mlp.experts." in name and "down_proj" in name
         ]
-        # gate/up land in the first half of the fused w13 weight, i.e. in a
-        # narrowed destination - the shape that exposes the bucket-view copy.
-        cls.w13_tensor = _pick_tensor(cls.manifest, [".mlp.experts.0.gate_proj.weight"])
         env = {**npu_rl_env(), "HCCL_NPU_SOCKET_PORT_RANGE": HCCL_PORT_RANGE}
         with npu_server(
             cls.checkpoint, extra_args=_server_args(case, dummy=False), env=env
@@ -121,13 +118,21 @@ class _TensorSuite:
         )
 
     def test_01_per_tensor_refit(self):
+        self._check_full_refit(flattened_bucket=False)
+
+    def test_05_packed_refit_of_whole_checkpoint(self):
+        self._check_full_refit(flattened_bucket=True)
+
+    def _check_full_refit(self, *, flattened_bucket: bool):
         for round_idx in range(UPDATE_ROUNDS):
             update_full_checkpoint_per_rank(
-                self.lane_url, self.checkpoint, TP_SIZE, flattened_bucket=False
+                self.lane_url,
+                self.checkpoint,
+                TP_SIZE,
+                flattened_bucket=flattened_bucket,
             )
             self._assert_reference(
-                f"per-tensor refit round {round_idx + 1} did not reproduce "
-                "startup loading"
+                f"refit round {round_idx + 1} ({flattened_bucket=}) changed the output"
             )
 
     def test_02_flattened_bucket_matches_per_tensor_update(self):
@@ -211,39 +216,20 @@ class _TensorSuite:
         )
         self._assert_reference("restoring the subset did not restore the output")
 
-    def test_05_packed_refit_of_whole_checkpoint(self):
-        """The whole checkpoint as one flattened bucket, i.e. what an RL trainer sends.
-
-        Every tensor arrives as a view into one shared transfer buffer; a
-        no-op refit of it has to reproduce startup loading byte for byte, for
-        routed experts included.
-        """
-        for round_idx in range(UPDATE_ROUNDS):
-            update_full_checkpoint_per_rank(
-                self.lane_url, self.checkpoint, TP_SIZE, flattened_bucket=True
-            )
-            self._assert_reference(
-                f"packed refit round {round_idx + 1} did not reproduce startup loading"
-            )
-
     def test_06_packed_single_expert_tensor(self):
-        """One w13 tensor in its own bucket: the cheapest form of the same copy.
+        # The shared server starts with dummy weights, even when run in isolation.
+        update_full_checkpoint_per_rank(
+            self.lane_url, self.checkpoint, TP_SIZE, flattened_bucket=False
+        )
+        self._assert_reference("per-tensor baseline did not reproduce startup loading")
 
-        A single-tensor bucket owns its whole storage (offset 0, storage of
-        exactly ``numel * itemsize``), so only the payload's provenance - not
-        its geometry - tells the loader that the source is a view of the
-        transfer buffer.
-        """
-        original = load_checkpoint_tensor(self.tensor_index, self.w13_tensor)
+        # A single tensor fills the bucket and has zero storage offset.
+        name = _pick_tensor(self.manifest, [".mlp.experts.0.gate_proj.weight"])
+        original = load_checkpoint_tensor(self.tensor_index, name)
         update_weights_from_tensor_per_rank(
-            self.lane_url,
-            [(self.w13_tensor, original)],
-            TP_SIZE,
-            flattened_bucket=True,
+            self.lane_url, [(name, original)], TP_SIZE, flattened_bucket=True
         )
-        self._assert_reference(
-            "single-expert packed refit did not reproduce startup loading"
-        )
+        self._assert_reference("single-expert packed refit changed the output")
 
 
 def _make_suite(case):

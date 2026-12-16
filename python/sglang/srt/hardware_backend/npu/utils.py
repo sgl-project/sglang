@@ -351,6 +351,25 @@ def npu_format_cast(
     return torch.ops.npu.npu_format_cast(tensor, acl_format.value)
 
 
+def maybe_materialize_nz_weight(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+    """Detach a byte-backed dtype view before writing to an NZ weight slice."""
+    if src.device.type != "npu" or dst.device.type != "npu":
+        return src
+
+    import torch_npu
+
+    if torch_npu.get_npu_format(dst) != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ:
+        return src
+
+    # A uint8 bucket viewed as BF16/FP16 can retain the original byte count
+    # as its NPU storage element count, even for a single tensor at offset 0.
+    # Copying that view into an NZ slice can overwrite the adjacent projection.
+    storage_bytes = torch_npu.get_storage_size(src) * src.element_size()
+    if storage_bytes > src.untyped_storage().nbytes():
+        return src.clone(memory_format=torch.contiguous_format)
+    return src
+
+
 def get_indexer_weight_stream():
     global indexer_weight_stream
     if indexer_weight_stream is None:
