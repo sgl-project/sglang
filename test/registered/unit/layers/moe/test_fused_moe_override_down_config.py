@@ -1,13 +1,15 @@
-"""A fused-MoE config override must be able to carry a separate down-projection config.
+"""Unit tests for Triton fused-MoE config override and tuner model-config resolution.
 
 The Triton MoE tuner times every candidate up config under `override_config`, while
-the server pairs that up config with the `_down` config file. When the override
-dropped the down config, the tuner timed a pairing that serving never runs.
+the server pairs that up config with the `_down` config file, and `get_model_config`
+must resolve the routed-expert dimensions and activation modifiers serving runs.
 """
 
+import functools
 import importlib.util
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -72,6 +74,7 @@ class TestOverrideDownConfig(CustomTestCase):
         self.assertIsNone(down)
 
 
+@functools.lru_cache(maxsize=1)
 def _load_tuner_common_utils():
     repo_root = Path(__file__).resolve().parents[5]
     module_path = repo_root / "benchmark/kernels/fused_moe_triton/common_utils.py"
@@ -85,8 +88,7 @@ def _load_tuner_common_utils():
 
 class TestHy4FlashTunerModelConfig(CustomTestCase):
     """Hy4-Flash runs routed experts on `routed_expert_hidden_size` and
-    `moe_intermediate_size`, not the full residual `hidden_size` or dense FFN
-    `intermediate_size`."""
+    `moe_intermediate_size` with `swiglu_limit`, not the dense FFN shape."""
 
     def _make_config(self, routed_expert_hidden_size=1536):
         return HYV4FlashConfig(
@@ -121,6 +123,7 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
         self.assertEqual(
             common_utils.get_config_n(mc["shard_intermediate_size"], True, False), 384
         )
+        self.assertEqual(mc["swiglu_limit"], 10.0)
         self.assertEqual(mc["block_shape"], [128, 128])
         self.assertEqual(mc["num_layers"], 42)
         self.assertEqual(mc["dense_layers"], 1)
@@ -133,6 +136,30 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
 
         self.assertEqual(mc["hidden_size"], 3072)
         self.assertEqual(mc["shard_intermediate_size"], 768)
+        self.assertEqual(mc["swiglu_limit"], 10.0)
+
+        # A dict-backed text_config omitting routed_expert_hidden_size wraps to
+        # SimpleNamespace without that attribute and must also fall back cleanly.
+        raw_text_cfg = {
+            "hidden_size": 3072,
+            "intermediate_size": 13824,
+            "moe_intermediate_size": 1536,
+            "n_routed_experts": 512,
+            "num_experts_per_tok": 16,
+            "num_hidden_layers": 42,
+            "swiglu_limit": 10.0,
+        }
+        dict_cfg = SimpleNamespace(
+            architectures=["HYV4FlashForCausalLM"],
+            text_config=raw_text_cfg,
+            get_text_config=lambda: raw_text_cfg,
+        )
+        with patch.object(common_utils, "get_config", return_value=dict_cfg):
+            mc_dict = common_utils.get_model_config("tencent/Hy4-flash", tp_size=4)
+
+        self.assertEqual(mc_dict["hidden_size"], 3072)
+        self.assertEqual(mc_dict["shard_intermediate_size"], 768)
+        self.assertEqual(mc_dict["swiglu_limit"], 10.0)
 
 
 if __name__ == "__main__":

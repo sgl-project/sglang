@@ -1,6 +1,6 @@
 import json
 from types import SimpleNamespace
-from typing import Dict, List, Tuple, TypedDict
+from typing import Dict, List, Optional, Tuple, TypedDict
 
 import torch
 
@@ -37,6 +37,21 @@ def get_moe_activation(architecture: str, config) -> Tuple[str, bool]:
         # NemotronH experts are non-gated: up projection then relu2, no gate.
         return config.mlp_hidden_act, False
     return "silu", True
+
+
+def get_moe_swiglu_limit(architecture: str, config) -> Optional[float]:
+    """Routed-expert `swiglu_limit` passed to `MoeRunnerConfig`, when set."""
+    if architecture in (
+        "Glm5NextForConditionalGeneration",
+        "HYV4ForCausalLM",
+        "HYV4FlashForCausalLM",
+        "HYV4FlashForConditionalGeneration",
+    ):
+        return getattr(config, "swiglu_limit", None)
+    if architecture == "DeepseekV4ForCausalLM":
+        limit = getattr(config, "swiglu_limit", None)
+        return 10.0 if limit is None else limit
+    return None
 
 
 def get_model_config(
@@ -175,7 +190,7 @@ def get_model_config(
         E = config.n_routed_experts // ep_size
         topk = config.num_experts_per_tok
         intermediate_size = config.moe_intermediate_size
-        hidden_size = config.routed_expert_hidden_size or hidden_size
+        hidden_size = getattr(config, "routed_expert_hidden_size", None) or hidden_size
     elif architecture == "NemotronHForCausalLM":
         E = config.n_routed_experts // ep_size
         topk = config.num_experts_per_tok
@@ -211,6 +226,7 @@ def get_model_config(
         intermediate_size = config.intermediate_size
 
     activation, is_gated = get_moe_activation(architecture, config)
+    swiglu_limit = get_moe_swiglu_limit(architecture, config)
     shard_intermediate_size = calculate_shard_intermediate_size(
         intermediate_size, tp_size, ep_size, is_gated
     )
@@ -238,6 +254,7 @@ def get_model_config(
         "shard_intermediate_size": shard_intermediate_size,
         "activation": activation,
         "is_gated": is_gated,
+        "swiglu_limit": swiglu_limit,
         "dtype": torch_dtype,
         "block_shape": block_shape,
         "architecture": architecture,
