@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Optional, cast
 
 import msgspec
@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.lora.common.route_view import RouteView
     from sglang.kernels.ops.lora.moe.quant_blockscaled import BlockScaledRows
     from sglang.srt.lora.moe.plan import FinalizeFamily, MoeLoraLaunchConfig
-    from sglang.srt.lora.workspace import LoraWorkspace
+    from sglang.srt.lora.workspace import LoraWorkspace, MoeStageSpec
 
 
 _SMALL_FINALIZE_MAX_TOKENS = 64
@@ -44,6 +44,22 @@ def prepare_buffer(
     if zero_on_first_allocation:
         return torch.zeros(shape, dtype=dtype, device=device)
     return torch.empty(shape, dtype=dtype, device=device)
+
+
+def stage_buffers(
+    workspace: LoraWorkspace | None,
+    specs: Sequence[MoeStageSpec],
+    device: torch.device,
+) -> list[torch.Tensor]:
+    """The declared stage buffers, in order; plain tensors without a workspace."""
+    if workspace is None:
+        return [
+            torch.empty(spec.shape, dtype=spec.dtype, device=device) for spec in specs
+        ]
+    return [
+        workspace.stage(spec.name, spec.shape, dtype=spec.dtype, device=device)
+        for spec in specs
+    ]
 
 
 def admit_weight_layout(quant_info) -> int:
@@ -81,6 +97,8 @@ class MoeBaseProvider:
     # What binding derives from base weights; if set, online weight updates are refused.
     derived_base_weights: str | None = None
     down_gemm_first: bool = False
+    # Opt in to `beside_base` plan rows; set only where a served run showed a gain.
+    routes_beside_base: bool = False
 
     @property
     def num_local_experts(self) -> int:
@@ -97,6 +115,19 @@ class MoeBaseProvider:
     @property
     def gate_up_slices(self) -> int:
         return self._gate_up_slices
+
+    def stage_rows(self, num_tokens: int, top_k: int) -> tuple[int, ...]:
+        """Leading dims of a forward's row buffers, known before prepare(). Must not
+        shrink as num_tokens grows: the slab reserve evaluates only the widest
+        graph and the tile-rule bounds (MoeLoraRunner._max_slab_bytes_up_to)."""
+        raise NotImplementedError
+
+    def stage_specs(
+        self, lead: tuple[int, ...], *, fused_act: bool
+    ) -> tuple[MoeStageSpec, ...]:
+        """The provider's own stage buffers; the runner declares gate/up, activation
+        and down rows. ``fused_act``: the activation does not write a down input."""
+        return ()
 
     def prepare(
         self,
@@ -201,7 +232,7 @@ class MoeBaseProvider:
         raise NotImplementedError
 
     def down_output(self, row_state, workspace: LoraWorkspace) -> torch.Tensor:
-        return workspace.tensor(
+        return workspace.stage(
             "base:down",
             self.down_out_shape(row_state),
             dtype=torch.bfloat16,
@@ -289,13 +320,13 @@ class MoeBaseProvider:
             return
 
         num_tokens = output.shape[0]
-        token_rank = workspace.tensor(
+        token_rank = workspace.stage(
             "finalize:shared_token_rank",
             (num_tokens, bridge.shape[1]),
             dtype=bridge.dtype,
             device=bridge.device,
         )
-        token_delta = workspace.tensor(
+        token_delta = workspace.stage(
             "finalize:shared_token_delta",
             (num_tokens, self.hidden_size),
             dtype=torch.bfloat16,

@@ -105,6 +105,7 @@ class MockReq:
         self.last_node = last_node
         self.lock = lock
         self.extra_key = None
+        self.bidir_prefix_len = -1
         self.cache_salt = None
         self.media_prefix_identity = None
         self._user_cache_salt = None
@@ -597,6 +598,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             enable_priority_scheduling=False,
             req_to_token_pool=SimpleNamespace(size=4),
             max_running_requests=4,
+            get_max_running_requests=lambda: 4,
             token_to_kv_pool_allocator=None,
             tree_cache=cache,
             model_config=None,

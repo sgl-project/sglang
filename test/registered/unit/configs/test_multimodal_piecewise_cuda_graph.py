@@ -48,6 +48,7 @@ class TestMultimodalPiecewiseCudaGraph(CustomTestCase):
             return_logprob=False,
             input_ids=[1, 2, 3, 4],
             extend_prefix_lens_cpu=[0],
+            bidir_blocks=None,
         )
 
     def test_breakable_prefill_with_cached_prefix_by_device(self):
