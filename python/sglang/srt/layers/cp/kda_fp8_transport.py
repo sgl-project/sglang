@@ -27,7 +27,9 @@ def cp_kda_fp8_all_gather(
     using the global output count preserves the original quantizer's dispatch.
     """
     from sglang.kernels.ops.memory.interleave_rows_fp8 import interleave_rows_fp8
-    from sglang.kernels.ops.quantization.per_token_quant_fp8 import per_token_quant_fp8
+    from sglang.kernels.ops.quantization.per_token_quant_fp8 import (
+        per_token_quant_fp8_with_dispatch,
+    )
     from sglang.srt.distributed.device_communicators.pynccl_allocator import (
         use_symmetric_memory,
     )
@@ -45,7 +47,7 @@ def cp_kda_fp8_all_gather(
     assert 0 < num_tokens <= rows * cp_size
     local_q = torch.empty_like(local_hidden, dtype=torch.float8_e4m3fn)
     local_scale = local_hidden.new_empty((rows, 1), dtype=torch.float32)
-    per_token_quant_fp8(
+    per_token_quant_fp8_with_dispatch(
         local_hidden, local_q, local_scale, dispatch_num_tokens=num_tokens
     )
     # Keep the same allocation/communicator contract as the BF16 CP gather.

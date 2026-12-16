@@ -5,7 +5,10 @@ import torch
 from sgl_kernel import sgl_per_token_quant_fp8 as aot_per_token_quant_fp8
 
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
-from sglang.kernels.ops.quantization.per_token_quant_fp8 import per_token_quant_fp8
+from sglang.kernels.ops.quantization.per_token_quant_fp8 import (
+    per_token_quant_fp8,
+    per_token_quant_fp8_with_dispatch,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=16, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -169,7 +172,7 @@ def test_cp_shard_preserves_global_dispatch(threshold_offset):
     for shard in x.tensor_split(4):
         q = torch.empty_like(shard, dtype=torch.float8_e4m3fn)
         scale = torch.empty((shard.shape[0], 1), device="cuda")
-        per_token_quant_fp8(shard, q, scale, dispatch_num_tokens=tokens)
+        per_token_quant_fp8_with_dispatch(shard, q, scale, dispatch_num_tokens=tokens)
         rows = shard.storage_offset() // x.shape[1]
         _assert_bitwise_equal(q, expected_q[rows : rows + shard.shape[0]])
         _assert_bitwise_equal(scale, expected_scale[rows : rows + shard.shape[0]])

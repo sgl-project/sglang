@@ -122,10 +122,6 @@ def _check_transport_case(*, rank, group, cpu_group, live, width):
         bias=None,
     )
     metadata = InterleaveContextParallelMetadata(total_seq_lens=live)
-    batch = SimpleNamespace(
-        forward_mode=SimpleNamespace(is_context_parallel_extend=lambda: True),
-        attn_cp_metadata=metadata,
-    )
     for rows in sorted({live, local_rows * 4}):
         metadata.graph_num_tokens = rows if rows != live else None
 
@@ -142,7 +138,9 @@ def _check_transport_case(*, rank, group, cpu_group, live, width):
         _exact(actual[0], q)
         _exact(actual[1], scale)
         expected = method.apply(layer, ordered)
-        projected = model._try_kda_cp_fp8_projection(shard, layer, batch)
+        projected = model._try_kda_cp_fp8_projection(
+            shard, layer, metadata=metadata, cp_size=4
+        )
         _exact(projected, expected)
         assert projected.shape == (rows, n - 1)
         for _ in range(3):
@@ -175,10 +173,10 @@ def _check_transport_case(*, rank, group, cpu_group, live, width):
         if rank == 0:
             print(f"PASS CP4 live={live} output={rows} width={width}", flush=True)
     if live == 7:
-        _check_projection_fallbacks(shard=shard, layer=layer, batch=batch)
+        _check_projection_fallbacks(shard=shard, layer=layer, metadata=metadata)
 
 
-def _check_projection_fallbacks(*, shard, layer, batch):
+def _check_projection_fallbacks(*, shard, layer, metadata):
     from sglang.srt.layers.cp import kda_fp8_transport as transport
     from sglang.srt.models import glm5_next as model
 
@@ -187,14 +185,23 @@ def _check_projection_fallbacks(*, shard, layer, batch):
         "cp_kda_fp8_all_gather",
         side_effect=AssertionError("fallback entered an FP8 collective"),
     ):
-        batch.attn_cp_metadata.gather_index = torch.arange(1, device="cuda")
-        assert model._try_kda_cp_fp8_projection(shard, layer, batch) is None
-        batch.attn_cp_metadata.gather_index = None
+        metadata.gather_index = torch.arange(1, device="cuda")
+        assert (
+            model._try_kda_cp_fp8_projection(shard, layer, metadata=metadata, cp_size=4)
+            is None
+        )
+        metadata.gather_index = None
         layer.quant_method._dynamic_per_token = False
-        assert model._try_kda_cp_fp8_projection(shard, layer, batch) is None
+        assert (
+            model._try_kda_cp_fp8_projection(shard, layer, metadata=metadata, cp_size=4)
+            is None
+        )
         layer.quant_method._dynamic_per_token = True
         layer.quant_method = object()
-        assert model._try_kda_cp_fp8_projection(shard, layer, batch) is None
+        assert (
+            model._try_kda_cp_fp8_projection(shard, layer, metadata=metadata, cp_size=4)
+            is None
+        )
 
 
 if __name__ == "__main__":
