@@ -42,6 +42,18 @@ from sglang.kernels.arch import current_arch
 # bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
 KDA_FOLD_BLOCK_V_SM107 = 16
+KDA_FOLD_BLOCK_V_HIP = 16
+
+
+def _fold_launch_config() -> tuple[int, bool, int]:
+    """(block_v, transposed_tile, num_stages) of the fold launch on this arch."""
+    arch = current_arch()
+    if arch.hip:
+        # V-major tile: stride-1 K is the inner axis, so gfx950 loads 16 B vectors
+        return KDA_FOLD_BLOCK_V_HIP, True, 2
+    if arch.is_sm(10, 7):
+        return KDA_FOLD_BLOCK_V_SM107, False, 3
+    return KDA_FOLD_BLOCK_V, False, 3
 
 
 @triton.jit
@@ -82,6 +94,7 @@ def kda_replayssm_exact_fold_kernel(
     ring_indices,
     stride_ring: tl.constexpr,
     SEPARATE_RING_INDEX: tl.constexpr,
+    TRANSPOSED_TILE: tl.constexpr = False,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -127,17 +140,28 @@ def kda_replayssm_exact_fold_kernel(
     o_v = i_v * BV + tl.arange(0, BV)
     mask_k = o_k < K
     mask_v = o_v < V
-    mask_h = mask_k[:, None] & mask_v[None, :]
-
-    # [BK, BV] tile: K rows / V cols, matching the recurrent baseline's memory
-    # offset (v * K + k, K contiguous).
-    p_h0 = (
-        h0
-        + state_idx * stride_state_slot
-        + i_hv * V * K
-        + o_v[None, :] * K
-        + o_k[:, None]
-    )
+    if TRANSPOSED_TILE:
+        # [BV, BK] tile: V rows / K cols so stride-1 K is the inner contiguous
+        # Triton axis for coalesced 16-byte vector loads/stores on gfx950.
+        mask_h = mask_v[:, None] & mask_k[None, :]
+        p_h0 = (
+            h0
+            + state_idx * stride_state_slot
+            + i_hv * V * K
+            + o_v[:, None] * K
+            + o_k[None, :]
+        )
+    else:
+        mask_h = mask_k[:, None] & mask_v[None, :]
+        # [BK, BV] tile: K rows / V cols, matching the recurrent baseline's memory
+        # offset (v * K + k, K contiguous).
+        p_h0 = (
+            h0
+            + state_idx * stride_state_slot
+            + i_hv * V * K
+            + o_v[None, :] * K
+            + o_k[:, None]
+        )
     b_h = tl.load(p_h0, mask=mask_h, other=0.0).to(tl.float32)
 
     p_k = rawk_cache + ring_idx * stride_rawk_slot + i_h * MAX_CACHE_LEN * K + o_k
@@ -162,20 +186,38 @@ def kda_replayssm_exact_fold_kernel(
         # --- verbatim recurrent update, IS_KDA branch (see module docstring) ---
         if USE_QK_L2NORM_IN_KERNEL:
             b_k = b_k / (tl.sqrt(tl.sum(b_k * b_k) + 1e-6))
-        b_h *= tl.exp(b_gk[:, None])  # per-K gate decay, broadcast over V
-        b_v -= tl.sum(b_h * b_k[:, None], 0)
-        b_v *= b_beta
-        b_h += b_k[:, None] * b_v[None, :]
+        if TRANSPOSED_TILE:
+            b_h *= tl.exp(b_gk[None, :])  # per-K gate decay, broadcast over V
+            b_v -= tl.sum(b_h * b_k[None, :], 1)
+            b_v *= b_beta
+            b_h += b_v[:, None] * b_k[None, :]
+        else:
+            b_h *= tl.exp(b_gk[:, None])  # per-K gate decay, broadcast over V
+            b_v -= tl.sum(b_h * b_k[:, None], 0)
+            b_v *= b_beta
+            b_h += b_k[:, None] * b_v[None, :]
 
         # Interval-crossing snapshot -> track slot (state AFTER step `track_step`).
         if HAS_TRACK:
             if (t == track_step) and (track_idx > NULL_BLOCK_ID):
+                if TRANSPOSED_TILE:
+                    p_track = (
+                        h0
+                        + track_idx * stride_state_slot
+                        + i_hv * V * K
+                        + o_v[:, None] * K
+                        + o_k[None, :]
+                    )
+                else:
+                    p_track = (
+                        h0
+                        + track_idx * stride_state_slot
+                        + i_hv * V * K
+                        + o_v[None, :] * K
+                        + o_k[:, None]
+                    )
                 tl.store(
-                    h0
-                    + track_idx * stride_state_slot
-                    + i_hv * V * K
-                    + o_v[None, :] * K
-                    + o_k[:, None],
+                    p_track,
                     b_h.to(h0.dtype.element_ty),
                     mask=mask_h,
                 )
@@ -210,9 +252,7 @@ def commit_kda_replayssm_spec(
     num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    block_v = (
-        KDA_FOLD_BLOCK_V_SM107 if current_arch().is_sm(10, 7) else KDA_FOLD_BLOCK_V
-    )
+    block_v, transposed_tile, num_stages = _fold_launch_config()
     BV = min(triton.next_power_of_2(V), block_v)
     grid = (triton.cdiv(V, BV), B, HV)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
@@ -263,8 +303,9 @@ def commit_kda_replayssm_spec(
         ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
         stride_ring=0 if ring_indices is None else ring_indices.stride(0),
         SEPARATE_RING_INDEX=ring_indices is not None,
+        TRANSPOSED_TILE=transposed_tile,
         num_warps=1,
-        num_stages=3,
+        num_stages=num_stages,
     )
 
 
@@ -296,9 +337,7 @@ def commit_kda_replayssm_spec_all_layers(
     num_layers, num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    block_v = (
-        KDA_FOLD_BLOCK_V_SM107 if current_arch().is_sm(10, 7) else KDA_FOLD_BLOCK_V
-    )
+    block_v, transposed_tile, num_stages = _fold_launch_config()
     BV = min(triton.next_power_of_2(V), block_v)
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
@@ -349,8 +388,9 @@ def commit_kda_replayssm_spec_all_layers(
         ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
         stride_ring=0 if ring_indices is None else ring_indices.stride(0),
         SEPARATE_RING_INDEX=ring_indices is not None,
+        TRANSPOSED_TILE=transposed_tile,
         num_warps=1,
-        num_stages=3,
+        num_stages=num_stages,
     )
 
 
