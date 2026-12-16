@@ -5,7 +5,35 @@ import zmq
 
 from sglang.srt.managers.scheduler_components.output_sender import SenderWrapper
 from sglang.srt.server_args import PortArgs
-from sglang.srt.utils.network import get_zmq_socket
+from sglang.srt.utils.network import (
+    get_zmq_socket,
+    is_zmq_endpoint_ipv6,
+    zmq_connect,
+)
+
+METRICS_PUSH_SNDHWM = 16
+
+
+def _open_metrics_socket(context: zmq.Context, endpoint: str) -> zmq.Socket:
+    """Connect the auxiliary KV-metrics PUSH socket with a bounded SNDHWM.
+
+    Avoid get_zmq_socket() (same reason as load_publisher._open_pub_socket):
+    it sets SNDHWM=0 before connecting, and libzmq only applies ZMQ_SNDHWM to
+    subsequent connect/bind calls, which would defeat zmq.NOBLOCK and queue
+    unsent telemetry indefinitely when no consumer is reading.
+    """
+    sock = context.socket(zmq.PUSH)
+    try:
+        sock.setsockopt(zmq.SNDHWM, METRICS_PUSH_SNDHWM)
+        sock.setsockopt(zmq.LINGER, 0)
+        if is_zmq_endpoint_ipv6(endpoint):
+            sock.setsockopt(zmq.IPV6, 1)
+        zmq_connect(sock, endpoint)
+    except Exception:
+        sock.close(linger=0)
+        raise
+    return sock
+
 
 if TYPE_CHECKING:
     from sglang.test.scripted_runtime.tokenizer_recv_proxy import (
@@ -68,8 +96,8 @@ class SchedulerIpcChannels:
             send_to_detokenizer = SenderWrapper(None)
 
         if metrics_enabled:
-            send_metrics_from_scheduler = get_zmq_socket(
-                context, zmq.PUSH, port_args.metrics_ipc_name, False
+            send_metrics_from_scheduler = _open_metrics_socket(
+                context, port_args.metrics_ipc_name
             )
         else:
             send_metrics_from_scheduler = None
