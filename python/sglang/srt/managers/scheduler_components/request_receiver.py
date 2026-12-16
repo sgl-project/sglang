@@ -45,6 +45,7 @@ from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     get_shm_exchange,
 )
+from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_RECV_REQUESTS,
@@ -108,6 +109,9 @@ class SchedulerRequestReceiver:
     # The generation requests taken in from a TokenizerManager, for the load
     # snapshot; in rust_server_mode the ``RustServer`` counts them instead.
     received: IntakeCounter = field(default_factory=IntakeCounter)
+    # Requests selected by the DP controller are separate from the frontend's
+    # per-rank counters, which only cover explicitly pinned requests.
+    decode_received: Optional[IntakeCounter] = None
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -221,6 +225,11 @@ class SchedulerRequestReceiver:
             for req in tokenized_requests(recv_req):
                 if count_all or req.routed_dp_rank is not None:
                     self.received.add(num_input_tokens(req))
+                elif (
+                    self.decode_received is not None
+                    and not is_health_check_generate_req(req)
+                ):
+                    self.decode_received.add(num_input_tokens(req))
 
     def _broadcast_reqs_across_ranks(
         self, recv_reqs: Optional[List], local_reqs: Optional[List] = None

@@ -4,6 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.decode import DecodeRequest
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
@@ -318,12 +319,22 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         ]
         module = "sglang.srt.managers.scheduler_components.request_receiver"
         for num_dp_ranks, expected in [(2, (3, 25)), (1, (5, 39))]:
-            receiver = SimpleNamespace(received=IntakeCounter())
+            receiver = SimpleNamespace(
+                received=IntakeCounter(), decode_received=IntakeCounter()
+            )
             with patch(
                 f"{module}.get_parallel",
                 return_value=SimpleNamespace(num_dp_ranks=num_dp_ranks),
             ):
                 SchedulerRequestReceiver._count_received(receiver, recv_reqs)
+                health = generation(3)
+                health.rid = HEALTH_CHECK_RID_PREFIX + "test"
+                if num_dp_ranks > 1:
+                    SchedulerRequestReceiver._count_received(receiver, [health])
+            self.assertEqual(
+                (receiver.decode_received.reqs, receiver.decode_received.tokens),
+                (2, 14) if num_dp_ranks > 1 else (0, 0),
+            )
             loads = self.get_full_loads(get_received=lambda: receiver.received)
             self.assertEqual(
                 (loads.total_received_reqs, loads.total_received_tokens),

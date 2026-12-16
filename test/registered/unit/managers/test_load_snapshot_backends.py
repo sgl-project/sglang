@@ -82,6 +82,20 @@ def _read_until(read_fn, predicate, attempts=100, interval=0.05):
 
 
 class TestShmRoundTrip(CustomTestCase):
+    def test_decode_feedback_is_private(self):
+        path = _temp_path()
+        self.addCleanup(os.unlink, path)
+        writer = ShmLoadSnapshotWriter(path, dp_size=2, dp_rank=0)
+        self.addCleanup(writer.close)
+        reader = ShmLoadSnapshotReader(path, dp_size=2)
+        self.addCleanup(reader.close)
+        snapshot = LoadSnapshot(
+            dp_rank=0, decode_frame=(3, [1, 2], [10, 20]), decode_received=(7, 80)
+        )
+        writer.write(snapshot)
+        self.assertEqual(reader.read(0), snapshot)
+        self.assertEqual(snapshot.to_dict(None), LoadSnapshot(dp_rank=0).to_dict(None))
+
     def test_multi_rank_write_read_all(self):
         path = _temp_path()
         writers = []
@@ -281,7 +295,7 @@ class TestZmqReaderOwner(CustomTestCase):
         )
 
     def test_data_parallel_controller_owns_load_aware(self):
-        for method in ("total_tokens", "total_requests"):
+        for method in ("total_tokens", "total_requests", "decode_context"):
             self.assertEqual(
                 self._owners(
                     attn_dp_size=4, tokenizer_worker_num=8, load_balance_method=method
@@ -320,7 +334,12 @@ class TestZmqReaderOwner(CustomTestCase):
         with envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.override(True):
             for attn_dp_size in (1, 4):
                 for tw in (1, 8):
-                    for method in ("round_robin", "total_tokens", "total_requests"):
+                    for method in (
+                        "round_robin",
+                        "total_tokens",
+                        "total_requests",
+                        "decode_context",
+                    ):
                         for node_rank in (0, 1):
                             owners = self._owners(
                                 attn_dp_size=attn_dp_size,

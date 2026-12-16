@@ -53,6 +53,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.decode_admission import DecodeFeedback
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
@@ -690,6 +691,7 @@ def prepare_mlp_sync_batch_raw(
     drain_column: Optional[DPDrainColumn] = None,
     step_counter: Optional[DPStepCounter] = None,
     full_gc_vote: Optional[DPFullGCVote] = None,
+    decode_feedback: Optional[DecodeFeedback] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -869,6 +871,8 @@ def prepare_mlp_sync_batch_raw(
     ):
         dp_step_id = int(mlp_sync_info.tp0_info_cpu[:, 13].max()) + 1
         step_counter.last = dp_step_id
+    if decode_feedback is not None:
+        decode_feedback.observe(dp_step_id, mlp_sync_info)
     # On `local_batch`, as `recv_skipper_forward_mode` below. Rebound at every
     # gather: a running batch object outlives its step.
     if local_batch is not None:
@@ -946,6 +950,7 @@ class SchedulerDPAttnAdapter:
         default_factory=DPShutdownVoteSent, init=False
     )
     step_counter: DPStepCounter = field(default_factory=DPStepCounter, init=False)
+    decode_feedback: Optional[DecodeFeedback] = None
 
     def shutdown_vote_pending(self) -> bool:
         """This rank honored a ShutdownReq that no MLP-sync gather has carried yet.
@@ -993,6 +998,7 @@ class SchedulerDPAttnAdapter:
             drain_column=drain_column,
             step_counter=self.step_counter,
             full_gc_vote=full_gc_vote,
+            decode_feedback=self.decode_feedback,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)

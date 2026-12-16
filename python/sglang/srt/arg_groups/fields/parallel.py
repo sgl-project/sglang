@@ -96,13 +96,20 @@ class Parallel(msgspec.Struct):
     load_balance_method: A[
         str,
         Arg(
-            help="The load balancing strategy for data parallelism.",
+            help=(
+                "The load balancing strategy for data parallelism. "
+                "decode_context picks the rank with the fewest running, queued "
+                "and in-flight requests. It publishes a snapshot every step "
+                "and breaks ties by total context length on synchronized "
+                "DP attention decode steps (PP size 1)."
+            ),
             choices=[
                 "auto",
                 "round_robin",
                 "follow_bootstrap_room",
                 "total_requests",
                 "total_tokens",
+                "decode_context",
             ],
         ),
     ] = "auto"

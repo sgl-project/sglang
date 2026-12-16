@@ -37,6 +37,7 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
+from sglang.srt.managers.decode_admission import DecodeAdmission
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -49,6 +50,7 @@ from sglang.srt.managers.io_struct import (
     ScaleElasticEPReqInput,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
+    num_input_tokens,
     sock_recv,
     sock_send,
     unwrap_from_pickle,
@@ -116,6 +118,7 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    DECODE_CONTEXT = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -203,11 +206,13 @@ class DataParallelController:
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
+            LoadBalanceMethod.DECODE_CONTEXT: self.decode_context_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
+            LoadBalanceMethod.DECODE_CONTEXT,
         )
 
         parallel = get_parallel()
@@ -233,7 +238,11 @@ class DataParallelController:
             self.max_dp_size - self.launch_dp_size
         )
 
-        self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        self.dp_budget = (
+            DecodeAdmission(self.launch_dp_size)
+            if self.load_balance_method == LoadBalanceMethod.DECODE_CONTEXT
+            else DPBudget(self.launch_dp_size)
+        )
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -397,7 +406,7 @@ class DataParallelController:
         self._active_count_cache = len(self._active_workers)
 
     def refresh_load_budget(self):
-        # Throttle to at most once per 20ms.  When a burst of requests
+        # Throttle DPBudget to at most once per 20ms.  When a burst of requests
         # arrives, dispatching_with_trace() calls this before every
         # dispatch.  Each call reads the latest scheduler snapshot and
         # overwrites the speculative +1 increments that DPBudget.dispatch()
@@ -408,7 +417,14 @@ class DataParallelController:
         # using speculative counters, then refreshes from the real
         # scheduler load for the next batch.
         now = time.perf_counter()
-        if now - self._last_refresh_time < 0.02:
+        # DecodeAdmission reconciles outstanding sends against scheduler intake,
+        # so even a snapshot arriving in the middle of a burst is safe to use.
+        interval = (
+            0.001
+            if self.load_balance_method == LoadBalanceMethod.DECODE_CONTEXT
+            else 0.02
+        )
+        if now - self._last_refresh_time < interval:
             return
         self._last_refresh_time = now
         self.dp_budget.update_budget(self.load_snapshot_reader.read_all())
@@ -981,6 +997,17 @@ class DataParallelController:
             return
         target_rank = req.bootstrap_room % len(self.workers)
         sock_send(self.workers[self._redirect_if_draining(target_rank)], req)
+
+    def decode_context_scheduler(self, req: Req):
+        if self.maybe_external_dp_rank_routing(req):
+            return
+        ranks = self._routable_workers()
+        if not ranks:
+            raise DPRoutingUnavailable(
+                "No active DP workers are available for routing."
+            )
+        target = self.dp_budget.dispatch(ranks, num_input_tokens(req))
+        sock_send(self.workers[target], req)
 
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):

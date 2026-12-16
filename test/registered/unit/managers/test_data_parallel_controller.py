@@ -37,6 +37,7 @@ from sglang.srt.managers.data_parallel_controller import (
     LoadBalanceMethod,
     WorkerPortHandshake,
 )
+from sglang.srt.managers.decode_admission import DecodeAdmission, DecodeFeedback
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -696,6 +697,113 @@ class TestTotalRequestsScheduler(CustomTestCase):
             2,
             "DPBudget must record the dispatch by incrementing the counter",
         )
+
+
+class TestDecodeContextScheduler(CustomTestCase):
+    def test_only_use_decode_gathers(self):
+        feedback = DecodeFeedback()
+        info = SimpleNamespace(
+            global_num_tokens=[2, 0],
+            global_attention_pairs=[70000, 0],
+            is_extend_in_batch=False,
+            any_health_check=False,
+            any_shutting_down=False,
+        )
+        for flag in ("is_extend_in_batch", "any_health_check", "any_shutting_down"):
+            feedback.observe(17, info)
+            self.assertEqual(feedback.frame, (17, [2, 0], [70000, 0]))
+            setattr(info, flag, True)
+            feedback.observe(18, info)
+            self.assertIsNone(feedback.frame)
+            setattr(info, flag, False)
+        feedback.observe(None, info)
+        self.assertIsNone(feedback.frame)
+
+    def test_count_then_context_on_routable_ranks(self):
+        ctl = _make_controller(num_dp_ranks=5)
+        ctl._draining_slots = {3}
+        ctl._active_workers = [0, 1, 2, 3]
+        ctl.dp_budget = DecodeAdmission(5)
+        ctl.dp_budget.update_budget(
+            [
+                _load(
+                    timestamp=time.time(),
+                    decode_frame=(1, [2, 2, 3, 0, 0], [8000, 500, 1, 0, 0]),
+                )
+            ]
+        )
+        ctl.decode_context_scheduler(_req(input_ids=[1, 2]))
+        ctl.workers[1].send_pyobj.assert_called_once()
+        # Rank zero now has fewer requests, despite its much longer context.
+        ctl.decode_context_scheduler(_req(input_ids=[1]))
+        ctl.workers[0].send_pyobj.assert_called_once()
+        ctl.decode_context_scheduler(_req(routed_dp_rank=0))
+        self.assertEqual(ctl.workers[0].send_pyobj.call_count, 2)
+        self.assertEqual(ctl.dp_budget.sent, [1, 1, 0, 0, 0])
+        self.assertEqual(ctl.dp_budget.contexts, [8001, 502, 1, 0, 0])
+        for worker in ctl.workers[2:]:
+            worker.send_pyobj.assert_not_called()
+        ctl._active_workers = [3]
+        with self.assertRaises(DPRoutingUnavailable):
+            ctl.decode_context_scheduler(_req())
+
+    def test_reservations_survive_delayed_snapshots(self):
+        budget = DecodeAdmission(2)
+        ranks = [0, 1]
+        with patch("sglang.srt.managers.decode_admission.time.time", return_value=1.1):
+            frame = (1, [2, 2], [8000, 100])
+            budget.update_budget([_load(timestamp=1.0, decode_frame=frame)])
+            self.assertEqual(budget.dispatch(ranks, 1000), 1)
+            budget.update_budget(
+                [_load(timestamp=0.9), _load(timestamp=1.0, dp_rank=1)]
+            )
+            self.assertEqual(budget.counts, [2, 3])
+            self.assertEqual(budget.contexts, [8000, 1100])
+            # Once received, the waiting queue replaces the reservation.
+            budget.update_budget(
+                [
+                    _load(
+                        timestamp=1.05,
+                        dp_rank=1,
+                        decode_received=(1, 1000),
+                        num_waiting_reqs=1,
+                        num_used_tokens=200,
+                        num_total_tokens=1200,
+                    )
+                ]
+            )
+            self.assertEqual(budget.counts, [2, 3])
+            self.assertEqual(budget.contexts, [8000, 1100])
+            budget.update_budget(
+                [
+                    _load(timestamp=1.1, decode_frame=(2, [2, 1], [8000, 1100])),
+                    _load(timestamp=1.1, dp_rank=1, decode_received=(1, 1000)),
+                ]
+            )
+            self.assertEqual(budget.counts, [2, 1])
+            self.assertEqual(budget.contexts, [8000, 1100])
+
+    def test_stale_or_mismatched_frame_uses_reported_counts(self):
+        for timestamp, counts in [(time.time() - 5, [0, 5]), (time.time(), [0])]:
+            budget = DecodeAdmission(2)
+            budget.update_budget(
+                [
+                    _load(
+                        timestamp=timestamp,
+                        decode_frame=(1, counts, counts),
+                        num_running_reqs=4,
+                    ),
+                    _load(dp_rank=1, timestamp=timestamp, num_running_reqs=1),
+                ]
+            )
+            self.assertEqual(budget.dispatch([0, 1], 1), 1)
+
+    def test_burst_balances_before_first_report(self):
+        budget = DecodeAdmission(8)
+        for i in range(1024):
+            budget.dispatch(range(8), i + 1)
+            budget.update_budget([])
+        self.assertEqual(budget.counts, [128] * 8)
 
 
 class TestUpdateActiveRanks(CustomTestCase):

@@ -59,6 +59,7 @@ import msgspec.msgpack
 import msgspec.structs
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.decode_admission import DecodeFrame
 from sglang.srt.managers.io_struct import num_input_tokens, tokenized_requests
 from sglang.srt.runtime_context import get_parallel, get_serving
 from sglang.srt.utils.network import (
@@ -91,7 +92,7 @@ def should_use_zmq() -> bool:
     ) or envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.get()
 
 
-_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens"})
+_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens", "decode_context"})
 
 
 def _tokenizer_load_snapshot_owner_caller() -> str:
@@ -211,8 +212,7 @@ class PrefetchLoadStats(msgspec.Struct, frozen=True):
     total_prefetch_reqs: int = 0
 
 
-# LoadSnapshot's nested sub-struct fields; every other struct field is a flat
-# scalar returned under "core".
+# LoadSnapshot's public sections. Controller feedback is private.
 _SECTION_FIELDS = frozenset(
     {"memory", "speculative", "lora", "disaggregation", "queues"}
 )
@@ -286,6 +286,10 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     disaggregation: Optional[DisaggregationMetrics] = None
     queues: Optional[QueueMetrics] = None
 
+    # Controller-only feedback, excluded from the public load API.
+    decode_frame: Optional[DecodeFrame] = None
+    decode_received: Optional[tuple[int, int]] = None
+
     VALID_SECTIONS = frozenset(
         {"core", "memory", "spec", "lora", "disagg", "queues", "all"}
     )
@@ -319,9 +323,11 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
         return load
 
 
-# Flat scalar fields returned under "core": every struct field but the sections.
+# Flat scalar fields returned under "core".
 _CORE_KEYS = tuple(
-    f for f in LoadSnapshot.__struct_fields__ if f not in _SECTION_FIELDS
+    f
+    for f in LoadSnapshot.__struct_fields__
+    if f not in _SECTION_FIELDS and f not in ("decode_frame", "decode_received")
 )
 
 

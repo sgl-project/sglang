@@ -156,6 +156,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.decode_admission import DecodeFeedback
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
@@ -241,7 +242,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
 )
-from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
+from sglang.srt.managers.load_snapshot import IntakeCounter, create_load_snapshot_writer
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
@@ -977,6 +978,8 @@ class Scheduler(
         )
 
         self.load_snapshot_writer = None
+        self.decode_intake = None
+        self.decode_feedback = None
         self.recv_from_tokenizer = None
 
         if not is_rank_zero:
@@ -984,12 +987,23 @@ class Scheduler(
 
         self.recv_from_tokenizer = self.ipc_channels.recv_from_tokenizer
         dp_rank = get_parallel().dp_rank if get_parallel().dp_rank is not None else 0
+        if (
+            get_parallel().load_balance_method == "decode_context"
+            and get_parallel().num_dp_ranks > 1
+        ):
+            self.decode_intake = IntakeCounter()
+            if dp_rank == 0:
+                self.decode_feedback = DecodeFeedback()
         try:
             self.load_snapshot_writer = create_load_snapshot_writer(
                 port_args,
                 get_parallel().num_dp_ranks,
                 dp_rank,
-                publish_interval=get_observability().load_snapshot_publish_interval,
+                publish_interval=(
+                    1
+                    if self.decode_intake is not None
+                    else get_observability().load_snapshot_publish_interval
+                ),
             )
         except Exception as e:
             logger.warning("load snapshot writer init failed: %s", e)
@@ -1022,6 +1036,13 @@ class Scheduler(
         writer.publish_counter = 0
         try:
             load = self.load_inquirer.get_loads()
+            if self.decode_intake is not None:
+                load.decode_received = (
+                    self.decode_intake.reqs,
+                    self.decode_intake.tokens,
+                )
+            if self.decode_feedback is not None:
+                load.decode_frame = self.decode_feedback.frame
             writer.write(load)
             return load
         except Exception as e:
@@ -3151,6 +3172,7 @@ class Scheduler(
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
             mm_input_validator=resolve_mm_input_validator(self.model_config),
+            decode_received=self.decode_intake,
         )
 
     def init_dp_attn_adapter(self) -> None:
@@ -3163,6 +3185,7 @@ class Scheduler(
             model_config=self.model_config,
             spec_algorithm=self.spec_algorithm,
             get_require_mlp_sync=lambda: self.require_mlp_sync,
+            decode_feedback=self.decode_feedback,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
             **self.gc_controller.full_gc_vote_callbacks(),
