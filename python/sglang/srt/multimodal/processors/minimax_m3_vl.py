@@ -535,7 +535,14 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         ).build(_processor)
 
     preserve_processor_input_ids = True
-    supports_image_size_only_decode = True
+
+    @property
+    def supports_image_size_only_decode(self) -> bool:
+        cfg = self.image_config or {}
+        if cfg.get("do_resize") is False:
+            return False
+        allowed = {"max_pixels", "do_resize"}
+        return set(cfg.keys()).issubset(allowed)
 
     @cached_property
     def feature_dtype(self) -> torch.dtype:
@@ -791,6 +798,9 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                 f"expanded image runs ({len(runs)}) do not match "
                 f"image_sizes ({len(image_sizes)})"
             )
+        cfg_key = ",".join(
+            f"{k}={v!r}" for k, v in sorted((self.image_config or {}).items())
+        )
         mm_items = [
             build_decode_image_metadata_item(
                 spec=spec,
@@ -798,6 +808,10 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                 model_specific_data={
                     "image_grid_thw": torch.tensor([list(grid)], dtype=torch.long)
                 },
+                preprocess_key=(
+                    f"max_long_side_pixel={_max_long_side_pixel(spec.raw_item)!r};"
+                    f"cfg={cfg_key}"
+                ),
             )
             for spec, grid, run in zip(image_sizes, grids, runs)
         ]

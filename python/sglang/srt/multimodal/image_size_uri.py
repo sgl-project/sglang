@@ -41,22 +41,23 @@ class ImageSizeSpec:
     content_hash: Optional[str] = None
     raw_item: Any = None
 
-    def identity_bytes(self) -> bytes:
+    def identity_bytes(self, *, preprocess_key: str = "") -> bytes:
         """Return a 32-byte identity suitable for ``MultimodalDataItem.set_identity``.
 
         When a content hash is supplied (e.g. SHA-256 of the prefetched image
-        bytes), derive a deterministic domain-separated digest so identical
-        images map to the same pad value. Otherwise use a fresh random digest
-        so distinct images with identical dimensions never collide.
+        bytes), derive a deterministic domain-separated digest incorporating
+        the effective preprocessing/resize signature so identical images with
+        different resize parameters never share a Decode KV cache entry.
+        Otherwise use a fresh random digest so distinct images with identical
+        dimensions never collide.
         """
         if self.content_hash is not None:
             return hashlib.sha256(
-                f"sglang-image-size:v1:{self.width}x{self.height}:{self.content_hash}".encode(
-                    "ascii"
-                )
+                f"sglang-image-size:v2:{self.width}x{self.height}:"
+                f"{self.content_hash}:{preprocess_key}".encode("ascii")
             ).digest()
         return hashlib.sha256(
-            f"sglang-image-size:v1:anon:{uuid.uuid4().hex}".encode("ascii")
+            f"sglang-image-size:v2:anon:{uuid.uuid4().hex}".encode("ascii")
         ).digest()
 
 
@@ -129,13 +130,22 @@ def build_decode_image_metadata_item(
     spec: ImageSizeSpec,
     offsets: List[tuple[int, int]],
     model_specific_data: Optional[dict] = None,
+    preprocess_key: str = "",
 ) -> MultimodalDataItem:
     """Build a metadata-only ``MultimodalDataItem`` (``feature=None``) for PD decode."""
+    msd = dict(model_specific_data or {})
+    key_parts = []
+    grid = msd.get("image_grid_thw")
+    if grid is not None:
+        grid_list = grid.tolist() if hasattr(grid, "tolist") else grid
+        key_parts.append(f"grid={grid_list!r}")
+    if preprocess_key:
+        key_parts.append(preprocess_key)
     item = MultimodalDataItem(
         modality=Modality.IMAGE,
         offsets=offsets,
         feature=None,
-        model_specific_data=dict(model_specific_data or {}),
+        model_specific_data=msd,
     )
-    item.set_identity(spec.identity_bytes())
+    item.set_identity(spec.identity_bytes(preprocess_key=";".join(key_parts)))
     return item

@@ -14,11 +14,11 @@ from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
-from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
 from sglang.srt.multimodal.image_size_uri import (
     ImageSizeSpec,
     build_decode_image_metadata_item,
 )
+from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
@@ -519,7 +519,37 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
     pixel_values_in_model_dtype = True
     smart_rgb_conversion = True
     video_preprocessing_device = "cpu"
-    supports_image_size_only_decode = True
+    _DECODE_IMAGE_SIZE_SUPPORTED_CONFIG_KEYS = frozenset(
+        {
+            "max_image_tokens",
+            "min_image_tokens",
+            "patch_size",
+            "merge_size",
+            "temporal_patch_size",
+            "patch_expand_factor",
+            "size",
+            "do_resize",
+        }
+    )
+
+    @property
+    def supports_image_size_only_decode(self) -> bool:
+        cfg = self.image_config or {}
+        if cfg.get("do_resize") is False:
+            return False
+        if not set(cfg.keys()).issubset(self._DECODE_IMAGE_SIZE_SUPPORTED_CONFIG_KEYS):
+            return False
+        ip = getattr(self._processor, "image_processor", None)
+        if ip is None:
+            return False
+        if cfg.get("max_image_tokens") or getattr(ip, "max_image_tokens", None):
+            return True
+        size = cfg.get("size", getattr(ip, "size", None))
+        if isinstance(size, dict):
+            return bool(size.get("shortest_edge") and size.get("longest_edge"))
+        return bool(
+            getattr(size, "shortest_edge", None) and getattr(size, "longest_edge", None)
+        )
     models = [
         m
         for m in [
@@ -738,20 +768,47 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             mrope_position_delta=mrope_position_delta,
         )
 
+    def _resolve_decode_image_params(self) -> dict:
+        ip = self._processor.image_processor
+        cfg = self.image_config or {}
+        return {
+            "patch_size": int(cfg.get("patch_size", ip.patch_size)),
+            "merge_size": int(cfg.get("merge_size", ip.merge_size)),
+            "temporal": int(
+                cfg.get(
+                    "temporal_patch_size",
+                    getattr(ip, "temporal_patch_size", 2) or 2,
+                )
+            ),
+            "expand_factor": int(
+                cfg.get(
+                    "patch_expand_factor",
+                    getattr(ip, "patch_expand_factor", 1) or 1,
+                )
+            ),
+            "max_image_tokens": cfg.get(
+                "max_image_tokens", getattr(ip, "max_image_tokens", None)
+            ),
+            "min_image_tokens": cfg.get(
+                "min_image_tokens", getattr(ip, "min_image_tokens", 0) or 0
+            ),
+            "size": cfg.get("size", getattr(ip, "size", None)),
+        }
+
     def _compute_image_grid_thw_from_sizes(
         self, image_sizes: List[ImageSizeSpec]
     ) -> List[Tuple[int, int, int]]:
         ip = self._processor.image_processor
-        patch_size = int(ip.patch_size)
-        merge_size = int(ip.merge_size)
-        temporal = int(getattr(ip, "temporal_patch_size", 2) or 2)
-        max_image_tokens = getattr(ip, "max_image_tokens", None)
+        params = self._resolve_decode_image_params()
+        patch_size = params["patch_size"]
+        merge_size = params["merge_size"]
+        temporal = params["temporal"]
+        max_image_tokens = params["max_image_tokens"]
 
         grids: List[Tuple[int, int, int]] = []
         if max_image_tokens:
-            expand_factor = int(getattr(ip, "patch_expand_factor", 1) or 1)
-            factor = patch_size * merge_size * expand_factor
-            min_tokens = int(getattr(ip, "min_image_tokens", 0) or 0)
+            factor = patch_size * merge_size * params["expand_factor"]
+            min_tokens = int(params["min_image_tokens"] or 0)
             try:
                 from transformers.models.glm5_next import (
                     image_processing_glm5_next as glm5_next_ip,
@@ -787,7 +844,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                 grids.append((1, canvas_h // patch_size, canvas_w // patch_size))
             return grids
 
-        size = getattr(ip, "size", None)
+        size = params["size"]
         if isinstance(size, dict):
             min_pixels = size.get("shortest_edge")
             max_pixels = size.get("longest_edge")
@@ -801,13 +858,9 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             )
         cls_name = type(ip).__name__.lower()
         if "46v" in cls_name:
-            from transformers.models.glm46v import (
-                image_processing_glm46v as glm_ip_mod,
-            )
+            from transformers.models.glm46v import image_processing_glm46v as glm_ip_mod
         else:
-            from transformers.models.glm4v import (
-                image_processing_glm4v as glm_ip_mod,
-            )
+            from transformers.models.glm4v import image_processing_glm4v as glm_ip_mod
         factor = patch_size * merge_size
         for spec in image_sizes:
             resized_h, resized_w = glm_ip_mod.smart_resize(
@@ -830,8 +883,9 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         *args,
         **kwargs,
     ) -> MultimodalProcessorOutput:
+        params = self._resolve_decode_image_params()
         grids = self._compute_image_grid_thw_from_sizes(image_sizes)
-        merge_size = int(self._processor.image_processor.merge_size)
+        merge_size = params["merge_size"]
         counts = [(t * h * w) // (merge_size**2) for t, h, w in grids]
 
         if isinstance(input_text, list):
@@ -875,6 +929,9 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         )
         mrope_positions = mrope_positions.squeeze(1)
 
+        cfg_key = ",".join(
+            f"{k}={v!r}" for k, v in sorted((self.image_config or {}).items())
+        )
         mm_items = [
             build_decode_image_metadata_item(
                 spec=spec,
@@ -882,6 +939,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                 model_specific_data={
                     "image_grid_thw": torch.tensor([list(grid)], dtype=torch.long)
                 },
+                preprocess_key=f"cfg={cfg_key}",
             )
             for spec, grid, offset in zip(image_sizes, grids, offsets_per_image)
         ]
