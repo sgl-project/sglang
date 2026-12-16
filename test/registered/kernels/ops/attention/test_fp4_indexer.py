@@ -912,5 +912,73 @@ def test_sm90_index_k_reserved_and_reused_slots():
         assert (payload[untouched] == 0xAB).all() and (scales[untouched] == 0xAB).all()
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="Hopper FP8 decode",
+)
+def test_sm90_shared_index_k_decode():
+    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
+        rope_tail_fake_quant_fp4,
+    )
+    from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    batch, width = 8, 259
+    raw, weights, slots, lens, table = _make_logits_case(batch, 32, width)
+    # Shift the physical pages by one to leave the reserved slot untouched.
+    table = torch.cat((torch.zeros_like(table[:1]), table))
+    mapping = (slots + PAGE_SIZE).int()
+    pool = SimpleNamespace(
+        sm90_index_source=2,
+        sm90_decode_index_layers={2, 4},
+        get_index_k_with_scale_buffer=lambda layer: table,
+        get_index_k_page_size=lambda ratio: PAGE_SIZE,
+        sm90_index_side=table.new_zeros((table.shape[0], PAGE_SIZE * 132)),
+    )
+    freqs = torch.ones(width, 32, dtype=torch.complex64, device=raw.device)
+    inputs = SimpleNamespace(
+        compress_ratio=1,
+        req_rows=torch.arange(batch, device=raw.device, dtype=torch.int32),
+        positions=lens.clamp_min(1) - 1,
+        layer_id=4,
+        is_verify=False,
+        x=weights,
+        q_lora=raw,
+        freqs_cis=freqs,
+        paged_metadata=SimpleNamespace(max_compressed_seq_len=width),
+        indexer=SimpleNamespace(
+            n_local_heads=32,
+            index_head_dim=128,
+            rope_head_dim=64,
+            wq_b=lambda x: (x, None),
+            head_weights=lambda x: x,
+        ),
+    )
+    visible = torch.arange(width, device=raw.device) <= inputs.positions[:, None]
+    physical = torch.arange(table.shape[0] * PAGE_SIZE, device=raw.device)
+    for mask in (None, torch.rand_like(visible, dtype=torch.float32) > 0.3):
+        DeepSeekV4TokenToKVPool.update_sm90_index_side(pool, physical)
+        with patch.object(
+            scoring, "get_platform", return_value=SimpleNamespace(is_sm90=True)
+        ):
+            actual = scoring.decode_scores(
+                inputs=inputs,
+                token_to_kv_pool=pool,
+                req_to_token=mapping,
+                candidate_mask=mask,
+                compute_topk_plan=False,
+            )
+        q = rope_tail_fake_quant_fp4(raw, freqs[inputs.positions], 64)
+        expected = _reference_logits(
+            q, weights, mapping.long(), inputs.positions + 1, table
+        )
+        if mask is not None:
+            expected.masked_fill_(~mask, -torch.inf)
+        torch.testing.assert_close(
+            actual.scores[visible], expected[visible], atol=0, rtol=0
+        )
+        table[:, : PAGE_SIZE * 64].bitwise_xor_(0x88)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

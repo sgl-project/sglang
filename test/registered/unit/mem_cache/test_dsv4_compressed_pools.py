@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     DeepSeekV4UniformFP8KVPool,
     _num_dsv4_physical_kv_pages,
+    sm90_decode_index_source,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -42,6 +43,98 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestDSV4CompressedPools(CustomTestCase):
+    def test_sm90_decode_index_source_requires_local_reuse(self):
+        model = SimpleNamespace(
+            candidate_source_layer_id=2,
+            kv_source_layer_ids=[0, 2, 6],
+            index_source_layer_ids=[0, 2, 4, 6],
+            index_n_heads=32,
+            index_head_dim=128,
+            qk_rope_head_dim=64,
+        )
+        cfg = SimpleNamespace(
+            hf_config=model,
+            mla_layer_ids=[],
+            dtype=torch.bfloat16,
+            compress_ratios=[1, 2, 1, 2, 1, 2, 1],
+        )
+        worker = SimpleNamespace(
+            model_config=cfg,
+            is_draft_worker=False,
+            pp_size=1,
+            layer_info=SimpleNamespace(start_layer=0, end_layer=7),
+        )
+        platform = SimpleNamespace(is_sm90=True)
+        spec = SimpleNamespace(speculative_algorithm=None)
+        disagg = SimpleNamespace(
+            disaggregation_mode="null", enable_pd_role_switch=False
+        )
+        parallel = SimpleNamespace(attn_dcp_size=1, enable_kv_cache_sharding=False)
+        execution = SimpleNamespace(
+            kernel=SimpleNamespace(dsv4_attn_backend="flashmla"),
+            features=SimpleNamespace(enable_memory_saver=False),
+        )
+        memory = SimpleNamespace(
+            enable_hierarchical_cache=False,
+            enable_lmcache=False,
+            enable_hisparse=False,
+            enable_unified_memory=False,
+            enable_unified_cache_external_linker=False,
+        )
+        module = "sglang.srt.mem_cache.deepseek_v4_memory_pool"
+        with patch.multiple(
+            module,
+            get_platform=lambda: platform,
+            get_spec=lambda: spec,
+            get_disagg=lambda: disagg,
+            get_parallel=lambda: parallel,
+            get_exec=lambda: execution,
+            get_memory=lambda: memory,
+        ):
+            self.assertEqual(sm90_decode_index_source(worker), 2)
+            # An intervening ratio-1 layer need not run an indexer.
+            with patch.object(cfg, "compress_ratios", [1, 2, 1, 1, 1, 2, 1]):
+                self.assertEqual(sm90_decode_index_source(worker), 2)
+            for obj, field, value in (
+                (platform, "is_sm90", False),
+                (worker, "pp_size", 2),
+                (worker, "is_draft_worker", True),
+                (cfg, "dtype", torch.float16),
+                (spec, "speculative_algorithm", "DSPARK"),
+                (cfg, "mla_layer_ids", [1]),
+                (disagg, "disaggregation_mode", "decode"),
+                (disagg, "disaggregation_mode", "prefill"),
+                (disagg, "enable_pd_role_switch", True),
+                (parallel, "attn_dcp_size", 2),
+                (parallel, "enable_kv_cache_sharding", True),
+                (execution.kernel, "dsv4_attn_backend", "trtllm"),
+                (execution.features, "enable_memory_saver", True),
+                (memory, "enable_unified_memory", True),
+                (memory, "enable_unified_cache_external_linker", True),
+                (memory, "enable_hierarchical_cache", True),
+                (memory, "enable_lmcache", True),
+                (memory, "enable_hisparse", True),
+                (model, "index_n_heads", 16),
+                (model, "index_head_dim", 64),
+                (model, "qk_rope_head_dim", 32),
+                (model, "candidate_source_layer_id", -1),
+                (model, "candidate_source_layer_id", 6),
+                (worker.layer_info, "start_layer", 3),
+                (worker.layer_info, "end_layer", 4),
+                (model, "kv_source_layer_ids", [0, 6]),
+                (model, "kv_source_layer_ids", [0, 2, 4, 6]),
+                (model, "index_source_layer_ids", [0, 4, 6]),
+                (model, "index_source_layer_ids", [0, 2, 6]),
+                (model, "index_source_layer_ids", [0, 2, 3, 5, 6]),
+                (model, "index_source_layer_ids", None),
+                (cfg, "compress_ratios", [1, 2, 2, 2, 1, 2, 1]),
+            ):
+                with (
+                    self.subTest(field=field, value=value),
+                    patch.object(obj, field, value),
+                ):
+                    self.assertEqual(sm90_decode_index_source(worker), -1)
+
     def test_checkpoint_pages_alias_complete_rings_and_exclude_trailing_rows(self):
         for dtype in (torch.float16, torch.bfloat16, torch.float32):
             with self.subTest(dtype=dtype):
