@@ -23,6 +23,49 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+class _TrackingElasticBuffer:
+    """Model the vendor's connected slots and 1=masked convention on CPU."""
+
+    def __init__(self, rank, capacity):
+        self.rank = rank
+        self.group_size = capacity
+        self.connected = {rank}
+        self.mask = [int(i != rank) for i in range(capacity)]
+        self.connect_calls = []
+        self.disconnect_calls = []
+        self.mask_updates = []
+
+    def update_memory_buffers(self, **kwargs):
+        assert kwargs["num_ranks"] == self.group_size
+
+    def set_tcp_store_group(self, store):
+        pass
+
+    def connect_ranks(self, ranks):
+        self.connect_calls.append(ranks)
+        for rank in ranks:
+            if rank == self.rank:
+                continue
+            if rank in self.connected:
+                raise ValueError("rank already connected")
+            self.connected.add(rank)
+            self.mask[rank] = 0
+
+    def disconnect_ranks(self, ranks):
+        self.disconnect_calls.append(ranks)
+        for rank in ranks:
+            if rank == self.rank:
+                continue
+            if rank not in self.connected:
+                raise ValueError("rank was never connected")
+            self.connected.remove(rank)
+            self.mask[rank] = 1
+
+    def update_mask_buffer(self, rank, masked):
+        self.mask_updates.append((rank, masked))
+        self.mask[rank] = int(masked)
+
+
 class TestMooncakeEPBuffer(CustomTestCase):
     def _buffer_args(self):
         return dict(
@@ -65,13 +108,91 @@ class TestMooncakeEPBuffer(CustomTestCase):
             get_parallel.assert_not_called()
             buffer.connect_ranks.assert_not_called()
 
-    def test_elastic_buffer_connects_new_ranks_and_rejects_shrink(self):
-        """Growing connects new ranks; a rejected shrink preserves the target."""
-        buffer = MagicMock()
+    def test_shrink_retire_and_recover_with_and_without_graph_reuse(self):
+        """Only connected retirees are disconnected; grow activates them again."""
+        for reuse in (False, True):
+            buffer = _TrackingElasticBuffer(rank=0, capacity=4)
+            factory = MagicMock()
+            factory.create_elastic.return_value = buffer
+            resources = SimpleNamespace(buffers={})
+            parallel = SimpleNamespace(
+                max_ep_size=4, elastic_ep_initial_size=2, tp_size=2
+            )
+            modules = {
+                "mooncake": SimpleNamespace(),
+                "mooncake.mooncake_ep_buffer": SimpleNamespace(Buffer=factory),
+            }
+            with (
+                self.subTest(reuse=reuse),
+                patch.dict(sys.modules, modules),
+                patch(
+                    "sglang.srt.layers.moe.token_dispatcher.mooncake.get_resources",
+                    return_value=resources,
+                ),
+                patch(
+                    "sglang.srt.layers.moe.token_dispatcher.mooncake.get_parallel",
+                    return_value=parallel,
+                ),
+                patch(
+                    "sglang.srt.layers.moe.token_dispatcher.mooncake.get_exec",
+                    return_value=SimpleNamespace(
+                        moe=SimpleNamespace(elastic_ep_reuse_cuda_graph=reuse)
+                    ),
+                ),
+                patch(
+                    "sglang.srt.layers.moe.token_dispatcher.mooncake.dist.get_rank",
+                    return_value=0,
+                ),
+                patch(
+                    "sglang.srt.layers.moe.token_dispatcher.mooncake.dist.get_world_size",
+                    return_value=2,
+                ),
+                patch.object(
+                    ElasticEPStateManager, "get_ep_join_rank_offset", return_value=0
+                ),
+                patch(
+                    "sglang.srt.layers.moe.token_dispatcher.mooncake.get_global_tcp_store",
+                    return_value=object(),
+                ),
+                patch(
+                    "sglang.srt.layers.moe.token_dispatcher.mooncake.nixl_wired_barrier_via_store"
+                ) as wired,
+            ):
+                self.assertIs(EPBuffer.get_ep_buffer(**self._buffer_args()), buffer)
+                state = resources.buffers["mooncake_ep_state"]
+                self.assertEqual(buffer.mask, [0, 0, 1, 1])
+                self.assertEqual(state.dispatch_ep_size, 4 if reuse else 2)
+                self.assertEqual(
+                    buffer.mask_updates, [(2, True), (3, True)] if reuse else []
+                )
+
+                EPBuffer.on_scale(2, 3)
+                EPBuffer.get_ep_buffer(**self._buffer_args())
+                self.assertEqual(buffer.mask, [0, 0, 0, 1])
+                if reuse:
+                    buffer.mask[3] = 0  # A peerless slot must be masked again.
+                EPBuffer.on_retire([2, 3])  # rank 3 was never connected
+                self.assertEqual(buffer.disconnect_calls, [[2]])
+                self.assertEqual(buffer.mask, [0, 0, 1, 1])
+                self.assertEqual(state.connected_ep_size, 2)
+                self.assertEqual(state.dispatch_ep_size, 4 if reuse else 2)
+
+                EPBuffer.on_scale(2, 4)
+                EPBuffer.get_ep_buffer(**self._buffer_args())
+                self.assertEqual(buffer.mask, [0, 0, 0, 0])
+                self.assertEqual(buffer.connected, {0, 1, 2, 3})
+                EPBuffer.on_scale(4, 2)
+                EPBuffer.get_ep_buffer(**self._buffer_args())
+                self.assertEqual(buffer.mask, [0, 0, 1, 1])
+                self.assertEqual(buffer.connected, {0, 1})
+                self.assertEqual(state.dispatch_ep_size, 4 if reuse else 2)
+                self.assertEqual(wired.call_args_list, [call(2), call(3), call(4)])
+
+    def test_recover_joiner_connects_offset_width_and_pending_target(self):
+        buffer = _TrackingElasticBuffer(rank=2, capacity=4)
         factory = MagicMock()
         factory.create_elastic.return_value = buffer
         resources = SimpleNamespace(buffers={})
-        parallel = SimpleNamespace(max_ep_size=4, elastic_ep_initial_size=2, tp_size=2)
         modules = {
             "mooncake": SimpleNamespace(),
             "mooncake.mooncake_ep_buffer": SimpleNamespace(Buffer=factory),
@@ -84,7 +205,15 @@ class TestMooncakeEPBuffer(CustomTestCase):
             ),
             patch(
                 "sglang.srt.layers.moe.token_dispatcher.mooncake.get_parallel",
-                return_value=parallel,
+                return_value=SimpleNamespace(
+                    max_ep_size=4, elastic_ep_initial_size=3, tp_size=1
+                ),
+            ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.mooncake.get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(elastic_ep_reuse_cuda_graph=True)
+                ),
             ),
             patch(
                 "sglang.srt.layers.moe.token_dispatcher.mooncake.dist.get_rank",
@@ -92,28 +221,28 @@ class TestMooncakeEPBuffer(CustomTestCase):
             ),
             patch(
                 "sglang.srt.layers.moe.token_dispatcher.mooncake.dist.get_world_size",
-                return_value=2,
+                return_value=1,
             ),
             patch.object(
-                ElasticEPStateManager, "get_ep_join_rank_offset", return_value=0
+                ElasticEPStateManager, "get_ep_join_rank_offset", return_value=2
             ),
             patch(
                 "sglang.srt.layers.moe.token_dispatcher.mooncake.get_global_tcp_store",
                 return_value=object(),
             ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.mooncake.nixl_wired_barrier_via_store"
+            ) as wired,
         ):
-            self.assertIs(EPBuffer.get_ep_buffer(**self._buffer_args()), buffer)
-            EPBuffer.on_scale(2, 4)
-            self.assertIs(EPBuffer.get_ep_buffer(**self._buffer_args()), buffer)
+            EPBuffer.on_scale(3, 4)
+            EPBuffer.get_ep_buffer(**self._buffer_args())
+            factory.create_elastic.assert_called_once()
+            self.assertEqual(factory.create_elastic.call_args.kwargs["rank"], 2)
+            self.assertEqual(buffer.connect_calls, [[0, 1, 2, 3]])
+            self.assertEqual(buffer.mask, [0, 0, 0, 0])
             state = resources.buffers["mooncake_ep_state"]
-            self.assertEqual(state.connected_ep_size, 4)
-            self.assertEqual(
-                buffer.connect_ranks.call_args_list, [call([0, 1]), call([2, 3])]
-            )
-            with self.assertRaisesRegex(RuntimeError, "does not support scale-down"):
-                EPBuffer.on_scale(4, 2)
-            self.assertEqual(state.scale_to, 4)
-            self.assertEqual(state.dispatch_ep_size, 4)
+            self.assertEqual((state.connected_ep_size, state.dispatch_ep_size), (4, 4))
+            wired.assert_called_once_with(4)
 
 
 class _FakeEPLBManager:
@@ -239,6 +368,51 @@ class TestMooncakeElasticCombineFaultMask(CustomTestCase):
         self.assertEqual(state.active_ranks.tolist(), [1, 0, 0, 0])
         self.assertTrue(triggered)
         self.assertEqual(rebalance_calls, 1)
+
+    def test_capacity_mask_through_shrink_and_pending_recover(self):
+        """Reserved slots stay inactive, while a real post-recover fault is reported."""
+        active = torch.tensor([1, 1, 0, 0], dtype=torch.int32)
+        state = ElasticEPState(
+            active_ranks=active,
+            last_active_ranks=active.clone(),
+            active_ranks_cpu=active.clone(),
+            effective_ep_size=2,
+            original_ep_size=4,
+        )
+        buffer = _FakeElasticMooncakeBuffer(4, 2, faulted_rank=1)
+        eplb = _FakeEPLBManager()
+        impl = object.__new__(_MooncakeEPDispatcherImpl)
+        impl._elastic_ep = True
+        impl._elastic_state = state
+        impl._mask_buffer = torch.empty_like(active)
+        impl.return_recv_hook = True
+        with (
+            patch.object(ElasticEPStateManager, "_instance", state),
+            patch.object(ElasticEPStateManager, "_poll_faults", None),
+            patch.object(EPBuffer, "get_dispatch_ep_size", return_value=4),
+            patch.object(_MooncakeEPDispatcherImpl, "_get_buffer", return_value=buffer),
+            patch("torch.distributed.is_initialized", return_value=False),
+        ):
+            impl.combine_b(None, None, lambda: None)
+            self.assertEqual(state.active_ranks.tolist(), [1, 1, 0, 0])
+            self.assertFalse(maybe_rebalance_after_rank_fault(eplb_manager=eplb))
+
+            state.pending_ep_size = 3
+            buffer._mask[1] = 1
+            impl.combine_b(None, None, lambda: None)
+            self.assertFalse(maybe_rebalance_after_rank_fault(eplb_manager=eplb))
+
+            buffer._mask[:] = torch.tensor([0, 0, 0, 1], dtype=torch.int32)
+            ElasticEPStateManager.commit_scale()
+            impl.combine_b(None, None, lambda: None)
+            self.assertEqual(state.active_ranks.tolist(), [1, 1, 1, 0])
+            self.assertFalse(maybe_rebalance_after_rank_fault(eplb_manager=eplb))
+
+            buffer._mask[1] = 1
+            impl.combine_b(None, None, lambda: None)
+            self.assertTrue(maybe_rebalance_after_rank_fault(eplb_manager=eplb))
+            self.assertEqual(state.active_ranks.tolist(), [1, 0, 1, 0])
+            self.assertEqual(eplb.rebalance_calls, 1)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,10 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.distributed.utils import get_global_tcp_store
-from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+from sglang.srt.elastic_ep.elastic_ep import (
+    ElasticEPStateManager,
+    nixl_wired_barrier_via_store,
+)
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.dp_attention import get_is_extend_in_batch
@@ -23,6 +26,7 @@ from sglang.srt.layers.moe.token_dispatcher.staged import StagedDispatcher
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import DeepEPMode
 from sglang.srt.runtime_context import (
+    get_exec,
     get_parallel,
     get_resources,
     should_use_elastic_mooncake_ep,
@@ -84,6 +88,7 @@ class EPBuffer:
                 elastic_ep=None,
                 scale_to=None,
                 dispatch_ep_size=None,
+                reuse_graphs=False,
             )
             buffers["mooncake_ep_state"] = state
         return state
@@ -105,11 +110,10 @@ class EPBuffer:
     @classmethod
     def on_scale(cls, from_ep_size: int, to_ep_size: int) -> None:
         """Record the scale target; connections are opened lazily on use."""
-        if to_ep_size < from_ep_size:
-            raise RuntimeError("Mooncake EP Buffer does not support scale-down.")
         state = cls._state()
         state.scale_to = to_ep_size
-        state.dispatch_ep_size = to_ep_size
+        if not state.reuse_graphs:
+            state.dispatch_ep_size = to_ep_size
         logger.debug(
             "[Elastic EP][mooncake] scheduling rank connections: "
             "old_ep_size=%d new_ep_size=%d",
@@ -118,16 +122,53 @@ class EPBuffer:
         )
 
     @classmethod
-    def _connect_new_ranks(cls, state, target_ep_size: int) -> None:
-        if state.buffer is None:
+    def on_retire(cls, retiree_ranks: list) -> None:
+        """Disconnect the connected tail before retirees leave the cohort."""
+        state = cls._state()
+        connected = state.connected_ep_size or 0
+        tail = min(retiree_ranks)
+        if stale := [rank for rank in retiree_ranks if rank < connected]:
+            cls._disconnect_ranks(state, stale)
+        state.connected_ep_size = min(connected, tail)
+        state.scale_to = tail
+        if state.reuse_graphs:
+            cls._mask_unwired(state, retiree_ranks)
+        else:
+            state.dispatch_ep_size = tail
+
+    @classmethod
+    def _mask_unwired(cls, state, ranks: list) -> None:
+        if not ranks:
             return
-        connected_ep_size = state.connected_ep_size or 0
-        if target_ep_size > connected_ep_size:
-            current_store = get_global_tcp_store()
-            if current_store is not None:
-                state.buffer.set_tcp_store_group(current_store)
-            state.buffer.connect_ranks(list(range(connected_ep_size, target_ep_size)))
-            state.connected_ep_size = target_ep_size
+        for rank in ranks:
+            state.buffer.update_mask_buffer(rank, True)
+
+    @classmethod
+    def _disconnect_ranks(cls, state, ranks: list) -> None:
+        current_store = get_global_tcp_store()
+        if current_store is not None:
+            state.buffer.set_tcp_store_group(current_store)
+        state.buffer.disconnect_ranks(ranks)
+
+    @classmethod
+    def _connect_ranks(cls, state, ranks: list) -> None:
+        current_store = get_global_tcp_store()
+        if current_store is not None:
+            state.buffer.set_tcp_store_group(current_store)
+        state.buffer.connect_ranks(ranks)
+
+    @classmethod
+    def _update_connections(cls, state, scale_to: int) -> None:
+        connected = state.connected_ep_size
+        if scale_to < connected:
+            cls._disconnect_ranks(state, list(range(scale_to, connected)))
+            state.connected_ep_size = scale_to
+            if state.reuse_graphs:
+                cls._mask_unwired(state, list(range(scale_to, state.buffer.group_size)))
+            return
+        cls._connect_ranks(state, list(range(connected, scale_to)))
+        state.connected_ep_size = scale_to
+        nixl_wired_barrier_via_store(scale_to)
 
     @classmethod
     def get_dispatch_ep_size(cls) -> int:
@@ -149,8 +190,13 @@ class EPBuffer:
     ):
         state = cls._state()
         if state.buffer is not None:
-            if state.elastic_ep and state.scale_to is not None:
-                cls._connect_new_ranks(state, state.scale_to)
+            if (
+                state.elastic_ep
+                and state.scale_to is not None
+                and state.connected_ep_size is not None
+                and state.scale_to != state.connected_ep_size
+            ):
+                cls._update_connections(state, state.scale_to)
             return state.buffer
         elastic_ep = cls.is_elastic_ep_enabled()
         state.elastic_ep = elastic_ep
@@ -212,10 +258,16 @@ class EPBuffer:
                 num_rdma_bytes=num_rdma_bytes,
             )
             target_ep_size = max(initial_ep_size, state.scale_to or 0)
+            cls._connect_ranks(state, list(range(target_ep_size)))
             state.scale_to = target_ep_size
-            state.dispatch_ep_size = target_ep_size
-            state.connected_ep_size = 0
-            cls._connect_new_ranks(state, target_ep_size)
+            state.connected_ep_size = target_ep_size
+            state.reuse_graphs = get_exec().moe.elastic_ep_reuse_cuda_graph
+            if state.reuse_graphs:
+                state.dispatch_ep_size = capacity
+                cls._mask_unwired(state, list(range(target_ep_size, capacity)))
+            else:
+                state.dispatch_ep_size = target_ep_size
+            nixl_wired_barrier_via_store(target_ep_size)
             return state.buffer
 
         num_ep_buffer_bytes = 0
