@@ -1,8 +1,11 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.mrope_rope_index import get_rope_index_glm4v
 from sglang.srt.multimodal.processors import glm4v as glm4v_module
 from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.processors.glm4v import (
@@ -90,6 +93,29 @@ def test_glm4v_keeps_interleaved_media_offsets_in_their_modalities():
         (8, 8),
         (10, 10),
     ]
+
+
+def test_glm4v_positions_with_masked_interleaved_image_and_video_runs():
+    config = SimpleNamespace(
+        image_token_id=99,
+        video_start_token_id=101,
+        video_end_token_id=102,
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+    ids = torch.tensor([[0, 7, 99, 99, 101, 99, 99, 102, 99, 99, 8, 0]])
+    positions, deltas = get_rope_index_glm4v(
+        ids,
+        config,
+        image_grid_thw=[[1, 2, 4], [1, 2, 4]],
+        video_grid_thw=[[1, 4, 2]],
+        attention_mask=ids != 0,
+    )
+    assert positions[:, 0].tolist() == [
+        [1, 0, 1, 1, 3, 4, 4, 6, 7, 7, 9, 1],
+        [1, 0, 1, 1, 3, 4, 5, 6, 7, 7, 9, 1],
+        [1, 0, 1, 2, 3, 4, 4, 6, 7, 8, 9, 1],
+    ]
+    assert deltas.item() == -2
 
 
 class _Glm5NextLikeVideoProcessor:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 from typing import Any, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 
 
@@ -487,6 +488,34 @@ def get_rope_index_qwen3_omni(
         return position_ids, mrope_position_deltas
 
 
+def _glm4v_token_groups(
+    input_ids, image_token_id, video_start_token_id, video_end_token_id
+):
+    if input_ids.numel() == 0:
+        return
+    ids = input_ids.cpu().numpy()
+    kinds = (ids == image_token_id).astype(np.uint8)
+
+    # Image and video share a placeholder. A start delimiter selects video until
+    # the next end delimiter even when the prompt contains multiple frame runs.
+    if video_start_token_id is not None:
+        is_start = ids == video_start_token_id
+        if is_start.any():
+            delimiters = (
+                is_start
+                if video_end_token_id is None
+                else is_start | (ids == video_end_token_id)
+            )
+            boundaries = [*np.flatnonzero(delimiters).tolist(), len(ids)]
+            for start, end in itertools.pairwise(boundaries):
+                if is_start[start]:
+                    kinds[start:end] *= 2
+
+    changes = np.flatnonzero(kinds[1:] != kinds[:-1]) + 1
+    for start, end in itertools.pairwise([0, *changes.tolist(), len(ids)]):
+        yield ("text", "image", "video")[kinds[start]], start, end
+
+
 def get_rope_index_glm4v(
     input_ids: torch.Tensor,
     hf_config: Any,
@@ -527,32 +556,9 @@ def get_rope_index_glm4v(
             curr_mask = attention_mask[i]
             ids_masked = ids[curr_mask == 1]
 
-            input_tokens = ids_masked.tolist()
-            input_token_type = [""] * len(input_tokens)
-
-            video_check_flg = False
-            for j, token in enumerate(input_tokens):
-                if token == video_start_token_id:
-                    video_check_flg = True
-                elif token == video_end_token_id:
-                    video_check_flg = False
-
-                if token == image_token_id and not video_check_flg:
-                    input_token_type[j] = "image"
-                elif token == image_token_id and video_check_flg:
-                    input_token_type[j] = "video"
-                else:
-                    input_token_type[j] = "text"
-
-            input_type_group = []
-            for key, group in itertools.groupby(
-                enumerate(input_token_type), lambda x: x[1]
-            ):
-                group = list(group)
-                start_index = group[0][0]
-                end_index = group[-1][0] + 1
-                input_type_group.append((key, start_index, end_index))
-
+            input_type_group = _glm4v_token_groups(
+                ids_masked, image_token_id, video_start_token_id, video_end_token_id
+            )
             llm_pos_ids_list = []
             video_frame_num = 1
 
