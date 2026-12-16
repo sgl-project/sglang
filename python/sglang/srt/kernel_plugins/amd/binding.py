@@ -94,33 +94,28 @@ def deadline_s(watchdog_timeout: Optional[float]) -> float:
     return min(MAX_DEADLINE_S, 0.5 * float(watchdog_timeout))
 
 
-def _xpu_monokernel_on() -> bool:
-    """Whether this server runs the Intel XPU monokernels: --enable-xpu-monokernel is
-    set and the accelerator is an Intel GPU. False everywhere else, so the AMD and
-    NVIDIA paths below never take an XPU branch."""
-    return (
-        bool(getattr(get_exec().kernel, "enable_xpu_monokernel", False))
-        and not torch.cuda.is_available()
-        and hasattr(torch, "xpu")
-        and torch.xpu.is_available()
-    )
+def _device_module(backend: Optional[str]):
+    """torch.xpu for the XPU monokernels, else torch.cuda (CUDA and ROCm)."""
+    return torch.xpu if backend == XPU_BACKEND else torch.cuda
 
 
-def _device_module():
-    """torch.xpu with the XPU monokernels, else torch.cuda (CUDA and ROCm)."""
-    return torch.xpu if _xpu_monokernel_on() else torch.cuda
-
-
-def _compute_units(props: Any) -> int:
-    """SMs / CUs of a CUDA or ROCm GPU; Xe cores with the XPU monokernels."""
-    if _xpu_monokernel_on():
+def _compute_units(props: Any, backend: Optional[str]) -> int:
+    """SMs / CUs of a CUDA or ROCm GPU; Xe cores for the XPU monokernels."""
+    if backend == XPU_BACKEND:
         return props.gpu_subslice_count
     return props.multi_processor_count
 
 
-def device_isa() -> Optional[str]:
-    """Return the GPU ISA without feature suffixes, or None without a GPU."""
-    if _xpu_monokernel_on():
+def device_isa(backend: Optional[str] = None) -> Optional[str]:
+    """Return the GPU ISA without feature suffixes, or None without a GPU.
+
+    Only the XPU backend looks at an Intel GPU; every other backend reads torch.cuda,
+    as before."""
+    if backend == XPU_BACKEND:
+        if torch.cuda.is_available() or not (
+            hasattr(torch, "xpu") and torch.xpu.is_available()
+        ):
+            return None
         # SYCL architecture: IP version major in bits 30.., e.g. 20 (Xe2)
         arch = torch.xpu.get_device_properties(torch.xpu.current_device()).architecture
         return f"xe{(arch >> 30) // 10}"
@@ -272,7 +267,7 @@ def handle_monokernel(server_args: ServerArgs) -> None:
     model_config = model_config_of(server_args)
     if backend == MSA_BACKEND and not msa_serves(model_config.hf_config.architectures):
         return  # sgl-nvidia-mega serves this model
-    isa = device_isa()
+    isa = device_isa(backend)
     spec, reasons = monokernel_disable_reasons(
         cfg=cfg, backend=backend, model_config=model_config, isa=isa
     )
@@ -351,7 +346,7 @@ def monokernel_weights_iterator(
     spec, _ = find_spec(
         backend=backend,
         architectures=model.config.architectures,
-        isa=device_isa(),
+        isa=device_isa(backend),
         model_type=getattr(model.config, "model_type", None),
     )
     if spec is None or spec.load_tensor is None:
@@ -370,6 +365,9 @@ def monokernel_weights_iterator(
 # Backends whose drafter plugins also run the draft extend step (a verify-shaped
 # step of the draft model: its rows are the target's verified positions).
 _DRAFT_EXTEND_BACKENDS = frozenset({"xpu"})
+# Set by install_monokernel_forward: whether this server's backend serves draft extend
+# steps. False for every other backend, so shape_key gives them no draft extend key.
+_serves_draft_extend = False
 
 
 def shape_key(forward_batch: ForwardBatch) -> Optional[ShapeKey]:
@@ -382,7 +380,7 @@ def shape_key(forward_batch: ForwardBatch) -> Optional[ShapeKey]:
         name = "decode"
     elif mode.is_target_verify():
         name = "target_verify"
-    elif mode.is_draft_extend_v2() and _xpu_monokernel_on():
+    elif mode.is_draft_extend_v2() and _serves_draft_extend:
         name = "draft_extend"
     else:
         return None
@@ -410,7 +408,9 @@ def install_monokernel_forward(
     backend = _backend()
     if backend is None:
         return
-    isa = device_isa()
+    global _serves_draft_extend
+    _serves_draft_extend = backend in _DRAFT_EXTEND_BACKENDS
+    isa = device_isa(backend)
     archs = hf_config.architectures
     model_type = getattr(hf_config, "model_type", None)
     spec, why = find_spec(
@@ -471,8 +471,10 @@ def install_monokernel_forward(
             f"{spec.name} keeps weight copies at load, and this load path does not "
             "pass checkpoint tensors through monokernel_weights_iterator"
         )
-    device = _device_module()
-    units = _compute_units(device.get_device_properties(device.current_device()))
+    device = _device_module(backend)
+    units = _compute_units(
+        device.get_device_properties(device.current_device()), backend
+    )
     if units < spec.devices[isa].resident_blocks:
         reasons.append(
             f"{Feature.PARTITIONED_GPU.value}: {units} compute "
@@ -551,7 +553,9 @@ def install_monokernel_forward(
         _format_weight_copies(copies),
     )
     if capture_keys:
-        capture_tail_hooks.append(_CaptureCheck(spec=spec, isa=isa, served=served))
+        capture_tail_hooks.append(
+            _CaptureCheck(spec=spec, isa=isa, served=served, device=device)
+        )
     else:
         # Without CUDA graphs every step runs eagerly, routed by its own key.
         logger.info(
@@ -569,8 +573,15 @@ class _CaptureCheck:
     runner none of whose graphs run them.
     """
 
-    def __init__(self, *, spec: MonoSpec, isa: str, served: frozenset):
-        self.spec, self.isa, self.served = spec, isa, served
+    def __init__(
+        self,
+        *,
+        spec: MonoSpec,
+        isa: str,
+        served: frozenset,
+        device: Any = torch.cuda,
+    ):
+        self.spec, self.isa, self.served, self.device = spec, isa, served, device
         self.captured: dict[int, Optional[ShapeKey]] = {}
         self.is_done = False
 
@@ -581,7 +592,7 @@ class _CaptureCheck:
         forward_batch: ForwardBatch,
         num_tokens: int,
     ) -> None:
-        if self.is_done or not _device_module().is_current_stream_capturing():
+        if self.is_done or not self.device.is_current_stream_capturing():
             return  # the runner's warmup runs, and any recapture
         if getattr(runner.model_runner, "is_draft_worker", False):
             # The draft decode and draft extend runners run the capture tail hooks too.

@@ -101,26 +101,17 @@ class TestXpuMonokernel(CustomTestCase):
         self.addCleanup(reset_context)
         self.assertEqual(binding._backend(), BACKEND)
 
-    def test_the_xpu_branches_need_the_flag_and_an_intel_gpu(self):
-        # CUDA, ROCm and an XPU host without the flag all stay on torch.cuda
-        for flag, cuda, xpu, want in (
-            (True, False, True, True),  # the flag on an Intel GPU host
-            (False, False, True, False),  # an Intel GPU host without the flag
-            (True, True, True, False),  # a CUDA / ROCm host (even with the flag)
-            (True, False, False, False),  # no GPU at all
-            (False, True, False, False),  # a CUDA / ROCm host, the usual case
-        ):
-            with self.subTest(flag=flag, cuda=cuda, xpu=xpu):
-                publish(server_args(enable_xpu_monokernel=flag), role="test")
-                self.addCleanup(reset_context)
-                with (
-                    patch.object(torch.cuda, "is_available", return_value=cuda),
-                    patch.object(torch.xpu, "is_available", return_value=xpu),
-                ):
-                    self.assertIs(binding._xpu_monokernel_on(), want)
-                    self.assertIs(
-                        binding._device_module(), torch.xpu if want else torch.cuda
-                    )
+    def test_the_xpu_branches_belong_to_the_xpu_backend_on_an_intel_gpu(self):
+        # CUDA and ROCm hosts, and every other backend, stay on torch.cuda
+        self.assertIs(binding._device_module(BACKEND), torch.xpu)
+        for other in (None, "amd", "msa"):
+            self.assertIs(binding._device_module(other), torch.cuda)
+        self.assertEqual(
+            binding._compute_units(xpu_props(0x500800000, 20), BACKEND), 20
+        )
+        gpu = SimpleNamespace(multi_processor_count=132, gpu_subslice_count=20)
+        for other in (None, "amd", "msa"):
+            self.assertEqual(binding._compute_units(gpu, other), 132)
 
     def test_the_isa_of_an_intel_gpu(self):
         for arch, isa in (
@@ -130,23 +121,50 @@ class TestXpuMonokernel(CustomTestCase):
         ):
             with self.subTest(arch=hex(arch)):
                 with (
-                    patch.object(binding, "_xpu_monokernel_on", return_value=True),
+                    patch.object(torch.cuda, "is_available", return_value=False),
+                    patch.object(torch.xpu, "is_available", return_value=True),
                     patch.object(torch.xpu, "current_device", return_value=0),
                     patch.object(
                         torch.xpu, "get_device_properties", return_value=xpu_props(arch)
                     ),
                 ):
-                    self.assertEqual(binding.device_isa(), isa)
-        with patch.object(binding, "_xpu_monokernel_on", return_value=True):
-            self.assertEqual(binding._compute_units(xpu_props(0x500800000, 20)), 20)
-        # CUDA and ROCm GPUs: the SM / CU count, whatever an XPU would say
-        with patch.object(binding, "_xpu_monokernel_on", return_value=False):
-            self.assertEqual(
+                    self.assertEqual(binding.device_isa(BACKEND), isa)
+
+    def test_the_xpu_backend_finds_no_isa_without_an_intel_gpu(self):
+        # the flag on a CUDA / ROCm host, or on a host with no GPU: no ISA, so the
+        # startup check refuses with its usual reason instead of reading an XPU
+        for cuda, xpu in ((True, True), (True, False), (False, False)):
+            with self.subTest(cuda=cuda, xpu=xpu):
+                with (
+                    patch.object(torch.cuda, "is_available", return_value=cuda),
+                    patch.object(torch.xpu, "is_available", return_value=xpu),
+                ):
+                    self.assertIsNone(binding.device_isa(BACKEND))
+
+    def test_the_device_helpers_need_no_published_config(self):
+        # handle_monokernel runs while ServerArgs resolve, before any config namespace
+        # is published: its device helpers must not read the runtime context
+        with patch.object(binding, "get_exec", side_effect=ValueError("not published")):
+            for backend in (None, "amd", "msa", BACKEND):
+                binding._device_module(backend)
                 binding._compute_units(
-                    SimpleNamespace(multi_processor_count=132, gpu_subslice_count=20)
-                ),
-                132,
-            )
+                    SimpleNamespace(multi_processor_count=1, gpu_subslice_count=1),
+                    backend,
+                )
+            with (
+                patch.object(torch.cuda, "is_available", return_value=False),
+                patch.object(torch.xpu, "is_available", return_value=False),
+            ):
+                for backend in (None, "amd", "msa", BACKEND):
+                    self.assertIsNone(binding.device_isa(backend))
+
+    def test_the_other_backends_read_torch_cuda_even_with_an_xpu_present(self):
+        with (
+            patch.object(torch.cuda, "is_available", return_value=False),
+            patch.object(torch.xpu, "is_available", return_value=True),
+        ):
+            for other in (None, "amd", "msa"):
+                self.assertIsNone(binding.device_isa(other))
 
     def test_a_supported_setup_has_no_reasons(self):
         spec, reasons = reasons_for(server_args())
