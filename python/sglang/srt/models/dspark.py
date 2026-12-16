@@ -282,12 +282,21 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS: room for the kept step logits
         # (bs * gamma rows) on the NVLink pull path; None keeps the default rows.
         spec_rows = envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get()
+        # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS: plus a column-placed output of
+        # those rows that the draft sampler takes as its step-logits buffer.
+        cols_rows = (
+            spec_rows
+            if spec_rows > 0 and envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS.get()
+            else 0
+        )
         gather = make_vocab_gather(
             group,
             local_width=per_partition,
             dtype=self.step_logits_dtype(lm_head.weight.dtype),
             prefer_nvlink=prefer_nvlink,
             symm_rows=spec_rows if spec_rows > 0 else None,
+            cols_rows=cols_rows,
+            cols_into_only=cols_rows > 0,
         )
         if group.rank_in_group == 0:
             logger.info(f"DSpark markov_w2 vocab gather: {type(gather).__name__}")

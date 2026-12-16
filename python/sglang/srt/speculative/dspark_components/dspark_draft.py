@@ -208,6 +208,9 @@ _DRAFT_NOISE_DOMAIN = 0x2D2A9C317E44B1F3
 _VOCAB_PARALLEL_DRAFT = envs.SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT.get()
 _FUSED_MARKOV_STEP = envs.SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP.get()
 _DRAFT_VOCAB_GATHER_ROWS = envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get()
+_DRAFT_VOCAB_GATHER_COLS = (
+    _DRAFT_VOCAB_GATHER_ROWS > 0 and envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS.get()
+)
 
 
 def draft_noise_key(random_seed: int) -> int:
@@ -443,10 +446,36 @@ def _gather_step_logits(markov_head, shard_logits, logits_out, rows: int) -> Non
     local = shard_logits.view(rows, -1)
     out = logits_out.view(rows, -1)
     if _DRAFT_VOCAB_GATHER_ROWS > 0:
-        markov_head.vocab_shard.gather.gather_into(local, out)
+        gather = markov_head.vocab_shard.gather
+        # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS: in place when ``out`` is the
+        # gather's column-placed output (cols_step_logits).
+        if _DRAFT_VOCAB_GATHER_COLS and gather.gather_cols_into(local, out):
+            return
+        gather.gather_into(local, out)
         return
     full = markov_head.vocab_shard.gather(local)
     out.copy_(full[:, : logits_out.shape[-1]])
+
+
+def cols_step_logits(
+    markov_head, max_bs: int, gamma: int, width: int, dtype: torch.dtype
+) -> Optional[torch.Tensor]:
+    """SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS: the [max_bs, gamma, width] step
+    logits as a view of the draft vocab gather's column-placed symmetric output,
+    which _gather_step_logits fills in place; None when that output is absent or
+    too small (the caller allocates its own buffer)."""
+    if not _DRAFT_VOCAB_GATHER_COLS:
+        return None
+    shard = getattr(markov_head, "vocab_shard", None)
+    cols = getattr(getattr(shard, "gather", None), "cols_out", None)
+    if (
+        cols is None
+        or cols.dtype != dtype
+        or cols.shape[1] != width
+        or cols.shape[0] < max_bs * gamma
+    ):
+        return None
+    return cols[: max_bs * gamma].view(max_bs, gamma, width)
 
 
 def _fused_markov_applies(markov_head, base_logits: torch.Tensor, tp_sync) -> bool:

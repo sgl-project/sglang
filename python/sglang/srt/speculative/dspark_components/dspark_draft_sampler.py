@@ -22,6 +22,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftNoise,
     DraftParams,
     ForceGreedy,
+    cols_step_logits,
     draft_markov_block,
     resolve_draft_params_by_slot,
     select_draft_hidden_without_anchor,
@@ -176,11 +177,30 @@ class DsparkDraftSampler:
             )
             assert not capturing
             width = _step_logits_width(self.model, self.sharded_accept)
-            self.step_logits = torch.empty(
-                (self.max_bs, self.gamma, width),
-                dtype=self.markov_head.step_logits_dtype(base_logits.dtype),
-                device=base_logits.device,
+            dtype = self.markov_head.step_logits_dtype(base_logits.dtype)
+            # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS: the vocab gather's own
+            # output, filled in place by the block's one gather.
+            cols = (
+                None
+                if self.sharded_accept
+                else cols_step_logits(
+                    self.markov_head, self.max_bs, self.gamma, width, dtype
+                )
             )
+            self.step_logits = (
+                cols
+                if cols is not None
+                else torch.empty(
+                    (self.max_bs, self.gamma, width),
+                    dtype=dtype,
+                    device=base_logits.device,
+                )
+            )
+            if cols is not None:
+                logger.info(
+                    "DSpark step logits: in the vocab gather's column-placed output %s",
+                    tuple(cols.shape),
+                )
         return self.step_logits
 
     def prepare_step(self, *, bs: int, sampling_info) -> None:

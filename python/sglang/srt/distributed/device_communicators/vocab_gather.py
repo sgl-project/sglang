@@ -33,6 +33,11 @@ class VocabGather(ABC):
         gathered rows into ``out`` without the intermediate whole-row tensor."""
         out.copy_(self(local)[:, : out.shape[1]])
 
+    def gather_cols_into(self, local: torch.Tensor, out: torch.Tensor) -> bool:
+        """Gather straight into ``out`` when it is the head of this gather's
+        column-placed symmetric output; False (``out`` untouched) otherwise."""
+        return False
+
 
 class LocalVocabGather(VocabGather):
     """A group of one: the slice is the whole row."""
@@ -115,6 +120,7 @@ class NVLinkVocabGather(VocabGather):
         fallback: VocabGather,
         cols_rows: int = 0,
         cols_graph_alias: bool = False,
+        cols_into_only: bool = False,
     ) -> None:
         self._lease = lease
         self.world_size = int(group.world_size)
@@ -127,6 +133,9 @@ class NVLinkVocabGather(VocabGather):
         # Under CUDA-graph capture return the output in place: a graph's outputs
         # already live only until its next replay. Eager calls copy it out.
         self.cols_graph_alias = cols_graph_alias
+        # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS: ``cols_out`` is a caller's
+        # buffer, filled only by gather_cols_into; plain calls never touch it.
+        self.cols_into_only = cols_into_only
         if cols_rows > 0:
             if (local_width * torch.finfo(dtype).bits // 8) % _COLS_CHUNK_BYTES:
                 logger.warning(
@@ -182,6 +191,7 @@ class NVLinkVocabGather(VocabGather):
     def cols_fits(self, local: torch.Tensor) -> bool:
         return (
             self.cols_out is not None
+            and not self.cols_into_only
             and local.dim() == 2
             and local.is_contiguous()
             and local.dtype == self.cols_out.dtype
@@ -195,6 +205,7 @@ class NVLinkVocabGather(VocabGather):
             return True
         if (
             self.cols_out is not None
+            and not self.cols_into_only
             and not self._cols_overflow_logged
             and local.dim() == 2
             and local.shape[0] > self.cols_out.shape[0]
@@ -273,6 +284,36 @@ class NVLinkVocabGather(VocabGather):
         out.view(rows, self.world_size, width).copy_(
             stacked.view(self.world_size, rows, width).transpose(0, 1)
         )
+
+    def gather_cols_into(self, local: torch.Tensor, out: torch.Tensor) -> bool:
+        # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS: ``out`` aliases the head of
+        # ``cols_out`` (the caller's buffer is a view of it), so the column-placed
+        # multicast gather leaves the rows in place: no transposing copy. Its entry
+        # barrier holds every peer until that peer's earlier readers of ``out``
+        # have run, in stream order. Same values as gather_into.
+        cols = self.cols_out
+        if (
+            cols is None
+            or local.dim() != 2
+            or not local.is_contiguous()
+            or local.dtype != cols.dtype
+            or not 0 < local.shape[0] <= cols.shape[0]
+            or local.shape[1] * self.world_size != cols.shape[1]
+            or out.data_ptr() != cols.data_ptr()
+            or out.shape != (local.shape[0], cols.shape[1])
+            or not out.is_contiguous()
+        ):
+            return False
+        from sglang.kernels.ops.communication import nvlink_comm
+
+        nvlink_comm.all_gather_cols(
+            self.comm,
+            self._kernel_input(local),
+            self.cols_mc_ptr,
+            num_blocks=_COLS_BLOCKS,
+            num_unroll=_COLS_UNROLL,
+        )
+        return True
 
     def _push(self, local: torch.Tensor) -> torch.Tensor:
         return self._unstack(self._push_stacked(local))
@@ -393,6 +434,7 @@ def make_vocab_gather(
     push_slot_bytes: Optional[int] = None,
     cols_rows: int = 0,
     cols_graph_alias: bool = False,
+    cols_into_only: bool = False,
 ) -> VocabGather:
     """The gather for ``group``: local for a group of one, NVLink when the
     group's symmetric workspace has multicast (and ``prefer_nvlink``),
@@ -401,7 +443,8 @@ def make_vocab_gather(
     it for the server's largest batch, 0 leaves those slices to NCCL.
     ``push_slot_bytes`` None takes the push slot of the group's custom all-reduce.
     ``cols_rows`` > 0 adds the column-placed multicast gather for slices of up
-    to that many rows past the push slot (checked before the pull path)."""
+    to that many rows past the push slot (checked before the pull path);
+    ``cols_into_only`` keeps that output for gather_cols_into alone."""
     if group is None or group.world_size == 1:
         return LocalVocabGather()
     nccl = NcclVocabGather(group)
@@ -428,4 +471,5 @@ def make_vocab_gather(
         fallback=nccl,
         cols_rows=cols_rows,
         cols_graph_alias=cols_graph_alias,
+        cols_into_only=cols_into_only,
     )

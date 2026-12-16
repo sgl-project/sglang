@@ -731,6 +731,10 @@ class Envs:
     # NCCL ring plus a transpose; set it to max_bs * gamma to take the pull path. The
     # pulled rows are copied straight into the step-logits buffer. Same values.
     SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS = EnvInt(0)
+    # With SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS > 0: the step-logits buffer is a
+    # view of a column-placed symmetric output of those rows, which the multicast
+    # column gather fills in place (no push/pull + transposing copy). Same values.
+    SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS = EnvBool(False)
     # SGLANG_SIMULATE_ACC_LEN with truncating sampling (top-p ...), eager DSpark accept:
     # draw the simulated bonus from the sampling accept's target probs row at the
     # simulated length instead of recomputing that row's softmax + renorm alone, and draw
