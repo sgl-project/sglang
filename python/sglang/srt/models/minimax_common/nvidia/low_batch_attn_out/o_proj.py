@@ -5,8 +5,9 @@
 
 ``LowLatencyBlockscaledGemmKernel`` (the kernel behind ``mm_mxfp8``'s
 ``cutedsl_low_latency`` backend) compiled with an 8-, 16- or 32-row activation
-tile and one fixed tactic per tile. The kernel computes ``out^T``: its M is
-the weight's N (6144), its N the step's rows. Only the activation (B) load warp
+tile for TP4/TP8, with a 64-row tile also available for attention DP.
+The kernel computes ``out^T`` with M equal to the output width (6144) and N
+equal to the step's row count. Only the activation (B) load warp
 waits for the previous grid; the weight (A) load warp fills its stages without
 waiting. With K = 2048 (TP4; 1024 at TP8) and split-K 2 every CTA's whole
 weight slice fits in its four stages, so under PDL the weights are resident
@@ -21,11 +22,20 @@ import torch
 
 # (cta_k, ab_stages, sfb_tmem_stages, split_k) per activation tile.
 TACTICS = {8: (256, 4, 1, 2), 16: (256, 4, 1, 2), 32: (128, 10, 1, 1)}
-MAX_ROWS = 32
+# A full attention-DP projection streams the weight across multiple stages.
+WIDE_K = 8192
+WIDE_TACTICS = {
+    8: (128, 6, 1, 2),
+    16: (128, 4, 1, 2),
+    32: (128, 8, 1, 2),
+    64: (128, 6, 1, 2),
+}
+MAX_ROWS = max(TACTICS)
+WIDE_MAX_ROWS = max(WIDE_TACTICS)
 
 
 def tile_rows(rows: int) -> int:
-    return 8 if rows <= 8 else 16 if rows <= 16 else 32
+    return 8 if rows <= 8 else 16 if rows <= 16 else 32 if rows <= 32 else 64
 
 
 def _ptr(dtype, address: int, align: int):
@@ -36,7 +46,7 @@ def _ptr(dtype, address: int, align: int):
 
 
 @cache
-def _kernel(tile: int, device_index: int):
+def _kernel(tile: int, device_index: int, wide: bool):
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_fake_stream
@@ -44,7 +54,7 @@ def _kernel(tile: int, device_index: int):
         LowLatencyBlockscaledGemmKernel,
     )
 
-    cta_k, ab_stages, sfb_stages, split_k = TACTICS[tile]
+    cta_k, ab_stages, sfb_stages, split_k = (WIDE_TACTICS if wide else TACTICS)[tile]
     gemm = LowLatencyBlockscaledGemmKernel(
         acc_dtype=cutlass.Float32,
         mma_tiler_mnk=(128, tile, cta_k),
@@ -70,9 +80,10 @@ def _kernel(tile: int, device_index: int):
         )
 
 
-def compile_all(device_index: int) -> None:
-    for tile in TACTICS:
-        _kernel(tile, device_index)
+def compile_all(device_index: int, k: int) -> None:
+    wide = k == WIDE_K
+    for tile in WIDE_TACTICS if wide else TACTICS:
+        _kernel(tile, device_index, wide)
 
 
 def o_proj_gemm(
@@ -91,7 +102,7 @@ def o_proj_gemm(
     n, k = weight.shape
     rows = act.shape[0]
     f8, sf, bf16 = cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU, cutlass.BFloat16
-    _kernel(tile_rows(rows), weight.device.index)(
+    _kernel(tile_rows(rows), weight.device.index, k == WIDE_K)(
         _ptr(f8, weight.data_ptr(), 16),
         _ptr(sf, weight_scale.data_ptr(), 32),
         _ptr(f8, act.data_ptr(), 16),

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Binds the low-latency o_proj to a ``MiniMaxM3Attention`` layer.
 
-``SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ=1`` runs o_proj of the 1-32 row calls of a
-TP4 or TP8 MiniMax-M3.1 layer through the low-latency MXFP8 GEMM; any other
+``SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ=1`` runs the low-latency MXFP8 GEMM for
+1-32 rows at TP4 or TP8 and 1-64 rows under attention DP. Any other
 layer, backend or row count keeps the layer's own linear method. With the
 switch on, the MSA-v1 Q8KV4 decode attention writes o_proj's MXFP8 input
 itself at those row counts, so no quantize kernel runs in between.
@@ -21,11 +21,13 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.runtime_context import get_platform
 
+from .o_proj import MAX_ROWS, WIDE_K, WIDE_MAX_ROWS
+
 logger = logging.getLogger(__name__)
 
-MAX_ROWS = 32
 HIDDEN = 6144
-Q_SIZES = (2048, 1024)  # 16 query heads x 128 per TP4 rank, 8 per TP8 rank
+# 16 query heads x 128 per TP4 rank, 8 per TP8 rank, all 64 under attention DP.
+Q_SIZES = (2048, 1024, WIDE_K)
 _compare_calls = 0
 _announced = False
 
@@ -44,9 +46,10 @@ def enabled() -> bool:
     return not batch_invariant_or_deterministic()
 
 
-def serves(rows: int) -> bool:
-    """Whether a call of ``rows`` rows is in the low-latency o_proj's range."""
-    return 0 < rows <= MAX_ROWS
+def serves(rows: int, q_size: int) -> bool:
+    """Whether a call of ``rows`` rows into an o_proj of input width ``q_size``
+    is in the low-latency o_proj's range."""
+    return 0 < rows <= (WIDE_MAX_ROWS if q_size == WIDE_K else MAX_ROWS)
 
 
 def dense_backend_fits() -> bool:
@@ -108,7 +111,7 @@ def _unsupported_reason(o_proj) -> Optional[str]:
     if weight.dtype != torch.float8_e4m3fn or tuple(weight.shape) not in {
         (HIDDEN, q_size) for q_size in Q_SIZES
     }:
-        return f"o_proj weight {tuple(weight.shape)} {weight.dtype} (TP4 and TP8 only)"
+        return f"o_proj weight {tuple(weight.shape)} {weight.dtype} (TP4, TP8 or attention DP only)"
     if not weight.is_contiguous() or weight.data_ptr() % 16:
         return "o_proj weight is not contiguous and 16-byte aligned"
     if scale.numel() != HIDDEN * weight.shape[1] // 32 or scale.data_ptr() % 32:
@@ -135,7 +138,7 @@ def get_low_batch_o_proj(attn) -> Optional[LowBatchOProj]:
     from .o_proj import compile_all
 
     weight = attn.o_proj.weight.data
-    compile_all(weight.device.index)
+    compile_all(weight.device.index, weight.shape[1])
     attn._low_batch_o_proj = LowBatchOProj(
         weight, attn.o_proj.weight_scale_inv_swizzled.data.view(torch.uint8)
     )

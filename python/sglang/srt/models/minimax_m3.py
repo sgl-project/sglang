@@ -1857,7 +1857,7 @@ class MiniMaxM3Attention(nn.Module):
 
 
 def _attention_o_proj(attn: "MiniMaxM3Attention", attn_output) -> torch.Tensor:
-    """``attn``'s o_proj, on the low-latency MXFP8 GEMM at 1-32 rows when
+    """``attn``'s o_proj, on the low-latency MXFP8 GEMM for small batches when
     SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ is set and the layer fits.
     ``attn_output`` is what the attention backend returned; only an
     ``Mxfp8SwizzledInput`` from the sparse decode attention (same switch) is
@@ -1869,9 +1869,9 @@ def _attention_o_proj(attn: "MiniMaxM3Attention", attn_output) -> torch.Tensor:
     ):
         output, _ = attn.o_proj(attn_output)
         return output
-    rows = (attn_output.data if prequantized else attn_output).shape[0]
+    rows, width = (attn_output.data if prequantized else attn_output).shape[:2]
     low_batch = None
-    if low_batch_attn_out.serves(rows):
+    if low_batch_attn_out.serves(rows, width):
         low_batch = low_batch_attn_out.get_low_batch_o_proj(attn)
     if low_batch is None:
         # The stock linear takes BF16, also when the attention wrote MXFP8
