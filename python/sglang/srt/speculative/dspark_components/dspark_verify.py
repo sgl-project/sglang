@@ -186,6 +186,9 @@ class TargetVerifyExecutor:
         # SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP: the projected (fc + hidden_norm)
         # rows the side stream computed for this step's eager commit.
         self._pending_commit_hidden: Optional[torch.Tensor] = None
+        # SGLANG_OPT_DSPARK_TP_CONTEXT_FC: _pending_commit_hidden holds only this rank's
+        # fc columns (gather + hidden_norm at the commit).
+        self._pending_commit_hidden_split = False
         self._num_commit_hidden_overlapped = 0
         # SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN: the green-context side stream (False once
         # creating it failed).
@@ -233,6 +236,13 @@ class TargetVerifyExecutor:
             return
         injector = self.kv_injector
         model = injector.draft_model
+        if static_overlap and getattr(model, "fc_tp_columns", None) is not None:
+            # SGLANG_OPT_DSPARK_TP_CONTEXT_FC: the side stream runs only this rank's fc
+            # columns (precompute_ctx_kv would need the gather there).
+            self._begin_commit_hidden_projection(
+                logits_output=logits_output, verify_window=verify_window, bs=bs
+            )
+            return
         hidden = logits_output.hidden_states
         pool = injector.draft_model_runner.token_to_kv_pool
         if (
@@ -306,15 +316,19 @@ class TargetVerifyExecutor:
         model = injector.draft_model
         hidden = logits_output.hidden_states
         pool = injector.draft_model_runner.token_to_kv_pool
+        # SGLANG_OPT_DSPARK_TP_CONTEXT_FC: the side stream runs only the rank's fc columns;
+        # commit_hidden gathers them on the main stream, in order with the other ranks.
+        split = getattr(model, "fc_tp_columns", None) is not None
         if (
             hidden is None
             or not hidden.is_cuda
             or not hasattr(model, "project_target_hidden")
             # The MLA injection path does not take projected rows.
             or hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope")
-            # A TP-split or quantized fc runs a collective / non-plain GEMM: keep it on
-            # the main stream, in order with the other ranks' collectives.
-            or getattr(model, "fc_tp_columns", None) is not None
+            # A TP-split fc without the local / finish halves or a quantized fc runs a
+            # collective / non-plain GEMM: keep it on the main stream, in order with the
+            # other ranks' collectives.
+            or (split and not hasattr(model, "finish_target_hidden_projection"))
             or getattr(model, "quantizable", False)
             or not getattr(
                 type(model).write_target_hidden_kv, "__qualname__", ""
@@ -331,10 +345,14 @@ class TargetVerifyExecutor:
         side = self._commit_side_stream(hidden.device)
         side.wait_stream(main)
         with torch.cuda.stream(side), torch.inference_mode():
-            projected = model.project_target_hidden(hidden)
+            if split:
+                projected = model.project_target_hidden_local(hidden)
+            else:
+                projected = model.project_target_hidden(hidden)
             self._commit_proj_done.record(side)
         hidden.record_stream(side)
         self._pending_commit_hidden = projected
+        self._pending_commit_hidden_split = split
         self._num_commit_hidden_overlapped += 1
         if self._num_commit_hidden_overlapped == 1:
             logger.info(
@@ -648,6 +666,13 @@ class TargetVerifyExecutor:
             # projection and inject the projected rows.
             torch.cuda.current_stream().wait_event(self._commit_proj_done)
             projected.record_stream(torch.cuda.current_stream())
+            if self._pending_commit_hidden_split:
+                with draft_model_scope(), torch.inference_mode():
+                    projected = (
+                        self.kv_injector.draft_model.finish_target_hidden_projection(
+                            projected
+                        )
+                    )
             target_hidden = projected
             extra["target_hidden_is_projected"] = True
         pending, self._pending_commit_kv = self._pending_commit_kv, None

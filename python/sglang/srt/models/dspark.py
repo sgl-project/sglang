@@ -561,6 +561,9 @@ def build_confidence_head(config) -> Optional[nn.Module]:
 
 
 _DSPARK_SKIPPED_WEIGHT_PREFIXES = ("lm_head.", "rotary_emb.")
+# SGLANG_OPT_DSPARK_TP_CONTEXT_FC: rows up to which the fc slices are gathered by the
+# DFLASH path (multicast all-gather, else a zero-filled all-reduce); above, an all-gather.
+_DSPARK_TP_FC_SMALL_GATHER_MAX_ROWS = 512
 
 
 def _has_mla_layers(layers) -> bool:
@@ -646,6 +649,44 @@ class DSparkDraftMixin:
         # out of range. DSv4 (MoE) drafts expose this via ``num_stages``; mirror
         # that convention for dense DSpark drafts.
         self.num_stages = int(config.num_hidden_layers)
+        if self.fc_tp_columns is not None:
+            # Rank-local rows (the pre-gather projector) cannot take a column-split fc.
+            self.supports_pre_gather_target_hidden_projection = False
+
+    def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:
+        """SGLANG_OPT_DSPARK_TP_CONTEXT_FC: this rank's [start, end) of the context fc's
+        output columns, or None for the replicated fc (the DFLASH rules otherwise)."""
+        if not envs.SGLANG_OPT_DSPARK_TP_CONTEXT_FC.get():
+            return super()._resolve_fc_tp_columns()
+        hidden_size = int(self.config.hidden_size)
+        parallel = get_parallel()
+        if (
+            self.quantizable
+            or parallel.tp_size == 1
+            or hidden_size % parallel.tp_size != 0
+            or parallel.attn_dp_enabled
+            or parallel.attn_cp_size > 1
+        ):
+            return None
+        width = hidden_size // parallel.tp_size
+        return parallel.tp_rank * width, (parallel.tp_rank + 1) * width
+
+    def _gather_fc_columns(self, local: torch.Tensor) -> torch.Tensor:
+        # Prefill chunks: an all-gather of the slices (the zero-filled all-reduce
+        # fallback would reduce TP x the bytes). Exact either way.
+        if local.shape[0] > _DSPARK_TP_FC_SMALL_GATHER_MAX_ROWS:
+            return get_parallel().tp_group.all_gather(local.contiguous(), dim=-1)
+        return super()._gather_fc_columns(local)
+
+    def project_target_hidden_local(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """With a TP-split fc: this rank's fc columns of ``project_target_hidden`` (no
+        collective; ``finish_target_hidden_projection`` gathers and normalizes)."""
+        return self.fc(target_hidden)
+
+    def finish_target_hidden_projection(self, local: torch.Tensor) -> torch.Tensor:
+        """``project_target_hidden``'s gather + hidden_norm of ``project_target_hidden_local``:
+        the same kernels on the same rows as the inline TP-split path."""
+        return self.hidden_norm(self._gather_fc_columns(local))
 
     def attach_shared_modules(
         self, *, embed_tokens: nn.Module, lm_head: nn.Module

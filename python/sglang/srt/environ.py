@@ -664,6 +664,17 @@ class Envs:
     # when a green context cannot be created.
     SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN = EnvBool(False)
     SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS = EnvInt(24)
+    # DSpark drafts: split the context fc (target hidden of the captured layers ->
+    # draft hidden; Ergo [8192, 5 x 8192] BF16 = 671 MB, read whole by every TP rank on
+    # every verify commit and prefill chunk) over the TP ranks by output columns, as
+    # SGLANG_OPT_DFLASH_TP_AUX_FC does for DFLASH, and gather the slices (multicast
+    # all-gather or a zero-filled all-reduce up to 512 rows, an all-gather above). With
+    # SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP only the rank's GEMM runs on the side
+    # stream; the gather and hidden_norm run on the main stream at the commit. Turns off
+    # the pre-gather (rank-local rows) target-hidden projector. BF16 GEMM with FP32
+    # accumulation; a narrower GEMM may take another cuBLAS tactic, so not bit-identical
+    # to the replicated fc. Default off.
+    SGLANG_OPT_DSPARK_TP_CONTEXT_FC = EnvBool(False)
     # DSpark/DFlash verify target probs under top-p (no top-k): softmax(logits / T) on
     # FlashInfer's softmax and the top-p renorm on FlashInfer's one-launch cluster kernel
     # (#9598), launched from SGLang on compute capability 10.3 / 10.7 with the VR plan
