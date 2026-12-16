@@ -361,21 +361,30 @@ def _copy_write_inputs_to_host(
     expected_input_tokens: torch.Tensor | None,
     expected_input_positions: torch.Tensor | None,
 ) -> _WriteHostInputs:
-    """One blocking D2H read for every input the host fold needs.
+    """Two blocking D2H reads: the active request count, then only the active rows.
 
-    Sizes are capacity-bound so nothing waits on num_valid first; rows past it, and anchored
-    seeds, gather slot 0, which the fold never reads.
+    Sizing the copy by write_req_capacity instead makes it, and the host split of seed_fields,
+    scale with the plan's capacity rather than the batch.
     """
-    num_valid = plan.write_num_valid_reqs[:1].to(torch.int64)
-    seeds = plan.write_seed_slot_indices.to(torch.int64)
-    in_use = torch.arange(seeds.shape[0], device=seeds.device) < num_valid
+    chain_position_assert, num_valid = torch.stack(
+        [
+            enable_chain_position_assert[0].to(torch.int64),
+            plan.write_num_valid_reqs[0].to(torch.int64),
+        ]
+    ).tolist()
+    active = max(0, min(num_valid, plan.write_seed_slot_indices.shape[0]))
+    if active == 0:
+        return _WriteHostInputs(
+            chain_position_assert, 0, [], [], [], [], [], [], [], []
+        )
+
+    seeds = plan.write_seed_slot_indices[:active].to(torch.int64)
+    # Anchored seeds (-1) gather slot 0, which the fold never reads.
     seed_fields = buf_i64[
-        torch.where(in_use & (seeds >= 0), seeds, 0), : consts.CANARY_FIELDS_PER_SLOT
+        torch.where(seeds >= 0, seeds, 0), : consts.CANARY_FIELDS_PER_SLOT
     ]
     parts = [
-        enable_chain_position_assert[:1],
-        num_valid,
-        plan.write_offsets,
+        plan.write_offsets[: active + 1],
         seeds,
         seed_fields,
         out_cache_loc,
@@ -391,19 +400,19 @@ def _copy_write_inputs_to_host(
     for part in parts:
         values.append(flat[start : start + part.numel()])
         start += part.numel()
-    fields = values[4]
+    fields = values[2]
     width = consts.CANARY_FIELDS_PER_SLOT
     return _WriteHostInputs(
-        chain_position_assert=values[0][0],
-        num_valid_reqs=values[1][0],
-        offsets=values[2],
-        seeds=values[3],
+        chain_position_assert=chain_position_assert,
+        num_valid_reqs=active,
+        offsets=values[0],
+        seeds=values[1],
         seed_fields=[fields[i : i + width] for i in range(0, len(fields), width)],
-        slots=values[5],
-        tokens=values[6],
-        positions=values[7],
-        expected_tokens=values[8] if len(values) > 8 else [],
-        expected_positions=values[9] if len(values) > 9 else [],
+        slots=values[3],
+        tokens=values[4],
+        positions=values[5],
+        expected_tokens=values[6] if len(values) > 6 else [],
+        expected_positions=values[7] if len(values) > 7 else [],
     )
 
 
@@ -420,7 +429,7 @@ def launch_canary_write_kernel_tensor_fallback(
 ) -> None:
     """Byte-equal to write_ref.launch_canary_write_kernel_torch_reference.
 
-    The per-request chain hash is inherently sequential, so it is folded with host ints over one bulk copy of the launch's inputs; the slot stores and real-KV fingerprints run on device.
+    The per-request chain hash is inherently sequential, so it is folded with host ints over two copies of the launch's inputs (the active request count, then its rows); the slot stores and real-KV fingerprints run on device.
     """
     buf_i64 = _canary_fields(context.canary_buf)
     context.kernel_run_counter.add_(1)
