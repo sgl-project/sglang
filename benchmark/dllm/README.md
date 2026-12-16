@@ -1,4 +1,29 @@
-# DiffusionGemma serving measurements
+# dLLM serving measurements
+
+## FDFO overlap
+
+With first-done-first-out (FDFO) scheduling each forward advances a block by one denoising step. On CUDA, eligible LowConfidence and JointThreshold requests can use one-step overlap. The scheduler can submit a successor before the host reads the previous result when a mutable mask guarantees another forward. Otherwise that row waits and independent rows may still run.
+
+For a CPU check of row ordering, completion and final KV refresh, run these commands from the repository root with SGLang installed.
+
+```sh
+PYTHONPATH=python python -m pytest -q test/registered/unit/dllm/test_fdfo_overlap.py
+PYTHONPATH=python:test/registered/unit/dllm python benchmark/dllm/check_dllm_dependency.py
+```
+
+The dependency replay uses synthetic logits. It can expose extra launches when rows finish at different times. Measure throughput separately on an idle GPU.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 python benchmark/dllm/ab_dllm_overlap.py --run \
+  --model inclusionAI/LLaDA2.1-mini --dataset "$SHAREGPT_JSON" \
+  --concurrency 32 --prompts 50 --length 512 --pairs 2 --port 30343
+```
+
+The harness starts a fresh server for each arm and alternates the order across pairs. Reserve two consecutive loopback ports per pair starting at `--port`. Omit `--run` to inspect the first pair of commands. The server loads trusted model code. Both arms use vectorized JointThreshold with block size 32, FDFO, FlashInfer, full decode graphs and no radix cache. Only the baseline passes `--disable-overlap-schedule`.
+
+The default fixes output length. Use `--respect-eos` for normal stopping. Compare the paired output rates in `summary.json` and inspect text differences separately. The ShareGPT benchmark does not grade answers.
+
+## DiffusionGemma serving measurements
 
 `bench_diffusion_gemma.py` exercises a running server through its completions API using pretokenized chat prompts. For completed cases it records trial timings, returned text, prompt hashes, and usage counts. It rejects empty responses and unexpected token counts.
 
@@ -18,7 +43,7 @@ python benchmark/dllm/bench_diffusion_gemma.py \
   --run-id serving-check --result result.json
 ```
 
-## Interpretation
+### Interpretation
 
 The client disables EOS stopping to request a fixed output length. Canvas positions after EOS count toward the reported token rate, which is not useful-text throughput. `--denoising-steps` records metadata and does not configure or verify the server's convergence settings. Its default is unset. Set it only when the actual server work has been verified. If a run fails, keep both server and client logs, since the result file contains only completed cases.
 

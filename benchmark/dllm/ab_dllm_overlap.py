@@ -203,15 +203,26 @@ def main():
     ap.add_argument("--length", type=int, default=512)
     ap.add_argument("--concurrency", type=int, default=32)
     ap.add_argument("--respect-eos", action="store_true")
-    ap.add_argument("--port", type=int, default=30343)
+    ap.add_argument(
+        "--port", type=int, default=30343, help="First of two ports per pair"
+    )
     ap.add_argument("--out", default=time.strftime("dllm-ab-%Y%m%d-%H%M%S"))
     a = ap.parse_args()
     if a.length < 4 or min(a.pairs, a.prompts, a.concurrency) < 1:
         ap.error("positive pairs, prompts and concurrency and length >=4 required")
+    if a.port < 1 or a.port + 2 * a.pairs - 1 > 65535:
+        ap.error("the requested port range must fit within 1..65535")
+
+    def arm_args(pair, on):
+        # A just-stopped server may leave connections in TIME_WAIT.
+        args = argparse.Namespace(**vars(a))
+        args.port += 2 * pair + int(on)
+        return args
+
     directory = Path(a.out).resolve()
     if not a.run:
         for on in (False, True):
-            for cmd in commands(a, directory, "on" if on else "off", on):
+            for cmd in commands(arm_args(0, on), directory, "on" if on else "off", on):
                 print(shlex.join(cmd))
         return
     if not Path("python/sglang/srt/dllm/overlap.py").is_file():
@@ -248,7 +259,7 @@ def main():
         for on in (False, True) if i % 2 == 0 else (True, False):
             tag = f"{i + 1:02}-{'on' if on else 'off'}"
             print("Running", tag, flush=True)
-            arms[on] = run_arm(a, directory, tag, on)
+            arms[on] = run_arm(arm_args(i, on), directory, tag, on)
         pair = compare(arms[False], arms[True])
         pairs.append(pair)
         print(json.dumps(pair), flush=True)
