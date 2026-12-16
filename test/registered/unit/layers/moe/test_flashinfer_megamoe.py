@@ -493,25 +493,12 @@ def _install_fake_fp4_moe_ep(monkeypatch, calls):
             knobs=knobs,
         )
 
-    def expert_major(like, value_offset, dtype):
-        # Expert-major like FlashInfer's tensors, each expert's slice one dense
-        # block with the two inner dims stored transposed.
-        num_experts, rows, cols = like.shape
-        values = torch.arange(num_experts * rows * cols) + value_offset
-        storage = values.remainder(251).to(torch.uint8).view(num_experts, cols, rows)
-        return storage.transpose(1, 2).view(dtype)
-
     def sm107_preprocess(weights, *, intermediate_size, hidden_size):
         calls.append(("sm107", weights, intermediate_size, hidden_size))
+        # FlashInfer returns logical [E, K/2, N] weights and flat scale planes.
         return (
-            (
-                expert_major(weights.w13, 0, torch.uint8),
-                expert_major(weights.w13_sf, 1, torch.float8_e8m0fnu),
-            ),
-            (
-                expert_major(weights.w2, 2, torch.uint8),
-                expert_major(weights.w2_sf, 3, torch.float8_e8m0fnu),
-            ),
+            (weights.w13.clone().transpose(1, 2), weights.w13_sf.clone().flatten(1)),
+            (weights.w2.clone().transpose(1, 2), weights.w2_sf.clone().flatten(1)),
         )
 
     fake_moe_ep.PrequantizedMoEWeights = lambda w13, w2, w13_sf, w2_sf: (
@@ -521,12 +508,12 @@ def _install_fake_fp4_moe_ep(monkeypatch, calls):
     fake_moe_ep.preprocess_sm107_mxfp4_mega_weights = sm107_preprocess
 
 
-def _fp4_expert_layer(*, w4a4, num_local=2, hidden=64, intermediate=32):
+def _fp4_expert_layer(*, w4a4, num_local=2, hidden=256, intermediate=128):
     param = lambda t: torch.nn.Parameter(t, requires_grad=False)  # noqa: E731
     return types.SimpleNamespace(
         layer_id=3,
         hidden_size=hidden,
-        num_experts=2 * num_local,
+        num_experts=num_local,
         moe_ep_size=1,
         moe_ep_rank=0,
         intermediate_size_per_partition=intermediate,
@@ -561,7 +548,7 @@ def test_mxfp4_w4a4_runs_sm107_megamoe_on_expert_byte_views(monkeypatch):
     module.prepare_fp4_moe_weights_for_flashinfer_megamoe(layer)
 
     ((kind, weights, intermediate, hidden),) = calls
-    assert (kind, intermediate, hidden) == ("sm107", 32, 64)
+    assert (kind, intermediate, hidden) == ("sm107", 128, 256)
     # FP32 scales reach FlashInfer as E8M0 exponents: 0.5 -> 126, 4.0 -> 129.
     assert weights.w13_sf.dtype == weights.w2_sf.dtype == torch.float8_e8m0fnu
     assert bool((weights.w13_sf.view(torch.uint8) == 126).all())
@@ -582,14 +569,15 @@ def test_mxfp4_w4a4_runs_sm107_megamoe_on_expert_byte_views(monkeypatch):
         assert view.is_contiguous()
         for expert in range(2):
             assert view[expert].data_ptr() == tensor[expert].data_ptr()
+        first = tensor[0].view(torch.uint8).clone()
         view.data[1].fill_(7)
         assert bool((tensor[1].view(torch.uint8) == 7).all())
-        assert not bool((tensor[0].view(torch.uint8) == 7).all())
+        assert torch.equal(tensor[0].view(torch.uint8), first)
 
     mega = module.ensure_fp4_moe_layer_for_flashinfer_megamoe(layer)
     config = mega.backend.megakernel
     assert config.kernel_name == "sm107_mxfp4_mxfp4_bf16_cutedsl"
-    assert (config.intermediate_size, config.top_k) == (32, 2)
+    assert (config.intermediate_size, config.top_k) == (128, 2)
     assert config.gate_up_clamp == 10.0
     # knobs=None: the backend's startup tuning picks them per capacity profile.
     assert config.knobs is None

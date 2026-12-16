@@ -610,70 +610,31 @@ def prepare_fp4_moe_weights_for_flashinfer_megamoe(
     )
 
 
-def _expert_byte_slabs(t: torch.Tensor, num_local: int, name: str) -> torch.Tensor:
-    """A one-byte (E, ...) tensor whose expert slices are each one gapless block
-    (any inner stride order), viewed as a contiguous (E, bytes) uint8 tensor over
-    the same memory."""
-    if t.element_size() != 1 or t.shape[0] != num_local:
-        raise ValueError(f"{name}: unexpected {t.dtype} {tuple(t.shape)}")
-    u = t.view(torch.uint8)
-    slab = u[0]
-    expected = 1
-    for stride, size in sorted(zip(slab.stride(), slab.shape)):
-        if size == 1:
-            continue
-        if stride != expected:
-            raise ValueError(
-                f"{name}: expert slice {tuple(slab.shape)} {slab.stride()} is not dense"
-            )
-        expected *= size
-    if num_local > 1 and u.stride(0) < slab.numel():
-        raise ValueError(f"{name}: expert slices overlap")
-    return torch.as_strided(
-        u, (num_local, slab.numel()), (u.stride(0), 1), u.storage_offset()
-    )
-
-
 def _prepare_mxfp4_w4a4_weights(layer: FusedMoE) -> None:
     from flashinfer.moe_ep import (
         PrequantizedMoEWeights,
         preprocess_sm107_mxfp4_mega_weights,
     )
 
-    num_local = layer.w13_weight.shape[0]
-    hidden = layer.hidden_size
-    intermediate = layer.intermediate_size_per_partition
-    w13 = layer.w13_weight.data.view(torch.uint8)
-    w2 = layer.w2_weight.data.view(torch.uint8)
-    if tuple(w13.shape) != (num_local, 2 * intermediate, hidden // 2) or tuple(
-        w2.shape
-    ) != (num_local, hidden, intermediate // 2):
-        raise ValueError(
-            f"MXFP4 expert shapes {tuple(w13.shape)} / {tuple(w2.shape)} do not "
-            f"match hidden {hidden}, intermediate {intermediate}"
-        )
     transformed = preprocess_sm107_mxfp4_mega_weights(
         PrequantizedMoEWeights(
-            w13,
-            w2,
+            layer.w13_weight.data.view(torch.uint8),
+            layer.w2_weight.data.view(torch.uint8),
             layer.w13_weight_scale_inv.data.to(torch.float8_e8m0fnu),
             layer.w2_weight_scale_inv.data.to(torch.float8_e8m0fnu),
         ),
-        intermediate_size=intermediate,
-        hidden_size=hidden,
+        intermediate_size=layer.intermediate_size_per_partition,
+        hidden_size=layer.hidden_size,
     )
-    del w13, w2
     layer._flashinfer_megamoe_mxfp4_weights = transformed
-    # Params become per-expert byte views of FlashInfer's tensors, so EPLB moves the kernel's weights in place.
-    (l1_w, l1_sf), (l2_w, l2_sf) = transformed
-    layer.w13_weight.data = _expert_byte_slabs(l1_w, num_local, "w13_weight")
-    layer.w13_weight_scale_inv.data = _expert_byte_slabs(
-        l1_sf, num_local, "w13_weight_scale_inv"
-    )
-    layer.w2_weight.data = _expert_byte_slabs(l2_w, num_local, "w2_weight")
-    layer.w2_weight_scale_inv.data = _expert_byte_slabs(
-        l2_sf, num_local, "w2_weight_scale_inv"
-    )
+    # Undo FlashInfer's logical weight transpose for EPLB. Scales are already
+    # flat per expert. All four views share storage with the kernel.
+    (w13, s13), (w2, s2) = transformed
+    num_local = w13.shape[0]
+    layer.w13_weight.data = w13.transpose(1, 2).view(torch.uint8).view(num_local, -1)
+    layer.w2_weight.data = w2.transpose(1, 2).view(torch.uint8).view(num_local, -1)
+    layer.w13_weight_scale_inv.data = s13.view(torch.uint8)
+    layer.w2_weight_scale_inv.data = s2.view(torch.uint8)
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
