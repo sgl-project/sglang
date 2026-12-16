@@ -5468,7 +5468,7 @@ class Scheduler(
             adder.chunked_req_limit = self.schedule_planner.chunked_req_limit(
                 resumed_req,
                 self.waiting_queue,
-                adder.rem_chunk_tokens or 0,
+                adder.chunk_reservation_budget(),
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
