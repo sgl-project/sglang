@@ -143,6 +143,16 @@ class DynamicChunkSizer:
 
         return predicted_size
 
+    def _release_probe_request(self, req: Req) -> None:
+        """Return a probe request's KV row, recurrent state and tree lock."""
+        if req.kv.holds_kv or req.kv.holds_mamba:
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
+        # release_kv_cache drops the lock with the KV row; a probe that stopped
+        # before allocating one still holds it.
+        if req.lock is not None:
+            self.tree_cache.unlock(req.lock)
+            req.lock = None
+
     def _profile_prefill_latency(self) -> Tuple[List[int], List[float]]:
         from sglang.srt.model_executor.runner_utils.buffers import (
             allocate_pp_proxy_tensors,
@@ -196,51 +206,51 @@ class DynamicChunkSizer:
             req.lock = self.tree_cache.lock(req.last_node)
             req.extend_end = len(req.full_untruncated_fill_ids)
 
-            # Prepare batch
-            batch = ScheduleBatch.init_new(
-                [req],
-                self.req_to_token_pool,
-                self.token_to_kv_pool_allocator,
-                self.tree_cache,
-                self.model_config,
-                self.spec_algorithm,
-            )
-
-            current_seq_len = req.extend_end
-
-            if is_dp_attention_enabled():
-                # Profiling runs one request on this rank; other DP ranks report 0.
-                global_num_tokens = [0] * get_parallel().attn_dp_size
-                dp_rank = get_parallel().attn_dp_rank
-                global_num_tokens[dp_rank] = current_seq_len
-                batch.global_num_tokens = global_num_tokens
-                batch.global_num_tokens_for_logprob = global_num_tokens
-
-            # Keyed and shaped like the runner's PP buffers.
-            with torch.device(self.device):
-                proxy_tensors = allocate_pp_proxy_tensors(
-                    max_num_tokens=current_seq_len,
-                    max_hidden_tokens=current_seq_len,
-                    hidden_size=model_config.hidden_size,
-                    dtype=model_config.dtype,
-                    hc_hidden_size=getattr(model_config, "hc_hidden_size", None),
-                    pp_proxy_topk_size=model_runner.get_pp_proxy_topk_size(),
-                    pp_proxy_residual_num_blocks=(
-                        model_runner.get_pp_proxy_residual_num_blocks()
-                    ),
+            try:
+                # Prepare batch
+                batch = ScheduleBatch.init_new(
+                    [req],
+                    self.req_to_token_pool,
+                    self.token_to_kv_pool_allocator,
+                    self.tree_cache,
+                    self.model_config,
+                    self.spec_algorithm,
                 )
 
-            pp_proxy = PPProxyTensors(proxy_tensors)
+                current_seq_len = req.extend_end
 
-            # Measure latency with device synchronization for accurate timing
-            device_module = get_device_module()
-            # Synchronize before starting timing to ensure clean measurement
-            device_module.synchronize()
+                if is_dp_attention_enabled():
+                    # Profiling runs one request on this rank; other DP ranks report 0.
+                    global_num_tokens = [0] * get_parallel().attn_dp_size
+                    dp_rank = get_parallel().attn_dp_rank
+                    global_num_tokens[dp_rank] = current_seq_len
+                    batch.global_num_tokens = global_num_tokens
+                    batch.global_num_tokens_for_logprob = global_num_tokens
 
-            start = time.perf_counter()
-            batch.prepare_for_extend()
+                # Keyed and shaped like the runner's PP buffers.
+                with torch.device(self.device):
+                    proxy_tensors = allocate_pp_proxy_tensors(
+                        max_num_tokens=current_seq_len,
+                        max_hidden_tokens=current_seq_len,
+                        hidden_size=model_config.hidden_size,
+                        dtype=model_config.dtype,
+                        hc_hidden_size=getattr(model_config, "hc_hidden_size", None),
+                        pp_proxy_topk_size=model_runner.get_pp_proxy_topk_size(),
+                        pp_proxy_residual_num_blocks=(
+                            model_runner.get_pp_proxy_residual_num_blocks()
+                        ),
+                    )
 
-            try:
+                pp_proxy = PPProxyTensors(proxy_tensors)
+
+                # Measure latency with device synchronization for accurate timing
+                device_module = get_device_module()
+                # Synchronize before starting timing to ensure clean measurement
+                device_module.synchronize()
+
+                start = time.perf_counter()
+                batch.prepare_for_extend()
+
                 # Resolve deferred H2D: prepare_for_extend now leaves input_ids=None
                 if batch.input_ids is None and batch.prefill_input_ids_cpu is not None:
                     batch.input_ids = batch.prefill_input_ids_cpu.to(
@@ -267,9 +277,9 @@ class DynamicChunkSizer:
                 seq_lens.append(len(input_ids))
                 latencies.append(latency_ms)
             finally:
-                # Profiling failures disable the predictor; they must still
-                # return the synthetic request's KV and recurrent state.
-                release_kv_cache(req, self.tree_cache, checkpoint=False)
+                # Profiling failures disable the predictor; they must still return
+                # what the synthetic request took, wherever the probe stopped.
+                self._release_probe_request(req)
 
         logger.info(
             f"[PP Dynamic Chunk] [PP0] Profiled {len(seq_lens)} samples: "
