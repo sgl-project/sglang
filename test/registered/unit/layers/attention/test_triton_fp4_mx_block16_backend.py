@@ -79,6 +79,33 @@ def _make_layer(
     )
 
 
+class _TritonBackendHarness(TritonAttnBackend):
+    def __init__(self, **attrs):
+        self.__dict__.update(attrs)
+
+
+class _HybridPoolHarness(HybridLinearKVPool):
+    def __init__(self, full_kv_pool):
+        self.full_kv_pool = full_kv_pool
+
+
+class _RoutedCacheHarness(RoutedKVCache):
+    def __init__(self, owner_view):
+        self._owner_view = owner_view
+
+
+class _SWAKVPoolHarness(SWAKVPool):
+    def __init__(self, *, full_layer_nums, full_kv_pool, swa_kv_pool):
+        self.full_layer_nums = full_layer_nums
+        self.full_kv_pool = full_kv_pool
+        self.swa_kv_pool = swa_kv_pool
+
+
+class _MiniMaxSparsePoolHarness(MiniMaxSparseKVPool):
+    def __init__(self, main_pool):
+        self.main_pool = main_pool
+
+
 def _make_backend(
     pool,
     *,
@@ -92,7 +119,7 @@ def _make_backend(
     use_verify_gfx115=False,
     enable_lean_attention=False,
 ):
-    backend = TritonAttnBackend.__new__(TritonAttnBackend)
+    backend = _TritonBackendHarness()
     backend.device = torch.device("cpu")
     backend.token_to_kv_pool = pool
     backend.page_size = 1
@@ -117,6 +144,7 @@ def _make_backend(
     backend.window_lengths = {}
     backend.is_draft_runner = False
     backend.is_gfx950_m31_draft = False
+    backend._use_dflash_draft_verify = False
     backend.draft_bf16_dot = False
     backend.req_to_token_pool = SimpleNamespace(size=16)
 
@@ -177,24 +205,11 @@ def _make_decode_batch(*, batch_size=2):
 def test_get_v_head_dim_skips_full_pool_dequant_across_pool_wrappers():
     pool = _make_fp4_pool(size=32, head_num=2, head_dim=64, layer_num=2)
 
-    hybrid = object.__new__(HybridLinearKVPool)
-    hybrid.full_kv_pool = pool
-
-    routed = object.__new__(RoutedKVCache)
-    routed._owner_view = pool
-
-    swa_full = object.__new__(SWAKVPool)
-    swa_full.full_layer_nums = 1
-    swa_full.full_kv_pool = pool
-    swa_full.swa_kv_pool = pool
-
-    swa_only = object.__new__(SWAKVPool)
-    swa_only.full_layer_nums = 0
-    swa_only.full_kv_pool = None
-    swa_only.swa_kv_pool = pool
-
-    sparse = object.__new__(MiniMaxSparseKVPool)
-    sparse.main_pool = pool
+    hybrid = _HybridPoolHarness(full_kv_pool=pool)
+    routed = _RoutedCacheHarness(owner_view=pool)
+    swa_full = _SWAKVPoolHarness(full_layer_nums=1, full_kv_pool=pool, swa_kv_pool=pool)
+    swa_only = _SWAKVPoolHarness(full_layer_nums=0, full_kv_pool=None, swa_kv_pool=pool)
+    sparse = _MiniMaxSparsePoolHarness(main_pool=pool)
 
     with (
         patch.object(pool, "_get_value_buffer", side_effect=_forbid_full_pool_dequant),
@@ -208,10 +223,11 @@ def test_get_v_head_dim_skips_full_pool_dequant_across_pool_wrappers():
         assert sparse.get_v_head_dim() == 64
 
         # Also exercise TritonAttnBackend._value_widths() on both plain and mambaish paths.
-        backend = TritonAttnBackend.__new__(TritonAttnBackend)
-        backend.runner_ids = SimpleNamespace(window_sub_pools=())
-        backend.use_mla = False
-        backend.sliding_window_size = None
+        backend = _TritonBackendHarness(
+            runner_ids=SimpleNamespace(window_sub_pools=()),
+            use_mla=False,
+            sliding_window_size=None,
+        )
         model_config = SimpleNamespace(v_head_dim=64, swa_v_head_dim=64)
 
         with patch.object(triton_backend_mod, "mambaish_config", return_value=None):

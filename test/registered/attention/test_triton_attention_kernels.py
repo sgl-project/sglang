@@ -2178,8 +2178,11 @@ class TestTritonAttention(CustomTestCase):
         k_ref = pool.get_key_buffer(0)
         v_ref = pool.get_value_buffer(0)
 
-        backend = object.__new__(TritonAttnBackend)
-        backend.token_to_kv_pool = pool
+        class _TritonBackendHarness(TritonAttnBackend):
+            def __init__(self, kv_pool):
+                self.token_to_kv_pool = kv_pool
+
+        backend = _TritonBackendHarness(pool)
 
         def _forbid_full_pool_dequant(*args, **kwargs):
             raise AssertionError(
