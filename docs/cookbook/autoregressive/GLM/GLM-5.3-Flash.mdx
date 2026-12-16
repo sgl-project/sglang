@@ -526,6 +526,8 @@ sglang serve \
 
 </Accordion>
 
+On Hopper, `SGLANG_OPT_GLM53_KDA_PTPC_MODULES=qkv_proj,f_a_proj,g_a_proj` enables experimental FP8 KDA input projections. With interleaved prefill CP, eligible batches quantize local activations before AllGather. Other batches use the BF16 gather path.
+
 ### 3.6 PD disaggregation (preview)
 
 PD splits prefill and decode into separate server groups behind a router. For this hybrid model, the transfer moves both the paged DSA KV and the KDA recurrent state.
