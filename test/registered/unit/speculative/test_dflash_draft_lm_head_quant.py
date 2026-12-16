@@ -471,7 +471,9 @@ def test_worker_maybe_build_draft_sampler_wiring():
             worker_mod, "prepare_dflash_draft_lm_head", return_value=fake_cache
         ) as prep_mock,
         mock.patch.object(
-            worker_mod, "_SelectorDraftSampler", return_value="selector_sampler"
+            worker_mod.DFlashWorkerV2,
+            "_selector_sampler_cls",
+            return_value="selector_sampler",
         ),
     ):
         assert selector_worker._maybe_build_draft_sampler() == "selector_sampler"
@@ -490,7 +492,9 @@ def test_worker_maybe_build_draft_sampler_wiring():
             worker_mod, "prepare_dflash_draft_lm_head", return_value=fake_cache
         ) as prep_mock,
         mock.patch.object(
-            worker_mod, "_SelectorDraftSampler", return_value="fused_selector_sampler"
+            worker_mod.DFlashWorkerV2,
+            "_selector_sampler_cls",
+            return_value="fused_selector_sampler",
         ),
         mock.patch.object(worker_mod.logger, "warning") as warn_mock,
     ):
