@@ -13,17 +13,76 @@ PYTHONPATH=python python -m pytest -q test/registered/unit/dllm/test_fdfo_overla
 PYTHONPATH=python:test/registered/unit/dllm python benchmark/dllm/check_dllm_dependency.py
 ```
 
-The dependency replay uses synthetic logits. It can expose extra launches when rows finish at different times. Measure throughput separately on an idle GPU.
+The dependency replay uses synthetic logits. It can expose extra launches when rows finish at different times.
+
+### Benchmark overlap
+
+Run [bench_fdfo_overlap.py](bench_fdfo_overlap.py) from the repository root on an idle CUDA GPU. Set `SHAREGPT_JSON` to a local ShareGPT dataset. Omit `--run` to preview the first repetition without launching a server. The server loads trusted model code.
 
 ```sh
-CUDA_VISIBLE_DEVICES=0 python benchmark/dllm/ab_dllm_overlap.py --run \
-  --model inclusionAI/LLaDA2.1-mini --dataset "$SHAREGPT_JSON" \
-  --concurrency 32 --prompts 50 --length 512 --pairs 2 --port 30343
+# Run LowConfidence once with overlap enabled.
+python benchmark/dllm/bench_fdfo_overlap.py --run --dataset "$SHAREGPT_JSON" \
+  --dllm-algorithm LowConfidence --overlap on
+
+# Compare two pairs with the default vectorized JointThreshold configuration.
+python benchmark/dllm/bench_fdfo_overlap.py --run --dataset "$SHAREGPT_JSON" \
+  --overlap both --repeats 2 --concurrency 32 --prompts 50 --length 512
 ```
 
-The harness starts a fresh server for each arm and alternates the order across pairs. Reserve two consecutive loopback ports per pair starting at `--port`. Omit `--run` to inspect the first pair of commands. The server loads trusted model code. Both arms use vectorized JointThreshold with block size 32, FDFO, FlashInfer, full decode graphs and no radix cache. Only the baseline passes `--disable-overlap-schedule`.
+| `--overlap` | Default repetitions | `summary.json` |
+|---|---:|---|
+| `on` or `off` | 1 | Per-run metrics and median output tokens/s |
+| `both` (default) | 6 pairs | Paired rates, median throughput change and text differences |
 
-The default fixes output length. Use `--respect-eos` for normal stopping. Compare the paired output rates in `summary.json` and inspect text differences separately. The ShareGPT benchmark does not grade answers.
+`--repeats` controls repetitions in any mode. Each launch uses a fresh server and a distinct loopback port starting at `--port`. Paired runs alternate the order. The benchmark verifies the algorithm and effective overlap setting via `/server_info` before sending traffic.
+
+Pass `--dllm-algorithm-config path/to/config.yaml` to use your own settings. By default, JointThreshold uses [joint_threshold.yaml](joint_threshold.yaml) to keep vectorized decoding enabled in both modes. Other algorithms use their server defaults. All runs use FDFO, FlashInfer, full decode graphs and no radix cache.
+
+The default fixes output length. Use `--respect-eos` for normal stopping. This ShareGPT workload measures serving performance and does not grade answers.
+
+### Add an algorithm
+
+For fixed-width CUDA FDFO, implement `DeviceStepAlgorithm` and export your class as `Algorithm`. SGLang discovers the class by name. The same device step works with overlap on or off. This path requires a model that supports the algorithm, without separate context encoding, speculative decoding or attention data parallelism.
+
+Save this example as `python/sglang/srt/dllm/algorithm/fill_masks.py`. It fills every mutable mask on the first forward and refreshes KV on the next.
+
+```python
+import torch
+
+from sglang.srt.dllm.algorithm.base import DeviceStepAlgorithm, while_masked
+
+
+class FillMasks(DeviceStepAlgorithm):
+    can_lookahead = staticmethod(while_masked)
+
+    def init_device_state(self, batch):
+        return {"prompt": self._prompt_mask(batch)}
+
+    def step_device(self, batch, full_logits, state):
+        ids = batch.input_ids.view(batch.batch_size, self.block_size)
+        masked = (ids == self.mask_id) & ~state["prompt"]
+        done = ~masked.any(dim=1)  # KV covers the input to this forward.
+
+        # Pick the best non-mask token, preserving prompt and committed IDs.
+        best, alt = full_logits.topk(2, dim=-1).indices.unbind(-1)
+        picks = torch.where(best == self.mask_id, alt, best)
+        ids.copy_(torch.where(masked, picks.view_as(ids), ids))
+        return done
+
+
+Algorithm = FillMasks
+```
+
+- **Required** — `step_device` updates the input IDs and returns one GPU boolean per row. Compute `done` from the input here because a forward that changes tokens still owes a KV refresh. Avoid `.item()`, `.tolist()` and Python branches on GPU tensors.
+- **Optional state** — `init_device_state` returns tensors with the batch dimension first. The scheduler keeps them with each block across batch reordering. Omit this method for stateless algorithms such as [LowConfidence](../../python/sglang/srt/dllm/algorithm/low_confidence.py). [JointThreshold](../../python/sglang/srt/dllm/algorithm/joint_threshold.py) also carries its edit counter and completion flag.
+- **Optional lookahead** — Use `while_masked` only when a mutable mask in the input guarantees this step cannot finish the block. Otherwise omit `can_lookahead` and the scheduler will wait for this row's result while independent rows can proceed.
+
+After saving the example, run a small check on a compatible model.
+
+```sh
+python benchmark/dllm/bench_fdfo_overlap.py --run --dllm-algorithm FillMasks \
+  --overlap on --dataset "$SHAREGPT_JSON" --concurrency 2 --prompts 4 --length 64
+```
 
 ## DiffusionGemma serving measurements
 

@@ -1,18 +1,14 @@
-"""Run from the patched SGLang root on an otherwise idle CUDA GPU.
+"""Benchmark fixed-width FDFO with overlap on, off, or both.
 
-    python benchmark/dllm/ab_dllm_overlap.py --run --dataset /path/to/ShareGPT_V3_unfiltered_cleaned_split.json
-
-The default is a dry run. The two arms both use vectorized JointThreshold,
-FDFO, FlashInfer, full decode graphs, no radix cache and no profiling.
-Each paired trial starts a fresh server per arm. Runtime includes warmup
-in the process logs, but throughput excludes startup and warmup.
-Use --respect-eos if prior experiments allowed early EOS.
+From the SGLang root, use an idle CUDA GPU and a trusted checkpoint.
+Omit --run to inspect the commands for the first repetition.
 """
 
 import argparse
 import json
 import os
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -43,14 +39,14 @@ def commands(a, directory, tag, overlap):
         "--disable-radix-cache",
         "--dllm-fdfo",
         "--dllm-algorithm",
-        "JointThreshold",
-        "--dllm-algorithm-config",
-        str(directory / "joint.yaml"),
+        a.dllm_algorithm,
         "--cuda-graph-backend-decode",
         "full",
         "--max-running-requests",
         str(a.concurrency),
     ]
+    if a.dllm_algorithm_config:
+        server += ["--dllm-algorithm-config", a.dllm_algorithm_config]
     if not overlap:
         server.append("--disable-overlap-schedule")
     client = py + [
@@ -109,7 +105,7 @@ def stop(process):
         process.wait(timeout=30)
 
 
-def run_arm(a, directory, tag, overlap):
+def run_trial(a, directory, tag, overlap):
     server, client = commands(a, directory, tag, overlap)
     with socket.socket() as s:
         s.bind(("127.0.0.1", a.port))
@@ -124,7 +120,7 @@ def run_arm(a, directory, tag, overlap):
             expected = {
                 "disable_overlap_schedule": not overlap,
                 "dllm_fdfo": True,
-                "dllm_algorithm": "JointThreshold",
+                "dllm_algorithm": a.dllm_algorithm,
                 "disable_radix_cache": True,
                 "attention_backend": "flashinfer",
                 "max_running_requests": a.concurrency,
@@ -157,19 +153,7 @@ def run_arm(a, directory, tag, overlap):
     return raw
 
 
-def compare(baseline, overlap):
-    if baseline["input_lens"] != overlap["input_lens"]:
-        raise ValueError("different prompt lengths or order")
-    d = {
-        "delta_pct": 100
-        * (overlap["output_throughput"] / baseline["output_throughput"] - 1),
-        "different_texts": sum(
-            x != y
-            for x, y in zip(
-                baseline["generated_texts"], overlap["generated_texts"], strict=True
-            )
-        ),
-    }
+def metrics(raw):
     keys = [
         "completed",
         "duration",
@@ -180,9 +164,81 @@ def compare(baseline, overlap):
         "p95_e2e_latency_ms",
         "p95_tpot_ms",
     ]
-    for name, arm in [("off", baseline), ("on", overlap)]:
-        d[name] = {k: arm[k] for k in keys}
-    return d
+    return {k: raw[k] for k in keys}
+
+
+def compare(baseline, overlap):
+    if baseline["input_lens"] != overlap["input_lens"]:
+        raise ValueError("different prompt lengths or order")
+    return {
+        "off": metrics(baseline),
+        "on": metrics(overlap),
+        "delta_pct": 100
+        * (overlap["output_throughput"] / baseline["output_throughput"] - 1),
+        "different_texts": sum(
+            x != y
+            for x, y in zip(
+                baseline["generated_texts"], overlap["generated_texts"], strict=True
+            )
+        ),
+    }
+
+
+def trial_args(args, repeat, overlap):
+    # A just-stopped server may leave connections in TIME_WAIT.
+    trial = argparse.Namespace(**vars(args))
+    offset = 2 * repeat + int(overlap) if args.overlap == "both" else repeat
+    trial.port += offset
+    return trial
+
+
+def run_benchmark(args, directory):
+    paired = args.overlap == "both"
+    modes = (False, True) if paired else (args.overlap == "on",)
+    results = []
+    for i in range(args.repeats):
+        runs = {}
+        order = modes if i % 2 == 0 else reversed(modes)
+        for on in order:
+            trial = trial_args(args, i, on)
+            tag = f"{i + 1:02}-{'on' if on else 'off'}"
+            if not args.run:
+                for cmd in commands(trial, directory, tag, on):
+                    print(shlex.join(cmd))
+                continue
+            print("Running", tag, flush=True)
+            runs[on] = run_trial(trial, directory, tag, on)
+        if not args.run:
+            return
+
+        if paired:
+            results.append(compare(runs[False], runs[True]))
+            summary = {
+                "pairs": results,
+                "median_paired_delta_pct": median(p["delta_pct"] for p in results),
+            }
+        else:
+            results.append(metrics(runs[modes[0]]))
+            summary = {
+                "overlap": args.overlap,
+                "runs": results,
+                "median_output_throughput": median(
+                    r["output_throughput"] for r in results
+                ),
+            }
+        print(json.dumps(results[-1]), flush=True)
+        (directory / "summary.json").write_text(json.dumps(summary, indent=2))
+
+    if paired:
+        print(
+            "Median paired throughput change (%):", summary["median_paired_delta_pct"]
+        )
+        print(
+            "Pairs with text differences:",
+            sum(p["different_texts"] > 0 for p in results),
+        )
+    else:
+        print("Median output tokens/s:", summary["median_output_throughput"])
 
 
 def main():
@@ -198,33 +254,45 @@ def main():
         help="local ShareGPT JSON, otherwise use the benchmark's default HF dataset",
     )
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--pairs", type=int, default=6)
+    ap.add_argument("--dllm-algorithm", default="JointThreshold")
+    ap.add_argument("--dllm-algorithm-config", help="Path to the algorithm YAML")
+    ap.add_argument(
+        "--overlap",
+        choices=("on", "off", "both"),
+        default="both",
+        help="Run one mode or compare both (default)",
+    )
+    ap.add_argument(
+        "--repeats",
+        "--pairs",
+        type=int,
+        help="Repetitions (default: 6 pairs or 1 single-mode run)",
+    )
     ap.add_argument("--prompts", type=int, default=50)
     ap.add_argument("--length", type=int, default=512)
     ap.add_argument("--concurrency", type=int, default=32)
     ap.add_argument("--respect-eos", action="store_true")
     ap.add_argument(
-        "--port", type=int, default=30343, help="First of two ports per pair"
+        "--port", type=int, default=30343, help="First server port, one per launch"
     )
-    ap.add_argument("--out", default=time.strftime("dllm-ab-%Y%m%d-%H%M%S"))
+    ap.add_argument("--out", default=time.strftime("dllm-overlap-%Y%m%d-%H%M%S"))
     a = ap.parse_args()
-    if a.length < 4 or min(a.pairs, a.prompts, a.concurrency) < 1:
-        ap.error("positive pairs, prompts and concurrency and length >=4 required")
-    if a.port < 1 or a.port + 2 * a.pairs - 1 > 65535:
+    paired = a.overlap == "both"
+    if a.repeats is None:
+        a.repeats = 6 if paired else 1
+    if a.length < 4 or min(a.repeats, a.prompts, a.concurrency) < 1:
+        ap.error("positive repeats, prompts and concurrency and length >=4 required")
+    launches = a.repeats * (2 if paired else 1)
+    if a.port < 1 or a.port + launches - 1 > 65535:
         ap.error("the requested port range must fit within 1..65535")
 
-    def arm_args(pair, on):
-        # A just-stopped server may leave connections in TIME_WAIT.
-        args = argparse.Namespace(**vars(a))
-        args.port += 2 * pair + int(on)
-        return args
-
     directory = Path(a.out).resolve()
+    if a.dllm_algorithm_config is None and a.dllm_algorithm == "JointThreshold":
+        a.dllm_algorithm_config = str(Path(__file__).with_name("joint_threshold.yaml"))
+    if a.dllm_algorithm_config and not Path(a.dllm_algorithm_config).is_file():
+        ap.error(f"algorithm config not found: {a.dllm_algorithm_config}")
     if not a.run:
-        for on in (False, True):
-            for cmd in commands(arm_args(0, on), directory, "on" if on else "off", on):
-                print(shlex.join(cmd))
-        return
+        return run_benchmark(a, directory)
     if not Path("python/sglang/srt/dllm/overlap.py").is_file():
         ap.error("run from the root of the patched SGLang checkout")
     os.environ["PYTHONPATH"] = (
@@ -237,7 +305,11 @@ def main():
     if not torch.cuda.is_available():
         ap.error("CUDA required for --run")
     directory.mkdir(parents=True, exist_ok=False)
-    (directory / "joint.yaml").write_text("block_size: 32\nvectorized_decoding: true\n")
+    if a.dllm_algorithm_config:
+        # Freeze one copy for all launches and retain it with the results.
+        snapshot = directory / "algorithm.yaml"
+        shutil.copyfile(a.dllm_algorithm_config, snapshot)
+        a.dllm_algorithm_config = str(snapshot)
     (directory / "run.json").write_text(
         json.dumps(
             dict(
@@ -253,27 +325,7 @@ def main():
         )
     )
     print("Results:", directory, flush=True)
-    pairs = []
-    for i in range(a.pairs):
-        arms = {}
-        for on in (False, True) if i % 2 == 0 else (True, False):
-            tag = f"{i + 1:02}-{'on' if on else 'off'}"
-            print("Running", tag, flush=True)
-            arms[on] = run_arm(arm_args(i, on), directory, tag, on)
-        pair = compare(arms[False], arms[True])
-        pairs.append(pair)
-        print(json.dumps(pair), flush=True)
-        (directory / "summary.json").write_text(
-            json.dumps(
-                {
-                    "pairs": pairs,
-                    "median_paired_delta_pct": median(p["delta_pct"] for p in pairs),
-                },
-                indent=2,
-            )
-        )
-    print("Median paired throughput change (%):", median(p["delta_pct"] for p in pairs))
-    print("Pairs with text differences:", sum(p["different_texts"] > 0 for p in pairs))
+    run_benchmark(a, directory)
 
 
 if __name__ == "__main__":
