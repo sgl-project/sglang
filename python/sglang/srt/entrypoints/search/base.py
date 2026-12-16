@@ -16,6 +16,35 @@ def truncate_error_body(text: str, max_chars: int = MAX_ERROR_BODY_CHARS) -> str
     return text[: max_chars - 3].rstrip() + "..."
 
 
+def _covers(domain: str, rule: str) -> bool:
+    domain = domain.lower().lstrip(".")
+    rule = rule.lower().lstrip(".")
+    return domain == rule or domain.endswith("." + rule)
+
+
+def resolve_domain_filters(
+    domains: list[str] | None, exclude_domains: list[str] | None
+) -> tuple[list[str], list[str]] | None:
+    """Normalize a search allowlist/blocklist pair, or None when nothing is left.
+
+    Excluded domains are subtracted from the allowlist so a backend never has to
+    send both lists; None means the allowlist is exhausted and the caller must
+    return no results rather than run an unfiltered query.
+    """
+    allowed = [d.strip() for d in (domains or []) if isinstance(d, str) and d.strip()]
+    excluded = [
+        d.strip() for d in (exclude_domains or []) if isinstance(d, str) and d.strip()
+    ]
+    if domains and not allowed:
+        return None
+    if allowed and excluded:
+        allowed = [d for d in allowed if not any(_covers(d, ex) for ex in excluded)]
+        if not allowed:
+            return None
+        excluded = []
+    return allowed, excluded
+
+
 class SearchClientError(RuntimeError):
     """Base error raised when a native web search backend request fails."""
 

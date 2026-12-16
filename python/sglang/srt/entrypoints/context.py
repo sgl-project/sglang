@@ -2,9 +2,9 @@
 # Copied from vLLM
 import logging
 from abc import ABC, abstractmethod
-from typing import Union
+from typing import Any, Union
 
-import orjson
+import meteorjson
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +23,22 @@ from sglang.srt.entrypoints.harmony_utils import (
 from sglang.srt.entrypoints.tool import Tool
 
 
+def _builtin_tool_for(recipient: str | None) -> str | None:
+    """Return the builtin tool a Harmony recipient addresses, if any."""
+    if recipient is None:
+        return None
+    if recipient.startswith("browser."):
+        return "browser"
+    if recipient.startswith("python"):
+        return "python"
+    return None
+
+
 class ConversationContext(ABC):
+    # Scratch space for a Tool to keep its per-request state, since a tool
+    # instance is shared by every request the server serves.
+    tool_state: dict[str, Any]
+
     @abstractmethod
     def append_output(self, output) -> None:
         pass
@@ -44,6 +59,7 @@ class ConversationContext(ABC):
 class SimpleContext(ConversationContext):
     def __init__(self):
         self.last_output = None
+        self.tool_state = {}
 
     def append_output(self, output) -> None:
         self.last_output = output
@@ -63,11 +79,18 @@ class HarmonyContext(ConversationContext):
         self,
         messages: list,
         tool_sessions: dict[str, Union["ClientSession", Tool]],
+        *,
+        max_tool_calls: int | None = None,
     ):
         # TODO: Remove the hack of Union[ClientSession, Tool] by using MCP
         # when demo.
         self._messages = messages
         self.tool_sessions = tool_sessions
+        self.tool_state = {}
+        self.max_tool_calls = max_tool_calls
+        self.num_tool_calls = 0
+        # Indices into ``messages`` of tool calls this server will not dispatch.
+        self.unexecuted_tool_calls: set[int] = set()
 
         self.parser = get_streamable_parser_for_assistant()
         self.num_init_messages = len(messages)
@@ -99,8 +122,43 @@ class HarmonyContext(ConversationContext):
 
         else:
             output_msgs = output
+            # The next turn is a new completion that starts inside the assistant
+            # header, which the parser cannot reach from the <|call|> that ended
+            # the turn before it.
+            self.parser = get_streamable_parser_for_assistant()
 
         self._messages.extend(output_msgs)
+        self._record_unexecutable_tool_call()
+
+    def _record_unexecutable_tool_call(self) -> None:
+        """Flag a trailing tool call this server will not dispatch.
+
+        Harmony can ask for a tool the request never declared, or ask past the
+        request's ``max_tool_calls`` budget. A streaming response serializes the
+        call as soon as the turn ends, so the decision has to be recorded here,
+        before the caller sees the message.
+        """
+        if not self.messages:
+            return
+        tool_name = _builtin_tool_for(self.messages[-1].recipient)
+        if tool_name is None:
+            return
+        if tool_name in self.tool_sessions and (
+            self.max_tool_calls is None or self.num_tool_calls < self.max_tool_calls
+        ):
+            return
+        logger.warning(
+            "Not dispatching %s: the request did not declare the tool, or spent "
+            "its max_tool_calls budget",
+            self.messages[-1].recipient,
+        )
+        self.unexecuted_tool_calls.add(len(self.messages) - 1)
+
+    def ends_with_unexecuted_tool_call(self) -> bool:
+        """Whether the response stopped on a tool call, so it carries no answer."""
+        if not self.messages:
+            return False
+        return len(self.messages) - 1 in self.unexecuted_tool_calls
 
     def _record_finish_reason(self, meta_info: dict) -> None:
         # Last non-null wins: a builtin-tool continuation turn supersedes the
@@ -114,29 +172,29 @@ class HarmonyContext(ConversationContext):
         return self._messages
 
     def need_builtin_tool_call(self) -> bool:
-        if not self.messages:
+        if not self.messages or self.ends_with_unexecuted_tool_call():
             return False
-        last_msg = self.messages[-1]
-        recipient = last_msg.recipient
-        return recipient is not None and (
-            recipient.startswith("browser.") or recipient.startswith("python")
-        )
+        return _builtin_tool_for(self.messages[-1].recipient) is not None
 
     async def call_tool(self) -> list[Message]:
         if not self.messages:
             return []
         last_msg = self.messages[-1]
         recipient = last_msg.recipient
-        if recipient is not None:
-            if recipient.startswith("browser."):
-                return await self.call_search_tool(
-                    self.tool_sessions["browser"], last_msg
-                )
-            elif recipient.startswith("python"):
-                return await self.call_python_tool(
-                    self.tool_sessions["python"], last_msg
-                )
-        raise ValueError("No tool call found")
+        tool_name = _builtin_tool_for(recipient)
+        if tool_name is None:
+            raise ValueError("No tool call found")
+
+        tool_session = self.tool_sessions.get(tool_name)
+        if tool_session is None:
+            # need_builtin_tool_call() already refused this call; dispatching it
+            # anyway is a caller bug, not a missing-key lookup.
+            raise ValueError(f"No {tool_name} tool session for {recipient}")
+
+        self.num_tool_calls += 1
+        if tool_name == "browser":
+            return await self.call_search_tool(tool_session, last_msg)
+        return await self.call_python_tool(tool_session, last_msg)
 
     def render_for_completion(self) -> list[int]:
         return render_for_completion(self.messages)
@@ -147,7 +205,7 @@ class HarmonyContext(ConversationContext):
         if isinstance(tool_session, Tool):
             return await tool_session.get_result(self)
         tool_name = last_msg.recipient.split(".")[1]
-        args = orjson.loads(last_msg.content[0].text)
+        args = meteorjson.loads(last_msg.content[0].text)
         result = await tool_session.call_tool(tool_name, args)
         result_str = result.content[0].text
         content = TextContent(text=result_str)
@@ -246,6 +304,8 @@ class StreamingHarmonyContext(HarmonyContext):
             for tok in toks:
                 self.parser.process(tok)
             self.last_tok = toks[-1]
+
+        self._record_unexecutable_tool_call()
 
     def render_for_completion(self) -> list[int]:
         # now this list of tokens as next turn's starting tokens
