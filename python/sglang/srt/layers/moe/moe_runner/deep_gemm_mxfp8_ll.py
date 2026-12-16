@@ -82,8 +82,9 @@ def repack_pr823_mxfp8_scale(scale: torch.Tensor, num_tokens: int) -> torch.Tens
         .view(torch.int32)
         .squeeze(-1)
     )
-    # MN-major with the row stride TMA-aligned (a multiple of 4); rows past
-    # num_tokens stay zero.
+    # MN-major, row stride TMA-aligned (multiple of 4). The padding rows stay
+    # zero in the underlying storage: DeepGEMM requires the scale's M to equal
+    # the activation rows exactly and carries the alignment in the stride.
     aligned_rows = (num_tokens + _PACK_BYTES - 1) // _PACK_BYTES * _PACK_BYTES
     out = torch.zeros(
         (num_local_experts, aligned_rows, rk),
@@ -92,4 +93,4 @@ def repack_pr823_mxfp8_scale(scale: torch.Tensor, num_tokens: int) -> torch.Tens
     )
     out = out.transpose(1, 2).contiguous().transpose(1, 2)
     out[:, :num_tokens] = packs[:, :num_tokens]
-    return out
+    return out[:, :num_tokens]

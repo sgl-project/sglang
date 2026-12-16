@@ -63,10 +63,10 @@ class TestPr823Mxfp8ScaleRepack(CustomTestCase):
         self.assertGreaterEqual(stride[-1], (num_tokens + 3) // 4 * 4)
         self.assertEqual(stride[-1] % 4, 0)
         self.assertEqual(stride[-3], stride[-1] * rk)
-        self.assertEqual(packed.shape, (num_experts, stride[-1], rk))
+        # DeepGEMM requires the scale's M to equal the activation rows exactly;
+        # the alignment lives in the stride, not in extra rows.
+        self.assertEqual(packed.shape, (num_experts, num_tokens, rk))
         self.assertEqual(packed.dtype, torch.int32)
-        # Alignment padding rows must read as zero scales, not garbage.
-        self.assertTrue((packed[:, num_tokens:] == 0).all())
 
     def test_only_6d_uint8_takes_the_pr823_path(self):
         self.assertTrue(is_pr823_mxfp8_scale(torch.zeros(32, 4, 2, 4, 3, 2, dtype=torch.uint8)))
