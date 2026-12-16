@@ -25,9 +25,18 @@ def test_unquantized_linear_cpu_amx_opt_out(monkeypatch, use_cpu_amx):
         lambda layer, names: calls.append((layer, names)),
     )
     layer = torch.nn.Module()
-    method = linear.UnquantizedLinearMethod(use_cpu_amx=use_cpu_amx)
+    method = linear.UnquantizedLinearMethod()
+    method.use_cpu_amx = use_cpu_amx
     method.process_weights_after_loading(layer)
     assert calls == ([(layer, ["weight"])] if use_cpu_amx else [])
+
+
+def test_cpu_amx_default_is_inherited_without_super_init():
+    class SpecializedLinearMethod(linear.UnquantizedLinearMethod):
+        def __init__(self):
+            self.specialized = True
+
+    assert SpecializedLinearMethod().use_cpu_amx
 
 
 @pytest.mark.parametrize("is_cpu", [False, True])

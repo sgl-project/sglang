@@ -449,10 +449,9 @@ def apply_amx_packed_linear(
 
 
 class UnquantizedLinearMethod(LinearMethodBase):
-    """Linear method without quantization."""
+    """Linear method without quantization; FP32 scopes can opt out of CPU packing."""
 
-    def __init__(self, *, use_cpu_amx: bool = True) -> None:
-        self.use_cpu_amx = use_cpu_amx
+    use_cpu_amx: bool = True
 
     def create_weights(
         self,
