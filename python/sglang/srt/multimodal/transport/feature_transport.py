@@ -2,6 +2,7 @@
 
 import asyncio
 import functools
+import threading
 from typing import Iterable, List, Optional
 
 import torch
@@ -28,7 +29,7 @@ def keeps_mm_features_on_device(mm_feature_transport: str) -> bool:
 class MultimodalFeatureTransport:
     """Prepares a processor's features for the scheduler: on CPU or in GPU memory.
 
-    `cuda_ipc` holds a CUDA IPC pool for the processor's lifetime.
+    `cuda_ipc` holds a CUDA IPC pool from its first use.
     """
 
     def __init__(
@@ -46,10 +47,35 @@ class MultimodalFeatureTransport:
         self.use_ipc_pool_handle_cache = (
             self.use_cuda_ipc and envs.SGLANG_USE_IPC_POOL_HANDLE_CACHE.get()
         )
-        self.cudaipc_mmfeature_pool = (
-            _create_cuda_ipc_pool(base_gpu_id)
-            if self.use_cuda_ipc and not skip_mm_pool
-            else None
+        # Allocated by get_cuda_ipc_pool, never here: KV sizing reserves the pool as
+        # memory that arrives after the scheduler has read the GPU's free memory.
+        self.cudaipc_mmfeature_pool: Optional[MmItemMemoryPool] = None
+        self._owns_cuda_ipc_pool = self.use_cuda_ipc and not skip_mm_pool
+        self._base_gpu_id = base_gpu_id
+        self._cuda_ipc_pool_lock = threading.Lock()
+        if self._owns_cuda_ipc_pool:
+            # The reservation covers the pool, not this process's CUDA context;
+            # the context is created here, where KV sizing sees it as used memory.
+            _create_cuda_context(base_gpu_id)
+
+    def get_cuda_ipc_pool(self) -> Optional[MmItemMemoryPool]:
+        """The CUDA IPC pool, allocated by the first call; None without one."""
+        if self.cudaipc_mmfeature_pool is None and self._owns_cuda_ipc_pool:
+            with self._cuda_ipc_pool_lock:
+                if self.cudaipc_mmfeature_pool is None:
+                    self.cudaipc_mmfeature_pool = _create_cuda_ipc_pool(
+                        self._base_gpu_id
+                    )
+        return self.cudaipc_mmfeature_pool
+
+    def device_feature_budget_bytes(self) -> int:
+        """Bytes of GPU features this worker's transport pool holds at once."""
+        if not self.keep_mm_features_on_device:
+            return 0
+        if self.use_cuda_ipc and self.cudaipc_mmfeature_pool is None:
+            return 0
+        return get_mm_feature_pool_size_per_worker(
+            MM_FEATURE_CACHE_SIZE, get_serving().tokenizer_worker_num
         )
 
     def precompute_hashes_before_cpu_transfer(
@@ -115,11 +141,17 @@ class MultimodalFeatureTransport:
         if not tensor.is_cuda:
             return tensor
 
-        proxy = self.cudaipc_mmfeature_pool.wrap_tensor(
+        proxy = self.get_cuda_ipc_pool().wrap_tensor(
             tensor,
             use_pool_handle_cache=self.use_ipc_pool_handle_cache,
         )
         return proxy if proxy is not None else tensor.cpu()
+
+
+def _create_cuda_context(base_gpu_id: int) -> None:
+    # zeros, not empty: the first kernel loads its image into the context,
+    # about 90 MiB that an allocation alone leaves for after KV sizing (H200).
+    torch.zeros(1, dtype=torch.uint8, device=f"cuda:{base_gpu_id}")
 
 
 async def move_cuda_ipc_features_to_host(

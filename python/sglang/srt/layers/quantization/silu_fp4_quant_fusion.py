@@ -25,7 +25,8 @@ from sglang.srt.utils import print_info_once
 def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
     """Fuse SiLU+mul with down_proj's NVFP4 input quant. Kill switch: SGLANG_DISABLE_SILU_FP4_QUANT_FUSION=1."""
     if (
-        not get_platform().has_flashinfer
+        mlp.gate_up_proj is None
+        or not get_platform().has_flashinfer
         or envs.SGLANG_DISABLE_SILU_FP4_QUANT_FUSION.get()
     ):
         return
