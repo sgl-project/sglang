@@ -371,6 +371,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 virtual_num_pages=request_rows,
                 page_size=1,
                 lazy_compaction=False,
+                pads_inside_sink=True,
                 **band,
             )
             for name in roles.requests

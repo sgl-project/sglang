@@ -94,6 +94,7 @@ def test_model_and_request_contract(
         args,
     )
     assert (req.seed, req.num_inference_steps) == (67, 4)
+    assert req.quality == "lossless"
     assert req.allow_dynamic_batching is True
     obs = req.build_request_extra()["vla"]["observation"]
     assert obs["prompt"] == "pick"
@@ -102,7 +103,7 @@ def test_model_and_request_contract(
 
 
 @pytest.mark.parametrize("openpi", [False, True])
-def test_robotwin_can_disable_graph_per_request(tmp_path, openpi):
+def test_robotwin_request_options(tmp_path, openpi):
     args = make_server(tmp_path, normalized=False)
     observation = {
         "task": "lift",
@@ -112,11 +113,16 @@ def test_robotwin_can_disable_graph_per_request(tmp_path, openpi):
         "state": [0] * 14,
     }
     payload = (
-        {**observation, "enable_cuda_graph": False}
+        {**observation, "enable_cuda_graph": False, "quality": "high"}
         if openpi
-        else {"input": observation, "runtime": {"cuda_graph": False}}
+        else {
+            "input": observation,
+            "runtime": {"cuda_graph": False},
+            "parameters": {"quality": "high"},
+        }
     )
     req = build_action_sampling_params(payload, args)
+    assert req.quality == "high"
     assert req.build_request_extra()["vla"]["options"]["enable_cuda_graph"] is False
 
 
@@ -217,6 +223,8 @@ def test_rejects_incompatible_robot_calibration(tmp_path, override):
         ({"prompt": " "}, "prompt"),
         ({"seed": [1, 2]}, "seed"),
         ({"num_inference_steps": 0}, "num_inference_steps"),
+        ({"quality": "fast"}, "quality"),
+        ({"quality": []}, "quality"),
     ],
 )
 def test_invalid_observation(tmp_path, override, match):
