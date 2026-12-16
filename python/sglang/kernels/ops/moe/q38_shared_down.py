@@ -13,8 +13,6 @@ FC chain gets PDL (MOEC1 / TOPX1 pdlep).
   steps in order, then one RN rounding to BF16: the instruction and K order of cuBLAS's sm80 tensor-op kernel.
 """
 
-from __future__ import annotations
-
 import os
 from typing import Optional
 
