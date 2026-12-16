@@ -3,6 +3,7 @@ import unittest
 
 import requests
 
+from sglang.test.ascend.e2e.gen_dataset_fixed_len import generate_gsm8k_dataset
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME, check_role
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     AISBENCHMARK,
@@ -10,7 +11,6 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
     GLM_5_3_W8A8_MODEL_PATH,
     GSM8K_DATASET_TEST_FILE,
     TestNpuPerfMultiNodePdSepTestCaseBase,
-    generate_gsm8k_dataset,
     logger,
 )
 from sglang.test.ascend.test_ascend_utils import (
