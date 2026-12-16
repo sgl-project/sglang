@@ -18,14 +18,16 @@ import tempfile
 import torch
 import torch.distributed as dist
 
-from sglang.srt.environ import envs
-
 from sglang.srt.distributed.device_communicators.cuda_wrapper import find_loaded_library
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
 _SRC = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "finalize_allreduce.hip"
+)
+_SRC_TP8_COLS = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "finalize_allreduce_tp8_cols.hip"
 )
 _MAX_NR = 8
 _HIDDEN = 4096
@@ -83,7 +85,11 @@ class _FillArgs(ctypes.Structure):
     _fields_ = [("p", ctypes.c_void_p), ("n16", ctypes.c_uint64)]
 
 
-assert ctypes.sizeof(_Args) == 144 and ctypes.sizeof(_Tp8ColsArgs) == 144 and ctypes.sizeof(_FillArgs) == 16
+assert (
+    ctypes.sizeof(_Args) == 144
+    and ctypes.sizeof(_Tp8ColsArgs) == 144
+    and ctypes.sizeof(_FillArgs) == 16
+)
 
 _hip = None
 
@@ -189,7 +195,11 @@ class MuseFinalizeAllreduce:
             if tp8_cols is None:
                 tp8_cols = envs.SGLANG_ROCM_MUSE_TP8_COLS_FINALIZE_AR.get()
             self.tp8_cols = bool(tp8_cols and self.nr == 8 and arch == "gfx950")
-            self.max_rows = int(max_rows) if max_rows is not None else (1024 if self.tp8_cols else 512)
+            self.max_rows = (
+                int(max_rows)
+                if max_rows is not None
+                else (1024 if self.tp8_cols else 512)
+            )
             src = _SRC_TP8_COLS if self.tp8_cols else _SRC
             co = _build(arch, sqrt, self.nr, src=src)
             module = ctypes.c_void_p()
