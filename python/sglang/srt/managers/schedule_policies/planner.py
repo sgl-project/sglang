@@ -80,11 +80,6 @@ class ForcedChunkSkip:
         self._rng = random.Random(0)
         self._in_a_row = 0
 
-    @classmethod
-    def from_env(cls) -> Optional[ForcedChunkSkip]:
-        prob = envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
-        return cls(prob) if prob > 0 else None
-
     def skips(self) -> bool:
         if (
             self._in_a_row < FORCED_SKIP_MAX_IN_A_ROW
@@ -218,7 +213,9 @@ class SchedulePlanner:
         self._fcfs_fallback = FcfsRanker()
         self._priority_fcfs = FcfsRanker(priority_sign)
         self._waiting_prefix_refresh_calls = 0
-        self._forced_skip = ForcedChunkSkip.from_env()
+        self._forced_skip = ForcedChunkSkip(
+            envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
+        )
 
         self._in_batch_prefix_tree = RadixCache.create_simulated()
 
@@ -538,7 +535,7 @@ class SchedulePlanner:
     ) -> int:
         """The most tokens the chunked request may take this pass out of
         ``budget``; 0 skips it."""
-        if self._forced_skip is not None and self._forced_skip.skips():
+        if self._forced_skip.skips():
             return 0
         if not self.ranker.ranks_by_prefill_work or budget < 2 * page_size:
             return budget

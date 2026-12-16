@@ -290,7 +290,7 @@ class PrefillAdder:
         if self.dllm_config is not None:
             self._init_dllm_meta(dllm_config)
 
-        if self.rem_chunk_tokens is not None:
+        if self.has_chunk_budget:
             self.rem_chunk_tokens -= num_mixed_decode_tokens
         self.memory_budget = create_prefill_budget(
             token_to_kv_pool_allocator,
@@ -614,7 +614,7 @@ class PrefillAdder:
             if self.rem_dllm_tokens <= 0:
                 return AddReqResult.OTHER
         else:
-            if self.rem_chunk_tokens is not None and self.rem_chunk_tokens <= 0:
+            if self.has_chunk_budget and self.rem_chunk_tokens <= 0:
                 return AddReqResult.OTHER
 
         return AddReqResult.CONTINUE
@@ -689,7 +689,7 @@ class PrefillAdder:
 
         if self.dllm_config is not None:
             self.rem_dllm_tokens -= compute_charge
-        elif self.rem_chunk_tokens is not None:
+        elif self.has_chunk_budget:
             self.rem_chunk_tokens -= compute_charge
 
         # reprocessed_log_* is a subset of log_*; metrics_reporter subtracts it
@@ -1558,7 +1558,7 @@ class PrefillAdder:
 
         # Without chunking, allow the first request even above the input cap.
         if (
-            self.rem_chunk_tokens is None
+            not self.has_chunk_budget
             and self.can_run_list
             and input_tokens >= self.rem_input_tokens
         ):
