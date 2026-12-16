@@ -281,13 +281,15 @@ class StaticKVStorage:
         *,
         make_room: Callable[[int], Any],
         receive: bool = False,
+        decode: bool = False,
     ) -> Optional[torch.Tensor]:
+        # ``receive`` needs nothing here: static pages never move.
         make_room(num_tokens)
-        if receive or not self._allocator.need_sort:
-            return self._allocator.alloc(num_tokens)
-        # Under need_sort (PD), only receives take the head of the free list, so
-        # a received range stays contiguous: one transfer descriptor per run.
-        return self._allocator.alloc_tail(num_tokens)
+        if decode and self._allocator.need_sort:
+            # Decode steps only: they stay clear of the head, where KV receives land.
+            # Prefill extends a cached prefix turn by turn, which the tail would split.
+            return self._allocator.alloc_tail(num_tokens)
+        return self._allocator.alloc(num_tokens)
 
     def take_extend(
         self,

@@ -270,9 +270,11 @@ class KVStorage:
         *,
         make_room: Callable[[int], Any],
         receive: bool = False,
+        decode: bool = False,
     ) -> Optional[torch.Tensor]:
         """Owner token ids, one per token (page size 1); None when they do not
-        fit. ``receive``: a network receive writes them first."""
+        fit. ``receive``: a network receive writes them first. ``decode``: a
+        decode step takes them; only a static pool acts on it."""
 
         make_room(num_tokens)
         return self._allocator.alloc(num_tokens, _consumer(receive))

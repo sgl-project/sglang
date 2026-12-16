@@ -229,9 +229,11 @@ def _room_in(tree_cache: BasePrefixCache):
 def alloc_token_slots(
     tree_cache: BasePrefixCache,
     num_tokens: int,
+    *,
+    decode: bool = False,
 ):
     out_cache_loc = _storage(tree_cache).take_tokens(
-        num_tokens, make_room=_room_in(tree_cache)
+        num_tokens, make_room=_room_in(tree_cache), decode=decode
     )
 
     if out_cache_loc is None:
@@ -789,7 +791,9 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
     fused_write = False
     if page_size == 1:
         # Non-paged allocation
-        out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
+        out_cache_loc = alloc_token_slots(
+            batch.tree_cache, bs * token_per_req, decode=True
+        )
     elif (
         _is_cuda
         and token_per_req == 1
@@ -1024,7 +1028,9 @@ def alloc_for_spec_decode(
 
     if num_needed_tokens > 0:
         if tree_cache.token_to_kv_pool_allocator.page_size == 1:
-            out_cache_loc = alloc_token_slots(tree_cache, num_needed_tokens)
+            out_cache_loc = alloc_token_slots(
+                tree_cache, num_needed_tokens, decode=True
+            )
         else:
             last_loc = get_last_loc(
                 req_to_token_pool.req_to_token, req_pool_indices, cur_kv_lens
