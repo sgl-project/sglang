@@ -212,6 +212,59 @@ def test_megamoe_tuning_failure_destroys_temporary_layer(monkeypatch, failure):
     )
 
 
+def _startup_tuning_fixture(monkeypatch, *, group, group_world_size):
+    module, forward, tensors, mega, calls = _profile_fixture(
+        monkeypatch, world_size=2, num_tokens=2
+    )
+    forward.bootstrap = types.SimpleNamespace(world_size=2, rank=1, process_group=group)
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        dist,
+        "get_world_size",
+        lambda group=None: group_world_size if group is not None else 4,
+    )
+    monkeypatch.setattr(forward, "_common_tokens", lambda _tensors: tensors.num_tokens)
+    monkeypatch.setattr(
+        module,
+        "_active_context",
+        types.SimpleNamespace(decode_num_tokens=2, prefill_num_tokens=4),
+    )
+    prepared = []
+
+    def fake_prepare(_mega, _tensors, capacity):
+        prepared.append(capacity)
+        forward.workspaces[capacity] = object()
+
+    monkeypatch.setattr(forward, "_prepare_profile", fake_prepare)
+    return forward, tensors, mega, calls, prepared
+
+
+def test_megamoe_startup_tuning_accepts_ep_subgroup(monkeypatch):
+    ep_group = object()
+    forward, tensors, mega, calls, prepared = _startup_tuning_fixture(
+        monkeypatch, group=ep_group, group_world_size=2
+    )
+
+    output = forward(mega, tensors)
+
+    assert prepared == [1, 2, 4]
+    assert torch.equal(output, tensors.hidden_states)
+    assert calls == [(tensors, forward.workspaces[2])]
+
+
+def test_megamoe_startup_tuning_rejects_mismatched_process_group(monkeypatch):
+    ep_group = object()
+    forward, tensors, mega, _, prepared = _startup_tuning_fixture(
+        monkeypatch, group=ep_group, group_world_size=1
+    )
+
+    with pytest.raises(RuntimeError, match="process group to span 2 ranks"):
+        forward(mega, tensors)
+    assert prepared == []
+
+
 def test_adapter_keeps_router_ids_int32(monkeypatch):
     module = _load_megamoe_module(monkeypatch)
 
