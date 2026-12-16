@@ -1917,7 +1917,9 @@ def megakernel_tensor_graph_variants(
     model: torch.nn.Module, existing: Optional[AttentionGraphVariants]
 ) -> Optional[AttentionGraphVariants]:
     installed = _installed(model)
-    entry = None if installed is None else installed.tensor_entry
+    # Sampler-only DSpark adapters can supply a built sampler without a
+    # tensor graph entry. Leave the runner's existing variants intact.
+    entry = getattr(installed, "tensor_entry", None)
     return (
         entry.graph_variants() if existing is None and entry is not None else existing
     )
@@ -1927,16 +1929,14 @@ def megakernel_can_run_graph(
     model: torch.nn.Module, forward_batch: ForwardBatch
 ) -> bool:
     installed = _installed(model)
-    if (
-        installed is None
-        or installed.tensor_entry is None
-        or not _decode_entry_kind(installed.built)
-    ):
+    entry = getattr(installed, "tensor_entry", None)
+    if entry is None or not _decode_entry_kind(installed.built):
         return True
-    return installed.tensor_entry.can_run_graph(installed.built, forward_batch)
+    return entry.can_run_graph(installed.built, forward_batch)
 
 
 def configure_megakernel_aux(model: torch.nn.Module, layer_ids: Any) -> None:
     installed = _installed(model)
-    if installed is not None and installed.tensor_entry is not None:
-        installed.tensor_entry.configure_aux(installed.built, layer_ids)
+    entry = getattr(installed, "tensor_entry", None)
+    if entry is not None:
+        entry.configure_aux(installed.built, layer_ids)

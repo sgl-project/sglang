@@ -202,6 +202,18 @@ class TestMegakernelRuntime(CustomTestCase):
                 archs=["EagleDraft"], is_draft=True, gathered=fewer_entries_on_rank_1
             )
 
+    def test_sampler_without_tensor_entry_keeps_the_runner_graphs(self):
+        sampler = SimpleNamespace(draft_sampler=object(), graph_variants=None)
+        model = torch.nn.Module()
+        model._megakernel = SimpleNamespace(built=sampler, prepare=None)
+        self.assertIs(binding.built_megakernel(model), sampler)
+        for variants in (None, object()):
+            self.assertIs(
+                binding.megakernel_tensor_graph_variants(model, variants), variants
+            )
+        self.assertTrue(binding.megakernel_can_run_graph(model, batch(1)))
+        binding.configure_megakernel_aux(model, [0])
+
     def test_graph_variants_reach_a_runner_only_when_every_rank_offers_the_same(self):
         """A runner captures one graph per label of the variants offered it, so ranks
         offering other runners or labels would wait in different collectives."""
