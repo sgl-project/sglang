@@ -115,6 +115,14 @@ class _DummyDisaggOverlapScheduler(SchedulerDisaggregationPrefillMixin):
     def _apply_war_barrier(self) -> None:
         self.actions.append(("barrier", None))
 
+    def is_disagg_prefill_batch_result_ready(
+        self, batch_result, completion_status
+    ) -> bool:
+        return True
+
+    def _yield_gil_if_needed(self) -> None:
+        pass
+
     def on_idle(self) -> None:
         self.actions.append(("idle", None))
 
@@ -133,6 +141,49 @@ class TestDisaggPrefillConsecutiveOverlap(CustomTestCase):
                 ("launch", "B1"),
                 ("transfer_poll", None),
                 ("barrier", None),
+                ("prepare", "B2"),
+                ("process_result", "B1"),
+                ("launch", "B2"),
+                ("transfer_poll", None),
+                ("barrier", None),
+                ("prepare", None),
+                ("process_result", "B2"),
+                ("transfer_poll", None),
+            ],
+        )
+
+    def test_disable_overlap_takes_precedence_over_continuous_input_polling(
+        self,
+    ) -> None:
+        ready_flags = deque([False, True])
+        ingest_flags = deque([False, False, True, False])
+        sched = _DummyDisaggOverlapScheduler(
+            [_FakeBatch("B1"), None, _FakeBatch("B2"), None]
+        )
+        sched._is_continuous_input_polling_enabled = lambda: True  # type: ignore[method-assign]
+        sched.is_disagg_prefill_batch_result_ready = (  # type: ignore[method-assign]
+            lambda _res, _st: ready_flags.popleft() if ready_flags else True
+        )
+
+        def _ingest(stop_at_pause: bool = False) -> bool:
+            if not sched._batches:
+                raise _StopLoop
+            return ingest_flags.popleft() if ingest_flags else False
+
+        sched.ingest_requests = _ingest  # type: ignore[method-assign]
+
+        with envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.override(True):
+            with self.assertRaises(_StopLoop):
+                sched.event_loop_overlap_disagg_prefill()
+
+        self.assertEqual(
+            sched.actions,
+            [
+                ("prepare", "B1"),
+                ("launch", "B1"),
+                ("transfer_poll", None),
+                ("barrier", None),
+                ("prepare", None),
                 ("prepare", "B2"),
                 ("process_result", "B1"),
                 ("launch", "B2"),

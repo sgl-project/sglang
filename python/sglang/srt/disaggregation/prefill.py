@@ -1544,14 +1544,12 @@ class SchedulerDisaggregationPrefillMixin:
         self: Scheduler,
         next_batch: ScheduleBatch,
     ) -> bool:
-        if (
-            self.last_batch is None
-            or self.enable_continuous_input_polling
-            or not len(self.inflight_steps)
-        ):
+        if self.last_batch is None or not len(self.inflight_steps):
             return False
         if envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get():
             return True
+        if self.enable_continuous_input_polling:
+            return False
         min_tokens = envs.SGLANG_OPT_DISAGG_PREFILL_OVERLAP_MIN_TOKENS.get()
         if min_tokens <= 0:
             return False
