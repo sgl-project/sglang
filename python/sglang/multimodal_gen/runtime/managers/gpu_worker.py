@@ -337,6 +337,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if server_args.pipeline_config.task_type.is_action_gen()
             else 1,
             max_bytes=budget * 1024**2 if budget is not None else None,
+            action_idle_timeout_s=getattr(
+                server_args, "action_session_idle_timeout_s", None
+            ),
         )
         self.memory_occupation: MemoryOccupationController | None = None
         self._async_output_save = (
@@ -358,6 +361,17 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # settle the import/model-loading GC debt before serving requests, rather
         # than letting the first denoise step trigger a full-heap collection
         gc.collect()
+
+    def next_action_expiry(self) -> float | None:
+        return self._realtime_sessions.next_action_expiry()
+
+    def expired_actions(self, now: float, queued: set[str]) -> list[str]:
+        return self._realtime_sessions.expired_actions(now, queued)
+
+    def expire_action_sessions(self, ids: list[str]) -> None:
+        # Drop retained state without flushing the allocator between requests.
+        for session_id in ids:
+            self._realtime_sessions.release(session_id)
 
     def release_realtime_session(self, session_id: str) -> OutputBatch:
         """release the session of a realtime connection"""

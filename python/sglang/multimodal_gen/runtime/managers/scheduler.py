@@ -128,6 +128,11 @@ class _SequentiallyReturnedOutputs:
     outputs: Iterator[OutputBatch]
 
 
+@dataclasses.dataclass(frozen=True)
+class _ExpireActionSessions:
+    ids: list[str]
+
+
 class Scheduler(
     Pi05SegmentSchedulerMixin,
     SchedulerWarmupMixin,
@@ -1486,6 +1491,20 @@ class Scheduler(
             return [(identity, reqs)]
         return [(identity, req) for req in reqs]
 
+    def _expired_action_sessions(self) -> list[str]:
+        due = self.worker.next_action_expiry()
+        if due is None or (now := time.monotonic()) < due:
+            return []
+        # A continuation already admitted to the queue must not lose history
+        # while another request runs. Newly polled requests see expiry first.
+        queued = {
+            req.realtime_session_id
+            for _, item, _ in self.waiting_queue
+            for req in (item if isinstance(item, list) else [item])
+            if isinstance(req, Req) and req.realtime_session_id
+        }
+        return self.worker.expired_actions(now, queued)
+
     def recv_reqs(self) -> List[tuple[bytes, Any]]:
         """
         For non-main schedulers, reqs are broadcasted from main using
@@ -1528,6 +1547,16 @@ class Scheduler(
                         logger.warning("Could not reply to invalid scheduler request")
                     continue
                 recv_reqs.extend(items)
+            # Action finalization is synchronous. At this boundary the replica
+            # leader can piggyback eviction on the existing request broadcast,
+            # even on an empty poll. Peers never compare their local clocks.
+            if (
+                getattr(self.server_args, "action_session_idle_timeout_s", None)
+                is not None
+            ):
+                expired = self._expired_action_sessions()
+                if expired:
+                    recv_reqs.append((b"", _ExpireActionSessions(expired)))
         else:
             recv_reqs = None
 
@@ -1568,6 +1597,9 @@ class Scheduler(
                 )
 
         assert recv_reqs is not None
+        if recv_reqs and isinstance(recv_reqs[-1][1], _ExpireActionSessions):
+            _, expiry = recv_reqs.pop()
+            self.worker.expire_action_sessions(expiry.ids)
 
         return recv_reqs
 
@@ -1667,6 +1699,18 @@ class Scheduler(
                     # Wait instead of spinning a core. Multi rank replicas keep
                     # spinning because their other ranks time their idle cache
                     # release by this loop's iterations.
+                    if (
+                        getattr(self.server_args, "action_session_idle_timeout_s", None)
+                        is not None
+                    ):
+                        due = self.worker.next_action_expiry()
+                        if due is not None:
+                            wait = max(0.0, due - time.monotonic())
+                            release_wait_s = (
+                                wait
+                                if release_wait_s is None
+                                else min(wait, release_wait_s)
+                            )
                     with self._socket_lock:
                         self._poller.poll(
                             timeout=(
