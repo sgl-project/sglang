@@ -90,7 +90,7 @@ def _scope(plan: _Plan):
     prev, _ACTIVE = _ACTIVE, plan
     try:
         if plan.uses_gemm():
-            with bpreshuffle_gemm_override(_gemm_override):
+            with bpreshuffle_gemm_override(_gemm_override, claims=_claims_gemm):
                 yield
         else:
             yield
@@ -187,6 +187,23 @@ def _bf16_kv_score_targets(attn, *, ok: bool) -> Tuple[Compressor, ...]:
         for c in comps
         if isinstance(c, Compressor) and c.wkv_gate.weight.dtype == torch.bfloat16
     )
+
+
+def _claims_gemm(weight: torch.Tensor, rows: int) -> bool:
+    """True for a GEMM ``_gemm_override`` takes under the armed plan (checked before
+    the activation quant, so a per-weight bound GEMM can step aside for it)."""
+    plan = _ACTIVE
+    if plan is None or rows != plan.rows:
+        return False
+    qf = plan.q_front
+    if qf is not None and weight.data_ptr() == qf.weight_ptr:
+        return True
+    from sglang.kernels.ops.gemm import dsv4_attn_blockscale_hip as gemms
+
+    n, k = weight.shape
+    return (
+        plan.wo_b_tiles and gemms.has_tile(gemms.WO_B_PREFILL_TILES, rows, n, k)
+    ) or (plan.wq_b_16k and gemms.has_tile(gemms.WQ_B_16K_TILES, rows, n, k))
 
 
 def _gemm_override(

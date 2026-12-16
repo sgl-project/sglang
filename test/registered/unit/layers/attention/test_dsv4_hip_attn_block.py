@@ -165,18 +165,48 @@ class TestGemmAndQNorm(_Gfx950):
             patch.object(fp8_utils, "ck_gemm_a8w8_blockscale", Mock(), create=True),
         ):
             mine = torch.full((3, 2048), 2.0, dtype=torch.bfloat16)
-            with fp8_utils.bpreshuffle_gemm_override(lambda *a: mine):
+            with fp8_utils.bpreshuffle_gemm_override(
+                lambda *a: mine, claims=lambda w, r: False
+            ):
                 out = fp8_utils.aiter_w8a8_block_fp8_linear(
                     x, weight, [128, 128], torch.ones(16, 56), input_scale=x_scale
                 )
             self.assertTrue(torch.equal(out, mine))
             stock.assert_not_called()
-            with fp8_utils.bpreshuffle_gemm_override(lambda *a: None):
+            with fp8_utils.bpreshuffle_gemm_override(
+                lambda *a: None, claims=lambda w, r: False
+            ):
                 out = fp8_utils.aiter_w8a8_block_fp8_linear(
                     x, weight, [128, 128], torch.ones(16, 56), input_scale=x_scale
                 )
             stock.assert_called_once()
             self.assertIsNone(fp8_utils._bpreshuffle_gemm_override)
+            self.assertIsNone(fp8_utils._bpreshuffle_gemm_claims)
+
+    def test_claims_cover_q_front_and_prefill_tiles_only(self):
+        wqkv_a = torch.zeros(2048, 7168)
+        qf = hab._QFront(
+            weight_ptr=wqkv_a.data_ptr(),
+            norm_weight=torch.ones(1536),
+            eps=1e-6,
+            transpose_scale=True,
+        )
+        other = torch.zeros(2048, 7168)
+        wo_b = torch.zeros(7168, 16384)
+        prev = hab._ACTIVE
+        try:
+            hab._ACTIVE = hab._Plan(rows=64, q_front=qf)
+            self.assertTrue(hab._claims_gemm(wqkv_a, 64))
+            self.assertFalse(hab._claims_gemm(wqkv_a, 65))
+            self.assertFalse(hab._claims_gemm(other, 64))
+            hab._ACTIVE = hab._Plan(rows=1100, wo_b_tiles=True)
+            self.assertTrue(hab._claims_gemm(wo_b, 1100))
+            hab._ACTIVE = hab._Plan(rows=1300, wo_b_tiles=True)
+            self.assertFalse(hab._claims_gemm(wo_b, 1300))
+            hab._ACTIVE = None
+            self.assertFalse(hab._claims_gemm(wqkv_a, 64))
+        finally:
+            hab._ACTIVE = prev
 
     def test_q_front_hands_q_norm_only_its_own_q_lora(self):
         attn = _attn()

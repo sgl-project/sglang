@@ -2261,16 +2261,23 @@ def fp8_input_quant_format(weight: torch.Tensor, num_tokens: int) -> str:
 # DeepSeek-V4 attention block by layers/attention/dsv4/hip_attn_block.py; returns None
 # for every GEMM it does not take.
 _bpreshuffle_gemm_override: Optional[Callable[..., Optional[torch.Tensor]]] = None
+# (weight, rows) -> True for a GEMM the armed override takes; a load-bound
+# _attn_proj_gemm on that weight steps aside so the override sees it.
+_bpreshuffle_gemm_claims: Optional[Callable[[torch.Tensor, int], bool]] = None
 
 
 @contextmanager
-def bpreshuffle_gemm_override(fn: Callable[..., Optional[torch.Tensor]]):
-    global _bpreshuffle_gemm_override
-    prev, _bpreshuffle_gemm_override = _bpreshuffle_gemm_override, fn
+def bpreshuffle_gemm_override(
+    fn: Callable[..., Optional[torch.Tensor]],
+    claims: Callable[[torch.Tensor, int], bool],
+):
+    global _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims
+    prev = (_bpreshuffle_gemm_override, _bpreshuffle_gemm_claims)
+    _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims = fn, claims
     try:
         yield
     finally:
-        _bpreshuffle_gemm_override = prev
+        _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims = prev
 
 
 def aiter_w8a8_block_fp8_linear(
@@ -2348,6 +2355,10 @@ def aiter_w8a8_block_fp8_linear(
         and _use_aiter_bpreshuffle_gfx95
         and input_scale is None
         and bias is None
+        and not (
+            _bpreshuffle_gemm_claims is not None
+            and _bpreshuffle_gemm_claims(weight, input_2d.shape[0])
+        )
     ):
         out = proj_gemm(input_2d, weight, weight_scale)
         if out is not None:

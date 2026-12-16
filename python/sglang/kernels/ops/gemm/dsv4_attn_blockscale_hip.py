@@ -88,6 +88,10 @@ def _lookup(table: TileTable, m: int, n: int, k: int):
     return None
 
 
+def has_tile(table: TileTable, m: int, n: int, k: int) -> bool:
+    return _lookup(table, m, n, k) is not None
+
+
 def prefill_tile_gemm(
     xq: torch.Tensor,
     wq: torch.Tensor,

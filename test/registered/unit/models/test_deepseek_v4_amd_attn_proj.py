@@ -257,6 +257,22 @@ class TestFp8UtilsDispatch(CustomTestCase):
             tuple(weight._attn_proj_gemm.call_args.args[0].shape), (6, 256)
         )
 
+    def test_bound_gemm_steps_aside_for_a_claiming_override(self):
+        weight = torch.nn.Parameter(
+            torch.zeros(128, 256, dtype=FP8), requires_grad=False
+        )
+        weight._attn_proj_gemm = mock.Mock(return_value=torch.ones(6, 128))
+        claims = mock.Mock(return_value=True)
+        with fp8_utils.bpreshuffle_gemm_override(lambda *a: None, claims=claims):
+            with self.assertRaises(_Stock):
+                self._call(weight)
+        weight._attn_proj_gemm.assert_not_called()
+        self.assertEqual(claims.call_args.args[1], 6)
+        with fp8_utils.bpreshuffle_gemm_override(
+            lambda *a: None, claims=lambda w, r: False
+        ):
+            self.assertEqual(tuple(self._call(weight).shape), (2, 3, 128))
+
     def test_bias_keeps_stock(self):
         weight = torch.nn.Parameter(
             torch.zeros(128, 256, dtype=FP8), requires_grad=False
