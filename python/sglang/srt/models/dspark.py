@@ -565,6 +565,7 @@ def _has_mla_layers(layers) -> bool:
 
 
 class DSparkDraftMixin:
+    draft_has_local_vocab = False
     supports_pre_gather_target_hidden_projection = True
     # project_target_hidden may run before the target's SP gather on rank-local
     # rows, where the split fc's TP all-reduce does not apply.
@@ -612,6 +613,7 @@ class DSparkDraftMixin:
                 )
             if int(config.hidden_size) != self._glm_dspark_quarot_config.hidden_size:
                 raise ValueError("GLM DSpark QuaRot target/draft hidden sizes differ.")
+        if self._glm_dspark_quarot_config is not None or self.draft_has_local_vocab:
             from sglang.srt.layers.vocab_parallel_embedding import (
                 ParallelLMHead,
                 VocabParallelEmbedding,
@@ -662,7 +664,8 @@ class DSparkDraftMixin:
         ):
             self.markov_head.configure_tp_shard(
                 lm_head=lm_head,
-                prefer_nvlink=envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
+                prefer_nvlink=not is_npu()
+                and envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
             )
         elif not getattr(lm_head, "use_attn_tp_group", False):
             # Base logits rows are bs * gamma, within the spec-decode batch.

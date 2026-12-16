@@ -106,6 +106,12 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
         nn.Module.__init__(self)
         self.config = config
         self.is_nemotron_35_draft = False
+        # A ModelSlim target may rotate its vocabulary tables while the
+        # draft remains in the original basis. Only prepared MiniMax drafts
+        # with both tables in their checkpoint opt in.
+        self.draft_has_local_vocab = (
+            getattr(config, "dspark_use_local_vocab", False) is True
+        )
         self.embed_tokens = None
         self.candidate_selector = None
         self.block_size = config.block_size

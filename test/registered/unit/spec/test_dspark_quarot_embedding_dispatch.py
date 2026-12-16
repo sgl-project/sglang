@@ -51,12 +51,15 @@ def _dspark_model():
 
 
 class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
-    def _check_selection(self, *, config_state, sample_from_anchor, own_vocab):
+    def _check_selection(
+        self, *, config_state, sample_from_anchor, own_vocab, local_vocab=False
+    ):
         draft_embedding = nn.Embedding(4, 2)
         target_embedding = nn.Embedding(4, 2)
         draft_model = SimpleNamespace(
             embed_tokens=draft_embedding,
             uses_own_vocab_modules=own_vocab,
+            draft_has_local_vocab=local_vocab,
         )
         if config_state != "absent":
             draft_model._glm_dspark_quarot_config = (
@@ -83,7 +86,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
             )
 
         proposer._run_forward.assert_called_once()
-        use_draft = config_state == "active" or not sample_from_anchor
+        use_draft = local_vocab or config_state == "active" or not sample_from_anchor
         self.assertIs(
             proposer._run_forward.call_args.kwargs["embed_module"],
             draft_embedding if use_draft else target_embedding,
@@ -92,6 +95,27 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
             target_model.get_input_embeddings.assert_not_called()
         else:
             target_model.get_input_embeddings.assert_called_once_with()
+
+    def test_anchor_embedding_selection(self):
+        for state, own_vocab, local_vocab in (
+            ("absent", False, False),
+            ("absent", True, False),  # V4
+            ("active", True, False),  # GLM QuaRot
+            ("inactive", True, True),  # MiniMax with checkpoint-local tables
+        ):
+            for anchor in (True, False):
+                with self.subTest(
+                    state=state,
+                    own_vocab=own_vocab,
+                    local_vocab=local_vocab,
+                    anchor=anchor,
+                ):
+                    self._check_selection(
+                        config_state=state,
+                        sample_from_anchor=anchor,
+                        own_vocab=own_vocab,
+                        local_vocab=local_vocab,
+                    )
 
     def test_external_and_in_model_embedding_reach_the_same_layer_input(self):
         for embed_in_graph in (False, True):
