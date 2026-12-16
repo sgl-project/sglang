@@ -97,11 +97,13 @@ def load_make_forward(path: str, sha256: str):
 class ForwardSlot:
     """The forward state of one model runner."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, is_npu=False):
         self.original = model.forward
         self.active = ORIGINAL
         self.layout = parameter_layout(model)
-        self.guard = ProcessStateGuard(torch)
+        self.is_npu = is_npu
+        self.device_module = torch.npu if is_npu else torch.cuda
+        self.guard = ProcessStateGuard(torch, is_npu=is_npu)
         # True while no verified captured graph matches the served forward.
         self.broken = False
         self.calls = _no_calls()
@@ -120,11 +122,12 @@ def _counted(candidate, slot: ForwardSlot, eager_fallback: bool):
     other until the watchdog fires.
     """
     original = slot.original
-    has_cuda = torch.cuda.is_available()
+    device = slot.device_module
+    available = device.is_available()
 
     @functools.wraps(original)
     def forward(*args, **kwargs):
-        if has_cuda and torch.cuda.is_current_stream_capturing():
+        if available and device.is_current_stream_capturing():
             slot.calls["capture"] += 1
             return candidate(*args, **kwargs)
         slot.calls["eager"] += 1
@@ -166,10 +169,17 @@ def _deadline(seconds):
         signal.signal(signal.SIGALRM, previous)
 
 
+def _is_npu(runner) -> bool:
+    # Select the engine's device even if torch_npu is installed on a CUDA host.
+    return getattr(runner, "device", None) == "npu"
+
+
 def _slot(runner) -> ForwardSlot:
     slot = getattr(runner, "forward_hot_reload_slot", None)
     if slot is None:
-        slot = runner.forward_hot_reload_slot = ForwardSlot(runner.model)
+        slot = runner.forward_hot_reload_slot = ForwardSlot(
+            runner.model, is_npu=_is_npu(runner)
+        )
     return slot
 
 
@@ -186,7 +196,8 @@ def _recapture(runner) -> None:
             "cannot recapture prefill CUDA graphs; launch with "
             "--disable-prefill-cuda-graph"
         )
-    with custom_allreduce.copy_in():
+    # The copy-in workaround is specific to CUDA custom all-reduce.
+    with contextlib.nullcontext() if _is_npu(runner) else custom_allreduce.copy_in():
         runner.recapture_decode_cuda_graph()
 
 
@@ -286,6 +297,8 @@ def _preflight(scheduler, runner, slot):
     # attention DP groups) could go on serving different forwards.
     if parallel.num_dp_ranks > 1 or parallel.pp_size > 1:
         raise RuntimeError("forward hot reload supports tensor parallelism only")
+    if slot.is_npu and dist.get_world_size(scheduler.tp_group.cpu_group) != 1:
+        raise RuntimeError("Ascend forward hot reload requires TP=1")
     backend = _cpu_backend(scheduler)
     if backend != dist.Backend.GLOO:
         # The capture exit check is a monitored barrier, which only Gloo has.
@@ -325,7 +338,7 @@ def _swap(scheduler, runner, slot, forward, name, *, rollback=True) -> float:
     def drain():
         if not scheduler.flush_cache():
             raise RuntimeError("could not flush the KV cache")
-        torch.cuda.synchronize()
+        slot.device_module.synchronize()
 
     _all_ranks(scheduler, drain)
 
@@ -336,7 +349,7 @@ def _swap(scheduler, runner, slot, forward, name, *, rollback=True) -> float:
         nonlocal capture_s
         started = time.perf_counter()
         _recapture(runner)
-        torch.cuda.synchronize()
+        slot.device_module.synchronize()
         capture_s = time.perf_counter() - started
         _check_layout(runner, slot)
 

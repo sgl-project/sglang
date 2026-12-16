@@ -407,6 +407,33 @@ class TestForwardHotReload(unittest.TestCase):
             (Path(d) / "plain.py").write_text(CANDIDATES["plain"])
             mp.spawn(stuck_rank_main, args=(d,), nprocs=2)
 
+    def test_ascend_capture_and_stream_guard(self):
+        runner, scheduler = engine()
+        runner.device = "npu"
+        stream = types.SimpleNamespace(npu_stream=7)
+        npu = types.SimpleNamespace(
+            is_available=lambda: True,
+            is_current_stream_capturing=lambda: True,
+            current_stream=lambda: stream,
+        )
+        with patch.object(torch, "npu", npu, create=True):
+            slot = fhr._slot(runner)
+            slot.guard.reference()
+            fhr._counted(slot.original, slot, False)(torch.tensor([[1.0]]))
+            self.assertEqual(slot.calls["capture"], 1)
+            with patch.object(fhr.custom_allreduce, "copy_in") as copy_in:
+                fhr._recapture(runner)
+                copy_in.assert_not_called()
+            stream.npu_stream = 9
+            with self.assertRaisesRegex(RuntimeError, "stream 7 -> 9"):
+                slot.guard.verify()
+
+        with contextlib.ExitStack() as stack:
+            enter_patches(stack)
+            stack.enter_context(patch.object(dist, "get_world_size", return_value=2))
+            with self.assertRaisesRegex(RuntimeError, "TP=1"):
+                fhr._preflight(scheduler, runner, slot)
+
     def test_recapture_captures_custom_allreduce_by_copy_in(self):
         events = []
 

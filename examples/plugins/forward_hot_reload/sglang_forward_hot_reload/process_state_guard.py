@@ -23,7 +23,7 @@ def _read(flags, name, getter):
         flags[name] = f"unreadable: {type(exc).__name__}"
 
 
-def fingerprint(torch, environ, path) -> dict:
+def fingerprint(torch, environ, path, *, is_npu=False) -> dict:
     flags = {}
     cuda, cudnn = torch.backends.cuda, torch.backends.cudnn
     _read(flags, "default_dtype", lambda: str(torch.get_default_dtype()))
@@ -49,12 +49,14 @@ def fingerprint(torch, environ, path) -> dict:
     )
     _read(flags, "grad_enabled", lambda: bool(torch.is_grad_enabled()))
     _read(flags, "inference_mode", lambda: bool(torch.is_inference_mode_enabled()))
+    device = torch.npu if is_npu else torch.cuda
+    stream_attr = "npu_stream" if is_npu else "cuda_stream"
     _read(
         flags,
         "stream",
         lambda: (
-            int(torch.cuda.current_stream().cuda_stream)
-            if torch.cuda.is_available()
+            int(getattr(device.current_stream(), stream_attr))
+            if device.is_available()
             else None
         ),
     )
@@ -90,8 +92,9 @@ class ProcessStateGuard:
     """Takes its reference with ``reference()`` once, after the engine has served
     on its original state, so what libraries set on first use is part of it."""
 
-    def __init__(self, torch, environ=None, path=None):
+    def __init__(self, torch, environ=None, path=None, *, is_npu=False):
         self.torch = torch
+        self.is_npu = is_npu
         # None reads os.environ and sys.path at each fingerprint: code can
         # rebind them as well as change them in place.
         self.environ = environ
@@ -101,7 +104,7 @@ class ProcessStateGuard:
     def now(self) -> dict:
         environ = os.environ if self.environ is None else self.environ
         path = sys.path if self.path is None else self.path
-        return fingerprint(self.torch, environ, path)
+        return fingerprint(self.torch, environ, path, is_npu=self.is_npu)
 
     def reference(self) -> None:
         if self.ref is None:

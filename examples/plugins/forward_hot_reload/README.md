@@ -1,6 +1,6 @@
 # Forward Hot Reload — Plugin-first implementation
 
-This is an opt-in SGLang plugin that replaces a **trusted** candidate's model `forward` in an **idle** warm engine, recaptures the decode GPU graphs, measures the candidate, and restores the original implementation without restarting or reloading the model weights.
+This is an opt-in SGLang plugin that replaces a **trusted** candidate's model `forward` in an **idle** warm engine, recaptures the decode graphs, measures the candidate, and restores the original implementation without restarting or reloading the model weights.
 
 The plugin is primarily for **kernel-agent development and full-model evaluation**. It does **not** accelerate the inference kernels or permit arbitrary untrusted GPU code to run in a production server.
 
@@ -34,6 +34,28 @@ finally:
 ```
 
 The candidate file must implement `make_forward(original_forward)` returning a callable with the same effective signature and semantics. Source bytes are pinned by SHA256; loading a candidate is an explicitly trusted-code operation.
+
+## Ascend NPU evaluation
+
+Use an idle, single-rank engine with eager prefill. Decode may run eagerly or
+use full NPU graphs. The plugin selects the runner's device for stream checks,
+capture detection and synchronization. It uses the same reload and restore
+RPCs as CUDA. Each swap flushes the KV cache and recaptures decode graphs.
+The NPU path rejects TP > 1. Only run trusted candidates in a development job.
+
+After installing the plugin, run the optional hardware test with a local,
+deterministic small text model supported by the Ascend attention backend
+(e.g. a BF16 Qwen3 checkpoint with at least 1,024 tokens of context):
+
+```bash
+SGLANG_FORWARD_HOT_RELOAD_NPU_MODEL=/path/to/model \
+  python -m pytest examples/plugins/forward_hot_reload/tests/test_npu_e2e.py -v -s
+```
+
+The test forces different token IDs during eager prefill and graph capture.
+It checks both candidate versions and restores the original greedy output.
+This exercises forward replacement and ACL graph replay without requiring a
+native compiler or replacing any registered operator library.
 
 ## Safety and limitations
 
