@@ -84,22 +84,66 @@ __global__ __launch_bounds__(kBlockSize, 16)  //
   PDLTriggerSecondary<kUsePDL>();
 }
 
-// Same rotation as deepseek_rope_kernel, element for element; each thread moves one 16-byte slice
-// (4 complex pairs) of a head and keeps kVecItems slices in flight to hide memory latency.
+// The JIT supplies SGL_CUDA_ARCH to both compiler passes. PTX 8.8 (CUDA 12.9)
+// introduced 256-bit global loads/stores on SM100 and later.
+#if defined(SGL_CUDA_ARCH) && SGL_CUDA_ARCH >= 1000 && !defined(USE_SAIL) && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
+constexpr bool kRopeHasVec256 = true;
+#else
+constexpr bool kRopeHasVec256 = false;
+#endif
+
+struct alignas(32) RopeVec256 {
+  uint64_t a, b, c, d;
+};
+
+template <typename Vec>
+__device__ __forceinline__ Vec load_rope_vec(const Vec* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  if constexpr (kRopeHasVec256 && sizeof(Vec) == 32) {
+    Vec x;
+    asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                 : "=l"(x.a), "=l"(x.b), "=l"(x.c), "=l"(x.d)
+                 : "l"(ptr)
+                 : "memory");
+    return x;
+  }
+#endif
+  return *ptr;
+}
+
+template <typename Vec>
+__device__ __forceinline__ void store_rope_vec(Vec* ptr, const Vec& x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  if constexpr (kRopeHasVec256 && sizeof(Vec) == 32) {
+    asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                 :
+                 : "l"(ptr), "l"(x.a), "l"(x.b), "l"(x.c), "l"(x.d)
+                 : "memory");
+    return;
+  }
+#endif
+  *ptr = x;
+}
+
+// Each thread keeps kVecItems independent slices in flight. Both widths
+// perform the same fp32 rotation and bf16 conversion per complex pair.
 constexpr uint32_t kVecBlockSize = 256;
-constexpr int kPairsPerVec = 4;
-constexpr int kVecsPerHead = kRopeDim / (2 * kPairsPerVec);
+template <typename Vec>
+constexpr uint64_t kVecsPerHead = kRopeDim * sizeof(DType) / sizeof(Vec);
 // Launches below this many 16-byte slices take one slice per thread, so they still fill the GPU.
 constexpr uint64_t kVecItemsThreshold = 131072;
 // Measured on SM107: 2-5% slower than the warp kernel at 6 and 24 tokens of 64 heads,
 // faster from 96 tokens (49152 slices) up.
 constexpr uint64_t kVecMinSlices = 49152;
 
-template <bool kUsePDL, bool kInverse, typename IndexType, int kVecItems>
+template <bool kUsePDL, bool kInverse, typename IndexType, int kVecItems, typename Vec>
 __global__
 __launch_bounds__(kVecBlockSize) void deepseek_rope_vec_kernel(const __grid_constant__ FusedQKRopeParams param) {
   using namespace device;
   using DType2 = packed_t<DType>;
+  constexpr int kPairsPerVec = sizeof(Vec) / sizeof(DType2);
+  constexpr int kFreqVecs = kPairsPerVec / 2;
 
   const auto& [
     q, k, freqs_cis, positions, //
@@ -108,19 +152,19 @@ __launch_bounds__(kVecBlockSize) void deepseek_rope_vec_kernel(const __grid_cons
   ] = param;
 
   const uint32_t num_total_heads = num_q_heads + num_k_heads;
-  const uint64_t total = static_cast<uint64_t>(batch_size) * num_total_heads * kVecsPerHead;
+  const uint64_t total = static_cast<uint64_t>(batch_size) * num_total_heads * kVecsPerHead<Vec>;
   const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kVecBlockSize;
   const uint64_t first = static_cast<uint64_t>(blockIdx.x) * kVecBlockSize + threadIdx.x;
 
-  uint4* ptr[kVecItems];
-  float4 freq[kVecItems][2];
+  Vec* ptr[kVecItems];
+  float4 freq[kVecItems][kFreqVecs];
 #pragma unroll
   for (int j = 0; j < kVecItems; ++j) {
     const uint64_t idx = first + j * stride;
     ptr[j] = nullptr;
     if (idx >= total) continue;
-    const uint32_t vec = static_cast<uint32_t>(idx % kVecsPerHead);
-    const uint64_t slice = idx / kVecsPerHead;
+    const uint32_t vec = static_cast<uint32_t>(idx % kVecsPerHead<Vec>);
+    const uint64_t slice = idx / kVecsPerHead<Vec>;
     const uint32_t head_id = static_cast<uint32_t>(slice % num_total_heads);
     const uint32_t batch_id = static_cast<uint32_t>(slice / num_total_heads);
     const bool is_q = head_id < num_q_heads;
@@ -128,18 +172,19 @@ __launch_bounds__(kVecBlockSize) void deepseek_rope_vec_kernel(const __grid_cons
     const int64_t stride_batch = is_q ? q_stride_batch : k_stride_batch;
     const int64_t stride_head = is_q ? q_stride_head : k_stride_head;
     void* head = pointer::offset(is_q ? q : k, batch_id * stride_batch, local_head * stride_head);
-    ptr[j] = static_cast<uint4*>(head) + vec;
+    ptr[j] = static_cast<Vec*>(head) + vec;
     const auto position = static_cast<const IndexType*>(positions)[batch_id];
-    const auto* f = reinterpret_cast<const float4*>(freqs_cis + position * kRopeDim) + vec * 2;
-    freq[j][0] = f[0];
-    freq[j][1] = f[1];
+    const auto* f = reinterpret_cast<const float4*>(freqs_cis + position * kRopeDim) + vec * kFreqVecs;
+#pragma unroll
+    for (int i = 0; i < kFreqVecs; ++i)
+      freq[j][i] = f[i];
   }
   PDLWaitPrimary<kUsePDL>();
 
-  uint4 data[kVecItems];
+  Vec data[kVecItems];
 #pragma unroll
   for (int j = 0; j < kVecItems; ++j) {
-    if (ptr[j] != nullptr) data[j] = *ptr[j];
+    if (ptr[j] != nullptr) data[j] = load_rope_vec(ptr[j]);
   }
 #pragma unroll
   for (int j = 0; j < kVecItems; ++j) {
@@ -165,7 +210,7 @@ __launch_bounds__(kVecBlockSize) void deepseek_rope_vec_kernel(const __grid_cons
       }
       pairs[p] = cast<DType2>(output);
     }
-    *ptr[j] = data[j];
+    store_rope_vec(ptr[j], data[j]);
   }
 
   PDLTriggerSecondary<kUsePDL>();
@@ -178,12 +223,15 @@ struct FusedQKRopeKernel {
   static constexpr auto kernel_fwd_i64 = deepseek_rope_kernel<kUsePDL, false, int64_t>;
   static constexpr auto kernel_inv_i32 = deepseek_rope_kernel<kUsePDL, true, int32_t>;
   static constexpr auto kernel_inv_i64 = deepseek_rope_kernel<kUsePDL, true, int64_t>;
-  template <int kItems>
-  static constexpr auto vec_kernel(bool inverse, bool pos_i32) {
-    return inverse ? (pos_i32 ? deepseek_rope_vec_kernel<kUsePDL, true, int32_t, kItems>
-                              : deepseek_rope_vec_kernel<kUsePDL, true, int64_t, kItems>)
-                   : (pos_i32 ? deepseek_rope_vec_kernel<kUsePDL, false, int32_t, kItems>
-                              : deepseek_rope_vec_kernel<kUsePDL, false, int64_t, kItems>);
+  template <typename Vec, int kItems>
+  static void launch_vec(const FusedQKRopeParams& params, DLDevice device, bool inverse, bool pos_i32) {
+    const auto kernel = inverse ? (pos_i32 ? deepseek_rope_vec_kernel<kUsePDL, true, int32_t, kItems, Vec>
+                                           : deepseek_rope_vec_kernel<kUsePDL, true, int64_t, kItems, Vec>)
+                                : (pos_i32 ? deepseek_rope_vec_kernel<kUsePDL, false, int32_t, kItems, Vec>
+                                           : deepseek_rope_vec_kernel<kUsePDL, false, int64_t, kItems, Vec>);
+    const uint64_t heads = static_cast<uint64_t>(params.batch_size) * (params.num_q_heads + params.num_k_heads);
+    const auto blocks = host::div_ceil(heads * kVecsPerHead<Vec>, uint64_t{kVecBlockSize} * kItems);
+    host::LaunchKernel(static_cast<uint32_t>(blocks), kVecBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
   }
 
   static void forward(
@@ -270,23 +318,31 @@ struct FusedQKRopeKernel {
         .batch_size = batch_size,
     };
 
-    // The vector kernel moves 16-byte slices: every head slice must start 16-byte aligned.
-    const auto aligned16 = [](int64_t v) { return v % 16 == 0; };
-    const uint64_t total_vecs = static_cast<uint64_t>(batch_size) * num_total_heads * kVecsPerHead;
-    const bool can_vec = vectorized && total_vecs >= kVecMinSlices && aligned16(reinterpret_cast<int64_t>(params.q)) &&
-                         aligned16(params.q_stride_batch) && aligned16(params.q_stride_head) &&
-                         (num_k_heads == 0 || (aligned16(reinterpret_cast<int64_t>(params.k)) &&
-                                               aligned16(params.k_stride_batch) && aligned16(params.k_stride_head)));
+    // Each participating head's first byte must be aligned to the access width.
+    const auto aligned = [&](int bytes) {
+      const auto ok = [bytes](const void* p, int64_t batch, int64_t head) {
+        return reinterpret_cast<uintptr_t>(p) % bytes == 0 && batch % bytes == 0 && head % bytes == 0;
+      };
+      return ok(params.q, params.q_stride_batch, params.q_stride_head) &&
+             (!num_k_heads || ok(params.k, params.k_stride_batch, params.k_stride_head));
+    };
+    const uint64_t heads = static_cast<uint64_t>(batch_size) * num_total_heads;
+    const uint64_t total_vecs = heads * kVecsPerHead<uint4>;
 
     // dispatch: {inverse} x {pos_i32}
     using KernelType = decltype(kernel_fwd_i32);
-    if (can_vec) {
-      const int items = total_vecs >= kVecItemsThreshold ? 4 : 1;
-      const KernelType kernel = items == 4 ? vec_kernel<4>(inverse, pos_i32) : vec_kernel<1>(inverse, pos_i32);
-      const auto vec_blocks = static_cast<uint32_t>(div_ceil(total_vecs, uint64_t{kVecBlockSize} * items));
-      LaunchKernel(vec_blocks, kVecBlockSize, device_.unwrap())  //
-          .enable_pdl(kUsePDL)(kernel, params);
-      return;
+    if (vectorized && total_vecs >= kVecMinSlices && aligned(16)) {
+      const auto device = device_.unwrap();
+      if constexpr (kRopeHasVec256) {
+        // SM107 sweep at 64 Q heads with or without K: ILP 1 wins at
+        // 768 tokens, ILP 2 at 1008. Keep smaller launches on uint4.
+        if (heads >= 768 * 64 && aligned(32)) {
+          if (heads >= 1008 * 64) return launch_vec<RopeVec256, 2>(params, device, inverse, pos_i32);
+          return launch_vec<RopeVec256, 1>(params, device, inverse, pos_i32);
+        }
+      }
+      if (total_vecs >= kVecItemsThreshold) return launch_vec<uint4, 4>(params, device, inverse, pos_i32);
+      return launch_vec<uint4, 1>(params, device, inverse, pos_i32);
     }
     const KernelType kernel =
         inverse ? (pos_i32 ? kernel_inv_i32 : kernel_inv_i64) : (pos_i32 ? kernel_fwd_i32 : kernel_fwd_i64);
