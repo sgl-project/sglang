@@ -84,10 +84,24 @@ def check_watermark_server_args(server_args: Any) -> None:
     if cfg.disaggregation_mode != "null":
         raise ValueError("--enable-watermark is not supported with PD disaggregation")
     if cfg.speculative_algorithm not in {None, "NGRAM", "EAGLE", "EAGLE3", "DSPARK"}:
-        raise ValueError(
-            "--enable-watermark supports speculative algorithms NGRAM, EAGLE, "
-            f"EAGLE3, and DSPARK, got {cfg.speculative_algorithm!r}"
-        )
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        algorithm = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+        if not algorithm.supports_watermark_block_verify():
+            raise ValueError(
+                f"--enable-watermark does not support speculative algorithm {algorithm.name}"
+            )
+        if envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:
+            raise ValueError(
+                f"{algorithm.name} watermarking requires real draft acceptance"
+            )
+        if (
+            cfg.speculative_accept_threshold_single != 1.0
+            or cfg.speculative_accept_threshold_acc != 1.0
+        ):
+            raise ValueError(
+                f"{algorithm.name} watermarking requires acceptance thresholds of 1"
+            )
     if cfg.pp_size > 1 and cfg.speculative_algorithm is not None:
         raise ValueError(
             "--enable-watermark is not supported with pipeline-parallel "
@@ -141,7 +155,6 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "enable_lora",
     "lora_paths",
     "tokenizer_mode",
-    "tokenizer_backend",
     "tokenizer_metrics_allowed_custom_labels",
     # The Rust multimodal pipelines keep no preprocessing-artifact cache, and
     # Python's changes the pad values of the items it serves. A model package
@@ -538,10 +551,15 @@ def check_server_args(server_args: Any):
             "lof",
             "lpm",
             "shortest-prefill-first",
+            "uniboost",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm' or 'shortest-prefill-first'. "
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm', 'shortest-prefill-first' or 'uniboost'. "
             f"'{cfg.schedule_policy}' is not supported."
         )
+        if cfg.enable_uniboost_gamma_ada:
+            raise ValueError(
+                "--enable-uniboost-gamma-ada is incompatible with --enable-priority-scheduling"
+            )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
                 "--enable-unified-memory turns priority preemption off: a "

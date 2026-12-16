@@ -47,7 +47,16 @@ For Base, pass `robbyant/lingbot-vla-v2-6b` to the same command. Base was not bi
 
 Both policies load all weights from the LingBot checkpoint. Transformers fetches only the config and preprocessing files from a [pinned Qwen revision](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct/tree/ebb281ec70b05090aa6165b016eac8ec08e71b17) and caches them. Use the same revision when recording reference actions.
 
-RoboTwin uses a CUDA graph by default for the ten action denoising steps. Base uses the same graph runner on NVIDIA Ampere and newer GPUs with grouped expert projections. Base runs the denoising steps eagerly on its other expert path. For single requests, the runner caches one graph. Requests with the same input shapes replay it with the current state, noise, prefix keys, values, mask, and position offset. A new eligible input shape replaces the cached graph. Other step counts use eager execution. To run either checkpoint entirely in eager mode, pass `--pipeline-config-path eager.json` with the following file.
+Set `parameters.quality` in an HTTP request or `quality` in an OpenPI observation. Both checkpoints accept the same [quality levels](/docs/sglang-diffusion/fused_kernels). The setting leaves `--dit-precision` unchanged.
+
+| Request quality | Base on NVIDIA Ampere or newer | RoboTwin on NVIDIA Ampere or newer |
+| --- | --- | --- |
+| `exact` or `lossless` (default) | Grouped GEMM for selected experts | Batched GEMM for all experts |
+| `high` | Grouped GEMM for selected experts | Grouped GEMM for selected experts |
+
+Use `exact` or `lossless` to reproduce the existing SGLang RoboTwin evaluation path. With `high`, RoboTwin can return different actions in both BF16 and FP32. The grouped kernel can use TF32 for FP32 projections. If the kernel is unavailable, each checkpoint keeps its existing implementation.
+
+RoboTwin uses a CUDA graph by default for the ten action denoising steps. Base uses the same graph runner on NVIDIA Ampere and newer GPUs with grouped expert projections. Base runs the denoising steps eagerly on its other expert path. For single requests, the runner caches one graph. Requests with the same input shapes and quality level replay it with the current state, noise, prefix keys, values, mask, and position offset. Changing the shape or quality level replaces the cached graph, even when both levels use the same expert implementation. Other step counts use eager execution. To run either checkpoint entirely in eager mode, pass `--pipeline-config-path eager.json` with the following file.
 
 ```json
 {"enable_action_cuda_graph": false}
