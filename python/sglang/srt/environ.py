@@ -202,6 +202,18 @@ class EnvInt(EnvField):
             raise ValueError(f'"{value}" is not a valid integer value')
 
 
+class EnvIntChoice(EnvInt):
+    def __init__(self, default: int, choices: tuple[int, ...]):
+        super().__init__(default)
+        self.choices = choices
+
+    def parse(self, value: str) -> int:
+        parsed = super().parse(value)
+        if parsed not in self.choices:
+            raise ValueError(f'"{value}" is not one of {self.choices}')
+        return parsed
+
+
 class _DeprecatedEnvFallback:
     """Mixin for EnvField subclasses: if the canonical env var is not set,
     check *deprecated_name* and emit a FutureWarning before reading it.
@@ -2712,6 +2724,23 @@ class Envs:
     # FP8-weight small-M GEMMs (activations quantized in-kernel per row and K group) for the attention QKV / O
     # projections and the MoE unpooler at decode / verify widths; =0 keeps BF16 weights.
     SGLANG_ROCM_MUSE_DENSE_FP8 = EnvBool(True)
+    # Verify batches above 128 rows (17 requests and more): the attention QKV projection stays on that FP8 weight
+    # up to this many rows where its small-M GEMM has a tuned launch for the shape (TP4: 512). The default keeps
+    # them on the BF16 weight.
+    SGLANG_ROCM_MUSE_DENSE_FP8_MAX_ROWS = EnvInt(128)
+    # Sliding-layer verify: the window's chunks that every verify position sees run the kernel's unmasked loop
+    # body; only the head and tail chunks keep the masks. Same values.
+    SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR = EnvBool(False)
+    # Verify / decode widths (up to 512 rows): launch the fused norm-residual kernel with this many warps instead of
+    # the shape table's; 0 keeps the table. Only the reduction order changes. A power of two up to 16 (a wave64
+    # workgroup holds 1024 threads).
+    SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS = EnvIntChoice(0, (0, 1, 2, 4, 8, 16))
+    # Decode / verify batches of ..._MIN_ROWS to ..._MAX_ROWS rows (capped at 32; MAX 0 = off): the BF16 QKV + gate
+    # projection of the fused QK-norm / RoPE / cache path and the MoE unpooler (fused into the FFN-boundary
+    # norm-residual kernel, as at <= 16 rows) run on the weight-streaming GEMM (stream_small_m_gemm). Same BF16
+    # weights, MFMA and epilogues; only the K summation order changes.
+    SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS = EnvInt(0)
+    SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS = EnvInt(1)
     # Prefill widths (plain extend, > 128 rows): the attention QKV / O projections and the MoE pooler / unpooler on
     # those FP8 weight copies through aiter's CK a8w8 GEMM, activations quantized per row by the boundary kernels or
     # one Triton pass; the Ulysses gathered projections are then kept in FP8 only. Needs SGLANG_ROCM_MUSE_DENSE_FP8;
