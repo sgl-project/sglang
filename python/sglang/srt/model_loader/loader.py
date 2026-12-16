@@ -487,6 +487,13 @@ class _FullWeightLoadValidatedModel(Protocol):
     def validate_loaded_weights(self) -> None: ...
 
 
+@runtime_checkable
+class _SkippedWeightTrackingModel(Protocol):
+    @property
+    def tracks_skipped_checkpoint_weights(self) -> bool: ...
+    def record_skipped_checkpoint_weights(self, names: Iterable[str]) -> None: ...
+
+
 class DefaultModelLoader(BaseModelLoader):
     """Model loader that can load different file types from disk."""
 
@@ -529,6 +536,9 @@ class DefaultModelLoader(BaseModelLoader):
         extra weights; the model's load_weights still owns mapping and loading.
         """
 
+        on_skipped_weights: Optional[Callable[[Iterable[str]], None]] = None
+        """Optional hook receiving header names from shards skipped as unused."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -544,6 +554,12 @@ class DefaultModelLoader(BaseModelLoader):
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
                 is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
+                on_skipped_weights=(
+                    model.record_skipped_checkpoint_weights
+                    if isinstance(model, _SkippedWeightTrackingModel)
+                    and model.tracks_skipped_checkpoint_weights
+                    else None
+                ),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -554,6 +570,7 @@ class DefaultModelLoader(BaseModelLoader):
         hf_folder: str
         weight_files: Tuple[str, ...]
         use_safetensors: bool
+        skipped_weight_names: Tuple[str, ...] = ()
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
@@ -722,13 +739,19 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
-    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+    def _select_safetensors_files(
+        self,
+        source: Source,
+        files: List[str],
+        skipped_weight_names: Optional[set[str]] = None,
+    ) -> List[str]:
         # Prefixing and draft layer remapping happen after file iteration.
         if source.prefix or self.load_config.draft_model_idx is not None:
             return files
         return filter_safetensors_files_by_weight_name(
             hf_weights_files=files,
             is_unused_weight=source.is_unused_weight,
+            skipped_weight_names=skipped_weight_names,
         )
 
     def _get_weights_iterator(
@@ -742,6 +765,7 @@ class DefaultModelLoader(BaseModelLoader):
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
         use_multithread = extra_config.get("enable_multithread_load", True)
+        skipped_names: Iterable[str] = ()
 
         if resolved_source is None:
             hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
@@ -759,13 +783,21 @@ class DefaultModelLoader(BaseModelLoader):
                     source.model_config.hf_config,
                 )
             if use_safetensors:
-                hf_weights_files = self._select_safetensors_files(
-                    source=source, files=hf_weights_files
+                skipped_set: Optional[set[str]] = (
+                    set() if source.on_skipped_weights is not None else None
                 )
+                hf_weights_files = self._select_safetensors_files(
+                    source=source,
+                    files=hf_weights_files,
+                    skipped_weight_names=skipped_set,
+                )
+                if skipped_set:
+                    skipped_names = skipped_set
         else:
             hf_folder = resolved_source.hf_folder
             hf_weights_files = list(resolved_source.weight_files)
             use_safetensors = resolved_source.use_safetensors
+            skipped_names = resolved_source.skipped_weight_names
         _checkpoint_files[(source.model_or_path, source.revision)] = (
             hf_folder,
             tuple(hf_weights_files),
@@ -882,8 +914,15 @@ class DefaultModelLoader(BaseModelLoader):
                 weights_iterator, source.prefix, self.load_config.draft_model_idx
             )
 
-        # Apply the prefix.
-        return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
+        # Apply the prefix and defer skipped-shard notifications until iteration begins
+        # so eager callers (such as WeightUpdater) arm full-load tracking first.
+        def _iter_prefixed_weights():
+            if skipped_names and source.on_skipped_weights is not None:
+                source.on_skipped_weights(skipped_names)
+            for name, tensor in weights_iterator:
+                yield (source.prefix + name, tensor)
+
+        return _iter_prefixed_weights()
 
     @classmethod
     def _filter_mtp_weights(
@@ -950,9 +989,14 @@ class DefaultModelLoader(BaseModelLoader):
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
                 )
+            skipped_names: Optional[set[str]] = (
+                set() if source.on_skipped_weights is not None else None
+            )
             if use_safetensors:
                 weight_files = self._select_safetensors_files(
-                    source=source, files=weight_files
+                    source=source,
+                    files=weight_files,
+                    skipped_weight_names=skipped_names,
                 )
             resolved_sources.append(
                 DefaultModelLoader.ResolvedSource(
@@ -960,6 +1004,9 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_folder=hf_folder,
                     weight_files=tuple(weight_files),
                     use_safetensors=use_safetensors,
+                    skipped_weight_names=(
+                        tuple(sorted(skipped_names)) if skipped_names else ()
+                    ),
                 )
             )
         return tuple(resolved_sources)
