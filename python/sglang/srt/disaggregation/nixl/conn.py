@@ -257,6 +257,7 @@ class _SliceSrcGeometry(msgspec.Struct, frozen=True):
 class _SliceDstGeometry(msgspec.Struct, frozen=True):
     num_slots: int
     head_group_idx: int
+    src_layout: str
 
 
 # Names of the dlists NixlTransport keeps. A state layout lists only the
@@ -273,6 +274,10 @@ def _state_src_layout(peer_name: str) -> str:
 
 def _kv_segment_layout(*, start: int, end: int, mem_kind: str) -> str:
     return f"{_KV_LAYOUT}:{start}:{end}:{mem_kind}"
+
+
+def _kv_slice_src_layout(*, num_groups: int, bytes_per_token: int) -> str:
+    return f"{_KV_SLICE_LAYOUT}:{num_groups}:{bytes_per_token}"
 
 
 class PeerBuffers(msgspec.Struct, frozen=True):
@@ -513,7 +518,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             self.enable_kv_packing = False
         self._kv_packers = []
         self.kv_buffer_tensors = None
-        self._slice_src: Optional[_SliceSrcGeometry] = None
+        self._slice_src: Dict[str, _SliceSrcGeometry] = {}
         self._slice_dst: Dict[str, _SliceDstGeometry] = {}
         # CP-TP sharing keeps complete KV heads on each CP rank, while decode
         # owns a head shard. Pack that shard locally before direct-to-KV writes;
@@ -1172,10 +1177,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         num_slots = self.kv_args.kv_data_lens[0] // src_kv_item_len
 
-        # Src dlist built once and shared. One run per region: [slot, token, group]
-        # is one dense progression of head slices, the flat index
-        # expand_page_indices_for_slice computes.
-        if self._slice_src is None:
+        # Src dlist built once per unique (num_groups, bytes_per_token_to_send)
+        # geometry and shared across decode peers with the same attention TP size.
+        # One run per region: [slot, token, group] is one dense progression of
+        # head slices, the flat index expand_page_indices_for_slice computes.
+        src_layout = _kv_slice_src_layout(
+            num_groups=num_groups, bytes_per_token=bytes_per_token_to_send
+        )
+        if src_layout not in self._slice_src:
             src_runs = [
                 StridedRun(
                     key=key,
@@ -1186,8 +1195,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 for key in src_keys
             ]
-            self.transport.prepare(remote=None, layout=_KV_SLICE_LAYOUT, runs=src_runs)
-            self._slice_src = _SliceSrcGeometry(
+            self.transport.prepare(remote=None, layout=src_layout, runs=src_runs)
+            self._slice_src[src_layout] = _SliceSrcGeometry(
                 num_groups=num_groups, num_ptr_pairs=num_ptr_pairs, num_slots=num_slots
             )
 
@@ -1213,7 +1222,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             remote=self._remote(peer_name), layout=_KV_SLICE_LAYOUT, runs=dst_runs
         )
         self._slice_dst[peer_name] = _SliceDstGeometry(
-            num_slots=num_slots_dst, head_group_idx=head_group_idx
+            num_slots=num_slots_dst,
+            head_group_idx=head_group_idx,
+            src_layout=src_layout,
         )
 
     def _init_mixed_equal_tp_prep_handles(
@@ -2550,15 +2561,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
 
         info = self.decode_kv_args_table[peer_name]
-        groups = self._slice_src.num_groups
-        head_group = self._slice_dst[peer_name].head_group_idx
+        dst = self._slice_dst[peer_name]
+        src = self._slice_src[dst.src_layout]
+        groups = src.num_groups
+        head_group = dst.head_group_idx
         page_size = self.kv_args.page_size
         sk, sv, dk, dv, layers = self.get_mha_kv_ptrs_with_pp(
             self.kv_args.kv_data_ptrs, list(self._peers[peer_name].keys.kv)
         )
         src_ptrs = list(sk[:layers]) + list(sv[:layers])
         dst_keys = list(dk[:layers]) + list(dv[:layers])
-        num_regions = self._slice_src.num_ptr_pairs
+        num_regions = src.num_ptr_pairs
         # The prepared slice path already requires uniform NHD slot geometry.
         src_page_bytes = self.kv_args.kv_item_lens[0]
         dst_page_bytes = info.dst_kv_item_len
@@ -2627,10 +2640,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_indices: npt.NDArray[np.int32],
     ):
         # Prepped path: src dlist is shared per decode_tp_size; dst is per peer.
-        src = self._slice_src
-        assert src is not None
         assert peer_name in self._slice_dst
         dst = self._slice_dst[peer_name]
+        src = self._slice_src[dst.src_layout]
         page_size = self.kv_args.page_size
         src_indices = expand_page_indices_for_slice(
             np.asarray(prefill_kv_indices, dtype=np.int32),
@@ -2648,7 +2660,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         return _require_posted(
             self.transport.write_prepared(
-                src_layout=_KV_SLICE_LAYOUT,
+                src_layout=dst.src_layout,
                 src_indices=src_indices,
                 remote=self._peers[peer_name].remote,
                 dst_layout=_KV_SLICE_LAYOUT,
