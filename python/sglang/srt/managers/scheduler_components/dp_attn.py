@@ -22,7 +22,6 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     _decode_total_seq_lens,
     _prefill_attention_pairs,
 )
-from sglang.srt.managers.scheduler_components.pause_state import PPControlQueue
 from sglang.srt.managers.scheduler_components.recv_skipper import (
     SchedulerRecvSkipper,
 )
@@ -182,7 +181,6 @@ class MLPSyncBatchInfo:
     last_step_id: int = 0
     # This rank's interpreter is due a full collection (see DPFullGCVote).
     full_gc_vote: bool = False
-    pp_control_pending: Optional[bool] = None
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -196,13 +194,6 @@ class MLPSyncBatchInfo:
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
-
-    def _pp_control_vote(self, *, inactive: bool = False) -> tuple:
-        # Only locally broadcasting PP0 groups need this column. Inactive
-        # slots abstain from the minimum over participating replicas.
-        if self.pp_control_pending is None:
-            return ()
-        return (int(inactive or self.pp_control_pending),)
 
     def _get_local_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
         from sglang.srt.elastic_ep.elastic_ep import departure_pending
@@ -224,7 +215,6 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
-                *self._pp_control_vote(),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -250,7 +240,6 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
-                *self._pp_control_vote(inactive=True),
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -701,7 +690,6 @@ def prepare_mlp_sync_batch_raw(
     drain_column: Optional[DPDrainColumn] = None,
     step_counter: Optional[DPStepCounter] = None,
     full_gc_vote: Optional[DPFullGCVote] = None,
-    pp_controls: Optional[PPControlQueue] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -826,9 +814,6 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
-        pp_control_pending=bool(pp_controls.waiting)
-        if pp_controls is not None
-        else None,
     )
 
     if num_dp_ranks == 1:
@@ -847,10 +832,6 @@ def prepare_mlp_sync_batch_raw(
         shutdown_vote.any = mlp_sync_info.any_shutting_down
     if drain_column is not None and metadata_ready:
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
-    if pp_controls is not None and pp_controls.waiting and metadata_ready:
-        # PP0 stops the cross-DP MLP gather only when every replica has the
-        # next fan-out control. An earlier stop can strand an older queue reply.
-        pp_controls.ready = bool(mlp_sync_info.tp0_info_cpu[:, 15].min())
     if full_gc_vote is not None and metadata_ready:
         full_gc_vote.any = mlp_sync_info.any_full_gc_vote
     if metadata_ready:
@@ -960,7 +941,6 @@ class SchedulerDPAttnAdapter:
     # after a gather in which any rank voted (see DPFullGCVote).
     get_full_gc_vote: Callable[[], bool] = lambda: False
     on_full_gc_vote: Optional[Callable[[], object]] = None
-    pp_controls: Optional[PPControlQueue] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
@@ -1013,7 +993,6 @@ class SchedulerDPAttnAdapter:
             drain_column=drain_column,
             step_counter=self.step_counter,
             full_gc_vote=full_gc_vote,
-            pp_controls=self.pp_controls,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)

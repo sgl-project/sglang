@@ -55,7 +55,6 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
     install_model_execution_configs,
-    is_control_broadcast_local,
     is_scheduler_io_rank,
     publish,
     spawn_world_rank,
@@ -1588,15 +1587,7 @@ class Scheduler(
         self.forward_sleep_time = None
 
     def init_pause_state(self):
-        parallel = get_parallel()
-        self.pause_state = PauseState(
-            align_pp_controls=(
-                parallel.pp_size > 1
-                and parallel.pp_rank == 0
-                and is_control_broadcast_local()
-                and not should_skip_scheduler_all_gather(parallel.num_dp_ranks)
-            )
-        )
+        self.pause_state = PauseState()
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
@@ -2230,8 +2221,8 @@ class Scheduler(
                 (CheckpointReqInput, self.checkpoint_manager.handle),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (UpdateCacheLinkerReqInput, self.update_cache_linker_wrapped),
-                (AttachHiCacheStorageReqInput, self.handle_hicache_storage_change),
-                (DetachHiCacheStorageReqInput, self.handle_hicache_storage_change),
+                (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
+                (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
@@ -2639,8 +2630,9 @@ class Scheduler(
     def ingest_requests(self, stop_at_pause: bool = False) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
 
-        During a pipeline drain, all ranks keep receiving and broadcasting
-        while retaining the same suffix for later dispatch.
+        With stop_at_pause, retain the first pause and all following inputs
+        until the caller reaches a scheduling boundary. Receiving and broadcasting
+        continue each pass; all ranks retain the same suffix.
 
         The one place a new per-iteration input source belongs; the return
         value, held requests included, exists for the pipeline stages that
@@ -2662,10 +2654,6 @@ class Scheduler(
             local_reqs = self._poll_timeout_aborts()
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
-        if self.pause_state.pp_controls is not None:
-            received_reqs = self.pause_state.pp_controls.take(
-                received_reqs, paused=self.pause_state.paused
-            )
         recv_reqs = self.pause_state.take_inputs(
             received_reqs, stop_at_pause=stop_at_pause
         )
@@ -3177,7 +3165,6 @@ class Scheduler(
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
-            pp_controls=self.pause_state.pp_controls,
             **self.gc_controller.full_gc_vote_callbacks(),
             **self._dp_drain_column_callbacks(),
         )
@@ -7066,52 +7053,28 @@ class Scheduler(
     def _pp_microbatches_drained(self) -> bool:
         if get_parallel().pp_size == 1:
             return True
-        # During a control drain another slot's result may still own live rows
-        # in last_mbs, even after the send slots have been cleared.
-        if self.prefill_launched_reqs or self.running_reqs:
-            return False
         return all(x.is_empty() for x in self.running_mbs) and all(
             mb is None or mb.is_empty() for mb in self.mbs
         )
 
-    def handle_hicache_storage_change(
-        self,
-        recv_req: Union[AttachHiCacheStorageReqInput, DetachHiCacheStorageReqInput],
-    ):
-        """Defer PP storage changes until every stage has received the request."""
-        if self.pp_group.world_size > 1:
-            self.defer_pp_control(
-                recv_req, lambda: self._apply_hicache_storage_change(recv_req)
-            )
-            return None
-        return self._apply_hicache_storage_change(recv_req)
-
-    def _apply_hicache_storage_change(self, recv_req):
-        attach = isinstance(recv_req, AttachHiCacheStorageReqInput)
-        response = (
-            AttachHiCacheStorageReqOutput if attach else DetachHiCacheStorageReqOutput
-        )
+    def attach_hicache_storage_wrapped(
+        self, recv_req: AttachHiCacheStorageReqInput
+    ) -> AttachHiCacheStorageReqOutput:
         if not self.enable_hierarchical_cache:
-            return response(success=False, message="Hierarchical cache is not enabled.")
+            return AttachHiCacheStorageReqOutput(
+                success=False, message="Hierarchical cache is not enabled."
+            )
 
-        (idle,) = self._pp_flush_vote([self.is_fully_idle()], across_stages=True)
-        if not idle:
-            action = "attach" if attach else "detach"
-            return response(
+        if not self.is_fully_idle():
+            return AttachHiCacheStorageReqOutput(
                 success=False,
                 message=(
-                    f"Reject {action}: scheduler is not idle. "
+                    "Reject attach: scheduler is not idle. "
                     f"#queue-req={len(self.waiting_queue)} "
                     f"#running-req={len(self.running_batch.reqs)}"
                 ),
             )
-        if attach:
-            return self._attach_hicache_storage(recv_req)
-        return self._detach_hicache_storage()
 
-    def _attach_hicache_storage(
-        self, recv_req: AttachHiCacheStorageReqInput
-    ) -> AttachHiCacheStorageReqOutput:
         if not hasattr(self.tree_cache, "attach_storage_backend"):
             return AttachHiCacheStorageReqOutput(
                 success=False,
@@ -7150,7 +7113,24 @@ class Scheduler(
             )
         return AttachHiCacheStorageReqOutput(success=ok, message=msg)
 
-    def _detach_hicache_storage(self) -> DetachHiCacheStorageReqOutput:
+    def detach_hicache_storage_wrapped(
+        self, recv_req: DetachHiCacheStorageReqInput
+    ) -> DetachHiCacheStorageReqOutput:
+        if not self.enable_hierarchical_cache:
+            return DetachHiCacheStorageReqOutput(
+                success=False, message="Hierarchical cache is not enabled."
+            )
+
+        if not self.is_fully_idle():
+            return DetachHiCacheStorageReqOutput(
+                success=False,
+                message=(
+                    "Reject detach: scheduler is not idle. "
+                    f"#queue-req={len(self.waiting_queue)} "
+                    f"#running-req={len(self.running_batch.reqs)}"
+                ),
+            )
+
         if not hasattr(self.tree_cache, "detach_storage_backend"):
             return DetachHiCacheStorageReqOutput(
                 success=False,

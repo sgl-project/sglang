@@ -454,12 +454,11 @@ class TestPrefillCudaGraphVote(CustomTestCase):
 # The ring path (2), primes, an even non-power-of-two, and two powers of two
 # with different gather / broadcast tree depths. The hosted CPU runner's
 # memory caps the largest world.
-class TestDPSchedulerVotes(CustomTestCase):
-    """Scheduler votes share the existing MLP-sync gather."""
+class TestDPShutdownVote(CustomTestCase):
+    """A ShutdownReq honored on one attention-DP rank reaches every rank
+    through that step's MLP-sync gather."""
 
-    def _prepare(
-        self, *, local_stop=False, peer_stop=False, controls=None, peer_ready=False
-    ):
+    def _prepare(self, *, local_stop: bool, peer_stop: bool):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             batch_size=lambda: 1,
@@ -476,9 +475,6 @@ class TestDPSchedulerVotes(CustomTestCase):
             self.sent_before_gather = adapter.shutdown_vote_sent.value
             peer = local.clone()
             peer[11] = int(peer_stop)
-            if controls is not None:
-                self.assertEqual(local[15].item(), 1)
-                peer[15] = int(peer_ready)
             output.copy_(torch.stack([local, peer]).flatten())
 
         on_peer_shutdown = Mock()
@@ -497,7 +493,6 @@ class TestDPSchedulerVotes(CustomTestCase):
             get_require_mlp_sync=lambda: True,
             get_shutting_down=lambda: local_stop,
             on_peer_shutdown=on_peer_shutdown,
-            pp_controls=controls,
         )
         self.last_adapter = adapter
         with (
@@ -536,32 +531,6 @@ class TestDPSchedulerVotes(CustomTestCase):
         ):
             adapter.prepare_mlp_sync_batch(batch)
         return on_peer_shutdown
-
-    def test_pp_keeps_local_controls_until_every_replica_can_drain(self):
-        """A replica receiving a resume and an attach together must wait for its peer."""
-        from sglang.srt.managers.io_struct import (
-            AttachHiCacheStorageReqInput,
-            ContinueGenerationReqInput,
-            DetachHiCacheStorageReqInput,
-        )
-        from sglang.srt.managers.scheduler_components.pause_state import PPControlQueue
-
-        controls = PPControlQueue()
-        attach = AttachHiCacheStorageReqInput(hicache_storage_backend="file", rid="a")
-        detach = DetachHiCacheStorageReqInput(rid="d")
-        self.assertEqual(controls.take([attach], paused=False), [])
-        self._prepare(controls=controls, peer_ready=False)
-        self.assertEqual(controls.take([detach], paused=False), [])
-        self._prepare(controls=controls, peer_ready=True)
-        self.assertEqual(controls.take([], paused=False), [attach])
-        self._prepare(controls=controls, peer_ready=True)
-        self.assertEqual(controls.take([], paused=False), [detach])
-        resume = ContinueGenerationReqInput()
-        self.assertEqual(
-            controls.take([attach, resume, detach], paused=True), [attach, resume]
-        )
-        self._prepare(controls=controls, peer_ready=True)
-        self.assertEqual(controls.take([], paused=False), [detach])
 
     def test_peer_shutdown_stops_this_rank(self):
         self._prepare(local_stop=False, peer_stop=True).assert_called_once_with()
