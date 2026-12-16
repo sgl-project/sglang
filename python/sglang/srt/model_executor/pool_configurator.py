@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.arg_groups.choices import KVARN_PRESETS
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
@@ -404,6 +405,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             kvc,
             include_mtp=not kvc.is_draft_worker and kvc.spec_algorithm.is_eagle(),
         )
+        if self.kv_cache_dtype_str in KVARN_PRESETS:
+            from sglang.srt.mem_cache.kvarn_pool import KVarNLayout
+
+            layout = KVarNLayout.from_config(kvc, num_layers)
+            self._cell_size = layout.page_bytes // layout.group
+            self._fixed_overhead_bytes += layout.fixed_bytes
+
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
             is_fused_sparse_kv_offload_enabled,
         )
@@ -437,7 +445,25 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     # host-expanded logical IDs.  Account for the entire dense
                     # address space that KVCacheConfigurator allocates below.
                     draft_loc_space_scale = parse_hisparse_config().host_to_device_ratio
-                if is_deepseek_dsa(kvc.model_config.hf_config):
+                if self.kv_cache_dtype_str in KVARN_PRESETS:
+                    draft = kvc.spec_aux_config.draft_model_config or kvc.model_config
+                    if get_spec().speculative_draft_attention_backend in (
+                        None,
+                        "kvarn",
+                    ):
+                        draft_layout = KVarNLayout.from_config(
+                            kvc, draft_num_layers, draft_config=draft
+                        )
+                        self._cell_size += draft_layout.page_bytes // draft_layout.group
+                        self._fixed_overhead_bytes += draft_layout.fixed_bytes
+                    else:
+                        self._cell_size += (
+                            draft_num_layers
+                            * draft.get_num_kv_heads(get_parallel().attn_tp_size)
+                            * (draft.head_dim + draft.v_head_dim)
+                            * _eagle_draft_kv_cache_dtype(kvc).itemsize
+                        )
+                elif is_deepseek_dsa(kvc.model_config.hf_config):
                     draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
                     if (
                         self._fused_sparse_kv

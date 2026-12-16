@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: Apache-2.0
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from sglang.srt.arg_groups.kv_cache_hook import _check_kvarn
+from sglang.srt.environ import envs
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+class TestKVarNConfig(CustomTestCase):
+    def test_kvarn_environment(self):
+        for field, default, override in [
+            (envs.SGLANG_KVARN_COUNT, False, True),
+            (envs.SGLANG_KVARN_NVTX, False, True),
+            (envs.SGLANG_KVARN_WARMUP, True, False),
+            (envs.SGLANG_KVARN_AUTOTUNE, True, False),
+            (envs.SGLANG_KVARN_DECODE_SPLITS, "auto", "8"),
+        ]:
+            with self.subTest(name=field.name):
+                self.assertEqual(field.default, default)
+                with field.override(override):
+                    self.assertEqual(field.get(), override)
+
+    def test_tp_layout(self):
+        from sglang.srt.mem_cache.kvarn_pool import KVarNLayout
+
+        config = SimpleNamespace(
+            head_dim=128,
+            v_head_dim=128,
+            context_len=8192,
+            get_total_num_kv_heads=lambda: 2,
+            get_num_kv_heads=lambda tp: max(1, 2 // tp),
+            get_num_attention_heads=lambda tp: 12 // tp,
+        )
+        kvc = SimpleNamespace(
+            model_config=config,
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            use_mla_backend=False,
+            is_hybrid_swa=False,
+            kv_cache_dtype_str="kvarn_k4v4_g128",
+        )
+        schedule = SimpleNamespace(
+            page_size=128,
+            max_running_requests=4,
+            max_prefill_tokens=1024,
+            chunked_prefill_size=512,
+        )
+        with (
+            patch("sglang.srt.runtime_context.get_schedule", return_value=schedule),
+            patch("sglang.srt.runtime_context.get_parallel") as parallel,
+        ):
+            for tp, q, kv in [(1, 12, 2), (2, 6, 1), (4, 3, 1)]:
+                parallel.return_value = SimpleNamespace(attn_tp_size=tp)
+                layout = KVarNLayout.from_config(kvc, 6)
+                self.assertEqual((layout.queries, layout.heads), (q, kv))
+                if tp == 1:
+                    full = layout
+                else:
+                    self.assertEqual(layout.page_bytes * 2, full.page_bytes)
+                    self.assertLess(layout.workspace_bytes, full.workspace_bytes)
+            with envs.SGLANG_KVARN_DECODE_SPLITS.override("8"):
+                fixed = KVarNLayout.from_config(kvc, 6)
+                self.assertEqual(fixed.splits, 8)
+                self.assertFalse(fixed.adaptive)
+            with envs.SGLANG_KVARN_DECODE_SPLITS.override("bad"):
+                with self.assertRaisesRegex(ValueError, "SGLANG_KVARN_DECODE_SPLITS"):
+                    KVarNLayout.from_config(kvc, 6)
+            kvc.spec_algorithm.is_none = lambda: False
+            with patch(
+                "sglang.srt.runtime_context.max_speculative_num_draft_tokens",
+                return_value=4,
+            ):
+                spec = KVarNLayout.from_config(kvc, 6)
+            self.assertEqual(spec.page_bytes, layout.page_bytes)
+            self.assertEqual(
+                spec.fixed_bytes - layout.fixed_bytes,
+                4 * 6 * 4 * 4 * kv * 128 + (2 << 20),
+            )
+            self.assertEqual(spec.capacity(spec.fixed_bytes + spec.page_bytes), 128)
+            for tp in (3, 8):
+                parallel.return_value = SimpleNamespace(attn_tp_size=tp)
+                with self.assertRaisesRegex(ValueError, "heads"):
+                    KVarNLayout.from_config(kvc, 6)
+
+    def test_incompatible_settings(self):
+        args = dict(
+            attention_backend="kvarn",
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            kv_cache_dtype="kvarn_k4v4",
+            device="cuda",
+            page_size=64,
+            max_running_requests=4,
+            chunked_prefill_size=1024,
+            tp_size=1,
+            pp_size=1,
+            dp_size=1,
+            dcp_size=1,
+            speculative_algorithm=None,
+            enable_hierarchical_cache=False,
+            cpu_offload_gb=0,
+            disaggregation_mode="null",
+            enable_unified_memory=False,
+            enable_memory_saver=False,
+            enable_page_major_kv_layout=False,
+            enable_kv_cache_sharding=False,
+            enable_hisparse=False,
+            enable_mixed_chunk=False,
+            enable_two_batch_overlap=False,
+            enable_streaming_session=False,
+            prefill_only_disable_kv_cache=False,
+        )
+        with patch(
+            "sglang.srt.arg_groups.kv_cache_hook.get_platform",
+            return_value=SimpleNamespace(is_cuda=True, device_sm=86),
+        ):
+            _check_kvarn(SimpleNamespace(**args))
+            for g, mismatch in [(64, 128), (128, 64)]:
+                for bits in (2, 4):
+                    cfg = SimpleNamespace(**args)
+                    cfg.kv_cache_dtype = f"kvarn_k4v{bits}_g{g}"
+                    cfg.page_size = g
+                    _check_kvarn(cfg)
+                    cfg.page_size = mismatch
+                    with self.assertRaisesRegex(ValueError, "page-size"):
+                        _check_kvarn(cfg)
+            for tp in (2, 4):
+                _check_kvarn(SimpleNamespace(**(args | {"tp_size": tp})))
+            for algo in ("EAGLE", "EAGLE3", "STANDALONE", "DFLASH"):
+                _check_kvarn(
+                    SimpleNamespace(
+                        **(
+                            args
+                            | {
+                                "speculative_algorithm": algo,
+                                "speculative_eagle_topk": 1,
+                            }
+                        )
+                    )
+                )
+            for override in [
+                dict(prefill_attention_backend="triton"),
+                dict(kv_cache_dtype="auto"),
+                dict(page_size=1),
+                dict(enable_hierarchical_cache=True),
+                {"speculative_algorithm": "EAGLE", "speculative_eagle_topk": 2},
+                {"speculative_algorithm": "NGRAM"},
+                {
+                    "speculative_algorithm": "EAGLE",
+                    "speculative_draft_kv_cache_dtype": "auto",
+                },
+                {
+                    "attention_backend": "triton",
+                    "kv_cache_dtype": "auto",
+                    "speculative_draft_attention_backend": "kvarn",
+                },
+                dict(enable_unified_memory=True),
+                dict(cpu_offload_gb=1),
+                dict(disaggregation_mode="decode"),
+                {"pp_size": 2},
+                {"dp_size": 2},
+                {"dcp_size": 2},
+                dict(chunked_prefill_size=-1),
+                dict(max_running_requests=None),
+            ]:
+                with (
+                    self.subTest(override=override),
+                    self.assertRaisesRegex(ValueError, "[Kk][Vv]ar[Nn]|kvarn"),
+                ):
+                    _check_kvarn(SimpleNamespace(**(args | override)))
+            _check_kvarn(
+                SimpleNamespace(
+                    **(
+                        args
+                        | dict(
+                            attention_backend="triton",
+                            kv_cache_dtype="auto",
+                            page_size=1,
+                        )
+                    )
+                )
+            )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

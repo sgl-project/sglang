@@ -36,6 +36,7 @@ from sglang.srt.speculative.eagle_utils import (
 )
 from sglang.srt.speculative.spec_utils import (
     commit_mamba_states_after_verify,
+    commit_staged_kv,
     move_accept_tokens_to_target_kvcache,
     record_stream_each,
     record_stream_for_v2_verify,
@@ -797,6 +798,14 @@ def run_eagle_verify(
             accept.accept_lens,
             accept.accept_index,
         )
+        commit_staged_kv(
+            kvcache,
+            batch,
+            batch.seq_lens,
+            batch.out_cache_loc,
+            accept_lens,
+            num_draft_tokens,
+        )
         if (c := target_worker.model_runner.canary_manager) is not None:
             c.on_verify_accept(
                 logits_output=logits_output,
@@ -869,6 +878,14 @@ def run_eagle_verify(
             batch=batch,
             accept_indices=accept_index,
         )
+    commit_staged_kv(
+        kvcache,
+        batch,
+        batch.seq_lens,
+        batch.out_cache_loc,
+        accept_lens,
+        num_draft_tokens,
+    )
     if clears_c128 and not batch.forward_mode.is_idle():
         kvcache.clear_unaccepted_c128_draft_states(
             batch.req_pool_indices,

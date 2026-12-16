@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+from sglang.srt.arg_groups.choices import KVARN_PRESETS
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
@@ -115,6 +116,12 @@ def configure_kv_cache_dtype(
     can keep an INT8 target's packed DSA record."""
     if is_draft_worker and speculative_draft_kv_cache_dtype is not None:
         server_args_kv_cache_dtype = speculative_draft_kv_cache_dtype
+    if (
+        is_draft_worker
+        and server_args_kv_cache_dtype in KVARN_PRESETS
+        and speculative_draft_attention_backend not in (None, "kvarn")
+    ):
+        return "auto", model_dtype
     kv_cache_dtype_str = server_args_kv_cache_dtype
     if server_args_kv_cache_dtype == "auto":
         kv_cache_quant_algo = getattr(quant_config, "kv_cache_quant_algo", None)
@@ -126,6 +133,9 @@ def configure_kv_cache_dtype(
             kv_cache_dtype_str = TORCH_DTYPE_TO_KV_CACHE_STR[kv_cache_dtype]
         else:
             kv_cache_dtype = model_dtype
+    elif server_args_kv_cache_dtype in KVARN_PRESETS:
+        # Model input and output dtype. KVarN owns the FP16 tails and packed pages.
+        kv_cache_dtype = model_dtype
     elif server_args_kv_cache_dtype == "fp8_e5m2":
         if current_platform.is_cpu():
             raise ValueError("--kv-cache-dtype fp8_e5m2 is not supported on CPU.")

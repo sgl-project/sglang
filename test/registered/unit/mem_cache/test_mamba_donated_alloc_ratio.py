@@ -596,6 +596,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         pp_spec=False,
         gdn=False,
         total_mib=120,
+        kv_dtype=None,
         **schedule,
     ):
         from sglang.srt import runtime_context as rc
@@ -611,6 +612,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                     is_mamba2_ssd=False,
                 )
             ),
+            kv_cache_dtype_str=kv_dtype,
             extra_mamba_cache_bytes_per_req=extra_bytes,
             extra_mamba_cache_bytes_per_request_row=row_bytes,
             _req_pool_pre_alloc_size=lambda: 3,
@@ -655,6 +657,18 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                 fake, total_mib / 1024
             )
             return get_schedule().max_mamba_cache_size, remaining * (1 << 30)
+
+    def test_kvarn_auto_cap(self):
+        for dtype in ("kvarn_k4v4", "kvarn_k4v2"):
+            options = {"kv_dtype": dtype, "max_running_requests": 2}
+            self.assertEqual(self._size(0, **options), (4, 100 << 20))
+            self.assertEqual(
+                self._size(0, max_mamba_cache_size=7, **options), (7, 88 << 20)
+            )
+            self.assertEqual(
+                self._size(0, kv_dtype=dtype, max_running_requests=32), (9, 80 << 20)
+            )
+        self.assertEqual(self._size(0, max_running_requests=2), (9, 80 << 20))
 
     def test_auto_capacity_reserves_backend_state(self):
         self.assertEqual(self._size(0), (9, 80 << 20))

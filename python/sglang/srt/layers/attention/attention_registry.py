@@ -306,6 +306,13 @@ def create_ernie55_backend(runner):
     return Ernie5_5AttnBackend(runner)
 
 
+@register_attention_backend("kvarn")
+def create_kvarn_backend(runner):
+    from sglang.srt.layers.attention.kvarn_backend import KVarNAttnBackend
+
+    return KVarNAttnBackend(runner)
+
+
 @register_attention_backend("triton")
 def create_triton_backend(runner):
     assert not runner.model_config.is_encoder_decoder, (

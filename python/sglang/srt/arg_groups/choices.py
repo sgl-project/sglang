@@ -5,6 +5,16 @@ from typing import Any, Callable, Optional
 
 from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS
 
+# Original PR presets plus the legacy 64-token aliases. Values are (V bits, page size).
+KVARN_PRESETS = {
+    "kvarn_k4v4": (4, 64),
+    "kvarn_k4v2": (2, 64),
+    "kvarn_k4v4_g64": (4, 64),
+    "kvarn_k4v2_g64": (2, 64),
+    "kvarn_k4v4_g128": (4, 128),
+    "kvarn_k4v2_g128": (2, 128),
+}
+
 LOAD_FORMAT_CHOICES = [
     "auto",
     "pt",
@@ -82,10 +92,12 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "nvfp4",
     "fp4_mx_block16",
     "fp4_e4m3_block16",
+    *KVARN_PRESETS,
 )
 KV_CACHE_DTYPE_CHOICES = list(BUILT_IN_KV_CACHE_DTYPES)
 
 ATTENTION_BACKEND_CHOICES = [
+    "kvarn",
     # Common
     "triton",
     "torch_native",
@@ -164,6 +176,7 @@ def reject_removed_choice(field: str) -> Callable[[str], str]:
 # trtllm_mha is valid for decode-only dense-MQA drafts. DFLASH rejects it
 # earlier when its per-layer attention requirements are not met.
 DRAFT_ATTENTION_BACKEND_CHOICES = [
+    "kvarn",
     "flashinfer",
     "fa3",
     "fa4",

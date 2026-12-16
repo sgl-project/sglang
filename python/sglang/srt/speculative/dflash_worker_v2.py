@@ -169,6 +169,7 @@ from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_METHOD,
     SIMULATE_ACC_TOKEN_MODE,
     check_simulate_acc_token_mode,
+    commit_staged_kv,
     draft_pp_context,
     draft_tp_context,
     simulated_acc_len_generator,
@@ -4180,6 +4181,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             sparse_support=sparse_support,
         )
         accept = verify.commit(accept, logits_output=logits_output)
+        commit_staged_kv(
+            self.target_worker.model_runner.token_to_kv_pool,
+            batch,
+            prefix_lens,
+            verify_out_cache_loc,
+            accept.accept_lens,
+            block_size,
+        )
         if argmax_on_shard or sparse_on_shard:
             # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
             # `DFlashSparseVerify.eligible`).

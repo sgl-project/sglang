@@ -1171,9 +1171,11 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
                 return False
             draft_hf_config = _load_draft_hf_config(cfg)
             return parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla
-        return backend in supported_draft_backends
+        return backend != "kvarn" and backend in supported_draft_backends
 
     def get_fallback_backend() -> str:
+        if cfg.attention_backend == "kvarn":
+            return "triton"
         if current_platform.is_out_of_tree():
             try:
                 fallback_backend = (

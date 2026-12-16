@@ -1386,3 +1386,12 @@ def get_plan_stream(
         return plan_stream, plan_stream_ctx
     else:
         return None, contextlib.nullcontext()
+
+
+def commit_staged_kv(pool, batch, prefix_lens, cache_loc, accept_lens, width):
+    """Publish only accepted rows for caches that stage speculative KV writes."""
+    full = getattr(pool, "full_kv_pool", pool)
+    if hasattr(type(full), "commit_verified") and not batch.forward_mode.is_idle():
+        full.commit_verified(
+            batch.req_pool_indices, prefix_lens, cache_loc, accept_lens, width
+        )

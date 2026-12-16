@@ -82,6 +82,9 @@ class SchedulerInternalStateController:
 
     def _add_memory_usage(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
+        pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
+        if hasattr(pool, "kvarn_counts"):
+            state["kvarn_layer_pages"] = pool.kvarn_counts.tolist()
         draft_worker = scheduler.draft_worker
         state["memory_usage"] = build_memory_usage(
             weight_gb=scheduler.tp_worker.model_runner.weight_load_mem_usage,

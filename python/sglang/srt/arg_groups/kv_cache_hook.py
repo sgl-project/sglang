@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Iterable, Optional
 
+from sglang.srt.arg_groups.choices import KVARN_PRESETS
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     model_config_of,
@@ -506,8 +507,77 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
         )
 
 
+def _check_kvarn(cfg: Any) -> None:
+    backends = attention_backends_of(cfg)
+    selected = cfg.kv_cache_dtype in KVARN_PRESETS
+    draft_backend = getattr(cfg, "speculative_draft_attention_backend", None)
+    draft_dtype = getattr(cfg, "speculative_draft_kv_cache_dtype", None)
+    if (draft_backend == "kvarn" or draft_dtype in KVARN_PRESETS) and (
+        not selected or draft_backend not in (None, "kvarn")
+    ):
+        raise ValueError("KVarN drafts require a KVarN target and draft backend")
+    if (
+        selected
+        and cfg.speculative_algorithm is not None
+        and draft_backend in (None, "kvarn")
+        and draft_dtype not in (None, cfg.kv_cache_dtype)
+    ):
+        raise ValueError("KVarN drafts must inherit the target KV cache preset")
+    if not selected and "kvarn" not in backends:
+        return
+    if not selected or backends != ("kvarn", "kvarn"):
+        raise ValueError(
+            "Use --attention-backend kvarn with --kv-cache-dtype kvarn_k4v4 or kvarn_k4v2 (optional _g64 or _g128 suffix) for both prefill and decode"
+        )
+    if (
+        cfg.device != "cuda"
+        or not get_platform().is_cuda
+        or get_platform().device_sm < 80
+    ):
+        raise ValueError("KVarN requires NVIDIA CUDA SM80 or newer")
+    if (
+        cfg.page_size != KVARN_PRESETS[cfg.kv_cache_dtype][1]
+        or not cfg.max_running_requests
+        or (cfg.chunked_prefill_size or 0) <= 0
+    ):
+        raise ValueError(
+            f"Set --page-size {KVARN_PRESETS[cfg.kv_cache_dtype][1]}, --max-running-requests and a positive --chunked-prefill-size for KVarN"
+        )
+    for name, active in (
+        (
+            "pipeline, data or decode context parallelism",
+            cfg.pp_size != 1 or cfg.dp_size != 1 or cfg.dcp_size != 1,
+        ),
+        (
+            "unsupported speculative algorithm",
+            cfg.speculative_algorithm
+            not in (None, "EAGLE", "EAGLE3", "STANDALONE", "DFLASH", "NEXTN"),
+        ),
+        (
+            "branching speculation",
+            cfg.speculative_algorithm is not None
+            and getattr(cfg, "speculative_eagle_topk", None) not in (None, 1),
+        ),
+        ("HiCache", cfg.enable_hierarchical_cache),
+        ("CPU offload", cfg.cpu_offload_gb),
+        ("disaggregation", cfg.disaggregation_mode != "null"),
+        ("unified memory", cfg.enable_unified_memory),
+        ("memory saver", cfg.enable_memory_saver),
+        ("page-major layout", cfg.enable_page_major_kv_layout),
+        ("KV sharding", cfg.enable_kv_cache_sharding),
+        ("HiSparse", cfg.enable_hisparse),
+        ("mixed chunks", cfg.enable_mixed_chunk),
+        ("two batch overlap", cfg.enable_two_batch_overlap),
+        ("streaming sessions", cfg.enable_streaming_session),
+        ("prefill only", cfg.prefill_only_disable_kv_cache),
+    ):
+        if active:
+            raise ValueError(f"Disable {name} to use KVarN")
+
+
 def handle_cache_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
+    _check_kvarn(cfg)
     if (
         cfg.disaggregation_decode_retraction_backup == "host_pool"
         and cfg.disaggregation_mode != "decode"

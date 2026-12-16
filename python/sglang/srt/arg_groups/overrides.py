@@ -33,6 +33,7 @@ from sglang.srt.arg_groups.arg_utils import (
     resolvable_fields,
     with_fallback,
 )
+from sglang.srt.arg_groups.choices import KVARN_PRESETS
 from sglang.srt.arg_groups.model_override_base import (
     ResolvedView,
     ResolvingConfig,
@@ -2284,7 +2285,7 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
     # Logical-page sharding always runs prefill eagerly. This predicate runs
     # before the sharding hook disables prefill capture, so gate on the feature
     # itself to retain eager activation headroom in the memory heuristic.
-    if cfg.enable_kv_cache_sharding:
+    if cfg.enable_kv_cache_sharding or cfg.kv_cache_dtype in KVARN_PRESETS:
         return False
 
     mla_enabled = use_mla_backend(server_args)

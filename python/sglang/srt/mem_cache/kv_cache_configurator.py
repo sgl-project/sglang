@@ -11,6 +11,7 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
+from sglang.srt.arg_groups.choices import KVARN_PRESETS
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
@@ -3319,6 +3320,13 @@ class KVCacheConfigurator:
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
                 qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
             )
+        if self.kv_cache_dtype_str in KVARN_PRESETS:
+            from sglang.srt.mem_cache.kvarn_pool import KVarNLayout, KVarNPool
+
+            full_pool_class = partial(
+                KVarNPool,
+                layout=KVarNLayout.from_config(self, len(full_attention_layer_ids)),
+            )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(
                 full_pool_class,
@@ -3338,7 +3346,11 @@ class KVCacheConfigurator:
             device=self.device,
             mamba_pool=state_pool,
             enable_memory_saver=get_exec().features.enable_memory_saver,
-            enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+            # Linear KVarN drafts commit accepted rows in place without KV copies.
+            enable_kv_cache_copy=(
+                get_spec().speculative_algorithm is not None
+                and self.kv_cache_dtype_str not in KVARN_PRESETS
+            ),
             start_layer=self.layer_info.start_layer,
             full_kv_pool_class=full_pool_class,
             quant_method=quant_method,
@@ -3434,6 +3446,22 @@ class KVCacheConfigurator:
     def _build_mha_kv_pool(
         self, *, max_total_num_tokens: int, mha_pool_class: type, quant_method=None
     ) -> KVCache:
+        if self.kv_cache_dtype_str in KVARN_PRESETS:
+            from sglang.srt.mem_cache.kvarn_pool import KVarNLayout, KVarNPool
+
+            layout = KVarNLayout.from_config(self, self.layer_info.num_effective_layers)
+            return KVarNPool(
+                max_total_num_tokens,
+                self.pool_page_size,
+                self.kv_cache_dtype,
+                layout.layers,
+                self.device,
+                layout=layout,
+                head_num=layout.heads,
+                head_dim=layout.dim,
+                start_layer=self.layer_info.start_layer,
+                end_layer=self.layer_info.end_layer,
+            )
         if self.kv_cache_dtype_str == "mxfp8":
             pool_cls = MHATokenToKVPoolMXFP8
         else:
@@ -4474,11 +4502,22 @@ class KVCacheConfigurator:
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:
                 per_slot = per_req + extra_per_slot
+                slots = int(
+                    (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
+                )
+                # Adapt PR #31967's hybrid cap only to automatic sizing. Keep
+                # the tighter budget bound and honor explicit slot overrides.
+                requested = get_schedule().max_running_requests
+                if (
+                    getattr(self, "kv_cache_dtype_str", None) in KVARN_PRESETS
+                    and requested is not None
+                    and not has_spec_dec
+                    and not is_pd_decode
+                ):
+                    live = max(1, requested // self.attn_dp_size)
+                    slots = min(slots, live * self._calculate_mamba_ratio())
                 get_context().override(
-                    "mamba_pool.memory_budget",
-                    max_mamba_cache_size=int(
-                        (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
-                    ),
+                    "mamba_pool.memory_budget", max_mamba_cache_size=slots
                 )
 
         # Validate: max_mamba_cache_size must be positive after memory allocation.
