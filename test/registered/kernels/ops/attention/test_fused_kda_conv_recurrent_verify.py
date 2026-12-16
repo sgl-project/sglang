@@ -46,6 +46,8 @@ _CASES += [
     # and a negative safe-gate lower bound.
     (1, 6, 16, 16, 128, 128, 4, False, -5.0, False, 9),
     (16, 8, 16, 16, 128, 128, 4, False, -5.0, True, 10),
+    # Batch x value heads past 65535, the limit of CUDA grid axes 1 and 2.
+    (4097, 4, 16, 16, 16, 16, 4, False, None, False, 11),
 ]
 
 # ReplaySSM ring-write cases add HV != H shapes, which exercise the

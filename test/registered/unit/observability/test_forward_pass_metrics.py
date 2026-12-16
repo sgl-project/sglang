@@ -838,6 +838,7 @@ class TestDPBalanceMetrics(CustomTestCase):
             grammar_manager=[],
             enable_priority_scheduling=False,
             disaggregation_mode=DisaggregationMode.NULL,
+            get_max_running_requests=lambda: 16,
         )
         scheduler.server_args = _publish_server_args(
             self,
@@ -978,6 +979,7 @@ class TestIdleMetrics(CustomTestCase):
             request_lists=lambda: {kind: [] for kind in ListKind},
             enable_priority_scheduling=False,
             disaggregation_mode=DisaggregationMode.NULL,
+            get_max_running_requests=lambda: 16,
             pool_stats_observer=types.SimpleNamespace(
                 get_pool_stats=lambda: types.SimpleNamespace(
                     update_scheduler_stats=lambda _: None,
