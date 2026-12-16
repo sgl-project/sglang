@@ -5,14 +5,20 @@ import numpy as np
 import pybase64
 import torch
 
-from sglang.srt.configs.model_config import ModelConfig, get_num_indexer_layers
+from sglang.srt.configs.model_config import (
+    ModelConfig,
+    get_num_indexer_layers,
+    is_deepseek_dsa,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_resources,
     get_schedule,
+    is_scheduler_io_rank,
 )
 from sglang.srt.state_capturer.base import BaseTopkCapturer
+from sglang.srt.utils import is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +35,8 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         self.num_indexer_layers = num_indexer_layers
         self.index_topk = index_topk
 
-        attn_tp_size = get_parallel().attn_tp_size
-        assert attn_tp_size == 1, "IndexerTopkCapturer now only supports DP attention"
-
-        # DP-attention capture is per-rank-local: each rank writes [:local_batch, ...]
-        # to its own device_cache, so the buffer only needs to fit one rank's batch.
+        # The output rank stores one local batch: its own under DP attention, the
+        # whole one under plain attention TP, where the other ranks store nothing.
         max_batch_size = max(get_schedule().chunked_prefill_size, max_running_requests)
 
         super().__init__(
@@ -44,7 +47,13 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             device=device,
             name="indexer_topk",
             no_copy_to_cpu=get_schedule().launches_before_result,
+            allocate_host_cache=is_scheduler_io_rank(),
+            allocate_device_cache=is_scheduler_io_rank(),
         )
+
+    def capture(self, layer_id: int, topk_indices: torch.Tensor):
+        if self.device_cache is not None:
+            super().capture(layer_id=layer_id, topk_indices=topk_indices)
 
 
 def get_global_indexer_capturer() -> Optional[IndexerTopkCapturer]:
@@ -93,7 +102,8 @@ def maybe_capture_shared_indexer_topk(
 
 def maybe_capture_previous_layer_topk(layer_id: int, num_rows: int) -> None:
     """Capture the previous layer's rows of this forward as layer_id's own."""
-    if (cap := get_global_indexer_capturer()) is not None:
+    cap = get_global_indexer_capturer()
+    if cap is not None and cap.device_cache is not None:
         previous = cap.device_cache.buffer[:num_rows, layer_id - 1, :]
         cap.capture(layer_id=layer_id, topk_indices=previous)
 
@@ -128,6 +138,8 @@ def create_indexer_capturer(
         return None
 
     hf_text_config = model_config.hf_text_config
+    if enable:
+        _check_attention_layout(hf_text_config, device)
     num_indexer_layers = get_num_indexer_layers(hf_text_config)
     index_topk = getattr(hf_text_config, "index_topk", 0)
     return _create_indexer_capturer_raw(
@@ -138,6 +150,28 @@ def create_indexer_capturer(
         max_running_requests=max_running_requests,
         device=device,
     )
+
+
+def _check_attention_layout(hf_text_config, device: str) -> None:
+    """The output rank must see every row's top-k: DP attention gives it its own
+    batch, plain CUDA attention TP on DSA the whole batch via rank 0's broadcast."""
+    parallel = get_parallel()
+    if parallel.attn_tp_size == 1:
+        return
+    broadcasts_rank0_topk = (
+        device == "cuda"
+        and not is_hip()
+        and is_deepseek_dsa(hf_text_config)
+        and not parallel.attn_dp_enabled
+        and parallel.attn_dcp_size == 1
+    )
+    if not broadcasts_rank0_topk:
+        raise ValueError(
+            "--enable-return-indexer-topk with attention TP "
+            f"(attn_tp_size={parallel.attn_tp_size}) is supported for DSA models on "
+            "CUDA without DP attention or DCP only; otherwise use DP attention "
+            "with attn_tp_size 1."
+        )
 
 
 def _create_indexer_capturer_raw(

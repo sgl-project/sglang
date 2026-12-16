@@ -7,6 +7,7 @@ import torch
 
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     Indexer,
+    _broadcast_indexer_topk_from_rank0,
     _skips_eager_idle,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
@@ -19,7 +20,10 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha imp
     forward_dsa_indexer_for_mha,
 )
 from sglang.srt.state_capturer.base import BaseDeviceCache
-from sglang.srt.state_capturer.indexer_topk import maybe_capture_shared_indexer_topk
+from sglang.srt.state_capturer.indexer_topk import (
+    _check_attention_layout,
+    maybe_capture_shared_indexer_topk,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -218,6 +222,85 @@ class TestDSATopkPositions(unittest.TestCase):
         select.assert_called_once()
         self.assertEqual(result.tolist(), [[7 * 64, 9 * 64 + 1, -1]])
         self.assertIs(positions, selected)
+
+
+class TestDSAIndexerTopkCaptureUnderAttentionTp(unittest.TestCase):
+    """Under plain attention TP the client gets rank 0's capture, so every rank
+    attends rank 0's whole-batch top-k and only the output rank stores rows."""
+
+    def test_capture_broadcasts_rank0_topk_only_under_attention_tp(self):
+        for attn_tp_size, broadcasts in ((1, False), (2, True)):
+            with (
+                self.subTest(attn_tp_size=attn_tp_size),
+                patch(
+                    f"{_INDEXER}.get_parallel",
+                    return_value=SimpleNamespace(attn_tp_size=attn_tp_size),
+                ),
+                patch(f"{_INDEXER}.get_global_indexer_capturer", return_value=object()),
+                patch(f"{_INDEXER}.is_in_tc_piecewise_cuda_graph", return_value=False),
+                patch(f"{_INDEXER}._broadcast_indexer_topk_from_rank0_impl") as impl,
+            ):
+                _broadcast_indexer_topk_from_rank0(_ATTENTION_INDICES)
+
+            self.assertEqual(impl.called, broadcasts)
+
+    def test_capture_keeps_the_indexer_rows_whole_on_every_rank(self):
+        # Rows split across ranks leave the output rank with its own rows only.
+        indexer = MagicMock(spec=Indexer)
+        indexer.dsa_enable_prefill_cp = False
+        batch = SimpleNamespace(attn_cp_metadata=None)
+        group = SimpleNamespace(rank_in_group=0)
+        split_rows = partial(
+            Indexer._indexer_tp_split, indexer, batch, 8, shard_q_bounds=[0, 4, 8]
+        )
+
+        with patch(
+            f"{_INDEXER}.get_parallel",
+            return_value=SimpleNamespace(attn_tp_group=group),
+        ):
+            with patch(f"{_INDEXER}.get_global_indexer_capturer", return_value=None):
+                self.assertIsNotNone(split_rows())
+            with patch(
+                f"{_INDEXER}.get_global_indexer_capturer", return_value=object()
+            ):
+                self.assertIsNone(split_rows())
+
+    def test_shared_layer_stores_nothing_off_the_output_rank(self):
+        capturer = SimpleNamespace(device_cache=None)
+
+        with patch(f"{_CAPTURER}.get_global_indexer_capturer", return_value=capturer):
+            result = maybe_capture_shared_indexer_topk(2, _ATTENTION_INDICES)
+
+        self.assertIs(result, _ATTENTION_INDICES)
+
+    def test_attention_tp_layouts_without_a_rank0_broadcast_are_rejected(self):
+        def parallel(**overrides):
+            layout = dict(attn_tp_size=2, attn_dp_enabled=False, attn_dcp_size=1)
+            layout.update(overrides)
+            return SimpleNamespace(**layout)
+
+        rejected = (
+            ("non-DSA model", parallel(), False, False),
+            ("ROCm", parallel(), True, True),
+            ("TP inside DP attention", parallel(attn_dp_enabled=True), True, False),
+            ("DCP", parallel(attn_dcp_size=2), True, False),
+        )
+        for name, layout, is_dsa, on_hip in rejected:
+            with (
+                self.subTest(name),
+                patch(f"{_CAPTURER}.get_parallel", return_value=layout),
+                patch(f"{_CAPTURER}.is_deepseek_dsa", return_value=is_dsa),
+                patch(f"{_CAPTURER}.is_hip", return_value=on_hip),
+                self.assertRaisesRegex(ValueError, "attention TP"),
+            ):
+                _check_attention_layout(None, "cuda")
+
+        with (
+            patch(f"{_CAPTURER}.get_parallel", return_value=parallel()),
+            patch(f"{_CAPTURER}.is_deepseek_dsa", return_value=True),
+            patch(f"{_CAPTURER}.is_hip", return_value=False),
+        ):
+            _check_attention_layout(None, "cuda")
 
 
 if __name__ == "__main__":

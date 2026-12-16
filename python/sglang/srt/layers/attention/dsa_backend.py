@@ -148,6 +148,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
@@ -5398,6 +5399,7 @@ class DeepseekSparseAttnBackend(
             or forward_batch.seq_lens_cpu is None
             or sum(extend_lens) < _PRIMS_TS_SHARD_Q_MIN_ROWS
             or envs.SGLANG_DSA_TOPK_BROADCAST.get()
+            or get_global_indexer_capturer() is not None
             or torch.cuda.is_current_stream_capturing()
             # The MTP seed export reads each request's last row on every rank.
             or getattr(forward_batch.spec_info, "dsa_seed_topk_capture", None)

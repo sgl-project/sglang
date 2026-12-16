@@ -17,7 +17,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=250, stage="extra-b", runner_config="8-gpu-h200")
+register_cuda_ci(est_time=500, stage="extra-b", runner_config="8-gpu-h200")
 
 DEEPSEEK_V32_MODEL_PATH = "deepseek-ai/DeepSeek-V3.2"
 
@@ -46,14 +46,14 @@ class TestReturnIndexerTopk(CustomTestCase):
          regression-protects the skip_topk capture path in forward_mla.py.
     """
 
+    # Each DP-attention rank captures its own batch.
+    attention_layout_args = ["--tp", "8", "--attn-dp-size", "8"]
+
     @classmethod
     def setUpClass(cls):
         cls.other_args = [
             "--trust-remote-code",
-            "--tp",
-            "8",
-            "--attn-dp-size",
-            "8",
+            *cls.attention_layout_args,
             "--enable-return-indexer-topk",
             # Cap KV pool so the indexer-topk host buffer (488 KB / token for
             # V3.2) stays bounded; with the default ~600k tokens × 8 procs the
@@ -146,6 +146,12 @@ class TestReturnIndexerTopk(CustomTestCase):
                 )
                 for res in http_results
             ]
+
+
+class TestReturnIndexerTopkAttentionTp(TestReturnIndexerTopk):
+    """Plain attention TP: every rank attends rank 0's top-k, which the client gets."""
+
+    attention_layout_args = ["--tp", "8"]
 
 
 async def make_request(session, url, payload):

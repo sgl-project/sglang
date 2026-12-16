@@ -268,7 +268,15 @@ def _broadcast_indexer_topk_from_rank0(
 ) -> Optional[torch.Tensor]:
     # Sync only the finalized indexer output. Internal topk_transform calls can
     # be chunked differently across ranks, which would make collectives diverge.
-    if topk_indices is None or not envs.SGLANG_DSA_TOPK_BROADCAST.get():
+    # A top-k capture returns rank 0's selection, so every rank must attend it.
+    if (
+        topk_indices is None
+        or get_parallel().attn_tp_size == 1
+        or not (
+            envs.SGLANG_DSA_TOPK_BROADCAST.get()
+            or get_global_indexer_capturer() is not None
+        )
+    ):
         return topk_indices
 
     if is_in_tc_piecewise_cuda_graph():
@@ -1548,8 +1556,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
     def _captures_topk_positions(self, metadata: BaseIndexerMetadata) -> bool:
         """Whether this forward records sequence-relative top-k for the capturer."""
-        return get_global_indexer_capturer() is not None and isinstance(
-            metadata, DSAIndexerMetadata
+        capturer = get_global_indexer_capturer()
+        return (
+            capturer is not None
+            and capturer.device_cache is not None
+            and isinstance(metadata, DSAIndexerMetadata)
         )
 
     def _new_topk_positions(
@@ -2575,6 +2586,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Every input is identical across the group, so all ranks take the same
         # branch and the all-gather cannot diverge.
         if self.dsa_enable_prefill_cp or is_cp_active(forward_batch):
+            return None
+        # A top-k capture needs every row's positions on the output rank.
+        if get_global_indexer_capturer() is not None:
             return None
         if shard_q_bounds is not None:
             # The backend's ShardQ attends this rank's rows only: score the same
