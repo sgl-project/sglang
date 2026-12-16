@@ -368,6 +368,21 @@ def _restore_live_rows(output: torch.Tensor, plan: Optional[_RowPlan]) -> torch.
     return output
 
 
+def _in_place_attn_out(
+    attn_output: Optional[torch.Tensor], *, rows: int, heads: int, head_dim: int
+) -> Optional[torch.Tensor]:
+    """The caller's attention output buffer as the kernel's [rows, heads, head_dim] bf16 output, or None
+    when it does not match exactly (then the kernel allocates and the caller copies)."""
+    if (
+        attn_output is None
+        or attn_output.dtype != torch.bfloat16
+        or not attn_output.is_contiguous()
+        or attn_output.numel() != rows * heads * head_dim
+    ):
+        return None
+    return attn_output.view(rows, heads, head_dim)
+
+
 def _adjacent_absorbed_q(
     q_nope: torch.Tensor, q_rope: torch.Tensor
 ) -> Optional[torch.Tensor]:
@@ -5291,10 +5306,27 @@ class DeepseekSparseAttnBackend(
                 )
             return _restore_live_rows(out, row_plan), lse
 
+        out_target = None
+        if (
+            is_prefill
+            and kernel_heads == layer.tp_q_head_num
+            and not (row_plan.q_pad_rows or row_plan.meta_pad_rows)
+        ):
+            out_target = _in_place_attn_out(
+                forward_batch._attn_output,
+                rows=batch_size,
+                heads=kernel_heads,
+                head_dim=self.kv_lora_rank,
+            )
         out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
             query=q,
             block_tables=block_tables,
             seq_lens=seq_lens,
+            out=(
+                None
+                if out_target is None
+                else out_target.view(batch_size, 1, kernel_heads, self.kv_lora_rank)
+            ),
             **attention_kwargs,
         )
         if kernel_heads != layer.tp_q_head_num:
