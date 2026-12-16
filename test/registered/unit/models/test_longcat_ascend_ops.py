@@ -12,6 +12,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.models.longcat_flash import (  # noqa: E402
+    LongcatFlashMLP,
     LongcatFlashMoE,
 )
 from sglang.srt.runtime_context import get_context, get_parallel  # noqa: E402
@@ -25,6 +26,26 @@ def _longcat_config(hidden_size, n_routed_experts, *, router_bias=False):
         n_routed_experts=n_routed_experts,
         router_bias=router_bias,
     )
+
+
+class TestLongcatFlashMLP(CustomTestCase):
+    def test_quantized_shard_is_passed_directly_to_down_projection(self):
+        gate_up = torch.empty(4, 256)
+        packed = (torch.empty(4, 128), torch.empty(4, 2, 2))
+        output = torch.empty(4, 1024)
+        mlp = SimpleNamespace(
+            gate_up_proj=Mock(return_value=(gate_up, None)),
+            act_fn=Mock(),
+            down_proj=Mock(return_value=(output, None)),
+        )
+        with patch.object(
+            torch.ops.npu, "npu_swiglu_mx_quant", create=True, return_value=packed
+        ) as quant:
+            actual = LongcatFlashMLP.forward(mlp, output, fuse_swiglu_mxfp8=True)
+        quant.assert_called_once_with(gate_up, activate_left=True, dst_type=24)
+        mlp.act_fn.assert_not_called()
+        self.assertIs(mlp.down_proj.call_args.args[0], packed)
+        self.assertIs(actual, output)
 
 
 class TestLongcatFlashMoE(CustomTestCase):

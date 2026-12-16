@@ -519,25 +519,33 @@ class LongcatFlashDecoderLayer(nn.Module):
                 attention._longcat_prolog_stream = get_stream("longcat_mla_prolog")
 
         self.fuse_ffn_mxfp8 = getattr(config, "longcat_npu_fuse_ffn_mxfp8", False)
-        if self.fuse_ffn_mxfp8:
+        self.shard_swiglu_mxfp8 = getattr(config, "longcat_shard_swiglu_mxfp8", False)
+        if self.fuse_ffn_mxfp8 or self.shard_swiglu_mxfp8:
             if not _is_npu:
                 raise ValueError("LongCat fused FFN requires an NPU")
             from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
                 npu_w8a8_mxfp8_linear,
             )
 
-            if not (
-                _is_npu
-                and get_parallel().moe_dense_tp_size == 1
-                and all(
-                    getattr(linear.quant_method, "w8a8_block_fp8_linear", None)
-                    is npu_w8a8_mxfp8_linear
-                    for mlp in self.mlps
-                    for linear in (mlp.gate_up_proj, mlp.down_proj)
-                )
+            if self.fuse_ffn_mxfp8 and get_parallel().moe_dense_tp_size != 1:
+                raise ValueError("LongCat fused norm requires local FFNs")
+            if not all(
+                getattr(linear.quant_method, "w8a8_block_fp8_linear", None)
+                is npu_w8a8_mxfp8_linear
+                for mlp in self.mlps
+                for linear in (mlp.gate_up_proj, mlp.down_proj)
+            ):
+                raise ValueError("LongCat fused FFN requires MXFP8 projections")
+            # Each down-projection shard consumes complete pairs of 32-value
+            # quantization groups. No activation scales cross the TP boundary.
+            if any(
+                mlp.down_proj.input_size_per_partition % 64
+                or mlp.gate_up_proj.output_size_per_partition
+                != 2 * mlp.down_proj.input_size_per_partition
+                for mlp in self.mlps
             ):
                 raise ValueError(
-                    "LongCat fused FFN quantization requires local NPU MXFP8 FFNs"
+                    "LongCat SwiGLU requires aligned gate/up and down shards"
                 )
         second_ffn_read = NORM_QUANT_READOUT if self.fuse_ffn_mxfp8 else NORM_READOUT
         self.attn_boundary, self.moe_boundary = append_stages(
@@ -683,7 +691,7 @@ class LongcatFlashDecoderLayer(nn.Module):
         zero_allocator,
         prev_topk_indices,
     ):
-        fuse_ffn_mxfp8 = self.fuse_ffn_mxfp8 and (
+        fuse_swiglu = (self.fuse_ffn_mxfp8 or self.shard_swiglu_mxfp8) and (
             forward_batch.forward_mode.is_decode()
             or forward_batch.forward_mode.is_target_verify()
         )
@@ -691,7 +699,7 @@ class LongcatFlashDecoderLayer(nn.Module):
         hidden_states = self.first_ffn_boundary.branch_input(
             self.moe_boundary, hidden_states, forward_batch
         )
-        hidden_states = self.mlps[0](hidden_states, fuse_swiglu_mxfp8=fuse_ffn_mxfp8)
+        hidden_states = self.mlps[0](hidden_states, fuse_swiglu_mxfp8=fuse_swiglu)
         hidden_states = self.first_ffn_boundary.finish(hidden_states, forward_batch)
 
         # second_attn_boundary
@@ -719,14 +727,15 @@ class LongcatFlashDecoderLayer(nn.Module):
         hidden_states = self.second_attn_boundary.finish(hidden_states, forward_batch)
         quant_format = (
             "npu_mxfp8"
-            if fuse_ffn_mxfp8
+            if self.fuse_ffn_mxfp8
+            and fuse_swiglu
             and self.second_ffn_boundary.reads_quantized(forward_batch)
             else ""
         )
         hidden_states = self.second_ffn_boundary.prepare(
             hidden_states, forward_batch, quant_format=quant_format
         )
-        hidden_states = self.mlps[1](hidden_states, fuse_swiglu_mxfp8=fuse_ffn_mxfp8)
+        hidden_states = self.mlps[1](hidden_states, fuse_swiglu_mxfp8=fuse_swiglu)
         hidden_states = self.second_ffn_boundary.finish(hidden_states, forward_batch)
 
         return hidden_states, prev_topk_indices
