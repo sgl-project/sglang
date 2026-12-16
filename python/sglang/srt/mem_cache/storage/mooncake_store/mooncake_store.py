@@ -598,6 +598,8 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    pieceput = None
+
     @staticmethod
     def _standalone_required_bytes(mem_pool: Any) -> int:
         """Compute total bytes of host buffers that must be visible to the real client.
@@ -1049,6 +1051,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             )
             self.use_probe_key = False
 
+    def on_host_pools_registered(self) -> None:
+        from .pieceput import select_tp_pages
+
+        self.pieceput = select_tp_pages(self)
+
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         super().register_mem_pool_host(mem_pool_host)
         if getattr(self.mem_pool_host, "kv_buffer", None) is None:
@@ -1082,6 +1089,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             super().register_buffer(buf)
 
     def _tag_keys(self, keys: List[str]) -> List[str]:
+        if self.pieceput is not None:
+            return self.pieceput.keys(keys)
         if self.config_prefix is None:
             return keys
         return [f"{self.config_prefix}_{key}" for key in keys]
@@ -1815,17 +1824,19 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             # DeepSeek V4's KV anchor is logical only; v2 side pools carry data.
             return [True] * len(keys)
 
+        if self.pieceput is not None:
+            return self._pieceput_io(keys, host_indices, extra_info, write=False)
         # Apply config prefix if available.
         keys = self._tag_keys(keys)
 
         key_strs, buffer_ptrs, buffer_sizes = self._batch_preprocess(keys, host_indices)
 
-        start_time = time.perf_counter()
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
+            start_time = time.perf_counter()
             get_results = self._get_batch_zero_copy_impl(
                 key_strs, buffer_ptrs, buffer_sizes
             )
-        end_time = time.perf_counter()
+            end_time = time.perf_counter()
 
         if self.enable_storage_metrics:
             self.prefetch_pgs.append(len(keys))
@@ -1842,6 +1853,27 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             ]
         return self._batch_postprocess(get_results, is_set_operate=False)
 
+    def _pieceput_io(self, keys, host_indices, extra_info, *, write):
+        if not keys:
+            return []
+        pages = self.pieceput
+        if len(host_indices) != len(keys) * pages.pool.page_size:
+            raise ValueError("Expected one full host page per key")
+        with self.request_context(**self._request_context_from_extra_info(extra_info)):
+            keys = pages.keys(keys)
+            if write:
+                ok, count, elapsed = pages.put(
+                    keys, host_indices, extra_info.backup_id if extra_info else None
+                )
+            else:
+                ok, count, elapsed = pages.get(keys, host_indices)
+        if self.enable_storage_metrics and count and elapsed > 0:
+            page_counts = self.backup_pgs if write else self.prefetch_pgs
+            bandwidth = self.backup_bandwidth if write else self.prefetch_bandwidth
+            page_counts.append(count)
+            bandwidth.append(count * pages.rank_bytes / (1 << 30) / elapsed)
+        return ok
+
     def batch_set_v1(
         self,
         keys: List[str],
@@ -1852,6 +1884,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             # DeepSeek V4's KV anchor is logical only; v2 side pools carry data.
             return [True] * len(keys)
 
+        if self.pieceput is not None:
+            return self._pieceput_io(keys, host_indices, extra_info, write=True)
         # Write path carries the request context: the backup op's
         # caller_id/caller_role and -- when the hicache span was exported --
         # its trace_id/span_id reach the bridge so backup spans correlate to
@@ -2039,10 +2073,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def batch_exists(
         self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
-        # Apply config prefix if available.
         keys = self._tag_keys(keys)
-
-        if self.unified_suffixes is not None:
+        if self.pieceput is not None:
+            query_keys = keys
+            key_multiplier = 1
+        elif self.unified_suffixes is not None:
             # A page is a hit only when every chunk this rank owns exists.
             query_keys = self._unified_object_keys(keys)
             key_multiplier = len(self.unified_suffixes)

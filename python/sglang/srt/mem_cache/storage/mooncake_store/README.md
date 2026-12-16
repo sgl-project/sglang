@@ -121,6 +121,31 @@ page is a hit only when all of its chunks are present. It supports a single
 MHA or MLA KV pool; composite caches, speculative decoding, and DCP are not
 supported.
 
+### One Mooncake object per TP page (PiecePut)
+
+The Mooncake backend automatically combines rank-local K/V ranges into one
+object per page when all attention TP ranks agree on the layout and a small
+registered-memory probe confirms range writes and reads on the actual Store.
+The C++ Python bindings from [Mooncake #5806](https://github.com/kvcache-ai/Mooncake/pull/5806)
+provide `PieceTarget` and `batch_piece_put` for writes. A zero result acknowledges
+that rank's range. The page becomes readable after all ranges have been committed.
+The backend fingerprints the checkpoint and resolved model configuration at
+cache setup. Changing RoPE, attention windows, normalization, compute dtype,
+quantization or external KV scales isolates the new pages. Compatible instances
+can reuse pages across restarts. The v2 keys do not read older PiecePut pages.
+
+With matching, equal-width K/V in `page_first` or `page_first_direct`, all
+attention TP ranks must write the same logical pages. Each attention TP group
+negotiates independently. A page uses one primary object instead of two per
+rank. This reduces the number of primary keys by 75% at TP2, 87.5% at TP4,
+and 93.75% at TP8. The KV payload and any auxiliary pool objects remain.
+
+Single-rank groups, owner-filtered page sharding, replicated MLA, unified keys,
+pipeline or context parallelism, speculative decoding and layouts with extra
+scale buffers retain native storage. The memory Store must support both
+PiecePut and snapshot range reads over TCP or RDMA. An
+unversioned local model keeps the native format.
+
 ## Install Mooncake
 
 **Method 1: with pip**
