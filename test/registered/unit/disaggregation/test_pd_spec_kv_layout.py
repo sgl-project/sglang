@@ -11,12 +11,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.negotiation import negotiate_versions
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import get_spec_kv_layout
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -41,10 +44,10 @@ def layout(algorithm, *, num_draft_entries=6, num_draft_tokens=5, block_size_fla
         return get_spec_kv_layout(kv_args)
 
 
-def decode_manager(spec_kv_layout):
-    manager = CommonKVManager.__new__(CommonKVManager)
+def decode_manager(spec_kv_layout, manager_cls=CommonKVManager, **kv_args):
+    manager = manager_cls.__new__(manager_cls)
     manager.prefill_info_table = {}
-    manager.kv_args = SimpleNamespace(page_size=PAGE, engine_rank=0)
+    manager.kv_args = SimpleNamespace(page_size=PAGE, engine_rank=0, **kv_args)
     manager.kv_cache_dtype_str = "bf16"
     manager.kv_layout = None
     manager.dsv41_spec_layout = None
@@ -155,6 +158,34 @@ class TestSpecKVLayout(CustomTestCase):
         ):
             self.assertTrue(manager.try_ensure_parallel_info("prefill:8998"))
         self.assertEqual(len(manager.prefill_info_table), 1)
+
+
+class TestMiniMaxAttentionTPHandshake(CustomTestCase):
+    def test_decode_admits_another_attention_tp_on_mooncake_only(self):
+        """Bug regression: a MiniMax decode with the token-major FP8 KV (or dense
+        layers) refused a prefill of another attention TP size, so a PP4 x TP1
+        prefill could not feed a TP4 decode. Mooncake head-slices both now; NIXL
+        does not and must still refuse it."""
+        for manager_cls, admits in ((MooncakeKVManager, True), (NixlKVManager, False)):
+            with self.subTest(manager_cls.__name__):
+                manager = decode_manager(
+                    {},
+                    manager_cls,
+                    state_types=[StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV],
+                    main_kv_page_row=False,
+                )
+                manager.attn_tp_size = 4
+                with patch(
+                    "sglang.srt.disaggregation.common.conn.requests.get",
+                    return_value=prefill_info(None, attn_tp_size=1, pp_size=4),
+                ):
+                    if admits:
+                        self.assertTrue(manager.try_ensure_parallel_info("prefill:1"))
+                    else:
+                        with self.assertRaisesRegex(
+                            RuntimeError, "different attention TP sizes"
+                        ):
+                            manager.try_ensure_parallel_info("prefill:1")
 
 
 class TestSpecKVLayoutBootstrap(CustomTestCase):

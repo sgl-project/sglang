@@ -6752,6 +6752,13 @@ class MiniMaxSparseKVPool(KVCache):
         }
 
         self._dense_layer_ids = set(local_dense_layer_ids)
+        # PD registers its state components by the whole model, not by this PP
+        # stage, so every stage and a decode peer holding all layers list them
+        # in the same order.
+        self.model_has_dense_layers = bool(dense_layer_ids)
+        self.model_has_k_only_sparse_layers = any(
+            g in disable_set for g in sparse_layer_ids
+        )
         main_layer_num = len(local_dense_layer_ids) + len(local_sparse_layer_ids)
         if enable_hisparse:
             from sglang.srt.mem_cache.hisparse_memory_pool import (
@@ -7173,6 +7180,8 @@ class MiniMaxSparseKVPool(KVCache):
         # Per-page item_len (MHATokenToKVPool convention); index rows share the
         # main-KV `loc`, so the transfer reuses the same page-ids.
         pool = self.index_k_pool
+        if pool is None:  # a PP stage without K-only sparse layers
+            return [], [], []
         n = pool.layer_num
         data_ptrs = [pool.k_buffer[i].data_ptr() for i in range(n)]
         data_lens = [pool.k_buffer[i].nbytes for i in range(n)]
