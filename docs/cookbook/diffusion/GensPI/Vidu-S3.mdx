@@ -4,13 +4,14 @@ description: Generate offline Avatar and Editing videos with the Vidu S3 backbon
 tag: NEW
 modalities: [video, audio]
 use_cases: [video-generation]
+capabilities: [avatar, video-editing, moe]
+highlights: ["24 fps"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=avatar">Avatar</a><a href="/cookbook/browse/by-modality?tag=video-editing">Video Editing</a><span>24 fps</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/GensPI/vidu-s3.jsx';
-
-<DiffusionModelTags tags={["video + audio", "speech-driven avatars", "reference-guided editing", "24 fps"]} />
 
 ## 1. Quick start
 

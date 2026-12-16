@@ -47,6 +47,7 @@ from huggingface_hub.errors import HfHubHTTPError
 from pydantic import BaseModel, ConfigDict, ValidationInfo, model_validator
 from tqdm.auto import tqdm
 
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import (
     _DEFAULT_LOAD_GROUP,
     LoadConfig,
@@ -70,6 +71,7 @@ from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
 from sglang.srt.model_loader.ci_weight_validation import (
+    _raise_if_read_only_cache,
     ci_download_with_validation_and_retry,
     ci_validate_and_cleanup_local_snapshot,
 )
@@ -175,6 +177,10 @@ temp_dir = tempfile.gettempdir()
 def get_lock(
     model_name_or_path: str, cache_dir: Optional[str] = None, suffix: str = ""
 ):
+    if cache_dir is not None:
+        _raise_if_read_only_cache(
+            "an explicit download directory would place a lock in the model cache"
+        )
     lock_dir = cache_dir or temp_dir
     os.makedirs(os.path.dirname(lock_dir), exist_ok=True)
     model_name = model_name_or_path.replace("/", "-")
@@ -606,11 +612,11 @@ def _get_quant_config(
                     for key in quant_section[exclude_key]
                 ]
         config["packed_modules_mapping"] = packed_modules_mapping
+        if getattr(quant_cls, "needs_hf_config_for_sidecar", False):
+            config["hf_config"] = model_config.hf_config
 
         if model_config.quantization == "bitsandbytes":
             config["adapter_name_or_path"] = model_name_or_path
-        elif model_config.quantization == "modelslim":
-            config["hf_config"] = model_config.hf_config
         elif model_config.quantization.startswith("modelopt") and (
             config.get("producer", {}).get("name", "").startswith("modelopt")
         ):
@@ -770,8 +776,10 @@ def _find_local_hf_snapshot_dir_unlocked(
         for pattern in allow_patterns:
             matched_files = glob.glob(os.path.join(found_local_snapshot_dir, pattern))
             for f in matched_files:
-                # os.path.exists returns False for broken symlinks.
-                if not os.path.exists(f):
+                # Skip trie metadata and broken symlinks.
+                if os.path.basename(
+                    f
+                ) == TRIE_OUTPUT_HEAD_FILENAME or not os.path.exists(f):
                     continue
                 local_weight_files.append(f)
     except Exception as e:
@@ -868,6 +876,10 @@ def download_weights_from_hf(
             # Valid local cache found, skip download
             return path
 
+        _raise_if_read_only_cache(
+            f"no complete validated snapshot for {model_name_or_path}"
+        )
+
         # In CI, skip HF API calls if we're in offline mode or want to avoid rate limits
         # But we already checked for local cache above, so if we're here we need to download
         if not huggingface_hub.constants.HF_HUB_OFFLINE:
@@ -886,6 +898,11 @@ def download_weights_from_hf(
                 local_dir = find_local_repo_dir(model_name_or_path, revision)
                 file_list = os.listdir(local_dir) if local_dir else []
 
+            file_list = [
+                path
+                for path in file_list
+                if os.path.basename(path) != TRIE_OUTPUT_HEAD_FILENAME
+            ]
             # depending on what is available we download different things
             for pattern in allow_patterns:
                 matching = fnmatch.filter(file_list, pattern)
@@ -943,7 +960,10 @@ def download_safetensors_index_file_from_hf(
                 filename=index_file,
                 cache_dir=cache_dir,
                 revision=revision,
-                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                local_files_only=(
+                    huggingface_hub.constants.HF_HUB_OFFLINE
+                    or envs.SGLANG_HF_CACHE_READ_ONLY.get()
+                ),
             )
         # If file not found on remote or locally, we should not fail since
         # only some models will have index_file.
@@ -2393,3 +2413,19 @@ def pad_loaded_weight(loaded_weight, output_dim, output_sizes):
         return torch.cat(loaded_weight_pad, dim=output_dim)
     else:
         return loaded_weight
+
+
+def resolve_expert_param_name(
+    name: str, params_dict: Dict[str, torch.nn.Parameter]
+) -> Optional[str]:
+    """The registered parameter an expert checkpoint tensor loads into.
+
+    Mxfp4MoEMethod fuses the experts into `w13_weight` / `w2_weight` while
+    compressed-tensors names the packed tensor `weight_packed`; a scheme that
+    registers the packed name, such as NPU's MXFP4 MoE, matches before the
+    rename. Returns None when no parameter claims the tensor.
+    """
+    if name in params_dict:
+        return name
+    unpacked = name.replace("weight_packed", "weight")
+    return unpacked if unpacked in params_dict else None

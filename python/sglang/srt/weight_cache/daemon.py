@@ -367,6 +367,8 @@ class WeightCacheDaemon:
             quant_config,
             where="daemon",
             is_moe=is_moe_checkpoint(model_config),
+            model_config=model_config,
+            device=current_platform.get_device(self.gpu_id),
         )
         check_hip_vmm_support(self.transport_name, quant_method)
         # Refuse incompatible launch modes before creating distributed groups.
