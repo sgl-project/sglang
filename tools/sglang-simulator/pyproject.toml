@@ -20,3 +20,9 @@ sglang-simulator-train = "sglang_simulator.tools.train_ml_time_predictor.train:m
 aisimulate = [
     "aisimulate==0.13.0",
 ]
+
+[tool.pytest.ini_options]
+markers = [
+    "gpu: tests requiring one or more CUDA GPUs (run in simulator-test-gpu)",
+    "pd_e2e: disaggregated PD end-to-end CPU tests requiring sgl-router",
+]
