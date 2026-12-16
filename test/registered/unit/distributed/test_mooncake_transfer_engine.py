@@ -15,6 +15,15 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+class _ThreadLocalDevice(threading.local):
+    """Model the NPU context visible to the thread calling initialize."""
+
+    gpu_id = None
+
+    def set_device(self, gpu_id):
+        self.gpu_id = gpu_id
+
+
 class _EndpointTransport:
     """Model the external host:port parser and P2P descriptor publication.
 
@@ -26,9 +35,11 @@ class _EndpointTransport:
     def __init__(self, *, accepts_device_suffix=False):
         self.accepts_device_suffix = accepts_device_suffix
         self.endpoint = None
+        self.device = _ThreadLocalDevice()
 
     def initialize(self, endpoint, metadata, protocol, device_name):
         self.thread = threading.get_ident()
+        self.device_at_init = self.device.gpu_id
         assert metadata == "P2PHANDSHAKE"
         self.endpoint = endpoint
         if self.accepts_device_suffix:
@@ -49,7 +60,7 @@ class TestMooncakeAscendEndpoint(CustomTestCase):
         engine = SimpleNamespace(gpu_id=gpu_id, engine=transport)
         return engine, transport
 
-    def _config(self, *, suffix=True, physical_id=-1):
+    def _config(self, transport, *, suffix=True, physical_id=-1):
         stack = ExitStack()
         for field, value in (
             (envs.ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE, True),
@@ -60,9 +71,15 @@ class TestMooncakeAscendEndpoint(CustomTestCase):
         stack.enter_context(
             patch.object(mooncake_transfer_engine, "get_free_port", return_value=30557)
         )
-        # Device binding belongs to the platform boundary, covered by #47277.
         stack.enter_context(
-            patch("sglang.srt.disaggregation.common.utils.bind_thread_to_device")
+            patch.object(mooncake_transfer_engine, "is_npu", return_value=True)
+        )
+        stack.enter_context(
+            patch.object(
+                mooncake_transfer_engine,
+                "get_device_module",
+                return_value=transport.device,
+            )
         )
         return stack
 
@@ -71,16 +88,17 @@ class TestMooncakeAscendEndpoint(CustomTestCase):
         for gpu_id in (0, 3):
             with self.subTest(gpu_id=gpu_id):
                 engine, transport = self._engine(gpu_id)
-                with self._config(suffix=False):
+                with self._config(transport, suffix=False):
                     mooncake_transfer_engine.MooncakeTransferEngine.initialize(
                         engine, "192.0.2.10", ""
                     )
                 self.assertEqual(str(transport.refresh_descriptor()), "192.0.2.10")
                 self.assertNotEqual(transport.thread, threading.get_ident())
+                self.assertEqual(transport.device_at_init, gpu_id)
 
     def test_device_suffix_mode_preserves_explicit_physical_device(self):
         engine, transport = self._engine(1, accepts_device_suffix=True)
-        with self._config(physical_id=5):
+        with self._config(transport, physical_id=5):
             mooncake_transfer_engine.MooncakeTransferEngine.initialize(
                 engine, "192.0.2.10", ""
             )
@@ -89,7 +107,7 @@ class TestMooncakeAscendEndpoint(CustomTestCase):
 
     def test_plain_endpoint_rejects_an_unrepresentable_physical_override(self):
         engine, transport = self._engine(1)
-        with self._config(suffix=False, physical_id=5):
+        with self._config(transport, suffix=False, physical_id=5):
             with self.assertRaisesRegex(ValueError, "ASCEND_NPU_PHY_ID"):
                 mooncake_transfer_engine.MooncakeTransferEngine.initialize(
                     engine, "192.0.2.10", ""
