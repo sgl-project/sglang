@@ -16,6 +16,8 @@ _WORLD_SIZE = 2
 
 
 def _create_store(rank, init_method, store_port, dynamic_ranks, env_ranks, results):
+    # Rank 0's own address; it differs from a "localhost" rendezvous host.
+    os.environ["SGLANG_HOST_IP"] = "127.0.0.1"
     if rank in env_ranks:
         os.environ["MASTER_ADDR"] = "127.0.0.1"
     else:
@@ -37,7 +39,6 @@ def _create_store(rank, init_method, store_port, dynamic_ranks, env_ranks, resul
     parallel_state._create_global_tcp_store(
         rank=rank,
         world_size=_WORLD_SIZE,
-        dist_init_addr=init_method,
         allow_dynamic_membership=rank in dynamic_ranks,
         required=True,
     )
@@ -46,10 +47,12 @@ def _create_store(rank, init_method, store_port, dynamic_ranks, env_ranks, resul
 
 
 class TestGlobalTcpStoreMasterIp(CustomTestCase):
-    def _run(self, dynamic_ranks=(), env_ranks=()):
+    def _run(
+        self, dynamic_ranks=(), env_ranks=(), rendezvous_host="127.0.0.1", query=""
+    ):
         ctx = mp.get_context("spawn")
         results = ctx.Queue()
-        init_method = f"tcp://127.0.0.1:{get_free_port()}"
+        init_method = f"tcp://{rendezvous_host}:{get_free_port()}{query}"
         args = (init_method, get_free_port(), dynamic_ranks, env_ranks, results)
         procs = [
             ctx.Process(target=_create_store, args=(rank, *args))
@@ -76,6 +79,14 @@ class TestGlobalTcpStoreMasterIp(CustomTestCase):
 
     def test_master_addr_set_on_rank1_only(self):
         self._run(env_ranks={1})
+
+    def test_store_host_is_rank0_address_not_rendezvous_host(self):
+        # The rendezvous host (e.g. a k8s Service) may not forward the store port.
+        self._run(rendezvous_host="localhost")
+
+    def test_init_method_with_query_string(self):
+        # As set through SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.
+        self._run(query="?use_libuv=0")
 
 
 if __name__ == "__main__":
