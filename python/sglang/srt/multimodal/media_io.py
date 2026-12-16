@@ -23,6 +23,7 @@ import math
 import os
 import socket
 import stat
+import struct
 import threading
 import time
 import zlib
@@ -782,6 +783,9 @@ def load_audio(
             mono=mono,
         )
 
+    # Every decoder below loads whatever samples arrived, without an error.
+    _reject_truncated_wav(source)
+
     if _BACKEND == "torchcodec":
         from torchcodec.decoders import AudioDecoder
 
@@ -847,6 +851,52 @@ def load_audio(
             audio = audio_tensor.T.numpy()
 
     return audio
+
+
+# Streaming writers put these in the size fields when the length is not known yet.
+_WAV_UNKNOWN_SIZES = (0, 0xFFFFFFFF)
+# Arbitrary; real files put a handful of chunks (fmt, LIST, fact) before data.
+_WAV_MAX_CHUNKS_BEFORE_DATA = 64
+
+
+def _reject_truncated_wav(source: Union[str, bytes]) -> None:
+    if isinstance(source, bytes):
+        _check_wav_data_size(
+            read=lambda offset, n: source[offset : offset + n], total=len(source)
+        )
+        return
+    with open(source, "rb") as f:
+
+        def read(offset: int, n: int) -> bytes:
+            f.seek(offset)
+            return f.read(n)
+
+        _check_wav_data_size(read=read, total=os.fstat(f.fileno()).st_size)
+
+
+def _check_wav_data_size(*, read, total: int) -> None:
+    """Raise if a RIFF/WAVE file ends before its data chunk's declared size."""
+    if read(0, 4) != b"RIFF" or read(8, 4) != b"WAVE":
+        return
+    offset, block_align = 12, 1
+    for _ in range(_WAV_MAX_CHUNKS_BEFORE_DATA):
+        if offset + 8 > total:
+            return
+        chunk_id = read(offset, 4)
+        (size,) = struct.unpack("<I", read(offset + 4, 4))
+        body = offset + 8
+        if chunk_id == b"fmt " and size >= 14 and body + 14 <= total:
+            (block_align,) = struct.unpack("<H", read(body + 12, 2))
+        elif chunk_id == b"data":
+            present = total - body
+            # A partial last frame is not counted; decoders drop it either way.
+            if size not in _WAV_UNKNOWN_SIZES and size - present >= max(block_align, 1):
+                raise ValueError(
+                    "Audio data is truncated: the WAV header declares "
+                    f"{size} bytes of samples but only {present} are present"
+                )
+            return
+        offset = body + size + (size & 1)
 
 
 @dataclass

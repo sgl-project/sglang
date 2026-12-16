@@ -1,15 +1,19 @@
 import io
 import os
+import struct
 import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pybase64
+import soundfile as sf
 from PIL import Image
 
 from sglang.srt.arg_groups.fields.mm import Mm
+from sglang.srt.multimodal import media_io
 from sglang.srt.multimodal.cache.identity import snapshot_media
 from sglang.srt.multimodal.media_artifacts.base import MediaArtifactCacheMixin
 from sglang.srt.multimodal.media_io import (
@@ -222,6 +226,63 @@ class TestImageDecodeErrors(CustomTestCase):
         ):
             processor.decode_media_snapshot(snapshot, Modality.IMAGE)
         self.assertIsInstance(ctx.exception.__cause__, Image.DecompressionBombError)
+
+
+class TestTruncatedWav(_PolicyTestCase):
+    def setUp(self):
+        super().setUp()
+        buf = io.BytesIO()
+        samples = np.linspace(-1, 1, 16000, dtype="float32")
+        sf.write(buf, samples, 16000, format="WAV", subtype="PCM_16")
+        self.wav = buf.getvalue()
+        self.size_field = self.wav.index(b"data") + 4
+
+    def _with_data_size(self, wav, size):
+        return (
+            wav[: self.size_field]
+            + struct.pack("<I", size)
+            + wav[self.size_field + 4 :]
+        )
+
+    def test_truncated_wav_is_rejected_before_decoding(self):
+        """A WAV cut short must be a client error rather than audio missing its
+        tail: every decoder loads whatever samples arrived, without an error."""
+        cut = self.wav[: len(self.wav) // 2]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "cut.wav")
+        with open(path, "wb") as f:
+            f.write(cut)
+        sources = {
+            "bytes": cut,
+            "data url": "data:audio/wav;base64," + pybase64.b64encode(cut).decode(),
+            "local file": path,
+        }
+        for backend in ("soundfile", "torchcodec"):
+            for name, source in sources.items():
+                with (
+                    self.subTest(backend=backend, source=name),
+                    patch.object(media_io, "_BACKEND", backend),
+                    self.assertRaisesRegex(ValueError, "Audio data is truncated"),
+                ):
+                    load_audio(source, sr=16000)
+
+    def test_complete_or_unknown_length_wav_still_loads(self):
+        """WAVs whose samples all arrived, or whose writer left the size
+        unknown, must keep loading."""
+        cases = {
+            "complete": (self.wav, 16000),
+            "trailing chunk": (self.wav + b"LIST\x04\x00\x00\x00INFO", 16000),
+            # Less than one 2-byte frame short; the decoder drops the partial frame.
+            "partial last frame": (self.wav[:-1], 15999),
+            "unknown size": (self._with_data_size(self.wav[:-4000], 0xFFFFFFFF), 14000),
+        }
+        with patch.object(media_io, "_BACKEND", "soundfile"):
+            for name, (wav, frames) in cases.items():
+                with self.subTest(name):
+                    self.assertEqual(load_audio(wav, sr=16000).shape, (frames,))
+        # soundfile reads a zero data size as empty audio, so only the check is run.
+        media_io._reject_truncated_wav(self._with_data_size(self.wav[:-4000], 0))
 
 
 if __name__ == "__main__":
