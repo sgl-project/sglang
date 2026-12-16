@@ -34,15 +34,6 @@ def _builtin_tool_for(recipient: str | None) -> str | None:
     return None
 
 
-def _tool_message(recipient: str, text: str) -> list[Message]:
-    author = Author(role=Role.TOOL, name=recipient)
-    return [
-        Message(
-            author=author, content=[TextContent(text=text)], recipient=Role.ASSISTANT
-        )
-    ]
-
-
 class ConversationContext(ABC):
     # Scratch space for a Tool to keep its per-request state, since a tool
     # instance is shared by every request the server serves.
@@ -88,12 +79,18 @@ class HarmonyContext(ConversationContext):
         self,
         messages: list,
         tool_sessions: dict[str, Union["ClientSession", Tool]],
+        *,
+        max_tool_calls: int | None = None,
     ):
         # TODO: Remove the hack of Union[ClientSession, Tool] by using MCP
         # when demo.
         self._messages = messages
         self.tool_sessions = tool_sessions
         self.tool_state = {}
+        self.max_tool_calls = max_tool_calls
+        self.num_tool_calls = 0
+        # Indices into ``messages`` of tool calls this server will not dispatch.
+        self.unexecuted_tool_calls: set[int] = set()
 
         self.parser = get_streamable_parser_for_assistant()
         self.num_init_messages = len(messages)
@@ -125,8 +122,43 @@ class HarmonyContext(ConversationContext):
 
         else:
             output_msgs = output
+            # The next turn is a new completion that starts inside the assistant
+            # header, which the parser cannot reach from the <|call|> that ended
+            # the turn before it.
+            self.parser = get_streamable_parser_for_assistant()
 
         self._messages.extend(output_msgs)
+        self._record_unexecutable_tool_call()
+
+    def _record_unexecutable_tool_call(self) -> None:
+        """Flag a trailing tool call this server will not dispatch.
+
+        Harmony can ask for a tool the request never declared, or ask past the
+        request's ``max_tool_calls`` budget. A streaming response serializes the
+        call as soon as the turn ends, so the decision has to be recorded here,
+        before the caller sees the message.
+        """
+        if not self.messages:
+            return
+        tool_name = _builtin_tool_for(self.messages[-1].recipient)
+        if tool_name is None:
+            return
+        if tool_name in self.tool_sessions and (
+            self.max_tool_calls is None or self.num_tool_calls < self.max_tool_calls
+        ):
+            return
+        logger.warning(
+            "Not dispatching %s: the request did not declare the tool, or spent "
+            "its max_tool_calls budget",
+            self.messages[-1].recipient,
+        )
+        self.unexecuted_tool_calls.add(len(self.messages) - 1)
+
+    def ends_with_unexecuted_tool_call(self) -> bool:
+        """Whether the response stopped on a tool call, so it carries no answer."""
+        if not self.messages:
+            return False
+        return len(self.messages) - 1 in self.unexecuted_tool_calls
 
     def _record_finish_reason(self, meta_info: dict) -> None:
         # Last non-null wins: a builtin-tool continuation turn supersedes the
@@ -140,7 +172,7 @@ class HarmonyContext(ConversationContext):
         return self._messages
 
     def need_builtin_tool_call(self) -> bool:
-        if not self.messages:
+        if not self.messages or self.ends_with_unexecuted_tool_call():
             return False
         return _builtin_tool_for(self.messages[-1].recipient) is not None
 
@@ -155,13 +187,11 @@ class HarmonyContext(ConversationContext):
 
         tool_session = self.tool_sessions.get(tool_name)
         if tool_session is None:
-            # The model called a builtin the request never declared, so no
-            # session was opened. Tell it instead of failing the response.
-            logger.warning("Tool %s is not available for this request", recipient)
-            return _tool_message(
-                recipient, f"The {tool_name} tool is not available for this request."
-            )
+            # need_builtin_tool_call() already refused this call; dispatching it
+            # anyway is a caller bug, not a missing-key lookup.
+            raise ValueError(f"No {tool_name} tool session for {recipient}")
 
+        self.num_tool_calls += 1
         if tool_name == "browser":
             return await self.call_search_tool(tool_session, last_msg)
         return await self.call_python_tool(tool_session, last_msg)
@@ -274,6 +304,8 @@ class StreamingHarmonyContext(HarmonyContext):
             for tok in toks:
                 self.parser.process(tok)
             self.last_tok = toks[-1]
+
+        self._record_unexecutable_tool_call()
 
     def render_for_completion(self) -> list[int]:
         # now this list of tokens as next turn's starting tokens

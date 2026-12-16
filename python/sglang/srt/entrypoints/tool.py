@@ -123,7 +123,7 @@ class HarmonyBrowserTool(Tool):
         if not results:
             return None, f"No page contents returned for {url}."
         page = results[0]
-        if page.get("error"):
+        if page.get("error") is not None:
             return None, f"Unable to open {url}: {page['error']}"
         return page, None
 

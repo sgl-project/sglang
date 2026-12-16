@@ -736,9 +736,17 @@ class OpenAIServingResponses(OpenAIServingChat):
                     context: ConversationContext
                     if self.use_harmony:
                         if request.stream:
-                            context = StreamingHarmonyContext(messages, tool_sessions)
+                            context = StreamingHarmonyContext(
+                                messages,
+                                tool_sessions,
+                                max_tool_calls=request.max_tool_calls,
+                            )
                         else:
-                            context = HarmonyContext(messages, tool_sessions)
+                            context = HarmonyContext(
+                                messages,
+                                tool_sessions,
+                                max_tool_calls=request.max_tool_calls,
+                            )
                     else:
                         context = SimpleContext()
 
@@ -810,7 +818,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                         context,
                         raw_request=raw_request,
                         priority=request.priority,
-                        max_tool_calls=request.max_tool_calls,
                     )
                     generators.append(generator)
             except ValueError as e:
@@ -1113,6 +1120,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             num_reasoning_tokens = context.num_reasoning_tokens
             finish_reason = context.finish_reason
             status = self._status_from_finish_reason(finish_reason)
+            if status == "completed" and context.ends_with_unexecuted_tool_call():
+                status = "incomplete"
         else:
             assert isinstance(context, SimpleContext)
             final_res = context.last_output
@@ -1619,8 +1628,14 @@ class OpenAIServingResponses(OpenAIServingChat):
             if isinstance(context, StreamingHarmonyContext)
             else context.num_init_messages
         )
-        for msg in context.messages[num_init_messages:]:
-            output_items.extend(parse_output_message(msg))
+        for index, msg in enumerate(
+            context.messages[num_init_messages:], num_init_messages
+        ):
+            items = parse_output_message(msg)
+            if index in context.unexecuted_tool_calls:
+                for item in items:
+                    item.status = "failed"
+            output_items.extend(items)
         for item in output_items:
             if isinstance(
                 item, ResponseFunctionToolCall
@@ -2799,9 +2814,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         yield _send_event("response.in_progress", response=initial_response)
 
         async for ctx in result_generator:
-            for message in ctx.messages[num_messages:]:
+            for index, message in enumerate(ctx.messages[num_messages:], num_messages):
+                status = "failed" if index in ctx.unexecuted_tool_calls else "completed"
                 for item in parse_output_message(message):
-                    for event in _update_item(item, done=True):
+                    for event in _update_item(item, done=True, status=status):
                         yield event
             num_messages = len(ctx.messages)
             for item in parse_remaining_state(ctx.parser):
@@ -3840,12 +3856,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         context: ConversationContext,
         raw_request: Optional[Request] = None,
         priority: Optional[int] = None,
-        max_tool_calls: Optional[int] = None,
         **kwargs,
     ) -> AsyncGenerator[Any, None]:
         """Generate with builtin tool support for harmony-based models."""
         orig_priority = priority or 0
-        num_tool_calls = 0
 
         while True:
             # Generate using SGLang's tokenizer manager
@@ -3859,15 +3873,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 yield context
 
             if not context.need_builtin_tool_call():
-                # The model did not ask for a tool call, so we're done.
-                break
-
-            if max_tool_calls is not None and num_tool_calls >= max_tool_calls:
-                # OpenAI's contract: calls past the budget are not processed.
-                logger.info(
-                    f"Reached max_tool_calls={max_tool_calls}, "
-                    f"skipping the remaining built-in tool calls, {request_id=}"
-                )
+                # The model did not ask for a tool call we run, so we're done.
                 break
 
             if self.is_disaggregated:
@@ -3878,7 +3884,6 @@ class OpenAIServingResponses(OpenAIServingChat):
 
             # Call the tool and update the context with the result.
             tool_output = await context.call_tool()
-            num_tool_calls += 1
             context.append_output(tool_output)
 
             # Prepare for the next generation turn

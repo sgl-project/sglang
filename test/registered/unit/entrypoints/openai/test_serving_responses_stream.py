@@ -452,6 +452,7 @@ class HarmonyStreamLifecycleTestCase(CustomTestCase):
                 context.num_cached_tokens = 0
                 context.num_reasoning_tokens = 0
                 context.finish_reason = {"type": "stop"}
+                context.unexecuted_tool_calls = set()
                 context.last_tok = None
                 context.encoding = Mock()
 

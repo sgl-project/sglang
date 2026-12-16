@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -11,15 +12,17 @@ from openai.types.responses import (
     ResponseOutputText,
     ResponseReasoningItem,
 )
-from openai_harmony import Author, Conversation, Message, Role
+from openai_harmony import Author, Conversation, Message, Role, ToolNamespaceConfig
 from pydantic import ValidationError
 from transformers.utils.chat_template_utils import _compile_jinja_template
 from utils import (
     MockTemplateManager,
     MockTokenizerManager,
     StreamFixture,
+    collect_stream_events,
     engine_chunk,
     event_payloads,
+    event_types,
     make_serving,
 )
 from xgrammar import Grammar
@@ -44,7 +47,7 @@ from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
     _MediaInputValidationError,
 )
-from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.entrypoints.tool import Tool
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -201,6 +204,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
                 context = Mock(
                     messages=[message],
                     num_init_messages=0,
+                    unexecuted_tool_calls=set(),
                     parser=Mock(current_content=""),
                 )
                 (item,) = make_serving()._make_response_output_items_with_harmony(
@@ -1699,67 +1703,153 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
 
 
-def test_undeclared_builtin_recipient_is_reported_not_raised():
-    """A follow-up browser.search on a request that never declared web_search
-    has no browser session, and must not abort the response with a KeyError."""
-    context = HarmonyContext([], {})
-    context.append_output(
-        [
-            Message.from_role_and_content(
-                Role.ASSISTANT, '{"query": "sglang"}'
-            ).with_recipient("browser.search")
-        ]
-    )
-
-    assert context.need_builtin_tool_call()
-    (reply,) = asyncio.run(context.call_tool())
-    assert reply.author.role == Role.TOOL
-    assert "not available" in reply.content[0].text
-
-
-class _ToolHungryContext(SimpleContext):
-    """Asks for one more builtin tool call after every generation turn."""
+class _FakeBrowserTool(Tool):
+    """Records the browser calls a response actually dispatched."""
 
     def __init__(self):
-        super().__init__()
-        self.tool_calls = 0
+        self.calls = []
 
-    def need_builtin_tool_call(self) -> bool:
-        # Bounded, so dropping the budget check fails the assertion below
-        # instead of looping forever.
-        return self.tool_calls < 3
-
-    async def call_tool(self):
-        self.tool_calls += 1
-        return []
-
-    def render_for_completion(self) -> list[int]:
-        return [1, 2, 3]
+    async def get_result(self, context):
+        recipient = context.messages[-1].recipient
+        self.calls.append(recipient)
+        return [
+            Message.from_author_and_content(
+                Author.new(Role.TOOL, recipient), "search results"
+            ).with_recipient("assistant")
+        ]
 
 
-def test_max_tool_calls_stops_before_the_next_builtin_call():
-    """max_tool_calls=1 must not let one response run a search and then a fetch."""
-    serving = make_serving()
+class _FakeToolServer:
+    def __init__(self, browser):
+        self.browser = browser
 
-    async def fake_generate(adapted_request, raw_request):
-        yield {"output_ids": [], "meta_info": {}}
+    def has_tool(self, tool_name):
+        return tool_name == "browser"
 
-    serving.tokenizer_manager.generate_request = fake_generate
-    context = _ToolHungryContext()
+    def get_tool_description(self, tool_name):
+        return ToolNamespaceConfig.browser()
 
-    async def drive():
-        async for _ in serving._generate_with_builtin_tools(
-            "rid",
-            None,
-            GenerateReqInput(input_ids=[1, 2, 3], sampling_params={}),
-            {},
-            context,
-            max_tool_calls=1,
-        ):
-            pass
+    @asynccontextmanager
+    async def get_tool_session(self, tool_name):
+        yield self.browser
 
-    asyncio.run(drive())
-    assert context.tool_calls == 1
+
+def _browsing_serving(browser):
+    serving = make_serving(model_type="gpt_oss")
+    serving.use_harmony = True
+    serving.supports_browsing = True
+    serving.tool_server = _FakeToolServer(browser)
+    return serving
+
+
+def _browser_call_ids(recipient, arguments):
+    return _harmony_turn_ids(
+        Message.from_role_and_content(
+            Role.ASSISTANT, meteorjson.dumps(arguments).decode()
+        )
+        .with_channel("analysis")
+        .with_recipient(recipient)
+    )
+
+
+def _final_answer_ids(text="Here is the answer."):
+    return _harmony_turn_ids(
+        Message.from_role_and_content(Role.ASSISTANT, text).with_channel("final")
+    )
+
+
+def _replay_turns(serving, turns, *, stream):
+    """Render one Harmony turn per generation request, as the engine would."""
+    remaining = list(turns)
+
+    async def generate_request(adapted_request, raw_request=None):
+        output_ids = remaining.pop(0)
+        for chunk in _harmony_turn_chunks(output_ids, stream=stream):
+            yield chunk
+
+    serving.tokenizer_manager.generate_request = generate_request
+
+
+def _browse_request(**fields):
+    fields.setdefault("tools", [{"type": "web_search"}])
+    return ResponsesRequest(model="x", input="what is sglang?", store=False, **fields)
+
+
+def test_harmony_browser_result_continues_a_non_streaming_response():
+    """The parser cannot resume past the <|call|> that ended a tool-call turn,
+    so the turn after a tool result has to start on a fresh one."""
+    browser = _FakeBrowserTool()
+    serving = _browsing_serving(browser)
+    _replay_turns(
+        serving,
+        [_browser_call_ids("browser.search", {"query": "sglang"}), _final_answer_ids()],
+        stream=False,
+    )
+
+    response = asyncio.run(serving.create_responses(_browse_request()))
+
+    assert not isinstance(response, ORJSONResponse)
+    assert response.status == "completed"
+    assert [(item.type, item.status) for item in response.output] == [
+        ("web_search_call", "completed"),
+        ("message", "completed"),
+    ]
+    assert browser.calls == ["browser.search"]
+
+
+def test_an_undispatched_tool_call_is_not_reported_as_completed():
+    """A call the server refuses - the request never declared the tool, or it
+    spent its max_tool_calls budget - must not come back as a completed call
+    with no answer behind it."""
+    for fields in ({"tools": []}, {"max_tool_calls": 0}):
+        browser = _FakeBrowserTool()
+        serving = _browsing_serving(browser)
+        _replay_turns(
+            serving,
+            [_browser_call_ids("browser.search", {"query": "sglang"})],
+            stream=False,
+        )
+
+        response = asyncio.run(serving.create_responses(_browse_request(**fields)))
+
+        assert not isinstance(response, ORJSONResponse), fields
+        assert response.status == "incomplete", fields
+        assert [(item.type, item.status) for item in response.output] == [
+            ("web_search_call", "failed")
+        ], fields
+        assert browser.calls == [], fields
+
+
+def test_streaming_stops_at_max_tool_calls_without_claiming_completion():
+    """max_tool_calls=1 against a model that searches and then opens a page:
+    the second call never runs, so the stream must not report it completed."""
+    browser = _FakeBrowserTool()
+    serving = _browsing_serving(browser)
+    _replay_turns(
+        serving,
+        [
+            _browser_call_ids("browser.search", {"query": "sglang"}),
+            _browser_call_ids("browser.open", {"cursor": 1}),
+        ],
+        stream=True,
+    )
+    request = _browse_request(stream=True, max_tool_calls=1)
+
+    async def collect():
+        return await collect_stream_events(await serving.create_responses(request))
+
+    events = asyncio.run(collect())
+    types = event_types(events)
+    final_response = event_payloads(events)[-1]["response"]
+
+    assert types.count("response.web_search_call.completed") == 1
+    assert types[-1] == "response.incomplete"
+    assert final_response["status"] == "incomplete"
+    assert [(item["type"], item["status"]) for item in final_response["output"]] == [
+        ("web_search_call", "completed"),
+        ("web_search_call", "failed"),
+    ]
+    assert browser.calls == ["browser.search"]
 
 
 def test_web_search_filters_are_rejected_instead_of_dropped():

@@ -35,6 +35,8 @@ def resolve_domain_filters(
     excluded = [
         d.strip() for d in (exclude_domains or []) if isinstance(d, str) and d.strip()
     ]
+    if domains and not allowed:
+        return None
     if allowed and excluded:
         allowed = [d for d in allowed if not any(_covers(d, ex) for ex in excluded)]
         if not allowed:

@@ -56,7 +56,7 @@ def _normalize_coordinate(value: Any) -> float | None:
     """Return a JSON-serializable coordinate, or None when the client sent junk."""
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
 
@@ -245,8 +245,10 @@ class EpochalClient(SearchClient):
         results = []
         for url, page in zip(urls, pages):
             if isinstance(page, BaseException):
-                logger.warning("Web fetch failed for %s: %s", url, page)
-                page = _page_error_result(url, str(page))
+                logger.warning("Web fetch failed for %s: %r", url, page)
+                # An exception such as TimeoutError stringifies to "", which a
+                # caller would read as "no error".
+                page = _page_error_result(url, str(page) or type(page).__name__)
             results.append(page)
         return {"results": results}
 

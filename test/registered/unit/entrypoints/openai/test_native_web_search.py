@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import sys
 import unittest
 from contextlib import ExitStack
@@ -44,6 +45,16 @@ async def _start_mock_server(routes: dict[str, object]):
     await web.TCPSite(runner, "127.0.0.1", 0).start()
     host, port = runner.addresses[0][:2]
     return runner, f"http://{host}:{port}"
+
+
+async def _browser_call(browser, context, recipient: str, args: dict) -> str:
+    context.messages = [
+        Message.from_role_and_content(
+            Role.ASSISTANT, meteorjson.dumps(args).decode()
+        ).with_recipient(recipient)
+    ]
+    (reply,) = await browser.get_result(context)
+    return reply.content[0].text
 
 
 def _search_env(*, provider=None, epochal_key=None, exa_key=None) -> ExitStack:
@@ -95,6 +106,7 @@ class TestWebSearchProviderSelection(unittest.TestCase):
                 native_web_search_enabled()
 
     def test_num_results_is_shared_by_both_providers(self):
+        self.enterContext(envs.SGLANG_EXA_NUM_RESULTS.override(""))
         with envs.SGLANG_WEB_SEARCH_NUM_RESULTS.override(15):
             self.assertEqual(EpochalSearchConfig.from_env().num_results, 15)
             self.assertEqual(envs.SGLANG_EXA_NUM_RESULTS.get(), 15)
@@ -197,6 +209,10 @@ class TestEpochalClientAndBrowserTool(unittest.IsolatedAsyncioTestCase):
             exclude_domains=["blocked.example"],
         )
         self.assertEqual(empty["results"], [])
+
+        # A blank allowlist is still an allowlist, not "search everything".
+        blank = await client.search("sglang", domains=["   "])
+        self.assertEqual(blank["results"], [])
         self.assertEqual(len(requests), 2)
 
     async def test_browser_tool_flow_and_unsearchable_fetch_error(self):
@@ -208,12 +224,7 @@ class TestEpochalClientAndBrowserTool(unittest.IsolatedAsyncioTestCase):
         context = SimpleNamespace(messages=[], tool_state={})
 
         async def invoke(recipient: str, args: dict) -> str:
-            message = Message.from_role_and_content(
-                Role.ASSISTANT, meteorjson.dumps(args).decode()
-            ).with_recipient(recipient)
-            context.messages = [message]
-            (reply,) = await browser.get_result(context)
-            return reply.content[0].text
+            return await _browser_call(browser, context, recipient, args)
 
         search_out = await invoke("browser.search", {"query": "sglang"})
         self.assertIn("SGLang Release Notes", search_out)
@@ -237,6 +248,38 @@ class TestEpochalClientAndBrowserTool(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("Matches for", missed)
         self.assertIn("HTTP 404", missed)
+
+    def test_a_bad_coordinate_falls_back_to_the_country(self):
+        """A coordinate that cannot become a finite float must not raise or
+        reach the API: 10**400 overflows, and NaN/inf break JSON encoding."""
+        client = EpochalClient("test-key")
+        for bad in ("nope", float("inf"), float("nan"), 10**400):
+            with self.subTest(latitude=bad):
+                payload = client._search_payload(
+                    "sglang",
+                    location={"country": "us", "latitude": bad, "longitude": 1.0},
+                )
+                self.assertEqual(payload["location"], "US")
+
+    async def test_a_blank_exception_is_still_reported_as_a_failure(self):
+        """str(asyncio.TimeoutError()) is "", which must not read as a page
+        that was fetched successfully."""
+        client = EpochalClient("test-key")
+
+        async def timeout(url, **kwargs):
+            raise asyncio.TimeoutError()
+
+        client.fetch = timeout
+        pages = await client.contents([self.TARGET_URL])
+        self.assertEqual(pages["results"][0]["error"], "TimeoutError")
+
+        browser = HarmonyBrowserTool(client=client)
+        context = SimpleNamespace(messages=[], tool_state={})
+        out = await _browser_call(
+            browser, context, "browser.open", {"url": self.TARGET_URL}
+        )
+        self.assertIn("Unable to open", out)
+        self.assertNotIn("Opened page", out)
 
     async def test_batch_fetch_reports_failures_per_url(self):
         """A URL whose request fails must not drop the pages fetched beside it."""
