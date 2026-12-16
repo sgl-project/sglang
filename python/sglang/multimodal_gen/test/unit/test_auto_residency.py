@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for warmup-calibrated auto residency adjustment."""
+
 from types import SimpleNamespace
 
 import pytest
@@ -61,75 +64,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.warmup_request_builder import (
-    SERVER_WARMUP_MAX_VIDEO_FRAMES,
-    _resolve_auto_residency_warmup_shape,
-    _resolve_warmup_num_frames,
-)
-
-# SPDX-License-Identifier: Apache-2.0
-"""Unit tests for warmup-calibrated auto residency adjustment."""
-
-from types import SimpleNamespace
-
-import pytest
-import torch
-import torch.nn as nn
-
-from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2VConfig
-from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
-    ACTIVATION_EXTRAPOLATION_MARGIN,
-    GIB_BYTES,
-    MAX_LAYERWISE_COMPONENT_TARGETS,
-    MAX_LAYERWISE_PIN_TARGETS,
-    MAX_LAYERWISE_POLICY_TARGETS,
-    MAX_LAYERWISE_RESIDENT_TARGETS,
-    MIN_VRAM_RESERVE_BYTES,
-    PAGEABLE_H2D_COST_MULTIPLIER,
-    AppliedResidencyChange,
-    AutoResidencyPlan,
-    AutoResidencyRollbackError,
-    DefaultWorkload,
-    RankResidencyReport,
-    ResidencyTarget,
-    WarmupMemoryRecord,
-    _layerwise_pin_targets,
-    _layerwise_policy_targets,
-    _layerwise_resident_targets,
-    apply_residency_changes,
-    collect_residency_targets,
-    commit_residency_changes,
-    component_resident_size_bytes,
-    component_runtime_weight_bytes,
-    current_placement_reserve_shortfall_bytes,
-    estimate_allocator_headroom_bytes,
-    estimate_candidate_latency_savings_ns,
-    estimate_default_workload_peak_bytes,
-    estimate_workload_phase_peaks,
-    format_applied_changes,
-    measured_failed_workload_phase_peaks,
-    plan_auto_residency,
-    rank_candidates_by_h2d_savings,
-    resolve_measured_default_workload,
-    rollback_residency_changes,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
-    COMPONENT_OFFLOAD,
-    LAYERWISE_OFFLOAD,
-    RESIDENT,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
-    HostPinBudget,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    LayerwiseOffloadableModuleMixin,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
-    RESIDENCY_POLICY_LEADING,
-    RESIDENCY_POLICY_STRIDED,
-)
-from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.warmup_request_builder import (
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
     _resolve_auto_residency_warmup_shape,
@@ -2790,6 +2724,12 @@ class _FakeLayerwiseManager:
         self.resident_layers = resident_layers
         self.residency_policy = "leading"
         self.pin_cpu_memory = True
+        self.pin_budget = HostPinBudget(
+            available_bytes=sum(
+                tensor.numel() * tensor.element_size() for tensor in tensors.values()
+            ),
+            reserve_bytes=0,
+        )
         self._pinned_layers: tuple[int, ...] = ()
         self._event_log = event_log
         self._event_name = event_name
@@ -2850,7 +2790,16 @@ class _FakeLayerwiseManager:
     def pinned_layer_indices(self):
         return self._pinned_layers
 
+    def _validated_pin_target(self, pinned_layers):
+        target = set(pinned_layers)
+        if not target.issubset(self.pinnable_layer_indices()):
+            raise ValueError("non-pinnable layer")
+        return target
+
     def set_pinned_layers(self, pinned_layers):
+        return self._apply_pin_target(self._validated_pin_target(pinned_layers))
+
+    def _apply_pin_target(self, pinned_layers):
         previous = self._pinned_layers
         target = tuple(sorted(pinned_layers))
         if target != previous and self._event_log is not None:
