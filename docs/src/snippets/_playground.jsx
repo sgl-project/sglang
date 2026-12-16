@@ -752,9 +752,9 @@ export const Playground = ({ config }) => {
           });
         };
         return (
-          <div key={axisId} style={s.card}>
-            <div style={s.compactRow}>
-              <span style={s.axisTitle}>Attention</span>
+          <div key={axisId} className="sg-pg-axis" style={s.card}>
+            <div className="sg-pg-row" style={s.compactRow}>
+              <span className="sg-pg-axis-title" style={s.axisTitle}>Attention</span>
               {knobs.map((knob) => {
                 const kc = h.evaluateChip(knob, base);
                 if (kc.hidden) return null;
@@ -763,7 +763,7 @@ export const Playground = ({ config }) => {
                 const forced = (knob.forceOff || []).find(
                   (r) => r && h.matchConstraint(base, r.when));
                 return (
-                  <span key={knob.id} style={s.field}>
+                  <span key={knob.id} className="sg-pg-field" style={s.field}>
                     <span style={s.fieldLabel}>{knob.label || knob.id.toUpperCase()}</span>
                     {renderSelect(forced ? false : knobDisplay(knob), entriesFor(knob),
                       (nv) => setKnob(knob.id, nv), base, labelFor(knob),
@@ -935,11 +935,11 @@ export const Playground = ({ config }) => {
         const epShown = !!fc.ep
           && !(typeof fc.ep.showWhen === "function" && !fc.ep.showWhen(base));
         return (
-          <div key={axisId} style={s.card}>
-            <div style={s.compactRow}>
-              <span style={s.axisTitle}>MoE</span>
+          <div key={axisId} className="sg-pg-axis" style={s.card}>
+            <div className="sg-pg-row" style={s.compactRow}>
+              <span className="sg-pg-axis-title" style={s.axisTitle}>MoE</span>
               {fc.backend && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Backend</span>
                   {renderSelect(slotDisplay("backend"), fc.backend.options || [],
                     (v) => setSlot("backend", v), base, undefined,
@@ -948,7 +948,7 @@ export const Playground = ({ config }) => {
               )}
               {fc.megamoeQuant && backendIsMega
                 && !(fc.megamoeQuant.hideHw || []).includes(base.hw) && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Quantization</span>
                   {renderSelect(
                     value.mmQuant != null ? value.mmQuant : ((derived && derived.mmQuant) || "w4a8"),
@@ -957,7 +957,7 @@ export const Playground = ({ config }) => {
                 </span>
               )}
               {epShown && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>{fc.ep.label || "EP"}</span>
                   {renderSelect(epState.ep, epState.entries,
                     (v) => setSlot("ep", v), base, undefined,
@@ -1025,11 +1025,11 @@ export const Playground = ({ config }) => {
           return false;
         };
         return (
-          <div key={axisId} style={s.card}>
-            <div style={s.compactRow}>
-              <span style={s.axisTitle}>Parsers</span>
+          <div key={axisId} className="sg-pg-axis" style={s.card}>
+            <div className="sg-pg-row" style={s.compactRow}>
+              <span className="sg-pg-axis-title" style={s.axisTitle}>Parsers</span>
               {visible.map(({ item, c }) => (
-                <span key={item.id} style={s.field}>
+                <span key={item.id} className="sg-pg-field" style={s.field}>
                   {renderChip(item.label, effOn(item.id), true,
                     () => setValue({ ...value, [item.id]: !effOn(item.id) }),
                     { disabled: c.disabled, disabledReason: c.disableReason })}
@@ -1104,11 +1104,11 @@ export const Playground = ({ config }) => {
         // until the pick actually needs something.
         const note = (visible.find((c) => c.value === display) || {}).note;
         return (
-          <div key={axisId} style={s.card}>
-            <div style={s.compactRow}>
-              <span style={s.axisTitle}>Speculative</span>
+          <div key={axisId} className="sg-pg-axis" style={s.card}>
+            <div className="sg-pg-row" style={s.compactRow}>
+              <span className="sg-pg-axis-title" style={s.axisTitle}>Speculative</span>
               {visible.map((c) => (
-                <span key={c.value} style={s.field}>
+                <span key={c.value} className="sg-pg-field" style={s.field}>
                   {renderChip(c.label, display, c.value,
                     () => setValue(c.value),
                     { disabled: c.disabled, disabledReason: c.disableReason })}
@@ -1327,25 +1327,25 @@ export const Playground = ({ config }) => {
           (n) => n && (!n.mode || [].concat(n.mode).includes(value.mode))
                  && h.matchConstraint(base, n.when));
         return (
-          <div key={axisId} style={s.card}>
-            <div style={s.compactRow}>
-              <span style={s.axisTitle}>PD Disagg</span>
+          <div key={axisId} className="sg-pg-axis" style={s.card}>
+            <div className="sg-pg-row" style={s.compactRow}>
+              <span className="sg-pg-axis-title" style={s.axisTitle}>PD Disagg</span>
               {showModes && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Mode</span>
                   {renderSelect(value.mode, fc.modes,
                     (v) => setSlot("mode", v), base)}
                 </span>
               )}
               {showBackends && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Transfer Backend</span>
                   {renderSelect(value.transferBackend, fc.transferBackends,
                     (v) => setSlot("transferBackend", v), base)}
                 </span>
               )}
               {showIb && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>IB Device</span>
                   {renderSelect(value.ibDevice, fc.ibDevices,
                     (v) => setSlot("ibDevice", v), base)}
@@ -1393,17 +1393,17 @@ export const Playground = ({ config }) => {
         const setSlot = (k, v) => setValue({ ...value, [k]: v });
         const hasRatios = (fc.hostRatios || []).length > 0;
         return (
-          <div key={axisId} style={s.card}>
-            <div style={s.compactRow}>
-              <span style={s.axisTitle}>HiSparse</span>
+          <div key={axisId} className="sg-pg-axis" style={s.card}>
+            <div className="sg-pg-row" style={s.compactRow}>
+              <span className="sg-pg-axis-title" style={s.axisTitle}>HiSparse</span>
               {typeof fc.showWhen !== "function" && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   {renderChip("Enable", value.enable, true,
                     () => setSlot("enable", !value.enable))}
                 </span>
               )}
               {hasRatios && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Host ratio</span>
                   {renderSelect(value.hostRatio, fc.hostRatios,
                     (v) => setSlot("hostRatio", v), base)}
@@ -1551,24 +1551,24 @@ export const Playground = ({ config }) => {
         const writePolicy = value.writePolicy !== "auto"
           ? value.writePolicy : ((derived && derived.writePolicy) || "auto");
         return (
-          <div key={axisId} style={s.card}>
-            <div style={s.compactRow}>
-              <span style={s.axisTitle}>HiCache</span>
+          <div key={axisId} className="sg-pg-axis" style={s.card}>
+            <div className="sg-pg-row" style={s.compactRow}>
+              <span className="sg-pg-axis-title" style={s.axisTitle}>HiCache</span>
               {typeof fc.showWhen !== "function" && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   {renderChip("Enable", enabled, true,
                     () => setSlot("enable", !enabled))}
                 </span>
               )}
               {hasBackends && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Storage</span>
                   {renderSelect(backend, fc.backends,
                     (v) => setSlot("backend", v), base)}
                 </span>
               )}
               {hasPolicies && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Write</span>
                   {renderSelect(writePolicy, fc.writePolicies,
                     (v) => setSlot("writePolicy", v), base)}
@@ -1669,22 +1669,22 @@ export const Playground = ({ config }) => {
         const backend = value.backend !== null
           ? value.backend : ((derived && derived.backend) || fc.defaultBackend || "mori");
         return (
-          <div key={axisId} style={s.card}>
-            <div style={s.compactRow}>
+          <div key={axisId} className="sg-pg-axis" style={s.card}>
+            <div className="sg-pg-row" style={s.compactRow}>
               {/* Named after the flags it owns (--enable-unified-cache-external-linker,
                   --unified-cache-external-linker-backend). UMBP is one backend of
                   this feature, not the feature itself. */}
-              <span style={s.axisTitle}>Unified Cache External Linker</span>
-              <span style={s.field}>
+              <span className="sg-pg-axis-title" style={s.axisTitle}>Unified Cache External Linker</span>
+              <span className="sg-pg-field" style={s.field}>
                 {renderChip("Enable", enabled, true,
                   () => setSlot("enable", !enabled),
                   { disabled: needsDp,
                     disabledReason: needsDp
-                      ? "Needs DP Attention — the linker keyspace is per DP rank, so under pure TP the store holds one copy per TP rank."
+                      ? "Needs DP Attention: the linker keyspace is per DP rank, so under pure TP the store holds one copy per TP rank."
                       : "" })}
               </span>
               {(fc.backends || []).length > 0 && (
-                <span style={s.field}>
+                <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Backend</span>
                   {renderSelect(backend, fc.backends,
                     (v) => setSlot("backend", v), base)}
@@ -1811,6 +1811,18 @@ export const Playground = ({ config }) => {
       },
 
       render: ({ axisId, value, setValue, fc, base, s, h, renderChip, derived }) => {
+        const renderSpecTitle = (title) => {
+          const m = typeof title === "string" ? /^(.+?)\s+\((--[^)]+)\)$/.exec(title) : null;
+          if (!m) return title;
+          return (
+            <>
+              <span>{m[1]}</span>
+              <span className="sg-pg-flag-paren"> (</span>
+              <span className="sg-pg-flag-sub">{m[2]}</span>
+              <span className="sg-pg-flag-paren">)</span>
+            </>
+          );
+        };
         const cards = [];
         for (const spec of (fc || [])) {
           // Row-level gate: a select whose whole family is meaningless under the
@@ -1827,10 +1839,10 @@ export const Playground = ({ config }) => {
           if (spec.control === "toggle" && opts.length === 2) {
             const on = display === opts[1].value;
             cards.push(
-              <div key={`${axisId}-${spec.id}`} style={s.card}>
-                <div style={s.compactRow}>
-                  <span style={s.axisTitle}>{spec.title}</span>
-                  <button type="button" aria-label={spec.title} aria-pressed={on}
+              <div key={`${axisId}-${spec.id}`} className="sg-pg-axis" style={s.card}>
+                <div className="sg-pg-row" data-pg-control="toggle" style={s.compactRow}>
+                  <span className="sg-pg-axis-title" style={s.axisTitle}>{renderSpecTitle(spec.title)}</span>
+                  <button type="button" className="sg-command-visualizer-choice" aria-label={spec.title} aria-pressed={on}
                     style={{ ...s.chip, ...(on ? s.chipChecked : {}) }}
                     onClick={() => setValue({ ...value, [spec.id]: opts[on ? 0 : 1].value })}>
                     {on ? opts[1].label : opts[0].label}
@@ -1847,9 +1859,9 @@ export const Playground = ({ config }) => {
             const idx = Math.max(0, opts.findIndex((c) => c.value === display));
             const cur = opts[idx];
             cards.push(
-              <div key={`${axisId}-${spec.id}`} style={s.card}>
-                <div style={s.compactRow}>
-                  <span style={s.axisTitle}>{spec.title}</span>
+              <div key={`${axisId}-${spec.id}`} className="sg-pg-axis" style={s.card}>
+                <div className="sg-pg-row" data-pg-control="slider" style={s.compactRow}>
+                  <span className="sg-pg-axis-title" style={s.axisTitle}>{renderSpecTitle(spec.title)}</span>
                   <input
                     type="range"
                     aria-label={spec.title}
@@ -1864,7 +1876,7 @@ export const Playground = ({ config }) => {
                     })}
                     style={{ flex: 1, minWidth: "120px", accentColor: "#D45D44" }}
                   />
-                  <span style={{ ...s.axisTitle, minWidth: "24px", textAlign: "right" }}>
+                  <span className="sg-pg-slider-val" style={{ ...s.axisTitle, minWidth: "24px", textAlign: "right" }}>
                     {cur ? cur.label : "-"}
                   </span>
                 </div>
@@ -1873,11 +1885,11 @@ export const Playground = ({ config }) => {
             continue;
           }
           cards.push(
-            <div key={`${axisId}-${spec.id}`} style={s.card}>
-              <div style={s.compactRow}>
-                <span style={s.axisTitle}>{spec.title}</span>
+            <div key={`${axisId}-${spec.id}`} className="sg-pg-axis" style={s.card}>
+              <div className="sg-pg-row" style={s.compactRow}>
+                <span className="sg-pg-axis-title" style={s.axisTitle}>{renderSpecTitle(spec.title)}</span>
                 {opts.map((c) => (
-                  <span key={c.value} style={s.field}>
+                  <span key={c.value} className="sg-pg-field" style={s.field}>
                     {renderChip(c.label, display, c.value,
                       () => setValue({ ...value, [spec.id]: c.value }),
                       { disabled: c.disabled, disabledReason: c.disableReason })}
@@ -2246,66 +2258,114 @@ export const Playground = ({ config }) => {
   const makeStyles = (isDark) => ({
     container: { maxWidth: "900px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "6px" },
     card: {
-      padding: "6px 10px",
-      border: `1px solid ${isDark ? "#374151" : "#e5e7eb"}`,
+      padding: "8px 12px",
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       borderLeft: `3px solid ${isDark ? "#FDBA74" : "#FB923C"}`,
       borderRadius: "4px",
-      background: isDark ? "#1f2937" : "#fff",
+      background: isDark ? "#242424" : "#fff",
+      minWidth: 0,
+      maxWidth: "100%",
+      boxSizing: "border-box",
     },
     cardStack: { display: "flex", flexDirection: "column", gap: "6px" },
     baseStrip: {
       padding: "8px 12px",
       borderRadius: "4px",
-      background: isDark ? "#064e3b" : "#d1fae5",
-      color: isDark ? "#a7f3d0" : "#065f46",
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      borderLeft: "3px solid #10b981",
+      background: isDark ? "#242424" : "#fff",
+      color: isDark ? "#ededed" : "#171717",
       fontSize: "12px",
-      display: "flex", alignItems: "center", gap: "10px",
+      display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "8px 10px",
+      maxWidth: "100%",
+      boxSizing: "border-box",
     },
-    title: { fontSize: "13px", fontWeight: "600", color: isDark ? "#e5e7eb" : "inherit", marginBottom: "8px" },
+    baseStripInfo: {
+      display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px 8px", flex: 1, minWidth: 0,
+    },
+    baseStripLabel: {
+      fontSize: "12px", fontWeight: 600, whiteSpace: "nowrap",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+    baseStripSummary: {
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontSize: "11px",
+      padding: "2px 8px",
+      borderRadius: "5px",
+      background: isDark ? "#181818" : "#f5f5f5",
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      color: isDark ? "#ededed" : "#171717",
+      maxWidth: "100%",
+      overflowWrap: "anywhere",
+    },
+    baseStripTokens: {
+      display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "4px",
+    },
+    baseStripActions: {
+      display: "inline-flex", alignItems: "center", gap: "6px", flexShrink: 0,
+    },
+    title: { fontSize: "13px", fontWeight: "600", color: isDark ? "#ededed" : "#171717", marginBottom: "8px" },
     compactRow: {
       display: "flex", flexWrap: "wrap", alignItems: "center",
-      gap: "10px", rowGap: "4px",
+      gap: "10px", rowGap: "6px",
+      minWidth: 0,
     },
     axisTitle: {
       fontSize: "12px", fontWeight: 700,
       color: isDark ? "#FDBA74" : "#C2410C",
       letterSpacing: "0.02em",
-      minWidth: "100px", flexShrink: 0,
+      minWidth: "100px",
+      maxWidth: "100%",
+      overflowWrap: "anywhere",
     },
-    field: { display: "inline-flex", alignItems: "center", gap: "4px" },
+    field: {
+      display: "inline-flex", flexWrap: "wrap", alignItems: "center",
+      gap: "6px", maxWidth: "100%", minWidth: 0,
+    },
     fieldLabel: {
       fontSize: "11px", fontWeight: 500,
-      color: isDark ? "#9ca3af" : "#6b7280",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      maxWidth: "100%",
+      overflowWrap: "anywhere",
     },
     select: {
-      padding: "2px 6px",
-      border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`,
-      borderRadius: "3px",
+      padding: "4px 26px 4px 10px",
+      minWidth: "68px",
+      maxWidth: "100%",
+      boxSizing: "border-box",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+      borderWidth: "1px", borderStyle: "solid",
+      borderRadius: "6px",
       fontSize: "12px",
-      background: isDark ? "#111827" : "#fff",
-      color: isDark ? "#e5e7eb" : "#111827",
       cursor: "pointer",
       lineHeight: "1.4",
     },
-    rowFlex: { display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center", flex: 1 },
-    subRow: { display: "flex", alignItems: "center", gap: "10px" },
+    rowFlex: { display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center", flex: 1, minWidth: 0 },
+    subRow: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px", minWidth: 0 },
     subLabel: {
       fontSize: "11px", fontWeight: 600,
-      color: isDark ? "#9ca3af" : "#6b7280",
-      minWidth: "96px", flexShrink: 0,
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      minWidth: "96px", maxWidth: "100%",
       letterSpacing: "0.02em",
+      overflowWrap: "anywhere",
     },
-    chipRow: { display: "flex", flexWrap: "wrap", gap: "6px", flex: 1 },
+    chipRow: { display: "flex", flexWrap: "wrap", gap: "6px", flex: 1, minWidth: 0 },
     chip: {
-      padding: "3px 9px",
-      border: `1px solid ${isDark ? "#9ca3af" : "#d1d5db"}`,
-      borderRadius: "3px",
+      padding: "4px 10px",
+      borderWidth: "1px", borderStyle: "solid",
+      borderRadius: "6px",
       cursor: "pointer",
       fontSize: "12px",
+      fontWeight: 500,
+      lineHeight: "1.3",
       userSelect: "none",
-      background: isDark ? "#374151" : "#fff",
-      color: isDark ? "#e5e7eb" : "inherit",
       textAlign: "center",
+      maxWidth: "100%",
+      boxSizing: "border-box",
+      whiteSpace: "normal",
+      overflowWrap: "anywhere",
     },
     // Terracotta matches _deployment.jsx's selected button.
     chipChecked: {
@@ -2314,23 +2374,23 @@ export const Playground = ({ config }) => {
     chipDisabled: { cursor: "not-allowed", opacity: 0.4 },
     commandWrap: {
       position: "relative",
-      background: isDark ? "#111827" : "#f5f5f5",
+      background: isDark ? "#181818" : "#f5f5f5",
       borderRadius: "6px",
-      border: `1px solid ${isDark ? "#374151" : "#e5e7eb"}`,
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       overflow: "hidden",
     },
     commandHeader: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "6px 10px",
       padding: "6px 10px",
-      borderBottom: `1px solid ${isDark ? "#374151" : "#e5e7eb"}`,
-      background: isDark ? "#1f2937" : "#fafafa",
+      borderBottom: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      background: isDark ? "#242424" : "#fafafa",
     },
     commandPre: {
       padding: "12px 16px",
       fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
       fontSize: "12px", lineHeight: "1.5",
-      color: isDark ? "#e5e7eb" : "#374151",
+      color: isDark ? "#ededed" : "#262626",
       whiteSpace: "pre-wrap", overflowX: "auto", margin: 0,
     },
     // Amber callout for a prerequisite an axis option carries — rendered
@@ -2338,7 +2398,7 @@ export const Playground = ({ config }) => {
     // than on the composed command.
     axisNote: {
       margin: "6px 0 0", padding: "6px 10px", borderRadius: "6px",
-      fontSize: "11px", lineHeight: "1.45",
+      fontSize: "11px", lineHeight: "1.65",
       background: isDark ? "#78350f" : "#fef3c7",
       color: isDark ? "#fde68a" : "#92400e",
       border: `1px solid ${isDark ? "#92400e" : "#fcd34d"}`,
@@ -2347,8 +2407,8 @@ export const Playground = ({ config }) => {
     // override) command turns speculative decoding on without setting
     // --max-running-requests (SGLang then caps it at 48).
     mtpWarn: {
-      margin: "8px 0 0", padding: "8px 12px", borderRadius: "8px",
-      fontSize: "12px", lineHeight: "1.45",
+      margin: "8px 12px", padding: "8px 12px", borderRadius: "8px",
+      fontSize: "12px", lineHeight: "1.65",
       background: isDark ? "#78350f" : "#fef3c7",
       color: isDark ? "#fde68a" : "#92400e",
       border: `1px solid ${isDark ? "#92400e" : "#fcd34d"}`,
@@ -2357,7 +2417,7 @@ export const Playground = ({ config }) => {
     diffLineAdded: {
       display: "block",
       background: isDark ? "rgba(16,185,129,0.15)" : "rgba(16,185,129,0.18)",
-      color: isDark ? "#a7f3d0" : "#065f46",
+      color: isDark ? "#6ee7b7" : "#065f46",
       borderLeft: `3px solid #10b981`,
       paddingLeft: "8px", marginLeft: "-8px",
     },
@@ -2374,9 +2434,9 @@ export const Playground = ({ config }) => {
     badge: (verified) => ({
       display: "inline-flex", alignItems: "center", gap: "6px",
       padding: "2px 8px", borderRadius: "10px",
-      background: verified ? (isDark ? "#064e3b" : "#d1fae5")
-                           : (isDark ? "#78350f" : "#fef3c7"),
-      color:      verified ? (isDark ? "#a7f3d0" : "#065f46")
+      background: verified ? (isDark ? "#0f2e22" : "#d1fae5")
+                           : (isDark ? "#431c10" : "#fef3c7"),
+      color:      verified ? (isDark ? "#6ee7b7" : "#065f46")
                            : (isDark ? "#fde68a" : "#92400e"),
       fontSize: "11px", fontWeight: 600,
     }),
@@ -2385,98 +2445,137 @@ export const Playground = ({ config }) => {
       background: verified ? "#10b981" : "#f59e0b",
     }),
     iconButton: {
-      padding: "4px 10px",
-      border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`,
-      borderRadius: "4px",
-      background: isDark ? "#1f2937" : "#fff",
-      color: isDark ? "#e5e7eb" : "#374151",
-      fontSize: "11px", fontWeight: 500, cursor: "pointer",
-      display: "inline-flex", alignItems: "center", gap: "4px",
+      padding: "3px 10px",
+      borderWidth: "1px", borderStyle: "solid",
+      borderRadius: "6px",
+      fontSize: "11px", fontWeight: 500, lineHeight: "1.4", cursor: "pointer",
+      display: "inline-flex", alignItems: "center", gap: "5px",
+      whiteSpace: "nowrap",
+    },
+    copyLabelStack: {
+      display: "inline-grid", alignItems: "center", justifyItems: "center",
+    },
+    copyLabelItem: {
+      gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px",
     },
     iconRow: { display: "inline-flex", flexWrap: "wrap", gap: "6px" },
     runModeWrap: {
-      display: "inline-flex",
-      border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`,
-      borderRadius: "10px",
-      overflow: "hidden",
+      display: "inline-flex", alignItems: "center",
+      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
+      borderRadius: "6px",
+      background: isDark ? "#181818" : "#f4f4f5",
       fontSize: "11px", fontWeight: 600,
       userSelect: "none",
     },
-    runModeChip: (active) => ({
-      padding: "2px 10px", cursor: "pointer",
-      background: active ? (isDark ? "#1f2937" : "#fff") : "transparent",
-      color: active ? (isDark ? "#e5e7eb" : "#111827") : (isDark ? "#9ca3af" : "#6b7280"),
-      borderRight: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`,
-    }),
-    runModeChipLast: (active) => ({
-      padding: "2px 10px", cursor: "pointer",
-      background: active ? (isDark ? "#1f2937" : "#fff") : "transparent",
-      color: active ? (isDark ? "#e5e7eb" : "#111827") : (isDark ? "#9ca3af" : "#6b7280"),
+    runModeChip: (active, index = 0, count = 2) => ({
+      padding: "3px 10px",
+      border: "none",
+      borderRadius: count === 1
+        ? "5px"
+        : index === 0
+          ? "5px 0 0 5px"
+          : index === count - 1
+            ? "0 5px 5px 0"
+            : "0",
+      ...(index < count - 1
+        ? { borderRight: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}` }
+        : {}),
+      cursor: "pointer",
+      lineHeight: "1.4",
+      fontSize: "11px",
+      fontWeight: 600,
+      ...(active
+        ? {
+            background: isDark ? "#333333" : "#ffffff",
+            color: isDark ? "#f5f5f5" : "#171717",
+          }
+        : {}),
     }),
     headerLeft: { display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "8px" },
     // Native <dialog> in top-layer mode (.showModal()) escapes Mintlify's
     // `container-type: inline-size` trap that catches plain fixed-position
     // modals. ::backdrop can't be styled inline (injected via useEffect).
     dialog: {
-      background: isDark ? "#1f2937" : "#fff",
-      color: isDark ? "#e5e7eb" : "#111827",
+      background: isDark ? "#242424" : "#fff",
+      color: isDark ? "#ededed" : "#171717",
       borderRadius: "8px", padding: "20px",
       maxWidth: "720px", width: "92%",
       maxHeight: "calc(100vh - 80px)", overflowY: "auto",
-      border: `1px solid ${isDark ? "#374151" : "#e5e7eb"}`,
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       boxShadow: "0 10px 25px rgba(0,0,0,0.25)",
       margin: "auto",
     },
-    modalHeader: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" },
-    modalTitle: { fontSize: "15px", fontWeight: 600 },
-    modalCloseBtn: {
-      background: "transparent", border: "none", color: "inherit",
-      fontSize: "20px", cursor: "pointer", padding: "0 6px", lineHeight: 1,
+    modalHeader: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", marginBottom: "14px" },
+    modalTitle: { fontSize: "15px", fontWeight: 600, lineHeight: "1.3" },
+    modalSubtitle: {
+      fontSize: "11px", marginTop: "3px",
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      wordBreak: "break-all",
     },
-    formField: { display: "flex", flexDirection: "column", gap: "4px", marginBottom: "10px" },
-    formLabel: { fontSize: "12px", fontWeight: 500, color: isDark ? "#9ca3af" : "#4b5563" },
+    modalCloseBtn: {
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      width: "28px", height: "28px", padding: 0, boxSizing: "border-box", lineHeight: 0,
+      borderWidth: "1px", borderStyle: "solid", borderRadius: "6px", cursor: "pointer", flexShrink: 0,
+    },
+    formGrid: {
+      display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+      gap: "10px 12px",
+    },
+    formField: { display: "flex", flexDirection: "column", gap: "5px" },
+    formLabel: {
+      display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "8px",
+      fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
+    },
+    formKeyBadge: {
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontSize: "10.5px", fontWeight: 400,
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
     formInput: {
-      padding: "6px 10px", fontSize: "13px",
-      border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`,
-      borderRadius: "4px",
-      background: isDark ? "#111827" : "#fff",
-      color: isDark ? "#e5e7eb" : "#111827",
+      padding: "9px 10px 5px", fontSize: "13px", lineHeight: "1.4",
+      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
+      borderRadius: "6px",
+      background: isDark ? "#181818" : "#fff",
+      color: isDark ? "#ededed" : "#171717",
       fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     },
     sectionHeading: {
-      fontSize: "12px", fontWeight: 600, textTransform: "uppercase",
-      letterSpacing: "0.04em",
-      color: isDark ? "#9ca3af" : "#6b7280",
-      margin: "12px 0 6px 0",
+      fontSize: "11px", fontWeight: 600, textTransform: "uppercase",
+      letterSpacing: "0.05em",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      margin: "14px 0 8px 0",
+    },
+    modalFooter: {
+      display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
+      gap: "10px", marginTop: "16px", paddingTop: "12px",
+      borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+    },
+    modalFooterCode: {
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontSize: "11px", fontWeight: 500,
+      color: isDark ? "#d4d4d4" : "#262626",
+    },
+    modalFooterNote: {
+      fontSize: "11px", color: isDark ? "#a1a1a1" : "#6b6b6b", margin: 0,
+    },
+    modalActionGrid: {
+      display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
+    },
+    modalActionBtn: {
+      padding: "6.5px 14px 5.5px", fontSize: "13px", lineHeight: "1.4", justifyContent: "center",
     },
     primaryBtn: {
-      padding: "6px 14px",
-      background: isDark ? "#FDBA74" : "#FB923C",
-      color: isDark ? "#7C2D12" : "white",
-      border: "none", borderRadius: "4px", cursor: "pointer",
-      fontSize: "13px", fontWeight: 500,
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      padding: "6.5px 14px 5.5px",
+      background: "#D45D44",
+      color: "white",
+      border: "1px solid #D45D44", borderRadius: "6px", cursor: "pointer",
+      fontSize: "13px", fontWeight: 500, lineHeight: "1.4",
     },
-    resetBtn: {
-      marginLeft: "auto", padding: "2px 8px", fontSize: "11px",
-      border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`,
-      borderRadius: "3px",
-      background: "transparent",
-      color: isDark ? "#9ca3af" : "#6b7280",
-      cursor: "pointer",
-    },
-    switchBaseBtn: {
-      padding: "2px 8px", fontSize: "11px", fontWeight: 600,
-      border: `1px solid ${isDark ? "#FDBA74" : "#FB923C"}`,
-      borderRadius: "3px",
-      background: "transparent",
-      color: isDark ? "#FDBA74" : "#C2410C",
-      cursor: "pointer",
-    },
-    // Annotation next to the verified pill when the command matches a
-    // sibling cell (different strategy).
     matchedHint: {
       fontSize: "11px",
-      color: isDark ? "#9ca3af" : "#6b7280",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
       marginLeft: "8px",
       display: "inline-flex", alignItems: "center", gap: "4px",
     },
@@ -2605,12 +2704,32 @@ export const Playground = ({ config }) => {
   }, [Object.keys(base).sort().map((k) => `${k}=${base[k]}`).join("&")]);
 
   const [modal, setModal] = useState(null); // 'curl' | 'env' | 'submit' | null
+  const modalTriggerRef = useRef(null);
+  const openModal = (next, triggerEl) => {
+    if (modal === null) {
+      modalTriggerRef.current = triggerEl
+        || (typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null);
+    }
+    setModal(next);
+  };
+  useEffect(() => {
+    if (modal !== null) return;
+    const trigger = modalTriggerRef.current;
+    modalTriggerRef.current = null;
+    if (trigger && typeof trigger.focus === "function" && trigger.isConnected) {
+      trigger.focus();
+    }
+  }, [modal]);
 
   // Callback-ref: show on mount. .showModal() (not .show()) gives the top
   // layer plus native ESC / focus-trap / scroll-lock.
   const openDialog = (el) => {
     if (el && !el.open) {
       try { el.showModal(); } catch { /* already open or unsupported */ }
+      const firstField = el.querySelector("input.sg-command-input, input:not([type=\x27hidden\x27]), textarea");
+      if (firstField) firstField.focus();
     }
   };
 
@@ -2898,6 +3017,10 @@ export const Playground = ({ config }) => {
     return out;
   })();
 
+  const handleSaveEnv = () => {
+    saveEnv(envDraft);
+    setModal(null);
+  };
   const handleCopy = () => {
     navigator.clipboard.writeText(playgroundCommand);
     setCopied(true);
@@ -2911,19 +3034,146 @@ export const Playground = ({ config }) => {
 
   // Summarize whichever dims the Deploy panel actually has — a config may drop
   // variant/quant/nodes or add its own (PD mode, ...), so nothing is hardcoded.
-  const baseSummary = baseCell
+  const baseTokens = baseCell
     ? Object.entries(base)
         .filter(([k, v]) => v !== undefined && v !== ""
           && (!pgFeatures.baseSummaryDims || pgFeatures.baseSummaryDims.includes(k))
           && (!config.resolveRecipe || !(config.overlayDims || []).some(
             (d) => d.id === k && !rowVisible(d, base))))
         .map(([k, v]) => (k === "hw" ? String(v).toUpperCase() : String(v)))
-        .join(" · ")
-    : "(no verified cell at the current Deploy selection — showing playground only)";
+    : [];
+
+  const parseCurlEndpoint = (text) => {
+    const src = String(text || "");
+    const methodMatch = src.match(/(?:^|\s)(?:-X|--request)\s+(GET|POST|PUT|DELETE|PATCH)\b/i);
+    const urlMatch = src.match(/https?:\/\/[^\s\x27\x22/]+(\/[^\s\x27\x22\\]*)/);
+    if (urlMatch && urlMatch[1]) {
+      const method = methodMatch
+        ? methodMatch[1].toUpperCase()
+        : (/\s(-d|--data|--data-raw|--data-binary|-F|--form)\b/.test(src) ? "POST" : "GET");
+      return `${method} ${urlMatch[1]}`;
+    }
+    return "cURL";
+  };
+
+  const describeCurlFooter = (template, text, overriddenPort, hasRouter) => {
+    const raw = String(template || "");
+    const usesHost = /\{\{CURL_HOST\}\}/.test(raw);
+    const portVarMatch = raw.match(/\{\{(CURL_DECODE_PORT|CURL_PORT)\}\}/);
+    const portVar = portVarMatch ? portVarMatch[1] : null;
+    if (usesHost && portVar && overriddenPort == null) {
+      return { kind: "host-and-port", portVar };
+    }
+    if (usesHost && portVar && overriddenPort != null) {
+      return { kind: hasRouter ? "host-routed" : "host-role", port: String(overriddenPort) };
+    }
+    const fixedMatch = !portVar ? String(text || "").match(/https?:\/\/[^\s\x27\x22/:]+:(\d+)\b/) : null;
+    if (usesHost && fixedMatch) {
+      return { kind: "host-fixed", port: fixedMatch[1] };
+    }
+    if (usesHost) {
+      return { kind: "host-only" };
+    }
+    return { kind: "generic" };
+  };
+
+  const curlEndpointLabel = parseCurlEndpoint(curlText);
+  const curlFooterInfo = describeCurlFooter(curlTemplate, curlText, curlPort, Boolean(pdRouter));
 
   // ==========================================================================
   // 11. Render helpers
   // ==========================================================================
+  const renderUiIcon = (name) => {
+    const svgProps = {
+      width: "13",
+      height: "13",
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: name === "check" ? "2.1" : "1.85",
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+      style: { display: "block", flexShrink: 0 },
+      "aria-hidden": "true",
+    };
+    if (name === "copy") {
+      return (
+        <svg {...svgProps}>
+          <rect x="9" y="9" width="12" height="12" rx="2.5" />
+          <path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" />
+        </svg>
+      );
+    }
+    if (name === "check") {
+      return (
+        <svg {...svgProps}>
+          <path d="M20 6 9 17l-5-5" />
+        </svg>
+      );
+    }
+    if (name === "curl") {
+      return (
+        <svg {...svgProps}>
+          <polyline points="4 17 10 11 4 5" />
+          <line x1="12" y1="19" x2="20" y2="19" />
+        </svg>
+      );
+    }
+    if (name === "arrow-up") {
+      return (
+        <svg {...svgProps}>
+          <path d="m5 12 7-7 7 7" />
+          <path d="M12 19V5" />
+        </svg>
+      );
+    }
+    if (name === "reset") {
+      return (
+        <svg {...svgProps}>
+          <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+          <path d="M3 3v5h5" />
+        </svg>
+      );
+    }
+    if (name === "external") {
+      return (
+        <svg {...svgProps}>
+          <path d="M5 19 19 5" />
+          <path d="M7 5h12v12" />
+        </svg>
+      );
+    }
+    if (name === "close") {
+      return (
+        <svg {...svgProps} width="14" height="14" style={{ display: "block" }}>
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      );
+    }
+    return (
+      <svg {...svgProps}>
+        <path d="M20 7h-9" />
+        <path d="M14 17H5" />
+        <circle cx="17" cy="17" r="3" />
+        <circle cx="7" cy="7" r="3" />
+      </svg>
+    );
+  };
+
+  const renderCopyLabel = (isCopied) => (
+    <span style={s.copyLabelStack}>
+      <span style={{ ...s.copyLabelItem, visibility: isCopied ? "hidden" : "visible" }} aria-hidden={isCopied}>
+        {renderUiIcon("copy")}
+        <span>Copy</span>
+      </span>
+      <span style={{ ...s.copyLabelItem, visibility: isCopied ? "visible" : "hidden" }} aria-hidden={!isCopied}>
+        {renderUiIcon("check")}
+        <span>Copied</span>
+      </span>
+    </span>
+  );
+
   // Chip: checked when `current === value`; disabled chips are unclickable.
   const renderChip = (label, current, value, onPick, opts = {}) => {
     const checked = current === value;
@@ -2931,6 +3181,11 @@ export const Playground = ({ config }) => {
     return (
       <span
         key={`${label}-${value === null ? "auto" : value}`}
+        className="sg-command-visualizer-choice"
+        role="radio"
+        aria-checked={checked}
+        aria-disabled={disabled}
+        tabIndex={disabled ? -1 : 0}
         style={{
           ...s.chip,
           ...(checked ? s.chipChecked : {}),
@@ -2938,6 +3193,11 @@ export const Playground = ({ config }) => {
         }}
         title={disabled ? (opts.disabledReason || "Not available") : ""}
         onClick={() => { if (!disabled) onPick(value); }}
+        onKeyDown={(e) => {
+          if (disabled || (e.key !== "Enter" && e.key !== " ")) return;
+          e.preventDefault();
+          onPick(value);
+        }}
       >
         {label}
       </span>
@@ -2968,6 +3228,7 @@ export const Playground = ({ config }) => {
     if (idx === -1) idx = 0;
     return (
       <select
+        className="sg-command-select"
         style={{ ...s.select, ...(opts.disabled ? s.chipDisabled : {}) }}
         disabled={!!opts.disabled}
         title={opts.disabled ? (opts.disabledReason || "Not available") : ""}
@@ -3047,29 +3308,57 @@ export const Playground = ({ config }) => {
     </div>
   );
   return (
-    <div style={s.container} className="not-prose">
+    <div style={s.container} className="not-prose sg-command-visualizer" data-sg-playground="true">
+      <div className="sg-pg-controls" style={s.cardStack}>
       {/* Inherited base summary */}
-      <div style={s.baseStrip}>
-        <span style={{ fontWeight: 600 }}>Inherited base from Deployment:</span>
-        <code style={{ fontFamily: "Menlo, monospace" }}>{baseSummary}</code>
+      <div className="sg-pg-base" style={s.baseStrip}>
+        <div className="sg-pg-base-info" style={s.baseStripInfo}>
+          <span style={s.baseStripLabel}>Inherited base</span>
+          {baseTokens.length > 0 ? (
+            <div style={s.baseStripTokens}>
+              {baseTokens.map((tok, i) => (
+                <code key={`${tok}-${i}`} style={s.baseStripSummary}>{tok}</code>
+              ))}
+            </div>
+          ) : (
+            <code style={s.baseStripSummary}>
+              (no verified cell at the current Deploy selection, showing playground only)
+            </code>
+          )}
+        </div>
         {/* scrollIntoView (not hash nav) so the base-cell hash survives.
             Target the configurator ITSELF: the "## Deployment" heading sits
             above the install accordion and a screenful of prose, so landing on
             the heading leaves the panel you came for off-screen. The heading
             slugs stay as fallbacks for a page that renders no configurator. */}
-        <button
-          type="button"
-          style={s.switchBaseBtn}
-          onClick={() => {
-            const el = document.getElementById(DEPLOYMENT_COMPONENT_ID)
-              || document.getElementById("deployment")
-              || document.getElementById("deploy");
-            if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
-          }}
-        >
-          ↑ Switch base
-        </button>
-        <button style={s.resetBtn} onClick={resetAll}>Reset all overrides</button>
+        <div className="sg-pg-base-actions" style={s.baseStripActions}>
+          <button
+            type="button"
+            className="sg-command-action-btn"
+            data-accent="warm"
+            style={s.iconButton}
+            onClick={() => {
+              const el = document.getElementById(DEPLOYMENT_COMPONENT_ID)
+                || document.getElementById("deployment")
+                || document.getElementById("deploy");
+              if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+            }}
+          >
+            {renderUiIcon("arrow-up")}
+            <span>Switch base</span>
+          </button>
+          <button
+            type="button"
+            className="sg-command-action-btn"
+            style={s.iconButton}
+            aria-label="Reset all overrides"
+            title="Reset all overrides"
+            onClick={resetAll}
+          >
+            {renderUiIcon("reset")}
+            <span>Reset</span>
+          </button>
+        </div>
       </div>
 
       {/* One card per declared axis (render() may return null to gate). */}
@@ -3091,28 +3380,29 @@ export const Playground = ({ config }) => {
         const group = exclusiveGroupsFor(axisId, constraintBase).find(
           (g) => g.axes[0] === axisId && g.note);
         return rendered && group ? (
-          <div key={axisId}>
+          <div key={axisId} className="sg-pg-axis-group">
             {rendered}
-            <div role="note" style={{ fontSize: 11, opacity: 0.75, margin: "4px 10px" }}>
+            <div role="note" className="sg-pg-axis-note" style={{ fontSize: 11, opacity: 0.75, margin: "4px 10px" }}>
               {group.note}
             </div>
           </div>
         ) : rendered;
       })}
+      </div>
 
       {/* Command box (diff vs verified base) */}
-      <div style={s.card}>
+      <div className="sg-pg-cmd-card" style={s.card}>
         <div style={s.title}>Playground Command (compare with base)</div>
         <div style={s.commandWrap}>
-          <div style={s.commandHeader}>
-            <div style={s.headerLeft}>
+          <div className="sg-cmd-head" style={s.commandHeader}>
+            <div className="sg-cmd-head-left" style={s.headerLeft}>
               <div style={s.badge(playgroundVerified)}>
                 <span style={s.badgeDot(playgroundVerified)} />
                 {playgroundVerified ? "Verified" : "Not Verified"}
               </div>
               {/* Sibling-cell match: offer to switch the Deployment panel's base to it. */}
               {matchedSiblingCell && (
-                <span style={s.matchedHint}>
+                <span className="sg-pg-matched-hint" style={s.matchedHint}>
                   matches <code style={{ fontFamily: "Menlo, monospace" }}>
                     {matchedSiblingCell.match.strategy}
                   </code>
@@ -3134,66 +3424,85 @@ export const Playground = ({ config }) => {
               )}
               <div style={s.runModeWrap} role="tablist" aria-label="Output format">
                 {runModes.map((mode, index) => (
-                  <span
+                  <button
                     key={mode}
-                    style={index === runModes.length - 1
-                      ? s.runModeChipLast(activeRunMode === mode)
-                      : s.runModeChip(activeRunMode === mode)}
+                    type="button"
+                    className="sg-command-visualizer-tab"
+                    style={s.runModeChip(activeRunMode === mode, index, runModes.length)}
                     onClick={() => setRunMode(mode)}
                     role="tab"
                     aria-selected={activeRunMode === mode}
                   >
                     {mode === "docker" ? "Docker" : "Python"}
-                  </span>
+                  </button>
                 ))}
               </div>
             </div>
-            <div style={s.iconRow}>
-              <button style={s.iconButton} onClick={handleCopy}>
-                {copied ? "✓ Copied" : "⧉ Copy"}
+            <div className="sg-cmd-head-actions" style={s.iconRow}>
+              <button
+                type="button"
+                className="sg-command-action-btn"
+                data-copied={copied ? "true" : undefined}
+                style={s.iconButton}
+                onClick={handleCopy}
+              >
+                {renderCopyLabel(copied)}
               </button>
-              <button style={s.iconButton} onClick={() => setModal("curl")}>$ cURL</button>
-              <button style={s.iconButton} onClick={() => setModal("env")}>⚙ Env</button>
+              <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={(e) => openModal("curl", e.currentTarget)}>
+                {renderUiIcon("curl")}
+                <span>cURL</span>
+              </button>
+              <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={(e) => openModal("env", e.currentTarget)}>
+                {renderUiIcon("env")}
+                <span>Env</span>
+              </button>
               {/* Submit only when the playground differs from the verified base. */}
               {!playgroundVerified && baseCell && (
                 <button
-                  style={{ ...s.iconButton, borderColor: isDark ? "#FDBA74" : "#FB923C",
-                           color: isDark ? "#FDBA74" : "#C2410C", fontWeight: 600 }}
-                  onClick={() => setModal("submit")}
-                  title="I verified this command on my hardware — open a pre-filled GitHub issue to land it as a cookbook cell."
+                  type="button"
+                  className="sg-command-action-btn"
+                  data-accent="warm"
+                  style={{ ...s.iconButton, fontWeight: 600 }}
+                  onClick={(e) => openModal("submit", e.currentTarget)}
+                  title="I verified this command on my hardware. Open a pre-filled GitHub issue to land it as a cookbook cell."
                 >
-                  Submit ↗
+                  {renderUiIcon("external")}
+                  <span>Submit</span>
                 </button>
               )}
             </div>
           </div>
-          <pre style={s.commandPre}>
-            {baseCell ? diffLines.map((d, i) => (
-              <span
-                key={i}
-                style={
-                  d.kind === "added" ? s.diffLineAdded :
-                  d.kind === "removed" ? s.diffLineRemoved :
-                  s.diffLineUnchanged
-                }
-              >
-                {d.kind === "added" ? "+ " : d.kind === "removed" ? "- " : "  "}
-                {d.line}{"\n"}
+          <pre className="sg-cmd-pre" style={s.commandPre}>
+            {baseCell ? (
+              <span className="sg-cmd-diff-inner">
+                {diffLines.map((d, i) => (
+                  <span
+                    key={i}
+                    style={
+                      d.kind === "added" ? s.diffLineAdded :
+                      d.kind === "removed" ? s.diffLineRemoved :
+                      s.diffLineUnchanged
+                    }
+                  >
+                    {d.kind === "added" ? "+ " : d.kind === "removed" ? "- " : "  "}
+                    {d.line}{"\n"}
+                  </span>
+                ))}
               </span>
-            )) : "# No verified base cell at the current Deployment selection.\n# Pick a supported hardware/variant in the Deployment panel to populate the playground base."}
+            ) : "# No verified base cell at the current Deployment selection.\n# Pick a supported hardware/variant in the Deployment panel to populate the playground base."}
           </pre>
           {pgSpecHint && (
             <div style={s.mtpWarn}>
               {pgPdRole ? (
-                <>⚠️ Speculative decoding ({pgSpecAlgoName}) is on — for a target concurrency of N, set <code>--max-running-requests &lt;N*2&gt;</code> on <strong>both</strong> the prefill and decode roles. That ceiling is server-wide and floor-divided by <code>attn_dp_size</code>, so size the decode graphs to the per-rank batch it leaves: <code>--cuda-graph-bs-decode</code> up to <code>N*2 / dp_size</code>.</>
+                <>⚠️ Speculative decoding ({pgSpecAlgoName}) is on. For a target concurrency of N, set <code>--max-running-requests &lt;N*2&gt;</code> on <strong>both</strong> the prefill and decode roles. That ceiling is server-wide and floor-divided by <code>attn_dp_size</code>, so size the decode graphs to the per-rank batch it leaves: <code>--cuda-graph-bs-decode</code> up to <code>N*2 / dp_size</code>.</>
               ) : (
-                <>⚠️ Speculative decoding ({pgSpecAlgoName}) is on — SGLang resets <code>--max-running-requests</code> to <strong>48</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</>
+                <>⚠️ Speculative decoding ({pgSpecAlgoName}) is on. SGLang resets <code>--max-running-requests</code> to <strong>48</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</>
               )}
             </div>
           )}
           {pgCpDpHint && (
             <div style={s.mtpWarn}>
-              ⚠️ Interleave prefill-CP together with DP-Attention: current SGLang releases assert <code>attn_dp_size == 1</code> for the interleave layout, so this command fails at startup. Combined CP + DP-Attention support is planned upstream — keep one of the two off until it lands.
+              ⚠️ Interleave prefill-CP together with DP-Attention: current SGLang releases assert <code>attn_dp_size == 1</code> for the interleave layout, so this command fails at startup. Combined CP + DP-Attention support is planned upstream. Keep one of the two off until it lands.
             </div>
           )}
         </div>
@@ -3201,7 +3510,7 @@ export const Playground = ({ config }) => {
 
       {/* PD-Disagg router companion (separate block so the role diff stays pure). */}
       {pdRouter && routerText && (
-        <div style={s.card}>
+        <div className="sg-pg-cmd-card" style={s.card}>
           <div style={s.title}>Router</div>
           <div style={{ fontSize: 11, opacity: 0.7, margin: "0 0 6px" }}>
             Run after both roles are up. Substitute <code>{"<prefill-host>"}</code> /{" "}
@@ -3212,6 +3521,9 @@ export const Playground = ({ config }) => {
             <div style={s.commandHeader}>
               <div style={{ fontSize: 11, opacity: 0.7 }}>port {pdRouter.port}</div>
               <button
+                type="button"
+                className="sg-command-action-btn"
+                data-copied={routerCopied ? "true" : undefined}
                 style={s.iconButton}
                 onClick={() => {
                   navigator.clipboard.writeText(routerText);
@@ -3219,106 +3531,156 @@ export const Playground = ({ config }) => {
                   setTimeout(() => setRouterCopied(false), 1200);
                 }}
               >
-                {routerCopied ? "✓ Copied" : "⧉ Copy"}
+                {renderCopyLabel(routerCopied)}
               </button>
             </div>
-            <pre style={s.commandPre}>{routerText}</pre>
+            <pre className="sg-cmd-pre" style={s.commandPre}>{routerText}</pre>
           </div>
         </div>
       )}
 
       {/* cURL modal — native <dialog> in top layer (escapes @container) */}
       {modal === "curl" && (
-        <dialog ref={openDialog} style={s.dialog}
+        <dialog ref={openDialog} className="sg-modal-box" style={s.dialog}
                 onClose={() => setModal(null)} onClick={onDialogClick}>
-          <div style={s.modalHeader}>
-            <div style={s.modalTitle}>cURL example</div>
-            <button style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">×</button>
+          <div className="sg-modal-head" style={s.modalHeader}>
+            <div>
+              <div style={s.modalTitle}>cURL example</div>
+              <div style={s.modalSubtitle}>{modelName || "(unresolved)"}</div>
+            </div>
+            <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+              {renderUiIcon("close")}
+            </button>
           </div>
+          <div className="sg-modal-body">
           <div style={s.commandWrap}>
             <div style={s.commandHeader}>
-              <div style={{ fontSize: 11, opacity: 0.7 }}>
-                Model: <code>{modelName || "(unresolved)"}</code>
-              </div>
-              <button style={s.iconButton} onClick={copyCurl}>
-                {curlCopied ? "✓ Copied" : "⧉ Copy"}
+              <span style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: 11, fontWeight: 600, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
+                {curlEndpointLabel}
+              </span>
+              <button
+                type="button"
+                className="sg-command-action-btn"
+                data-copied={curlCopied ? "true" : undefined}
+                style={s.iconButton}
+                onClick={copyCurl}
+              >
+                {renderCopyLabel(curlCopied)}
               </button>
             </div>
-            <pre style={s.commandPre}>{curlText}</pre>
+            <pre className="sg-cmd-pre" style={s.commandPre}>{curlText}</pre>
           </div>
           {pdRouter && (
             <p style={{ fontSize: 11, opacity: 0.85, marginTop: 8 }}>
-              <strong>PD-Disaggregation active</strong> — this targets the router on
-              {" "}<code>:{pdRouter.port}</code>; client traffic must not hit the role
-              servers directly.
+              <strong>PD-Disaggregation active.</strong>{" "}
+              {curlFooterInfo.kind === "host-routed" ? (
+                <>This targets the router on <code>:{pdRouter.port}</code>. Client traffic must not hit the role servers directly.</>
+              ) : curlFooterInfo.kind === "host-fixed" ? (
+                <>This recipe fixes the cURL example to <code>:{curlFooterInfo.port}</code>, while the PD router listens on <code>:{pdRouter.port}</code>. Send PD client traffic to <code>:{pdRouter.port}</code>.</>
+              ) : (
+                <>The PD router listens on <code>:{pdRouter.port}</code>. Send PD client traffic to <code>:{pdRouter.port}</code>.</>
+              )}
             </p>
           )}
-          <p style={{ fontSize: 11, opacity: 0.7, marginTop: 8 }}>
-            Edit <code>CURL_HOST</code> / <code>CURL_PORT</code> in the Env panel.
-          </p>
+          </div>
+          <div className="sg-modal-foot" style={s.modalFooter}>
+            <p style={s.modalFooterNote}>
+              {curlFooterInfo.kind === "host-and-port" && (<>Host and port come from <span style={s.modalFooterCode}>CURL_HOST</span> and <span style={s.modalFooterCode}>{curlFooterInfo.portVar || "CURL_PORT"}</span>.</>)}
+              {curlFooterInfo.kind === "host-routed" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is set by the PD router.</>)}
+              {curlFooterInfo.kind === "host-role" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is set by the PD role.</>)}
+              {curlFooterInfo.kind === "host-fixed" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is fixed by this recipe.</>)}
+              {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
+              {curlFooterInfo.kind === "generic" && "Edit placeholder values in Env."}
+            </p>
+            <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => setModal("env")}>
+              {renderUiIcon("env")}
+              <span>Open Env</span>
+            </button>
+          </div>
         </dialog>
       )}
 
       {/* Env modal — native <dialog> in top layer */}
       {modal === "env" && (
-        <dialog ref={openDialog} style={s.dialog}
+        <dialog ref={openDialog} className="sg-modal-box" style={s.dialog}
                 onClose={() => setModal(null)} onClick={onDialogClick}>
-          <div style={s.modalHeader}>
+          <div className="sg-modal-head" style={s.modalHeader}>
             <div style={s.modalTitle}>Env / placeholder values</div>
-            <button style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">×</button>
+            <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+              {renderUiIcon("close")}
+            </button>
           </div>
+          <div className="sg-modal-body">
             {placeholderGroups.curl.length > 0 && (
               <div>
-                <div style={s.sectionHeading}>cURL placeholders</div>
-                {placeholderGroups.curl.map(({ key, label }) => (
-                  <div key={key} style={s.formField}>
-                    <label style={s.formLabel}>
-                      {label} <code style={{ opacity: 0.6 }}>{`{{${key}}}`}</code>
-                    </label>
-                    <input
-                      style={s.formInput}
-                      value={envDraft[key] ?? ""}
-                      onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
-                    />
-                  </div>
-                ))}
+                <div style={{ ...s.sectionHeading, marginTop: 0 }}>cURL placeholders</div>
+                <div className="sg-modal-form-grid" style={s.formGrid}>
+                  {placeholderGroups.curl.map(({ key, label }, fieldIndex) => (
+                    <div key={key} style={s.formField}>
+                      <label htmlFor={`sg-pg-env-curl-${key}`} style={s.formLabel}>
+                        <span>{label}</span>
+                        <span style={s.formKeyBadge}>{key}</span>
+                      </label>
+                      <input
+                        id={`sg-pg-env-curl-${key}`}
+                        className="sg-command-input"
+                        style={s.formInput}
+                        autoFocus={fieldIndex === 0}
+                        value={envDraft[key] ?? ""}
+                        onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
+                      />
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
             {placeholderGroups.command.length > 0 && (
               <div>
                 <div style={s.sectionHeading}>Command placeholders</div>
-                {placeholderGroups.command.map(({ key, label }) => (
-                  <div key={key} style={s.formField}>
-                    <label style={s.formLabel}>
-                      {label} <code style={{ opacity: 0.6 }}>{`{{${key}}}`}</code>
-                    </label>
-                    <input
-                      style={s.formInput}
-                      value={envDraft[key] ?? ""}
-                      onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
-                    />
-                  </div>
-                ))}
+                <div className="sg-modal-form-grid" style={s.formGrid}>
+                  {placeholderGroups.command.map(({ key, label }, fieldIndex) => (
+                    <div key={key} style={s.formField}>
+                      <label htmlFor={`sg-pg-env-cmd-${key}`} style={s.formLabel}>
+                        <span>{label}</span>
+                        <span style={s.formKeyBadge}>{key}</span>
+                      </label>
+                      <input
+                        id={`sg-pg-env-cmd-${key}`}
+                        className="sg-command-input"
+                        style={s.formInput}
+                        autoFocus={placeholderGroups.curl.length === 0 && fieldIndex === 0}
+                        value={envDraft[key] ?? ""}
+                        onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
+                      />
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
-              <button style={{ ...s.iconButton, padding: "6px 14px" }} onClick={() => setModal(null)}>Cancel</button>
-              <button style={s.primaryBtn} onClick={() => { saveEnv(envDraft); setModal(null); }}>Save</button>
+          </div>
+          <div className="sg-modal-foot" style={s.modalFooter}>
+            <p style={s.modalFooterNote}>
+              Values persist in localStorage and are shared with the Deployment panel.
+            </p>
+            <div className="sg-modal-actions" style={s.modalActionGrid}>
+              <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}>Cancel</button>
+              <button type="button" style={s.primaryBtn} onClick={handleSaveEnv}>Save</button>
             </div>
-          <p style={{ fontSize: 11, opacity: 0.7, marginTop: 10 }}>
-            Values persist in localStorage and are shared with the Deployment panel.
-          </p>
+          </div>
         </dialog>
       )}
 
       {/* Submit-verified-cell modal — native <dialog> in top layer */}
       {modal === "submit" && (
-        <dialog ref={openDialog} style={s.dialog}
+        <dialog ref={openDialog} className="sg-modal-box" style={s.dialog}
                 onClose={() => setModal(null)} onClick={onDialogClick}>
-            <div style={s.modalHeader}>
+            <div className="sg-modal-head" style={s.modalHeader}>
               <div style={s.modalTitle}>Submit verified cell</div>
-              <button style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">×</button>
+              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+                {renderUiIcon("close")}
+              </button>
             </div>
+            <div className="sg-modal-body">
             <p style={{ fontSize: 12, opacity: 0.85, marginTop: 0, marginBottom: 12 }}>
               You've put together a combination that isn't in the verified
               catalog yet. After you've run the command end-to-end on the
@@ -3328,7 +3690,7 @@ export const Playground = ({ config }) => {
 
             <div style={s.sectionHeading}>Combination</div>
             <code style={{ fontFamily: "Menlo, monospace", fontSize: 12 }}>
-              {base.hw} / {base.variant} / {base.quant} / {base.strategy} / {base.nodes}
+              {baseTokens.length > 0 ? baseTokens.join(" / ") : [base.hw, base.variant, base.quant, base.strategy, base.nodes].filter(Boolean).join(" / ")}
             </code>
             {/* Overrides summary — the diff vs base in flag form. */}
             {(() => {
@@ -3338,27 +3700,29 @@ export const Playground = ({ config }) => {
               return (
                 <>
                   <div style={{ ...s.sectionHeading, marginTop: 10 }}>
-                    Overrides vs base ({adds.length} added · {rems.length} removed)
+                    Overrides vs base ({adds.length} added, {rems.length} removed)
                   </div>
-                  <pre style={{
+                  <pre className="sg-cmd-pre" style={{
                     margin: 0, padding: "8px 10px",
-                    background: isDark ? "#111827" : "#f5f5f5",
-                    border: `1px solid ${isDark ? "#374151" : "#e5e7eb"}`,
-                    borderRadius: 4,
+                    background: isDark ? "#181818" : "#f5f5f5",
+                    border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+                    borderRadius: 6,
                     fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
                     fontSize: 12, lineHeight: 1.4,
                     maxHeight: 160, overflowY: "auto",
                     whiteSpace: "pre-wrap",
                   }}>
-                    {[...rems, ...adds].map((d, i) => (
-                      <div
-                        key={i}
-                        style={d.kind === "added" ? s.diffLineAdded : s.diffLineRemoved}
-                      >
-                        {d.kind === "added" ? "+ " : "- "}
-                        {d.line.replace(/^\s*/, "")}
-                      </div>
-                    ))}
+                    <span className="sg-cmd-diff-inner">
+                      {[...rems, ...adds].map((d, i) => (
+                        <div
+                          key={i}
+                          style={d.kind === "added" ? s.diffLineAdded : s.diffLineRemoved}
+                        >
+                          {d.kind === "added" ? "+ " : "- "}
+                          {d.line.replace(/^\s*/, "")}
+                        </div>
+                      ))}
+                    </span>
                   </pre>
                 </>
               );
@@ -3366,18 +3730,18 @@ export const Playground = ({ config }) => {
 
             <div style={{ ...s.sectionHeading, marginTop: 14 }}>Attestation (all required)</div>
             <div style={s.formField}>
-              <label style={{ fontSize: 12, display: "flex", alignItems: "flex-start", gap: 6 }}>
-                <input type="checkbox" checked={submitAttest.ranCommand}
+              <label style={{ fontSize: 12, lineHeight: 1.45, display: "flex", alignItems: "flex-start", gap: 6 }}>
+                <input type="checkbox" style={{ marginTop: 2, flexShrink: 0 }} checked={submitAttest.ranCommand}
                   onChange={(e) => setSubmitAttest({ ...submitAttest, ranCommand: e.target.checked })} />
                 I ran this exact command on the listed hardware.
               </label>
-              <label style={{ fontSize: 12, display: "flex", alignItems: "flex-start", gap: 6 }}>
-                <input type="checkbox" checked={submitAttest.reachedReady}
+              <label style={{ fontSize: 12, lineHeight: 1.45, display: "flex", alignItems: "flex-start", gap: 6 }}>
+                <input type="checkbox" style={{ marginTop: 2, flexShrink: 0 }} checked={submitAttest.reachedReady}
                   onChange={(e) => setSubmitAttest({ ...submitAttest, reachedReady: e.target.checked })} />
                 The server reached READY and answered a cURL request successfully.
               </label>
-              <label style={{ fontSize: 12, display: "flex", alignItems: "flex-start", gap: 6 }}>
-                <input type="checkbox" checked={submitAttest.outputCorrect}
+              <label style={{ fontSize: 12, lineHeight: 1.45, display: "flex", alignItems: "flex-start", gap: 6 }}>
+                <input type="checkbox" style={{ marginTop: 2, flexShrink: 0 }} checked={submitAttest.outputCorrect}
                   onChange={(e) => setSubmitAttest({ ...submitAttest, outputCorrect: e.target.checked })} />
                 Output looked correct on at least one prompt.
               </label>
@@ -3385,6 +3749,7 @@ export const Playground = ({ config }) => {
 
             <div style={{ ...s.sectionHeading, marginTop: 14 }}>SGLang version (required)</div>
             <input
+              className="sg-command-input"
               style={{ ...s.formInput, width: "100%", boxSizing: "border-box" }}
               placeholder="sglang==0.5.4  (or git SHA abc1234)"
               value={submitDraft.sglangVersion}
@@ -3393,6 +3758,7 @@ export const Playground = ({ config }) => {
 
             <div style={{ ...s.sectionHeading, marginTop: 14 }}>Benchmark result (optional)</div>
             <input
+              className="sg-command-input"
               style={{ ...s.formInput, width: "100%", boxSizing: "border-box" }}
               placeholder="TTFT 95 ms / TPOT 18 ms / 1820 tok/s @ bs=64"
               value={submitDraft.benchResult}
@@ -3401,6 +3767,7 @@ export const Playground = ({ config }) => {
 
             <div style={{ ...s.sectionHeading, marginTop: 14 }}>Notes / caveats (optional)</div>
             <textarea
+              className="sg-command-input"
               style={{ ...s.formInput, width: "100%", boxSizing: "border-box",
                        minHeight: 110, resize: "vertical", fontFamily: "inherit" }}
               placeholder="Cluster config, env-var quirks, NIC mappings, multi-node bootstrap details, …"
@@ -3408,34 +3775,38 @@ export const Playground = ({ config }) => {
               onChange={(e) => setSubmitDraft({ ...submitDraft, notes: e.target.value })}
             />
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16, alignItems: "center" }}>
-              {!submitReady && (
-                <span style={{ fontSize: 11, opacity: 0.7, marginRight: "auto" }}>
-                  Tick all attestations and fill SGLang version to enable submit.
-                </span>
-              )}
-              <button style={{ ...s.iconButton, padding: "6px 14px" }} onClick={() => setModal(null)}>Cancel</button>
-              <a
-                href={submitReady ? submitUrl : undefined}
-                target="_blank" rel="noopener noreferrer"
-                onClick={(e) => { if (!submitReady) e.preventDefault(); else setModal(null); }}
-                style={{
-                  ...s.primaryBtn,
-                  textDecoration: "none",
-                  display: "inline-flex", alignItems: "center",
-                  opacity: submitReady ? 1 : 0.4,
-                  cursor: submitReady ? "pointer" : "not-allowed",
-                }}
-              >
-                Open submission on GitHub →
-              </a>
+            <p style={{ fontSize: 11, lineHeight: 1.65, opacity: 0.7, marginTop: 10, marginBottom: 0 }}>
+              The CTA opens a pre-filled GitHub Issue using the{" "}
+              <code>3-playground-verified-cell.yml</code> template. A
+              maintainer with the listed hardware will review and convert it
+              into a cookbook PR.
+            </p>
             </div>
-          <p style={{ fontSize: 11, opacity: 0.7, marginTop: 10 }}>
-            The CTA opens a pre-filled GitHub Issue using the
-            <code> 3-playground-verified-cell.yml</code> template. A
-            maintainer with the listed hardware will review and convert it
-            into a cookbook PR.
-          </p>
+
+            <div className="sg-modal-foot" style={s.modalFooter}>
+              {!submitReady && (
+                <p style={s.modalFooterNote}>
+                  Tick all attestations and fill SGLang version to enable submit.
+                </p>
+              )}
+              <div className="sg-modal-actions" style={{ display: "inline-flex", gap: 8, marginLeft: "auto" }}>
+                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}>Cancel</button>
+                <a
+                  href={submitReady ? submitUrl : undefined}
+                  target="_blank" rel="noopener noreferrer"
+                  onClick={(e) => { if (!submitReady) e.preventDefault(); else setModal(null); }}
+                  style={{
+                    ...s.primaryBtn,
+                    textDecoration: "none",
+                    display: "inline-flex", alignItems: "center",
+                    opacity: submitReady ? 1 : 0.4,
+                    cursor: submitReady ? "pointer" : "not-allowed",
+                  }}
+                >
+                  Open submission on GitHub →
+                </a>
+              </div>
+            </div>
         </dialog>
       )}
     </div>
