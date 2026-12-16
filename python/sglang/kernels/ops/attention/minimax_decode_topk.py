@@ -62,6 +62,17 @@ def _jit_module_early_release(seq_dtype: torch.dtype) -> Module:
     )
 
 
+@cache_once
+def _jit_rank_owned_module(seq_dtype: torch.dtype) -> Module:
+    args = make_cpp_args(seq_dtype, False, False, True)
+    return load_jit(
+        "minimax_decode_topk_rank_owned",
+        *args,
+        cuda_files=["minimax/minimax_decode_topk.cuh"],
+        cuda_wrappers=[("minimax_decode_topk", f"minimax_decode_topk<{args}>")],
+    )
+
+
 def minimax_decode_topk(
     score: torch.Tensor,  # [num_heads, batch, max_seqblock] fp32
     seq_lens: torch.Tensor,  # [batch] int32/int64
@@ -69,10 +80,16 @@ def minimax_decode_topk(
     topk: int,
     out: torch.Tensor | None = None,  # [num_heads, batch, topk] int32
     early_release: bool = False,
+    *,
+    rank_owned: bool = False,
 ) -> torch.Tensor:
     """``early_release``: trivial rows (<= topk blocks) skip the PDL wait on the
     score producer and selecting CTAs trigger their PDL dependents after it (same
-    output). Only valid when the score producer does not write ``seq_lens``."""
+    output). Only valid when the score producer does not write ``seq_lens``.
+
+    ``rank_owned`` reads ROCm TP4 scores directly. The index scorer groups
+    each 64-page tile by page id modulo four. Output ids remain logical.
+    """
     assert score.is_cuda and score.dtype == torch.float32 and score.dim() == 3
     assert seq_lens.is_cuda and seq_lens.dim() == 1
     assert seq_lens.dtype in (torch.int32, torch.int64)
@@ -96,7 +113,13 @@ def minimax_decode_topk(
         assert out.dtype == torch.int32 and out.is_cuda
         assert out.is_contiguous()
 
-    if early_release:
+    if rank_owned:
+        if torch.version.hip is None or early_release or max_seqblock % 64:
+            raise ValueError(
+                "TP4 scores require complete 64-page tiles on ROCm without early release"
+            )
+        module = _jit_rank_owned_module(seq_lens.dtype)
+    elif early_release:
         module = _jit_module_early_release(seq_lens.dtype)
     else:
         module = _jit_module(seq_lens.dtype)

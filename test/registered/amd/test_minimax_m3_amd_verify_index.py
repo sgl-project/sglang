@@ -13,6 +13,63 @@ from sglang.test.test_utils import CustomTestCase
 register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
+@unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), "requires ROCm")
+class TestMiniMaxRankOwnedTopK(CustomTestCase):
+    def test_rank_owned(self):
+        from sglang.kernels.ops.attention.minimax_decode_topk import minimax_decode_topk
+
+        gen = torch.Generator(device="cuda").manual_seed(273)
+        for width in (64, 1024, 2048, 16384):
+            lengths = [
+                0,
+                1,
+                15,
+                16,
+                17,
+                63,
+                64,
+                65,
+                512,
+                513,
+                1025,
+                8193,
+                width - 1,
+                width,
+            ]
+            lengths = [n for n in lengths if n <= width]
+            lens = torch.tensor(lengths, dtype=torch.int32, device="cuda") * 128
+            # Force ties across ranks, especially at the last valid page.
+            logical = torch.randint(
+                0, 6, (1, len(lengths), width), device="cuda", generator=gen
+            ).float()
+
+            def pack():
+                return (
+                    logical.view(1, len(lengths), -1, 16, 4)
+                    .transpose(-1, -2)
+                    .reshape_as(logical)
+                )
+
+            packed = pack()
+
+            def run():
+                return minimax_decode_topk(packed, lens, 128, 16, rank_owned=True)
+
+            def check(result):
+                expected = minimax_decode_topk(logical, lens, 128, 16)
+                torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+            check(run())
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                result = run()
+            logical.normal_(generator=gen)
+            packed.copy_(pack())
+            lens.sub_(67).clamp_min_(0)
+            g.replay()
+            check(result)
+
+
 @unittest.skipUnless(
     is_gfx95_supported() and importlib.util.find_spec("amd_kernels"),
     "requires gfx950 and amd-kernels",

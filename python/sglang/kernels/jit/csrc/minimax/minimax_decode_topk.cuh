@@ -34,7 +34,7 @@ namespace sglang {
 // (score, ~id) u64 total order: one coarse histogram round (256 bins for
 // n <= 1024, else 2048), 11-bit refine rounds while > kRocmCap candidates
 // remain, then a wave-0 bitonic-sort finish.
-template <uint32_t kNumThreads = 512>
+template <uint32_t kNumThreads = 512, bool kRankOwned = false>
 struct TopKTraitImpl {
   // Also sizes the kernels' smem staging for the ascending-order emit; the
   // block-id path's test contract goes up to topk == 64.
@@ -276,7 +276,10 @@ struct TopKTraitImpl {
     for (uint32_t s = 0; s < kSlots; ++s) {
       const uint32_t idx = (s * kNumWaves + wave) * kWaveSize + lane;
       const bool in = idx < num_blocks;
-      packed[s] = in ? pack_score_id(scores[idx], idx) : 0;
+      // The four-rank scorer writes one 16-score stripe per rank in
+      // each 64-block tile. Preserve the logical id for validity and ties.
+      const uint32_t col = kRankOwned ? (idx & ~63u) + (idx & 3u) * 16u + ((idx & 63u) >> 2) : idx;
+      packed[s] = in ? pack_score_id(scores[col], idx) : 0;
       live[s] = in;
     }
 
@@ -790,7 +793,7 @@ __global__ void minimax_decode_topk_page_table_kernel(
 // -------------------------------------------------------------------------
 // Launchers
 // -------------------------------------------------------------------------
-template <typename SeqLenT, bool kUsePDL, bool kEarlyRelease = false>
+template <typename SeqLenT, bool kUsePDL, bool kEarlyRelease = false, bool kRankOwned = false>
 void minimax_decode_topk(
     tvm::ffi::TensorView score,     // [H, B, S] fp32
     tvm::ffi::TensorView seq_lens,  // [B] int32/int64
@@ -798,6 +801,13 @@ void minimax_decode_topk(
     int64_t block_size,
     int64_t topk) {
   using namespace host;
+#ifdef USE_ROCM
+  using TopKTrait = TopKTraitImpl<512, kRankOwned>;
+  using TopKTraitWide = TopKTraitImpl<1024, kRankOwned>;
+#else
+  static_assert(!kRankOwned, "rank-owned scores require ROCm");
+#endif
+
 
   SymbolicSize H = {"num_heads"};
   SymbolicSize B = {"batch"};
@@ -834,6 +844,9 @@ void minimax_decode_topk(
       ") exceeds kMaxNumBlocks (",
       TopKTrait::kMaxNumBlocks,
       ")");
+  if constexpr (kRankOwned) {
+    RuntimeCheck(max_seqblock % 64 == 0, "rank-owned score tiles must be complete");
+  }
   if (batch == 0 || num_heads == 0) return;
 
   const dim3 grid(static_cast<unsigned>(batch), static_cast<unsigned>(num_heads));
