@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # GPU sessions for HunyuanOCR on sglang: set up the pod, then run a driver.
-# Usage: bash run.sh SCRIPTS_SHA            (session 2, driver2.py)
+# Usage: bash run.sh SCRIPTS_SHA            (session 3, driver3.py)
+#        DRIVER=driver2.py bash run.sh SCRIPTS_SHA   (session 2)
 #        DRIVER=driver.py bash run.sh SCRIPTS_SHA    (session 1)
 # Rerun some steps: FORCE=1 DRIVER_STEPS="sgl_orig score" bash run.sh SCRIPTS_SHA
 # Safe to start twice: a second copy exits on the lock, and finished setup steps
@@ -10,7 +11,7 @@ set -uo pipefail
 main() {
   export WORK="${WORK:-/root/hyocr}"
   # The commit under test. SCRIPTS_SHA is its child and only adds this folder.
-  export CODE_SHA="${CODE_SHA:-dd945486e1ff8a426d6d7879569148fb1a618a45}"
+  export CODE_SHA="${CODE_SHA:-ce5263b40132d98357d545f812590b74bae185b3}"
   export SCRIPTS_SHA="${1:-${SCRIPTS_SHA:-}}"
   local fork_url="${FORK_URL:-https://github.com/weichaohuang1220/sglang.git}"
   if [ -z "$SCRIPTS_SHA" ]; then
@@ -42,8 +43,8 @@ main() {
     echo "Terminate this pod and deploy one with the CUDA 13.0 filter."
     exit 2
   fi
-  if [ "$free_gb" -lt "${MIN_FREE_GB:-60}" ]; then
-    echo "FATAL: only ${free_gb}G free under $WORK; about 60G is needed (set Container Disk to 100 GB)."
+  if [ "$free_gb" -lt "${MIN_FREE_GB:-40}" ]; then
+    echo "FATAL: only ${free_gb}G free under $WORK; about ${MIN_FREE_GB:-40}G is needed (set Container Disk to 100 GB)."
     exit 3
   fi
 
@@ -171,10 +172,12 @@ PY
   echo
   du -shL "$HY_SNAPSHOT" | cat
 
-  local driver="${DRIVER:-driver2.py}"
-  local summary="SUMMARY2.md"
+  local driver="${DRIVER:-driver3.py}"
+  local summary="SUMMARY3.md"
   if [ "$driver" = "driver.py" ]; then
     summary="SUMMARY.md"
+  elif [ "$driver" = "driver2.py" ]; then
+    summary="SUMMARY2.md"
   fi
   step "driver $driver"
   if [ "${FORCE:-}" = "1" ] && [ -f "$WORK/results/$summary" ]; then
