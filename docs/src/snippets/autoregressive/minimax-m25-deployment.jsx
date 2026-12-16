@@ -19,7 +19,7 @@ export const MiniMaxM25Deployment = () => {
         { id: 'mi325x', label: 'MI325X', default: false },
         { id: 'mi355x', label: 'MI355X', default: false },
         { id: 'a2', label: 'Ascend A2', description: '8 × 910B4 / 32 GiB per device. The fixed single-request configuration is verified.', default: false },
-        { id: 'a3', label: 'Ascend A3', description: '8 cards / 16 dies · W8A8 + EAGLE3. Verified on A3 hardware.', default: false },
+        { id: 'a3', label: 'Ascend A3', description: '8 cards / 16 dies, W8A8 + EAGLE3. Verified on A3 hardware.', default: false },
         { id: 'xeon', label: 'XEON', default: false }
       ]
     },
@@ -90,7 +90,7 @@ export const MiniMaxM25Deployment = () => {
         {
           id: '8p-in3k5-out1k5',
           label: '1 node / 8 cards / 16 dies',
-          subtitle: 'PD co-located · W8A8 + EAGLE3 · 3.5k input / 1.5k output',
+          subtitle: 'PD co-located, W8A8 + EAGLE3, 3.5k input / 1.5k output',
           default: true
         }
       ]
@@ -414,21 +414,21 @@ export const MiniMaxM25Deployment = () => {
   };
   const cardStyle = {
     padding: '8px 12px',
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
-    borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
+    borderLeft: '3px solid #D45D44',
     borderRadius: '4px',
     display: 'flex',
     alignItems: 'center',
     flexWrap: 'wrap',
     gap: '12px',
-    background: isDark ? '#1f2937' : '#fff',
+    background: isDark ? '#242424' : '#ffffff',
   };
   const titleStyle = {
     fontSize: '13px',
     fontWeight: '600',
     minWidth: '140px',
     flexShrink: 0,
-    color: isDark ? '#e5e7eb' : 'inherit',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const itemsStyle = {
     display: 'flex',
@@ -441,7 +441,7 @@ export const MiniMaxM25Deployment = () => {
   };
   const labelBaseStyle = {
     padding: '4px 10px',
-    border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`,
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
     borderRadius: '3px',
     cursor: 'pointer',
     display: 'inline-flex',
@@ -455,8 +455,8 @@ export const MiniMaxM25Deployment = () => {
     minWidth: '45px',
     textAlign: 'center',
     flex: 1,
-    background: isDark ? '#374151' : '#fff',
-    color: isDark ? '#e5e7eb' : 'inherit',
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const checkedStyle = {
     background: '#D45D44',
@@ -481,9 +481,9 @@ export const MiniMaxM25Deployment = () => {
     boxSizing: 'border-box',
     padding: '8px 10px',
     borderRadius: '4px',
-    border: `1px solid ${isDark ? '#4b5563' : '#d1d5db'}`,
-    background: isDark ? '#111827' : '#fff',
-    color: isDark ? '#e5e7eb' : '#111827',
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : '#171717',
     fontSize: '13px',
   };
   const commandDisplayStyle = {
@@ -492,18 +492,18 @@ export const MiniMaxM25Deployment = () => {
     width: '100%',
     boxSizing: 'border-box',
     padding: '12px 16px',
-    background: isDark ? '#111827' : '#f5f5f5',
+    background: isDark ? '#141415' : '#f5f5f5',
     borderRadius: '6px',
     fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     fontSize: '12px',
     lineHeight: '1.5',
-    color: isDark ? '#e5e7eb' : '#374151',
+    color: isDark ? '#ededed' : '#171717',
     whiteSpace: 'pre-wrap',
     overflowX: 'auto',
     maxHeight: '420px',
     overflowY: 'auto',
     margin: 0,
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
   };
 
   const renderOption = ([key, option]) => {
@@ -609,7 +609,7 @@ export const MiniMaxM25Deployment = () => {
             })
           )}
           {description && (
-            <p style={{ margin: '4px 0 0', flexBasis: '100%', fontSize: '12px', lineHeight: '1.5', color: isDark ? '#d1d5db' : '#4b5563' }}>
+            <p style={{ margin: '4px 0 0', flexBasis: '100%', fontSize: '12px', lineHeight: '1.5', color: isDark ? '#a1a1a1' : '#525252' }}>
               {description}
             </p>
           )}
@@ -619,12 +619,12 @@ export const MiniMaxM25Deployment = () => {
   };
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-legacy-plate">
       {Object.entries(options).filter(([, option]) => option.type !== 'text').map(renderOption)}
       {isAscend(values) && (
         <>
           <p style={{ margin: '4px 12px', fontSize: '12px', lineHeight: '1.5' }}>
-            Card count and parsers are fixed by this preset. Enabled indicates parser configuration; tool calling has not been validated.
+            Card count and parsers are fixed by this preset. Enabled indicates parser configuration, and tool calling has not been validated.
           </p>
           <details style={{ ...cardStyle, display: 'block' }}>
             <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Deployment paths{values.hardware === 'a3' ? ' and network' : ''}</summary>
