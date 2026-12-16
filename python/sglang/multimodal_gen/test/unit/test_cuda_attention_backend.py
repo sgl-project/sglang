@@ -275,6 +275,19 @@ class TestCudaAttentionBackendSelection(unittest.TestCase):
         )
 
     @patch.object(
+        FakeCudaPlatform,
+        "get_device_name",
+        return_value="NVIDIA RTX PRO 5000 72GB Blackwell",
+    )
+    def test_default_backend_uses_cudnn_first_sdpa_on_rtx_pro_5000(self, _):
+        FakeCudaPlatform.is_sm120_device = True
+
+        self.assertEqual(
+            self.resolve(None),
+            "sglang.multimodal_gen.runtime.layers.attention.backends.sdpa.DynamicCudnnSDPABackend",
+        )
+
+    @patch.object(
         FakeCudaPlatform, "get_device_name", return_value="NVIDIA GeForce RTX 5090"
     )
     def test_default_backend_keeps_torch_sdpa_on_geforce_sm120(self, _):
