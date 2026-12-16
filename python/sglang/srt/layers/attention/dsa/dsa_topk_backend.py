@@ -255,16 +255,14 @@ class DSATopKBackend(Enum):
                     positions = self.topk_func(
                         logits, lengths, topk, row_starts=row_starts
                     )
-                    rows = _paged_batch_indices(
-                        row_starts,
-                        cu_seqlens_q_topk,
-                        batch_idx_list,
-                        logits.device,
-                        logits.shape[0],
-                    )
-                    if rows is None:
-                        rows = torch.arange(
-                            logits.shape[0], device=logits.device, dtype=torch.int32
+                    rows = row_to_batch
+                    if rows is None or rows.shape[0] != logits.shape[0]:
+                        rows = _paged_batch_indices(
+                            row_starts,
+                            cu_seqlens_q_topk,
+                            batch_idx_list,
+                            logits.device,
+                            logits.shape[0],
                         )
                     return _positions_to_page_indices(
                         positions, attn_metadata.page_table_1, 1, rows
@@ -528,28 +526,32 @@ def ragged_topk_positions(
 ) -> torch.Tensor:
     """Undo the per-row KV offset without shifting the -1 padding sentinel."""
     positions = torch.sub(indices, offsets[:, None], out=out)
-    return positions.masked_fill_(indices < 0, -1)
+    # Offsets are nonnegative, so padding becomes <= -1 and valid positions >= 0.
+    return positions.clamp_min_(-1)
 
 
 def _positions_to_page_indices(
     positions: torch.Tensor,
     page_table: torch.Tensor,
     page_size: int,
-    row_to_batch: torch.Tensor,
+    row_to_batch: Optional[torch.Tensor],
 ) -> torch.Tensor:
     """The page-table transform of the v2 paged and packed kernels: position p of
     row i maps to page_table[row_to_batch[i], p // page_size] * page_size +
     p % page_size, and -1 stays -1."""
-    if positions.is_cuda and torch.version.hip is None and positions.shape[1] % 4 == 0:
-        from sglang.kernels.ops.attention.topk_page_table import (
-            topk_page_table_transform_,
+    if positions.is_cuda:
+        from sglang.kernels.ops.attention.dsa.transform_index import (
+            transform_index_page_table_decode,
         )
 
-        return topk_page_table_transform_(
-            positions.clone(), page_table, row_to_batch.to(torch.int32), page_size
+        return transform_index_page_table_decode(
+            page_table, positions, page_size=page_size, row_to_batch=row_to_batch
         )
     p = positions.clamp(min=0)
-    pages = page_table[row_to_batch.long().unsqueeze(1), (p // page_size).long()]
+    if row_to_batch is None:
+        pages = page_table.gather(1, (p // page_size).long())
+    else:
+        pages = page_table[row_to_batch[:, None], (p // page_size).long()]
     slots = pages * page_size + p % page_size
     return slots.masked_fill_(positions < 0, -1)
 

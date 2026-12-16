@@ -135,17 +135,18 @@ def _allocate_prefill_result(
     return result
 
 
-@triton.jit
+# In eager decode the table stride can grow on every token.
+@triton.jit(do_not_specialize=["page_table_row_stride"])
 def transform_index_page_table_decode_kernel(
     page_table_ptr: torch.Tensor,
     topk_indices_ptr: torch.Tensor,
     result_ptr: torch.Tensor,
     page_size: tl.constexpr,
-    page_table_row_stride: tl.constexpr,
+    page_table_row_stride,
 ):
     TOPK: tl.constexpr = 2048
     req_id = tl.program_id(0)
-    page_table_ptr = page_table_ptr + req_id * page_table_row_stride
+    page_table_ptr = page_table_ptr + req_id.to(tl.int64) * page_table_row_stride
     topk_indices_ptr = topk_indices_ptr + req_id * TOPK
     result_ptr = result_ptr + req_id * TOPK
 
@@ -157,16 +158,19 @@ def transform_index_page_table_decode_kernel(
     tl.store(result_ptr + offset, -1, mask=~mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["page_table_row_stride"])
 def transform_index_page_table_decode_tiled_kernel(
     page_table_ptr: torch.Tensor,
     topk_indices_ptr: torch.Tensor,
     result_ptr: torch.Tensor,
-    page_table_row_stride: tl.constexpr,
+    row_to_batch_ptr,
+    page_table_row_stride,
+    page_table_col_stride: tl.constexpr,
     topk_indices_stride_0: tl.constexpr,
     topk_indices_stride_1: tl.constexpr,
     result_stride_0: tl.constexpr,
     result_stride_1: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
     TOPK: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
 ):
@@ -189,11 +193,22 @@ def transform_index_page_table_decode_tiled_kernel(
         other=-1,
     )
     selected = in_row & (loaded_topk_indices >= 0)
-    loaded_kv_indices = tl.load(
-        page_table_ptr + req_id * page_table_row_stride + loaded_topk_indices,
+    table_row = req_id
+    if row_to_batch_ptr is not None:
+        table_row = tl.load(row_to_batch_ptr + req_id)
+    page = tl.load(
+        page_table_ptr
+        + table_row.to(tl.int64) * page_table_row_stride
+        + (loaded_topk_indices // PAGE_SIZE) * page_table_col_stride,
         mask=selected,
         other=-1,
     )
+    if PAGE_SIZE == 1:
+        loaded_kv_indices = page
+    else:
+        loaded_kv_indices = tl.where(
+            selected, page * PAGE_SIZE + loaded_topk_indices % PAGE_SIZE, -1
+        )
     tl.store(
         result_ptr + req_id * result_stride_0 + topk_offsets * result_stride_1,
         loaded_kv_indices,
@@ -267,23 +282,37 @@ def transform_index_page_table_decode(
     topk_indices: torch.Tensor,
     result: Optional[torch.Tensor] = None,
     page_size: int = 1,
+    row_to_batch: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Transform the page table according to topk indices for sparse topk attention.
     Args:
-        page_table: [qo_len, max_seqlen_k], the original page table
+        page_table: [batch, max_pages], the original page table
         topk_indices: [qo_len, topk], the topk indices for each query position
+        row_to_batch: optional request id per query for packed or chunked rows.
+            Without it, query i uses page table row i.
     Returns:
         transformed_page_table: [qo_len, topk], the transformed page table
-        For out-of-bound indices in topk_indices, this should be filled with -1.
+        Negative indices stay -1. Nonnegative positions must be in range.
     """
-    assert page_size == 1
-    assert page_table.shape[0] == topk_indices.shape[0]
     qo_len = topk_indices.shape[0]
+    assert page_size > 0
+    if row_to_batch is None:
+        assert page_table.shape[0] == qo_len
+    else:
+        assert row_to_batch.shape == (qo_len,)
+        row_to_batch = row_to_batch.contiguous()
     topk = topk_indices.shape[1]
     if result is None:
         result = torch.empty_like(topk_indices, dtype=torch.int32)
-    if topk == 2048:
+    if (
+        topk == 2048
+        and row_to_batch is None
+        and page_size == 1
+        and page_table.stride(1) == 1
+        and topk_indices.is_contiguous()
+        and result.is_contiguous()
+    ):
         # Keep the single-program path for the unpooled width, which covers a
         # whole row per program with no masking.
         transform_index_page_table_decode_kernel[(qo_len,)](
@@ -302,11 +331,14 @@ def transform_index_page_table_decode(
         page_table,
         topk_indices,
         result,
+        row_to_batch,
         page_table.stride(0),
+        page_table.stride(1),
         topk_indices.stride(0),
         topk_indices.stride(1),
         result.stride(0),
         result.stride(1),
+        PAGE_SIZE=page_size,
         TOPK=topk,
         BLOCK_TOPK=block_topk,
         num_warps=4,

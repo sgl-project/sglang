@@ -146,6 +146,49 @@ class TestDSAIndexerTopkCapture(CustomTestCase):
         self.assertTrue(torch.equal(result, _ATTENTION_INDICES))
         self.assertTrue(torch.equal(capturer.device_cache.buffer[:, 1], _POSITIONS))
 
+    def test_sampled_prefill_captures_before_page_lookup_and_pads_other_rows(self):
+        from sglang.srt.layers.attention.dsa.dsa_indexer import SampledPrefillTopk
+
+        capturer = _FakeCapturer(num_rows=3, num_layers=1, topk=3)
+        metadata = create_autospec(DSAIndexerMetadata, instance=True)
+        metadata.attn_metadata = SimpleNamespace(topk_indices_offset=None, page_size=64)
+        metadata.topk_transform_method = TopkTransformMethod.PAGED
+        metadata.get_token_to_batch_idx.return_value = torch.tensor([0, 1, 2])
+        indexer = SimpleNamespace(
+            sampled_prefill_topk=SampledPrefillTopk.LITE_TOPK, index_topk=3
+        )
+        output = torch.full((3, 3), 99, dtype=torch.int32)
+        q = torch.zeros(1, 1, 1)
+        with (
+            patch(f"{_CAPTURER}.get_global_indexer_capturer", return_value=capturer),
+            patch(
+                f"{_INDEXER}.fp8_indexer_topk",
+                side_effect=lambda *a, out, **kw: out.copy_(_POSITIONS),
+            ),
+            patch(
+                f"{_INDEXER}.topk_page_table_transform_",
+                side_effect=lambda out, *a: out.copy_(_ATTENTION_INDICES),
+            ),
+        ):
+            Indexer._run_sampled_prefill_topk(
+                indexer,
+                q,
+                q,
+                (q, q),
+                q,
+                q,
+                metadata,
+                output,
+                row_lo=1,
+                layer_id=0,
+                capturing=True,
+            )
+        self.assertTrue(torch.equal(output[1:2], _ATTENTION_INDICES))
+        self.assertEqual(
+            capturer.device_cache.buffer[:, 0].tolist(),
+            [[-1, -1, -1], [0, 1, -1], [-1, -1, -1]],
+        )
+
     def test_shared_layer_captures_the_previous_layers_positions(self):
         capturer = _FakeCapturer(num_rows=1, num_layers=3, topk=3)
         capturer.capture(layer_id=1, topk_indices=_POSITIONS)
