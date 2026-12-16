@@ -328,7 +328,7 @@ def _write_in_place(param: torch.nn.Parameter, value: torch.Tensor) -> None:
     param.data = data
 
 
-def _restore_aiter_moe_weights(layer: torch.nn.Module) -> None:
+def _restore_aiter_moe_weights(layer: torch.nn.Module, with_bias: bool) -> None:
     """Reset the aiter MoE parameters to their create_weights shapes and values
     before a weight reload, in their own storage."""
     # The aiter shuffle flattens (and may pad) the scales; the checkpoint loader
@@ -338,10 +338,11 @@ def _restore_aiter_moe_weights(layer: torch.nn.Module) -> None:
         w13_shape, w2_shape = layer.aiter_mxfp4_scale_shapes
         layer.w13_weight_scale.data = _storage_view(layer.w13_weight_scale, w13_shape)
         layer.w2_weight_scale.data = _storage_view(layer.w2_weight_scale, w2_shape)
-    for name in ("w13_weight", "w2_weight", "w13_weight_bias", "w2_weight_bias"):
-        param = getattr(layer, name, None)
-        if param is not None:
-            param.data.zero_()
+    layer.w13_weight.data.zero_()
+    layer.w2_weight.data.zero_()
+    if with_bias:
+        layer.w13_weight_bias.data.zero_()
+        layer.w2_weight_bias.data.zero_()
     layer.w13_weight_scale.data.fill_(_UE8M0_ONE)
     layer.w2_weight_scale.data.fill_(_UE8M0_ONE)
 
@@ -805,7 +806,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         if self.use_aiter_moe:
-            _restore_aiter_moe_weights(layer)
+            _restore_aiter_moe_weights(layer, with_bias=self.with_bias)
             return
         if not self._stages_deepgemm_scales():
             return

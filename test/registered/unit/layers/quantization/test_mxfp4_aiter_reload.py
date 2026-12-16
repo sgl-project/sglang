@@ -55,11 +55,13 @@ class TestMxfp4AiterReload(CustomTestCase):
         ptr = param.data_ptr()
 
         layer = SimpleNamespace(
+            w13_weight=_param(torch.zeros(1, dtype=torch.uint8)),
+            w2_weight=_param(torch.zeros(1, dtype=torch.uint8)),
             w13_weight_scale=param,
             w2_weight_scale=_param(torch.zeros(1, dtype=torch.uint8)),
             aiter_mxfp4_scale_shapes=(create_shape, torch.Size((1,))),
         )
-        mxfp4._restore_aiter_moe_weights(layer)
+        mxfp4._restore_aiter_moe_weights(layer, with_bias=False)
         self.assertEqual(param.shape, create_shape)
         self.assertEqual(param.data_ptr(), ptr)
         self.assertTrue(bool((param.data == mxfp4._UE8M0_ONE).all()))
@@ -90,7 +92,7 @@ class TestMxfp4AiterReload(CustomTestCase):
         ptrs = {
             n: getattr(layer, n).data_ptr() for n in vars(layer) if n.startswith("w")
         }
-        mxfp4._restore_aiter_moe_weights(layer)
+        mxfp4._restore_aiter_moe_weights(layer, with_bias=True)
 
         self.assertEqual(tuple(layer.w13_weight_scale.shape), (E, N, K // 32))
         self.assertEqual(tuple(layer.w2_weight_scale.shape), (E, K, N // 32))
@@ -133,6 +135,80 @@ class TestMxfp4AiterReload(CustomTestCase):
             layer.aiter_mxfp4_scale_shapes,
             (torch.Size((E, N, K // 32)), torch.Size((E, K, N // 32))),
         )
+
+    def test_gated_reload_keeps_parameters_and_storage(self):
+        """The gated aiter path (gpt-oss): post-processing, the restore before a
+        reload and post-processing again keep every parameter object, its weight
+        loader and its storage."""
+        from unittest import mock
+
+        runner = SimpleNamespace(
+            is_flashinfer_mxfp4=lambda: False,
+            is_marlin=lambda: False,
+            is_auto=lambda: False,
+            is_aiter=lambda: True,
+            is_deep_gemm=lambda: False,
+        )
+        a2a = SimpleNamespace(is_megamoe=lambda: False, is_mori=lambda: False)
+        exec_args = SimpleNamespace(
+            moe=SimpleNamespace(flashinfer_mxfp4_moe_precision="default")
+        )
+        flip_weight = lambda w, *a, **k: w.data.flip(-1)
+        flip_scale = lambda s, *a, **k: s.flip(0)
+        with (
+            mock.patch.object(mxfp4, "get_moe_runner_backend", lambda: runner),
+            mock.patch.object(mxfp4, "get_moe_a2a_backend", lambda: a2a),
+            mock.patch.object(mxfp4, "get_exec", lambda: exec_args),
+            mock.patch.object(mxfp4, "shuffle_weight", flip_weight, create=True),
+            mock.patch.object(mxfp4, "shuffle_scale", flip_scale, create=True),
+            mock.patch.object(mxfp4, "shuffle_weight_a16w4", flip_weight, create=True),
+            mock.patch.object(mxfp4, "shuffle_scale_a16w4", flip_scale, create=True),
+        ):
+            method = mxfp4.Mxfp4MoEMethod(prefix="model.layers.0.mlp.experts")
+            self.assertTrue(method.use_aiter_moe)
+            layer = torch.nn.Module()
+            layer.num_local_experts = E
+            layer.hidden_size = 256
+            layer.intermediate_size_per_partition = 256
+            layer.moe_runner_config = SimpleNamespace(
+                is_gated=True, gate_up_interleaved=True, activation="swiglu"
+            )
+            loader = object()
+            method.create_weights(
+                layer,
+                num_experts=E,
+                hidden_size=256,
+                intermediate_size_per_partition=256,
+                params_dtype=torch.bfloat16,
+                with_bias=True,
+                weight_loader=loader,
+            )
+            create_shapes = (
+                layer.w13_weight_scale.shape,
+                layer.w2_weight_scale.shape,
+            )
+            params = dict(layer.named_parameters())
+            self.assertEqual(len(params), 6)
+
+            # The first post-processing may move storage (the scale padding, the
+            # fp32 biases); the CUDA graphs are captured after it.
+            method.process_weights_after_loading(layer)
+            for name, param in params.items():
+                self.assertIs(getattr(layer, name), param, name)
+                self.assertIs(param.weight_loader, loader, name)
+            ptrs = {n: p.data_ptr() for n, p in params.items()}
+            self.assertEqual(layer.aiter_mxfp4_scale_shapes, create_shapes)
+
+            method.restore_weights_before_loading(layer)
+            self.assertEqual(
+                (layer.w13_weight_scale.shape, layer.w2_weight_scale.shape),
+                create_shapes,
+            )
+            method.process_weights_after_loading(layer)
+            for name, param in params.items():
+                self.assertIs(getattr(layer, name), param, name)
+                self.assertIs(param.weight_loader, loader, name)
+                self.assertEqual(param.data_ptr(), ptrs[name], name)
 
 
 if __name__ == "__main__":
