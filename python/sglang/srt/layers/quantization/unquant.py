@@ -5,7 +5,7 @@ import contextlib
 import logging
 import time
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.gemm.sm120_pdl_gemv import sm120_pdl_gemv, use_sm120_pdl_gemv
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
@@ -30,6 +31,7 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
+from sglang.srt.layers.moe.host_backed_experts import allocate_host_backed_weight
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import (
     route_dropped_experts_to_local,
@@ -50,6 +52,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_lora,
     get_platform,
+    get_spec,
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
@@ -318,6 +321,9 @@ _use_hopper_bf16_tiny_gemv = None
 _sm12x_bf16_gemv = None
 _use_sm12x_bf16_gemv = None
 _b12x_bf16_gemv = None
+# One request's rows while a Qwen model is served on SM120 (0 otherwise): the
+# SM120 single-request kernels (PDL GEMV, NVFP4 MoE) take up to this many rows.
+_sm120_qwen_request_rows = 0
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -562,7 +568,7 @@ def precompile_sm107_splitk_tactics() -> bool:
     )
 
 
-def initialize_bf16_gemm_config() -> None:
+def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None:
     global _BF16_GEMM_BACKEND
     global _cutedsl_bf16_gemm, _use_cutedsl_bf16_gemm
     global _splitk_tactic
@@ -576,6 +582,7 @@ def initialize_bf16_gemm_config() -> None:
     global _mm_bf16, _flashinfer_autotuner
     global _skip_aiter_unquant
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
+    global _sm120_qwen_request_rows
 
     _skip_aiter_unquant = (
         _is_gfx95 and get_exec().deterministic.enable_deterministic_inference
@@ -687,6 +694,17 @@ def initialize_bf16_gemm_config() -> None:
         _sm12x_bf16_gemv = sm12x_bf16_gemv
         _use_sm12x_bf16_gemv = use_sm12x_bf16_gemv
         _b12x_bf16_gemv = b12x_bf16_gemv
+
+    # Qwen models on SM120: one request's rows are one decode token, or its
+    # speculative verify tokens.
+    _sm120_qwen_request_rows = 0
+    if (
+        backend.is_auto()
+        and get_platform().is_sm120
+        and not get_exec().deterministic.enable_deterministic_inference
+        and any(arch.startswith("Qwen") for arch in model_architectures)
+    ):
+        _sm120_qwen_request_rows = get_spec().speculative_num_draft_tokens or 1
 
     _BF16_GEMM_BACKEND = backend
 
@@ -806,7 +824,9 @@ def _bf16_gemm_dispatch_impl(
     if output is not None:
         return output if addend is None else output.add_(addend)
     m = x.numel() // x.shape[-1]
-    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
+    if _sm120_pdl_gemv_eligible(x, weight, bias, rows=m):
+        output = sm120_pdl_gemv(x, weight)
+    elif _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
@@ -931,6 +951,34 @@ def _sm12x_bf16_gemv_eligible(
         and not (x.requires_grad or weight.requires_grad)
         and (bias is None or not bias.requires_grad)
         and _use_sm12x_bf16_gemv(x, weight, bias)
+    )
+
+
+def sm120_qwen_request_rows() -> int:
+    """One request's rows while a Qwen model is served on SM120, else 0."""
+    return _sm120_qwen_request_rows
+
+
+def _sm120_pdl_gemv_eligible(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    layer: Optional[torch.nn.Module] = None,
+    *,
+    rows: Optional[int] = None,
+) -> bool:
+    if _sm120_qwen_request_rows == 0:
+        return False
+    if rows is None:
+        rows = x.numel() // x.shape[-1]
+    # MoE routers stay on the GEMM: the GEMV's rounding can change expert choice.
+    return (
+        rows <= _sm120_qwen_request_rows
+        and not getattr(layer, "is_moe_router", False)
+        and not torch.compiler.is_compiling()
+        and not is_batch_invariant_mode_enabled()
+        and not (x.requires_grad or weight.requires_grad)
+        and use_sm120_pdl_gemv(x, weight, bias)
     )
 
 
@@ -1291,6 +1339,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
         # SM12x auto path; hopper_bf16_gemv is the opt-in gemv backend's 1-row kernel.
+        if _sm120_pdl_gemv_eligible(x, layer.weight, bias, layer):
+            return sm120_pdl_gemv(x, layer.weight)
         if _sm12x_bf16_gemv_eligible(x, layer.weight, bias):
             return _sm12x_bf16_gemv(x, layer.weight, bias)
         if bias is not None:
@@ -1381,7 +1431,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             )
         if _use_aiter and bias is None and a16w16_into(x, layer.weight, output):
             return output
-        if _sm12x_bf16_gemv_eligible(x, layer.weight) and _sm12x_bf16_gemv_writes(
+        if _sm120_pdl_gemv_eligible(
+            x, layer.weight, layer=layer
+        ) and _sm12x_bf16_gemv_writes(output, x, layer.weight, torch.bfloat16):
+            sm120_pdl_gemv(x, layer.weight, out=output)
+        elif _sm12x_bf16_gemv_eligible(x, layer.weight) and _sm12x_bf16_gemv_writes(
             output, x, layer.weight, torch.bfloat16
         ):
             _sm12x_bf16_gemv(x, layer.weight, out=output)
@@ -1506,7 +1560,14 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             else intermediate_size_per_partition
         )
         w13_weight_n, w13_weight_k = (w13_up_dim, hidden_size)
-        if pad_ld_for_xpu:
+        if getattr(layer, "_has_host_backed_weights", False):
+            w13_weight_data = allocate_host_backed_weight(
+                layer,
+                "w13_weight",
+                (num_experts, w13_weight_n, w13_weight_k),
+                dtype=params_dtype,
+            )
+        elif pad_ld_for_xpu:
             w13_weight_data = _empty_xpu_moe_expert_weight(
                 num_experts, w13_weight_n, w13_weight_k, params_dtype
             )
@@ -1531,7 +1592,14 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             hidden_size,
             intermediate_size_per_partition,
         )
-        if pad_ld_for_xpu:
+        if getattr(layer, "_has_host_backed_weights", False):
+            w2_weight_data = allocate_host_backed_weight(
+                layer,
+                "w2_weight",
+                (num_experts, w2_weight_n, w2_weight_k),
+                dtype=params_dtype,
+            )
+        elif pad_ld_for_xpu:
             w2_weight_data = _empty_xpu_moe_expert_weight(
                 num_experts, w2_weight_n, w2_weight_k, params_dtype
             )
