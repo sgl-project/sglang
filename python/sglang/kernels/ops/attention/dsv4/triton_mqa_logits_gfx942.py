@@ -12,7 +12,9 @@ The index-K pool layout is swizzled for MFMA loads:
     scale   [pages, 1, 4, 64]     uint8             one ue8m0 per 32 elements
 A row's 64 payload bytes are split into 4 segments x 16 bytes with the slot
 dimension in between. Element d lives in byte d // 2, segment d // 32 (also its
-scale block), offset (d // 2) % 16 within the segment.
+scale block), offset (d // 2) % 16 within the segment. The scale's slot axis is
+16 x 4 transposed: the writers (`index_k_norm_rope_pack_store_split`, AITER's
+`shuffle_scale=True` cache write) store slot s at (s % 16) * 4 + s // 16.
 
 Q is taken in bf16: the FP4 packing exists for CDNA4's native FP4 MFMA, which
 gfx942 lacks, and the indexer's queries are already on the FP4 grid. FP4
@@ -106,8 +108,11 @@ def _mqa_logits_kernel(
     nib = tl.where((offs_d % 2)[None, :] == 1, (byte >> 4) & 0xF, byte & 0xF)
     kval = _e2m1_decode(nib)
 
+    # the 16 x 4 slot transpose of the scale spans a 64-slot page
+    tl.static_assert(PAGE == 64)
+    sslot = (slot % 16) * 4 + slot // 16
     exp = tl.load(
-        ksc_ptr + page[:, None] * ks0 + seg[None, :] * ks2 + slot[:, None],
+        ksc_ptr + page[:, None] * ks0 + seg[None, :] * ks2 + sslot[:, None],
         mask=mask_n[:, None],
         other=127,
     ).to(tl.int32)
@@ -260,8 +265,10 @@ def _cand_mqa_logits_kernel(
     nib = tl.where((offs_d % 2)[None, :] == 1, (byte >> 4) & 0xF, byte & 0xF)
     kval = _e2m1_decode(nib)
 
+    tl.static_assert(PAGE == 64)
+    sslot = (slot % 16) * 4 + slot // 16
     exp = tl.load(
-        ksc_ptr + page[:, None] * ks0 + seg[None, :] * ks2 + slot[:, None],
+        ksc_ptr + page[:, None] * ks0 + seg[None, :] * ks2 + sslot[:, None],
         mask=mask_n[:, None],
         other=127,
     ).to(tl.int32)

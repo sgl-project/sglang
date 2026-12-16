@@ -1,7 +1,8 @@
 """gfx942 Triton FP4 MQA logits for the DeepSeek V4.1 low-ratio indexer.
 
 * the full-context scorer matches a torch reference of
-  ``sum_h relu(q . k) * w`` over the swizzled FP4 index-K pool;
+  ``sum_h relu(q . k) * w`` over the swizzled FP4 index-K pool, whose scales are
+  stored through the writers' 16 x 4 slot transpose;
 * the candidate-only scorer is bitwise identical to scoring every position and
   gathering the candidate blocks with ``gather_candidate_blocks`` (what
   ``topk_within_candidate_blocks_hip`` runs), including the ``-inf`` of
@@ -31,6 +32,15 @@ CBS = 8
 TOPK_BLOCKS = 2048
 
 
+def _shuffle_scale_slots(scale):
+    """Store per-slot scales the way the index-K writers do: slot s of a 64-slot
+    page goes to (s % 16) * 4 + s // 16 (see fp4_indexer_rope_hip.cuh)."""
+    s = torch.arange(PAGE)
+    stored = torch.empty_like(scale)
+    stored[..., (s % 16) * 4 + s // 16] = scale
+    return stored
+
+
 def _make_case(lens, heads, seed, device="cuda"):
     g = torch.Generator(device="cpu").manual_seed(seed)
     rows = len(lens)
@@ -39,7 +49,10 @@ def _make_case(lens, heads, seed, device="cuda"):
     payload = torch.randint(
         0, 256, (n_pages, 1, 4, 64, 16), generator=g, dtype=torch.uint8
     )
-    scale = torch.randint(118, 136, (n_pages, 1, 4, 64), generator=g, dtype=torch.uint8)
+    # per-slot scales in slot order; the pool holds them transposed
+    slot_scale = torch.randint(
+        118, 136, (n_pages, 1, 4, 64), generator=g, dtype=torch.uint8
+    )
     perm = torch.randperm(n_pages, generator=g).to(torch.int32)
     page_table = torch.zeros((rows, width), dtype=torch.int32)
     off = 0
@@ -62,7 +75,8 @@ def _make_case(lens, heads, seed, device="cuda"):
         q=to(q),
         weights=to(w),
         k_payload=to(payload),
-        k_scale=to(scale),
+        k_scale=to(_shuffle_scale_slots(slot_scale)),
+        slot_scale=to(slot_scale),
         page_table=to(page_table),
         c4_seq_lens=to(torch.tensor(lens, dtype=torch.int32)),
         ids=to(ids),
@@ -87,7 +101,7 @@ def _reference_logits(c):
         ].int()
         nib = torch.where(d[None, :] % 2 == 1, (byte >> 4) & 0xF, byte & 0xF)
         k = mags[nib & 7] * torch.where((nib >> 3) & 1 == 1, -1.0, 1.0)
-        exp = c["k_scale"][page[:, None], 0, seg[None, :], slot[:, None]].float()
+        exp = c["slot_scale"][page[:, None], 0, seg[None, :], slot[:, None]].float()
         k = k * torch.exp2(exp - 127)
         s = torch.relu(k @ c["q"][t].float().T) @ c["weights"][t].float()
         out[t, :n] = s
