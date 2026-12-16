@@ -122,32 +122,32 @@ export const SpecBundleDeployment = () => {
 
   // Styles
   const containerStyle = { maxWidth: '900px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '4px' };
-  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`, borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`, borderRadius: '4px', display: 'flex', alignItems: 'flex-start', gap: '12px', background: isDark ? '#1f2937' : '#fff' };
-  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '180px', flexShrink: 0, color: isDark ? '#e5e7eb' : 'inherit', paddingTop: '4px' };
+  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`, borderRadius: '6px', display: 'flex', alignItems: 'flex-start', gap: '12px', background: isDark ? '#242424' : '#ffffff' };
+  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '180px', flexShrink: 0, color: isDark ? '#ededed' : 'inherit', paddingTop: '4px' };
   const contentStyle = { flex: 1 };
-  const itemsStyle = { display: 'flex', rowGap: '4px', columnGap: '6px', flexWrap: 'wrap', alignItems: 'center' };
-  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`, borderRadius: '3px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', background: isDark ? '#374151' : '#fff', color: isDark ? '#e5e7eb' : 'inherit' };
-  const checkedStyle = { background: '#D45D44', color: 'white', borderColor: '#D45D44' };
-  const subtitleStyle = { display: 'block', fontSize: '9px', marginTop: '1px', lineHeight: '1.1', opacity: 0.7 };
+  const itemsStyle = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '6px', alignItems: 'stretch' };
+  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '5px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : 'inherit' };
+  const checkedStyle = { background: '#C54E36', color: 'white', borderColor: '#C54E36' };
+  const subtitleStyle = { display: 'block', fontSize: '10.5px', marginTop: '1px', lineHeight: '1.2', opacity: 1 };
   const inputGroupStyle = { display: 'flex', flexDirection: 'column', gap: '8px' };
   const inputRowStyle = { display: 'flex', alignItems: 'flex-start', gap: '12px' };
-  const inputLabelStyle = { fontSize: '13px', fontWeight: '500', minWidth: '180px', flexShrink: 0, color: isDark ? '#e5e7eb' : 'inherit', paddingTop: '8px' };
+  const inputLabelStyle = { fontSize: '13px', fontWeight: '500', minWidth: '180px', flexShrink: 0, color: isDark ? '#ededed' : 'inherit', paddingTop: '8px' };
   const inputContentStyle = { flex: 1, display: 'flex', flexDirection: 'column' };
-  const inputStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#4b5563' : '#d1d5db'}`, borderRadius: '4px', fontSize: '13px', background: isDark ? '#374151' : '#fff', color: isDark ? '#e5e7eb' : 'inherit', width: '100%', boxSizing: 'border-box' };
+  const inputStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '5px', fontSize: '13px', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : 'inherit', width: '100%', boxSizing: 'border-box' };
   const textareaStyle = { ...inputStyle, minHeight: '60px', resize: 'vertical' };
-  const descStyle = { color: isDark ? '#9ca3af' : '#666', marginTop: '4px', fontSize: '11px' };
-  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#111827' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#e5e7eb' : '#374151', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}` };
+  const descStyle = { color: isDark ? '#a1a1a1' : '#6b6b6b', marginTop: '4px', fontSize: '11px' };
+  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#141415' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#ededed' : '#171717', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}` };
 
   const displayOptions = getDisplayOptions();
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-specbundle">
       {Object.entries(displayOptions).map(([key, option]) => (
         <div key={key}>
           {/* Render Radio Group - title on left */}
           {option.renderType === 'radio' && (
-            <div style={cardStyle}>
-              <div style={titleStyle}>{option.title}</div>
+            <div style={cardStyle} className="sg-specbundle-card">
+              <div style={titleStyle} className="sg-specbundle-label">{option.title}</div>
               <div style={{ ...contentStyle, ...itemsStyle }}>
                 {option.items.map(item => {
                   const isChecked = values[option.name] === item.id;
@@ -167,8 +167,8 @@ export const SpecBundleDeployment = () => {
           {option.renderType === 'inputs' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
               {option.items.map(item => (
-                <div key={item.id} style={cardStyle}>
-                  <div style={inputLabelStyle}>{item.label}</div>
+                <div key={item.id} style={cardStyle} className="sg-specbundle-card">
+                  <div style={inputLabelStyle} className="sg-specbundle-label">{item.label}</div>
                   <div style={inputContentStyle}>
                     {item.type === 'textarea' ? (
                       <textarea
@@ -184,7 +184,7 @@ export const SpecBundleDeployment = () => {
                           onChange={(e) => handleCheckboxChange(item.id, e.target.checked)}
                           style={{ width: '16px', height: '16px', cursor: 'pointer' }}
                         />
-                        <span style={{ fontSize: '13px', color: isDark ? '#e5e7eb' : 'inherit' }}>Enabled</span>
+                        <span style={{ fontSize: '13px', lineHeight: '1', transform: 'translateY(0.5px)', color: isDark ? '#ededed' : 'inherit' }}>Enabled</span>
                       </label>
                     ) : (
                       <input
@@ -205,8 +205,8 @@ export const SpecBundleDeployment = () => {
         </div>
       ))}
 
-      <div style={cardStyle}>
-        <div style={titleStyle}>Generated Command</div>
+      <div style={cardStyle} className="sg-specbundle-card">
+        <div style={titleStyle} className="sg-specbundle-label">Generated Command</div>
         <pre style={commandDisplayStyle}>{generateCommand()}</pre>
       </div>
     </div>
