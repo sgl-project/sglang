@@ -951,6 +951,8 @@ class Envs:
     # ===================================================================
     # Tool calling and native web search
     # ===================================================================
+    # MiniMax M3 clients without a tool schema may want markup as literal text.
+    SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS = EnvBool(False)
     SGLANG_FORWARD_UNKNOWN_TOOLS = EnvBool(False)
     # Native web search (Exa). EXA_API_KEY is the vendor BYOK credential
     # (kept as-is, not renamed to SGLANG_*); the SGLANG_EXA_* knobs tune the

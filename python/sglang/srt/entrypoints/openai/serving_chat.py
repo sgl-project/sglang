@@ -1391,6 +1391,14 @@ class OpenAIServingChat(OpenAIServingBase):
             return True
         if not self._effective_tools(request):
             # With no tools declared, tool_choice only holds its default and limits nothing.
+            # MiniMax M3 normally recognizes calls even without a schema.
+            # In text mode an unfinished call must not buffer the rest of the
+            # stream. The unlisted-call policy above still takes precedence.
+            if (
+                self.tool_call_parser == "minimax-m3"
+                and envs.SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS.get()
+            ):
+                return False
             detector = FunctionCallParser.ToolCallParserEnum[self.tool_call_parser]
             return detector.parses_without_tools()
         return request.tool_choice != "none"

@@ -56,6 +56,12 @@ python -m sglang.launch_server "${common[@]}" \
     --hicache-size 240 --hicache-write-policy write_back
 ```
 
+## Stream text when no tools are declared
+
+MiniMax M3 normally parses tool calls even when a request declares no tools. For a text-only client, set `SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS=1` before starting the server. This sends tool markup as literal content on those requests. In particular, an unclosed call can no longer hold back the rest of the stream. A request with tools at the top level or in a supported message still uses its configured tool policy. Reasoning parsing is independent. Leave the option unset when the client expects calls without a schema.
+
+Keep this setting consistent across comparisons. Check the interval from the last recognized content to stream close. In addition to AgentX request latency, measure wall time from `request_start_ns` through `request_end_ns` on each successful profiling record. A response containing only a reasoning delimiter can legitimately have no visible text.
+
 ## Measure and validate
 
 The [InferenceX reference recipes](https://github.com/SemiAnalysisAI/InferenceX/tree/ab357f7daa6ff2739ab24947caf2252125295584/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/minimaxm31flash/vllm/mi355x-fp4) use the [AMD Quark export](https://huggingface.co/amd/MiniMax-M3.1-Flash-Quark-MXFP4/tree/f5eedd7748646371ac11d123f2aae0abd92be63c). Record the weight revision, server flags, library builds and hardware for each run. A native versus Quark comparison includes differences in weights and quantization.

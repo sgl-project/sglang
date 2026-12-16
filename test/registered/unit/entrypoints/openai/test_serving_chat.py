@@ -502,6 +502,68 @@ class ServingChatTestCase(CustomTestCase):
         self.fastapi_request = Mock(spec=Request)
         self.fastapi_request.headers = {}
 
+    def test_minimax_text_mode_preserves_tool_policy(self):
+        self.chat.tool_call_parser = "minimax-m3"
+        user = {"role": "user", "content": "Hi"}
+        req = ChatCompletionRequest(model="x", messages=[user])
+        enabled = self.chat._tool_call_parsing_active
+        setting = envs.SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS
+        with setting.override(False):
+            self.assertTrue(enabled(req))
+        with setting.override(True):
+            self.assertFalse(enabled(req))
+            req._drops_unlisted_tool_calls = True
+            self.assertTrue(enabled(req))
+            tools = [{"type": "function", "function": {"name": "lookup"}}]
+            for messages, declared in (
+                ([user], tools),
+                ([{"role": "root", "content": "System", "tools": tools}, user], None),
+            ):
+                req = ChatCompletionRequest(
+                    model="x", messages=messages, tools=declared
+                )
+                self.assertTrue(enabled(req))
+                req.tool_choice = "none"
+                self.assertFalse(enabled(req))
+
+    def test_minimax_text_mode_streams_unfinished_markup(self):
+        self.chat.tool_call_parser = "minimax-m3"
+        request = ChatCompletionRequest(
+            model="x", messages=[{"role": "user", "content": "Hi"}], stream=True
+        )
+        chunks = ["start ]<]minimax[>[<tool_call>", " incomplete", " tail"]
+
+        async def generate():
+            text = ""
+            for i, delta in enumerate(chunks):
+                text += delta
+                yield {
+                    "text": text,
+                    "meta_info": {
+                        "id": "chatcmpl-literal",
+                        "prompt_tokens": 5,
+                        "completion_tokens": i + 1,
+                        "cached_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "finish_reason": {"type": "length"}
+                        if i == len(chunks) - 1
+                        else None,
+                    },
+                    "index": 0,
+                }
+
+        self.tm.generate_request = Mock(return_value=generate())
+        adapted = GenerateReqInput(text="Hi", sampling_params={}, stream=True)
+        with envs.SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS.override(True):
+            parsed = self._parse_chunks(self._run_chat_stream(adapted, request))
+        choices = [c for msg in parsed for c in msg.get("choices", [])]
+        received = [
+            c["delta"]["content"] for c in choices if c.get("delta", {}).get("content")
+        ]
+        self.assertEqual(received, chunks)
+        self.assertFalse(any(c.get("delta", {}).get("tool_calls") for c in choices))
+        self.assertEqual(choices[-1]["finish_reason"], "length")
+
     def test_root_message_tools_are_effective_tools(self):
         request = ChatCompletionRequest(
             model="x",
