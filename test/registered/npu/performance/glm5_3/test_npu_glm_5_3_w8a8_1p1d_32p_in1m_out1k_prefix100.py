@@ -29,7 +29,7 @@ register_npu_ci(
 MOONCAKE_INSTALLED = importlib.util.find_spec("mooncake") is not None
 DISAGGREGATION_TRANSFER_BACKEND = "mooncake" if MOONCAKE_INSTALLED else "ascend"
 
-# Mooncake + TENT + MemFabric, only used when the Mooncake package is present.
+# Mooncake + TENT + MemFabric, used only when mooncake is installed.
 MOONCAKE_ENVS = {
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
@@ -37,9 +37,8 @@ MOONCAKE_ENVS = {
     "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
 }
 
-# Same environment as the GLM-5.3 1P1D 32P 128k/1k deployment
-# (test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py); only the
-# launch arguments below differ.
+# Same envs as test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py;
+# only the launch args below differ.
 GLM_5_3_1M_PD_SEP_PREFILL_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -67,11 +66,9 @@ GLM_5_3_1M_PD_SEP_DECODE_ENVS = {
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_ENABLE_SPEC_V2": "1",
     "DEEPEP_HCCL_BUFFSIZE": "1000",
-    # With --moe-a2a-backend ascend_ops and decode=low_latency this value is the
-    # MC2 padded batch size: every decode batch on a rank is padded up to it and
-    # a rank holding more tokens raises ValueError. Per-rank decode tokens are
-    # requests_per_rank * --speculative-num-draft-tokens, so 80 covers 13
-    # requests per rank, far more than the single concurrent request here.
+    # MC2 padded batch size for ascend_ops low_latency decode; a rank with more
+    # tokens raises ValueError. 80 covers 13 req/rank, far above the single
+    # concurrent request here.
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "80",
     "TASK_QUEUE_ENABLE": "0",
     "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
@@ -80,13 +77,11 @@ GLM_5_3_1M_PD_SEP_DECODE_ENVS = {
 }
 
 # Prefill keeps the 128k/1k deployment (tp=16 x pp=2 with attn-cp=16 on 32
-# cards) and only raises --context-length: CP already shards the sequence
-# across the attn-cp group, and get_worker_info() restores the logical KV
-# capacity as per-rank rows x attn-cp-size, so the 626,176 rows per rank of the
-# 128k run admit a 1M input once --context-length allows it.
-# --max-running-requests drops to 16 because the ReqToTokenPool row width is
-# context_len + decode headroom: 640 rows of a 1M context would cost about
-# 2.7 GB per rank, and this workload runs one request at a time.
+# cards) and only raises --context-length: CP shards the sequence and
+# get_worker_info() multiplies per-rank rows by attn-cp-size, so the 626,176
+# rows/rank of the 128k run admit a 1M input. --max-running-requests drops to
+# 16 because ReqToTokenPool rows scale with context_len (640 rows at 1M would
+# cost ~2.7 GB per rank).
 GLM_5_3_1M_PD_SEP_PREFILL_ARGS = [
     "--disaggregation-mode",
     "prefill",
@@ -146,20 +141,15 @@ GLM_5_3_1M_PD_SEP_PREFILL_ARGS = [
     "--enable-metrics",
 ]
 
-# Decode needs more than a larger --context-length: the server caps a request
-# at min(--context-length, KV capacity), and the 128k run only had 317,056
-# tokens per rank. GLM-5.3 is MLA, so the latent KV is replicated inside an
-# attn-tp group and --attn-dp-size does not change the per-rank pool; decode
-# context parallelism does. --dcp-size 4 splits the sequence across a DCP
-# group and get_worker_info() reports max_total_num_tokens x dcp_size, so
-# 317,056 x 4 is about 1.27M logical tokens, enough for input_len + output_len.
-# A DCP group is a slice of the TP group, so --dcp-size must divide --tp-size
-# and stay inside one attn-tp group: --attn-dp-size 8 gives attn-tp=4, the
-# same shape as test_npu_glm_5_3_w8a8_1p1d_32p_dcp_gpqa.py.
-# Check the decode startup log: max_total_num_tokens must be at least 262,144
-# (1,048,576 / 4), otherwise raise --dcp-size to 8 with --attn-dp-size 4.
-# --cuda-graph-max-bs-decode stays at 20 because the capture batch sizes are
-# clamped to the request pool size, which --max-running-requests caps at 2.
+# Decode needs --dcp-size 4: the server caps requests at KV capacity, and the
+# 128k run had only 317,056 tokens/rank. MLA replicates KV within an attn-tp
+# group, so --attn-dp-size cannot enlarge the pool; DCP does, and 317,056 x 4
+# gives ~1.27M logical tokens. A DCP group is a TP slice, so --attn-dp-size 8
+# (attn-tp=4) keeps it inside one group, matching
+# test_npu_glm_5_3_w8a8_1p1d_32p_dcp_gpqa.py. Check the decode startup log:
+# max_total_num_tokens must be >= 262,144 (1,048,576 / 4), else use
+# --dcp-size 8 with --attn-dp-size 4. --cuda-graph-max-bs-decode stays at 20;
+# capture sizes are clamped to the request pool size.
 GLM_5_3_1M_PD_SEP_DECODE_ARGS = [
     "--disaggregation-mode",
     "decode",
@@ -234,14 +224,12 @@ GLM_5_3_1M_PD_SEP_MODEL_CONFIG = {
 class TestNPUGLM5_3_W8A8_1P1D_32P_In1m_Out1k_Prefix100(
     TestNpuPerfMultiNodePdSepTestCaseBase
 ):
-    """Test NPU performance for GLM-5.3-w8a8 PD separation 1p1d 32p in1m out1k prefix100
+    """Test NPU performance for GLM-5.3-w8a8 PD separation 1p1d 32p in1m out1k prefix100.
 
-    The 1M/1k workload at the longest sequence length with a 100% prefix cache
-    hit rate needs a deployment that admits a 1M input, so it owns its own PD
-    cluster instead of sharing the one of
-    test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py: decode runs
-    with --dcp-size 4 and both sides raise --context-length to 1048576. The
-    script is not in the nightly-test-npu.yml matrix yet, so run it manually.
+    The 1M/1k prefix100 workload owns its own PD cluster instead of sharing the
+    one of test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py: decode
+    uses --dcp-size 4 and both sides set --context-length 1048576. Not yet in
+    the nightly-test-npu.yml matrix, so run it manually.
     """
 
     model_config = GLM_5_3_1M_PD_SEP_MODEL_CONFIG
@@ -254,7 +242,7 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In1m_Out1k_Prefix100(
     output_len = 1024
     repeat_rate = 1
     dp = 8
-    # No measured baseline yet for this workload, so no metric is asserted.
+    # No measured baseline yet, so no metric is asserted.
     tpot = None
     output_token_throughput = None
 
@@ -291,10 +279,8 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In1m_Out1k_Prefix100(
     def _generate_shared_prefix_dataset(self):
         """Write the shared-prefix GSM8K dataset of the 1M workload.
 
-        run_aisbench.sh aborts when the dataset file is missing, and the prefix
-        mode builds its own prompts from --input-len, so the rows only have to
-        carry the shared prefix. generate_gsm8k_shared_prefix_dataset pads one
-        prompt once instead of one per source question.
+        run_aisbench.sh aborts if the file is missing; prefix mode builds
+        prompts from --input-len, so rows only need the shared prefix.
         """
         generate_gsm8k_shared_prefix_dataset(
             model_path=self.model_config.get("model_path"),

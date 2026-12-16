@@ -29,7 +29,7 @@ register_npu_ci(
 MOONCAKE_INSTALLED = importlib.util.find_spec("mooncake") is not None
 DISAGGREGATION_TRANSFER_BACKEND = "mooncake" if MOONCAKE_INSTALLED else "ascend"
 
-# Mooncake + TENT + MemFabric, only used when the Mooncake package is present.
+# Mooncake + TENT + MemFabric, used only when mooncake is installed.
 MOONCAKE_ENVS = {
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
@@ -37,9 +37,8 @@ MOONCAKE_ENVS = {
     "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
 }
 
-# Common environment variables for GLM-5.3-Flash PD-Sep 128k1k deployment,
-# aligned with the "performance-optimal" launch script of the Wiki
-# "GLM5.3-FLASH-1P1D" page.
+# GLM-5.3-Flash PD-Sep 128k1k envs aligned with the "performance-optimal"
+# launch script of the Wiki "GLM5.3-FLASH-1P1D" page.
 GLM_5_3_FLASH_PD_SEP_COMMON_ENVS = {
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
@@ -74,11 +73,10 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ENVS = {
     "HCCL_IF_BASE_PORT": "61010",
 }
 
-# NEXTN (MTP) speculative arguments shared by the prefill and decode nodes,
-# aligned with the "performance-optimal" launch script of the Wiki
-# "GLM5.3-FLASH-1P1D" page. The MTP draft layer is W8A8_DYNAMIC in the
-# checkpoint; do NOT set --speculative-draft-model-quantization unquant, the
-# draft inherits --quantization modelslim by default.
+# NEXTN (MTP) speculative args shared by prefill and decode. The MTP draft is
+# W8A8_DYNAMIC in the checkpoint; do NOT set
+# --speculative-draft-model-quantization unquant, it inherits --quantization
+# modelslim by default.
 GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS = [
     "--speculative-draft-model-path",
     GLM_5_3_FLASH_W8A8_MODEL_PATH,
@@ -92,9 +90,8 @@ GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS = [
     6,
 ]
 
-# Arguments shared by the prefill and decode nodes. --model-path,
-# --disaggregation-bootstrap-port and --dist-init-addr are injected by the
-# test harness.
+# Shared by prefill and decode; the harness injects --model-path,
+# --disaggregation-bootstrap-port and --dist-init-addr.
 GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     *GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS,
     "--quantization",
@@ -135,8 +132,7 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     "glm47",
 ]
 
-# Prefill uses tp=4 x pp=4 with attn-dp=2 on 16 cards, and ascend_ops
-# alltoallv mode.
+# Prefill: tp=4 x pp=4 with attn-dp=2 on 16 cards, ascend_ops alltoallv.
 GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     *GLM_5_3_FLASH_PD_SEP_COMMON_ARGS,
     "--disaggregation-mode",
@@ -167,7 +163,7 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     1.5,
 ]
 
-# Decode uses tp=16 x attn-dp=16 with ascend_ops low_latency mode.
+# Decode: tp=16 x attn-dp=16 with ascend_ops low_latency.
 GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
     *GLM_5_3_FLASH_PD_SEP_COMMON_ARGS,
     "--disaggregation-mode",
@@ -187,9 +183,8 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
     16,
 ]
 
-# The harness injects --no-tokenizer / --worker-urls /
-# --stale-request-timeout-secs into the router command; the stale timeout
-# mirrors --request-timeout-secs, as in the Wiki router command.
+# Harness injects --no-tokenizer / --worker-urls /
+# --stale-request-timeout-secs; --request-timeout-secs mirrors the Wiki.
 GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG = {
     "model_path": GLM_5_3_FLASH_W8A8_MODEL_PATH,
     "prefill_args": GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS,
@@ -205,11 +200,10 @@ GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG = {
     "router_envs": {},
 }
 
-# 16k/1k workload with a 0% prefix cache hit rate. run_aisbench.sh only enters
-# the aisbench prefix mode when repeat_rate > 0, so repeat_rate=0 runs the
-# standard perf mode, where every prompt is a different GSM8K question.
-# This workload measured 812.2 token/s, so the baseline keeps about 10%
-# headroom on top of the -2% assertion tolerance.
+# 16k/1k workload with 0% prefix cache hit rate. run_aisbench.sh only enables
+# prefix mode when repeat_rate > 0, so repeat_rate=0 uses standard perf mode
+# with distinct GSM8K prompts. Measured 812.2 token/s; baseline has ~10%
+# headroom above the -2% tolerance.
 GLM_5_3_FLASH_16K_PREFIX0_WORKLOAD = {
     "input_len": 16384,
     "repeat_rate": 0,
@@ -221,11 +215,10 @@ GLM_5_3_FLASH_16K_PREFIX0_WORKLOAD = {
 class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In128k_Out1k_Prefix90_20ms(
     TestNpuPerfMultiNodePdSepTestCaseBase
 ):
-    """Test NPU performance for GLM-5.3-Flash-w8a8 PD separation 1p1d 16p in128k out1k prefix90
+    """Test NPU performance for GLM-5.3-Flash-w8a8 PD separation 1p1d 16p in128k out1k prefix90.
 
-    The 128k/1k prefix90 and 16k/1k prefix cache 0 workloads share the PD
-    cluster started in setUpClass, and each one flushes the cache before it
-    runs. The 1M/1k prefix100 workload lives in
+    Both workloads share the PD cluster from setUpClass and flush the cache
+    before running. The 1M/1k prefix100 workload lives in
     test_npu_glm_5_3_flash_w8a8_1p1d_16p_in1m_out1k_prefix100.py.
     """
 
@@ -240,8 +233,7 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In128k_Out1k_Prefix90_20ms(
     repeat_rate = 0.9
     dp = 16
     tpot = 20
-    # The 128k/1k prefix90 run measured 826.5 token/s, so the baseline keeps
-    # about 10% headroom on top of the -2% assertion tolerance.
+    # Measured 826.5 token/s; baseline keeps ~10% headroom above -2% tolerance.
     output_token_throughput = 740
 
     @classmethod
@@ -286,11 +278,10 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In128k_Out1k_Prefix90_20ms(
 
     @check_role(allowed_roles=["router"])
     def _generate_prefix0_dataset(self):
-        """Write the GSM8K dataset of the 16k/1k prefix cache 0 workload.
+        """Generate the 16k/1k GSM8K dataset in a dedicated file.
 
-        run_aisbench generates /tmp/datasets/test.jsonl only when the file is
-        missing, so that file keeps the input_len of the first workload run in
-        the job. A dedicated file keeps this workload independent of the order.
+        run_aisbench only creates /tmp/datasets/test.jsonl when missing, so a
+        separate file keeps this workload independent of run order.
         """
         generate_gsm8k_dataset(
             model_path=self.model_config.get("model_path"),

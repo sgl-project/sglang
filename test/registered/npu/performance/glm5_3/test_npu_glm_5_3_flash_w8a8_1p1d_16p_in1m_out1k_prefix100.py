@@ -29,7 +29,7 @@ register_npu_ci(
 MOONCAKE_INSTALLED = importlib.util.find_spec("mooncake") is not None
 DISAGGREGATION_TRANSFER_BACKEND = "mooncake" if MOONCAKE_INSTALLED else "ascend"
 
-# Mooncake + TENT + MemFabric, only used when the Mooncake package is present.
+# Mooncake + TENT + MemFabric, used only when mooncake is installed.
 MOONCAKE_ENVS = {
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
@@ -37,10 +37,8 @@ MOONCAKE_ENVS = {
     "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
 }
 
-# Same deployment as the GLM-5.3-Flash 1P1D 16P 128k/1k case
-# (test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix90_20ms.py), which
-# already admits a 1M input because it does not pass --context-length and so
-# keeps the model's native 1,048,576.
+# Same deployment as the GLM-5.3-Flash 1P1D 16P 128k/1k case, which already
+# admits a 1M input because it does not pass --context-length.
 GLM_5_3_FLASH_PD_SEP_COMMON_ENVS = {
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
@@ -75,10 +73,10 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ENVS = {
     "HCCL_IF_BASE_PORT": "61010",
 }
 
-# NEXTN (MTP) speculative arguments shared by the prefill and decode nodes.
-# The MTP draft layer is W8A8_DYNAMIC in the checkpoint; do NOT set
-# --speculative-draft-model-quantization unquant, the draft inherits
-# --quantization modelslim by default.
+# NEXTN (MTP) speculative args shared by prefill and decode. The MTP draft is
+# W8A8_DYNAMIC in the checkpoint; do NOT set
+# --speculative-draft-model-quantization unquant, it inherits --quantization
+# modelslim by default.
 GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS = [
     "--speculative-draft-model-path",
     GLM_5_3_FLASH_W8A8_MODEL_PATH,
@@ -92,9 +90,8 @@ GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS = [
     6,
 ]
 
-# Arguments shared by the prefill and decode nodes. --model-path,
-# --disaggregation-bootstrap-port and --dist-init-addr are injected by the
-# test harness.
+# Shared by prefill and decode; the harness injects --model-path,
+# --disaggregation-bootstrap-port and --dist-init-addr.
 GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     *GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS,
     "--quantization",
@@ -135,8 +132,7 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     "glm47",
 ]
 
-# Prefill uses tp=4 x pp=4 with attn-dp=2 on 16 cards, and ascend_ops
-# alltoallv mode.
+# Prefill: tp=4 x pp=4 with attn-dp=2 on 16 cards, ascend_ops alltoallv.
 GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     *GLM_5_3_FLASH_PD_SEP_COMMON_ARGS,
     "--disaggregation-mode",
@@ -167,7 +163,7 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     1.5,
 ]
 
-# Decode uses tp=16 x attn-dp=16 with ascend_ops low_latency mode.
+# Decode: tp=16 x attn-dp=16 with ascend_ops low_latency.
 GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
     *GLM_5_3_FLASH_PD_SEP_COMMON_ARGS,
     "--disaggregation-mode",
@@ -187,9 +183,8 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
     16,
 ]
 
-# The harness injects --no-tokenizer / --worker-urls /
-# --stale-request-timeout-secs into the router command; the stale timeout
-# mirrors --request-timeout-secs, as in the Wiki router command.
+# Harness injects --no-tokenizer / --worker-urls /
+# --stale-request-timeout-secs; --request-timeout-secs mirrors the Wiki.
 GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG = {
     "model_path": GLM_5_3_FLASH_W8A8_MODEL_PATH,
     "prefill_args": GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS,
@@ -209,13 +204,12 @@ GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG = {
 class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In1m_Out1k_Prefix100(
     TestNpuPerfMultiNodePdSepTestCaseBase
 ):
-    """Test NPU performance for GLM-5.3-Flash-w8a8 PD separation 1p1d 16p in1m out1k prefix100
+    """Test NPU performance for GLM-5.3-Flash-w8a8 PD separation 1p1d 16p in1m out1k prefix100.
 
-    The 1M/1k workload at the longest sequence length with a 100% prefix cache
-    hit rate owns its own PD cluster instead of sharing the one of
-    test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix90_20ms.py. The
-    deployment is unchanged, because it already admits a 1M input. The script
-    is not in the nightly-test-npu.yml matrix yet, so run it manually.
+    The 1M/1k prefix100 workload owns its own PD cluster instead of sharing the
+    one of test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix90_20ms.py;
+    the deployment is unchanged. Not yet in the nightly-test-npu.yml matrix,
+    so run it manually.
     """
 
     model_config = GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG
@@ -228,7 +222,7 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In1m_Out1k_Prefix100(
     output_len = 1024
     repeat_rate = 1
     dp = 16
-    # No measured baseline yet for this workload, so no metric is asserted.
+    # No measured baseline yet, so no metric is asserted.
     tpot = None
     output_token_throughput = None
 
@@ -266,10 +260,8 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In1m_Out1k_Prefix100(
     def _generate_shared_prefix_dataset(self):
         """Write the shared-prefix GSM8K dataset of the 1M workload.
 
-        run_aisbench.sh aborts when the dataset file is missing, and the prefix
-        mode builds its own prompts from --input-len, so the rows only have to
-        carry the shared prefix. generate_gsm8k_shared_prefix_dataset pads one
-        prompt once instead of one per source question.
+        run_aisbench.sh aborts if the file is missing; prefix mode builds
+        prompts from --input-len, so rows only need the shared prefix.
         """
         generate_gsm8k_shared_prefix_dataset(
             model_path=self.model_config.get("model_path"),

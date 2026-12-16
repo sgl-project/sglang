@@ -29,7 +29,7 @@ register_npu_ci(
 MOONCAKE_INSTALLED = importlib.util.find_spec("mooncake") is not None
 DISAGGREGATION_TRANSFER_BACKEND = "mooncake" if MOONCAKE_INSTALLED else "ascend"
 
-# Mooncake + TENT + MemFabric, only used when the Mooncake package is present.
+# Mooncake + TENT + MemFabric, used only when mooncake is installed.
 MOONCAKE_ENVS = {
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
@@ -37,14 +37,11 @@ MOONCAKE_ENVS = {
     "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
 }
 
-# Environment variables and launch arguments for the GLM-5.3 PD-Sep 128k1k
-# deployment, aligned with the launch script of the Wiki page
+# GLM-5.3 PD-Sep 128k1k deployment aligned with Wiki page
 # "26.3.0 GLM5.3 full PD separation 128K-1K 90% cache TTFT 10s TPOT 20ms".
-# --model-path, --dist-init-addr, --node-rank and
-# --disaggregation-bootstrap-port are injected by the test harness.
-# ASCEND_MF_STORE_URL is injected by the harness only for the "ascend"
-# transfer backend; with the mooncake backend the harness drops it and the
-# metadata service is configured through MC_TENT_CONF in setUpClass.
+# The harness injects --model-path, --dist-init-addr, --node-rank and
+# --disaggregation-bootstrap-port, and ASCEND_MF_STORE_URL only for the
+# "ascend" backend (mooncake configures MC_TENT_CONF in setUpClass).
 GLM_5_3_PD_SEP_PREFILL_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -72,13 +69,9 @@ GLM_5_3_PD_SEP_DECODE_ENVS = {
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_ENABLE_SPEC_V2": "1",
     "DEEPEP_HCCL_BUFFSIZE": "1000",
-    # With --moe-a2a-backend ascend_ops and decode=low_latency this value is the
-    # MC2 padded batch size: every decode batch on a rank is padded up to it and
-    # a rank holding more tokens raises ValueError. Per-rank decode tokens are
-    # requests_per_rank * --speculative-num-draft-tokens, so 80 covers 13
-    # requests per rank (about 200 concurrent requests at --attn-dp-size 16),
-    # which is enough for max_concurrency=64. Raise it together with
-    # --max-running-requests when the workload concurrency goes higher.
+    # MC2 padded batch size for ascend_ops low_latency decode; a rank with more
+    # tokens raises ValueError. 80 covers ~200 concurrent requests at
+    # --attn-dp-size 16, enough for max_concurrency=64.
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "80",
     "TASK_QUEUE_ENABLE": "0",
     "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
@@ -86,10 +79,8 @@ GLM_5_3_PD_SEP_DECODE_ENVS = {
     "GLOO_SOCKET_IFNAME": NIC_NAME,
 }
 
-# Prefill uses tp=16 x pp=2 with attn-cp=16 on 32 cards, and the ascend_ops
-# MoE backend with the alltoallv prefill path. --model-path, --dist-init-addr,
-# --node-rank and --disaggregation-bootstrap-port are injected by the test
-# harness. The Wiki's --disable-cuda-graph is spelled
+# Prefill: tp=16 x pp=2 with attn-cp=16 on 32 cards, ascend_ops MoE with the
+# alltoallv prefill path. The Wiki's --disable-cuda-graph maps to
 # --disable-decode-cuda-graph --disable-prefill-cuda-graph on this branch.
 GLM_5_3_PD_SEP_PREFILL_ARGS = [
     "--disaggregation-mode",
@@ -150,10 +141,9 @@ GLM_5_3_PD_SEP_PREFILL_ARGS = [
     "--enable-metrics",
 ]
 
-# Decode uses tp=32 x attn-dp=16 (attn-tp=2 per group) x ep=32 on 32 cards,
-# and the ascend_ops MoE backend with the low_latency decode path. The Wiki's
-# "--dp-size 16 --enable-dp-attention" is spelled --attn-dp-size 16 on this
-# branch.
+# Decode: tp=32 x attn-dp=16 (attn-tp=2 per group) x ep=32 on 32 cards,
+# ascend_ops MoE with the low_latency decode path. The Wiki's
+# "--dp-size 16 --enable-dp-attention" maps to --attn-dp-size 16.
 GLM_5_3_PD_SEP_DECODE_ARGS = [
     "--disaggregation-mode",
     "decode",
@@ -222,20 +212,18 @@ GLM_5_3_PD_SEP_MODEL_CONFIG = {
     "router_envs": {},
 }
 
-# 128k/1k workload with a 90% prefix cache hit rate. Concurrency 34 over 152
-# prompts cuts the queueing share of TTFT; the mean TTFT baseline is 10 s
-# (assert_metrics allows +2%, i.e. 10,200 ms) and mean_ttft is reported in ms.
+# 128k/1k workload with 90% prefix cache hit rate. Concurrency 34 over 152
+# prompts keeps the TTFT baseline at 10 s (+2% tolerance).
 GLM_5_3_128K_PREFIX90_WORKLOAD = {
     "max_concurrency": 34,
     "num_prompts": 152,
     "ttft": 10000,
 }
 
-# 16k/1k workload with a 0% prefix cache hit rate. run_aisbench.sh only enters
-# the aisbench prefix mode when repeat_rate > 0, so repeat_rate=0 runs the
-# standard perf mode, where every prompt is a different GSM8K question.
-# This workload measured 1570.4 token/s, so the baseline keeps about 10%
-# headroom on top of the -2% assertion tolerance.
+# 16k/1k workload with 0% prefix cache hit rate. run_aisbench.sh only enables
+# prefix mode when repeat_rate > 0, so repeat_rate=0 uses standard perf mode
+# with distinct GSM8K prompts. Measured 1570.4 token/s; baseline has ~10%
+# headroom above the -2% tolerance.
 GLM_5_3_16K_PREFIX0_WORKLOAD = {
     "input_len": 16384,
     "repeat_rate": 0,
@@ -247,13 +235,11 @@ GLM_5_3_16K_PREFIX0_WORKLOAD = {
 class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1k_Prefix90_20ms(
     TestNpuPerfMultiNodePdSepTestCaseBase
 ):
-    """Test NPU performance for GLM-5.3-w8a8 PD separation 1p1d in128k out1k prefix90
+    """Test NPU performance for GLM-5.3-w8a8 PD separation 1p1d in128k out1k prefix90.
 
-    The 128k/1k prefix90 and 16k/1k prefix cache 0 workloads share the PD
-    cluster started in setUpClass, and each one flushes the cache before it
-    runs. The 1M/1k prefix100 workload needs a deployment that admits a 1M
-    input, so it lives in
-    test_npu_glm_5_3_w8a8_1p1d_32p_in1m_out1k_prefix100.py.
+    Both workloads share the PD cluster from setUpClass and flush the cache
+    before running. The 1M/1k prefix100 workload needs a larger context and
+    lives in test_npu_glm_5_3_w8a8_1p1d_32p_in1m_out1k_prefix100.py.
     """
 
     model_config = GLM_5_3_PD_SEP_MODEL_CONFIG
@@ -267,8 +253,7 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1k_Prefix90_20ms(
     repeat_rate = 0.9
     dp = 16
     tpot = 20
-    # The 128k/1k prefix90 run measured 1323.4 token/s, so the baseline keeps
-    # about 10% headroom on top of the -2% assertion tolerance.
+    # Measured 1323.4 token/s; baseline keeps ~10% headroom above -2% tolerance.
     output_token_throughput = 1200
 
     @classmethod
@@ -312,11 +297,10 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1k_Prefix90_20ms(
 
     @check_role(allowed_roles=["router"])
     def _generate_prefix0_dataset(self):
-        """Write the GSM8K dataset of the 16k/1k prefix cache 0 workload.
+        """Generate the 16k/1k GSM8K dataset in a dedicated file.
 
-        run_aisbench generates /tmp/datasets/test.jsonl only when the file is
-        missing, so that file keeps the input_len of the first workload run in
-        the job. A dedicated file keeps this workload independent of the order.
+        run_aisbench only creates /tmp/datasets/test.jsonl when missing, so a
+        separate file keeps this workload independent of run order.
         """
         generate_gsm8k_dataset(
             model_path=self.model_config.get("model_path"),
