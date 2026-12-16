@@ -3326,7 +3326,6 @@ class CommonKVReceiver(BaseKVReceiver):
         self.abort_notified: bool = False
         self._abort_generation: Optional[int] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
-        self.prefill_info: Optional[PrefillServerInfo] = None
         self._owns_bootstrap_room = not (
             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
         )
@@ -3542,12 +3541,6 @@ class CommonKVReceiver(BaseKVReceiver):
                 if self.kv_mgr.connection_pool.get(bootstrap_key) is bootstrap_infos:
                     del self.kv_mgr.connection_pool[bootstrap_key]
             self._connection_pool_entries.clear()
-            if (
-                self.prefill_info is not None
-                and self.kv_mgr.prefill_info_table.get(self.bootstrap_addr)
-                is self.prefill_info
-            ):
-                del self.kv_mgr.prefill_info_table[self.bootstrap_addr]
 
     def _get_bootstrap_info_from_server(
         self, prefill_dp_rank, prefill_cp_rank, target_tp_rank, target_pp_rank
@@ -3558,6 +3551,15 @@ class CommonKVReceiver(BaseKVReceiver):
             response = _get_bootstrap_session(self.bootstrap_addr).get(url, timeout=5)
             if response.status_code == 200:
                 bootstrap_info = response.json()
+                if (
+                    bootstrap_info.get("watermark_policy")
+                    != self.kv_mgr.kv_args.watermark_policy
+                ):
+                    logger.error(
+                        "Watermark policy mismatch with prefill %s",
+                        self.bootstrap_addr,
+                    )
+                    return None
                 bootstrap_info["pp_rank"] = int(target_pp_rank)
                 return bootstrap_info
             else:
@@ -4241,7 +4243,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 status=404,
             )
 
-        return web.json_response(dataclasses.asdict(bootstrap_info), status=200)
+        payload = dataclasses.asdict(bootstrap_info)
+        if self.watermark_policy is not None:
+            payload["watermark_policy"] = self.watermark_policy
+        return web.json_response(payload, status=200)
 
     async def _handle_register_dp_rank(self, request: web.Request):
         data = await request.json()

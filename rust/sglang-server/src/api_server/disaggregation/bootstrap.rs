@@ -29,6 +29,8 @@ const ROOM_SHARD_COUNT: usize = 64;
 struct PrefillRankInfo {
     rank_ip: String,
     rank_port: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watermark_policy: Option<String>,
 }
 
 /// Python's (`PrefillServerInfo`).
@@ -355,6 +357,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             PrefillRankInfo {
                 rank_ip: body.rank_ip.clone(),
                 rank_port: body.rank_port,
+                watermark_policy: body.watermark_policy.clone(),
             },
         );
         topo.registered_count += 1;
@@ -899,6 +902,58 @@ mod tests {
         }));
         assert_eq!(request(addr, "PUT", "/route", Some(&rank1)).0, 200);
         assert_eq!(sentinel_info(addr)["state_wire"], wire("window_4096", 4096));
+    }
+
+    #[test]
+    fn watermark_policy_must_match_across_prefill_ranks() {
+        let rank0_route =
+            "/route?prefill_dp_rank=0&prefill_cp_rank=0&target_tp_rank=0&target_pp_rank=0";
+        for (first, mismatches) in [
+            (Some("wm-a"), vec![Some("wm-b"), None]),
+            (None, vec![Some("wm-a")]),
+        ] {
+            let (_rt, addr) = start_on_free_port();
+            let mut r0 = serde_json::json!({"attn_tp_size": 2, "attn_tp_rank": 0});
+            if let Some(p) = first {
+                r0["watermark_policy"] = serde_json::json!(p);
+            }
+            assert_eq!(request(addr, "PUT", "/route", Some(&put_route(r0))).0, 200);
+
+            for bad in mismatches {
+                let mut r1 = serde_json::json!({"attn_tp_size": 2, "attn_tp_rank": 1});
+                if let Some(p) = bad {
+                    r1["watermark_policy"] = serde_json::json!(p);
+                }
+                let (status, body) = request(addr, "PUT", "/route", Some(&put_route(r1)));
+                assert_eq!(status, 400, "{body}");
+                assert!(body.contains("Watermark policies differ"), "{body}");
+            }
+            assert_eq!(request(addr, "GET", SENTINEL, None).0, 503);
+
+            let mut r1_ok = serde_json::json!({"attn_tp_size": 2, "attn_tp_rank": 1});
+            if let Some(p) = first {
+                r1_ok["watermark_policy"] = serde_json::json!(p);
+            }
+            assert_eq!(
+                request(addr, "PUT", "/route", Some(&put_route(r1_ok))).0,
+                200
+            );
+
+            let info = sentinel_info(addr);
+            let (status, rank_body) = request(addr, "GET", rank0_route, None);
+            assert_eq!(status, 200, "{rank_body}");
+            let rank_json: serde_json::Value = serde_json::from_str(&rank_body).unwrap();
+            match first {
+                Some(p) => {
+                    assert_eq!(info["watermark_policy"], p);
+                    assert_eq!(rank_json["watermark_policy"], p);
+                }
+                None => {
+                    assert!(info.get("watermark_policy").is_none());
+                    assert!(rank_json.get("watermark_policy").is_none());
+                }
+            }
+        }
     }
 
     /// System-dp topology derivation: with `system_dp_size > 1` the dp axis
