@@ -101,7 +101,14 @@ fn build_ctx(
     policies: &[Option<MediaUrlPolicy>],
     specs: Vec<WorkerSpec>,
 ) -> Arc<AppContext> {
-    let cfg = config(mm_prefetch);
+    build_ctx_with_config(config(mm_prefetch), policies, specs)
+}
+
+fn build_ctx_with_config(
+    cfg: Config,
+    policies: &[Option<MediaUrlPolicy>],
+    specs: Vec<WorkerSpec>,
+) -> Arc<AppContext> {
     let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
     let registry = Arc::new(WorkerRegistry::default());
     for (i, spec) in specs.into_iter().enumerate() {
@@ -385,32 +392,32 @@ async fn escaped_and_unusual_bodies_are_checked_before_dispatch() {
     assert_eq!(prefetch_total(&ctx, "blocked"), 2);
 }
 
+fn pd(prefill: &MockWorker, decode: &MockWorker) -> Vec<WorkerSpec> {
+    vec![
+        WorkerSpec {
+            id: WorkerId("p1".into()),
+            url: prefill.url.clone(),
+            mode: WorkerMode::Prefill,
+            model_ids: vec![ModelId("tiny".into())],
+            bootstrap_port: Some(8997),
+            ..Default::default()
+        },
+        WorkerSpec {
+            id: WorkerId("d1".into()),
+            url: decode.url.clone(),
+            mode: WorkerMode::Decode,
+            model_ids: vec![ModelId("tiny".into())],
+            ..Default::default()
+        },
+    ]
+}
+
 #[tokio::test]
 async fn pd_legs_receive_one_identical_rewritten_body() {
     let host = image_host(png(5)).await;
     let prefill = MockWorker::start(vec![]).await;
     let decode = MockWorker::start(vec![]).await;
-    let ctx = build_ctx(
-        enabled(),
-        &[open()],
-        vec![
-            WorkerSpec {
-                id: WorkerId("p1".into()),
-                url: prefill.url.clone(),
-                mode: WorkerMode::Prefill,
-                model_ids: vec![ModelId("tiny".into())],
-                bootstrap_port: Some(8997),
-                ..Default::default()
-            },
-            WorkerSpec {
-                id: WorkerId("d1".into()),
-                url: decode.url.clone(),
-                mode: WorkerMode::Decode,
-                model_ids: vec![ModelId("tiny".into())],
-                ..Default::default()
-            },
-        ],
-    );
+    let ctx = build_ctx(enabled(), &[open()], pd(&prefill, &decode));
     let app = build_router(ctx);
     let body = client_body(&format!("{}/blobs/a?sig=1", host.base));
     assert_eq!(post_chat(&app, &body).await.0, StatusCode::OK);
@@ -423,6 +430,40 @@ async fn pd_legs_receive_one_identical_rewritten_body() {
         json!(png_data_url(&png(5)))
     );
     assert!(sent.get("bootstrap_room").is_some());
+    assert_eq!(host.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pd_forwards_rendered_ids_with_prefetched_images() {
+    let host = image_host(png(7)).await;
+    let prefill = MockWorker::start(vec![]).await;
+    let decode = MockWorker::start(vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(enabled());
+    cfg.model.tokenizer_path = Some(crate::common::minimax_m3::image_tokenizer(dir.path()));
+    let ctx = build_ctx_with_config(cfg, &[open()], pd(&prefill, &decode));
+    let mut chat = json!({"model": "tiny", "messages": [{
+        "role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": format!("{}/a.png", host.base), "detail": "high"}},
+            {"type": "text", "text": "compare with"},
+            {"type": "image_url", "image_url": {"url": png_data_url(&png(8))}}
+        ]
+    }]});
+    let tokenizers = ctx.preprocessor.tokenizers();
+    let ids = tokenizers.encode_chat("tiny", &chat).unwrap();
+    let image = tokenizers.media_token_ids()[0];
+    assert_eq!(ids.iter().filter(|&&id| id == image).count(), 2);
+
+    let body = serde_json::to_vec(&chat).unwrap();
+    let app = build_router(ctx);
+    assert_eq!(post_chat(&app, &body).await.0, StatusCode::OK);
+    let sent = await_body(&prefill).await;
+    assert_eq!(sent, await_body(&decode).await);
+    let sent: Value = serde_json::from_slice(&sent).unwrap();
+    chat["messages"][0]["content"][0]["image_url"]["url"] = json!(png_data_url(&png(7)));
+    assert_eq!(sent["messages"], chat["messages"]);
+    assert_eq!(sent["input_ids"], json!(ids));
+    assert!(sent["bootstrap_room"].is_number());
     assert_eq!(host.hits.load(Ordering::SeqCst), 1);
 }
 

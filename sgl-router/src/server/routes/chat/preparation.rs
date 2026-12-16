@@ -71,10 +71,6 @@ impl Preprocessor {
         self.tokenizers.forwarding_scope(&model.0)
     }
 
-    fn forwards_image_ids(&self, scope: ForwardingScope) -> bool {
-        scope != ForwardingScope::Never && !self.disable_media_input_ids_forwarding
-    }
-
     /// The `/generate` body and response builder SGLang's OpenAI layer would use,
     /// or why the request goes to the engine's own route.
     fn lower_openai(
@@ -389,18 +385,17 @@ impl Preprocessor {
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let forwards_image_ids =
-            forwarding_scope.is_some_and(|scope| self.forwards_image_ids(scope));
         let (tokens, image_input_ids) = match parsed_body.as_ref() {
-            Some(parsed_body) => chat_tokens_for(
-                &self.tokenizers,
-                &model,
-                parsed_body,
-                mistral_common,
-                forwards_image_ids,
-            ),
+            Some(value) => chat_tokens_for(&self.tokenizers, &model, value, mistral_common),
             None => (None, None),
         };
+        // Media tags belong to the routing key only, regardless of the forwarding flags.
+        let input_tokens = match &image_input_ids {
+            Some(ids) => ids.len().max(1),
+            None => input_token_count(tokens.as_ref(), &body),
+        };
+        let image_input_ids = image_input_ids
+            .filter(|_| can_forward_input_ids && !self.disable_media_input_ids_forwarding);
         // Routing tokens can replace engine tokenization only for supported chat templates.
         let forwarding = forwarding_scope.map(|scope| {
             input_ids_forwarding(
@@ -410,10 +405,6 @@ impl Preprocessor {
                 image_input_ids.is_some(),
             )
         });
-        let input_tokens = match &image_input_ids {
-            Some(ids) => ids.len().max(1),
-            None => input_token_count(tokens.as_ref(), &body),
-        };
         let output_tokens = fields.requested_max_output_tokens();
         let streaming = fields.stream.unwrap_or(false);
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
@@ -2650,7 +2641,7 @@ mod tests {
         configure: impl FnOnce(&mut ModelConfig),
     ) -> Preprocessor {
         let mut ctx = crate::server::app_context::AppContext::stub();
-        ctx.config.model.tokenizer_path = Some(crate::tokenizer::minimax_image_model_dir(dir));
+        ctx.config.model.tokenizer_path = Some(crate::tokenizer::minimax_m3::image_tokenizer(dir));
         configure(&mut ctx.config.model);
         Preprocessor::new(
             &ctx.config.model,
@@ -2792,28 +2783,24 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            if expected == Forwarded {
-                assert_eq!(
-                    sent["input_ids"],
-                    json!(preprocessor
-                        .tokenizers()
-                        .encode_chat("stub-model", request)
-                        .unwrap()),
-                    "{case}"
-                );
-                continue;
-            }
-            assert_eq!(sent, *request, "{case}");
             if request == &body {
+                let tokenizer = preprocessor.tokenizers();
+                let ids = tokenizer.encode_chat("stub-model", request).unwrap();
+                assert_eq!(prepared.input_token_count, ids.len(), "{case}");
+                assert_eq!(prepared.sequence_token_count, ids.len(), "{case}");
                 assert_eq!(
                     prepared.tokens.as_ref().unwrap().ids,
-                    preprocessor
-                        .tokenizers()
+                    tokenizer
                         .encode_chat_for_routing("stub-model", request)
                         .unwrap(),
                     "{case}"
                 );
+                if expected == Forwarded {
+                    assert_eq!(sent["input_ids"], json!(ids), "{case}");
+                    continue;
+                }
             }
+            assert_eq!(sent, *request, "{case}");
         }
     }
 

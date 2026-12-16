@@ -283,37 +283,6 @@ fn check_image_chat(
     );
 }
 
-fn protects_placeholder_text(
-    fixture: &serde_json::Value,
-    reg: &TokenizerRegistry,
-    model: &str,
-) -> bool {
-    let tokenizer = reg.get(model).unwrap();
-    let placeholders = reg.media_token_ids();
-    let spellings: Vec<String> = placeholders
-        .iter()
-        .map(|&id| adapter::decode_complete(&tokenizer, &[id], false).unwrap())
-        .collect();
-    fixture["cases"].as_array().unwrap().iter().any(|case| {
-        case["error"].is_null()
-            && case.get("with_images").is_none()
-            && spellings
-                .iter()
-                .any(|spelling| case["request"]["messages"].to_string().contains(spelling))
-            && reg
-                .encode_chat(model, &case["request"])
-                .is_some_and(|ids| !ids.iter().any(|id| placeholders.contains(id)))
-    })
-}
-
-fn renders_images(fixture: &serde_json::Value) -> bool {
-    fixture["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|case| case["with_images"] == true && case["error"].is_null())
-}
-
 /// The router's own render and tokenization (`encode_chat`, continuation prefixes
 /// included) reproduce `rust/sglang-processor`'s parity fixtures, which SGLang's
 /// Python serving path wrote: the ids of every case it renders, and no ids where it
@@ -343,9 +312,15 @@ fn processor_fixture_parity() {
         };
         // One registry per server `--default-chat-template-kwargs`.
         let mut registries: HashMap<String, TokenizerRegistry> = HashMap::new();
-        for case in fixture["cases"].as_array().unwrap() {
-            // A server-side template override, or a render with images, is the processor's to check.
-            if case.get("chat_template").is_some() || case["with_images"] == true {
+        let cases = fixture["cases"].as_array().unwrap();
+        let has_image_cases = cases.iter().any(|case| {
+            case["with_images"] == true
+                && case["error"].is_null()
+                && case.get("chat_template").is_none()
+        });
+        for case in cases {
+            // Server-side template overrides are checked by the processor.
+            if case.get("chat_template").is_some() {
                 continue;
             }
             let defaults = case["default_chat_template_kwargs"].clone();
@@ -357,13 +332,20 @@ fn processor_fixture_parity() {
                 registry_with_defaults(model, tokenizer_path.clone(), defaults)
             });
             let name = format!("{model} {}", case["name"]);
-            let ids = reg.encode_chat(model, &case["request"]);
+            // Compare the actual forwarding candidate, never the routing-only image tags.
+            let ids = if case["with_images"] == true {
+                reg.encode_image_chat(model, &case["request"], false)
+                    .and_then(|(_, forwarded)| forwarded)
+            } else {
+                reg.encode_chat(model, &case["request"])
+            };
             if !case["error"].is_null() {
                 if refuses_images_as_text_only(case) && !reg.media_token_ids().is_empty() {
-                    if protects_placeholder_text(&fixture, reg, model) {
-                        check_image_chat(reg, model, &name, &case["request"], ids);
+                    if has_image_cases {
+                        // Image cases below check the exact token ids against Python.
+                        assert!(ids.is_some(), "{name}: image chat not rendered");
                     } else {
-                        assert!(renders_images(&fixture), "{name}: no image chat checked");
+                        check_image_chat(reg, model, &name, &case["request"], ids);
                     }
                 } else {
                     assert!(ids.is_none(), "{name}: SGLang rejects this request");

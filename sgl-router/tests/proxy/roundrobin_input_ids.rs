@@ -629,44 +629,10 @@ async fn qwen38_chat_lowers_to_generate() {
     }
 }
 
-const MINIMAX_IMAGE_TEMPLATE: &str = "{% for m in messages %}{% if m.content is string %}\
-    {{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[\
-    {% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}|{% endfor %}";
-
 fn minimax_image_config() -> (tempfile::TempDir, Config) {
-    let mut tokenizer: Value = serde_json::from_str(
-        &std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap(),
-    )
-    .unwrap();
-    for (id, content) in (257..).zip(["]<]image[>[", "]<]start of image[>[", "]<]end of image[>["])
-    {
-        tokenizer["added_tokens"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({
-                "id": id, "content": content, "special": true, "single_word": false,
-                "lstrip": false, "rstrip": false, "normalized": false
-            }));
-    }
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tokenizer.json");
-    std::fs::write(&path, tokenizer.to_string()).unwrap();
-    std::fs::write(
-        dir.path().join("tokenizer_config.json"),
-        json!({"chat_template": MINIMAX_IMAGE_TEMPLATE}).to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("config.json"),
-        json!({
-            "model_type": "minimax_m3_vl",
-            "architectures": ["MiniMaxM3SparseForConditionalGeneration"]
-        })
-        .to_string(),
-    )
-    .unwrap();
     let mut cfg = config();
-    cfg.model.tokenizer_path = Some(path.to_str().unwrap().into());
+    cfg.model.tokenizer_path = Some(crate::common::minimax_m3::image_tokenizer(dir.path()));
     (dir, cfg)
 }
 

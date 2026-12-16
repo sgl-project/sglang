@@ -485,58 +485,8 @@ impl TokenizerRegistry {
 }
 
 #[cfg(test)]
-pub(crate) const MINIMAX_IMAGE_TEMPLATE: &str =
-    "{% for m in messages %}{% if m.content is string %}\
-    {{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[\
-    {% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}|{% endfor %}";
-
-#[cfg(test)]
-pub(crate) const MINIMAX_IMAGE_TOKENS: [&str; 3] =
-    ["]<]image[>[", "]<]start of image[>[", "]<]end of image[>["];
-
-#[cfg(test)]
-pub(crate) fn minimax_image_model_dir(dir: &std::path::Path) -> String {
-    image_model_dir(
-        dir,
-        &MINIMAX_IMAGE_TOKENS,
-        serde_json::json!({ "chat_template": MINIMAX_IMAGE_TEMPLATE }),
-        Some(serde_json::json!({
-            "model_type": "minimax_m3_vl",
-            "architectures": ["MiniMaxM3SparseForConditionalGeneration"]
-        })),
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn image_model_dir(
-    dir: &std::path::Path,
-    tokens: &[&str],
-    tokenizer_config: serde_json::Value,
-    config: Option<serde_json::Value>,
-) -> String {
-    let mut tokenizer: serde_json::Value =
-        serde_json::from_str(include_str!("../../tests/fixtures/tiny_tokenizer.json")).unwrap();
-    for (id, content) in (257..).zip(tokens) {
-        tokenizer["added_tokens"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({
-                "id": id, "content": content, "special": true, "single_word": false,
-                "lstrip": false, "rstrip": false, "normalized": false
-            }));
-    }
-    let path = dir.join("tokenizer.json");
-    std::fs::write(&path, tokenizer.to_string()).unwrap();
-    std::fs::write(
-        dir.join("tokenizer_config.json"),
-        tokenizer_config.to_string(),
-    )
-    .unwrap();
-    if let Some(config) = config {
-        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
-    }
-    path.to_str().unwrap().to_owned()
-}
+#[path = "../../tests/fixtures/minimax_m3.rs"]
+pub(crate) mod minimax_m3;
 
 #[cfg(test)]
 mod tests {
@@ -898,7 +848,7 @@ mod tests {
     fn minimax_image_token_loads_with_its_chat_formatter() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = cfg();
-        config.model.tokenizer_path = Some(minimax_image_model_dir(dir.path()));
+        config.model.tokenizer_path = Some(minimax_m3::image_tokenizer(dir.path()));
         let reg = TokenizerRegistry::load_from_config(&config).unwrap();
         let tokenizer = reg.get("tiny").unwrap();
         let image = tokenizer.token_to_id("]<]image[>[").unwrap().unwrap();
@@ -906,10 +856,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut config = cfg();
-        config.model.tokenizer_path = Some(image_model_dir(
+        config.model.tokenizer_path = Some(minimax_m3::image_model_dir(
             dir.path(),
-            &MINIMAX_IMAGE_TOKENS,
-            serde_json::json!({ "chat_template": MINIMAX_IMAGE_TEMPLATE }),
+            &minimax_m3::IMAGE_TOKENS,
+            serde_json::json!({ "chat_template": minimax_m3::IMAGE_TEMPLATE }),
             None,
         ));
         let reg = TokenizerRegistry::load_from_config(&config).unwrap();
@@ -920,7 +870,7 @@ mod tests {
     fn image_chat_routes_tagged_and_forwards_untagged_ids() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = cfg();
-        cfg.model.tokenizer_path = Some(minimax_image_model_dir(dir.path()));
+        cfg.model.tokenizer_path = Some(minimax_m3::image_tokenizer(dir.path()));
         let reg = TokenizerRegistry::load_from_config(&cfg).unwrap();
         let image = reg.media_token_ids()[0];
         let chat = serde_json::json!({"messages": [{"role": "user", "content": [

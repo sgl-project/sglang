@@ -101,14 +101,15 @@ pub fn is_image_chat(value: &serde_json::Value) -> bool {
     images
 }
 
-pub fn chat_tokens_for(
+/// Return tagged routing ids and, for supported image chats, the untagged
+/// prompt. Load accounting needs the latter even when forwarding is disabled.
+pub(crate) fn chat_tokens_for(
     tokenizers: &TokenizerRegistry,
     model_id: &ModelId,
     value: &serde_json::Value,
     mistral_common: bool,
-    forwards_images: bool,
 ) -> (Option<RequestTokens>, Option<Vec<u32>>) {
-    if !forwards_images || has_caller_input_ids(value) || !is_image_chat(value) {
+    if has_caller_input_ids(value) || !is_image_chat(value) {
         return (
             request_tokens_for_worker(tokenizers, model_id, value, mistral_common),
             None,

@@ -1001,6 +1001,7 @@ fn request_effort(request: &JsonValue) -> Option<JsonValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tokenizer::minimax_m3;
     use serde_json::json;
 
     const SIMPLE_TEMPLATE: &str = "{{ bos_token }}{% for m in messages %}<|{{ m['role'] }}|>\n{{ m['content'] }}<|end|>\n{% endfor %}{% if add_generation_prompt %}<|assistant|>\n{% endif %}";
@@ -1640,21 +1641,14 @@ mod tests {
         super::super::adapter::load(path.to_str().unwrap()).unwrap()
     }
 
-    const MINIMAX_IMAGE_TEMPLATE: &str = "{% for m in messages %}{% if m.content is string %}\
-        {{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[\
-        {% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}|{% endfor %}";
-
     fn image_part(url: &str) -> JsonValue {
         json!({"type": "image_url", "image_url": {"url": url}})
     }
 
     fn minimax_image_formatter(dir: &std::path::Path) -> (ChatFormatter, Arc<Tokenizer>) {
-        let tokenizer = image_tokenizer(
-            dir,
-            &["]<]image[>[", "]<]start of image[>[", "]<]end of image[>["],
-        );
+        let tokenizer = image_tokenizer(dir, &minimax_m3::IMAGE_TOKENS);
         let formatter = ChatFormatter::from_tokenizer_config_with_type(
-            json!({ "chat_template": MINIMAX_IMAGE_TEMPLATE }),
+            json!({ "chat_template": minimax_m3::IMAGE_TEMPLATE }),
             None,
             Some("minimax_m3_vl"),
         )
@@ -1702,7 +1696,7 @@ mod tests {
             formatter.with_image_token(&without_token).image_token(),
             None
         );
-        let other = jinja(json!({ "chat_template": MINIMAX_IMAGE_TEMPLATE }));
+        let other = jinja(json!({ "chat_template": minimax_m3::IMAGE_TEMPLATE }));
         let (_, tokenizer) = minimax_image_formatter(dir.path());
         assert_eq!(other.with_image_token(&tokenizer).image_token(), None);
     }
