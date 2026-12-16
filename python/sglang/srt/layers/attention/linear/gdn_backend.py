@@ -1035,17 +1035,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ]
             )
             # Pin GDN head dims before advertising packed checkpoints so
-            # unsupported geometries keep FLA's per-chunk plan.
+            # unsupported geometries keep FLA's per-chunk plan. Kernel unit
+            # tests build this backend with __new__ and have no model runner;
+            # leave the dims unpinned so the test's checkpoint override decides.
             extend_kernel = self.kernel_dispatcher.extend_kernel
+            model_runner = getattr(self, "_model_runner", None)
             if (
-                isinstance(extend_kernel, TritonGDNKernel)
+                model_runner is not None
+                and isinstance(extend_kernel, TritonGDNKernel)
                 and getattr(extend_kernel, "_opt_gdn_head_k", None) is None
             ):
                 from sglang.srt.layers.radix_linear_attention import (
                     RadixLinearAttention,
                 )
 
-                for module in self._model_runner.model.modules():
+                for module in model_runner.model.modules():
                     if isinstance(module, RadixLinearAttention):
                         extend_kernel._opt_gdn_head_k = int(module.head_k_dim)
                         extend_kernel._opt_gdn_head_v = int(module.head_v_dim)
