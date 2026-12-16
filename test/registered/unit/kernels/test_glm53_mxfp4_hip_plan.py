@@ -39,14 +39,18 @@ class TestGLM53MXFP4HipPlan(CustomTestCase):
                     torch.zeros((1000, heads, 64), dtype=torch.bfloat16),
                 )
                 fixtures = (
-                    q, q_rope,
+                    q,
+                    q_rope,
                     torch.empty((64, 256), dtype=torch.uint8),
                     torch.empty((64, 16), dtype=torch.uint8),
                     torch.empty((64, 64), dtype=torch.bfloat16),
                     torch.zeros((1000, 1024), dtype=torch.int32),
                 )
                 out = torch.empty(shape, dtype=torch.bfloat16)
-                workspace = mock.Mock(partials=torch.empty((4096, 16, 512)), no_sink=torch.empty((0,), dtype=torch.bfloat16))
+                workspace = mock.Mock(
+                    partials=torch.empty((4096, 16, 512)),
+                    no_sink=torch.empty((0,), dtype=torch.bfloat16),
+                )
                 launches = []
 
                 class Module:
@@ -59,7 +63,10 @@ class TestGLM53MXFP4HipPlan(CustomTestCase):
                         launches.append((args[-4], args[-3]))
 
                 def launch(*args, **kwargs):
-                    self.assertEqual(set(kwargs), {'plan', 'role', 'sink', 'out', 'softmax_scale', 'workspace'})
+                    self.assertEqual(
+                        set(kwargs),
+                        {'plan', 'role', 'sink', 'out', 'softmax_scale', 'workspace'},
+                    )
                     launches.append((kwargs["plan"], kwargs["role"]))
 
                 with (
