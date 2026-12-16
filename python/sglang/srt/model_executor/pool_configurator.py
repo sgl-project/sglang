@@ -494,7 +494,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     draft_indexer_size *= dcp_size
                     self._cell_size += draft_kv_size + draft_indexer_size
                 else:
-                    draft_kv_size = self._mha_draft_kv_size(
+                    draft_kv_size = self._non_dsa_draft_kv_size(
                         kvc=kvc,
                         num_layers=int(num_layers),
                         draft_num_layers=draft_num_layers,
@@ -785,7 +785,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         )
         return cell_size
 
-    def _mha_draft_kv_size(
+    def _non_dsa_draft_kv_size(
         self,
         *,
         kvc: KVCacheConfigurator,
@@ -798,10 +798,21 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         model_config = kvc.model_config
         draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
         if draft_kv_cache_dtype != kvc.kv_cache_dtype:
-            # Unscaled per-head K/V; a packed FP4 draft is overcounted 2x, which is safe.
+            if kvc.use_mla_backend:
+                from sglang.srt.mem_cache.kv_cache_configurator import (
+                    calculate_mla_kv_cache_dim,
+                )
+
+                layer_dim = calculate_mla_kv_cache_dim(
+                    model_config=model_config, kv_cache_dtype=draft_kv_cache_dtype
+                )
+            else:
+                layer_dim = model_config.get_num_kv_heads(
+                    get_parallel().attn_tp_size
+                ) * (model_config.head_dim + model_config.v_head_dim)
+            # Unscaled elements; a packed FP4 draft is overcounted 2x, which is safe.
             return (
-                model_config.get_num_kv_heads(get_parallel().attn_tp_size)
-                * (model_config.head_dim + model_config.v_head_dim)
+                layer_dim
                 * torch._utils._element_size(draft_kv_cache_dtype)
                 * draft_num_layers
             )
