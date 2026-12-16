@@ -36,6 +36,7 @@ _l42_zero_gate = None
 _MTP_FC_ROUTE = os.environ.get("SGLANG_Q38_MTP_FC_ROUTE", "0") == "1"
 # LLK3 I1a (q38_ab key, read per call): norms + fc_embedding + fc_hidden + add as one CuTe DSL launch (T <= 4 rows)
 _I1A = os.environ.get("SGLANG_Q38_MTP_I1A", "0") == "1"
+from sglang.kernels.ops.speculative import q38_mtp_input_fused as i1a  # noqa: E402  (q38_ab sets i1a.IMPL)
 _I1A_LOGGED: set = set()
 
 
@@ -139,8 +140,6 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         if _I1A and not _HEAD_GEMM_FOLD and not _L44_ELFOLD and self.hc_count == 4:
-            from sglang.kernels.ops.speculative import q38_mtp_input_fused as i1a
-
             ws = (self.fc_embedding.weight, self.fc_hidden.weight)
             if i1a.eligible(input_embeds, hidden_states) and all(
                 w.dtype == torch.bfloat16 and w.is_contiguous() and w.shape == (2560, 2560) for w in ws

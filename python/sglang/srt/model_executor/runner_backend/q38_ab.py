@@ -157,6 +157,7 @@ KEYS = {
     "Q38_GDN_INPROJ_CONV": [],
     # LLK3 I1a fused MTP input kernel: _fuse_residual_linear_shared reads _I1A per call
     "SGLANG_Q38_MTP_I1A": [("sglang.srt.models.qwen4_exp_mtp", "_I1A", _b())],
+    "SGLANG_LLK3_I1A_IMPL": [("sglang.kernels.ops.speculative.q38_mtp_input_fused", "IMPL", lambda v: v or "warp")],
     # LLK3 I1b extend-boundary fold: run_once reads _EXTEND_FOLD at each capture (0 native argmax, 1 fold, 2 + BF16 logits)
     "SGLANG_Q38_EXTEND_FOLD": [("sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner", "_EXTEND_FOLD",
                                 lambda v: int(v or 0))],
