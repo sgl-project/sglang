@@ -156,6 +156,8 @@ class _TpSumFold(TA._Kernel):
         super().__init__(rank, TA.TP_SUM_CHUNK, True, True, False, True, TA.TP_SUM_MAX_ROWS, pub)
         self.npin = npin
         self.warps = self.threads // 32
+        # AR1 rig-only probe (unset = served order): late_loads | late_trigger
+        self.variant = os.environ.get("AR1_FOLD_VARIANT", "")
         assert (self.hidden // self.chunk) * self.warps == NPP and self.hidden == H
 
     @cute.jit
@@ -175,17 +177,23 @@ class _TpSumFold(TA._Kernel):
         col = (cta * Int32(self.threads) + tidx) * Int32(8)
         w1 = load_w1(normw, col)
         cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.variant != "late_trigger"):
+            cute.arch.griddepcontrol_launch_dependents()
         bufs = [b0, b1, b2, b3]
-        rvs, pvs = fold_loads(self.npin, row, col, res, part)
+        if cutlass.const_expr(self.variant != "late_loads"):
+            rvs, pvs = fold_loads(self.npin, row, col, res, part)
         local = TA._plain_partial(self, x, x_row_bytes, row, col)
         if cutlass.const_expr(not self.pub):
             TA._publish(self, local, bufs, slot, row, col)
         y8 = _reduce_fold(self, local, bufs, slot, row, col, out)
+        if cutlass.const_expr(self.variant == "late_loads"):
+            rvs, pvs = fold_loads(self.npin, row, col, res, part)
         sq = fold_epilogue(self.npin, y8, row, col, w1, rvs, pvs, comb, yw)
         if tidx % Int32(32) == Int32(0):
             slot_ss = cta * Int32(self.warps) + tidx // Int32(32)
             _store_ss(ss, row, slot_ss, sq)
+        if cutlass.const_expr(self.variant == "late_trigger"):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 _TP_FOLD: dict = {}
