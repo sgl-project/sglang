@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.runtime_context import (
     get_parallel,
@@ -746,6 +748,49 @@ class TestAllSWAConfigurator(CustomTestCase):
 
 class TestEagleConfigurator(CustomTestCase):
     """EAGLE: draft KV cache must be accounted for so total allocation fits in budget."""
+
+    def test_mha_draft_is_charged_at_its_own_kv_dtype_without_index_bytes(self):
+        """A BF16 MTP draft next to a narrower target KV cache, or a target with an
+        SDSA index cache the dense draft lacks, must be charged its own bytes."""
+        from sglang.srt.model_executor import pool_configurator
+
+        mr = _make_model_runner(
+            self,
+            num_kv_heads=4,
+            head_dim=64,
+            v_head_dim=64,
+            num_layers=8,
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=1,
+            speculative_num_draft_tokens=2,
+            speculative_eagle_topk=1,
+        )
+        mr.kv_cache_dtype = torch.float8_e4m3fn
+        mr.spec_algorithm.is_eagle.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 1
+        target_kv, index_bytes = 8 * 4 * 128, 100
+        for draft_dtype, draft_kv in (
+            (torch.bfloat16, 4 * 128 * 2),
+            (torch.float8_e4m3fn, 4 * 128),
+        ):
+            with (
+                self.subTest(draft_dtype=draft_dtype),
+                mock_cpu_env(),
+                patch("torch._utils._element_size", side_effect=lambda d: d.itemsize),
+                patch.object(
+                    pool_configurator,
+                    "_eagle_draft_kv_cache_dtype",
+                    return_value=draft_dtype,
+                ),
+                patch.object(
+                    pool_configurator.DefaultPoolConfigurator,
+                    "_compute_sdsa_cell_size",
+                    return_value=index_bytes,
+                ),
+            ):
+                cfg = pool_configurator.DefaultPoolConfigurator(mr)
+                self.assertEqual(cfg._cell_size, target_kv + index_bytes + draft_kv)
 
     def test_eagle_does_not_exceed_budget(self):
         """Total memory (target + draft KV cache) must not exceed available."""
