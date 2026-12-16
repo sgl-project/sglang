@@ -29,6 +29,8 @@ from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.parser.template_detection import (  # noqa: E402
     detect_inline_system_support,
 )
+from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
+from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -247,6 +249,18 @@ class TestAnthropicServing(unittest.TestCase):
 {%- endif -%}
 {%- endfor -%}
 """
+
+    def setUp(self):
+        super().setUp()
+        self._publish_serving(enable_cache_report=True)
+        self.addCleanup(reset_context)
+
+    def _publish_serving(self, *, enable_cache_report):
+        reset_context()
+        publish(
+            ServerArgs(model_path="dummy", enable_cache_report=enable_cache_report),
+            role="tokenizer",
+        )
 
     def _serving(self, stream_lines=None, chat_template=None):
         return AnthropicServing(_FakeOpenAIServingChat(stream_lines, chat_template))
@@ -828,6 +842,51 @@ class TestAnthropicServing(unittest.TestCase):
         anthropic_response = self._serving()._convert_response(response)
         body = anthropic_response.model_dump(exclude_none=True)
         self.assertEqual(body["usage"]["cache_read_input_tokens"], 0)
+
+    def test_media_usage_omits_cache_read_without_cache_report(self):
+        """Without --enable-cache-report the cached count is unknown, so a media
+        request must omit cache_read_input_tokens rather than report 0."""
+        self._publish_serving(enable_cache_report=False)
+        start_usage = {"prompt_tokens": 20, "completion_tokens": 0, "total_tokens": 20}
+        media_usage = {
+            "prompt_tokens": 20,
+            "completion_tokens": 1,
+            "total_tokens": 21,
+            "prompt_tokens_details": {"cached_tokens": 0, "image_tokens": 16},
+        }
+        serving = self._serving(
+            [
+                _chunk([_choice({"role": "assistant", "content": ""})]),
+                _chunk([_choice({"content": "ok"})], usage=start_usage),
+                _chunk([_choice({}, finish_reason="stop")]),
+                _chunk([], usage=media_usage),
+                "data: [DONE]\n\n",
+            ]
+        )
+        events = asyncio.run(
+            _collect_anthropic_events(serving, self._anthropic_request())
+        )
+        message_start = next(e for e in events if e["type"] == "message_start")
+        self.assertEqual(message_start["message"]["usage"]["input_tokens"], 20)
+        self.assertNotIn("cache_read_input_tokens", message_start["message"]["usage"])
+
+        response = ChatCompletionResponse.model_validate(
+            {
+                "id": "chatcmpl-test",
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": media_usage,
+            }
+        )
+        body = self._serving()._convert_response(response).model_dump(exclude_none=True)
+        self.assertEqual(body["usage"]["input_tokens"], 20)
+        self.assertNotIn("cache_read_input_tokens", body["usage"])
 
     def test_non_streaming_error_with_non_json_body(self):
         """Non-JSON upstream error body falls back to body[:500] as the message (for 4xx)."""

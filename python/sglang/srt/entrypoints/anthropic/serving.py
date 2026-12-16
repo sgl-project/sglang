@@ -83,6 +83,7 @@ from sglang.srt.entrypoints.search.web_tools import (
     split_web_tool_calls,
 )
 from sglang.srt.observability.req_time_stats import monotonic_time
+from sglang.srt.runtime_context import get_serving
 
 logger = logging.getLogger(__name__)
 
@@ -157,9 +158,9 @@ def _anthropic_usage_from_openai(
     usage_fields: dict[str, int] = {}
     if include_input:
         usage_fields["input_tokens"] = _anthropic_input_tokens(usage)
-        # prompt_tokens_details exists with --enable-cache-report or for media inputs;
-        # without it the cached count is unknown, so the field is omitted, not 0.
-        if usage.prompt_tokens_details is not None:
+        # The cached count is known only with --enable-cache-report; media inputs
+        # set prompt_tokens_details without it, so omit the field rather than 0.
+        if get_serving().enable_cache_report:
             usage_fields["cache_read_input_tokens"] = _cached_prompt_tokens(usage)
     if include_output:
         usage_fields["output_tokens"] = (
