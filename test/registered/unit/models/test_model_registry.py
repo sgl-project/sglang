@@ -40,6 +40,14 @@ FAKE_PACKAGES = {
 EXTERNAL_MODELS = {"ExternalArch": _ExternalModel, "SharedArch": _ExternalOverride}
 
 
+class TestEmptyModelRegistry(CustomTestCase):
+    def test_empty_registry_reports_discovery_failure(self):
+        """Failed imports used to report an unsupported Transformers fallback."""
+        registry = _ModelRegistry()
+        with self.assertRaisesRegex(ValueError, "Qwen3ForCausalLM.*no models.*import"):
+            registry.resolve_model_cls(["Qwen3ForCausalLM"])
+
+
 class TestLazyDefaultModels(CustomTestCase):
     def setUp(self):
         self.import_calls = []

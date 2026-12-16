@@ -104,6 +104,12 @@ class _ModelRegistry:
                 return model_cls, first_arch
 
         self._load_default_models()
+        if not self.models:
+            raise ValueError(
+                f"Cannot resolve {architectures} because no models were registered. "
+                "Check the preceding model import warnings and "
+                "SGLANG_DISABLED_MODEL_ARCHS."
+            )
         architectures = self._normalize_archs(architectures)
 
         for arch in architectures:
