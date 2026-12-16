@@ -33,6 +33,9 @@ pub(super) fn rewrite_decode_body_image_sizes(body: &Bytes) -> Option<Bytes> {
 
 fn rewrite_decode_body_inner(body: &[u8]) -> Option<Bytes> {
     let mut value: Value = serde_json::from_slice(body).ok()?;
+    if !is_request_eligible(&value) {
+        return None;
+    }
     let messages = value.get_mut("messages")?.as_array_mut()?;
     let mut rewritten = 0usize;
 
@@ -65,6 +68,21 @@ fn rewrite_decode_body_inner(body: &[u8]) -> Option<Bytes> {
         return None;
     }
     serde_json::to_vec(&value).ok().map(Bytes::from)
+}
+
+fn is_request_eligible(value: &Value) -> bool {
+    let has_non_null = |key: &str| value.get(key).is_some_and(|v| !v.is_null());
+    if has_non_null("session_id") || has_non_null("session_params") {
+        return false;
+    }
+    if value
+        .get("need_wait_for_mm_inputs")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return false;
+    }
+    true
 }
 
 fn data_url_to_image_size_uri(url: &str) -> Option<String> {
@@ -133,13 +151,49 @@ pub(crate) fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+fn apply_exif_orientation(w: u32, h: u32, orientation: Option<u16>) -> (u32, u32) {
+    match orientation {
+        Some(5..=8) => (h, w),
+        _ => (w, h),
+    }
+}
+
 fn parse_png(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
         return None;
     }
     let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
     let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
-    Some((width, height))
+
+    // Walk PNG chunks to detect any `eXIf` chunk (which may appear before or
+    // after IDAT). If `eXIf` is present, apply its TIFF orientation; if a
+    // malformed `eXIf` chunk is encountered, fail safe and return `None`.
+    let mut pos = 8usize;
+    let mut orientation = None;
+    while pos + 12 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(chunk_len)?;
+        let next_pos = data_end.checked_add(4)?;
+        if next_pos > bytes.len() {
+            break;
+        }
+        if chunk_type == b"eXIf" {
+            let chunk = &bytes[data_start..data_end];
+            let tiff = chunk.strip_prefix(b"Exif\0\0").unwrap_or(chunk);
+            orientation = parse_tiff_orientation(tiff);
+            if orientation.is_none() && parse_tiff_header_valid(tiff).is_none() {
+                return None;
+            }
+            break;
+        }
+        if chunk_type == b"IEND" {
+            break;
+        }
+        pos = next_pos;
+    }
+    Some(apply_exif_orientation(width, height, orientation))
 }
 
 fn parse_gif(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -192,7 +246,35 @@ fn parse_webp(bytes: &[u8]) -> Option<(u32, u32)> {
         b"VP8X" => {
             let w = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1;
             let h = u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1;
-            Some((w, h))
+            let has_exif = (bytes[20] & 0x08) != 0;
+            if !has_exif {
+                return Some((w, h));
+            }
+            // Walk RIFF chunks after the 12-byte header to find the `EXIF` chunk.
+            let mut pos = 12usize;
+            while pos + 8 <= bytes.len() {
+                let fourcc = &bytes[pos..pos + 4];
+                let chunk_len =
+                    u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+                let data_start = pos + 8;
+                let data_end = data_start.checked_add(chunk_len)?;
+                if data_end > bytes.len() {
+                    return None;
+                }
+                if fourcc == b"EXIF" {
+                    let chunk = &bytes[data_start..data_end];
+                    let tiff = chunk.strip_prefix(b"Exif\0\0").unwrap_or(chunk);
+                    let orient = parse_tiff_orientation(tiff);
+                    if orient.is_none() && parse_tiff_header_valid(tiff).is_none() {
+                        return None;
+                    }
+                    return Some(apply_exif_orientation(w, h, orient));
+                }
+                // RIFF chunks are padded to even byte boundaries.
+                pos = data_end.checked_add(chunk_len & 1)?;
+            }
+            // EXIF flag was set but no EXIF chunk was found — fail safe.
+            None
         }
         _ => None,
     }
@@ -251,11 +333,7 @@ fn parse_jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 
     let (w, h) = dims?;
-    // EXIF orientations 5, 6, 7, 8 transpose width and height (90° / 270° rotation).
-    match exif_orientation {
-        Some(5..=8) => Some((h, w)),
-        _ => Some((w, h)),
-    }
+    Some(apply_exif_orientation(w, h, exif_orientation))
 }
 
 fn is_jpeg_sof_marker(marker: u8) -> bool {
@@ -268,6 +346,11 @@ fn is_jpeg_sof_marker(marker: u8) -> bool {
 /// Extract TIFF IFD0 tag `0x0112` (Orientation) from a JPEG APP1 Exif segment.
 fn parse_exif_orientation(seg: &[u8]) -> Option<u16> {
     let tiff = seg.strip_prefix(b"Exif\0\0")?;
+    parse_tiff_orientation(tiff)
+}
+
+/// Validate a raw TIFF header (`II\x2a\x00` or `MM\x00\x2a`) and return `Some(())`.
+fn parse_tiff_header_valid(tiff: &[u8]) -> Option<()> {
     if tiff.len() < 8 {
         return None;
     }
@@ -276,6 +359,18 @@ fn parse_exif_orientation(seg: &[u8]) -> Option<u16> {
         b"MM" => false,
         _ => return None,
     };
+    let magic = if le {
+        u16::from_le_bytes([tiff[2], tiff[3]])
+    } else {
+        u16::from_be_bytes([tiff[2], tiff[3]])
+    };
+    (magic == 42).then_some(())
+}
+
+/// Extract TIFF IFD0 tag `0x0112` (Orientation) from a raw TIFF payload.
+fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
+    parse_tiff_header_valid(tiff)?;
+    let le = &tiff[0..2] == b"II";
     let read_u16 = |off: usize| -> Option<u16> {
         let b: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
         Some(if le {
@@ -292,9 +387,6 @@ fn parse_exif_orientation(seg: &[u8]) -> Option<u16> {
             u32::from_be_bytes(b)
         })
     };
-    if read_u16(2)? != 42 {
-        return None;
-    }
     let ifd0 = read_u32(4)? as usize;
     let count = read_u16(ifd0)? as usize;
     for i in 0..count {
@@ -421,6 +513,108 @@ mod tests {
         assert_eq!(iu["max_long_side_pixel"], 1024);
         assert_eq!(parsed["input_ids"], json!([1, 2, 3]));
         assert_eq!(parsed["bootstrap_room"], 7);
+    }
+
+    fn make_tiff_orientation(orient: u16) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&orient.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff
+    }
+
+    fn make_png_with_exif(w: u32, h: u32, orient: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        // IHDR chunk (13 bytes + 4-byte dummy CRC)
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&[8, 2, 0, 0, 0]);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        // eXIf chunk
+        let tiff = make_tiff_orientation(orient);
+        out.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+        out.extend_from_slice(b"eXIf");
+        out.extend_from_slice(&tiff);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        // IEND
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out
+    }
+
+    fn make_webp_vp8x_with_exif(w: u32, h: u32, orient: u16) -> Vec<u8> {
+        let tiff = make_tiff_orientation(orient);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WEBP");
+        // VP8X chunk (10 bytes): flags byte has bit 3 (0x08 = EXIF) set.
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.extend_from_slice(&[0x08, 0, 0, 0]);
+        body.extend_from_slice(&(w - 1).to_le_bytes()[0..3]);
+        body.extend_from_slice(&(h - 1).to_le_bytes()[0..3]);
+        // EXIF chunk
+        body.extend_from_slice(b"EXIF");
+        body.extend_from_slice(&(tiff.len() as u32).to_le_bytes());
+        body.extend_from_slice(&tiff);
+        if tiff.len() & 1 == 1 {
+            body.push(0);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn parses_png_and_webp_exif_rotation() {
+        assert_eq!(
+            parse_image_dimensions(&make_png_with_exif(560, 280, 6)),
+            Some((280, 560))
+        );
+        assert_eq!(
+            parse_image_dimensions(&make_webp_vp8x_with_exif(560, 280, 6)),
+            Some((280, 560))
+        );
+    }
+
+    #[test]
+    fn skips_when_session_or_wait_for_mm_inputs_present() {
+        let png = make_png_header(100, 100);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        for extra in [
+            json!({"session_id": "s1"}),
+            json!({"session_params": {"id": "s1"}}),
+            json!({"need_wait_for_mm_inputs": true}),
+        ] {
+            let mut req = json!({
+                "model": "m",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}
+                    ]
+                }]
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                req.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+            let body = Bytes::from(serde_json::to_vec(&req).unwrap());
+            assert!(
+                rewrite_decode_body_image_sizes(&body).is_none(),
+                "should skip for {extra}"
+            );
+        }
     }
 
     #[test]
