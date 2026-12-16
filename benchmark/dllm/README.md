@@ -2,13 +2,15 @@
 
 ## FDFO overlap
 
-First-done-first-out (FDFO) decoding schedules one denoising step per forward. With overlap enabled, the CPU can submit step N+1 before reading result N. The GPU still runs the two steps in order.
+First-done-first-out (FDFO) decoding returns to the scheduler after each denoising step. As in [AR decoding](https://www.lmsys.org/blog/2024-12-04-sglang-v0-4/), the CPU can queue N+1 before reading result N. Here the GPU carries a whole block of tokens and any per-block algorithm state.
 
-![Request B carries its tokens and state from row 1 to row 0 while the CPU reads the previous batch.](fdfo-overlap.svg)
+![CPU and GPU timelines for AR and FDFO. With overlap, the CPU queues B and C while the GPU finishes A and B. A separate stream copies the previous result to the CPU.](fdfo-overlap.svg)
 
-1. **Decide which rows can advance.** A may finish, so it waits for its completion bit. B has a mutable mask. Even if step N fills it, another forward must write the final KV.
-2. **Build the next batch.** [`run_overlap`](../../python/sglang/srt/dllm/overlap.py) keeps B’s updated tokens and state on its `DllmBlock`. On the forward stream, `resolve_dllm_inputs` and [`gather_device_state`](../../python/sglang/srt/dllm/algorithm/base.py) assemble B and C in fresh storage. The copy stream can still read A and B.
-3. **Commit the result.** [`process_batch_result_dllm`](../../python/sglang/srt/dllm/mixin/scheduler.py) checks the block identity captured at launch and ignores stale results. An unfinished block retains its KV reservation.
+1. **Choose requests.** In `[A, B]`, A might finish. B has a mutable mask in its input to N. Even if N fills it, another forward must write KV for the new token. The CPU can queue `[B, C]` while A waits.
+2. **Assemble the next inputs.** B moves from the second row to the first. [`DllmBlock`](../../python/sglang/srt/dllm/overlap.py) keeps B’s tokens and state with its request. The forward stream runs N’s update before gathering B and initializing C in fresh buffers. The copy stream can still read N’s buffers.
+3. **Process N in its original order.** The [CPU result handler](../../python/sglang/srt/dllm/mixin/scheduler.py) waits for `copy_done` and checks each block’s identity. It ignores stale results and retains unfinished blocks’ KV reservations.
+
+The current CUDA path uses one `block_size` per row for both prompt and denoising blocks. Batch size and membership can change. Algorithms with separate context encoding use a different path.
 
 ### Check scheduling on CPU
 
@@ -48,10 +50,10 @@ The default fixes output length. Use `--respect-eos` for normal stopping. This S
 
 ### Algorithm interface
 
-For fixed-width CUDA FDFO, [`DeviceStepAlgorithm`](../../python/sglang/srt/dllm/algorithm/base.py) shares the denoising step across synchronous and overlapped execution.
+Implement [`DeviceStepAlgorithm`](../../python/sglang/srt/dllm/algorithm/base.py) once for synchronous and overlapped execution. The runtime handles row reordering, stream synchronization and KV lifetime.
 
 - `step_device` updates tokens on the GPU and returns a boolean per row. Report completion only after a forward has written KV for the final tokens.
-- `init_device_state` is optional. [LowConfidence](../../python/sglang/srt/dllm/algorithm/low_confidence.py) needs only token IDs. [JointThreshold](../../python/sglang/srt/dllm/algorithm/joint_threshold.py) also keeps the original prompt mask, edit count and completion flag.
+- `init_device_state` optionally returns tensors with a leading batch dimension. [LowConfidence](../../python/sglang/srt/dllm/algorithm/low_confidence.py) needs only token IDs. [JointThreshold](../../python/sglang/srt/dllm/algorithm/joint_threshold.py) also keeps the original prompt mask, edit count and completion flag.
 - `can_lookahead` defaults to false. Use `while_masked` only when a mutable mask guarantees another forward.
 
 ## DiffusionGemma serving measurements
