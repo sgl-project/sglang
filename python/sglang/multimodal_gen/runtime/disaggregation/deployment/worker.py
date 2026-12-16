@@ -42,21 +42,10 @@ from sglang.srt.observability.trace import TraceNullContext
 logger = init_logger(__name__)
 
 
-def _device_module(device=None):
-    # CPU workers stay on torch.cuda because the unit tests run a worker on CPU and
-    # monkeypatch torch.cuda.
-    if device is None:
-        device = current_platform.device_type
-    device_type = torch.device(device).type
-    if device_type in ("cuda", "cpu"):
-        return torch.cuda
-    return torch.get_device_module(device_type)
-
-
-def run_partition(scheduler, req, device=None):
+def run_partition(scheduler, req, device_module):
     """collect every rank's status before the root advertises a result"""
     error = None
-    _device_module(device).reset_peak_memory_stats()
+    device_module.reset_peak_memory_stats()
     try:
         result = scheduler.worker.forward_request(req)
         if isinstance(result, OutputBatch):
@@ -65,7 +54,7 @@ def run_partition(scheduler, req, device=None):
             req.extra["_deployment_result"] = result
     except Exception as exc:
         error = str(exc) or type(exc).__name__
-    peak = _device_module(device).max_memory_reserved() / (1024**2)
+    peak = device_module.max_memory_reserved() / (1024**2)
     if scheduler._is_multi_rank():
         group = get_world_group()
         statuses = [None] * len(group.ranks)
@@ -141,6 +130,7 @@ class DeploymentWorker:
             self.args.stage_role
         ]
         self.device = current_platform.get_device(scheduler.worker.local_rank)
+        self.device_module = torch.get_device_module(self.device)
         self.results = {}
         # cancellation tombstones prevent late compute from reviving released results
         self.expired = {}
@@ -151,11 +141,11 @@ class DeploymentWorker:
         self.context = None
 
     def _execute(self, req):
-        _device_module(self.device).set_device(self.device)
+        self.device_module.set_device(self.device)
         if self.scheduler._is_multi_rank():
             self.scheduler._broadcast_to_all_ranks("deployment_compute")
             req = broadcast_request(self.scheduler, req)
-        error = run_partition(self.scheduler, req, self.device)
+        error = run_partition(self.scheduler, req, self.device_module)
         if error:
             raise RuntimeError(error)
         # staged results outlive compute and must not alias reusable output buffers
@@ -169,11 +159,11 @@ class DeploymentWorker:
             lambda value: value.clone() if isinstance(value, torch.Tensor) else value,
             values,
         )
-        ready = _device_module(self.device).Event()
+        ready = self.device_module.Event()
         ready.record()
         peak = max(
             req.extra["_deployment_peak_memory_mb"],
-            _device_module(self.device).max_memory_reserved() / (1024**2),
+            self.device_module.max_memory_reserved() / (1024**2),
         )
         return values, ready, req.metrics, peak
 
@@ -233,11 +223,11 @@ class DeploymentWorker:
         }
 
     def _push(self, message):
-        _device_module(self.device).set_device(self.device)
+        self.device_module.set_device(self.device)
         with self.lock:
             _, values, ready = self.results[message["ticket"]]
             selected = {path: values[path] for path in message["fields"]}
-        _device_module(self.device).current_stream().wait_event(ready)
+        self.device_module.current_stream().wait_event(ready)
         if message.get("cpu"):
             return {
                 "values": tree_map(
@@ -269,7 +259,7 @@ class DeploymentWorker:
         await socket.send_multipart([*envelope, pickle.dumps(reply)])
 
     async def run(self):
-        _device_module(self.device).set_device(self.device)
+        self.device_module.set_device(self.device)
         self.transport = TensorTransport(
             self.device,
             self.args.disagg_p2p_hostname,
