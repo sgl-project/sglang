@@ -1,6 +1,7 @@
 import unittest
+from functools import partial
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import torch
 
@@ -8,12 +9,38 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     Indexer,
     _skips_eager_idle,
 )
+from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (
+    forward_dsa_indexer_for_mha,
+)
+from sglang.srt.state_capturer.base import BaseDeviceCache
+from sglang.srt.state_capturer.indexer_topk import maybe_capture_shared_indexer_topk
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _INDEXER = "sglang.srt.layers.attention.dsa.dsa_indexer"
+_CAPTURER = "sglang.srt.state_capturer.indexer_topk"
+_MHA = "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha"
+
+# Positions [0, 1] of a request whose KV rows start at slot 64.
+_POSITIONS = torch.tensor([[0, 1, -1]], dtype=torch.int32)
+_ATTENTION_INDICES = torch.tensor([[64, 65, -1]], dtype=torch.int32)
+
+
+class _FakeCapturer:
+    def __init__(self, num_rows: int, num_layers: int, topk: int):
+        self.device_cache = BaseDeviceCache(
+            max_batch_size=num_rows,
+            num_layers=num_layers,
+            topk_size=topk,
+            device="cpu",
+            name="test",
+        )
+
+    def capture(self, layer_id: int, topk_indices: torch.Tensor):
+        self.device_cache.capture(layer_id, topk_indices)
 
 
 class TestDSAIndexerIdle(unittest.TestCase):
@@ -71,6 +98,73 @@ class TestDSAIndexerIdle(unittest.TestCase):
 
         self.assertEqual(result.shape, (8, 4))
         self.assertTrue(torch.all(result == -1))
+
+
+class TestDSAIndexerTopkCapture(unittest.TestCase):
+    """A replay consumer reads the captured top-k as positions in the request's own
+    sequence; the capturer used to receive the KV-cache indices attention reads."""
+
+    def test_k_only_forward_captures_positions(self):
+        metadata = create_autospec(DSAIndexerMetadata, instance=True)
+        metadata.get_seqlens_expanded.return_value = torch.tensor([2])
+        metadata.topk_positions.return_value = _POSITIONS
+        metadata.topk_transform.return_value = _ATTENTION_INDICES
+        indexer = MagicMock(spec=Indexer)
+        indexer.index_topk = 3
+        indexer.dsa_enable_prefill_cp = False
+        indexer._captures_topk_positions = partial(
+            Indexer._captures_topk_positions, indexer
+        )
+        indexer._new_topk_positions = partial(Indexer._new_topk_positions, indexer)
+        indexer._topk_transform = partial(Indexer._topk_transform, indexer)
+        capturer = _FakeCapturer(num_rows=1, num_layers=2, topk=3)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, out_cache_loc=torch.zeros(1)
+        )
+
+        with (
+            patch(f"{_INDEXER}.get_global_indexer_capturer", return_value=capturer),
+            patch(f"{_CAPTURER}.get_global_indexer_capturer", return_value=capturer),
+        ):
+            result = Indexer._forward_cuda_k_only(
+                indexer,
+                torch.zeros(1, 4),
+                torch.zeros(1, dtype=torch.int64),
+                batch,
+                1,
+                None,
+                metadata,
+            )
+
+        self.assertTrue(torch.equal(result, _ATTENTION_INDICES))
+        self.assertTrue(torch.equal(capturer.device_cache.buffer[:, 1], _POSITIONS))
+
+    def test_shared_layer_captures_the_previous_layers_positions(self):
+        capturer = _FakeCapturer(num_rows=1, num_layers=3, topk=3)
+        capturer.capture(layer_id=1, topk_indices=_POSITIONS)
+
+        with patch(f"{_CAPTURER}.get_global_indexer_capturer", return_value=capturer):
+            result = maybe_capture_shared_indexer_topk(2, _ATTENTION_INDICES)
+
+        self.assertIs(result, _ATTENTION_INDICES)
+        self.assertTrue(torch.equal(capturer.device_cache.buffer[:, 2], _POSITIONS))
+
+    def test_mha_forward_asks_for_indices_while_capturing(self):
+        # Without indices an MHA prefill captures nothing, and its tokens return
+        # the rows an earlier batch left in the capture buffer.
+        run_indexer = MagicMock(return_value=_ATTENTION_INDICES)
+        batch = SimpleNamespace(spec_info=None)
+
+        with patch(f"{_MHA}.get_global_indexer_capturer", return_value=object()):
+            forward_dsa_indexer_for_mha(
+                run_indexer,
+                hidden_states=torch.zeros(1, 4),
+                q_lora=torch.zeros(1, 4),
+                positions=torch.zeros(1, dtype=torch.int64),
+                forward_batch=batch,
+            )
+
+        self.assertTrue(run_indexer.call_args.kwargs["return_indices"])
 
 
 if __name__ == "__main__":

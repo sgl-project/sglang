@@ -148,6 +148,21 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
     def get_token_to_batch_idx(self) -> torch.Tensor:
         return self.attn_metadata.token_to_batch_idx
 
+    def topk_positions(
+        self,
+        logits: torch.Tensor,
+        topk: int,
+        ks: Optional[torch.Tensor] = None,
+        ke_offset: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Top-k as positions in each row's own sequence.
+
+        topk_transform makes the same selection and then remaps it to the indices
+        attention reads; a replay consumer needs the positions.
+        """
+        lengths = ke_offset if ke_offset is not None else self.get_seqlens_expanded()
+        return self.topk_backend.topk_func(logits, lengths, topk, row_starts=ks)
+
     def topk_transform(
         self,
         logits: torch.Tensor,

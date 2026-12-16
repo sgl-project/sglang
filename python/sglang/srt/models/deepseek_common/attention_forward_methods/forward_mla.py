@@ -63,7 +63,7 @@ from sglang.srt.models.deepseek_common.utils import (
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.state_capturer.indexer_topk import (
-    maybe_capture_indexer_topk,
+    maybe_capture_shared_indexer_topk,
 )
 from sglang.srt.utils import BumpAllocator
 
@@ -645,7 +645,7 @@ class DeepseekMLAForwardMixin:
                 else:
                     # skip_topk reuses prev layer's indices; mirror into this
                     # layer's slot so the captured buffer matches what's used.
-                    topk_indices = maybe_capture_indexer_topk(
+                    topk_indices = maybe_capture_shared_indexer_topk(
                         self.layer_id, prev_topk_indices
                     )
                 if self.dsa_decode_absorb_under_indexer:
@@ -748,7 +748,7 @@ class DeepseekMLAForwardMixin:
                                 hidden_states, q_lora, positions, forward_batch
                             )
                     else:
-                        topk_indices = maybe_capture_indexer_topk(
+                        topk_indices = maybe_capture_shared_indexer_topk(
                             self.layer_id, prev_topk_indices
                         )
         elif self.fuse_bmm_without_q_lora:

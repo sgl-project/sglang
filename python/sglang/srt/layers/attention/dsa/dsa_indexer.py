@@ -99,6 +99,7 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.state_capturer.indexer_topk import (
+    get_global_indexer_capturer,
     maybe_capture_indexer_topk,
 )
 from sglang.srt.utils import (
@@ -1545,6 +1546,41 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             clean_logits=False,
         )
 
+    def _captures_topk_positions(self, metadata: BaseIndexerMetadata) -> bool:
+        """Whether this forward records sequence-relative top-k for the capturer."""
+        return get_global_indexer_capturer() is not None and isinstance(
+            metadata, DSAIndexerMetadata
+        )
+
+    def _new_topk_positions(
+        self, capturing: bool, num_rows: int, device: torch.device
+    ) -> Optional[torch.Tensor]:
+        if not capturing:
+            return None
+        return torch.full(
+            (num_rows, self.index_topk), -1, dtype=torch.int32, device=device
+        )
+
+    def _topk_transform(
+        self,
+        metadata: BaseIndexerMetadata,
+        logits: torch.Tensor,
+        positions_out: Optional[torch.Tensor],
+        **kwargs,
+    ) -> torch.Tensor:
+        """metadata.topk_transform, also writing the selected sequence positions to
+        positions_out when it is given."""
+        if positions_out is not None:
+            positions_out.copy_(
+                metadata.topk_positions(
+                    logits,
+                    self.index_topk,
+                    ks=kwargs.get("ks"),
+                    ke_offset=kwargs.get("ke_offset"),
+                )
+            )
+        return metadata.topk_transform(logits, self.index_topk, **kwargs)
+
     def _mask_init_and_local_tokens(
         self,
         logits: torch.Tensor,
@@ -1590,8 +1626,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
         if self.fp4_index_k:
-            return dsa_indexer_hip.fp4_topk_paged(
-                self, forward_batch, layer_id, q_fp8, weights, metadata
+            return maybe_capture_indexer_topk(
+                layer_id,
+                dsa_indexer_hip.fp4_topk_paged(
+                    self, forward_batch, layer_id, q_fp8, weights, metadata
+                ),
             )
 
         page_size = get_token_to_kv_pool().index_page_size
@@ -1705,13 +1744,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         assert len(weights.shape) == 3
         weights = weights.squeeze(2)
 
-        if self._hist_topk is not None and dcp_size == 1:
+        capturing = self._captures_topk_positions(metadata)
+        # The histogram top-k yields attention indices only, no sequence positions.
+        if self._hist_topk is not None and dcp_size == 1 and not capturing:
             topk_result = dsa_indexer_hip.hist_topk_paged(
                 self, self._hist_topk, forward_batch, layer_id, q_fp8, weights,
                 seqlens_32, metadata,
             )  # fmt: skip
             if topk_result is not None:
-                return topk_result
+                return maybe_capture_indexer_topk(layer_id, topk_result)
 
         # SM100 DeepGEMM paged MQA requires batch_size <= num_sms; chunk larger batches.
         # Exception: with DCP-sharded index K, the unchunked call is bitwise equal to
@@ -1767,8 +1808,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return torch.cat(logits_chunks, dim=0)
 
         if self._dcp_split_paged_rows(forward_batch, metadata, q_fp8.shape[0]):
-            return self._get_topk_paged_dcp_split(
-                q_fp8, kv_cache_fp8, weights, metadata, max_seq_len, block_kv
+            return maybe_capture_indexer_topk(
+                layer_id,
+                self._get_topk_paged_dcp_split(
+                    q_fp8, kv_cache_fp8, weights, metadata, max_seq_len, block_kv
+                ),
             )
 
         # verify_shares_index_k's 64-key pages imply AITER's preshuffled layout
@@ -1783,11 +1827,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if q_offset == 0:
                 # Aiter's SplitKV scheduling divides by the query count.
                 # An empty rank needs only invalid top-k indices, no kernels.
-                return torch.full(
-                    (q_fp8.shape[0], self.index_topk),
-                    -1,
-                    dtype=torch.int32,
-                    device=q_fp8.device,
+                return maybe_capture_indexer_topk(
+                    layer_id,
+                    torch.full(
+                        (q_fp8.shape[0], self.index_topk),
+                        -1,
+                        dtype=torch.int32,
+                        device=q_fp8.device,
+                    ),
                 )
             # under DCP (gfx950), block_tables cover only this rank's index-K shard
             row_lens = seqlens_32_2d.view(-1) if dcp_size > 1 else seqlens_32
@@ -1870,6 +1917,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q_offset=q_offset,
             )
 
+        positions = None
         if dcp_size > 1:
             # attention reads local KV slots and their counts
             topk_result = dcp_local_topk(
@@ -1885,7 +1933,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             # NOTE(dark): logits should be cleaned in topk_transform
             self._mask_init_and_local_tokens(logits, seqlens_32)
-            topk_result = metadata.topk_transform(logits, self.index_topk)
+            positions = self._new_topk_positions(
+                capturing, logits.shape[0], logits.device
+            )
+            topk_result = self._topk_transform(metadata, logits, positions)
         # Restore possible padding exist in the hidden states.
         if q_offset < q_fp8.shape[0]:
             pad_len = q_fp8.shape[0] - q_offset
@@ -1896,6 +1947,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 device=topk_result.device,
             )
             topk_result = torch.cat([topk_result, padding], dim=0)
+            if positions is not None:
+                positions = torch.cat([positions, padding], dim=0)
+        maybe_capture_indexer_topk(
+            layer_id, positions if positions is not None else topk_result
+        )
         return topk_result
 
     def _dcp_split_paged_rows(
@@ -2062,7 +2118,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 (token_nums, self.index_topk), -1, device=device, dtype=torch.int32
             )
         if batch_size == 0:
-            return topk_result
+            return maybe_capture_indexer_topk(layer_id, topk_result)
+        capturing = self._captures_topk_positions(metadata)
+        positions = self._new_topk_positions(capturing, token_nums, device)
 
         ks, ke = metadata.get_indexer_kvcache_range()
         ks_cpu = metadata.get_indexer_kvcache_start_cpu()
@@ -2107,6 +2165,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             q_fp8, weights = self._select_flashindexer_heads(q_fp8, weights, x)
         if (
             self.sampled_prefill_topk is not None
+            # the sampled filter yields attention indices only, no sequence positions
+            and not capturing
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
         ):
@@ -2136,10 +2196,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     topk_result[row_lo:row_hi],
                     row_lo=row_lo,
                 )
-                return topk_result
+                return maybe_capture_indexer_topk(layer_id, topk_result)
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
-        # all-gather the top-k.
-        split = _is_hip and getattr(metadata, "dcp_size", 1) > 1
+        # all-gather the top-k. Position capture needs every row scored on this rank.
+        split = _is_hip and getattr(metadata, "dcp_size", 1) > 1 and not capturing
         topk_dst = topk_result
         tp_split = None
         if split:
@@ -2216,8 +2276,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             assert logits.shape[1] == k_offset
 
             self._mask_init_and_local_tokens(logits, seq_lens_expanded, ks)
-            raw_topk_result = metadata.topk_transform(logits, self.index_topk, ks=ks)
-            topk_result[:q_offset] = raw_topk_result
+            topk_result[:q_offset] = self._topk_transform(
+                metadata,
+                logits,
+                None if positions is None else positions[:q_offset],
+                ks=ks,
+            )
+            maybe_capture_indexer_topk(
+                layer_id, positions if positions is not None else topk_result
+            )
             return topk_result
 
         max_rows = max(1, row_hi - row_lo)
@@ -2330,9 +2397,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 cu_seqlens_q_chunk = cu_seqlens_q_full[start:end]
                 batch_idx_chunk = token_to_batch_idx[start:end]
 
-            raw_topk_chunk = metadata.topk_transform(
+            raw_topk_chunk = self._topk_transform(
+                metadata,
                 logits_chunk,
-                self.index_topk,
+                None if positions is None else positions[start:end],
                 ks=ks[start:end],
                 cu_seqlens_q=cu_seqlens_q_chunk,
                 ke_offset=lengths_chunk,
@@ -2356,6 +2424,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             tp_split.group.all_gatherv(
                 dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
             )
+        maybe_capture_indexer_topk(
+            layer_id, positions if positions is not None else topk_result
+        )
         return topk_result
 
     def _select_flashindexer_heads(
@@ -2642,7 +2713,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             dtype=torch.float32,
             device=x_meta.device,
         )
-        raw_topk_result = metadata.topk_transform(dummy_logits, self.index_topk)
+        positions = self._new_topk_positions(
+            self._captures_topk_positions(metadata),
+            dummy_logits.shape[0],
+            dummy_logits.device,
+        )
+        raw_topk_result = self._topk_transform(metadata, dummy_logits, positions)
+        maybe_capture_indexer_topk(
+            layer_id, positions if positions is not None else raw_topk_result
+        )
         if topk_result is not None:
             # PCG/BCG: fill the valid prefix of the padded static buffer and
             # leave padded rows at the -1 sentinel.
@@ -2889,8 +2968,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 metadata,
                 return_indices,
             )
-            topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
-            return maybe_capture_indexer_topk(layer_id, topk_result)
+            return _broadcast_indexer_topk_from_rank0(topk_result)
 
         # gfx950 fused decode indexer (4 kernels). Returns None -- and touches
         # nothing -- whenever any part of its gate is false, so the standard path
@@ -2984,10 +3062,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 x_s=x_parts[1] if len(x_parts) > 1 else None,
                 x_bf16=x_parts[2] if len(x_parts) > 2 else None,
             )
-            result = _broadcast_indexer_topk_from_rank0(
+            # The split op captured sequence positions; capturing these attention
+            # indices here would overwrite them.
+            return _broadcast_indexer_topk_from_rank0(
                 topk_result if return_indices else None
             )
-            return maybe_capture_indexer_topk(layer_id, result)
 
         elif (
             self.fp4_index_k
@@ -3181,5 +3260,4 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
         else:
             raise NotImplementedError("DSA indexer only supports CUDA, HIP, and NPU")
-        topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
-        return maybe_capture_indexer_topk(layer_id, topk_result)
+        return _broadcast_indexer_topk_from_rank0(topk_result)
