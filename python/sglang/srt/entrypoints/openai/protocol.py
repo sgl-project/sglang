@@ -22,6 +22,7 @@ import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import (
+    TYPE_CHECKING,
     Annotated,
     Any,
     Callable,
@@ -84,6 +85,9 @@ try:
 except:
     StructuralTag = Any
 
+if TYPE_CHECKING:
+    # Importing it for real would cycle: web_tools builds these request models.
+    from sglang.srt.entrypoints.search.web_tools import WebToolSession
 
 logger = logging.getLogger(__name__)
 
@@ -1016,6 +1020,9 @@ class ChatCompletionRequest(PDRoutingFields):
     _format_add_special_tokens: bool = PrivateAttr(default=False)
     _continuation_prefix: Optional[str] = PrivateAttr(default=None)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+    # Set once per request when web_search_options enables the built-in web
+    # tools; the chat handlers run the server-side tool loop off it.
+    _web_tools: Optional[WebToolSession] = PrivateAttr(default=None)
 
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create

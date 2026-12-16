@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
@@ -32,6 +33,7 @@ class ThinkingMode(str, Enum):
 
 import jinja2
 import meteorjson
+import msgspec
 from fastapi import Request
 
 try:
@@ -47,6 +49,7 @@ _CHAT_TEMPLATE_CLIENT_ERRORS: tuple[type[BaseException], ...] = (
 ) + _MISTRAL_COMMON_ERRORS
 from fastapi.responses import Response, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
+
 from sglang.srt.entrypoints.openai import (
     chat_encoding,
     chat_encoding_adapters,
@@ -78,6 +81,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ResponseParserProtocol,
     ResponsesRequest,
     SglExt,
+    StreamOptions,
     Tool,
     ToolCall,
     ToolCallConstraint,
@@ -108,6 +112,9 @@ from sglang.srt.entrypoints.search.web_tools import (
     MISSING_BACKEND_ERROR,
     MISSING_TOOL_PARSER_ERROR,
     WebToolBudget,
+    WebToolCallStreamFilter,
+    WebToolExecution,
+    WebToolSession,
     append_web_tool_turn,
     build_builtin_chat_tools,
     build_url_citations,
@@ -139,6 +146,7 @@ from sglang.srt.hf_transformers.mistral_utils import (
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
+from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.parser.hunyuan_reasoning import (
     normalize_hunyuan_reasoning_effort,
@@ -190,6 +198,51 @@ _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
 _QWEN4_THINK_START_TOKEN = "<think>"
 _QWEN4_THINK_END_TOKEN = "</think>"
+
+
+class _WebSearchUsage(msgspec.Struct):
+    """Token totals summed over the turns one web-search request took."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+
+    def add_response(self, usage: UsageInfo | None) -> int:
+        """Add a non-streaming turn's usage, returning its completion tokens."""
+        if usage is None:
+            return 0
+        self.prompt_tokens += usage.prompt_tokens or 0
+        self.completion_tokens += usage.completion_tokens or 0
+        if usage.prompt_tokens_details is not None:
+            self.cached_tokens += usage.prompt_tokens_details.cached_tokens or 0
+        self.reasoning_tokens += usage.reasoning_tokens or 0
+        return usage.completion_tokens or 0
+
+    def add_stream_chunk(self, usage: dict[str, Any] | None) -> int:
+        """Add a streaming turn's terminal usage, returning its completion tokens."""
+        if usage is None:
+            return 0
+        self.prompt_tokens += usage.get("prompt_tokens") or 0
+        turn_completion_tokens = usage.get("completion_tokens") or 0
+        self.completion_tokens += turn_completion_tokens
+        prompt_details = usage.get("prompt_tokens_details") or {}
+        self.cached_tokens += prompt_details.get("cached_tokens") or 0
+        completion_details = usage.get("completion_tokens_details") or {}
+        self.reasoning_tokens += completion_details.get("reasoning_tokens") or 0
+        return turn_completion_tokens
+
+    def to_usage_info(self) -> UsageInfo:
+        return UsageProcessor.calculate_token_usage(
+            prompt_tokens=self.prompt_tokens,
+            completion_tokens=self.completion_tokens,
+            reasoning_tokens=self.reasoning_tokens,
+            cached_tokens=(
+                PromptTokensDetails(cached_tokens=self.cached_tokens)
+                if self.cached_tokens
+                else None
+            ),
+        )
 
 
 class _ClosingStreamingResponse(StreamingResponse):
@@ -649,179 +702,186 @@ class OpenAIServingChat(OpenAIServingBase):
     _default_sampling_params_logged = False
 
     async def handle_request(self, request, raw_request):
-        if (
-            isinstance(request, ChatCompletionRequest)
-            and request.web_search_options is not None
-            and request.tool_choice != "none"
+        if isinstance(request, ChatCompletionRequest) and self._web_search_requested(
+            request
         ):
-            return await self._handle_chat_with_web_search(request, raw_request)
-        if self._doc_splitter is not None:
+            error_msg = self._validate_web_search_request(request)
+            if error_msg is not None:
+                return self.create_error_response(error_msg)
+            request = self._merge_builtin_web_tools(request)
+        elif self._doc_splitter is not None:
             return await self._doc_splitter.handle_request(request, raw_request)
         return await super().handle_request(request, raw_request)
 
-    def _validate_native_web_search(
-        self, *, endpoint: str = "web_search"
+    @staticmethod
+    def _web_search_requested(request: ChatCompletionRequest) -> bool:
+        return request.web_search_options is not None and request.tool_choice != "none"
+
+    def _validate_web_search_request(
+        self, request: ChatCompletionRequest
     ) -> str | None:
         if self.web_search_backend is None:
             return MISSING_BACKEND_ERROR
         if not self.tool_call_parser:
             return MISSING_TOOL_PARSER_ERROR
         if get_disagg().disaggregation_mode != "null":
-            return f"{endpoint} is not supported with prefill-decode disaggregation"
+            return (
+                "web_search_options is not supported with prefill-decode disaggregation"
+            )
+        if request.n and request.n > 1:
+            return "web_search_options is only supported with n=1"
         return None
 
-    async def _handle_chat_with_web_search(
-        self,
-        request: ChatCompletionRequest,
-        raw_request: Request,
-    ):
-        err = self._validate_native_web_search(endpoint="web_search_options")
-        if err is not None:
-            return self.create_error_response(err)
-        if request.n and request.n > 1:
-            return self.create_error_response(
-                "web_search_options is only supported with n=1"
-            )
+    def _merge_builtin_web_tools(
+        self, request: ChatCompletionRequest
+    ) -> ChatCompletionRequest:
+        """Return the request the base handler runs, with the web tools merged in.
 
-        existing_names = collect_existing_tool_names(request)
+        Merging before the base validates keeps tool_choice="required" (or a
+        named web_search choice) valid when the caller declared no tools.
+        """
         config = extract_chat_web_tool_config(
-            request.web_search_options, existing_names
+            request.web_search_options, collect_existing_tool_names(request)
         )
-        builtin_tools = build_builtin_chat_tools(config)
         user_tools = list(request.tools or [])
-        backend = self.web_search_backend
-
-        # Validate after merging built-in tools so tool_choice="required" or a
-        # named web_search choice works when no user tools were declared.
-        initial_req = request.model_copy(
+        builtin_tools = build_builtin_chat_tools(config)
+        client_include_usage, _ = should_include_usage(
+            request.stream_options,
+            get_serving().stream_response_default_include_usage,
+        )
+        web_request = request.model_copy(
             update={
                 "tools": user_tools + builtin_tools,
                 "web_search_options": None,
+                # Internal turns always report usage, so the token budget still
+                # shrinks per turn when the caller asked for no usage chunk.
+                "stream_options": StreamOptions(include_usage=True),
             }
         )
-        base_error = self._validate_request(initial_req)
-        if base_error:
-            return self.create_error_response(base_error)
-
-        if request.stream:
-            try:
-                first_adapted, first_processed = self._convert_to_internal_request(
-                    initial_req.model_copy(update={"stream": True}), raw_request
-                )
-            except Exception as e:
-                return self.create_error_response(str(e))
-            return _ClosingStreamingResponse(
-                self._stream_chat_with_web_search(
-                    request,
-                    raw_request,
-                    config=config,
-                    user_tools=user_tools,
-                    builtin_tools=builtin_tools,
-                    backend=backend,
-                    first_turn=(first_adapted, first_processed),
-                ),
-                media_type="text/event-stream",
-            )
-
-        working_messages = list(request.messages)
-        budget = WebToolBudget()
-        all_executions = []
-        total_prompt_tokens = 0
-        total_completion_tokens = 0
-        total_cached_tokens = 0
-        total_reasoning_tokens = 0
-        remaining_tokens = (
-            request.max_completion_tokens
-            if request.max_completion_tokens is not None
-            else request.max_tokens
+        web_request._web_tools = WebToolSession(
+            config=config,
+            user_tools=user_tools,
+            builtin_tools=builtin_tools,
+            client_include_usage=client_include_usage,
         )
+        return web_request
+
+    def _web_turn_request(
+        self,
+        request: ChatCompletionRequest,
+        *,
+        messages: list[Any],
+        allow_builtins: bool,
+        remaining_tokens: int | None,
+    ) -> ChatCompletionRequest:
+        """Build the chat request for a continuation turn of the web tool loop."""
+        session = request._web_tools
+        turn_tools = session.user_tools + (
+            session.builtin_tools if allow_builtins else []
+        )
+        updates: dict[str, Any] = {
+            "messages": list(messages),
+            "tools": turn_tools or None,
+            "tool_choice": "auto" if turn_tools else "none",
+        }
+        if remaining_tokens is not None:
+            updates["max_completion_tokens"] = remaining_tokens
+            updates["max_tokens"] = None
+        return request.model_copy(update=updates)
+
+    async def _convert_web_turn(
+        self, turn_request: ChatCompletionRequest, raw_request: Request
+    ) -> tuple[GenerateReqInput, ChatCompletionRequest]:
+        """Convert a continuation turn the way OpenAIServingBase converts a request."""
+        received_time = monotonic_time()
+        loop = asyncio.get_running_loop()
+        adapted_request, processed_request = await loop.run_in_executor(
+            None, self._convert_to_internal_request, turn_request, raw_request
+        )
+        adapted_request.received_time = received_time
+        return adapted_request, processed_request
+
+    async def _chat_with_web_search(
+        self,
+        adapted_request: GenerateReqInput,
+        request: ChatCompletionRequest,
+        raw_request: Request,
+    ) -> ChatCompletionResponse | ErrorResponse | ORJSONResponse:
+        """Answer a non-streaming request, running web tools between turns."""
+        session = request._web_tools
+        config = session.config
+        budget = WebToolBudget()
+        max_turns = config.effective_max_calls
+        working_messages = list(request.messages)
+        all_executions: list[WebToolExecution] = []
+        usage = _WebSearchUsage()
+        remaining_tokens = request.effective_max_tokens
         last_response: ChatCompletionResponse | None = None
 
-        for turn in range(config.max_turns + 1):
-            allow_builtins = turn < config.max_turns and not budget.exhausted(config)
-            turn_tools = user_tools + (builtin_tools if allow_builtins else [])
-            turn_tool_choice = (
-                request.tool_choice
-                if turn == 0 and allow_builtins
-                else ("auto" if turn_tools else "none")
-            )
-            turn_updates: dict[str, Any] = {
-                "messages": working_messages,
-                "tools": turn_tools or None,
-                "tool_choice": turn_tool_choice,
-                "web_search_options": None,
-            }
-            if remaining_tokens is not None:
-                turn_updates["max_completion_tokens"] = remaining_tokens
-                turn_updates["max_tokens"] = None
-            turn_req = request.model_copy(update=turn_updates)
-            try:
-                adapted, processed = self._convert_to_internal_request(
-                    turn_req, raw_request
+        for turn in range(max_turns + 1):
+            allow_builtins = turn < max_turns and not budget.exhausted(config)
+            if turn == 0:
+                turn_adapted, turn_request = adapted_request, request
+            else:
+                turn_adapted, turn_request = await self._convert_web_turn(
+                    self._web_turn_request(
+                        request,
+                        messages=working_messages,
+                        allow_builtins=allow_builtins,
+                        remaining_tokens=remaining_tokens,
+                    ),
+                    raw_request,
                 )
-            except Exception as e:
-                return self.create_error_response(str(e))
-            resp = await self._chat_completion_response(adapted, processed, raw_request)
-            if not isinstance(resp, ChatCompletionResponse):
-                return resp
+            response = await self._chat_completion_response(
+                turn_adapted, turn_request, raw_request
+            )
+            if not isinstance(response, ChatCompletionResponse):
+                return response
 
-            last_response = resp
-            turn_completion = 0
-            if resp.usage is not None:
-                total_prompt_tokens += resp.usage.prompt_tokens or 0
-                turn_completion = resp.usage.completion_tokens or 0
-                total_completion_tokens += turn_completion
-                if resp.usage.prompt_tokens_details is not None:
-                    total_cached_tokens += (
-                        resp.usage.prompt_tokens_details.cached_tokens or 0
-                    )
-                total_reasoning_tokens += resp.usage.reasoning_tokens or 0
-
+            last_response = response
             if remaining_tokens is not None:
-                remaining_tokens -= turn_completion
+                remaining_tokens -= usage.add_response(response.usage)
+            else:
+                usage.add_response(response.usage)
+            out_of_tokens = remaining_tokens is not None and remaining_tokens <= 0
 
-            if not resp.choices:
+            if not response.choices:
                 break
-            choice = resp.choices[0]
-            tool_calls = list(choice.message.tool_calls or [])
-            builtin_calls, client_calls = split_web_tool_calls(config, tool_calls)
-            if not builtin_calls or not allow_builtins:
-                break
-            if remaining_tokens is not None and remaining_tokens <= 0:
-                break
-            if client_calls:
-                choice.message.tool_calls = client_calls
-                break
-
-            call_specs = [
-                (tc.id, tc.function.name or "", tc.function.arguments or "{}")
-                for tc in builtin_calls
-            ]
-            executions = await execute_web_tool_calls(
-                backend, call_specs, config, budget=budget
+            choice = response.choices[0]
+            builtin_calls, client_calls = split_web_tool_calls(
+                config, list(choice.message.tool_calls or [])
             )
-            all_executions.extend(executions)
+            if not builtin_calls:
+                break
+            if allow_builtins and not out_of_tokens and not client_calls:
+                call_specs = [
+                    (tc.id, tc.function.name or "", tc.function.arguments or "{}")
+                    for tc in builtin_calls
+                ]
+                executions = await execute_web_tool_calls(
+                    self.web_search_backend, call_specs, config, budget=budget
+                )
+                all_executions.extend(executions)
+                append_web_tool_turn(
+                    working_messages,
+                    content=choice.message.content,
+                    reasoning_content=choice.message.reasoning_content,
+                    builtin_calls=call_specs,
+                    executions=executions,
+                )
+                continue
+            # The caller cannot answer a server-side call, so it never sees one;
+            # a turn left with no client call did not really stop on tool_calls.
+            choice.message.tool_calls = client_calls or None
+            if not client_calls and choice.finish_reason == "tool_calls":
+                choice.finish_reason = "length" if out_of_tokens else "stop"
+            break
 
-            append_web_tool_turn(
-                working_messages,
-                content=choice.message.content,
-                reasoning_content=choice.message.reasoning_content,
-                builtin_calls=call_specs,
-                executions=executions,
+        if last_response is None:
+            raise RuntimeError(
+                f"web_search_options produced no response, {adapted_request.rid=}"
             )
-
-        assert last_response is not None
-        last_response.usage = UsageInfo(
-            prompt_tokens=total_prompt_tokens,
-            completion_tokens=total_completion_tokens,
-            total_tokens=total_prompt_tokens + total_completion_tokens,
-            prompt_tokens_details=(
-                PromptTokensDetails(cached_tokens=total_cached_tokens)
-                if total_cached_tokens
-                else None
-            ),
-            reasoning_tokens=total_reasoning_tokens,
-        )
+        last_response.usage = usage.to_usage_info()
         if last_response.choices and all_executions:
             citations = build_url_citations(all_executions)
             if citations:
@@ -830,254 +890,189 @@ class OpenAIServingChat(OpenAIServingBase):
 
     async def _stream_chat_with_web_search(
         self,
+        adapted_request: GenerateReqInput,
         request: ChatCompletionRequest,
         raw_request: Request,
-        *,
-        config,
-        user_tools: list[Tool],
-        builtin_tools: list[Tool],
-        backend: Any,
-        first_turn: tuple[Any, Any],
-    ) -> AsyncGenerator[str, None]:
-        working_messages = list(request.messages)
-        budget = WebToolBudget()
-        total_prompt_tokens = 0
-        total_completion_tokens = 0
-        total_cached_tokens = 0
-        total_reasoning_tokens = 0
-        remaining_tokens = (
-            request.max_completion_tokens
-            if request.max_completion_tokens is not None
-            else request.max_tokens
+    ) -> StreamingResponse:
+        generator = self._generate_web_search_stream(
+            adapted_request, request, raw_request
         )
-        role_sent = False
+        # Kick-start the generator so a failure with nothing streamed yet (a
+        # prompt over max_model_len) is an HTTP error, not an SSE error body.
+        first_chunk = await generator.__anext__()
+
+        async def prepend_first_chunk():
+            try:
+                yield first_chunk
+                async for chunk in generator:
+                    yield chunk
+            finally:
+                await generator.aclose()
+
+        return _ClosingStreamingResponse(
+            prepend_first_chunk(), media_type="text/event-stream"
+        )
+
+    async def _generate_web_search_stream(
+        self,
+        adapted_request: GenerateReqInput,
+        request: ChatCompletionRequest,
+        raw_request: Request,
+    ) -> AsyncGenerator[str, None]:
+        """Stream one answer, running web tools between the turns it takes."""
+        session = request._web_tools
+        config = session.config
+        budget = WebToolBudget()
+        max_turns = config.effective_max_calls
+        working_messages = list(request.messages)
+        usage = _WebSearchUsage()
+        remaining_tokens = request.effective_max_tokens
         stream_id = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
+        role_sent = False
+        streamed_any = False
         final_finish_reason = "stop"
-        include_usage, _ = should_include_usage(
-            request.stream_options,
-            get_serving().stream_response_default_include_usage,
-        )
 
-        for turn in range(config.max_turns + 1):
-            allow_builtins = turn < config.max_turns and not budget.exhausted(config)
-            if turn == 0:
-                adapted, processed = first_turn
-            else:
-                turn_tools = user_tools + (builtin_tools if allow_builtins else [])
-                turn_tool_choice = "auto" if turn_tools else "none"
-                turn_updates: dict[str, Any] = {
-                    "messages": working_messages,
-                    "tools": turn_tools or None,
-                    "tool_choice": turn_tool_choice,
-                    "web_search_options": None,
-                    "stream": True,
-                }
-                if remaining_tokens is not None:
-                    turn_updates["max_completion_tokens"] = remaining_tokens
-                    turn_updates["max_tokens"] = None
-                turn_req = request.model_copy(update=turn_updates)
-                adapted, processed = self._convert_to_internal_request(
-                    turn_req, raw_request
-                )
+        def sse_frame(delta: dict[str, Any], finish_reason: str | None = None) -> str:
+            chunk = {
+                "id": stream_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": request.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": delta,
+                        "logprobs": None,
+                        "finish_reason": finish_reason,
+                    }
+                ],
+            }
+            return f"data: {meteorjson.dumps(chunk).decode()}\n\n"
 
-            turn_content_parts: list[str] = []
-            turn_reasoning_parts: list[str] = []
-            tool_acc: dict[int, dict[str, Any]] = {}
-            tool_pending_frames: dict[int, list[dict[str, Any]]] = {}
-            tool_is_builtin: dict[int, bool] = {}
-            visible_index_map: dict[int, int] = {}
+        for turn in range(max_turns + 1):
+            allow_builtins = turn < max_turns and not budget.exhausted(config)
+            tool_calls = WebToolCallStreamFilter(config)
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
             turn_finish_reason = "stop"
             turn_usage: dict[str, Any] | None = None
-
-            def _remap_visible_frame(
-                raw_idx: int, frame: dict[str, Any]
-            ) -> dict[str, Any]:
-                if raw_idx not in visible_index_map:
-                    visible_index_map[raw_idx] = len(visible_index_map)
-                copied = dict(frame)
-                copied["index"] = visible_index_map[raw_idx]
-                return copied
-
-            async with aclosing(
-                self._generate_chat_stream(adapted, processed, raw_request)
-            ) as child_stream:
-                async for raw_chunk in child_stream:
-                    if not raw_chunk.startswith("data: "):
-                        continue
-                    payload_str = raw_chunk[6:].strip()
-                    if payload_str == "[DONE]":
-                        continue
-                    try:
-                        chunk = orjson.loads(payload_str)
-                    except ValueError:
-                        continue
-
-                    if "error" in chunk:
-                        yield raw_chunk
-                        yield "data: [DONE]\n\n"
-                        return
-
-                    # Track the latest (terminal) usage object for this turn so
-                    # continuous_usage_stats frames are not summed multiple times.
-                    chunk_usage = chunk.get("usage")
-                    if isinstance(chunk_usage, dict):
-                        turn_usage = chunk_usage
-
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    c0 = choices[0]
-                    if c0.get("finish_reason") is not None:
-                        turn_finish_reason = c0["finish_reason"]
-
-                    delta = c0.get("delta") or {}
-                    emit_delta: dict[str, Any] = {}
-                    if delta.get("role") and not role_sent:
-                        emit_delta["role"] = delta["role"]
-                        role_sent = True
-                    if delta.get("reasoning_content"):
-                        turn_reasoning_parts.append(delta["reasoning_content"])
-                        emit_delta["reasoning_content"] = delta["reasoning_content"]
-                    if delta.get("content"):
-                        turn_content_parts.append(delta["content"])
-                        emit_delta["content"] = delta["content"]
-
-                    tc_deltas = delta.get("tool_calls") or []
-                    emitted_tc_deltas: list[dict[str, Any]] = []
-                    for tc in tc_deltas:
-                        idx = tc.get("index", 0)
-                        acc = tool_acc.setdefault(
-                            idx, {"id": None, "name": "", "arguments": ""}
-                        )
-                        if tc.get("id"):
-                            acc["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            acc["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            acc["arguments"] += fn["arguments"]
-
-                        if idx not in tool_is_builtin:
-                            if acc["name"]:
-                                tool_is_builtin[idx] = (
-                                    config.kind_for_name(acc["name"]) is not None
-                                )
-                                if not tool_is_builtin[idx]:
-                                    for pending in tool_pending_frames.pop(idx, []):
-                                        emitted_tc_deltas.append(
-                                            _remap_visible_frame(idx, pending)
-                                        )
-                                    emitted_tc_deltas.append(
-                                        _remap_visible_frame(idx, tc)
-                                    )
-                                else:
-                                    tool_pending_frames.pop(idx, None)
-                            else:
-                                tool_pending_frames.setdefault(idx, []).append(tc)
-                        elif not tool_is_builtin[idx]:
-                            emitted_tc_deltas.append(_remap_visible_frame(idx, tc))
-
-                    if emitted_tc_deltas:
-                        emit_delta["tool_calls"] = emitted_tc_deltas
-
-                    if emit_delta:
-                        out_chunk = {
-                            "id": stream_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": request.model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": emit_delta,
-                                    "logprobs": None,
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                        yield f"data: {orjson.dumps(out_chunk).decode()}\n\n"
-
-            turn_completion = 0
-            if turn_usage is not None:
-                total_prompt_tokens += turn_usage.get("prompt_tokens") or 0
-                turn_completion = turn_usage.get("completion_tokens") or 0
-                total_completion_tokens += turn_completion
-                p_details = turn_usage.get("prompt_tokens_details") or {}
-                total_cached_tokens += p_details.get("cached_tokens") or 0
-                c_details = turn_usage.get("completion_tokens_details") or {}
-                total_reasoning_tokens += c_details.get("reasoning_tokens") or 0
-
-            if remaining_tokens is not None:
-                remaining_tokens -= turn_completion
-
-            builtin_specs: list[tuple[str, str, str]] = []
-            client_calls: list[dict[str, Any]] = []
-            for idx in sorted(tool_acc):
-                acc = tool_acc[idx]
-                call_id = acc["id"] or f"call_{uuid.uuid4().hex[:24]}"
-                if config.kind_for_name(acc["name"]):
-                    builtin_specs.append((call_id, acc["name"], acc["arguments"]))
+            try:
+                if turn == 0:
+                    turn_adapted, turn_request = adapted_request, request
                 else:
-                    client_calls.append(acc)
+                    turn_adapted, turn_request = await self._convert_web_turn(
+                        self._web_turn_request(
+                            request,
+                            messages=working_messages,
+                            allow_builtins=allow_builtins,
+                            remaining_tokens=remaining_tokens,
+                        ),
+                        raw_request,
+                    )
+                async with aclosing(
+                    self._generate_chat_stream(turn_adapted, turn_request, raw_request)
+                ) as child_stream:
+                    async for raw_chunk in child_stream:
+                        if not raw_chunk.startswith("data: "):
+                            continue
+                        payload = raw_chunk[6:].strip()
+                        if payload == "[DONE]":
+                            continue
+                        try:
+                            chunk = meteorjson.loads(payload)
+                        except ValueError:
+                            continue
+                        if "error" in chunk:
+                            yield raw_chunk
+                            yield "data: [DONE]\n\n"
+                            return
 
-            final_finish_reason = turn_finish_reason
-            if not builtin_specs or not allow_builtins:
-                break
-            if remaining_tokens is not None and remaining_tokens <= 0:
-                break
-            if client_calls:
-                final_finish_reason = "tool_calls"
-                break
+                        # Keep the last usage object only: continuous_usage_stats
+                        # repeats a cumulative one on every frame of the turn.
+                        if isinstance(chunk.get("usage"), dict):
+                            turn_usage = chunk["usage"]
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        choice = choices[0]
+                        if choice.get("finish_reason") is not None:
+                            turn_finish_reason = choice["finish_reason"]
 
-            executions = await execute_web_tool_calls(
-                backend, builtin_specs, config, budget=budget
-            )
-            append_web_tool_turn(
-                working_messages,
-                content="".join(turn_content_parts) or None,
-                reasoning_content="".join(turn_reasoning_parts) or None,
-                builtin_calls=builtin_specs,
-                executions=executions,
-            )
+                        delta = choice.get("delta") or {}
+                        visible: dict[str, Any] = {}
+                        if delta.get("role") and not role_sent:
+                            visible["role"] = delta["role"]
+                            role_sent = True
+                        if delta.get("reasoning_content"):
+                            reasoning_parts.append(delta["reasoning_content"])
+                            visible["reasoning_content"] = delta["reasoning_content"]
+                        if delta.get("content"):
+                            content_parts.append(delta["content"])
+                            visible["content"] = delta["content"]
+                        visible_calls = tool_calls.feed(delta.get("tool_calls") or [])
+                        if visible_calls:
+                            visible["tool_calls"] = visible_calls
+                        if visible:
+                            streamed_any = True
+                            yield sse_frame(visible)
 
-        final_chunk = {
-            "id": stream_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": request.model,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {},
-                    "logprobs": None,
-                    "finish_reason": final_finish_reason,
-                }
-            ],
-        }
-        yield f"data: {orjson.dumps(final_chunk).decode()}\n\n"
-        if include_usage:
-            usage_payload: dict[str, Any] = {
-                "prompt_tokens": total_prompt_tokens,
-                "completion_tokens": total_completion_tokens,
-                "total_tokens": total_prompt_tokens + total_completion_tokens,
-                "completion_tokens_details": {
-                    "reasoning_tokens": total_reasoning_tokens
-                },
-            }
-            if total_cached_tokens:
-                usage_payload["prompt_tokens_details"] = {
-                    "cached_tokens": total_cached_tokens
-                }
+                held_back = tool_calls.flush()
+                if held_back:
+                    streamed_any = True
+                    yield sse_frame({"tool_calls": held_back})
+
+                if remaining_tokens is not None:
+                    remaining_tokens -= usage.add_stream_chunk(turn_usage)
+                else:
+                    usage.add_stream_chunk(turn_usage)
+                out_of_tokens = remaining_tokens is not None and remaining_tokens <= 0
+
+                final_finish_reason = turn_finish_reason
+                builtin_calls = tool_calls.builtin_calls()
+                has_client_calls = tool_calls.has_client_calls()
+                if not builtin_calls:
+                    break
+                if allow_builtins and not out_of_tokens and not has_client_calls:
+                    executions = await execute_web_tool_calls(
+                        self.web_search_backend, builtin_calls, config, budget=budget
+                    )
+                    append_web_tool_turn(
+                        working_messages,
+                        content="".join(content_parts) or None,
+                        reasoning_content="".join(reasoning_parts) or None,
+                        builtin_calls=builtin_calls,
+                        executions=executions,
+                    )
+                    continue
+                if has_client_calls:
+                    final_finish_reason = "tool_calls"
+                elif turn_finish_reason == "tool_calls":
+                    # Every call this turn was internal and was suppressed.
+                    final_finish_reason = "length" if out_of_tokens else "stop"
+                break
+            except Exception as e:
+                if not streamed_any:
+                    raise
+                logger.exception(
+                    f"web_search_options stream failed, {adapted_request.rid=}"
+                )
+                message = str(e) or type(e).__name__
+                yield f"data: {self.create_streaming_error_response(message)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+        yield sse_frame({}, finish_reason=final_finish_reason)
+        if session.client_include_usage:
             usage_chunk = {
                 "id": stream_id,
                 "object": "chat.completion.chunk",
                 "created": created,
                 "model": request.model,
                 "choices": [],
-                "usage": usage_payload,
+                "usage": usage.to_usage_info().model_dump(exclude_none=True),
             }
-            yield f"data: {orjson.dumps(usage_chunk).decode()}\n\n"
+            yield f"data: {meteorjson.dumps(usage_chunk).decode()}\n\n"
         yield "data: [DONE]\n\n"
 
     def __init__(
@@ -3465,6 +3460,10 @@ class OpenAIServingChat(OpenAIServingBase):
         raw_request: Request,
     ) -> StreamingResponse | ErrorResponse:
         """Handle streaming chat completion request"""
+        if request._web_tools is not None:
+            return await self._stream_chat_with_web_search(
+                adapted_request, request, raw_request
+            )
         if (
             raw_request is not None
             and raw_request.headers.get("x-sgl-messages-stream") == "1"
@@ -3968,6 +3967,10 @@ class OpenAIServingChat(OpenAIServingBase):
         raw_request: Request,
     ) -> ChatCompletionResponse | ErrorResponse | Response:
         """Handle non-streaming chat completion request"""
+        if request._web_tools is not None:
+            return await self._chat_with_web_search(
+                adapted_request, request, raw_request
+            )
         wire = self.chat_wire.new_response(request, created=int(time.time()))
         response = await self._chat_completion_response(
             adapted_request, request, raw_request, wire=wire
