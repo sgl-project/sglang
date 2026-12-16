@@ -125,6 +125,7 @@ from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
+    resolve_expert_param_name,
     sharded_weight_loader,
 )
 from sglang.srt.models.qwen2_moe import (
@@ -1170,6 +1171,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".linear_attn", "")),
+                allow_mixed_precision=True,
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
@@ -1384,6 +1386,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".self_attn", "")),
+                allow_mixed_precision=True,
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
@@ -2053,6 +2056,9 @@ class Qwen3_5ForCausalLM(nn.Module):
 
                 if "mlp.experts" in name:
                     continue
+                # Mixed-precision dense MLPs keep separate checkpoint parameters.
+                if weight_name in ("gate_proj", "up_proj") and name in params_dict:
+                    continue
 
                 name = name.replace(weight_name, param_name)
                 validate_quant_param_compatibility(name, params_dict)
@@ -2195,22 +2201,15 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
             params_dict: dict,
             loaded_weight: torch.Tensor,
             shard_id: str,
-            num_experts: int,
         ):
             if name not in params_dict:
                 return False
-            param = params_dict[name]
-            weight_loader = param.weight_loader
-            # let ep moe layer to gracefully handle expert_ids that do not belong to local moe rank
-            for expert_id in range(num_experts):
-                curr_expert_weight = loaded_weight[expert_id]
-                weight_loader(
-                    param,
-                    curr_expert_weight,
-                    name,
-                    shard_id,
-                    expert_id,
-                )
+            FusedMoE.load_stacked_expert_weights(
+                param=params_dict[name],
+                loaded_weight=loaded_weight,
+                weight_name=name,
+                shard_id=shard_id,
+            )
             return True
 
         loaded_params: Set[str] = set()
@@ -2287,6 +2286,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                     # attempted to load as other weights later
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
+                    resolved = resolve_expert_param_name(name_mapped, params_dict)
+                    if resolved is not None:
+                        name_mapped = resolved
                     if is_fused_expert:
                         # is_fused_expert is True, the checkpoint contains gate_up_proj and down_proj for each expert
                         if "experts.gate_up_proj" in name:
@@ -2297,14 +2299,12 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         elif "experts.down_proj" in name:
                             # experts.down_proj contains all routed experts, excluding shared experts
@@ -2313,7 +2313,6 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                         elif self.enable_shared_expert_fusion:
                             # shared experts should be loaded to experts.w13_weight and experts.w2_weight
@@ -2529,6 +2528,9 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     continue
 
                 if "visual" in name or "mlp.experts" in name:
+                    continue
+                # Keep weight/scale loader routing local to each unfused projection.
+                if weight_name in ("gate_proj", "up_proj") and name in params_dict:
                     continue
 
                 name = name.replace(weight_name, param_name)
@@ -2766,22 +2768,15 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
             params_dict: dict,
             loaded_weight: torch.Tensor,
             shard_id: str,
-            num_experts: int,
         ):
             if name not in params_dict:
                 return False
-            param = params_dict[name]
-            weight_loader = param.weight_loader
-            # let ep moe layer to gracefully handle expert_ids that do not belong to local moe rank
-            for expert_id in range(num_experts):
-                curr_expert_weight = loaded_weight[expert_id]
-                weight_loader(
-                    param,
-                    curr_expert_weight,
-                    name,
-                    shard_id,
-                    expert_id,
-                )
+            FusedMoE.load_stacked_expert_weights(
+                param=params_dict[name],
+                loaded_weight=loaded_weight,
+                weight_name=name,
+                shard_id=shard_id,
+            )
             return True
 
         loaded_params: Set[str] = set()
@@ -2874,6 +2869,9 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     # attempted to load as other weights later
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
+                    resolved = resolve_expert_param_name(name_mapped, params_dict)
+                    if resolved is not None:
+                        name_mapped = resolved
                     if is_fused_expert:
                         # is_fused_expert is True, the checkpoint contains gate_up_proj and down_proj for each expert
                         if "experts.gate_up_proj" in name:
@@ -2885,14 +2883,12 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         elif "experts.down_proj" in name:
                             # experts.down_proj contains all 512 routed experts, excluding shared experts
@@ -2901,7 +2897,6 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                         elif self.enable_shared_expert_fusion:
                             # shared experts should be loaded to experts.w13_weight and experts.w2_weight

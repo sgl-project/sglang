@@ -3,8 +3,10 @@ title: Ling-3.2-flash
 description: "Deploy Ling-3.2-flash with SGLang — FP8 hybrid KDA + MLA MoE vision-language model with image and video input, built-in MTP, and a separate DSpark draft, on NVIDIA H200 and GB300 GPUs."
 tag: NEW
 modalities: [text]
-capabilities: [vlm, mllm, video-understanding]
+capabilities: [vlm, mllm, video-understanding, moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 

@@ -522,6 +522,60 @@ def test_prepared_conditioning_matches_steps_and_requests(
             assert all(torch.equal(a, b) for a, b in zip(saved, current))
 
 
+@pytest.mark.parametrize("skip", [(), (1,), (0,), (0, 1)])
+def test_cfg_ffn_preserves_branch_lengths_and_skips(small_model, skip):
+    model = small_model.to(torch.bfloat16)
+    torch.manual_seed(0)
+    latent = torch.randn(1, 8, 2, 3, dtype=torch.bfloat16)
+    texts = [torch.randn(1, n, 32, dtype=torch.bfloat16) for n in (4, 2)]
+    with torch.inference_mode(), set_forward_context(0, None):
+        pos, neg = [
+            model.prepare_conditioning(text, None, 2, 3, latent.dtype) for text in texts
+        ]
+        expected = [
+            model(latent, 938.0, texts[0], prepared_conditioning=pos),
+            model(latent, 938.0, texts[1], prepared_conditioning=neg, skip_layers=skip),
+        ]
+        seen = []
+        handles = []
+
+        def track(module, index, name):
+            def record(_module, args):
+                seen.append((index, name, args[0].shape[1]))
+
+            handles.append(module.register_forward_pre_hook(record))
+
+        for index, layer in enumerate(model.layers):
+            track(layer.attention, index, "attention")
+            for name in ("ffn_up_gate", "ffn_down"):
+                track(layer.proj[name], index, name)
+        try:
+            actual = model(
+                latent,
+                938.0,
+                texts[0],
+                prepared_conditioning=pos,
+                uncond_conditioning=neg,
+                uncond_skip_layers=skip,
+            )
+        finally:
+            for handle in handles:
+                handle.remove()
+        for a, b in zip(actual, expected, strict=True):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+        calls = []
+        for index in range(2):
+            calls.append((index, "attention", 10))
+            if index not in skip:
+                calls.append((index, "attention", 8))
+            for name in ("ffn_up_gate", "ffn_down"):
+                calls.append((index, name, 10 if index in skip else 18))
+        assert seen == calls
+        assert torch.equal(
+            model(latent, 938.0, texts[0], prepared_conditioning=pos), expected[0]
+        )
+
+
 def test_graph_inputs_refresh_prepared_conditioning(small_model):
     def prepare(mask, height=2, width=3):
         with torch.no_grad(), set_forward_context(0, None):
@@ -671,6 +725,36 @@ def test_denoising_stage_prepares_actual_cfg_branches(
             )
             actual = small_model(latents, 938.0, **branch.kwargs)
             assert torch.equal(actual, expected)
+
+    # Reuse the prepared branches, mocking only the CUDA/memory predicates.
+    monkeypatch.setattr(torch.version, "hip", None)
+    batch.sampling_params = MOSSImageSamplingParams(quality=quality)
+    batch.enable_teacache = batch.enable_spectrum = False
+    stage._step_precision = None
+    stage._cache_dit_enabled = False
+    stage._batched_cfg_fits = lambda size: size > 0
+    x = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, shape=latents.shape)
+    args = SimpleNamespace(
+        enable_cfg_parallel=False,
+        enable_breakable_cuda_graph=False,
+        enable_torch_compile=False,
+        use_fsdp_inference=False,
+        num_gpus=1,
+        disable_autocast=True,
+        lora_path=None,
+        lora_paths=None,
+    )
+
+    @torch.inference_mode()
+    def eligible():
+        return stage._can_pair_cfg(small_model, x, batch, ctx.cfg_policy, args)
+
+    assert eligible() is (use_cfg and quality == "lossless")
+    args.enable_breakable_cuda_graph = True
+    assert not eligible()
+    args.enable_breakable_cuda_graph = False
+    stage._batched_cfg_fits = lambda size: False
+    assert not eligible()
 
 
 @pytest.fixture
