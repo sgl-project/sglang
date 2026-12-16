@@ -889,6 +889,7 @@ class Envs:
     SGLANG_DCP_PACK_SKIP_PRODUCER_WAIT = EnvBool(False)
     # Priority of the PD DCP pack gather stream (negative is higher; 0 keeps default).
     SGLANG_DCP_PACK_STREAM_PRIORITY = EnvInt(0)
+    SGLANG_DISAGGREGATION_SHARD_QUEUE_BY_ROOM = EnvBool(False)
     SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES = EnvInt(0)
     # Enable on both P and D with the same --sampling-mask-max-tokens value.
     SGLANG_ENABLE_DISAGG_SAMPLING_MASK = EnvBool(False)
