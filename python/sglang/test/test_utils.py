@@ -1574,7 +1574,9 @@ def run_bench_model_batch(model, other_args, env=None):
         env.pop("HF_HUB_OFFLINE", None)
         returncode, output = run_once()
         if returncode:
-            raise RuntimeError(f"Online benchmark retry failed with exit code {returncode}")
+            raise RuntimeError(
+                f"Online benchmark retry failed with exit code {returncode}"
+            )
 
     prefill_latency = None
     decode_throughput = None
@@ -1583,7 +1585,9 @@ def run_bench_model_batch(model, other_args, env=None):
     pattern = r"Benchmark[\s\S]*Total"
     match = re.search(pattern, output)
     bench_output = match[0] if match else ""
-    pattern = r".*?latency: (?P<latency>\d+\.\d+).*?throughput:\s*(?P<throughput>\d+\.\d+)"
+    pattern = (
+        r".*?latency: (?P<latency>\d+\.\d+).*?throughput:\s*(?P<throughput>\d+\.\d+)"
+    )
     match = re.search(r"Prefill." + pattern, bench_output)
     if match:
         prefill_latency = float(match.group("latency"))
