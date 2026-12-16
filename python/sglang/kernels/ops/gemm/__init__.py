@@ -640,7 +640,7 @@ register_op(
     spec.CUDA_SM90_ONLY,
     module="codebook_projection",
 )
-register_op("gemm.hopper_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
+register_op("gemm.hopper_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM89_PLUS)
 register_op("gemm.hopper_bf16_tiny_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
 register_op("gemm.router_gate_matvec_cuda", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
 

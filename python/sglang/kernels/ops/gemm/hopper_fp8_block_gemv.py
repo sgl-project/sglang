@@ -35,13 +35,33 @@ def _sm_count() -> int:
     ).multi_processor_count
 
 
+@functools.lru_cache(maxsize=1)
+def _smem_per_sm() -> int:
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    # Keep the H20-measured cap on SM90+; use the actual hardware limit on SM89 (100 KB).
+    return min(_SMEM_PER_SM, props.shared_memory_per_multiprocessor)
+
+
+@functools.lru_cache(maxsize=1)
+def _max_smem_per_block_optin() -> int:
+    return torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).shared_memory_per_block_optin
+
+
+def _smem_bytes(max_m: int, row_tiles: int, k_split: int, k: int, nkb: int) -> int:
+    return (
+        max_m * (k + 16) + max_m * nkb * 4 + k_split * row_tiles * 32 * (max_m // 2) * 4
+    )
+
+
 def _resident_blocks(max_m: int, row_tiles: int, k_split: int, k: int, nkb: int) -> int:
     """How many blocks of this shape the whole GPU holds at once."""
     warps = row_tiles * k_split
-    smem = (
-        max_m * (k + 16) + max_m * nkb * 4 + k_split * row_tiles * 32 * (max_m // 2) * 4
+    smem = _smem_bytes(max_m, row_tiles, k_split, k, nkb)
+    per_sm = min(
+        _REGS_PER_SM // (32 * warps * _REGS_PER_THREAD), _smem_per_sm() // smem
     )
-    per_sm = min(_REGS_PER_SM // (32 * warps * _REGS_PER_THREAD), _SMEM_PER_SM // smem)
     return _sm_count() * max(1, per_sm)
 
 
@@ -88,7 +108,12 @@ def _jit_hopper_fp8_block_gemv_module(
 
 
 def use_hopper_fp8_block_gemv(
-    m: int, n: int, k: int, block_size: Sequence[int]
+    m: int,
+    n: int,
+    k: int,
+    block_size: Sequence[int],
+    *,
+    allow_all_n_for_m16: bool = False,
 ) -> bool:
     if not (
         1 <= m <= _MAX_M
@@ -100,10 +125,20 @@ def use_hopper_fp8_block_gemv(
         and n >= 16
     ):
         return False
-    if k == _WIDE_K:
-        return m <= 8 and n <= _WIDE_K_MAX_N
-    # Past M=8 a second column group doubles MMA work; it wins on H20 only for N <= 1536.
-    return m <= 8 or n <= 1536
+    if k == _WIDE_K and not (m <= 8 and n <= _WIDE_K_MAX_N):
+        return False
+    # Past M=8 a second column group doubles MMA work; it wins on H20 against
+    # DeepGEMM only for N <= 1536, whereas on SM89 (no DeepGEMM) it beats Triton
+    # across all N up to M=16.
+    if not allow_all_n_for_m16 and m > 8 and n > 1536:
+        return False
+    if not torch.cuda.is_available():
+        return True
+    max_m, row_tiles, k_split, _ = _config(m, n, k)
+    return (
+        _smem_bytes(max_m, row_tiles, k_split, k, k // 128)
+        <= _max_smem_per_block_optin()
+    )
 
 
 def use_hopper_fp8_block_gemv_side(side_w: torch.Tensor, k: int) -> bool:

@@ -1,0 +1,175 @@
+"""Tests for SM89 (Ada Lovelace) block-wise FP8 GEMV and Triton Split-K/SWAP_AB paths."""
+
+import unittest
+from unittest import mock
+
+import torch
+import triton
+
+from sglang.kernels.ops.gemm.fp8_kernel import w8a8_block_fp8_matmul_triton
+from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
+    hopper_fp8_block_gemv,
+    use_hopper_fp8_block_gemv,
+)
+from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_group_quant_fp8
+from sglang.srt.layers.quantization.fp8_utils import triton_w8a8_block_fp8_linear
+from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+
+BLOCK = [128, 128]
+
+
+def _is_sm89_or_sm90() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() in (
+        (8, 9),
+        (9, 0),
+    )
+
+
+def _dequant_fp32_ref(
+    xq: torch.Tensor, xs: torch.Tensor, wq: torch.Tensor, ws: torch.Tensor
+) -> torch.Tensor:
+    m, k = xq.shape
+    n = wq.shape[0]
+    bk = 128
+    bn = 128
+    x_fp32 = (xq.float().view(m, k // bk, bk) * xs.unsqueeze(-1)).view(m, k)
+    ws_expanded = (
+        ws.repeat_interleave(bn, dim=0)[:n]
+        .repeat_interleave(bk, dim=1)[:, :k]
+    )
+    w_fp32 = wq.float() * ws_expanded
+    return x_fp32 @ w_fp32.t()
+
+
+@unittest.skipIf(not _is_sm89_or_sm90(), "Requires SM89 or SM90 CUDA GPU")
+class TestSm89BlockFp8Gemm(CustomTestCase):
+    def _make_inputs(self, m: int, n: int, k: int, seed: int = 0):
+        torch.manual_seed(seed)
+        x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.5
+        wq = (
+            (torch.randn((n, k), device="cuda", dtype=torch.float32) * 0.5)
+            .clamp(-448, 448)
+            .to(torch.float8_e4m3fn)
+        )
+        ws = (
+            torch.rand((triton.cdiv(n, 128), k // 128), device="cuda", dtype=torch.float32)
+            * 0.1
+            + 0.01
+        )
+        xq, xs = sglang_per_token_group_quant_fp8(x, 128)
+        return x, xq, xs.contiguous(), wq, ws
+
+    def test_block_gemv_accuracy_and_tail_rows(self):
+        cases = [
+            (1, 4096, 4096),
+            (4, 6144, 4096),
+            (8, 24576, 4096),
+            (16, 4096, 4096),
+            (16, 24576, 4096),
+            (8, 8192, 6144),
+            # Tail rows (N not divisible by 32 or 128)
+            (1, 144, 512),
+            (4, 4112, 4096),
+        ]
+        for idx, (m, n, k) in enumerate(cases):
+            _, xq, xs, wq, ws = self._make_inputs(m, n, k, seed=idx)
+            out = hopper_fp8_block_gemv(xq, xs, wq, ws)
+            ref = _dequant_fp32_ref(xq, xs, wq, ws)
+            cos = torch.nn.functional.cosine_similarity(
+                out.float().flatten(), ref.flatten(), dim=0
+            ).item()
+            self.assertGreater(cos, 0.9999, (m, n, k, cos))
+            self.assertFalse(torch.isnan(out).any().item(), (m, n, k))
+
+    def test_triton_splitk_and_swap_ab_accuracy(self):
+        cases = [
+            (1, 4096, 12288),
+            (8, 4096, 12288),
+            (16, 4096, 12288),
+            (32, 4096, 12288),
+            (32, 4096, 4096),
+            (64, 6144, 4096),
+            # Non-divisible N
+            (4, 4112, 12288),
+        ]
+        for idx, (m, n, k) in enumerate(cases):
+            _, xq, xs, wq, ws = self._make_inputs(m, n, k, seed=100 + idx)
+            out = w8a8_block_fp8_matmul_triton(
+                xq, wq, xs, ws, BLOCK, output_dtype=torch.bfloat16
+            )
+            ref = _dequant_fp32_ref(xq, xs, wq, ws)
+            cos = torch.nn.functional.cosine_similarity(
+                out.float().flatten(), ref.flatten(), dim=0
+            ).item()
+            self.assertGreater(cos, 0.9999, (m, n, k, cos))
+            self.assertFalse(torch.isnan(out).any().item(), (m, n, k))
+
+    def test_triton_linear_dispatch_bias_fp16_and_cudagraph(self):
+        for m, n, k in [(1, 4096, 4096), (8, 4096, 12288), (16, 6144, 4096)]:
+            x, xq, xs, wq, ws = self._make_inputs(m, n, k, seed=200 + m)
+            bias = torch.randn((n,), device="cuda", dtype=torch.bfloat16) * 0.1
+            out = triton_w8a8_block_fp8_linear(x, wq, BLOCK, ws, bias=bias)
+            ref = _dequant_fp32_ref(xq, xs, wq, ws) + bias.float()
+            cos = torch.nn.functional.cosine_similarity(
+                out.float().flatten(), ref.flatten(), dim=0
+            ).item()
+            self.assertGreater(cos, 0.999, (m, n, k, cos))
+
+        # fp16 input must stay on Triton path and return fp16
+        x_fp16 = torch.randn((4, 4096), device="cuda", dtype=torch.float16) * 0.5
+        _, _, _, wq, ws = self._make_inputs(4, 4096, 4096, seed=300)
+        out_fp16 = triton_w8a8_block_fp8_linear(x_fp16, wq, BLOCK, ws)
+        self.assertEqual(out_fp16.dtype, torch.float16)
+
+        # CUDA Graph capture & replay on SM89 GEMV + Split-K
+        for n, k in [(4096, 4096), (4096, 12288)]:
+            x, _, _, wq, ws = self._make_inputs(4, n, k, seed=400)
+            eager = triton_w8a8_block_fp8_linear(x, wq, BLOCK, ws)
+            # Warmup before capture
+            _ = triton_w8a8_block_fp8_linear(x, wq, BLOCK, ws)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                captured = triton_w8a8_block_fp8_linear(x, wq, BLOCK, ws)
+            g.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(captured, eager, rtol=1e-2, atol=1e-2)
+
+    def test_predicate_preserves_sm90_default_and_allows_sm89_m16(self):
+        # SM90 default behavior unchanged: M=16 with N>1536 returns False
+        self.assertFalse(use_hopper_fp8_block_gemv(16, 4096, 4096, BLOCK))
+        self.assertTrue(use_hopper_fp8_block_gemv(16, 1536, 4096, BLOCK))
+        # SM89 opt-in allows all N up to M=16 when smem fits
+        self.assertTrue(
+            use_hopper_fp8_block_gemv(
+                16, 24576, 4096, BLOCK, allow_all_n_for_m16=True
+            )
+        )
+        # K > 6144 still falls back to Triton Split-K
+        self.assertFalse(
+            use_hopper_fp8_block_gemv(
+                1, 4096, 12288, BLOCK, allow_all_n_for_m16=True
+            )
+        )
+
+    def test_batch_invariant_mode_skips_block_gemv(self):
+        x, _, _, wq, ws = self._make_inputs(4, 4096, 4096, seed=500)
+        with (
+            mock.patch(
+                "sglang.srt.batch_invariant_ops.is_batch_invariant_mode_enabled",
+                return_value=True,
+            ),
+            mock.patch(
+                "sglang.srt.layers.quantization.fp8_utils.hopper_fp8_block_gemv"
+            ) as mock_gemv,
+        ):
+            out = triton_w8a8_block_fp8_linear(x, wq, BLOCK, ws)
+            mock_gemv.assert_not_called()
+            self.assertEqual(out.shape, (4, 4096))
+
+
+if __name__ == "__main__":
+    unittest.main()
