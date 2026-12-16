@@ -28,7 +28,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=560, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=613, stage="base-b", runner_config="1-gpu-large")
 
 # The env of Foundry's recipes (recipe/sglang/set_env.sh),
 # set for native, SAVE and LOAD alike so the three start from the same pins.
@@ -96,7 +96,7 @@ _PREFILL_PASSES = re.compile(
 
 
 # Keep in sync with the foundry extra in python/pyproject.toml.
-_FOUNDRY_REQUIREMENT = "foundry-core>=0.1.0rc5,<0.2"
+_FOUNDRY_REQUIREMENT = "foundry-core>=0.1.0,<0.2"
 # CI installs foundry-core in setUpClass (_foundry_env), after this guard is evaluated.
 _HAS_FOUNDRY = is_in_ci() or importlib.util.find_spec("foundry") is not None
 _foundry_pythonpath: Optional[str] = None
