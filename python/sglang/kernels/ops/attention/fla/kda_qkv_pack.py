@@ -25,8 +25,10 @@ def _kda_qkv_pack(
     H: tl.constexpr,
     D: tl.constexpr,
     BT: tl.constexpr,
+    COPY_V: tl.constexpr,
 ):
-    rows = tl.program_id(0) * BT + tl.arange(0, BT)
+    # Strided QKV offsets can exceed INT32_MAX even when ROWS fits in int32.
+    rows = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
     cols = tl.arange(0, D)
     mask = rows[:, None] < ROWS
     token = rows // H
@@ -41,18 +43,19 @@ def _kda_qkv_pack(
         mask=mask,
         other=0,
     ).to(tl.float32)
-    vval = tl.load(
-        v + token[:, None] * vs_t + head[:, None] * vs_h + cols[None, :],
-        mask=mask,
-        other=0,
-    )
     # Match l2norm_fwd_kernel's FP32 reduction/division and BF16 store.
     qnorm = qval / tl.sqrt(tl.sum(qval * qval, axis=1) + eps)[:, None]
     knorm = kval / tl.sqrt(tl.sum(kval * kval, axis=1) + eps)[:, None]
     offsets = rows[:, None] * D + cols[None, :]
     tl.store(qo + offsets, qnorm.to(qo.dtype.element_ty), mask=mask)
     tl.store(ko + offsets, knorm.to(ko.dtype.element_ty), mask=mask)
-    tl.store(vo + offsets, vval, mask=mask)
+    if COPY_V:
+        vval = tl.load(
+            v + token[:, None] * vs_t + head[:, None] * vs_h + cols[None, :],
+            mask=mask,
+            other=0,
+        )
+        tl.store(vo + offsets, vval, mask=mask)
 
 
 def supports_kda_qkv_pack(q, k, v):
@@ -73,7 +76,7 @@ def supports_kda_qkv_pack(q, k, v):
 
 
 def kda_qkv_pack(q, k, v, eps=1e-6):
-    assert supports_kda_qkv_pack(q, k, v)
+    """Launch after the caller has checked supports_kda_qkv_pack."""
     qk = torch.empty((2, *q.shape), device=q.device, dtype=q.dtype)
     qo, ko = qk.unbind(0)
     # KDA writes its attention output into V. Preserve the caller's buffer
@@ -100,6 +103,7 @@ def kda_qkv_pack(q, k, v, eps=1e-6):
         H=q.shape[2],
         D=128,
         BT=16,
+        COPY_V=vo is not v,
         num_warps=8,
         num_stages=3,
     )

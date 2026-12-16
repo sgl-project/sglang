@@ -99,10 +99,13 @@ def test_complete_kda_state_and_track_parity(lengths, dim, contiguous_v):
         if not normalize_in_kernel:
             query = l2norm_fwd(q.contiguous())
             key = l2norm_fwd(k.contiguous())
-        with patch(
-            "sglang.kernels.ops.attention.fla.kda_qkv_pack.kda_qkv_pack",
-            wraps=kda_qkv_pack,
-        ) as pack:
+        module = "sglang.kernels.ops.attention.fla.kda_qkv_pack"
+        with (
+            patch(
+                f"{module}.supports_kda_qkv_pack", wraps=supports_kda_qkv_pack
+            ) as check,
+            patch(f"{module}.kda_qkv_pack", wraps=kda_qkv_pack) as pack,
+        ):
             output = kda.chunk_kda(
                 query,
                 key,
@@ -117,6 +120,7 @@ def test_complete_kda_state_and_track_parity(lengths, dim, contiguous_v):
                 track_state=track,
                 track_chunk_idx=snapshots,
             )
+        assert check.call_count == int(normalize_in_kernel)
         if normalize_in_kernel and dim == 128:
             pack.assert_called_once()
         else:
@@ -129,6 +133,27 @@ def test_complete_kda_state_and_track_parity(lengths, dim, contiguous_v):
     before = run(False)
     after = run(True)
     for a, b in zip(after, before):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
+def test_large_qkv_token_stride():
+    # Keep one head but preserve the 64-head convolution stride. The final
+    # token crosses the signed 32-bit element offset with ~4 GiB of storage.
+    stride = 3 * 64 * 128
+    length = (2**31 - 1) // stride + 2
+    x = torch.empty_strided(
+        (1, length, 384),
+        (length * stride, stride, 1),
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    x.normal_()
+    q, k, v = [z.unsqueeze(2) for z in x.chunk(3, dim=-1)]
+    assert (length - 1) * q.stride(1) >= 2**31
+    assert supports_kda_qkv_pack(q, k, v)
+    actual = kda_qkv_pack(q, k, v)
+    expected = l2norm_fwd(q.contiguous()), l2norm_fwd(k.contiguous()), v.contiguous()
+    for a, b in zip(actual, expected):
         torch.testing.assert_close(a, b, atol=0, rtol=0)
 
 
