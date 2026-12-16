@@ -73,7 +73,11 @@ for _mod, _fn in _TRITON_KERNELS:
 del _mod, _fn
 
 _DSV41_MXFP4 = "sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache"
-for _mod, _fn in (("norm_rope_store", "dsv41_mxfp4_norm_rope_store"),):
+for _mod, _fn in (
+    ("norm_rope_store", "dsv41_mxfp4_norm_rope_store"),
+    ("attention", "dsv41_mxfp4_prefill"),
+    ("attention", "dsv41_mxfp4_decode"),
+):
     register_op(
         f"attention.{_fn}",
         KernelBackend.JIT,
