@@ -19,12 +19,12 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
-from sglang.srt.multimodal.processors.qwen_vl import (
+from sglang.srt.multimodal.qwen_vl_media_processing import (
     ceil_by_factor,
     floor_by_factor,
     round_by_factor,
 )
-from sglang.srt.utils import is_cpu, is_npu, logger
+from sglang.srt.utils import is_npu, logger
 
 _is_npu = is_npu()
 
@@ -188,8 +188,6 @@ async def preprocess_video(
     )
 
     video = video.permute(0, 2, 3, 1)
-    if not is_cpu() and video.device.type == "cpu":
-        video = video.pin_memory()
     video_metadata = {
         "fps": video_fps,
         "duration": total_frames / video_fps,
@@ -207,17 +205,9 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
-        self.hf_config = hf_config
-        self.model_type = hf_config.model_type
         self.image_start_token_id = hf_config.image_start_token_id
         self.image_end_token_id = hf_config.image_end_token_id
-        self.video_start_token_id = hf_config.video_start_token_id
-        self.video_end_token_id = hf_config.video_end_token_id
 
-        self.IMAGE_FACTOR = 28
-        self.MIN_PIXELS = 4 * 28 * 28
-        self.MAX_PIXELS = 16384 * 28 * 28
-        self.MAX_RATIO = 200
         self.mm_tokens = MultimodalSpecialTokens(
             image_token="<|IMAGE_START|><|image@placeholder|><|IMAGE_END|>",
             video_token="<|VIDEO_START|><|video@placeholder|><|VIDEO_END|>",
@@ -225,7 +215,6 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
             video_token_id=hf_config.im_patch_id,  # image and video use the same token_id
         ).build(_processor)
 
-        self.tokenizer = self._processor.tokenizer
         self.image_processor = self._processor.image_processor
 
     def _pixel_values_norm(
@@ -293,9 +282,11 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
             hasattr(processor, "image_processor")
             and isinstance(processor.image_processor, BaseImageProcessor)
             and not self.disable_fast_image_processor
+            and not _is_npu
         ):
-            if not _is_npu:
-                kwargs["device"] = "cuda"
+            device = self._fast_image_processor_device(processor)
+            if device is not None:
+                kwargs["device"] = device
 
         result = processor.__call__(
             text=[input_text],

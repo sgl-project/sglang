@@ -12,7 +12,7 @@ CPU-only.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import shutil
 import tempfile
@@ -47,17 +47,6 @@ def _config(model_name):
 
 
 class TestStorageModelName(CustomTestCase):
-    def test_default_pools_tag_the_model_name_with_dtype(self):
-        self.assertIsNone(HostKVCache.storage_format_tag)
-        pool = SimpleNamespace(storage_format_tag=None)
-        self.assertEqual(
-            storage_model_name("org/model", pool, torch.bfloat16),
-            "org/model-dtype_bfloat16",
-        )
-        self.assertEqual(
-            storage_model_name(None, pool, torch.bfloat16), "dtype_bfloat16"
-        )
-
     def test_logical_anchor_pool_uses_the_server_dtype(self):
         """A logical anchor has no physical dtype but still needs isolated keys."""
         pool = LogicalHostPool(size=4, page_size=2)

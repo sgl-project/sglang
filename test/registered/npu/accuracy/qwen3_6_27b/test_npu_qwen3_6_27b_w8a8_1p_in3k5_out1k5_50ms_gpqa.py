@@ -34,9 +34,8 @@ QWEN3_6_27B_3K5_1K5_ENVS = {
     "HCCL_OP_EXPANSION_MODE": "AIV",
     "SGLANG_SET_CPU_AFFINITY": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "0",
-    "SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE": "1",
-    "SGLANG_PREFILL_DELAYER_MAX_DELAY_PASSES": "130",
     "ASCEND_USE_FIA": "1",
+    "GDN_ATTN_BACKEND_TRITON": "1",
 }
 
 QWEN3_6_27B_3K5_1K5_OTHER_ARGS = [
@@ -54,8 +53,11 @@ QWEN3_6_27B_3K5_1K5_OTHER_ARGS = [
     60000,
     "--disable-radix-cache",
     "--trust-remote-code",
+    # Peak concurrency stays near the stable 1P GPQA case (20): the torch_npu
+    # pinned host allocator never releases cached blocks, so 64 concurrent
+    # 3.5k-token prompts exhaust pinned host memory (NPU error 207001).
     "--max-running-requests",
-    64,
+    24,
     "--max-mamba-cache-size",
     74,
     "--mem-fraction-static",
@@ -64,11 +66,7 @@ QWEN3_6_27B_3K5_1K5_OTHER_ARGS = [
     2,
     8,
     16,
-    32,
-    40,
-    45,
-    50,
-    54,
+    24,
     "--enable-multimodal",
     "--quantization",
     "modelslim",
@@ -90,6 +88,9 @@ QWEN3_6_27B_3K5_1K5_OTHER_ARGS = [
     "qwen3",
     "--tool-call-parser",
     "qwen3_coder",
+    "--enable-prefill-delayer",
+    "--prefill-delayer-max-delay-passes",
+    "130",
 ]
 
 
@@ -98,13 +99,15 @@ class TestNPUQwen3_6_27B_1P_In3k5_Out1k5_gpqa(TestNpuAccuracyTestCaseBase):
     envs = QWEN3_6_27B_3K5_1K5_ENVS
     other_args = QWEN3_6_27B_3K5_1K5_OTHER_ARGS
     max_retries = 2
-    accuracy = 0.878
+    # Accuracy metric referenced from https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-27B-w8a8
+    accuracy = 0.854
     datasets = ["gpqa_diamond"]
     few_shot_num = 0
     eval_batch_size = 16
     generation_config = {
-        "max_tokens": 81920,
-        "temperature": 0,
+        "max_tokens": 131072,
+        "temperature": 1,
+        "top_p": 0.95,
         "extra_body": {
             "chat_template_kwargs": {"enable_thinking": True},
         },
