@@ -3,10 +3,12 @@ import os
 import pathlib
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
@@ -1462,26 +1464,51 @@ def test_planner_runtime_bytes_read_a_real_manager(
     }
 
 
+class _PaddedComponent(torch.nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["blocks"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.blocks = torch.nn.ModuleList([torch.nn.Linear(3, 3)])
+
+
+def test_planner_keeps_layer_alignment_padding_inside_the_managed_bytes(monkeypatch):
+    """The planner subtracts the managed bytes from a storage-based footprint and
+    adds the device peak back, so both must count the same aligned host stores."""
+    _patch_fake_device(monkeypatch)
+    module = _PaddedComponent()
+    manager = LayerwiseOffloadManager(
+        model=module,
+        layers_attr_str="blocks",
+        num_layers=1,
+        enabled=True,
+        pin_cpu_memory=False,
+        resident_layers=1,
+    )
+    module.layerwise_offload_managers = [manager]
+
+    # 36 bytes of weight, 28 bytes of alignment, then a 12-byte bias
+    assert manager.layer_weight_bytes() == {0: 76}
+    assert component_runtime_weight_bytes({"transformer": module}) == {
+        "transformer": 76
+    }
+
+
 def test_offloaded_weight_bytes_counts_mapped_and_strided_entries():
     # a mapped weight (left on the checkpoint) and a strided copy have no
-    # consolidated-buffer slot, so their bytes come from the shape
+    # consolidated-buffer slot, so they are counted from their own tensors
     manager = SimpleNamespace(
-        _weight_metadata={
-            0: {
-                "blocks.0.a": {"dtype": torch.bfloat16, "numel": 8, "offset": 0},
-                "blocks.0.b": {
-                    "dtype": torch.bfloat16,
-                    "shape": (2, 3),
-                    "mapped": True,
-                },
-                "blocks.0.c": {
-                    "dtype": torch.float32,
-                    "shape": (4,),
-                    "preserve_strides": True,
-                },
-            }
-        }
+        _weight_metadata={0: {}},
+        _consolidated_cpu_weights={
+            0: {torch.bfloat16: torch.empty(8, dtype=torch.bfloat16)}
+        },
+        _strided_cpu_weights={0: {"blocks.0.c": torch.empty(4)}},
+        _mapped_cpu_weights={
+            0: {"blocks.0.b": torch.empty(2, 3, dtype=torch.bfloat16)}
+        },
     )
+    for name in ("layer_host_store_bytes", "layer_weight_bytes"):
+        setattr(manager, name, getattr(LayerwiseOffloadManager, name).__get__(manager))
     total = LayerwiseOffloadManager.offloaded_weight_bytes(manager)
     assert total == 8 * 2 + 6 * 2 + 4 * 4
 
@@ -1645,35 +1672,44 @@ def test_module_layout_and_pins_apply_to_every_group_or_none(monkeypatch):
     assert budget.committed_bytes == 0
 
 
-def test_dtensor_layer_store_is_wrapped_without_a_collective(monkeypatch):
-    local_weight = torch.arange(4)
-    replacement = torch.arange(4) + 10
-    wraps = []
+def _check_dtensor_rewrap_issues_no_collective(_rank, rendezvous):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Replicate
+    from torch.distributed.tensor import _api as dtensor_api
 
-    class FakeDTensor:
-        def __init__(self, local_tensor):
-            self.local_tensor = local_tensor
-            self.device_mesh = "mesh"
-            self.placements = ("shard",)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=0, world_size=1)
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        target = DTensor.from_local(torch.arange(4.0), mesh, [Replicate()])
+        replacement = torch.arange(4.0) + 10
+        with (
+            patch.object(dtensor_api, "check_tensor_meta") as meta_check,
+            patch.object(dtensor_api, "mesh_broadcast") as broadcast,
+        ):
+            wrapped = LayerwiseOffloadManager._wrap_for_target(
+                None, target, replacement
+            )
+            assert (meta_check.call_count, broadcast.call_count) == (0, 0)
+            # the spies do see the collectives of a checked wrap
+            DTensor.from_local(replacement, mesh, [Replicate()], run_check=True)
+            assert (meta_check.call_count, broadcast.call_count) == (1, 1)
+        assert isinstance(wrapped, DTensor)
+        assert wrapped.placements == target.placements
+        assert torch.equal(
+            LayerwiseOffloadManager._to_local_tensor(wrapped), replacement
+        )
+    finally:
+        dist.destroy_process_group()
 
-        def to_local(self):
-            return self.local_tensor
 
-        @classmethod
-        def from_local(cls, local_tensor, device_mesh, placements, **kwargs):
-            wraps.append((local_tensor, device_mesh, placements, kwargs))
-            return cls(local_tensor)
-
-    monkeypatch.setattr(layerwise_offload_mod, "DTensor", FakeDTensor)
-    target = FakeDTensor(local_weight)
-
-    assert LayerwiseOffloadManager._to_local_tensor(target) is local_weight
-    wrapped = LayerwiseOffloadManager._wrap_for_target(
-        object.__new__(LayerwiseOffloadManager), target, replacement
+def test_dtensor_layer_store_is_wrapped_without_a_collective(tmp_path):
+    """Re-wrapping a layer's local tensor happens on every prefetch and release,
+    so it must not run the cross-rank metadata check or replicate broadcast."""
+    mp.spawn(
+        _check_dtensor_rewrap_issues_no_collective,
+        args=((tmp_path / "rendezvous").as_uri(),),
+        nprocs=1,
     )
-
-    assert wrapped.local_tensor is replacement
-    assert wraps == [(replacement, "mesh", ("shard",), {"run_check": False})]
 
 
 def test_prepare_for_next_req_repins_residents(monkeypatch):

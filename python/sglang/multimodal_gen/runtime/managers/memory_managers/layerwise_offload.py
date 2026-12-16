@@ -2691,22 +2691,12 @@ class LayerwiseOffloadManager:
         return self._pin_budget
 
     def offloaded_weight_bytes(self) -> int:
-        """Total bytes of this manager's offloadable weights, from metadata.
+        """Physical bytes of this manager's weights, alignment padding included.
 
-        Size-only companion to ``iter_cpu_weights``: it never materializes the
-        per-weight buffer views, so it is safe to call per request.
+        The planner subtracts this from a storage-based component footprint and
+        adds the device peak back, so it uses the unit of ``layer_weight_bytes``.
         """
-        total = 0
-        for layer_meta in self._weight_metadata.values():
-            for meta in layer_meta.values():
-                # strided copies and weights left on their checkpoint mapping
-                # carry a shape, not a slot in a consolidated buffer
-                if meta.get("preserve_strides", False) or meta.get("mapped", False):
-                    numel = math.prod(meta["shape"])
-                else:
-                    numel = meta["numel"]
-                total += int(numel) * meta["dtype"].itemsize
-        return total
+        return sum(self.layer_weight_bytes().values())
 
     def layer_weight_bytes(self) -> dict[int, int]:
         """Physical bytes copied to the device for each managed layer."""
