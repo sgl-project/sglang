@@ -126,6 +126,24 @@ class TestRoutingBoundary(CustomTestCase):
                     route.call_args.kwargs["topk_output"].topk_ids.shape, (0, 2)
                 )
 
+    def test_idle_sarvam_rank_routes_and_dispatches_with_balancer(self):
+        from sglang.srt.models.sarvam_moe import SarvamMoESparseMoeBlock
+
+        hidden = torch.empty(0, 4)
+        moe = SimpleNamespace(topk=Mock(moe_load_balancer=None), experts=Mock())
+        forward = SarvamMoESparseMoeBlock.forward_normal
+        self.assertIs(forward(moe, hidden), hidden)
+        moe.topk.empty_topk_output.assert_not_called()
+        moe.experts.assert_not_called()
+
+        moe.topk.moe_load_balancer = object()
+        result = forward(moe, hidden)
+        moe.topk.empty_topk_output.assert_called_once_with(hidden.device)
+        moe.experts.assert_called_once_with(
+            hidden, moe.topk.empty_topk_output.return_value
+        )
+        self.assertIs(result, moe.experts.return_value)
+
     def test_routed_experts_capture_keeps_logical_ids_under_balancer(self):
         class Capture:
             def __init__(self):
