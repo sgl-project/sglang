@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import pickle
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -25,12 +25,16 @@ from sglang.srt.managers.io_struct import (
     AbortReq,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
+    CheckpointReqInput,
     FlushCacheReqInput,
     MMInputsProcessError,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
+    num_input_tokens,
     sock_recv,
+    tokenized_requests,
 )
+from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.mm_utils import (
     discard_shm_features,
     has_shm_features,
@@ -101,6 +105,9 @@ class SchedulerRequestReceiver:
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
     mm_input_validator: Optional[MultimodalInputValidator] = None
+    # The generation requests taken in from a TokenizerManager, for the load
+    # snapshot; in rust_server_mode the ``RustServer`` counts them instead.
+    received: IntakeCounter = field(default_factory=IntakeCounter)
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -141,12 +148,19 @@ class SchedulerRequestReceiver:
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
         recv_reqs = self._pull_raw_reqs()
+        if recv_reqs and not self.rust_server_mode:
+            self._count_received(recv_reqs)
         # Drawn on the first stage's leader, before any other rank sees the requests.
         if recv_reqs is not None and get_parallel().pp_rank == 0:
             _draw_filler_seeds(recv_reqs)
 
         if self.input_blocker is not None:
             recv_reqs = self.input_blocker.handle(recv_reqs)
+
+        # The encoder-disaggregation receiver rebuilds prompts from the text
+        # after the broadcast, so it keeps every request whole.
+        if recv_reqs and self.mm_receiver is None:
+            _drop_tokenized_input_text(recv_reqs)
 
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
 
@@ -196,6 +210,17 @@ class SchedulerRequestReceiver:
             else:
                 recv_reqs = None
         return recv_reqs
+
+    def _count_received(self, recv_reqs: List) -> None:
+        """Count the generation requests from a TokenizerManager that it
+        counted as sent to this rank (``PushedToRanks``): the ones naming a
+        rank, or all with one rank. On the rank that publishes the load
+        snapshot, before anything can hold or drop them."""
+        count_all = get_parallel().num_dp_ranks == 1
+        for recv_req in recv_reqs:
+            for req in tokenized_requests(recv_req):
+                if count_all or req.routed_dp_rank is not None:
+                    self.received.add(num_input_tokens(req))
 
     def _broadcast_reqs_across_ranks(
         self, recv_reqs: Optional[List], local_reqs: Optional[List] = None
@@ -364,7 +389,10 @@ class SchedulerRequestReceiver:
                     BatchTokenizedEmbeddingReqInput,
                     AbortReq,
                 ),
-            ) or (isinstance(req, FlushCacheReqInput) and req.pp_probe):
+            ) or (
+                isinstance(req, (FlushCacheReqInput, CheckpointReqInput))
+                and req.pp_probe
+            ):
                 work_reqs.append(req)
             else:
                 control_reqs.append(req)
@@ -388,8 +416,8 @@ def _draw_filler_seeds(recv_reqs: List) -> None:
 def _broadcast_via_exchange(
     recv_reqs: Optional[List], *, exchange: ShmTagExchange, tp_group
 ) -> List:
-    """Same result as broadcast_pyobj; the size travels through shared memory and
-    only a non-empty payload goes over the cpu group."""
+    """Same result as broadcast_pyobj for a request list; the size travels through
+    shared memory and only a non-empty payload goes over the cpu group."""
     is_src = tp_group.rank == tp_group.ranks[0]
     payload = pickle.dumps(recv_reqs) if is_src and recv_reqs else b""
     size = exchange.allgather([len(payload)])[0][0]
@@ -404,3 +432,17 @@ def _broadcast_via_exchange(
     data = torch.empty(size, dtype=torch.uint8)
     torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
     return pickle.loads(data.numpy().tobytes())
+
+
+def _drop_tokenized_input_text(recv_reqs: List) -> None:
+    """Ranks read only the ids of a tokenized text-only request, so its prompt
+    text need not be broadcast."""
+    for req in recv_reqs:
+        if (
+            isinstance(req, TokenizedGenerateReqInput)
+            and req.input_ids is not None
+            and req.mm_inputs is None
+            and not req.need_wait_for_mm_inputs
+            and not req.encoder_urls
+        ):
+            req.input_text = None

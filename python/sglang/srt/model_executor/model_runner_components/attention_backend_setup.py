@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import msgspec
 
@@ -41,6 +41,16 @@ class AttentionBackends(msgspec.Struct, frozen=True, kw_only=True):
     decode_attention_backend_str: str
 
 
+@runtime_checkable
+class _SupportsDSparkAuxStream(Protocol):
+    def set_dspark_aux_hidden_stream(self, draft_hf_config) -> None: ...
+
+
+def configure_dspark_aux_stream(*, model, draft_hf_config) -> None:
+    if draft_hf_config is not None and isinstance(model, _SupportsDSparkAuxStream):
+        model.set_dspark_aux_hidden_stream(draft_hf_config)
+
+
 def configure_aux_hidden_state_capture(
     *,
     model,
@@ -66,10 +76,7 @@ def configure_aux_hidden_state_capture(
         model.set_eagle3_layers_to_capture(eagle_aux_hidden_state_layer_ids)
     if dflash_use_aux_hidden_state:
         if is_dspark and hasattr(model, "set_dspark_layers_to_capture"):
-            if draft_hf_config is not None and hasattr(
-                model, "set_dspark_aux_hidden_stream"
-            ):
-                model.set_dspark_aux_hidden_stream(draft_hf_config)
+            configure_dspark_aux_stream(model=model, draft_hf_config=draft_hf_config)
             model.set_dspark_layers_to_capture(dflash_target_layer_ids)
         elif hasattr(model, "set_dflash_layers_to_capture"):
             model.set_dflash_layers_to_capture(dflash_target_layer_ids)

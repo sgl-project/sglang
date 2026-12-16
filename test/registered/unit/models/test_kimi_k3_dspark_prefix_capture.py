@@ -182,13 +182,21 @@ SPECULATORS_QWEN3_EXPORT = {
 # A KimiK3LinearForCausalLM without weights, capture off and no stream set;
 # each config case checks that the setter writes the stream.
 def _new_capture_owner() -> kimi_k3.KimiK3LinearForCausalLM:
-    owner = kimi_k3.KimiK3LinearForCausalLM.__new__(kimi_k3.KimiK3LinearForCausalLM)
-    torch.nn.Module.__init__(owner)
-    owner.capture_aux_hidden_states = False
-    owner.model = SimpleNamespace(
-        carries_bank_slices=False, dspark_layers_to_capture=None
+    backbone = SimpleNamespace(
+        start_layer=0,
+        end_layer=4,
+        carries_bank_slices=False,
+        dspark_layers_to_capture=None,
     )
-    return owner
+    parallel = SimpleNamespace(pp_group=SimpleNamespace(is_last_rank=False))
+    with (
+        patch.object(kimi_k3, "KimiK3LinearModel", return_value=backbone),
+        patch.object(kimi_k3, "get_parallel", return_value=parallel),
+        patch.object(kimi_k3, "LogitsProcessor"),
+    ):
+        return kimi_k3.KimiK3LinearForCausalLM(
+            SimpleNamespace(vocab_size=16, hidden_size=HIDDEN)
+        )
 
 
 class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
@@ -320,7 +328,7 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
                 patch.object(
                     nvidia_binding,
                     "_binding_class",
-                    return_value=lambda model: SimpleNamespace(model=model),
+                    return_value=SimpleNamespace,
                 ),
                 patch.object(
                     nvidia_binding.torch.cuda, "mem_get_info", return_value=(0, 0)
@@ -358,9 +366,7 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
         )
         for binding_cls in (K31VerifyHostBinding, K31SparseVerifyHostBinding):
             with self.subTest(binding=binding_cls.__name__):
-                binding = object.__new__(binding_cls)
-                binding.model = wrapper
-                binding.aux = None
+                binding = binding_cls(SimpleNamespace(model=wrapper))
                 binding.graph_policy = object()
                 binding.configure_aux(built, [3])
                 self.assertIsNone(binding.aux)
