@@ -75,6 +75,27 @@ Change one variable in the server process before launch. Restart between arms, w
 
 The prefill and verify FP8 options are independent. The prefill path requires a key length bound above 4,096 and at most 1,048,576, with at most 32,768 new rows in a chunk. For either option, verify the actual selected path at the graph capture sizes used in production.
 
+### Route the low-batch plugin through the FP8 verify indexer
+
+The one-session plugin normally scores its own pages on most layers. To try `SGLANG_MINIMAX_M3_AMD_FP8_INDEX=1` on those layers as well, apply [the optional adapter](mono-fp8.patch) to a fresh copy of [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono/tree/2a9f8a8bffd154dc6e9e3c37f65cc73849449585). The patch modifies that Apache-2.0 plugin and its GPU test. It depends on the SGLang backend in this branch. Run the following from the SGLang repository root in the same environment as the one-session server.
+
+```bash
+adapter="$PWD/benchmark/minimax_m31_agentx/mono-fp8.patch"
+plugin=$(mktemp -d)/sgl-amd-mono
+git clone https://github.com/sgl-project/sgl-amd-mono.git "$plugin"
+git -C "$plugin" fetch origin refs/pull/140/head
+git -C "$plugin" checkout --detach 2a9f8a8bffd154dc6e9e3c37f65cc73849449585
+git -C "$plugin" apply --check "$adapter"
+git -C "$plugin" apply "$adapter"
+export PYTHONPATH="$plugin${PYTHONPATH:+:$PYTHONPATH}"
+python -m pytest -q "$plugin/test/kernels/test_minimax_m31_attention.py" -k front_matches_sglang
+export SGLANG_MINIMAX_M3_AMD_FP8_INDEX=1
+```
+
+Start the one-session server in this shell. At 8 and 16 verify rows the plugin can now write the rotated index query directly in E4M3. Check for `minimax_m31_front_s8_e4m3` or `minimax_m31_front_s16_e4m3` in a GPU trace. The usual BF16 query and plugin indexer are still used when the backend has no FP8 verify indexer. Leave prefill scoring unchanged in the first comparison.
+
+The GPU test checks the packed query against an explicit cast and replays a captured graph. This verifies the conversion only. Page selection can change when using the FP8 scores. Repeat retrieval and accuracy checks with real draft acceptance before evaluating speed.
+
 ## Stream text when no tools are declared
 
 MiniMax M3 normally parses tool calls even when a request declares no tools. For a text-only client, set `SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS=1` before starting the server. This sends tool markup as literal content on those requests. In particular, an unclosed call can no longer hold back the rest of the stream. A request with tools at the top level or in a supported message still uses its configured tool policy. Reasoning parsing is independent. Leave the option unset when the client expects calls without a schema.
