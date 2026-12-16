@@ -8,7 +8,9 @@ import pickle
 import time
 import traceback
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import IntEnum
 from http import HTTPStatus
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -300,22 +302,45 @@ class InternalError(MMError):
         super().__init__(message, code=HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
-def _image_patch_ranges(patches: List[int], budget: int) -> List[range]:
-    """Plan all forwards before launching any. Never split a single image."""
-    batches = []
-    start = used = 0
-    for index, count in enumerate(patches):
-        if count <= 0 or count > budget:
+class _EncodePhase(IntEnum):
+    PREPROCESS = 1
+    METADATA = 2
+    PREPARE_IMAGES = 3
+    STAGE_IMAGES = 4
+
+
+def _image_forward_ends(
+    patches: List[int],
+    tokens: List[int],
+    *,
+    max_patches: int,
+    max_output_bytes: int,
+    row_bytes: int,
+) -> Tuple[int, ...]:
+    """Exclusive ends in grid order. Never split an image across forwards."""
+    # One projected row per visual token, including any deepstack features.
+    max_tokens = max_output_bytes // row_bytes if max_output_bytes else None
+    ends = []
+    used_patches = used_tokens = 0
+    for i, (count, rows) in enumerate(zip(patches, tokens, strict=True)):
+        if count <= 0 or rows <= 0:
+            raise InternalError(f"Invalid image layout at index {i}: {count=}, {rows=}")
+        if max_patches and count > max_patches:
             raise BadRequestError(
-                f"Image {index} has {count} patches, expected 1 to {budget}"
+                f"Image {i} needs {count} patches, limit {max_patches}"
             )
-        if used + count > budget:
-            batches.append(range(start, index))
-            start, used = index, 0
-        used += count
-    if used:
-        batches.append(range(start, len(patches)))
-    return batches
+        if max_tokens is not None and rows > max_tokens:
+            raise BadRequestError(
+                f"Image {i} needs {rows * row_bytes} output bytes, limit {max_output_bytes}"
+            )
+        if (max_patches and used_patches + count > max_patches) or (
+            max_tokens is not None and used_tokens + rows > max_tokens
+        ):
+            ends.append(i)
+            used_patches = used_tokens = 0
+        used_patches += count
+        used_tokens += rows
+    return (*ends, len(patches)) if patches else ()
 
 
 class EncodeContext(msgspec.Struct):
@@ -332,6 +357,7 @@ class EncodeContext(msgspec.Struct):
     str_mm_hashes: Optional[List[str]]
     use_global_cache: bool
     is_health_check: bool
+    image_forward_ends: Tuple[int, ...] = ()
 
 
 def _preprocess_layout_digest(ctx: EncodeContext) -> tuple[int, int]:
@@ -356,6 +382,7 @@ def _preprocess_layout_digest(ctx: EncodeContext) -> tuple[int, int]:
         tuple(ctx.items_per_req),
         tuple(ctx.preprocess_result.token_counts),
         normalize(ctx.preprocess_result.grid_thw),
+        ctx.image_forward_ends,
     )
     digest = hashlib.blake2b(pickle.dumps(signature), digest_size=16).digest()
     return (
@@ -1240,6 +1267,32 @@ class MMEncoder:
             is_health_check=is_health_check,
         )
 
+    def _plan_image_forwards(self, ctx: EncodeContext) -> Tuple[int, ...]:
+        # Caches and direct device transfers own their output buffers separately.
+        if (
+            ctx.modality != Modality.IMAGE
+            or ctx.is_health_check
+            or ctx.use_global_cache
+            or self.use_mooncake
+        ):
+            return ()
+        patches = envs.SGLANG_ENCODER_MAX_IMAGE_PATCHES_PER_FORWARD.get()
+        output_bytes = envs.SGLANG_ENCODER_MAX_IMAGE_OUTPUT_BYTES_PER_FORWARD.get()
+        if not (patches or output_bytes) or get_mm().enable_prefix_mm_cache:
+            return ()
+        if patches < 0 or output_bytes < 0:
+            raise InternalError("Encoder image budgets must be nonnegative")
+        return _image_forward_ends(
+            [
+                self.preprocessor.get_num_patches(grid, ctx.modality)
+                for grid in ctx.preprocess_result.grid_thw
+            ],
+            ctx.preprocess_result.token_counts,
+            max_patches=patches,
+            max_output_bytes=output_bytes,
+            row_bytes=self._embedding_dims[ctx.modality] * self._element_size,
+        )
+
     async def _prepare_encode_context_on_all_ranks(
         self,
         requests: List[dict],
@@ -1251,7 +1304,8 @@ class MMEncoder:
         """Prepare one context consistently before TP ranks enter model forward."""
         ctx = None
         local_error = None
-        error_phase = 0
+        error_phase = _EncodePhase.PREPROCESS
+        layout_digest = (0, 0)
         try:
             ctx = await self._prepare_encode_context(
                 requests,
@@ -1259,23 +1313,13 @@ class MMEncoder:
                 use_global_cache=use_global_cache,
                 is_health_check=is_health_check,
             )
+            ctx.image_forward_ends = self._plan_image_forwards(ctx)
+            layout_digest = _preprocess_layout_digest(ctx)
+            error_phase = _EncodePhase.METADATA
+            await self._publish_preprocess_metadata(ctx, requests)
         except Exception as e:
             local_error = e
-            error_phase = 1
 
-        if local_error is None:
-            try:
-                assert ctx is not None
-                await self._publish_preprocess_metadata(ctx, requests)
-            except Exception as e:
-                local_error = e
-                error_phase = 2
-
-        if local_error is None:
-            assert ctx is not None
-            layout_digest = _preprocess_layout_digest(ctx)
-        else:
-            layout_digest = (0, 0)
         statuses = self._sync_tp_prepare_status(
             local_error,
             error_phase=error_phase,
@@ -1304,10 +1348,10 @@ class MMEncoder:
         self,
         local_error: Optional[Exception],
         *,
-        error_phase: int,
+        error_phase: _EncodePhase,
         layout_digest: tuple[int, int],
     ) -> List[torch.Tensor]:
-        """Raise the same preparation error on every TP rank."""
+        """Propagate local failures before TP peers enter the next collective."""
         tp_group = get_parallel().tp_group
         error_code = (
             int(
@@ -1358,14 +1402,17 @@ class MMEncoder:
             ),
             failures[0],
         )
-        phase = (
-            "Encoder metadata publication"
-            if failure_phase == 2
-            else "Encoder preprocessing"
-        )
+        phase = {
+            _EncodePhase.PREPROCESS: "Encoder preprocessing",
+            _EncodePhase.METADATA: "Encoder metadata publication",
+            _EncodePhase.PREPARE_IMAGES: "Image batch preparation",
+            _EncodePhase.STAGE_IMAGES: "Image batch forward and staging",
+        }[failure_phase]
         message = f"{phase} failed on TP rank {rank}: {errors[rank]}"
         if failure_code == HTTPStatus.BAD_REQUEST:
             raise BadRequestError(message)
+        if failure_code == HTTPStatus.TOO_MANY_REQUESTS:
+            raise MMError(message, code=failure_code)
         raise InternalError(message)
 
     def _broadcast_global_cache_mask(self, mask_tensor: torch.Tensor):
@@ -1735,25 +1782,68 @@ class MMEncoder:
 
         return None
 
-    @torch.inference_mode()
-    def _encode_image_ranges(self, ctx: EncodeContext, batches: List[range]):
-        # Reuse the existing per-index feature and grid selection. Keep only
-        # one group's activations and projected rows on the device at a time.
-        outputs = []
-        for indices in batches:
-            items = self._build_model_mm_items(
-                ctx.mm_feature, ctx.preprocess_result, list(indices), ctx.modality
+    @contextmanager
+    def _image_batch_step(self, phase: _EncodePhase):
+        # A local failure (e.g. slicing or staging) must stop every rank before
+        # the next model call. Failures inside a collective require TP recovery.
+        error = None
+        try:
+            yield
+        except torch.OutOfMemoryError:
+            error = MMError(
+                "Insufficient memory for image encoding",
+                code=HTTPStatus.TOO_MANY_REQUESTS,
             )
-            rows = ctx.get_feature_fn(items).cpu()
-            rows = rows.reshape(-1, rows.shape[-1])
-            expected = sum(ctx.preprocess_result.token_counts[i] for i in indices)
-            if rows.shape[0] != expected:
-                raise InternalError(
-                    f"Image batch produced {rows.shape[0]} rows, expected {expected}"
+        except Exception as exc:
+            error = exc
+        if get_parallel().tp_size > 1:
+            self._sync_tp_prepare_status(error, error_phase=phase, layout_digest=(0, 0))
+        elif error is not None:
+            raise error
+
+    @torch.inference_mode()
+    def _encode_image_ranges(self, ctx: EncodeContext) -> Optional[torch.Tensor]:
+        counts = ctx.preprocess_result.token_counts
+        width = self._embedding_dims[ctx.modality]
+        output = None
+        start = offset = 0
+        for end in ctx.image_forward_ends:
+            with self._image_batch_step(_EncodePhase.PREPARE_IMAGES):
+                items = self._build_model_mm_items(
+                    ctx.mm_feature,
+                    ctx.preprocess_result,
+                    list(range(start, end)),
+                    ctx.modality,
                 )
-            outputs.append(rows)
-            del items
-        return torch.cat(outputs, dim=0)
+            with self._image_batch_step(_EncodePhase.STAGE_IMAGES):
+                forward_start = time.perf_counter()
+                rows = ctx.get_feature_fn(items)
+                rows = rows.reshape(-1, rows.shape[-1])
+                expected = sum(counts[start:end])
+                if (
+                    rows.shape != (expected, width)
+                    or rows.dtype != self._embedding_dtype
+                ):
+                    raise InternalError(
+                        f"Image batch [{start}, {end}) produced {rows.shape} {rows.dtype}, "
+                        f"expected ({expected}, {width}) {self._embedding_dtype}"
+                    )
+                # Only rank 0 stages the result. Copy directly into its final
+                # slice so a second full-size host allocation is unnecessary.
+                if self.rank == 0:
+                    if output is None:
+                        output = torch.empty(
+                            (sum(counts), width), dtype=rows.dtype, device="cpu"
+                        )
+                    output[offset : offset + expected].copy_(rows)
+                if encoder_metrics_collector is not None:
+                    encoder_metrics_collector.observe_model_forward(
+                        time.perf_counter() - forward_start, modality="image"
+                    )
+                del rows, items
+                offset += expected
+                start = end
+        return output
 
     async def _compute_direct_embedding(
         self,
@@ -1767,32 +1857,6 @@ class MMEncoder:
         try:
             mm_embedding = None
             mm_hash = None
-
-            budget = envs.SGLANG_ENCODER_MAX_IMAGE_PATCHES_PER_FORWARD.get()
-            if (
-                budget > 0
-                and modality == Modality.IMAGE
-                and not keep_on_gpu
-                and not ctx.is_health_check
-                and not get_mm().enable_prefix_mm_cache
-                and get_parallel().tp_size == 1
-            ):
-                batches = _image_patch_ranges(
-                    [
-                        self.preprocessor.get_num_patches(grid, modality)
-                        for grid in ctx.preprocess_result.grid_thw
-                    ],
-                    budget,
-                )
-                if len(batches) > 1:
-                    start = time.perf_counter()
-                    result = self._encode_image_ranges(ctx, batches)
-                    if encoder_metrics_collector is not None:
-                        encoder_metrics_collector.observe_model_forward(
-                            time.perf_counter() - start, modality=modality_str
-                        )
-                    self._validate_embedding_token_count(ctx, result)
-                    return result
 
             mm_items = self._build_model_mm_items(
                 ctx.mm_feature,
@@ -1907,6 +1971,10 @@ class MMEncoder:
                     )
 
             return mm_embedding
+        except torch.OutOfMemoryError as e:
+            raise MMError(
+                "Insufficient memory for encoding", code=HTTPStatus.TOO_MANY_REQUESTS
+            ) from e
         except BadRequestError as e:
             raise BadRequestError(f"Bad request error: {str(e)}")
         except Exception as e:
@@ -1926,6 +1994,8 @@ class MMEncoder:
             if mm_embedding is not None:
                 self._validate_embedding_token_count(ctx, mm_embedding)
             return mm_embedding
+        if ctx.image_forward_ends:
+            return self._encode_image_ranges(ctx)
         return await self._compute_direct_embedding(ctx, keep_on_gpu=keep_on_gpu)
 
     @staticmethod

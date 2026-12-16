@@ -127,9 +127,10 @@ class SGLangEncoderServer(SGLangEncoderServicer):
             if error_msg is not None:
                 await self.encoder.release_request(request.req_id)
                 context.set_code(
-                    grpc.StatusCode.INVALID_ARGUMENT
-                    if error_code == HTTPStatus.BAD_REQUEST
-                    else grpc.StatusCode.INTERNAL
+                    {
+                        HTTPStatus.BAD_REQUEST: grpc.StatusCode.INVALID_ARGUMENT,
+                        HTTPStatus.TOO_MANY_REQUESTS: grpc.StatusCode.RESOURCE_EXHAUSTED,
+                    }.get(error_code, grpc.StatusCode.INTERNAL)
                 )
                 context.set_details(error_msg)
                 return encoder_pb2.EncodeResponse()
