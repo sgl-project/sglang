@@ -99,6 +99,26 @@ class TestCompressedTensorsW8A16Fp8(CustomTestCase):
         atol = rtol = precision[x.dtype]
         torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
 
+    @parametrize(case=[(1025, 96, 9664, 8), (2049, 1120, 3104, 13)])
+    def test_prefill_packed_tails_and_strided_input(self, case):
+        rows, columns, depth, threads = case
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(threads)
+        torch.manual_seed(0)
+        strided = (torch.randn(rows, depth + 32, dtype=torch.bfloat16) / 8)[:, :depth]
+        weight = (torch.randint(-7, 8, (columns, depth)) / 8).to(torch.float8_e4m3fn)
+        scale = torch.rand(columns, 1) / 8
+        bias = torch.randn(columns) / 8
+        packed = torch.ops.sgl_kernel.convert_weight_packed(weight)
+        output = torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
+            strided, packed, scale, [1, depth], bias, strided.dtype, True
+        )
+        reference = (strided.float() @ (weight.float() * scale).T + bias).to(
+            strided.dtype
+        )
+        tolerance = precision[strided.dtype]
+        torch.testing.assert_close(output, reference, atol=tolerance, rtol=tolerance)
+
 
 @unittest.skipUnless(is_cpu() and cpu_has_amx_support(), "requires an Intel AMX CPU")
 class TestCompressedTensorsW8A16Fp8MoE(CustomTestCase):
