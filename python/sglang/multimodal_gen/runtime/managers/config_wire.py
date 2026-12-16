@@ -10,6 +10,7 @@ from enum import Enum
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
 
+import addict
 import msgspec
 import torch
 from diffusers.image_processor import VaeImageProcessor
@@ -30,6 +31,9 @@ class ConfigEncoder(MediaEncoder):
         return self.bindings.setdefault(key, len(self.bindings))
 
     def pack(self, obj):
+        if type(obj) is addict.Dict:
+            # attention options support attribute access in the worker
+            return ["attention_options", self.pack(dict(obj))]
         if type(obj) is type(_DEFAULT_TOKENIZER_NAME):
             return ["default_tokenizer"]
         if type(obj) is VaeImageProcessor:
@@ -77,6 +81,9 @@ class ConfigDecoder(MediaDecoder):
         )
 
     def unpack_special(self, tag, args):
+        if tag == "attention_options":
+            (options,) = args
+            return addict.Dict(self.unpack(options))
         if tag == "default_tokenizer":
             return _DEFAULT_TOKENIZER_NAME
         if tag == "vae_processor":

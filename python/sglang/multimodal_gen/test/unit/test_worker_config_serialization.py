@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import addict
 import pytest
 import torch
 
@@ -26,7 +27,8 @@ def test_config_wire_preserves_cpu_tensor_types(tensor_type):
     torch.testing.assert_close(restored, tensor, rtol=0, atol=0)
 
 
-def test_worker_configuration_round_trip_preserves_nested_model_defaults():
+@pytest.mark.parametrize("options", [{}, {"video": {"window": 4}}])
+def test_worker_configuration_round_trip_preserves_nested_model_defaults(options):
     from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
     from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
         ServerArgsPayload,
@@ -36,7 +38,12 @@ def test_worker_configuration_round_trip_preserves_nested_model_defaults():
     args = object.__new__(ServerArgs)
     args.pipeline_config = WanT2V480PConfig()
     args.model_path = "test"
+    args.attention_backend_config = addict.Dict(options)
     restored = ServerArgsPayload.capture(args).materialize()
+    assert type(restored.attention_backend_config) is addict.Dict
+    assert restored.attention_backend_config == options
+    if options:
+        assert restored.attention_backend_config.video.window == 4
     assert type(restored.pipeline_config) is WanT2V480PConfig
     assert restored.model_path == args.model_path
     assert type(restored.pipeline_config.dit_config) is type(
