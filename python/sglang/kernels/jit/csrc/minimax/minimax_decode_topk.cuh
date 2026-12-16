@@ -141,11 +141,31 @@ struct TopKTraitImpl {
     __syncthreads();
   }
 
-  // One histogram round over the live elements' key bits [shift, shift+kBits):
+  // Page maxima tend to have similar exponents. Use the first histogram
+  // to split the central 32 exponents per sign by leading mantissa bits.
+  // The transform is monotone on the ordered score key. Saturated bins
+  // retain *all* original bits for refinement, including infinities.
+  template <uint32_t kBits, bool kCoarse>
+  SGL_DEVICE static uint32_t rocm_bin(uint64_t key, int shift) {
+    if constexpr (kCoarse) {
+      constexpr uint32_t drop = 29 - kBits;
+      constexpr uint32_t half = 1u << (kBits - 1);
+      constexpr uint32_t lo = 0x38000000u >> drop;
+      const uint32_t hi = static_cast<uint32_t>(key >> 32);
+      const uint32_t value = (hi & 0x7fffffffu) >> drop;
+      const uint32_t bin = value <= lo ? 0u : (value >= lo + half ? half - 1 : value - lo);
+      return (hi >> 31) * half + bin;
+    } else {
+      return (key >> shift) & ((1u << kBits) - 1);
+    }
+  }
+
+  // One histogram round over live keys. The coarse round uses the ordered
+  // score, then we refine by exact bits [shift, shift+kBits). The
   // bins above the threshold bin are emitted immediately (ticket order; callers
   // re-sort), bins below die, the threshold bin survives to the next round.
   // Ends with a barrier: rocm_emit is re-armed next round.
-  template <uint32_t kBits, uint32_t kSlots>
+  template <uint32_t kBits, bool kCoarse = false, uint32_t kSlots>
   SGL_DEVICE static void rocm_hist_round(
       uint64_t (&packed)[kSlots],
       bool (&live)[kSlots],
@@ -163,7 +183,7 @@ struct TopKTraitImpl {
     __syncthreads();
 #pragma unroll
     for (uint32_t s = 0; s < kSlots; ++s)
-      if (live[s]) atomicAdd(&smem->rocm_hist[(packed[s] >> shift) & (kB - 1)], 1);
+      if (live[s]) atomicAdd(&smem->rocm_hist[rocm_bin<kBits, kCoarse>(packed[s], shift)], 1);
     __syncthreads();
 
     rocm_find_threshold<kBits>(topk_remain, smem);
@@ -174,7 +194,7 @@ struct TopKTraitImpl {
 #pragma unroll
     for (uint32_t s = 0; s < kSlots; ++s) {
       if (live[s]) {
-        const uint32_t bin = (packed[s] >> shift) & (kB - 1);
+        const uint32_t bin = rocm_bin<kBits, kCoarse>(packed[s], shift);
         if (bin > thr) {
           const uint32_t p = atomicAdd(&smem->rocm_emit, 1);
           topk_out[p] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(packed[s]));
@@ -263,16 +283,18 @@ struct TopKTraitImpl {
     uint32_t topk_remain = topk;
     uint32_t cand_count = num_blocks;
     if (cand_count > kRocmCap) {
-      rocm_hist_round<kBits1>(
-          packed, live, 64 - static_cast<int>(kBits1), topk, topk_remain, cand_count, topk_out, smem);
-      int shift = 64 - static_cast<int>(kBits1);
-      // The shift ladder covers all 64 key bits in kMaxRefineRounds, and keys
-      // are unique, so cand_count <= 1 by the last round; the explicit bound
-      // makes a broken-invariant failure degrade to the rank-finish clamp
-      // instead of a device hang.
+      rocm_hist_round<kBits1, true>(packed, live, 0, topk, topk_remain, cand_count, topk_out, smem);
+      // An interior bin resolves kBits1 + 3 high bits. The two boundary
+      // bins per sign can contain many exponents. Start at bit 63 there.
+      constexpr uint32_t last = (1u << (kBits1 - 1)) - 1;
+      const uint32_t bin = smem->rocm_thr_bin & last;
+      int shift = bin == 0 || bin == last ? 64 : 61 - static_cast<int>(kBits1);
       constexpr int kMaxRefineRounds = (64 + 10) / 11 + 1;
       for (int round = 0; round < kMaxRefineRounds && cand_count > kRocmCap; ++round) {
-        shift -= 11;
+        // Once the score is resolved, only the low 14 page-id bits can
+        // differ. Read bits 3..13 next and finish with bits 0..10 if needed.
+        static_assert(kMaxNumBlocks <= (1u << 14));
+        shift = shift <= 32 && shift > 14 ? 3 : shift - 11;
         if (shift < 0) shift = 0;
         rocm_hist_round<11>(packed, live, shift, topk, topk_remain, cand_count, topk_out, smem);
       }
