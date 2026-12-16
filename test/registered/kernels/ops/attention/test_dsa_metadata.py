@@ -554,11 +554,11 @@ class TestDSAMetadataKernels(CustomTestCase):
             static_extend_len=True,
         )
 
-    def _bounded_vs_unbounded(self, launch, buffers, kernel_name):
+    def _bounded_vs_unbounded(self, launch, buffers, kernel_name, splits=None):
         """Run ``launch`` on copies of ``buffers`` filled with one sentinel, first with
         one program per column block (no cap on programs per row), then with the bounded
-        grid; checks that the first launch used the larger grid and returns the two
-        output dicts."""
+        grid: the device's own cap, or ``splits`` programs per row when given. Checks
+        the grids and returns the two output dicts."""
         kernel = getattr(dsa_metadata, kernel_name)
         grids, outs = [], []
 
@@ -570,24 +570,38 @@ class TestDSAMetadataKernels(CustomTestCase):
         with mock.patch.object(dsa_metadata, kernel_name, _GridSpy()):
             for bounded in (False, True):
                 bufs = {k: v.clone().fill_(-7) for k, v in buffers.items()}
-                if bounded:
+                if bounded and splits is None:
                     launch(bufs)
+                elif bounded:
+                    with mock.patch.object(
+                        dsa_metadata,
+                        "_bounded_splits",
+                        lambda rows, num_col_blocks, device: splits,
+                    ):
+                        launch(bufs)
                 else:
                     with mock.patch.object(
-                        dsa_metadata, "_bounded_splits", lambda rows: 1 << 30
+                        dsa_metadata,
+                        "_bounded_splits",
+                        lambda rows, num_col_blocks, device: num_col_blocks,
                     ):
                         launch(bufs)
                 outs.append(bufs)
-        # Equal grids would make the comparison vacuous.
         self.assertEqual(len(grids), 2)
-        self.assertGreater(grids[0], grids[1])
+        if splits is None:
+            self.assertGreaterEqual(grids[0], grids[1])
+        else:
+            # Equal grids would make the comparison vacuous.
+            self.assertGreater(grids[0], grids[1])
         return outs
 
     def test_bounded_grid_writes_the_same_cells(self):
         """The bounded grid caps programs per row and strides each over its row's live
         blocks: every output cell, stale tails included, must equal the
-        one-program-per-block grid's, in decode and draft extend. 64 rows of a 65536-wide
-        table give 128 programs per row over up to 512 blocks."""
+        one-program-per-block grid's, in decode and draft extend. The rows of a
+        65536-wide table hold up to 512 blocks. The device's own cap may cover them on a
+        large GPU, so a fixed cap of 37 programs per row, which binds everywhere and
+        leaves uneven strides, runs as well."""
         bs, width, page = 64, 65536, 64
         lens = [0, 1, 127, 128, 129, 4095, 4096, 65535, 65536, 30001, 513, 64]
         seq_lens_values = [
@@ -625,11 +639,14 @@ class TestDSAMetadataKernels(CustomTestCase):
                     **{k: v for k, v in b.items() if k != "page_table_1"},
                 )
 
-            ref, out = self._bounded_vs_unbounded(
-                decode, buffers, "_fused_dsa_decode_metadata_kernel"
-            )
-            for k in ref:
-                _assert_equal(out[k], ref[k], f"decode {k} (wide={wide})")
+            for splits in (None, 37):
+                ref, out = self._bounded_vs_unbounded(
+                    decode, buffers, "_fused_dsa_decode_metadata_kernel", splits
+                )
+                for k in ref:
+                    _assert_equal(
+                        out[k], ref[k], f"decode {k} (wide={wide}, splits={splits})"
+                    )
 
         next_n = 7
         rows = bs * next_n
@@ -664,11 +681,19 @@ class TestDSAMetadataKernels(CustomTestCase):
                     **{k: v for k, v in b.items() if k != "page_table_1"},
                 )
 
-            ref, out = self._bounded_vs_unbounded(
-                draft_extend, buffers, "_fused_dsa_draft_extend_metadata_kernel"
-            )
-            for k in ref:
-                _assert_equal(out[k], ref[k], f"draft extend {k} (wide={wide})")
+            for splits in (None, 37):
+                ref, out = self._bounded_vs_unbounded(
+                    draft_extend,
+                    buffers,
+                    "_fused_dsa_draft_extend_metadata_kernel",
+                    splits,
+                )
+                for k in ref:
+                    _assert_equal(
+                        out[k],
+                        ref[k],
+                        f"draft extend {k} (wide={wide}, splits={splits})",
+                    )
 
 
 if __name__ == "__main__":
