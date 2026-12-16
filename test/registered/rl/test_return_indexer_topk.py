@@ -76,6 +76,8 @@ class TestReturnIndexerTopk(CustomTestCase):
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=cls.other_args,
+            # Keep the short prompts on MHA and exercise sparse capture for the page.
+            env={"SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD": "32"},
         )
         try:
             cls.captured = asyncio.run(cls._collect_async())
@@ -95,23 +97,27 @@ class TestReturnIndexerTopk(CustomTestCase):
     def test_cached_prefix_rows_come_from_the_request_that_computed_them(self):
         """A radix prefix hit skips the indexer for the cached tokens, so their
         rows are the ones the earlier request captured."""
-        prompt = "List three facts about the Moon."
-        first, _ = self._generate_on_dp_rank_0(prompt)
-        second, cached_tokens = self._generate_on_dp_rank_0(
-            prompt + " Then name its largest crater."
-        )
+        # V3.2 on H200 reuses complete 64-token pages.
+        prefix = list(range(1000, 1064))
+        first, _ = self._generate_on_dp_rank_0(prefix + [2000])
+        second_prompt = prefix + [3000, 3001]
+        second, cached_tokens = self._generate_on_dp_rank_0(second_prompt)
 
-        self.assertGreater(cached_tokens, 1)
+        self.assertEqual(cached_tokens, len(prefix))
         np.testing.assert_array_equal(second[:cached_tokens], first[:cached_tokens])
+        # Each short row contains every visible key once, including the new suffix.
+        valid = (second[: len(second_prompt)] >= 0).sum(axis=-1)
+        expected = np.arange(1, len(second_prompt) + 1)[:, None]
+        np.testing.assert_array_equal(valid, np.broadcast_to(expected, valid.shape))
         self._check_shape_and_range(second)
         self._check_skip_topk_equality(second)
 
-    def _generate_on_dp_rank_0(self, text: str):
+    def _generate_on_dp_rank_0(self, input_ids: list[int]):
         # Each DP rank keeps its own radix cache.
         res = requests.post(
             f"{DEFAULT_URL_FOR_TEST}/generate",
             json={
-                "text": text,
+                "input_ids": input_ids,
                 "sampling_params": self.sampling_args,
                 "return_indexer_topk": True,
                 "routed_dp_rank": 0,

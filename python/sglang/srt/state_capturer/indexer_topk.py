@@ -101,10 +101,11 @@ def create_indexer_capturer(
     device: str,
 ) -> Optional[IndexerTopkCapturer]:
 
-    enable = get_exec().features.enable_return_indexer_topk
+    if not get_exec().features.enable_return_indexer_topk:
+        return None
     # Producer wiring is CUDA/NPU-only; other backends
     # would create a capturer but never feed it.
-    if enable and device != "cuda" and device != "npu":
+    if device not in ("cuda", "npu"):
         logger.warning(
             "indexer-topk capture is not wired for %s backend. Disabling capturer.",
             device,
@@ -112,44 +113,8 @@ def create_indexer_capturer(
         return None
 
     hf_text_config = model_config.hf_text_config
-    if enable:
-        _check_indexer_capture_supported(hf_text_config)
     num_indexer_layers = get_num_indexer_layers(hf_text_config)
     index_topk = getattr(hf_text_config, "index_topk", 0)
-    return _create_indexer_capturer_raw(
-        enable=enable,
-        num_indexer_layers=num_indexer_layers,
-        index_topk=index_topk,
-        num_tokens=num_tokens,
-        max_running_requests=max_running_requests,
-        device=device,
-    )
-
-
-def _check_indexer_capture_supported(hf_text_config) -> None:
-    """Refuse the configurations whose capture would return wrong rows."""
-    if get_dsa_index_kpool(hf_text_config) > 1:
-        raise ValueError(
-            "--enable-return-indexer-topk is not supported with DSA IndexerKPool "
-            "(index_kpool > 1): that indexer does not feed the capturer."
-        )
-    if get_schedule().chunked_prefill_size <= 0:
-        raise ValueError(
-            "--enable-return-indexer-topk requires chunked prefill "
-            "(--chunked-prefill-size > 0): the chunk size bounds the capture buffer."
-        )
-
-
-def _create_indexer_capturer_raw(
-    enable: bool,
-    num_indexer_layers: int,
-    index_topk: int,
-    num_tokens: int,
-    max_running_requests: int,
-    device: str,
-) -> Optional[IndexerTopkCapturer]:
-    if not enable:
-        return None
     if num_indexer_layers <= 0:
         logger.warning("No indexer layers found, IndexerTopkCapturer disabled")
         return None
@@ -158,6 +123,16 @@ def _create_indexer_capturer_raw(
             "Invalid index_topk=%s, IndexerTopkCapturer disabled", index_topk
         )
         return None
+    if get_dsa_index_kpool(hf_text_config) > 1:
+        raise ValueError(
+            "--enable-return-indexer-topk is not supported with DSA IndexerKPool "
+            "(index_kpool > 1): pooled indices do not match the capture layout."
+        )
+    if get_schedule().chunked_prefill_size <= 0:
+        raise ValueError(
+            "--enable-return-indexer-topk requires chunked prefill "
+            "(--chunked-prefill-size > 0): the chunk size bounds the capture buffer."
+        )
     return IndexerTopkCapturer(
         num_tokens=num_tokens,
         num_indexer_layers=num_indexer_layers,

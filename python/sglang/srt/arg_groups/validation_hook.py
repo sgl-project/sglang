@@ -421,6 +421,11 @@ def check_indexer_topk_capture_compat(cfg: Any) -> None:
                 "a prefix loaded back from the host tier lands in slots that hold "
                 "another request's rows",
             ),
+            (
+                "--enable-unified-cache-external-linker",
+                cfg.enable_unified_cache_external_linker,
+                "external KV transfers omit the captured indexer rows",
+            ),
         )
         if on
     ]
