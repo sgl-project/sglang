@@ -72,7 +72,10 @@ from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
     is_moe_input_scattered_across_dp_ranks,
 )
-from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.base_config import (
+    LinearMethodBase,
+    QuantizationConfig,
+)
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     cutlass_fp8_supported,
@@ -216,15 +219,16 @@ def _kda_fp8_modules() -> frozenset:
             "SGLANG_OPT_GLM53_KDA_PTPC_MODULES must select qkv_proj, f_a_proj "
             "and g_a_proj together"
         )
-    # Measured on H200 and H20; the GPU test covers H100, H200 and H20.
-    if not cutlass_fp8_supported() or get_device_capability()[0] != 9:
-        raise ValueError(
-            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES requires a Hopper GPU (SM90)"
-        )
-    if envs.SGLANG_FORCE_FP8_MARLIN.get():
-        raise ValueError(
-            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES runs FP8 GEMMs; unset SGLANG_FORCE_FP8_MARLIN"
-        )
+    if not is_npu():
+        # Measured on H200 and H20; the GPU test covers H100, H200 and H20.
+        if not cutlass_fp8_supported() or get_device_capability()[0] != 9:
+            raise ValueError(
+                "SGLANG_OPT_GLM53_KDA_PTPC_MODULES requires a Hopper GPU (SM90) or NPU"
+            )
+        if envs.SGLANG_FORCE_FP8_MARLIN.get():
+            raise ValueError(
+                "SGLANG_OPT_GLM53_KDA_PTPC_MODULES runs FP8 GEMMs; unset SGLANG_FORCE_FP8_MARLIN"
+            )
     # LoRA wraps the projections in layers this path is not tested with.
     if get_lora().enable_lora or get_lora().lora_paths:
         raise ValueError("SGLANG_OPT_GLM53_KDA_PTPC_MODULES is not supported with LoRA")
@@ -271,6 +275,130 @@ def _warn_kda_fp8_experimental() -> None:
 class _KdaFp8Config(Fp8Config):
     def get_quant_method(self, layer: nn.Module, prefix: str) -> Fp8LinearMethod:
         return _KdaFp8LinearMethod(self)
+
+
+class _KdaNpuW8A8Config(QuantizationConfig):
+    """Online per-channel symmetric INT8 weight + dynamic per-token INT8 activation config for KDA on NPU."""
+
+    def get_name(self) -> str:
+        return "kda_npu_w8a8"
+
+    @classmethod
+    def get_supported_act_dtypes(cls) -> List[torch.dtype]:
+        return [torch.bfloat16, torch.half]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 0
+
+    @staticmethod
+    def get_config_filenames() -> List[str]:
+        return []
+
+    @classmethod
+    def from_config(cls, config) -> "_KdaNpuW8A8Config":
+        return cls()
+
+    def get_scaled_act_names(self) -> List[str]:
+        return []
+
+    def get_quant_method(
+        self, layer: nn.Module, prefix: str
+    ) -> "_KdaNpuW8A8LinearMethod":
+        return _KdaNpuW8A8LinearMethod(self)
+
+
+class _KdaNpuW8A8LinearMethod(LinearMethodBase):
+    """Online W8A8 INT8 dynamic quantization for a BF16 KDA projection on NPU."""
+
+    # FRACTAL_NZ requires n % 32 == 0 for int8 weights (_is_nz_aligned).
+    _NPU_INT8_NZ_N_ALIGN = 32
+
+    def __init__(self, quant_config: Optional[QuantizationConfig] = None) -> None:
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            NPUW8A8Int8DynamicLinearMethod,
+        )
+
+        self.quant_config = quant_config
+        self._npu_method = NPUW8A8Int8DynamicLinearMethod(quant_config)
+        self._quantized = False
+        self._unpadded_out_dim = 0
+        self._pad = 0
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
+            create_unquantized_linear_weight,
+        )
+
+        self._quantized = False
+        self._unpadded_out_dim = sum(output_partition_sizes)
+        self._pad = -self._unpadded_out_dim % self._NPU_INT8_NZ_N_ALIGN
+        create_unquantized_linear_weight(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if self._quantized:
+            return
+        w = layer.weight.data
+        orig_dtype = w.dtype
+        self._unpadded_out_dim = w.shape[0]
+        self._pad = -self._unpadded_out_dim % self._NPU_INT8_NZ_N_ALIGN
+
+        w_f32 = w.float()
+        scale = w_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+        q_weight = torch.clamp(torch.round(w_f32 / scale), -128, 127).to(torch.int8)
+        del w, w_f32
+
+        if self._pad:
+            q_weight = F.pad(q_weight, (0, 0, 0, self._pad))
+            scale = F.pad(scale, (0, 0, 0, self._pad), value=1.0)
+
+        layer.weight = nn.Parameter(q_weight, requires_grad=False)
+        layer.weight_scale = nn.Parameter(
+            scale.squeeze(-1).to(orig_dtype), requires_grad=False
+        )
+        del q_weight, scale
+
+        self._npu_method.process_weights_after_loading(layer)
+        if is_npu() and hasattr(torch, "npu"):
+            torch.npu.empty_cache()
+
+        layer._derived_weight_cache_error = (
+            "Online weight updates are not supported with "
+            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES: the KDA projections are quantized at load. "
+            "Unset it and restart to update weights."
+        )
+        layer._weight_export_error = (
+            "Weight export is not supported with "
+            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES: the KDA projections are quantized at load. "
+            "Unset it and restart to export weights."
+        )
+        self._quantized = True
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        out = self._npu_method.apply(layer, x, bias)
+        if self._unpadded_out_dim < out.shape[-1]:
+            return out[..., : self._unpadded_out_dim]
+        return out
 
 
 class _KdaFp8LinearMethod(Fp8LinearMethod):
@@ -602,6 +730,7 @@ class Glm5NextLinearAttention(nn.Module):
             return True
         if quant_config.get_name() not in {
             "fp8",
+            "modelslim",
             "mxfp8",
             "modelopt_fp8",
             "modelopt_fp4",
@@ -676,9 +805,14 @@ class Glm5NextLinearAttention(nn.Module):
                 "SGLANG_OPT_GLM53_KDA_PTPC_MODULES=o_proj needs a BF16 o_proj in the checkpoint"
             )
         # The checkpoint keeps these projections BF16; quantize them on load.
-        fp8_online_config = (
-            _KdaFp8Config(is_checkpoint_fp8_serialized=False) if fp8_modules else None
-        )
+        if fp8_modules:
+            fp8_online_config = (
+                _KdaNpuW8A8Config()
+                if is_npu()
+                else _KdaFp8Config(is_checkpoint_fp8_serialized=False)
+            )
+        else:
+            fp8_online_config = None
         if self.do_fuse_qkvbfg:
             self.qkvb_sizes = [
                 projection_size,

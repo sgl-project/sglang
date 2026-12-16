@@ -201,6 +201,7 @@ class TestGlm5NextBfgFusion(unittest.TestCase):
 def kda_fp8_modules(value, fp8_gemm=True, capability=(9, 0)):
     with (
         envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(value),
+        patch.object(glm5_next, "is_npu", return_value=False),
         patch.object(glm5_next, "cutlass_fp8_supported", return_value=fp8_gemm),
         patch.object(glm5_next, "get_device_capability", return_value=capability),
     ):
@@ -236,6 +237,7 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
     def build(self, modules, quant_config=None):
         with (
             envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(modules),
+            patch.object(glm5_next, "is_npu", return_value=False),
             patch.object(glm5_next, "cutlass_fp8_supported", return_value=True),
             patch.object(glm5_next, "get_device_capability", return_value=(9, 0)),
         ):
@@ -422,6 +424,266 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
                     check_ipc_quant_support(
                         "fp8", {"weight_block_size": [128, 128]}, where=where
                     )
+
+    @torch.no_grad()
+    def test_modelslim_fuses_unquantized_kda_projections(self):
+        from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+        from sglang.srt.model_loader.auto_loader import WeightsMapper
+
+        desc = {
+            f"model.language_model.layers.0.self_attn.{name}.weight": "FLOAT"
+            for name in (
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "b_proj",
+                "forget_gate.f_a_proj",
+                "forget_gate.f_b_proj",
+                "g_a_proj",
+                "g_b_proj",
+                "o_proj",
+            )
+        }
+        # Mirror NPU mapping variant where .forget_gate. is stripped.
+        npu_mapper = WeightsMapper(
+            orig_to_new_substr={
+                "model.visual": "visual",
+                ".forget_gate.": ".",
+                ".attn_hc.": ".hc_attn_",
+                ".ffn_hc.": ".hc_ffn_",
+            },
+            orig_to_new_prefix={"model.language_model.": "model."},
+            orig_to_new_suffix={".attn.qkv": ".attn.qkv_proj"},
+        )
+        quant = ModelSlimConfig(desc)
+        quant.apply_weight_name_mapper(npu_mapper)
+        quant.update_packed_modules_mapping(
+            glm5_next.Glm5NextForConditionalGeneration.packed_modules_mapping
+        )
+
+        with get_parallel().override(
+            tp_size=1,
+            tp_rank=0,
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+            moe_tp_size=1,
+        ):
+            attention = glm5_next.Glm5NextLinearAttention(
+                layer_idx=0,
+                hidden_size=16,
+                config=SimpleNamespace(
+                    linear_attn_config={
+                        "head_dim": 8,
+                        "num_heads": 4,
+                        "short_conv_kernel_size": 4,
+                    }
+                ),
+                quant_config=quant,
+                prefix=PREFIX,
+            )
+        self.assertTrue(attention.do_fuse_qkvbfg)
+        self.assertFalse(attention.fuse_bfg)
+
+        # Quantized q/k/v disables do_fuse_qkvbfg but still allows fuse_bfg.
+        desc_qkv_quant = dict(desc)
+        for name in ("q_proj", "k_proj", "v_proj"):
+            desc_qkv_quant[f"model.language_model.layers.0.self_attn.{name}.weight"] = (
+                "W8A8_DYNAMIC"
+            )
+        quant2 = ModelSlimConfig(desc_qkv_quant)
+        quant2.apply_weight_name_mapper(npu_mapper)
+        quant2.update_packed_modules_mapping(
+            glm5_next.Glm5NextForConditionalGeneration.packed_modules_mapping
+        )
+        with patch.object(
+            quant2,
+            "is_linear_unquantized",
+            side_effect=lambda p: (
+                not any(
+                    p.endswith(s)
+                    for s in (".q_proj", ".k_proj", ".v_proj", ".qkv_proj")
+                )
+            ),
+        ):
+            self.assertFalse(
+                glm5_next.Glm5NextLinearAttention._can_fuse_proj(
+                    quant2, PREFIX, "fused_qkvbfg_a_proj", "fused_fg_b_proj"
+                )
+            )
+            self.assertTrue(
+                glm5_next.Glm5NextLinearAttention._can_fuse_proj(
+                    quant2, PREFIX, "fused_bfg_a_proj", "fused_fg_b_proj"
+                )
+            )
+
+
+class TestGlm5NextKdaNpuW8A8(CustomTestCase):
+    """NPU on-load online W8A8 quantization for GLM-5.3-Flash KDA projections."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(""))
+        override = get_context().override_server_args(
+            device="cpu", enable_lora=False, lora_paths=None
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.enterContext(
+            get_parallel().override(
+                tp_size=1,
+                tp_rank=0,
+                attn_tp_size=1,
+                attn_tp_rank=0,
+                attn_dp_size=1,
+                attn_dp_rank=0,
+                attn_cp_size=1,
+                attn_cp_rank=0,
+                moe_tp_size=1,
+            )
+        )
+
+    def test_npu_switch_allows_npu_and_wires_w8a8_method(self):
+        with (
+            envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(KDA_FP8_ALL_MODULES),
+            patch.object(glm5_next, "is_npu", return_value=True),
+            patch.object(glm5_next, "cutlass_fp8_supported", return_value=False),
+            patch.object(glm5_next, "get_device_capability", return_value=(0, 0)),
+        ):
+            self.assertEqual(
+                glm5_next._kda_fp8_modules(),
+                set(KDA_FP8_INPUT_MODULES) | {"o_proj"},
+            )
+            attention = glm5_next.Glm5NextLinearAttention(
+                layer_idx=0,
+                hidden_size=16,
+                config=SimpleNamespace(
+                    linear_attn_config={
+                        "head_dim": 8,
+                        "num_heads": 4,
+                        "short_conv_kernel_size": 4,
+                    }
+                ),
+                quant_config=MockFp8Config(QKV + BFG + ("o_proj",)),
+                prefix=PREFIX,
+            )
+            self.assertIs(
+                type(attention.fused_qkvbfg_a_proj.quant_method),
+                glm5_next._KdaNpuW8A8LinearMethod,
+            )
+            self.assertIs(
+                type(attention.o_proj.quant_method),
+                glm5_next._KdaNpuW8A8LinearMethod,
+            )
+
+    @torch.no_grad()
+    def test_npu_w8a8_padding_and_accuracy(self):
+        from sglang.srt.hardware_backend.npu.quantization import linear_method_npu as lm
+        from sglang.srt.hardware_backend.npu.quantization import linear_utils as lu
+        from sglang.srt.hardware_backend.npu.utils import _is_nz_aligned
+
+        def _fake_dynamic_quant(x_2d):
+            x_f32 = x_2d.float()
+            scale = x_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+            q = torch.clamp(torch.round(x_f32 / scale), -128, 127).to(torch.int8)
+            return q, scale.squeeze(-1)
+
+        def _fake_quant_matmul(
+            x1, x2, weight_scale, *, pertoken_scale=None, bias=None, output_dtype=None
+        ):
+            acc = (x1.to(torch.int32) @ x2.to(torch.int32)).float()
+            out = acc * weight_scale.float().unsqueeze(0)
+            if pertoken_scale is not None:
+                out = out * pertoken_scale.float().unsqueeze(-1)
+            if bias is not None:
+                out = out + bias.float()
+            return out.to(output_dtype or torch.bfloat16)
+
+        torch.manual_seed(0)
+        cfg = glm5_next._KdaNpuW8A8Config()
+        self.assertEqual(cfg.get_name(), "kda_npu_w8a8")
+        self.assertEqual(cfg.get_min_capability(), 0)
+        self.assertEqual(cfg.get_scaled_act_names(), [])
+
+        for out_dim, in_dim, expected_pad_dim in (
+            (1796, 256, 1824),
+            (3332, 256, 3360),
+            (4096, 256, 4096),
+        ):
+            with self.subTest(out_dim=out_dim, expected_pad_dim=expected_pad_dim):
+                method = cfg.get_quant_method(torch.nn.Linear(in_dim, out_dim), "")
+                layer = torch.nn.Module()
+                layer.quant_method = method
+                method.create_weights(
+                    layer, in_dim, [out_dim], in_dim, out_dim, torch.bfloat16
+                )
+                w_bf16 = (torch.randn(out_dim, in_dim) * 0.05).to(torch.bfloat16)
+                layer.weight.data.copy_(w_bf16)
+
+                with (
+                    patch.object(glm5_next, "is_npu", return_value=True),
+                    patch.object(
+                        glm5_next.torch,
+                        "npu",
+                        SimpleNamespace(empty_cache=unittest.mock.Mock()),
+                        create=True,
+                    ) as mock_npu,
+                    patch.object(lu, "npu_format_cast", side_effect=lambda t: t),
+                ):
+                    method.process_weights_after_loading(layer)
+                    mock_npu.empty_cache.assert_called_once()
+                    # Idempotent on repeated post-load calls
+                    method.process_weights_after_loading(layer)
+
+                self.assertEqual(layer.weight.dtype, torch.int8)
+                self.assertEqual(tuple(layer.weight.shape), (in_dim, expected_pad_dim))
+                self.assertTrue(_is_nz_aligned(layer.weight))
+                self.assertEqual(layer.weight_scale.dtype, torch.bfloat16)
+                self.assertEqual(tuple(layer.weight_scale.shape), (expected_pad_dim,))
+                if expected_pad_dim > out_dim:
+                    self.assertTrue(torch.all(layer.weight[:, out_dim:] == 0))
+                self.assertIn(
+                    "SGLANG_OPT_GLM53_KDA_PTPC_MODULES",
+                    layer._derived_weight_cache_error,
+                )
+                self.assertIn(
+                    "SGLANG_OPT_GLM53_KDA_PTPC_MODULES", layer._weight_export_error
+                )
+
+                with (
+                    patch.object(
+                        lm,
+                        "npu_quant_ops",
+                        SimpleNamespace(dynamic_quant=_fake_dynamic_quant),
+                        create=True,
+                    ),
+                    patch.object(
+                        lm,
+                        "npu_matmul_ops",
+                        SimpleNamespace(quant_matmul=_fake_quant_matmul),
+                        create=True,
+                    ),
+                ):
+                    x_2d = torch.randn(16, in_dim, dtype=torch.bfloat16)
+                    y_2d = method.apply(layer, x_2d)
+                    self.assertEqual(tuple(y_2d.shape), (16, out_dim))
+                    ref_2d = F.linear(x_2d.float(), w_bf16.float())
+                    cos = F.cosine_similarity(
+                        y_2d.float().flatten(), ref_2d.flatten(), dim=0
+                    ).item()
+                    self.assertGreater(cos, 0.999)
+
+                    x_3d = torch.randn(2, 3, in_dim, dtype=torch.bfloat16)
+                    y_3d = method.apply(layer, x_3d)
+                    self.assertEqual(tuple(y_3d.shape), (2, 3, out_dim))
+
+                    y_empty = method.apply(
+                        layer, torch.empty(0, in_dim, dtype=torch.bfloat16)
+                    )
+                    self.assertEqual(tuple(y_empty.shape), (0, out_dim))
 
 
 if __name__ == "__main__":
