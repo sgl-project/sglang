@@ -2968,28 +2968,37 @@ class _SigquitForwardingMultiprocess(Multiprocess):
     def __init__(self, *args, **kwargs):
         self._sigquit_handler = signal.getsignal(signal.SIGQUIT)
         super().__init__(*args, **kwargs)
+        self._assign_media_devices = (
+            isinstance(self.config, MediaWorkerConfig)
+            and not self.config.use_native_worker_id
+        )
 
     def _add_media_worker(self) -> None:
         config = copy.copy(self.config)
         assert isinstance(config, MediaWorkerConfig)
         config.device = config.devices[len(self.processes)]
         # The original supervisor owns the first reserved SO_REUSEPORT socket.
-        worker = multiprocess.Process(config, self.sockets)
+        options = (
+            {"worker_id": len(self.processes) + 1} if config.supports_worker_id else {}
+        )
+        worker = multiprocess.Process(config, self.sockets, **options)
         worker.start()
         self.processes.append(worker)
 
     def init_processes(self) -> None:
-        if not isinstance(self.config, MediaWorkerConfig):
+        if not self._assign_media_devices:
             return super().init_processes()
         for _ in range(self.processes_num):
             self._add_media_worker()
 
     def handle_ttin(self) -> None:
-        if not isinstance(self.config, MediaWorkerConfig):
-            return super().handle_ttin()
-        if len(self.processes) >= len(self.config.devices):
+        if isinstance(self.config, MediaWorkerConfig) and len(self.processes) >= len(
+            self.config.devices
+        ):
             logger.warning("All configured media worker GPU slots are in use")
             return
+        if not self._assign_media_devices:
+            return super().handle_ttin()
         self._add_media_worker()
         self.processes_num += 1
 
@@ -3010,12 +3019,12 @@ class _SigquitForwardingMultiprocess(Multiprocess):
             self.processes[index] = view.processes[0]
 
     def restart_all(self) -> None:
-        if not isinstance(self.config, MediaWorkerConfig):
+        if not self._assign_media_devices:
             return super().restart_all()
         self._visit_media_workers(Multiprocess.restart_all)
 
     def keep_subprocess_alive(self) -> None:
-        if not isinstance(self.config, MediaWorkerConfig):
+        if not self._assign_media_devices:
             return super().keep_subprocess_alive()
         self._visit_media_workers(Multiprocess.keep_subprocess_alive)
 

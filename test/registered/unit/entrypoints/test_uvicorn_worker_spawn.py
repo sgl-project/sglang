@@ -15,6 +15,7 @@ import textwrap
 import time
 import unittest
 import urllib.request
+from contextlib import contextmanager
 from multiprocessing import spawn
 from types import SimpleNamespace
 from typing import cast
@@ -74,7 +75,81 @@ def _free_port():
         return s.getsockname()[1]
 
 
+@contextmanager
+def _worker_id_config(*, native=True, official=True):
+    def make_worker(config, sockets, worker_id):
+        return mock.Mock(config=config, worker_id=worker_id)
+
+    def legacy_worker(config, sockets):
+        return mock.Mock(config=config)
+
+    with (
+        mock.patch.object(signal, "signal"),
+        mock.patch.object(
+            http_server.multiprocess,
+            "Process",
+            make_worker if native else legacy_worker,
+        ),
+        mock.patch.dict(os.environ, UVICORN_WORKER_ID="2"),
+        mock.patch.object(
+            uvicorn_worker_spawn,
+            "_launched_by_sglang_entrypoint",
+            return_value=official,
+        ),
+        uvicorn_worker_spawn.worker_config(
+            "example:app", ((2, "GPU-A"), (0, "GPU-B")), workers=2, log_config=None
+        ) as config,
+    ):
+        assert isinstance(config, uvicorn_worker_spawn.MediaWorkerConfig)
+        yield config
+
+
 class TestUvicornWorkerSpawn(CustomTestCase):
+    def test_native_worker_ids_select_devices_and_limit_scaling(self):
+        with _worker_id_config() as config:
+            supervisor = http_server._SigquitForwardingMultiprocess(config, sockets=[])
+            for method in (
+                "init_processes",
+                "keep_subprocess_alive",
+                "restart_all",
+                "handle_ttin",
+            ):
+                with mock.patch.object(
+                    http_server.Multiprocess, method, autospec=True
+                ) as upstream:
+                    getattr(supervisor, method)()
+                    upstream.assert_called_once_with(supervisor)
+            supervisor.processes = [mock.Mock(), mock.Mock()]
+            with mock.patch.object(http_server.Multiprocess, "handle_ttin") as expand:
+                supervisor.handle_ttin()
+                expand.assert_not_called()
+
+            for index, expected in enumerate(config.devices, 1):
+                os.environ["UVICORN_WORKER_ID"] = str(index)
+                self.assertEqual(config.worker_device(), expected)
+            os.environ.pop("UVICORN_WORKER_ID")
+            with self.assertRaisesRegex(RuntimeError, "UVICORN_WORKER_ID"):
+                config.worker_device()
+            for invalid in ("0", "-1", "3", "bad"):
+                os.environ["UVICORN_WORKER_ID"] = invalid
+                with self.assertRaisesRegex(RuntimeError, "UVICORN_WORKER_ID"):
+                    config.worker_device()
+
+    def test_legacy_worker_ignores_inherited_id(self):
+        with _worker_id_config(native=False) as config:
+            config.device = config.devices[0]
+            self.assertEqual(config.worker_device(), config.devices[0])
+
+    def test_native_custom_launcher_binds_before_uvicorn_sets_worker_id(self):
+        with _worker_id_config(official=False) as config:
+            supervisor = http_server._SigquitForwardingMultiprocess(config, sockets=[])
+            supervisor.init_processes()
+            workers = cast(list[mock.Mock], supervisor.processes)
+            self.assertEqual([w.worker_id for w in workers], [1, 2])
+            self.assertEqual(
+                tuple(w.config.worker_device() for w in workers), config.devices
+            )
+
     def test_media_worker_slots_survive_replacement_and_scaling(self):
         devices = ((2, "GPU-A"), (1, "GPU-B"), (2, "GPU-A"))
         config = uvicorn_worker_spawn.MediaWorkerConfig(
@@ -83,8 +158,8 @@ class TestUvicornWorkerSpawn(CustomTestCase):
 
         failed_config = None
 
-        def make_worker(config, sockets):
-            worker = mock.Mock(config=config, exitcode=None)
+        def make_worker(config, sockets, worker_id=None):
+            worker = mock.Mock(config=config, exitcode=None, worker_id=worker_id)
             worker.wait_until_ready.return_value = config is not failed_config
             return worker
 
@@ -160,7 +235,9 @@ class TestUvicornWorkerSpawn(CustomTestCase):
             events.append((value, os.environ["CUDA_VISIBLE_DEVICES"]))
 
         with (
-            mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0,1,2"),
+            mock.patch.dict(
+                os.environ, CUDA_VISIBLE_DEVICES="0,1,2", UVICORN_WORKER_ID="1"
+            ),
             mock.patch.object(uvicorn_worker_spawn, "worker_gpu", None),
             mock.patch.object(
                 uvicorn_worker_spawn,

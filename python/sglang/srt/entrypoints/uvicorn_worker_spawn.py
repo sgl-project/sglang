@@ -1,4 +1,5 @@
 import contextlib
+import inspect
 import logging
 import os
 import signal
@@ -20,10 +21,23 @@ class MediaWorkerConfig(uvicorn.Config):
         if len(devices) != self.workers:
             raise ValueError("Expected one GPU assignment per tokenizer worker")
         self.devices = devices
+        self.supports_worker_id = False
+        self.use_native_worker_id = False
         self.device: tuple[int, str] | None = None
         self.launcher: dict = {}
         self._prepared = False
         self._startup_error: Exception | SystemExit | None = None
+
+    def worker_device(self) -> tuple[int, str]:
+        if self.use_native_worker_id:
+            raw = os.environ.get("UVICORN_WORKER_ID", "")
+            worker_id = int(raw) if raw.isascii() and raw.isdecimal() else 0
+            if not 1 <= worker_id <= len(self.devices):
+                raise RuntimeError(f"Invalid or missing UVICORN_WORKER_ID: {raw!r}")
+            return self.devices[worker_id - 1]
+        if self.device is None:
+            raise RuntimeError("Missing media worker GPU assignment")
+        return self.device
 
     def get_loop_factory(self):
         # Server.run resolves this after starting the health-check thread and
@@ -70,8 +84,7 @@ class MediaWorkerConfig(uvicorn.Config):
         import ctypes
 
         global worker_gpu
-        if self.device is None:
-            raise RuntimeError("Missing media worker GPU assignment")
+        self.device = self.worker_device()
         cuda = ctypes.CDLL("libcuda.so.1")
         count = ctypes.c_int()
         status = cuda.cuDeviceGetCount(ctypes.byref(count))
@@ -114,7 +127,15 @@ def worker_config(path, devices, **options):
         with skip_main_reimport_in_spawned_workers():
             yield config
         return
+    from uvicorn.supervisors.multiprocess import Process
+
     config = MediaWorkerConfig(path, tuple(devices), **options)
+    config.supports_worker_id = "worker_id" in inspect.signature(Process).parameters
+    # Uvicorn publishes the ID in Server._serve, after get_loop_factory.
+    # Custom launchers need their GPU before the event loop starts.
+    config.use_native_worker_id = (
+        config.supports_worker_id and _launched_by_sglang_entrypoint()
+    )
     with skip_main_reimport_in_spawned_workers(config):
         yield config
 
