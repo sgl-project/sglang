@@ -20,10 +20,17 @@ from sgl_kernel_npu.operators.mamba import (
     causal_conv1d_update as _causal_conv1d_update_npu,
 )
 
-# Speculative verify/rollback arguments that the pinned sgl-kernel-npu
-# causal_conv1d_update op does not accept. Reject them with a clear error
-# instead of a TypeError deep inside the vendor call.
+# Speculative verify/rollback arguments. The pinned sgl-kernel-npu
+# causal_conv1d_update op does not accept the ``retrieve_*`` /
+# ``intermediate_state_indices`` ones, and its own multi-token path
+# (``cache_seqlens``, ``num_accepted_tokens``, ``intermediate_conv_window``)
+# has not been validated against the window-major pool view below. Reject all
+# of them with a clear error instead of a TypeError deep inside the vendor
+# call, or a rollback that silently updates the wrong history.
 _UNSUPPORTED_VERIFY_KWARGS = (
+    "cache_seqlens",
+    "num_accepted_tokens",
+    "intermediate_conv_window",
     "intermediate_state_indices",
     "retrieve_next_token",
     "retrieve_next_sibling",
@@ -81,7 +88,6 @@ def causal_conv1d_update(
     weight,
     bias=None,
     activation=None,
-    cache_seqlens=None,
     conv_state_indices=None,
     **kwargs,
 ):
@@ -100,8 +106,7 @@ def causal_conv1d_update(
         weight,
         bias,
         activation,
-        cache_seqlens,
-        conv_state_indices,
+        conv_state_indices=conv_state_indices,
         **kwargs,
     )
 
