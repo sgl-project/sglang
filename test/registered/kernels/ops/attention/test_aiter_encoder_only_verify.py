@@ -17,8 +17,8 @@ register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 _NON_CAUSAL = False
 if is_hip():
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
-    from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
     from sglang.srt.utils.aiter import aiter_unified_attention_supports_non_causal
+    from sglang.test.kernels.aiter_verify import init_mha_backend
 
     _NON_CAUSAL = aiter_unified_attention_supports_non_causal()
 
@@ -103,8 +103,7 @@ class TestAiterEncoderOnlyTargetVerify(CustomTestCase):
             bs * _DRAFT_NUM, num_q_heads, head_dim, dtype=torch.bfloat16, device=device
         )
 
-        backend = object.__new__(AiterAttnBackend)
-        backend.use_mla = False
+        backend = init_mha_backend("nhd")
         backend._use_unified_verify = True
         backend.kv_cache_dtype = kv_dtype
         backend.page_size = _PAGE_SIZE
