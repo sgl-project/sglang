@@ -61,7 +61,7 @@ sglang serve \
     </tr>
     <tr>
       <td><code>--cuda-graph-backend-prefill=breakable</code></td>
-      <td>Opt into breakable prefill graphs (token-bucket capture). Prefer this over <code>full</code> for production NPU prefill.</td>
+      <td>Enable breakable prefill graphs (token-bucket capture). On NPU, <code>breakable</code> is the only supported prefill graph backend value.</td>
     </tr>
     <tr>
       <td><code>--cuda-graph-bs-decode</code></td>
@@ -99,7 +99,7 @@ sglang serve \
 1. Start from the model tutorial or Best Practices page for your target model — those lists are the validated starting point for a given image.
 2. Include the decode batch sizes you expect under steady serving load (`--max-running-requests`, DP width, speculative verify width), after [alignment filtering](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#graph-batch-size-alignment).
 3. Keep the decode list **short** (often on the order of ≤10 distinct sizes) to reduce capture time, memory, and stream pressure. This is operational guidance, not a hard product limit.
-4. If decode latency spikes only at certain concurrency levels, check server logs for eager fallback, then add the missing aligned batch size and restart — do not expect online recapture.
+4. When the actual decode batch size is below `max(captured bs)`, replay aligns **upward** to the next captured size. Eager fallback happens only when the actual batch size is **above** `max(captured bs)` — only then consider raising the maximum graph batch size (or adding that size to `--cuda-graph-bs-decode`) and restarting. Do not expect online recapture.
 
 Example for an 8B dense model on one card (illustrative only — prefer the model page list):
 
@@ -143,7 +143,7 @@ Before combining advanced features with NPU Graph, check [Supported Features](/d
 
 Typical NPU notes:
 
-- **`--enable-torch-compile` with decode graphs:** On NPU, decode capture can compile **inside** the graph via `npugraph_ex`. You do **not** need to disable decode graphs solely to use torch.compile. Real incompatibilities include **breakable prefill graphs** and **`--disable-cuda-graph-padding`** (the latter forces a huge compile/autotune surface). See [Parameter Tuning — Feature Compatibility](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#feature-compatibility).
+- **`--enable-torch-compile`:** Not recommended on NPU. Prefer NPU Graph (`--cuda-graph-bs-decode` / breakable prefill) instead of torch.compile for production. See [Parameter Tuning — Feature Compatibility](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#feature-compatibility).
 - Some PD disaggregation roles disable one graph phase by design (`--disable-decode-cuda-graph` / `--disable-prefill-cuda-graph`).
 - Speculative decoding and dynamic batching may need a narrower, alignment-safe capture list.
 
