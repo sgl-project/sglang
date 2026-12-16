@@ -2,6 +2,9 @@
 # Licensed under the Apache License, Version 2.0.
 
 import unittest
+from pathlib import Path
+
+from huggingface_hub import hf_hub_download
 
 import sglang as sgl
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -10,6 +13,7 @@ register_cuda_ci(est_time=600, stage="base-b", runner_config="1-gpu-small")
 
 TARGET = "Qwen/Qwen3-8B"
 DRAFT = "tencent/Qwen3-8B-DSpine-b16"
+DRAFT_REVISION = "3b1e69d0354f9281fd6d9e3ca0cbf39c8185db63"
 PROMPTS = [
     "The capital of France is",
     "Write a Python function that returns Fibonacci numbers:",
@@ -22,6 +26,8 @@ class TestDSpine(unittest.TestCase):
     tp_size = 1
 
     def test_greedy_sampling_and_graph_batch_changes(self):
+        hf_hub_download(DRAFT, "config.json", revision=DRAFT_REVISION)
+        weights = hf_hub_download(DRAFT, "model.safetensors", revision=DRAFT_REVISION)
         common = dict(
             model_path=TARGET,
             tp_size=self.tp_size,
@@ -41,7 +47,7 @@ class TestDSpine(unittest.TestCase):
                 engine = sgl.Engine(
                     **common,
                     speculative_algorithm="DSPINE",
-                    speculative_draft_model_path=DRAFT,
+                    speculative_draft_model_path=str(Path(weights).parent),
                     speculative_num_draft_tokens=16,
                     disable_cuda_graph=eager,
                     disable_overlap_schedule=eager,
