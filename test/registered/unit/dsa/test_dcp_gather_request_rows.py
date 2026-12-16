@@ -10,13 +10,14 @@ import torch
 
 from sglang.srt.layers.attention.dsa import dsa_dcp_sharded_hip as sharded
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import DSAMetadata
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _shares(rows, lens, size):
@@ -219,9 +220,27 @@ class TestDCPGatherRequestRows(CustomTestCase):
         torch.testing.assert_close(out, rows, rtol=0, atol=0)
 
         # Alternating widths share one DSAMetadata plan cache and free it when dropped.
-        dsa_meta = object.__new__(DSAMetadata)
-        idx_meta = object.__new__(DSAIndexerMetadata)
-        object.__setattr__(idx_meta, "attn_metadata", dsa_meta)
+        lengths = torch.tensor([2], dtype=torch.int32)
+        offsets = torch.tensor([0, 2], dtype=torch.int32)
+        pages = torch.arange(2, dtype=torch.int32).view(1, 2)
+        dsa_meta = DSAMetadata(
+            page_size=1,
+            cache_seqlens_int32=lengths,
+            max_seq_len_q=2,
+            max_seq_len_k=2,
+            cu_seqlens_q=offsets,
+            cu_seqlens_k=offsets,
+            page_table_1=pages,
+            real_page_table=pages,
+            dsa_cache_seqlens_int32=lengths,
+            dsa_cu_seqlens_q=offsets,
+            dsa_cu_seqlens_k=offsets,
+            dsa_extend_seq_lens_list=[2],
+            dsa_seqlens_expanded=lengths,
+        )
+        idx_meta = DSAIndexerMetadata(
+            attn_metadata=dsa_meta, topk_transform_method=TopkTransformMethod.RAGGED
+        )
         plans = sharded.dcp_gather_plans(dsa_meta)
         self.assertIs(plans, sharded.dcp_gather_plans(idx_meta))
 

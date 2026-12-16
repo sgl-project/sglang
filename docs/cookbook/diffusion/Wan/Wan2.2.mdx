@@ -4,11 +4,12 @@ description: "Deploy Wan2.2 video generation models with SGLang - MoE architectu
 metatags:
     description: "Deploy Wan2.2 video generation models with SGLang - MoE architecture, cinematic aesthetics, and efficient 720P@24fps generation."
 modalities: [video]
+use_cases: [video-generation]
+capabilities: [t2v, i2v, avatar, moe]
+highlights: ["TI2V / S2V", "720p @ 24 fps", "cinematic motion"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video", "T2V / I2V / TI2V / S2V", "MoE", "720p @ 24 fps", "cinematic motion"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><a href="/cookbook/browse/by-modality?tag=avatar">Avatar</a><span>TI2V / S2V</span><span>720p @ 24 fps</span><span>cinematic motion</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Wan/wan22.jsx';
@@ -34,6 +35,15 @@ The Wan2.2 TI2V 5B checkpoint currently has known quality issues when it is used
 for image-to-video generation. Use `Wan-AI/Wan2.2-I2V-A14B-Diffusers` when I2V
 quality is the priority.
 </Warning>
+
+The registry also recognizes these variants. Check their requirements before
+reusing a deployment command for the standard checkpoints.
+
+| Variant | Checkpoint IDs |
+| --- | --- |
+| FastWan | `FastVideo/FastWan2.2-TI2V-5B-Diffusers`<br/>`FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers` |
+| TurboWan | `IPostYellow/TurboWan2.2-I2V-A14B-Diffusers` |
+| NVFP4 | `nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4` |
 
 ## 3. Model Deployment
 
@@ -289,6 +299,22 @@ curl -X POST http://localhost:3000/v1/set_lora -H "Content-Type: application/jso
 ```
 
 For `lightx2v/Wan2.2-Distill-Loras` with Wan2.2-I2V-A14B, use `wan2.2_i2v_A14b_high_noise_lora_rank64_lightx2v_4step_1022.safetensors` and `wan2.2_i2v_A14b_low_noise_lora_rank64_lightx2v_4step_1022.safetensors` the same way.
+
+#### 4.2.4 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.2-TI2V-5B-Diffusers \
+  --transformer-weights-path QuantStack/Wan2.2-TI2V-5B-GGUF/Wan2.2-TI2V-5B-Q4_K_M.gguf \
+  --height 480 --width 832 \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) at 480x832, 33 frames: `Q4_K_M` (3.2 GiB) peaks at 14.0 GB, 20.1 dB PSNR against BF16 with the same seed. The two-expert A14B models take one file per expert: `--component-weights-paths.transformer <HighNoise.gguf>` and `--component-weights-paths.transformer_2 <LowNoise.gguf>`.
 
 ## 5. Benchmark
 
