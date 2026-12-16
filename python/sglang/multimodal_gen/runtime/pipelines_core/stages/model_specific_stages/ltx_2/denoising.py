@@ -1347,6 +1347,19 @@ class LTX2DenoisingStage(DenoisingStage):
         reference["coords"] = (key, coords)
         return coords
 
+    @staticmethod
+    def _check_ltx2_reference_supported(reference) -> None:
+        """IC-LoRA: reject setups the appended reference tokens do not handle yet."""
+        if reference is None:
+            return
+        # SP shards the target tokens by frame and pads them to equal length per rank.
+        # The reference tokens, their coords and the SP padding masks are not sharded
+        # or extended to match, so reject SP rather than attend over mismatched tokens.
+        if get_sp_world_size() > 1:
+            raise ValueError(
+                "IC-LoRA reference conditioning does not support sequence parallelism yet."
+            )
+
     def _append_ltx2_reference_tokens(
         self,
         ctx: LTX2DenoisingContext,
@@ -1721,6 +1734,7 @@ class LTX2DenoisingStage(DenoisingStage):
     ) -> LTX2DenoisingContext:
         """Extend the base context with LTX-2 audio, SP, and TI2V state."""
         reference = batch.extra.get(LTX2_REFERENCE_KEY)
+        self._check_ltx2_reference_supported(reference)
         self._disable_cache_dit_for_request = (
             batch.image_path is not None or reference is not None
         )
