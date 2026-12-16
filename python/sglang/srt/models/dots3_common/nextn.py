@@ -28,7 +28,7 @@ from sglang.srt.models.dots3_common.modeling import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import BumpAllocator
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import get_device_module
 
 logger = logging.getLogger(__name__)
 
@@ -210,9 +210,6 @@ class Dots3NoteForCausalLMNextN(Dots3LanguageModelForCausalLM):
             logger.info("Keeping the checkpoint's MTP-specific input embedding.")
         del self.lm_head.weight
         self.lm_head.weight = head
-        if is_npu():
-            torch.npu.empty_cache()
-            torch.npu.synchronize()
-        else:
-            torch.cuda.empty_cache()
-            torch.cuda.synchronize()
+        device_module = get_device_module()
+        device_module.empty_cache()
+        device_module.synchronize()

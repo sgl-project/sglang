@@ -129,6 +129,7 @@ from sglang.srt.utils import (
     LazyValue,
     ceil_align,
     ceil_div,
+    get_device_module,
     is_cuda,
     is_npu,
     log_info_on_rank0,
@@ -2369,12 +2370,9 @@ class Dots3LanguageModelForCausalLM(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        if _is_npu:
-            torch.npu.empty_cache()
-            torch.npu.synchronize()
-        else:
-            torch.cuda.empty_cache()
-            torch.cuda.synchronize()
+        device_module = get_device_module()
+        device_module.empty_cache()
+        device_module.synchronize()
 
     @staticmethod
     def sliding_layer_window_size(config):
