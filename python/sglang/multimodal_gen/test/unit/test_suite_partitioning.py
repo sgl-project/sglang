@@ -216,6 +216,8 @@ def test_failing_cases_do_not_skip_the_shards_standalone_files(monkeypatch, tmp_
 
 @pytest.fixture
 def log_partition(monkeypatch, tmp_path):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("SGLANG_DIFFUSION_RETRY_DEADLINE", str(time.time() - 1))
     monkeypatch.setattr(run_suite, "get_case_est_time", lambda case: 1)
@@ -296,12 +298,14 @@ def test_final_reasons_exclude_recovered_cases(log_partition, monkeypatch, capfd
         """,
         """
         def test_standalone():
-            assert False, 'standalone failure reason'
+            assert False, '[performance] standalone failure reason'
         """,
     )
     output = capfd.readouterr().out
     assert code == 1
     assert "Recovered retryable failures on attempt 2" in output
+    # one retry recovered the case, leaving two for the standalone file
+    assert output.count("Starting pytest attempt") == 2 + 3
     tail = output.split("Failed cases and reasons", 1)[1]
     assert "test_generation" not in tail
     assert "test_standalone" in tail

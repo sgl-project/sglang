@@ -10,6 +10,8 @@ from typing import Sequence
 
 import tabulate
 
+_MAX_JOB_RETRIES = 3
+
 
 def collect_test_items(
     files: Sequence[str], filter_expr: str | None = None
@@ -307,7 +309,15 @@ def run_pytest(
     if filter_expr:
         base_cmd.extend(["-k", filter_expr])
 
-    max_retries = 6
+    # each job runs its pytest groups sequentially, sometimes in separate
+    # processes (/rerun-test). Actions clears RUNNER_TEMP between jobs
+    max_retries = _MAX_JOB_RETRIES
+    retry_file = None
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    if runner_temp and os.environ.get("GITHUB_ACTIONS") == "true":
+        retry_file = Path(runner_temp) / "diffusion-retries-left"
+        if retry_file.exists():
+            max_retries = int(retry_file.read_text())
     retry_deadline = os.environ.get("SGLANG_DIFFUSION_RETRY_DEADLINE")
     retry_deadline = float(retry_deadline) if retry_deadline else None
     attempt_reports = []
@@ -315,6 +325,8 @@ def run_pytest(
         is_retry = i > 0
         cmd = list(base_cmd)
         if is_retry:
+            if retry_file is not None:
+                retry_file.write_text(str(max_retries - i))
             cmd.append("--last-failed")
         cmd.extend(files)
 
@@ -364,7 +376,7 @@ def run_pytest(
             break
 
         if i == max_retries:
-            print(f"Max retry exceeded ({max_retries})")
+            print(f"Job retry limit reached ({_MAX_JOB_RETRIES} retries)")
             break
 
         if retry_deadline is not None:

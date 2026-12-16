@@ -74,6 +74,26 @@ def test_diffusion_srt_models_lists_only_reached_modules():
 
 def test_diffusion_filters_include_diffusion_srt_models():
     filters = load_filters()
-    for name in ("multimodal_gen", "multimodal_gen_server"):
+    for name in ("multimodal_gen", "multimodal_gen_gpu", "multimodal_gen_server"):
         missing = [g for g in filters["diffusion_srt_models"] if g not in filters[name]]
         assert missing == [], f"{name} lacks diffusion_srt_models globs: {missing}"
+
+
+def test_metrics_smoke_excludes_direct_diffusion_imports():
+    # the smoke covers indirect SRT dependencies of LLaDA, not shared server code
+    filters = load_filters()
+    smoke = matcher(filters["diffusion_metrics"])
+    paths = module_paths()
+    directly_used = {
+        paths[dep]
+        for module in paths
+        if under(module, "sglang.multimodal_gen")
+        for dep in imported_modules(module)
+        if under(dep, "sglang.srt.observability")
+    }
+    smoke_paths = {p for p in paths.values() if smoke(p)}
+    assert "python/sglang/srt/observability/metrics_collector.py" in smoke_paths
+    assert not directly_used & smoke_paths
+    for name in ("multimodal_gen_gpu", "multimodal_gen_server"):
+        routed = matcher(filters[name])
+        assert all(routed(path) for path in directly_used | smoke_paths)

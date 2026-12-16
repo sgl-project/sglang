@@ -141,6 +141,7 @@ def test_infrastructure_failure_policy_is_unchanged(output):
 def test_performance_retry_recovers_only_failed_items(
     tmp_path, monkeypatch, with_deadline
 ):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     if with_deadline:
         monkeypatch.setenv("SGLANG_DIFFUSION_RETRY_DEADLINE", str(time.time() + 600))
@@ -166,6 +167,7 @@ def test_performance_retry_recovers_only_failed_items(
 
 
 def test_retry_budget_preserves_failure_and_report(tmp_path, monkeypatch, capfd):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("SGLANG_DIFFUSION_RETRY_DEADLINE", str(time.time() - 1))
     test_file = tmp_path / "test_budget.py"
@@ -200,7 +202,7 @@ def test_retry_estimate_excludes_successful_cases(tmp_path):
 
 
 def test_performance_failure_survives_real_pytest_runner(tmp_path):
-    # share imports across failure scenarios while exercising all seven real attempts
+    # share imports across failure scenarios while exercising all four real attempts
     problems = [
         "regression",
         "missing_baseline",
@@ -296,6 +298,7 @@ def test_performance_failure_survives_real_pytest_runner(tmp_path):
     report = tmp_path / "junit.xml"
     env = os.environ.copy()
     env.update(
+        RUNNER_TEMP=str(tmp_path),
         PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
         SGLANG_GEN_BASELINE="0",
         SGLANG_GEN_GT="0",
@@ -316,8 +319,8 @@ def test_performance_failure_survives_real_pytest_runner(tmp_path):
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
     assert "[performance]" in output, output
-    assert output.count("Starting pytest attempt") == 7, output
-    assert "Max retry exceeded (6)" in output, output
+    assert output.count("Starting pytest attempt") == 4, output
+    assert "Job retry limit reached (3 retries)" in output, output
     for problem in problems:
         retained = (
             0 if problem in {"missing_record", "missing_e2e", "missing_log"} else 1
@@ -326,5 +329,5 @@ def test_performance_failure_survives_real_pytest_runner(tmp_path):
             f"GUARD_CASE={problem} GUARD_REQUESTS=1 "
             f"LORA_CHECKS=0 RETAINED_METRICS={retained}"
         )
-        assert output.count(marker) == 7, output
+        assert output.count(marker) == 4, output
         assert f"'{problem}': 'fail'" in output, output
