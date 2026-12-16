@@ -536,6 +536,7 @@ class Session:
             require_reasoning=req.require_reasoning,
             initial_reasoning_state=req.initial_reasoning_state,
             return_hidden_states=req.return_hidden_states,
+            return_activation_monitors=req.return_activation_monitors,
             return_routed_experts=req.return_routed_experts,
             routed_experts_start_len=req.routed_experts_start_len,
             bootstrap_host=req.bootstrap_host,

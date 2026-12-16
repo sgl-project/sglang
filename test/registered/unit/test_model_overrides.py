@@ -320,6 +320,8 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "hicache_size",
                     "shared_experts_tp_size",
                     "shortest_prefill_age_cap_s",
+                    "sidecar_args",
+                    "activation_monitor_score_owner",
                 }
             ),
         )

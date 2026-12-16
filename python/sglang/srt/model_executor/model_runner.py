@@ -270,6 +270,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_memory,
     get_model,
+    get_observability,
     get_parallel,
     get_schedule,
     get_spec,
@@ -314,6 +315,7 @@ from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
+    from sglang.srt.activation_monitors.runtime import MonitorRuntime
     from sglang.srt.mem_cache.post_capture_kv_resize import PostCaptureKVResize
 
 _is_npu = is_npu()
@@ -422,6 +424,7 @@ class ModelRunner:
     elastic_graph_recapture_hook: Optional[Callable[[], None]] = None
     kv_loc_space_scale: int = 1
     modelslim_cache_layout: Optional[Any] = None
+    activation_monitors: Optional[MonitorRuntime] = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -956,6 +959,22 @@ class ModelRunner:
             server_args=self.server_args,
         )
         allocate_mega_moe_buffers(self.model)
+        self.maybe_init_activation_monitors()
+
+    def maybe_init_activation_monitors(self):
+        obs = get_observability()
+        if self.is_draft_worker or not (
+            obs.activation_monitors or obs.activation_monitor_sidecar_probes
+        ):
+            return
+        from sglang.srt.activation_monitors.runtime import create_monitor_runtime
+
+        self.activation_monitors = create_monitor_runtime(
+            model=self.model,
+            model_config=self.model_config,
+            dtype=self.dtype,
+            device=torch.device(self.device, self.gpu_id),
+        )
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1231,10 +1250,20 @@ class ModelRunner:
 
         self._init_post_memory_pool_components()
 
+    def maybe_bind_activation_monitors_cache(self):
+        if self.activation_monitors is not None:
+            self.activation_monitors.bind_cache(
+                self.token_to_kv_pool,
+                self.req_to_token_pool,
+                self.token_to_kv_pool_allocator.storage,
+                self.runner_ids,
+            )
+
     def _init_post_memory_pool_components(self):
         """Post-pool component wiring, split out of bind_memory_pool so forks
         that build bespoke memory pools can reuse it after allocating them."""
         self.init_runner_ids()
+        self.maybe_bind_activation_monitors_cache()
 
         # Must be called AFTER init_memory_pool so the pool object exists for
         # canary to monkey-patch, and BEFORE init_decode_cuda_graph so warmup
@@ -2277,6 +2306,8 @@ class ModelRunner:
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+        if self.activation_monitors is not None:
+            self.activation_monitors.prepare(forward_batch)
 
         # On the forward stream, outside every CUDA graph: orders a reused row's
         # reset after its previous request's last forward.
@@ -2332,6 +2363,10 @@ class ModelRunner:
                     output, forward_batch, pp_proxy_tensors
                 )
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
+        if self.activation_monitors is not None:
+            output.forward_auxiliary_output = self.activation_monitors.result(
+                forward_batch
+            )
         if isinstance(output.logits_output, LogitsProcessorOutput):
             output.logits_output.own_customized_info()
         if (

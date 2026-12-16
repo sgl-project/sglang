@@ -66,6 +66,30 @@ class HostAuxiliaryOutput(Protocol):
     ) -> None: ...
 
 
+@runtime_checkable
+class RowMembershipHostAuxiliaryOutput(HostAuxiliaryOutput, Protocol):
+    def consume_with_row_membership(
+        self,
+        batch: ScheduleBatch,
+        commits: Sequence[Optional[CommittedTokens]],
+        still_in_batch_rows: Sequence[bool],
+    ) -> None: ...
+
+
+def consume_host_auxiliary_output(
+    output: HostAuxiliaryOutput,
+    batch: ScheduleBatch,
+    commits: Sequence[Optional[CommittedTokens]],
+    still_in_batch_rows: Optional[Sequence[bool]] = None,
+) -> None:
+    if still_in_batch_rows is not None and isinstance(
+        output, RowMembershipHostAuxiliaryOutput
+    ):
+        output.consume_with_row_membership(batch, commits, still_in_batch_rows)
+    else:
+        output.consume(batch, commits)
+
+
 @dataclass(frozen=True)
 class CompositeHostAuxiliaryOutput:
     outputs: tuple[HostAuxiliaryOutput, ...]
@@ -77,6 +101,15 @@ class CompositeHostAuxiliaryOutput:
     ) -> None:
         for output in self.outputs:
             output.consume(batch, commits)
+
+    def consume_with_row_membership(
+        self,
+        batch: ScheduleBatch,
+        commits: Sequence[Optional[CommittedTokens]],
+        still_in_batch_rows: Sequence[bool],
+    ) -> None:
+        for output in self.outputs:
+            consume_host_auxiliary_output(output, batch, commits, still_in_batch_rows)
 
 
 @dataclass(frozen=True)
