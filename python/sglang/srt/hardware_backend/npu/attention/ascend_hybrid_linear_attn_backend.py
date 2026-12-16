@@ -8,6 +8,7 @@ from sgl_kernel_npu.operators.mamba import (
     move_intermediate_cache,
 )
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
@@ -56,6 +57,12 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         self.state_indices_list_gdn = []
+        if envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.get():
+            # The full-attention child runs cann flash_attn with device-side
+            # seq lengths, and GDN/hybrid linear attention never reads the host
+            # seq_lens mirror. Without this, the base AttentionBackend default
+            # (True) keeps the per-step seq_lens D2H alive.
+            self.needs_cpu_seq_lens = False
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         assert max_num_tokens % max_bs == 0, (
