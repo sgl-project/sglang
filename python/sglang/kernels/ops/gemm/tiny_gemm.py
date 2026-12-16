@@ -96,7 +96,7 @@ def _arch_family() -> str:
     if arch.hip is not None:
         return "hip"
     major = arch.cuda.major if arch.cuda is not None else None
-    return {9: "sm90", 10: "sm100"}.get(major, "other")
+    return {9: "sm90", 10: "sm100", 12: "sm120"}.get(major, "other")
 
 
 def _simt_lanes(k: int) -> int:
@@ -117,7 +117,7 @@ def _supports_simt(n: int, k: int) -> bool:
 def _supports_mma(n: int, k: int, weight_dtype: torch.dtype) -> bool:
     return (
         weight_dtype == torch.bfloat16
-        and _arch_family() in ("sm90", "sm100")
+        and _arch_family() in ("sm90", "sm100", "sm120")
         and n % _MMA_TILE_N == 0
         and k % _MMA_CHUNK_K == 0
     )
@@ -212,6 +212,10 @@ def _mma_min_m(n: int, k: int, weight_dtype: torch.dtype) -> int:
         return 1
     if (n, k) in _TUNED_MMA_MIN_M:
         return _TUNED_MMA_MIN_M[(n, k)]
+    if _arch_family() == "sm120":
+        # One fixed kernel at every m keeps a row's result independent of the
+        # batch it is routed with (SIMT and MMA round differently).
+        return 1
     per_row = k * (4 + _simt_schedule(n, k).n_tile) / 128
     return max(2, round(1 + _MMA_FIXED_CYCLES / per_row))
 
