@@ -601,8 +601,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             page_size(spec="DSPARK")
 
     def test_inkling2_attention_backends(self):
-        """Reject a non-FA4 CUDA backend at launch, not during graph capture,
-        without rejecting ROCm Triton or encoder-only launches."""
+        """Reject unsupported attention backends at launch, not during graph
+        capture: FA4 on SM90+, Triton on pre-Hopper CUDA, with ROCm and
+        encoder-only launches exempt."""
         from sglang.srt.arg_groups.model_overrides.inkling import _inkling_overrides
 
         hf = SimpleNamespace(architectures=["Inkling2ForConditionalGeneration"])
@@ -635,6 +636,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 is_hip=hip,
                 is_gfx95=hip,
                 device_sm=None if hip else sm,
+                device_capability=None if hip else (sm // 10, sm % 10),
                 is_sm90=not hip and sm == 90,
                 is_sm100=not hip and sm == 100,
                 is_sm120=not hip and sm == 120,
@@ -655,19 +657,54 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertEqual(
             run(decode_attention_backend="fa4")["attention_backend"], "fa4"
         )
-        for backends in (
-            {"attention_backend": "triton"},
-            {"prefill_attention_backend": "triton"},
-            {"decode_attention_backend": "triton"},
-            {"prefill_attention_backend": "fa4", "decode_attention_backend": "triton"},
-        ):
-            with (
-                self.subTest(**backends),
-                self.assertRaisesRegex(ValueError, "Inkling2 requires FA4 attention"),
+        for sm in (90, 100, 120):
+            for backends in (
+                {"attention_backend": "triton"},
+                {"prefill_attention_backend": "triton"},
+                {"decode_attention_backend": "triton"},
+                {
+                    "prefill_attention_backend": "fa4",
+                    "decode_attention_backend": "triton",
+                },
             ):
-                run(**backends)
-        with self.assertRaisesRegex(ValueError, "unavailable on this platform"):
-            run(sm=80)
+                with (
+                    self.subTest(sm=sm, **backends),
+                    self.assertRaisesRegex(
+                        ValueError, "Inkling2 requires FA4 attention"
+                    ),
+                ):
+                    run(sm=sm, **backends)
+
+        for sm in (75, 80, 86, 89):
+            with self.subTest(sm=sm, case="default"):
+                self.assertEqual(run(sm=sm)["attention_backend"], "triton")
+            with self.subTest(sm=sm, case="explicit triton"):
+                self.assertNotIn(
+                    "attention_backend", run(sm=sm, attention_backend="triton")
+                )
+            for flag in ("prefill_attention_backend", "decode_attention_backend"):
+                with self.subTest(sm=sm, flag=flag):
+                    self.assertEqual(
+                        run(sm=sm, **{flag: "triton"})["attention_backend"],
+                        "triton",
+                    )
+            for backends in (
+                {"attention_backend": "fa4"},
+                {"prefill_attention_backend": "fa4"},
+                {"decode_attention_backend": "fa4"},
+                {
+                    "prefill_attention_backend": "triton",
+                    "decode_attention_backend": "fa4",
+                },
+                {"decode_attention_backend": "fa3"},
+            ):
+                with (
+                    self.subTest(sm=sm, **backends),
+                    self.assertRaisesRegex(
+                        ValueError, "requires Triton attention on pre-Hopper CUDA"
+                    ),
+                ):
+                    run(sm=sm, **backends)
 
         self.assertNotIn(
             "attention_backend", run(encoder_only=True, attention_backend="triton")
