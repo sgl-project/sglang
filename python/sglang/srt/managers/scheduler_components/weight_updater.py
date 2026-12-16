@@ -73,6 +73,7 @@ from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
+from sglang.srt.weight_sync.refusal import weight_update_request
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -191,9 +192,11 @@ class SchedulerWeightUpdaterManager:
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
 
+    @weight_update_request()
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
-        if error := self._weight_update_error("update_weights_from_disk"):
+        error = self._weight_update_error("update_weights_from_disk")
+        if error is not None:
             return UpdateWeightFromDiskReqOutput(
                 success=False, message=error, num_paused_requests=0
             )
@@ -286,6 +289,7 @@ class SchedulerWeightUpdaterManager:
                 return error
         return None
 
+    @weight_update_request()
     def update_weights_from_distributed(
         self,
         recv_req: UpdateWeightsFromDistributedReqInput,
@@ -297,9 +301,10 @@ class SchedulerWeightUpdaterManager:
                 message="update_weights_from_distributed must run between "
                 "begin_weight_update() and end_weight_update()",
             )
-        if error := self._weight_update_error(
+        error = self._weight_update_error(
             "update_weights_from_distributed", recv_req.selector
-        ):
+        )
+        if error is not None:
             return UpdateWeightsFromDistributedReqOutput(success=False, message=error)
         with self._observe_weight_load("distributed"):
             self.scheduler.wait_for_launched_forward()
@@ -345,6 +350,7 @@ class SchedulerWeightUpdaterManager:
                 break
         return success, message
 
+    @weight_update_request()
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
         if self._session is None:
@@ -353,9 +359,10 @@ class SchedulerWeightUpdaterManager:
                 message="update_weights_from_tensor must run between "
                 "begin_weight_update() and end_weight_update()",
             )
-        if error := self._weight_update_error(
+        error = self._weight_update_error(
             "update_weights_from_tensor", recv_req.selector
-        ):
+        )
+        if error is not None:
             return UpdateWeightsFromTensorReqOutput(success=False, message=error)
         with self._observe_weight_load("tensor"):
             self.scheduler.wait_for_launched_forward()
@@ -395,9 +402,11 @@ class SchedulerWeightUpdaterManager:
             control_request_barrier()
             return UpdateWeightsFromTensorReqOutput(success=success, message=message)
 
+    @weight_update_request()
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
-        if error := self._weight_update_error("update_weights_from_ipc"):
+        error = self._weight_update_error("update_weights_from_ipc")
+        if error is not None:
             return UpdateWeightsFromIPCReqOutput(success=False, message=error)
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
@@ -435,7 +444,8 @@ class SchedulerWeightUpdaterManager:
                 message="a weight-update session is already open; "
                 "call end_weight_update() first",
             )
-        if error := self._weight_update_error("begin_weight_update", recv_req.selector):
+        error = self._weight_update_error("begin_weight_update", recv_req.selector)
+        if error is not None:
             return BeginWeightUpdateReqOutput(success=False, message=error)
         self.scheduler.wait_for_launched_forward()
         for _, runner in self._select_runners(recv_req.selector):
@@ -473,6 +483,7 @@ class SchedulerWeightUpdaterManager:
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
         )
 
+    @weight_update_request()
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
         """Receive weights through a platform transport, then load them as update_weights_from_distributed does."""
         if self._session is None:
@@ -660,6 +671,10 @@ class SchedulerWeightUpdaterManager:
 
     def check_weights(self, recv_req: CheckWeightsReqInput):
         try:
+            if recv_req.action == "reset_tensors":
+                error = self._weight_update_error("reset_tensors", recv_req.selector)
+                if error is not None:
+                    return CheckWeightsReqOutput(success=False, message=error)
             role_payloads = []
             for role, runner in self._select_runners(recv_req.selector):
                 p = runner.check_weights(

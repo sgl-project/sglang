@@ -9,6 +9,7 @@ from torch import nn
 
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
+    CheckWeightsReqInput,
     EndWeightUpdateReqInput,
     PluginWeightUpdateReqInput,
     PluginWeightUpdateReqOutput,
@@ -38,6 +39,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.weight_sync.refusal import declare_weight_update_unsupported
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
@@ -316,6 +318,216 @@ class TestDraftWeightCopiesRefresh(_WeightUpdaterManagerTestBase):
 
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
+    def test_native_loads_scan_the_model_once_per_request(self):
+        """A native loader's refusal check must reuse the scheduler's model scan."""
+        target = _runner()
+        updater = target.weight_updater
+        model = updater.get_model()
+        manager = self._manager(target)
+
+        def check_before_write(*args, **kwargs):
+            reason = WeightUpdater.load_rejection(updater, "weight update")
+            return reason is None, reason or ""
+
+        for update, write in (
+            (manager.update_weights_from_disk, updater.update_weights_from_disk),
+            (manager.update_weights_from_ipc, updater.update_weights_from_ipc),
+            (manager.update_weights_from_tensor, updater.update_weights_from_tensor),
+            (
+                manager.update_weights_from_distributed,
+                updater.load_weights_from_distributed,
+            ),
+        ):
+            with self.subTest(update=update.__name__):
+                write.side_effect = check_before_write
+                with patch.object(model, "modules", wraps=model.modules) as scan:
+                    result = update(_request())
+                self.assertTrue(result.success, result.message)
+                write.assert_called_once()
+                scan.assert_called_once_with()
+
+    def test_active_weight_cache_refuses_before_waiting_or_unwrapping(self):
+        target = _runner()
+        manager = self._manager(target)
+        wait = Mock(side_effect=AssertionError("waited despite active weight cache"))
+        manager.scheduler.wait_for_launched_forward = wait
+        with (
+            patch(
+                "sglang.srt.weight_cache.utils.get_model",
+                return_value=SimpleNamespace(weight_cache_mode="client"),
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.unwrap_local_serialized_tensors",
+                side_effect=AssertionError("unwrapped despite active weight cache"),
+            ),
+        ):
+            for op, call, write in (
+                (
+                    "update_weights_from_disk",
+                    lambda: manager.update_weights_from_disk(_request()),
+                    target.weight_updater.update_weights_from_disk,
+                ),
+                (
+                    "update_weights_from_ipc",
+                    lambda: manager.update_weights_from_ipc(_request()),
+                    target.weight_updater.update_weights_from_ipc,
+                ),
+                (
+                    "update_weights_from_tensor",
+                    lambda: manager.update_weights_from_tensor(_request()),
+                    target.weight_updater.update_weights_from_tensor,
+                ),
+                (
+                    "reset_tensors",
+                    lambda: manager.check_weights(
+                        CheckWeightsReqInput(action="reset_tensors")
+                    ),
+                    target.check_weights,
+                ),
+            ):
+                with self.subTest(op=op):
+                    output = call()
+                    self.assertFalse(output.success)
+                    self.assertIn(
+                        f"[weight_cache] {op} is not supported", output.message
+                    )
+                    write.assert_not_called()
+        wait.assert_not_called()
+
+    def test_draft_refusal_precedes_disk_and_ipc_writes(self):
+        target, draft = _runner(), _runner()
+        declare_weight_update_unsupported(draft.weight_updater.get_model(), "draft")
+        manager = self._manager(target, draft)
+        for update, write in (
+            (
+                manager.update_weights_from_disk,
+                target.weight_updater.update_weights_from_disk,
+            ),
+            (
+                manager.update_weights_from_ipc,
+                target.weight_updater.update_weights_from_ipc,
+            ),
+        ):
+            with self.subTest(update=update.__name__):
+                output = update(_request())
+                self.assertFalse(output.success)
+                self.assertEqual(output.message, "draft")
+                write.assert_not_called()
+                self.assertEqual(self.recorded, [])
+
+    def test_empty_reason_refuses_before_waiting_or_touching_a_runner(self):
+        """An empty reason still refuses; only None clears the declaration."""
+        for op, session, call in (
+            (
+                "begin_weight_update",
+                False,
+                lambda m: m.begin_weight_update(BeginWeightUpdateReqInput()),
+            ),
+            (
+                "update_weights_from_disk",
+                True,
+                lambda m: m.update_weights_from_disk(_request()),
+            ),
+            (
+                "update_weights_from_ipc",
+                True,
+                lambda m: m.update_weights_from_ipc(_request()),
+            ),
+            (
+                "update_weights_from_tensor",
+                True,
+                lambda m: m.update_weights_from_tensor(_request()),
+            ),
+            (
+                "update_weights_from_distributed",
+                True,
+                lambda m: m.update_weights_from_distributed(_request()),
+            ),
+            (
+                "reset_tensors",
+                True,
+                lambda m: m.check_weights(CheckWeightsReqInput(action="reset_tensors")),
+            ),
+        ):
+            with self.subTest(op=op):
+                target = _runner()
+                updater = target.weight_updater
+                declare_weight_update_unsupported(updater.get_model(), "")
+                manager = self._manager(target, session=session)
+                manager.scheduler.wait_for_launched_forward = Mock(
+                    side_effect=AssertionError("waited despite the refusal")
+                )
+                output = call(manager)
+                self.assertFalse(output.success)
+                self.assertEqual(output.message, "")
+                self.assertEqual(manager._session is not None, session)
+                for write in (
+                    updater.begin_weight_update,
+                    updater.update_weights_from_disk,
+                    updater.update_weights_from_ipc,
+                    updater.update_weights_from_tensor,
+                    updater.receive_weights_from_distributed,
+                    updater.load_weights_from_distributed,
+                    target.check_weights,
+                ):
+                    write.assert_not_called()
+                self.assertEqual(self.recorded, [])
+
+    def test_wider_bucket_selector_checks_draft_before_target_write(self):
+        target, draft = _runner(), _runner()
+        declare_weight_update_unsupported(draft.weight_updater.get_model(), "draft")
+        manager = self._manager(target, draft, session=False)
+        rejected = manager.begin_weight_update(
+            BeginWeightUpdateReqInput(selector="all")
+        )
+        self.assertFalse(rejected.success)
+        self.assertEqual(rejected.message, "draft")
+        self.assertIsNone(manager._session)
+        target.weight_updater.begin_weight_update.assert_not_called()
+        self.assertTrue(
+            manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector="target")
+            ).success
+        )
+        for update, write in (
+            (
+                manager.update_weights_from_tensor,
+                target.weight_updater.update_weights_from_tensor,
+            ),
+            (
+                manager.update_weights_from_distributed,
+                target.weight_updater.load_weights_from_distributed,
+            ),
+        ):
+            with self.subTest(update=update.__name__):
+                output = update(_request(selector="all"))
+                self.assertFalse(output.success)
+                self.assertEqual(output.message, "draft")
+                write.assert_not_called()
+                self.assertFalse(manager._session.loaded_weights)
+        target.weight_updater.receive_weights_from_distributed.assert_not_called()
+
+    def test_draft_refusal_blocks_reset_but_permits_read_only_checks(self):
+        target, draft = _runner(), _runner()
+        target.check_weights.return_value = draft.check_weights.return_value = None
+        manager = self._manager(target, draft)
+        declare_weight_update_unsupported(draft.weight_updater.get_model(), "draft")
+        output = manager.check_weights(CheckWeightsReqInput(action="reset_tensors"))
+        self.assertFalse(output.success)
+        self.assertEqual(output.message, "draft")
+        target.check_weights.assert_not_called()
+        draft.check_weights.assert_not_called()
+        with patch("torch.distributed.get_world_size", return_value=1):
+            self.assertTrue(manager.check_weights(CheckWeightsReqInput()).success)
+            declare_weight_update_unsupported(draft.weight_updater.get_model(), None)
+            self.assertTrue(
+                manager.check_weights(
+                    CheckWeightsReqInput(action="reset_tensors")
+                ).success
+            )
+        self.assertEqual(target.check_weights.call_count, 2)
+        self.assertEqual(draft.check_weights.call_count, 2)
+
     def test_rejects_all_runners_before_restoring_any_derived_weights(self):
         """A rejection (the weight cache, a derived-weight cache) is an answer,
         not an exception, and no runner restores its weights."""
@@ -501,6 +713,40 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         )
         self.assertEqual(self.recorded, ["3"])
         self.assertEqual(len(self.flushes), 1)
+
+    def test_plugin_load_scans_the_model_once_per_request(self):
+        """Preflight and loading share one scan; a later request sees a new refusal."""
+        target = _runner()
+        updater = target.weight_updater
+        updater.weight_scope = nullcontext
+        model = updater.get_model()
+        model.load_weights = Mock()
+        updater.load_weights_from_distributed.side_effect = lambda weights: (
+            WeightUpdater.load_weights_from_distributed(updater, weights)
+        )
+        transport = Mock(return_value=[("w", torch.ones(1))])
+        manager = self._manager_serving({"ici": transport}, target=target)
+        req = PluginWeightUpdateReqInput(handler="ici")
+        with patch.object(model, "modules", wraps=model.modules) as scan:
+            self.assertTrue(manager.plugin_weight_update(req).success)
+            self.assertEqual(scan.call_count, 1)
+            declare_weight_update_unsupported(model, "plugin owns these weights")
+            self.assertEqual(
+                manager.plugin_weight_update(req).message, "plugin owns these weights"
+            )
+            self.assertEqual(scan.call_count, 2)
+        transport.assert_called_once()
+        model.load_weights.assert_called_once()
+
+    def test_empty_reason_refuses_before_the_transport_runs(self):
+        target = _runner()
+        declare_weight_update_unsupported(target.weight_updater.get_model(), "")
+        transport = Mock(return_value=[])
+        manager = self._manager_serving({"ici": transport}, target=target)
+        output = manager.plugin_weight_update(PluginWeightUpdateReqInput(handler="ici"))
+        self.assertFalse(output.success)
+        self.assertEqual(output.message, "")
+        transport.assert_not_called()
 
     def test_end_runs_post_load_only_after_writes_that_bypassed_load_weights(self):
         """A transport that writes parameters itself returns no tensors, like p2p peer writes."""
