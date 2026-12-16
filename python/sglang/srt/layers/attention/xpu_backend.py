@@ -1990,10 +1990,13 @@ class XPUAttentionBackend(AttentionBackend):
         metadata = self.decode_cuda_graph_metadata[bs]
         if seq_lens_cpu is not None:
             metadata.max_seq_len_k = seq_lens_cpu.max().item() + kv_len_offset
+        elif self.needs_cpu_seq_lens:
+            metadata.max_seq_len_k = seq_lens.max().item() + kv_len_offset
         else:
-            # Replays run the captured kernels, which fixed their bounds at capture; the
-            # page-table refresh below needs only a bound on the pages to rewrite. The
-            # table's width (in pages) bounds the length without a device read.
+            # Only with the XPU monokernel (needs_cpu_seq_lens is False): replays run the
+            # captured kernels, which fixed their bounds at capture; the page-table
+            # refresh below needs only a bound on the pages to rewrite. The table's
+            # width (in pages) bounds the length without a device read.
             metadata.max_seq_len_k = metadata.page_table.shape[1] * self.page_size
 
         # target-verify and draft-extend pack multiple query rows per request;
@@ -2400,6 +2403,8 @@ class XPUAttentionBackend(AttentionBackend):
 class XPUMultiStepDraftBackend:
     """Wrap multiple XPU attention backends for consecutive draft decode steps."""
 
+    needs_cpu_seq_lens: bool = False
+
     def __init__(
         self,
         model_runner: ModelRunner,
@@ -2418,7 +2423,6 @@ class XPUMultiStepDraftBackend:
             )
             for i in range(speculative_num_steps - 1)
         ]
-        self.needs_cpu_seq_lens = self.attn_backends[0].needs_cpu_seq_lens
         self.device = model_runner.device
         self.token_to_kv_pool = model_runner.token_to_kv_pool
 

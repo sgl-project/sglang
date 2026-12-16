@@ -73,6 +73,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
                 pass
 
         backend = _Backend()
+        backend.needs_cpu_seq_lens = False  # the XPU monokernel's setting
         backend.page_size = 64
         backend.is_encoder_decoder = False
         backend.use_sliding_window_kv_pool = False
@@ -113,6 +114,49 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
         # the refresh rewrites every page the table holds
         pages = -(-metadata.max_seq_len_k // backend.page_size)
         self.assertEqual(pages, width)
+
+    def test_graph_replay_without_the_monokernel_keeps_the_device_read(self):
+        """Without the XPU monokernel (needs_cpu_seq_lens stays True) a replay that
+        has no host copy reads the lengths back, as before."""
+
+        class _Backend(XPUAttentionBackend):
+            def __init__(self):  # no model runner, see the attributes below
+                pass
+
+        bs, width = 2, 64
+        backend = _Backend()
+        self.assertTrue(backend.needs_cpu_seq_lens)  # the class default
+        backend.page_size = 64
+        backend.is_encoder_decoder = False
+        backend.use_sliding_window_kv_pool = False
+        metadata = SimpleNamespace(
+            page_table=torch.zeros(bs, width, dtype=torch.int32),
+            cu_seqlens_q=torch.zeros(bs + 1, dtype=torch.int32),
+            max_seq_len_k=None,
+            max_seq_len_q=None,
+        )
+        backend.decode_cuda_graph_metadata = {bs: metadata}
+        backend._set_decode_page_metadata = MagicMock(side_effect=RuntimeError("stop"))
+        backend.req_to_token = torch.zeros(4, width, dtype=torch.int32)
+        batch = SimpleNamespace(
+            batch_size=bs,
+            req_pool_indices=torch.arange(bs),
+            seq_lens=torch.tensor([10, 20]),
+            seq_lens_cpu=None,
+            forward_mode=SimpleNamespace(
+                is_target_verify=lambda: True,
+                is_decode_or_idle=lambda: False,
+                is_draft_extend_v2=lambda: False,
+            ),
+            spec_info=SimpleNamespace(num_tokens_per_req=2),
+            encoder_lens=None,
+            out_cache_loc=None,
+        )
+        with self.assertRaisesRegex(RuntimeError, "stop"):
+            backend._init_full_cg_decode_metadata(batch, in_capture=False)
+        self.assertEqual(
+            metadata.max_seq_len_k, 20 + 2
+        )  # the longest + the draft tokens
 
 
 if __name__ == "__main__":
