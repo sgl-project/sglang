@@ -69,9 +69,10 @@ then starts afresh for admission and again when destination indices are sent
 for transfer.
 
 The option does not support staging buffers, runtime PD role switching,
-encoder disaggregation, decoupled speculation, HiSparse, decode radix cache, decode
-HiCache, or non-DSA auxiliary state pools. Prefill HiCache is limited to L2 with
-`write_back` and no storage backend. Unsupported configurations fail validation.
+encoder disaggregation, decoupled speculation, HiSparse, decode HiCache storage
+backends, or non-DSA auxiliary state pools. Decode HiCache is limited to L2, and
+prefill HiCache to L2 with `write_back`; neither may set a storage backend.
+Unsupported configurations fail validation.
 
 All communicating workers must use the same revision and enable the same policy. This
 version of the decode worker rejects policy or peer-layout mismatches before
