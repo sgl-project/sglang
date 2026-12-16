@@ -1,53 +1,23 @@
-"""Focused unit tests for PP>1 BLOCKING disaggregation handoff and page bytes."""
+"""BLOCKING PD uses one PP control peer and the slowest stage's KV bytes."""
 
 from types import SimpleNamespace
 
-from sglang_simulator.simulation.manager import ConfigManager
+import pytest
 from sglang_simulator.simulation.sglang.disaggregation import (
-    _full_model_page_bytes,
+    _WAVE_TIMES,
+    _pp_page_bytes,
     _wall_clock_endpoints,
 )
-from sglang_simulator.spec import ModelInfo
 
 
-def test_pp_full_model_page_bytes(monkeypatch):
-    kv_item_lens = [4096, 4096]
-
-    # Single stage preserves exact local byte size.
-    assert (
-        _full_model_page_bytes(kv_item_lens=kv_item_lens, pp_rank=0, pp_size=1) == 8192
-    )
-
-    # Even 60-layer PP=2 scales stage 0 (30 layers) by 2x.
-    monkeypatch.setattr(
-        ConfigManager,
-        "get_model_info",
-        classmethod(
-            lambda cls: ModelInfo(
-                model_path="stub", num_hidden_layers=60, hidden_size=8192
-            )
-        ),
-    )
-    assert (
-        _full_model_page_bytes(kv_item_lens=kv_item_lens, pp_rank=0, pp_size=2) == 16384
-    )
-
-    # Uneven 94-layer PP=4 (23, 23, 24, 24) scales stage 0 by 94/23.
-    monkeypatch.setattr(
-        ConfigManager,
-        "get_model_info",
-        classmethod(
-            lambda cls: ModelInfo(
-                model_path="stub", num_hidden_layers=94, hidden_size=8192
-            )
-        ),
-    )
-    assert _full_model_page_bytes(
-        kv_item_lens=kv_item_lens, pp_rank=0, pp_size=4
-    ) == round(8192 / (23 / 94))
+def test_single_stage_page_bytes():
+    assert _pp_page_bytes([4096, 4096], SimpleNamespace(pp_size=1)) == 8192
 
 
-def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch):
+@pytest.mark.parametrize(
+    "sizes, expected_ms", [((10, 10), 10), ((10, 30), 30), ((30, 10), 30)]
+)
+def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch, sizes, expected_ms):
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.runtime_context import get_parallel
 
@@ -90,22 +60,21 @@ def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch):
         "sglang_simulator.simulation.sglang.disaggregation._RoomConnection",
         _FakeConnection,
     )
-    monkeypatch.setattr(
-        ConfigManager,
-        "get_model_info",
-        classmethod(
-            lambda cls: ModelInfo(
-                model_path="stub", num_hidden_layers=60, hidden_size=8192
-            )
-        ),
-    )
 
+    def gather(local):
+        assert local == sizes[0] * 10**6
+        return [size * 10**6 for size in sizes]
+
+    parallel = SimpleNamespace(
+        pp_size=2, pp_group=SimpleNamespace(all_gather_object=gather)
+    )
+    page_bytes = _pp_page_bytes([sizes[0] * 10**6], parallel)
     sender_cls, create_receiver = _wall_clock_endpoints(
         _FakeSenderBase, _FakeReceiverBase
     )
 
     class _StubEstimator:
-        alpha = 0.001
+        alpha = 0.0
         bandwidth = 1e9
 
         def est_excursion(self, nbytes, room, wave_index):
@@ -117,14 +86,17 @@ def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch):
     mgr = SimpleNamespace(
         connections={},
         estimator=_StubEstimator(),
-        kv_args=SimpleNamespace(kv_item_lens=[2048, 2048]),
+        page_bytes=page_bytes,
     )
 
-    # PP rank 0 opens the connection and scales page_bytes to full-model size.
+    # PP rank 0 opens the connection and sends timing for the heaviest stage.
     with get_parallel().override(attn_tp_rank=0, pp_rank=0, pp_size=2):
         s0 = sender_cls(mgr, "127.0.0.1:8998", 101)
         assert s0.connection is not None
-        assert s0.page_bytes == 8192
+        s0.send([0])
+        ((op, _, payload),) = s0.connection.sent
+        assert op == b"wave"
+        assert _WAVE_TIMES.unpack(payload) == pytest.approx((0, expected_ms / 1000))
         r0 = create_receiver(mgr, "127.0.0.1:8998", 101)
         assert r0.connection is not None
     assert len(created_connections) == 1
@@ -133,7 +105,7 @@ def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch):
     mgr_rank1 = SimpleNamespace(
         connections={},
         estimator=_StubEstimator(),
-        kv_args=SimpleNamespace(kv_item_lens=[2048, 2048]),
+        page_bytes=page_bytes,
     )
     with get_parallel().override(attn_tp_rank=0, pp_rank=1, pp_size=2):
         s1 = sender_cls(mgr_rank1, "127.0.0.1:8998", 101)
