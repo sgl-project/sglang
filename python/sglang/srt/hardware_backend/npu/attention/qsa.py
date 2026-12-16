@@ -67,19 +67,19 @@ def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
         return None
     cos_sin_cache = rotary.cos_sin_cache
     # For short batches, let the fused kernel look up RoPE values itself.
-    lookup = (
+    lookup_positions = (
         rope_positions.ndim == 2 and rope_positions.size(-1) <= _ROPE_LOOKUP_MAX_ROWS
     )
     return qsa_rmsnorm_mrope(
         tensor,
         norm.weight,
         cos_sin_cache
-        if lookup
+        if lookup_positions
         else cos_sin_cache[rope_positions.long()].to(tensor.dtype),
         norm.variance_epsilon,
         getattr(rotary, "mrope_section", None) or (),
         rotary.rotary_dim,
-        positions=rope_positions if lookup else None,
+        positions=rope_positions if lookup_positions else None,
     )
 
 
@@ -187,7 +187,7 @@ def _fia(q, k, v, blocks, visible, pages, length, scale, out):
     for start in range(0, n, max_rows):
         tile_rows = slice(start, min(start + max_rows, n))
         tile_size = tile_rows.stop - start
-        mask, selected = attention.build_qsa_fia_mask(
+        mask, has_selection = attention.build_qsa_fia_mask(
             blocks[tile_rows],
             visible[tile_rows],
             length,
@@ -213,7 +213,7 @@ def _fia(q, k, v, blocks, visible, pages, length, scale, out):
             block_size=page_size,
         )
         attention.copy_qsa_fia_output(
-            result.reshape(tile_size, h, d), selected, out[tile_rows]
+            result.reshape(tile_size, h, d), has_selection, out[tile_rows]
         )
 
 
@@ -236,7 +236,7 @@ class LightningIndexerMetadata:
         self.cu_q = cu_q
         self.query_rows = query_rows
         self.short_blocks = short_blocks
-        self.ranks = torch.arange(
+        self.topk_columns = torch.arange(
             profile.block_topk, device=pages.device, dtype=torch.int32
         )
         self.weights = torch.full(
@@ -275,7 +275,7 @@ class LightningIndexerMetadata:
             (lengths // compress_ratio).clamp_min(_INDEXER_MIN_BLOCK_COUNT)
         )
         self.residual.copy_(lengths % compress_ratio)
-        self.valid.copy_(self.ranks < (visible // compress_ratio)[:, None])
+        self.valid.copy_(self.topk_columns < (visible // compress_ratio)[:, None])
         if is_npu_arch35():
             schedule = lightning_indexer_v2_metadata(
                 self.profile.n_heads,
@@ -407,9 +407,12 @@ def build_indexer_and_attention_metadata(
             )
         )
         if not use_per_request_prefill:
+            # Expand pages from one row per request to one row per query.
             pages = pages.index_select(0, indexer_metadata.token_to_batch_idx.long())
+            # Limit visible (position + 1) to the request's total length.
             visible = torch.minimum(visible, indexer_metadata.get_seqlens_expanded())
 
+    # In both layouts, visible now holds one KV length per query.
     npu_qsa = NPUQSAIndexerMetadata(indexer_metadata.is_cuda_graph, mode, spec_info)
     npu_attention = NPUQSAAttentionMetadata(page_size, visible)
     if use_per_request_prefill:
@@ -471,12 +474,12 @@ class NPUQSAIndexerMetadata:
                 )
         num_scored = sum(scoring_sizes)
         if num_scored < cu_q_cpu[-1]:
-            ranks = torch.arange(
+            block_ids = torch.arange(
                 profile.block_topk, device=pages.device, dtype=torch.int32
             )
             self.short_blocks = torch.where(
-                ranks < (visible // profile.compress_ratio)[:, None],
-                ranks,
+                block_ids < (visible // profile.compress_ratio)[:, None],
+                block_ids,
                 _INVALID_BLOCK_ID,
             )
         if num_scored:
