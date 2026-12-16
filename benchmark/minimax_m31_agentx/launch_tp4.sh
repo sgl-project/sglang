@@ -4,10 +4,19 @@
 set -euo pipefail
 
 usage() {
-    echo 'Usage: bash launch_tp4.sh {1|96} MODEL_DIRECTORY [--agentx-speed]' >&2
+    echo 'Usage: bash launch_tp4.sh {1|96} MODEL_DIRECTORY [--language-model-only] [--agentx-speed]' >&2
     exit 2
 }
-[[ $# == 2 || ( $# == 3 && $3 == --agentx-speed ) ]] || usage
+(( $# >= 2 )) || usage
+text_only=0
+speed=0
+for option in "${@:3}"; do
+    case "$option" in
+        --language-model-only) text_only=1 ;;
+        --agentx-speed) speed=1 ;;
+        *) usage ;;
+    esac
+done
 [[ -d $2/dspark ]] || { echo "Expected a complete native checkpoint with a dspark directory" >&2; exit 2; }
 
 export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1
@@ -54,6 +63,10 @@ PY
     96)
         unset SGLANG_MINIMAX_M3_AMD_LM_HEAD SGLANG_MINIMAX_M3_AMD_FP8_INDEX
         unset SGLANG_RENDERED_PROMPT_CACHE_TOKENS
+        if (( text_only )); then
+            export RAYON_NUM_THREADS=8
+            args+=(--language-model-only)
+        fi
         export HSA_USERPTR_FOR_PAGED_MEM=0 SGLANG_MINIMAX_M3_INDEXER_CP=1
         args+=(
             --mem-fraction-static 0.89 --speculative-dspark-block-size 3
@@ -67,7 +80,7 @@ PY
         ;;
     *) usage ;;
 esac
-if [[ $# == 3 ]]; then
+if (( speed )); then
     echo "AgentX speed test with simulated acceptance length $acceptance" >&2
     export SGLANG_SIMULATE_ACC_LEN="$acceptance"
     export SGLANG_SIMULATE_ACC_METHOD=match-expected

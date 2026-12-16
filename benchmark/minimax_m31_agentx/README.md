@@ -72,6 +72,20 @@ python -m sglang.launch_server "${common[@]}" \
     --hicache-size 240 --hicache-write-policy write_back
 ```
 
+### Measure text-only tokenization
+
+For a text-only AgentX trace, compare the 96-session launch above with the following variant. The one-session launch already sets `--language-model-only`.
+
+```bash
+bash benchmark/minimax_m31_agentx/launch_tp4.sh 96 "$MODEL" --language-model-only
+```
+
+This skips the multimodal processor, which otherwise disables parallel encoding. The text-only variant sets `RAYON_NUM_THREADS=8` for each of the eight tokenizer workers. Reserve enough CPU cores and check the logs for a serial fallback. The 96-session launch leaves the rendered-prompt cache disabled in both modes. Keep the original launch for inputs that contain images, video or audio.
+
+For the native fast tokenizer, SGLang can split long turns at word boundaries after accounting for raw added tokens. This path requires the exact NFC, o200k split and ByteLevel BPE settings. Normalized added tokens disable these word cuts. To compare with one Hugging Face encode per prompt, set `SGLANG_PARALLEL_PROMPT_ENCODE=0` before starting the server. That also bypasses the rendered-prompt cache.
+
+Check for exact input ID agreement on the same rendered messages. Measure CPU encoding separately from server TTFT and track the p99 gap between streaming responses under load. A shorter tokenizer call alone cannot establish a change in model throughput.
+
 ## Screen one change at a time
 
 Change one variable in the server process before launch. Restart between arms, warm the same shapes and check the profile for the expected kernel. Both launch examples above leave these experiments off.
