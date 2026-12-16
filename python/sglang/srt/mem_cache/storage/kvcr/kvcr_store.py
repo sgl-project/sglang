@@ -112,6 +112,7 @@ _EXTRA_CONFIG_KEYS = frozenset(
         "enable_remote_hint",
         "enable_telemetry",
         "extra_backend_tag",
+        "fetch_hinted_trailing",
         "local_dram_bytes",
         "local_dram_pool_pages",
         "nixl_listen_port",
@@ -234,6 +235,9 @@ class KVCRStore(HiCacheStorage):
         if unknown:
             logger.warning("KVCR ignores unknown extra-config keys: %s", unknown)
         self._remote_hint = _bool_option(self._extra, "enable_remote_hint")
+        self._fetch_hinted_trailing = _bool_option(
+            self._extra, "fetch_hinted_trailing", default=True
+        )
         self._enable_telemetry = _bool_option(self._extra, "enable_telemetry")
         self._telemetry = None
         if self._remote_hint and get_parallel().nnodes > 1:
@@ -1083,13 +1087,14 @@ class KVCRStore(HiCacheStorage):
         for transfer in required:
             status = statuses.get(id(transfer))
             trailing = None
-            # FETCHABLE only means a router hint named the logical page; it
-            # does not prove the peer holds this pool's checkpoint. A resume
-            # boundary needs that state, so trailing pools count local hits.
+            # FETCHABLE: a hint named the page, so a peer may hold it. Trailing
+            # pools trust that unless fetch_hinted_trailing is off; a wrong
+            # guess discards the hybrid prefetch, as for a full page.
             accepted = (QueryStatus.HIT, QueryStatus.FETCHABLE)
             if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                 trailing = max(1, len(transfer.keys or []))
-                accepted = (QueryStatus.HIT,)
+                if not self._fetch_hinted_trailing:
+                    accepted = (QueryStatus.HIT,)
             elif transfer.hit_policy != PoolHitPolicy.ALL_PAGES:
                 raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
             exists = (
