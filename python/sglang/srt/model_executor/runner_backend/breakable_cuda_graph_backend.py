@@ -53,7 +53,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_replay_scope,
     release_global_graph_memory_pool,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_resources
 from sglang.srt.utils import is_cuda, is_cuda_alike, is_npu, is_xpu
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -184,6 +184,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 pool=self._pool,
                 stream=self._capture_stream,
                 segment_capture=self._segment_capture,
+                flush_cache=get_resources().graph_pool_had_bcg_cleanup,
             ),
         ):
             self._precarve.mint()
@@ -324,10 +325,13 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
 
     def cleanup(self) -> None:
         self.close()
-        if is_cuda_alike():
+        if self._graphs and is_cuda_alike():
             # Unverified on other devices, whose graphs are left to the GC.
             for graph in self._graphs.values():
                 graph.reset()
+            resources = get_resources()
+            if self._pool is not None and self._pool == resources.graph_memory_pool:
+                resources.graph_pool_had_bcg_cleanup = True
         self._graphs.clear()
         self._outputs.clear()
         self._capture_inputs.clear()

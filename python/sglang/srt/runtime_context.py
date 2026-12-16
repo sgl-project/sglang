@@ -665,6 +665,8 @@ class Resources(_FlagGroupBase):
     graph_memory_pool: Any = None
     # For a live pool, None means at least one user has no release hook.
     graph_memory_pool_holders: WeakSet[object] | None = None
+    # A peer kept this pool alive across a breakable backend's cleanup.
+    graph_pool_had_bcg_cleanup: bool = False
     graph_pool_borrow: GraphPoolBorrowState | None = None
     # EPLB: per-process recorder and the publish-once location metadata
     # (owning accessors live in sglang.srt.eplb).

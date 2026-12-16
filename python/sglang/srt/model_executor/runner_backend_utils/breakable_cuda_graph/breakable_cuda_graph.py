@@ -446,6 +446,8 @@ class BreakableCUDAGraphCapture:
         stream: torch.Stream | None = None,
         capture_error_mode: str = "global",
         segment_capture: Optional[Callable[..., AbstractContextManager]] = None,
+        *,
+        flush_cache: bool = False,
     ):
         assert isinstance(cuda_graph, BreakableCUDAGraph), (
             "cuda_graph must be a BreakableCUDAGraph"
@@ -454,6 +456,7 @@ class BreakableCUDAGraphCapture:
         self._pool = pool if pool is not None else (0, 0)
         self._stream = stream
         self._capture_error_mode = capture_error_mode
+        self._flush_cache = flush_cache
         # A torch.cuda.graph-compatible context factory that captures each
         # segment, such as the memory saver's pauseable capture; None calls
         # capture_begin/capture_end directly.
@@ -468,14 +471,14 @@ class BreakableCUDAGraphCapture:
         self._arc_capture_ctx = None
 
     def __enter__(self):
-        # Reusing the same explicit pool after reset requires both allocators
-        # to drop the drained pool. Ordinary captures create a graph per shape.
-        if (
+        # A reset graph needs both allocators to drop its drained pool. On a
+        # retained pool, flush after each shape's warmups to limit fragmentation.
+        reuse_after_reset = (
             self._pool != (0, 0)
             and self._pool == self.cuda_graph._last_pool
             and not self.cuda_graph._segments
-            and is_cuda_alike()
-        ):
+        )
+        if (self._flush_cache or reuse_after_reset) and is_cuda_alike():
             get_device_module().empty_cache()
             torch._C._host_emptyCache()
         _install_wait_stream_hook()

@@ -125,6 +125,7 @@ def set_global_graph_memory_pool(val: Any) -> None:
         _teardown_borrow_pool()
     resources.graph_memory_pool = val
     resources.graph_memory_pool_holders = None
+    resources.graph_pool_had_bcg_cleanup = False
 
 
 def get_or_create_global_graph_memory_pool(

@@ -27,6 +27,9 @@ from sglang.srt.model_executor.runner_backend.cuda_graph_dedup_mixin import (
 from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
     FullCudaGraphBackend,
 )
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    breakable_cuda_graph as raw,
+)
 from sglang.srt.model_executor.runner_utils import pool
 from sglang.srt.runtime_context import get_parallel, get_resources
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -48,6 +51,7 @@ class TestBreakableCudaGraphRelease(CustomTestCase):
             get_resources().override(
                 graph_memory_pool=None,
                 graph_memory_pool_holders=None,
+                graph_pool_had_bcg_cleanup=False,
                 graph_pool_borrow=None,
             ),
         )
@@ -85,20 +89,41 @@ class TestBreakableCudaGraphRelease(CustomTestCase):
                 graph.replay.assert_called_once()
             backend.cleanup()
 
-    def test_prefill_shares_decode_pool_until_last_cleanup(self):
-        decode = FullCudaGraphBackend(self.runner)
-        prefill = bcg.BreakableCudaGraphBackend(self.runner)
-        shared = self.capture(decode)
-        self.assertEqual(self.capture(prefill), shared)
-        prefill.cleanup()
-        self.assertEqual(self.capture(prefill), shared)
-        prefill.cleanup()
-        decode.cleanup()
+    def test_prefill_flushes_each_shape_only_when_recapturing_in_decode_pool(self):
+        self.runner.cuda_graph_output_capacity_rows = lambda out: None
+        self.runner.cuda_graph_output_rows = lambda out: None
 
-        fresh = self.capture(decode)
-        self.assertNotEqual(fresh, shared)
-        pool.release_global_graph_memory_pool(shared, holder=decode)
-        self.assertEqual(pool.get_global_graph_memory_pool(), fresh)
+        def capture_prefill(expected_pool):
+            backend = bcg.BreakableCudaGraphBackend(self.runner)
+            with backend.capture_session(None):
+                self.assertEqual(backend._pool, expected_pool)
+                for size in (4, 2):
+                    backend.capture_one(ShapeKey(size=size), lambda: None)
+            backend.cleanup()
+
+        with (
+            patch.object(raw, "get_device_module", return_value=self.device),
+            patch.object(raw, "_device_graph_cls", return_value=Mock),
+            patch.object(raw, "is_cuda_alike", self.cuda_like),
+            patch.object(raw.torch._C, "_host_emptyCache", create=True) as host,
+        ):
+            decode = FullCudaGraphBackend(self.runner)
+            shared = self.capture(decode)
+            capture_prefill(shared)
+            self.device.empty_cache.assert_not_called()
+            host.assert_not_called()
+            capture_prefill(shared)
+            self.assertEqual(self.device.empty_cache.call_count, 2)
+            self.assertEqual(host.call_count, 2)
+            decode.cleanup()
+
+            fresh = self.capture(decode)
+            self.assertNotEqual(fresh, shared)
+            pool.release_global_graph_memory_pool(shared, holder=decode)
+            capture_prefill(fresh)
+            self.assertEqual(self.device.empty_cache.call_count, 2)
+            self.assertEqual(host.call_count, 2)
+            decode.cleanup()
 
     def test_failed_first_warmup_releases_only_the_failed_backend(self):
         decode = FullCudaGraphBackend(self.runner)
