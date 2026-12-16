@@ -769,6 +769,16 @@ def get_dsa_index_kpool_compress(config: PretrainedConfig) -> bool:
 REQUANTIZATION_METHODS = ["quark_mxfp4"]
 
 
+def kimi_indexer_layer_ids(config) -> Optional[List[int]]:
+    """Kimi-K3.1's DSA layers, the only ones that run an indexer, by global layer
+    id in capture-stream order; None for every other model."""
+    from sglang.srt.configs.kimi_linear import KimiLinearConfig
+
+    if isinstance(config, KimiLinearConfig) and config.dsa_config is not None:
+        return config.full_attention_layer_ids
+    return None
+
+
 def get_num_indexer_layers(config) -> int:
     """Layer count for the global indexer-topk capturer's host buffer.
 
@@ -777,8 +787,10 @@ def get_num_indexer_layers(config) -> int:
     slot mirrored at the MLA call site even if no Indexer module is built.
     DSv4 has C4 indexers only on layers whose compress_ratio == 4. Other
     architectures: set num_indexer_layers on hf_text_config; 0 disables the
-    capturer.
+    capturer. Kimi-K3.1 exposes one slot per DSA layer, none for its KDA layers.
     """
+    if (layer_ids := kimi_indexer_layer_ids(config)) is not None:
+        return len(layer_ids)
     if is_deepseek_dsa(config):
         return get_dsa_config(config).num_hidden_layers
     if is_deepseek_v4(config):

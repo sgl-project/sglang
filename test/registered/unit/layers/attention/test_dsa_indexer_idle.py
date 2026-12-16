@@ -5,6 +5,11 @@ from unittest.mock import MagicMock, create_autospec, patch
 
 import torch
 
+from sglang.srt.configs.kimi_linear import KimiLinearConfig
+from sglang.srt.configs.model_config import (
+    get_num_indexer_layers,
+    kimi_indexer_layer_ids,
+)
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     Indexer,
     _broadcast_indexer_topk_from_rank0,
@@ -22,6 +27,7 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha imp
 from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.srt.state_capturer.indexer_topk import (
     _check_attention_layout,
+    _create_indexer_capturer_raw,
     maybe_capture_shared_indexer_topk,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -47,6 +53,9 @@ class _FakeCapturer:
             device="cpu",
             name="test",
         )
+
+    def stream_of(self, layer_id: int) -> int:
+        return layer_id
 
     def capture(self, layer_id: int, topk_indices: torch.Tensor):
         self.device_cache.capture(layer_id, topk_indices)
@@ -301,6 +310,49 @@ class TestDSAIndexerTopkCaptureUnderAttentionTp(unittest.TestCase):
             patch(f"{_CAPTURER}.is_hip", return_value=False),
         ):
             _check_attention_layout(None, "cuda")
+
+
+class TestKimiIndexerTopkStreams(unittest.TestCase):
+    """Kimi-K3.1 runs an indexer on its DSA layers only, so the returned top-k
+    has one stream per DSA layer, in layer order, and none for the KDA layers."""
+
+    def test_capture_streams_count_only_the_dsa_layers(self):
+        # Config layer numbers are 1-based: layers 1 and 3 (0-based) are DSA.
+        config = KimiLinearConfig(
+            num_hidden_layers=4,
+            linear_attn_config={"kda_layers": [1, 3], "full_attn_layers": [2, 4]},
+            dsa_config={
+                "dsa_layers": [2, 4],
+                "index_topk": 3,
+                "index_num_heads": 2,
+                "index_head_dim": 4,
+            },
+        )
+        self.assertEqual(get_num_indexer_layers(config), 2)
+
+        with (
+            patch(
+                f"{_CAPTURER}.get_schedule",
+                return_value=SimpleNamespace(
+                    chunked_prefill_size=1, launches_before_result=False
+                ),
+            ),
+            patch(f"{_CAPTURER}.is_scheduler_io_rank", return_value=True),
+            patch("sglang.srt.state_capturer.base.BaseHostCache"),
+        ):
+            capturer = _create_indexer_capturer_raw(
+                enable=True,
+                num_indexer_layers=get_num_indexer_layers(config),
+                index_topk=3,
+                num_tokens=1,
+                max_running_requests=1,
+                device="cpu",
+                layer_ids=kimi_indexer_layer_ids(config),
+            )
+        capturer.capture(layer_id=3, topk_indices=_POSITIONS)
+
+        self.assertEqual(capturer.device_cache.buffer.shape[1], 2)
+        self.assertTrue(torch.equal(capturer.device_cache.buffer[:, 1], _POSITIONS))
 
 
 if __name__ == "__main__":

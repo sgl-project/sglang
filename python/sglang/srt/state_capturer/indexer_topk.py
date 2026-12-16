@@ -1,5 +1,5 @@
 import logging
-from typing import Optional
+from typing import List, Optional
 
 import numpy as np
 import pybase64
@@ -9,6 +9,7 @@ from sglang.srt.configs.model_config import (
     ModelConfig,
     get_num_indexer_layers,
     is_deepseek_dsa,
+    kimi_indexer_layer_ids,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -31,9 +32,16 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         index_topk: int,
         max_running_requests: int,
         device: str,
+        layer_ids: Optional[List[int]] = None,
     ):
         self.num_indexer_layers = num_indexer_layers
         self.index_topk = index_topk
+        # None: stream i is layer i; otherwise stream i is layer_ids[i].
+        self._stream_of_layer = (
+            None
+            if layer_ids is None
+            else {layer_id: i for i, layer_id in enumerate(layer_ids)}
+        )
 
         # The output rank stores one local batch: its own under DP attention, the
         # whole one under plain attention TP, where the other ranks store nothing.
@@ -51,9 +59,16 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             allocate_device_cache=is_scheduler_io_rank(),
         )
 
+    def stream_of(self, layer_id: int) -> int:
+        if self._stream_of_layer is None:
+            return layer_id
+        return self._stream_of_layer[layer_id]
+
     def capture(self, layer_id: int, topk_indices: torch.Tensor):
         if self.device_cache is not None:
-            super().capture(layer_id=layer_id, topk_indices=topk_indices)
+            super().capture(
+                layer_id=self.stream_of(layer_id), topk_indices=topk_indices
+            )
 
 
 def get_global_indexer_capturer() -> Optional[IndexerTopkCapturer]:
@@ -104,7 +119,8 @@ def maybe_capture_previous_layer_topk(layer_id: int, num_rows: int) -> None:
     """Capture the previous layer's rows of this forward as layer_id's own."""
     cap = get_global_indexer_capturer()
     if cap is not None and cap.device_cache is not None:
-        previous = cap.device_cache.buffer[:num_rows, layer_id - 1, :]
+        previous_stream = cap.stream_of(layer_id) - 1
+        previous = cap.device_cache.buffer[:num_rows, previous_stream, :]
         cap.capture(layer_id=layer_id, topk_indices=previous)
 
 
@@ -149,6 +165,7 @@ def create_indexer_capturer(
         num_tokens=num_tokens,
         max_running_requests=max_running_requests,
         device=device,
+        layer_ids=kimi_indexer_layer_ids(hf_text_config),
     )
 
 
@@ -181,6 +198,7 @@ def _create_indexer_capturer_raw(
     num_tokens: int,
     max_running_requests: int,
     device: str,
+    layer_ids: Optional[List[int]] = None,
 ) -> Optional[IndexerTopkCapturer]:
     if not enable:
         return None
@@ -198,4 +216,5 @@ def _create_indexer_capturer_raw(
         index_topk=index_topk,
         max_running_requests=max_running_requests,
         device=device,
+        layer_ids=layer_ids,
     )
