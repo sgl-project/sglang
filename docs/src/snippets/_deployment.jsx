@@ -2340,10 +2340,10 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         }}
       >
         <input type="radio" checked={checked} disabled={disabled} readOnly style={{ display: "none" }} />
-        <span>{item.label}</span>
+        <span>{typeof item.label === "string" ? item.label.replace(/\s*\u00b7\s*/g, ", ") : item.label}</span>
         {item.subtitle && (
           <small style={{ ...s.hwSubtitle, ...(checked ? { color: "rgba(255,255,255,0.82)" } : {}) }}>
-            {item.subtitle}
+            {typeof item.subtitle === "string" ? item.subtitle.replace(/\s*\u00b7\s*/g, ", ") : item.subtitle}
           </small>
         )}
       </label>
@@ -2569,8 +2569,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   >
                     <span className="sgd-builder-choice-dot" aria-hidden="true" />
                     <span className="sgd-builder-hw-line">
-                      <strong>{item.label}</strong>
-                      <small>{item.subtitle}</small>
+                      <strong>{cleanBuilderText(item.label)}</strong>
+                      <small>{cleanBuilderText(item.subtitle)}</small>
                     </span>
                   </button>
                 );
@@ -3003,9 +3003,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     >
                       <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
                         <span style={s.fixedChoiceDot} aria-hidden="true" />
-                        <span>{opts[0].label}</span>
+                        <span>{typeof opts[0].label === "string" ? opts[0].label.replace(/\s*\u00b7\s*/g, ", ") : opts[0].label}</span>
                       </span>
-                      {opts[0].subtitle && <small style={s.hwSubtitle}>{opts[0].subtitle}</small>}
+                      {opts[0].subtitle && <small style={s.hwSubtitle}>{typeof opts[0].subtitle === "string" ? opts[0].subtitle.replace(/\s*\u00b7\s*/g, ", ") : opts[0].subtitle}</small>}
                     </span>
                   ) : (
                     opts.map((item) => renderButton(item, d.id, sel[d.id], stackRow))
