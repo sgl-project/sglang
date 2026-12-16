@@ -20,5 +20,4 @@ class SdsaIndexerPoolHost(QSAIndexerPoolHost):
                 f"key_layout={buffer_info.key_layout}, "
                 f"compress_ratio={buffer_info.compress_ratio}"
             )
-        super().__init__(buffer_info, **kwargs)
-        self.pool_name = "sdsa_indexer"
+        super().__init__(buffer_info, pool_name="sdsa_indexer", **kwargs)

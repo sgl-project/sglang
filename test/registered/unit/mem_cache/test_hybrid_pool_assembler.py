@@ -45,6 +45,7 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host import dsa as pool_host_dsa
+from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -515,6 +516,29 @@ class TestKeyRowSidecarHosts(CustomTestCase):
     def test_sdsa_host_rejects_compressed_rows(self):
         with self.assertRaisesRegex(ValueError, "one key row per KV token"):
             SdsaIndexerPoolHost(self._config(4).buffer_info)
+
+    def test_host_pool_names_follow_the_subclass(self):
+        info = self._config(1).buffer_info
+        info.validate = lambda: None
+        info.page_views = lambda: []
+        info.page_bytes = 64
+        seen = {}
+
+        def fake_init(self, **kw):
+            seen[type(self).__name__] = kw["pool_name"]
+
+        with (
+            patch(
+                "sglang.srt.mem_cache.pool_host.qsa.DeepSeekV4PagedHostPool.__init__",
+                fake_init,
+            ),
+            patch.object(QSAIndexerPoolHost, "get_size_per_token", return_value=0),
+        ):
+            kw = dict(num_host_pages=1, layout="layer_first")
+            QSAIndexerPoolHost(info, **kw)
+            SdsaIndexerPoolHost(info, **kw)
+        self.assertEqual(seen["QSAIndexerPoolHost"], "qsa_indexer")
+        self.assertEqual(seen["SdsaIndexerPoolHost"], "sdsa_indexer")
 
 
 class TestKvHostPoolRow(CustomTestCase):

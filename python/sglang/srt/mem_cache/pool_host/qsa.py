@@ -16,13 +16,14 @@ class QSAIndexerPoolHost(DeepSeekV4PagedHostPool):
         pin_memory: bool = True,
         device: str = "cpu",
         allocator_type: str = "default",
+        pool_name: str = "qsa_indexer",
     ):
         buffer_info.validate()
         # A full-KV page and its compressed groups share ownership. Packing the
         # groups into a byte row lets the existing whole-page kernels move both
         # coordinate spaces using the same full-KV page number.
         super().__init__(
-            pool_name="qsa_indexer",
+            pool_name=pool_name,
             device_buffers=list(buffer_info.page_views()),
             item_bytes=buffer_info.page_bytes,
             num_host_pages=num_host_pages,

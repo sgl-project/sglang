@@ -1,5 +1,7 @@
 """SDSA index keys round-trip through the HiCache host pool beside the KV."""
 
+import sys
+
 import pytest
 import torch
 
@@ -19,7 +21,7 @@ from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 PAGE = 64
 HEAD_DIM = 128
@@ -164,3 +166,7 @@ def test_sdsa_index_keys_roundtrip(pools):
     # 12 SDSA layers x 256 B/token in production: bytes per token per layer.
     assert host.size_per_token * PAGE == sum(x[0].nbytes for x in host.device_buffers)
     assert host.size_per_token == len(LAYERS) * HEAD_DIM * 2
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
