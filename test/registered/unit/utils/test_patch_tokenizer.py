@@ -165,6 +165,15 @@ class TestPatchTokenizerUnitTest(unittest.TestCase):
         )
         self.assertEqual(tokenizer.decode_calls, [[1, 2], [1, 99, 2]])
 
+    def test_decode_without_hf_kwargs_accepts_special_id_iterator(self):
+        tokenizer = _FakeDecodeTokenizer()
+        tokenizer.all_special_ids_set = None
+        tokenizer.all_special_ids = iter([99])
+
+        self.assertEqual(
+            decode_without_hf_kwargs(tokenizer, [1, 99, 99, 2], True), "ab"
+        )
+
 
 class TestPadPaddingSideShimUnitTest(unittest.TestCase):
     def test_patch_unpatch_restores_original(self):
