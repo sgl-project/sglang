@@ -214,6 +214,19 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
         )
         return decoded.mm_inputs
 
+    def test_wire_for_split_encoder_roles(self):
+        from sglang.srt.runtime_context import get_context
+
+        for role in ("encoder_only", "language_only", "language_model_only"):
+            with (
+                self.subTest(role=role),
+                get_context().override_server_args(**{role: True}),
+            ):
+                self.assertEqual(
+                    io_struct.request_batch_wire() is io_struct.RequestBatchWire,
+                    role != "language_model_only",
+                )
+
     def test_multimodal_wire_overrides_generic_ipc_and_preserves_time_stats(self):
         from types import SimpleNamespace
 
@@ -236,10 +249,8 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             with (
                 ctx.socket(zmq.PAIR) as tx,
                 ctx.socket(zmq.PAIR) as rx,
-                patch.object(
-                    get_context(),
-                    "_server_args",
-                    SimpleNamespace(_model_config=SimpleNamespace(is_multimodal=True)),
+                get_context().override_server_args(
+                    _model_config=SimpleNamespace(is_multimodal=True)
                 ),
                 patch.object(io_struct, "_USE_PICKLE_IPC", True),
                 patch("pickle.dumps", side_effect=AssertionError),

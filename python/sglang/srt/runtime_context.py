@@ -1347,8 +1347,13 @@ def uses_multimodal_ipc() -> bool:
     args = _CONTEXT._server_args
     if args is None:
         return False
-    config = vars(args).get("_model_config")
-    return config is not None and bool(config.is_multimodal)
+    config = getattr(args, "_model_config", None)
+    if config is not None and getattr(config, "is_multimodal", False) is True:
+        return True
+    # A split encoder can serve a language rank with no local vision tower.
+    # The standalone --language-model-only mode rejects multimodal input.
+    disagg = (_CONTEXT._config_bags or {}).get("disagg")
+    return disagg is not None and (disagg.encoder_only or disagg.language_only)
 
 
 def get_server_args() -> ServerArgs:
