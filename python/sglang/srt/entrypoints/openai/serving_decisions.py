@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import string
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Set, Tuple
 
 import msgspec
 from fastapi import Request
@@ -27,7 +27,10 @@ from sglang.srt.entrypoints.openai.serving_base import (
     OpenAIServingBase,
     request_chat_template_error,
 )
-from sglang.srt.entrypoints.openai.serving_chat import _CHAT_TEMPLATE_CLIENT_ERRORS
+from sglang.srt.entrypoints.openai.serving_chat import (
+    _CHAT_TEMPLATE_CLIENT_ERRORS,
+    _QWEN4_REASONING_EFFORTS,
+)
 from sglang.srt.entrypoints.systemone.nemotron_decision import create_decision_encoder
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
@@ -143,6 +146,55 @@ class OpenAIServingDecisions(OpenAIServingBase):
                         detector.think_end_token,
                     )
                     self.answers_open_reasoning = detector.reasoning_default == "always"
+        # Native Qwen4 text decisions: prompt ids come straight from the encoder,
+        # never from rendered text re-encoded. A tokenizer that fails any
+        # precondition leaves this False and keeps the lossy-text refusal.
+        self.native_qwen4_ids = False
+        self.native_qwen4_think_ids: Optional[Tuple[int, int]] = None
+        self.native_qwen4_control_ids: Set[int] = set()
+        self._init_native_qwen4(chat_serving)
+
+    def _init_native_qwen4(self, chat_serving: OpenAIServingChat) -> None:
+        """Enable the native Qwen4 path only when every precondition holds."""
+        tokenizer = self.tokenizer_manager.tokenizer
+        if not chat_serving.is_qwen4_tokenizer:
+            return
+        if tokenizer is None or not callable(
+            getattr(tokenizer, "tokenize_segment", None)
+        ):
+            return
+        if not callable(getattr(tokenizer, "apply_chat_template", None)):
+            return
+        if (
+            self.chat_encoding_spec is not None
+            or self.template_manager.chat_template_name is not None
+            or self.question_encoder is not None
+            or self.decision_config is not None
+            or self.joint_head_config is not None
+            or self.pointer_head is not None
+            or self.reasoning_markers is None
+        ):
+            return
+        # Control ids come from the tokenizer itself, not self.added_tokens,
+        # which is only filled for transformers tokenizers.
+        get_added_vocab = getattr(tokenizer, "get_added_vocab", None)
+        control_ids = (
+            set(get_added_vocab().values()) if callable(get_added_vocab) else set()
+        )
+        # The empty reasoning pair must be two distinct control tokens.
+        ids = tuple(
+            tokenizer.convert_tokens_to_ids(marker) for marker in self.reasoning_markers
+        )
+        if (
+            len(ids) != 2
+            or not all(isinstance(i, int) for i in ids)
+            or ids[0] == ids[1]
+            or any(i not in control_ids for i in ids)
+        ):
+            return
+        self.native_qwen4_ids = True
+        self.native_qwen4_think_ids = ids
+        self.native_qwen4_control_ids = control_ids
 
     def _request_id_prefix(self) -> str:
         return "decision-"
@@ -202,7 +254,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 f"{route} requires a chat template, but this model's chat "
                 f"route uses the {self.chat_encoding_spec!r} encoder"
             )
-        if self.prompt_text_is_lossy:
+        # The native Qwen4 path never re-encodes rendered text, so the lossy-text
+        # refusal does not apply to it. Every other lossy tokenizer is still refused.
+        if self.prompt_text_is_lossy and not self.native_qwen4_ids:
             return (
                 f"{route} places answer labels on the rendered chat text, "
                 "which this tokenizer does not encode back to the same ids"
@@ -233,6 +287,11 @@ class OpenAIServingDecisions(OpenAIServingBase):
     ) -> Optional[str]:
         if not images:
             return None
+        if self.native_qwen4_ids:
+            # Text only: image placeholders would need the lossy decode+retokenize path.
+            return (
+                f"{self.route} does not support images with the native Qwen4 tokenizer"
+            )
         if not self.tokenizer_manager.model_config.is_multimodal:
             return (
                 f"{self.route} images require a model served with multimodal "
@@ -251,6 +310,8 @@ class OpenAIServingDecisions(OpenAIServingBase):
         self, chat_template_kwargs: Dict[str, Any]
     ) -> Optional[str]:
         """The answer position must follow the reasoning block, not sit inside it."""
+        if self.native_qwen4_ids:
+            return self._native_qwen4_kwargs_error(chat_template_kwargs)
         if self.question_encoder is not None:
             return None
         config = self.template_manager.reasoning_config
@@ -267,7 +328,34 @@ class OpenAIServingDecisions(OpenAIServingBase):
             )
         return None
 
+    def _native_qwen4_kwargs_error(
+        self, chat_template_kwargs: Dict[str, Any]
+    ) -> Optional[str]:
+        """Decisions run with thinking off. Chat-side defaults cannot turn it back on."""
+        if "chat_template" in chat_template_kwargs:
+            return (
+                f"{self.route} does not accept a chat_template with the native "
+                "Qwen4 tokenizer"
+            )
+        thinking = chat_template_kwargs.get("enable_thinking", False)
+        if thinking is not False:
+            return (
+                f"chat_template_kwargs sets 'enable_thinking' to {thinking!r}, "
+                "but decisions need it false or unset"
+            )
+        effort = chat_template_kwargs.get("reasoning_effort")
+        if effort is not None and _QWEN4_REASONING_EFFORTS.get(str(effort)) != "off":
+            return (
+                f"chat_template_kwargs sets 'reasoning_effort' to {effort!r}, "
+                "but decisions need thinking off"
+            )
+        return None
+
     def _chat_template_kwargs(self, request_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        if self.native_qwen4_ids:
+            # Fixed, not merged: server defaults and request kwargs never reach the
+            # native render, and _validate_reasoning has already refused anything else.
+            return {"enable_thinking": False}
         # Every /v1/decisions and /v1/systemone render takes its kwargs from here.
         template_error = request_chat_template_error(
             request_kwargs, self.default_chat_template_kwargs
@@ -323,6 +411,14 @@ class OpenAIServingDecisions(OpenAIServingBase):
         images: List[ChatCompletionMessageContentImageURL],
         system: Optional[str] = None,
     ) -> EncodedQuestion:
+        if self.native_qwen4_ids:
+            # Fail closed: this branch is text only. _validate_images already refuses
+            # images, and this guards any caller that reaches the encoder directly.
+            if images:
+                raise ValueError(
+                    "images are not supported with the native Qwen4 tokenizer"
+                )
+            return self._encode_question_native_qwen4(content, labels, system)
         tokenizer = self.tokenizer_manager.tokenizer
         image_data = []
         message_content = content
@@ -412,6 +508,72 @@ class OpenAIServingDecisions(OpenAIServingBase):
             added_tokens=self.added_tokens,
         )
         return prompt_ids, label_ids, image_data
+
+    def _encode_question_native_qwen4(
+        self,
+        content: str,
+        labels: List[str],
+        system: Optional[str] = None,
+    ) -> EncodedQuestion:
+        """Prompt and label ids from the native Qwen4 encoder, with no text round trip.
+
+        The tokenizer encodes message text with special tokens disabled, so
+        control-token text in the input stays inside the user turn. The rendered
+        string is never re-encoded, which is what the lossy-text guard prevents.
+        """
+        tokenizer = self.tokenizer_manager.tokenizer
+        messages = [] if system is None else [{"role": "system", "content": system}]
+        messages.append({"role": "user", "content": content})
+        try:
+            prompt_ids = tokenizer.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                **self._chat_template_kwargs({}),
+            )
+        except _CHAT_TEMPLATE_CLIENT_ERRORS as e:
+            raise ValueError(f"the chat template failed: {e}") from e
+        if hasattr(prompt_ids, "keys"):
+            prompt_ids = prompt_ids["input_ids"]
+        prompt_ids = list(prompt_ids)
+        if not prompt_ids or not all(
+            isinstance(i, int) and not isinstance(i, bool) for i in prompt_ids
+        ):
+            raise ValueError("the native Qwen4 encoder returned no usable prompt ids")
+        # Check the answer position on ids: a decoded-string match would pass text
+        # that encodes to different control ids.
+        opening, closing = self.native_qwen4_think_ids
+        if prompt_ids[-2:] != [opening, closing] or prompt_ids.count(
+            opening
+        ) != prompt_ids.count(closing):
+            raise ValueError(
+                "the native Qwen4 prompt does not end with an empty closed reasoning "
+                "block at the answer position, so this model is not supported with "
+                "these chat_template_kwargs"
+            )
+        # Refuse here because --allow-auto-truncate would cut off the answer position.
+        max_req_input_len = self.tokenizer_manager.max_req_input_len
+        if len(prompt_ids) > max_req_input_len:
+            raise ValueError(
+                f"the prompt has {len(prompt_ids)} tokens, which does not fit "
+                f"the context length on this server (at most {max_req_input_len} "
+                "prompt tokens)"
+            )
+        # Labels are data segments: ordinary text, never control tokens, one token each.
+        label_ids: List[int] = []
+        for label in labels:
+            segment = tokenizer.tokenize_segment(label, allow_special=False)
+            if (
+                len(segment) != 1
+                or segment[0] in label_ids
+                or segment[0] in self.native_qwen4_control_ids
+            ):
+                raise ValueError(
+                    f"the answer label {label!r} is not one distinct token after the "
+                    "chat prompt for this tokenizer, so this model is not supported"
+                )
+            label_ids.append(segment[0])
+        return prompt_ids, label_ids, []
 
     def _apply_chat_template(
         self,
