@@ -92,9 +92,19 @@ class TestQwen38Adapter(CustomTestCase):
             envs.SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK.override(True),
         ):
             envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.clear()
+            os.environ.pop("CUDA_DEVICE_MAX_CONNECTIONS", None)
             for step, (enabled, expected) in enumerate(
-                ((False, "8"), (True, "32"), (False, "8"))
+                (
+                    (False, "8"),
+                    (True, "32"),
+                    (False, "8"),
+                    (False, "16"),
+                    (True, "32"),
+                    (False, "16"),
+                )
             ):
+                if step == 3:
+                    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "16"
                 with self.subTest(scala=enabled):
                     engine._set_envs_and_config(
                         ServerArgs(model_path="dummy", enable_scala=enabled)

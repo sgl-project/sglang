@@ -149,6 +149,7 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
     reject_removed_kwargs,
+    translate_renamed_kwargs,
 )
 from sglang.srt.utils import (
     MultiprocessingSerializer,
@@ -313,6 +314,7 @@ class Engine(EngineScoreMixin, EngineBase):
             if "log_level" not in kwargs:
                 # Do not print logs by default
                 kwargs["log_level"] = "error"
+            translate_renamed_kwargs(kwargs)
             reject_removed_kwargs(self.server_args_class, kwargs)
             server_args = self.server_args_class(**kwargs)
             # There was no command line, so the call is what the operator
@@ -1950,28 +1952,34 @@ class Engine(EngineScoreMixin, EngineBase):
     # score() and async_score() are provided by EngineScoreMixin
 
 
-# (was set, raw value) of the KDA prefill-extend switch before a SCALA launch
-# turned it on; None while no SCALA launch of this process holds it.
-_kda_extend_switch_backup: Optional[Tuple[bool, Optional[str]]] = None
+# Restore launch settings if a native engine follows SCALA in this process.
+_scala_env_backup: Optional[Tuple[bool, Optional[str], str]] = None
 
 
-def _scope_kda_extend_switch(enable_scala: bool) -> None:
-    global _kda_extend_switch_backup
+def _scope_scala_env(enable_scala: bool) -> None:
+    global _scala_env_backup
     switch = envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND
+    queues = "CUDA_DEVICE_MAX_CONNECTIONS"
     if enable_scala:
-        if _kda_extend_switch_backup is None:
-            _kda_extend_switch_backup = (switch.is_set(), os.environ.get(switch.name))
+        if _scala_env_backup is None:
+            _scala_env_backup = (
+                switch.is_set(),
+                os.environ.get(switch.name),
+                os.environ[queues],
+            )
+        # Qwen3.8's six-GDN ring can deadlock with the native eight queues.
+        os.environ[queues] = "32"
         # SCALA's per-layer state transfers need the eager linear-attention break.
         switch.set(True)
-    elif _kda_extend_switch_backup is not None:
-        # Schedulers inherit this environment; a launch without SCALA must not
-        # inherit the switch an earlier SCALA launch of this process set.
-        was_set, value = _kda_extend_switch_backup
+    elif _scala_env_backup is not None:
+        was_set, value, connections = _scala_env_backup
+        if os.environ[queues] == "32":
+            os.environ[queues] = connections
         if was_set:
             switch.set(value)
         else:
             switch.clear()
-        _kda_extend_switch_backup = None
+        _scala_env_backup = None
 
 
 def _set_envs_and_config(server_args: ServerArgs):
@@ -1998,10 +2006,8 @@ def _set_envs_and_config(server_args: ServerArgs):
         # details in https://github.com/NVIDIA/nccl-tests/issues/333#issuecomment-3103636985
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
-    # Independent transfer/graph branches need distinct CUDA work queues;
-    # Qwen3.8's six-GDN ring can deadlock with the native eight-queue default.
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "32" if cfg.enable_scala else "8"
-    _scope_kda_extend_switch(cfg.enable_scala)
+    os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "8")
+    _scope_scala_env(cfg.enable_scala)
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
     )
@@ -2010,13 +2016,9 @@ def _set_envs_and_config(server_args: ServerArgs):
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
         os.environ["TRTLLM_ENABLE_PDL"] = "1"
 
-    if os.environ.get("CUTE_DSL_LOG_LEVEL") is None:
-        # Default to warning level, to avoid too many logs
-        os.environ["CUTE_DSL_LOG_LEVEL"] = "30"
-
-    if os.environ.get("CUTE_DSL_LOG_TO_CONSOLE") is None:
-        # Need to set log to console, otherwise the log level won't take effect
-        os.environ["CUTE_DSL_LOG_TO_CONSOLE"] = "1"
+    # CuTe DSL needs console logging for the warning level to take effect.
+    os.environ.setdefault("CUTE_DSL_LOG_LEVEL", "30")
+    os.environ.setdefault("CUTE_DSL_LOG_TO_CONSOLE", "1")
 
     # Can also be passed as argument
     os.environ["SGLANG_RUN_ID"] = (

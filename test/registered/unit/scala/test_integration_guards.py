@@ -616,7 +616,6 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         # no batch to run, yet not fully idle.
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.deferred_responses = DeferredResponses(
-            disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,
             request_retirer=None,
             send_abort=None,
@@ -624,7 +623,6 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         scheduler.scheduler_stage_metrics = None
         scheduler.enable_hicache_storage = False
         scheduler.enable_unified_cache_external_linker = False
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.enable_lmcache = False
         scheduler.maybe_send_health_check_signal = MagicMock()
         scheduler.is_fully_idle = order.is_fully_idle
@@ -637,7 +635,11 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         scheduler._last_stall_publish_ts = float("-inf")
         scheduler.token_to_kv_pool_allocator = allocator
 
-        Scheduler.on_idle(scheduler)
+        with patch(
+            "sglang.srt.managers.scheduler.current_disaggregation_mode",
+            return_value=DisaggregationMode.NULL,
+        ):
+            Scheduler.on_idle(scheduler)
 
         allocator.retire_scala_pages.assert_called_once_with(
             has_inflight_consumer=False

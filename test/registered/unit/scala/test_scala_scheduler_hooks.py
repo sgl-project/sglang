@@ -239,6 +239,7 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
                 origin_input_ids=fill_ids,
                 full_untruncated_fill_ids=fill_ids,
                 get_fill_ids=lambda: fill_ids,
+                get_extend_ids=lambda: fill_ids[prefix_len:fill_len],
                 logprob_start_len=-1,
                 extend_batch_idx=0,
                 input_embeds=None,
@@ -597,7 +598,6 @@ class TestNoForwardRetirement(CustomTestCase):
         # fully idle, so on_idle returns after the stall publish.
         s = Scheduler.__new__(Scheduler)
         s.deferred_responses = DeferredResponses(
-            disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,
             request_retirer=None,
             send_abort=None,
@@ -605,7 +605,6 @@ class TestNoForwardRetirement(CustomTestCase):
         s.scheduler_stage_metrics = None
         s.enable_hicache_storage = False
         s.enable_unified_cache_external_linker = False
-        s.disaggregation_mode = DisaggregationMode.NULL
         s.enable_lmcache = False
         s.maybe_send_health_check_signal = MagicMock()
         s.is_fully_idle = MagicMock(return_value=False)
@@ -624,7 +623,11 @@ class TestNoForwardRetirement(CustomTestCase):
                 s = self._idle_scheduler()
                 if allocator is not _MISSING:
                     s.token_to_kv_pool_allocator = allocator
-                s.on_idle()
+                with patch(
+                    "sglang.srt.managers.scheduler.current_disaggregation_mode",
+                    return_value=DisaggregationMode.NULL,
+                ):
+                    s.on_idle()
                 s.is_fully_idle.assert_called_once_with()
                 if isinstance(allocator, MagicMock):
                     allocator.retire_scala_pages.assert_not_called()
@@ -645,9 +648,15 @@ class TestNoForwardRetirement(CustomTestCase):
         return scheduler, order
 
     def _pause(self, scheduler, mode):
-        with patch(
-            "sglang.srt.managers.scheduler.get_parallel",
-            return_value=SimpleNamespace(pp_size=1),
+        with (
+            patch(
+                "sglang.srt.managers.scheduler.get_parallel",
+                return_value=SimpleNamespace(pp_size=1),
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.get_schedule",
+                return_value=SimpleNamespace(launches_before_result=False),
+            ),
         ):
             Scheduler.pause_generation(scheduler, SimpleNamespace(mode=mode))
 
@@ -780,6 +789,7 @@ class TestPrefillAdmissionGate(CustomTestCase):
         req.cache_request_handle = CacheRequestHandle(rid, 0)
         req.priority = 0
         req.prefix_len = prefix_len
+        req.bidir_prefix_len = -1
         # A spec=Req mock gets a per-instance class; derive extend_len like Req.
         type(req).extend_len = Req.extend_len
         req.extend_end = None
@@ -838,7 +848,7 @@ class TestPrefillAdmissionGate(CustomTestCase):
         adder = self._adder(scala=True, verdicts=[False], rem_chunk_tokens=16)
         req = self._req("chunked", 12, prefix_len=4)
 
-        self.assertIs(adder.add_chunked_req(req), req)
+        self.assertIs(adder.add_chunked_req(req, chunk_tokens=16), req)
 
         self.assertEqual(adder.memory_budget.calls, [(4, 12)])
         self.assertEqual(adder.can_run_list, [])
@@ -849,7 +859,7 @@ class TestPrefillAdmissionGate(CustomTestCase):
         adder = self._adder(scala=True, verdicts=[True], rem_chunk_tokens=4)
         req = self._req("chunked", 12, prefix_len=4)
 
-        self.assertIs(adder.add_chunked_req(req), req)
+        self.assertIs(adder.add_chunked_req(req, chunk_tokens=4), req)
 
         self.assertEqual(adder.memory_budget.calls, [(4, 8)])
         self.assertEqual(adder.can_run_list, [req])
@@ -909,7 +919,7 @@ class TestPrefillAdmissionGate(CustomTestCase):
 
         adder = self._adder(scala=False, rem_chunk_tokens=16)
         chunked = self._req("chunked", 12, prefix_len=4)
-        self.assertIsNone(adder.add_chunked_req(chunked))
+        self.assertIsNone(adder.add_chunked_req(chunked, chunk_tokens=16))
         self.assertEqual(adder.can_run_list, [chunked])
 
         for rem_chunk_tokens in (None, 4):
