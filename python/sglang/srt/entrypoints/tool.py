@@ -114,10 +114,9 @@ class HarmonyBrowserTool(Tool):
         return "\n".join(lines)
 
     async def _fetch_page(self, url: str) -> tuple[dict[str, Any] | None, str | None]:
-        """Return the page for ``url``, or a message explaining the failure.
+        """The page at ``url``, or a message explaining the failure.
 
-        A failed fetch never becomes page text: browser.find would otherwise
-        search the error message and match it as page content.
+        A failure never becomes page text, which a later browser.find would match.
         """
         results = (await self.client.contents([url])).get("results") or []
         if not results:

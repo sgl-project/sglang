@@ -1228,8 +1228,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
 
         if refused_tool_call:
-            # The response stopped on a tool call the server refused, not on an
-            # output cap, so it has no incomplete_details reason to report.
+            # Incomplete because a call was refused, not because output was cut.
             response.incomplete_details = None
 
         response.error = self._error_from_finish_reason(finish_reason) or response.error

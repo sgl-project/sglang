@@ -24,7 +24,6 @@ from sglang.srt.entrypoints.tool import Tool
 
 
 def _builtin_tool_for(recipient: str | None) -> str | None:
-    """Return the builtin tool a Harmony recipient addresses, if any."""
     if recipient is None:
         return None
     if recipient.startswith("browser."):
@@ -35,8 +34,7 @@ def _builtin_tool_for(recipient: str | None) -> str | None:
 
 
 class ConversationContext(ABC):
-    # Scratch space for a Tool to keep its per-request state, since a tool
-    # instance is shared by every request the server serves.
+    # One tool instance serves every request, so its per-request state lives here.
     tool_state: dict[str, Any]
 
     @abstractmethod
@@ -139,8 +137,8 @@ class HarmonyContext(ConversationContext):
     def _generated_index(self) -> int:
         """Index of the newest message this request generated, or -1 for none.
 
-        Only such a message may be dispatched: the history a follow-up replays
-        can itself end in a tool call this server already refused.
+        The history a follow-up replays can itself end in a tool call this
+        server already refused, so only a generated message may be dispatched.
         """
         index = len(self.messages) - 1
         return index if index >= self.num_history_messages else -1
@@ -148,18 +146,15 @@ class HarmonyContext(ConversationContext):
     def _record_unexecutable_tool_call(self) -> None:
         """Flag a trailing tool call this server will not dispatch.
 
-        Harmony can ask for a tool the request never declared, or ask past the
-        request's ``max_tool_calls`` budget. A streaming response serializes the
-        call as soon as the turn ends, so the decision has to be recorded here,
-        before the caller sees the message.
+        Harmony can address a tool the request never declared, or spend past
+        ``max_tool_calls``. Streaming serializes a call the moment its turn
+        ends, so the decision has to be taken here, before the caller sees it.
         """
         messages = self.messages
         if len(messages) == self._num_checked_messages:
-            # No message completed: a streamed turn lands in many chunks, and
-            # reading the parser's messages rebuilds the whole list.
             return
-        # The count starts at the history boundary, so a message counted here is
-        # always one this request generated.
+        # The count starts at the history boundary, so the newest message here
+        # is always one this request generated.
         self._num_checked_messages = len(messages)
         index = len(messages) - 1
 
@@ -178,7 +173,7 @@ class HarmonyContext(ConversationContext):
         self.unexecuted_tool_calls.add(index)
 
     def ends_with_unexecuted_tool_call(self) -> bool:
-        """Whether the response stopped on a tool call, so it carries no answer."""
+        """Whether the response stopped on a refused call, so it carries no answer."""
         return self._generated_index() in self.unexecuted_tool_calls
 
     def _record_finish_reason(self, meta_info: dict) -> None:
@@ -209,8 +204,8 @@ class HarmonyContext(ConversationContext):
 
         tool_session = self.tool_sessions.get(tool_name)
         if tool_session is None:
-            # need_builtin_tool_call() already refused this call; dispatching it
-            # anyway is a caller bug, not a missing-key lookup.
+            # need_builtin_tool_call() already refused this call, so getting here
+            # is a caller bug rather than a missing key.
             raise ValueError(f"No {tool_name} tool session for {recipient}")
 
         self.num_tool_calls += 1
