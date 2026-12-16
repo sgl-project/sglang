@@ -57,7 +57,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     resolve_compress_state_ring_size,
     uses_draft_swa_ring,
 )
-from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
+from sglang.srt.mem_cache.kv.alloc.demand import (
+    window_retire_interval,
+    window_retirement,
+)
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -499,10 +502,12 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         # (e.g. MLA target, per-head K/V draft), so size from the draft config.
         if _charges_dflash_draft_kv_per_token(kvc):
             from sglang.srt.speculative.dflash_utils import (
+                is_dmtp_draft_config,
                 scale_kv_cell_size_per_token_for_dflash,
             )
 
             draft_num_layers = kvc.spec_aux_config.dflash_draft_num_layers
+            target_layer_cell_size = self._cell_size // max(int(num_layers), 1)
             fused_full_entry = kvc.fused_entry_bytes("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
@@ -518,6 +523,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kvc.dflash_draft_loc_space_scale,
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
+            draft_model_config = kvc.spec_aux_config.draft_model_config
+            if (
+                kvc.spec_algorithm.is_dflash()
+                and draft_model_config is not None
+                and is_dmtp_draft_config(draft_model_config.hf_config)
+            ):
+                self._cell_size += target_layer_cell_size
 
     def _compute_cell_size(
         self,
@@ -571,6 +583,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     use_mla_backend=kvc.use_mla_backend,
                     num_layers=num_layers,
                     element_size=kv_size,
+                    kv_cache_dtype=kv_cache_dtype,
                     start_layer=kvc.layer_info.start_layer,
                     is_draft_worker=kvc.is_draft_worker,
                 )
@@ -829,6 +842,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         element_size = torch._utils._element_size(
             DSATokenToKVPool.index_k_with_scale_buffer_dtype
         )
+        dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
         if _is_npu:
             from sglang.srt.hardware_backend.npu.kv_capability import (
                 resolve_npu_kv_capability,
@@ -838,7 +852,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 resolve_indexer_quant_mode,
             )
 
-            dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
             # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
             if dtype != torch.float8_e4m3fn:
                 indexer_quant_mode = resolve_indexer_quant_mode(
@@ -869,7 +882,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         )
 
         if allocate_all_layers or not _should_elide_dsa_index_k(
-            is_draft_worker=kvc.is_draft_worker
+            is_draft_worker=kvc.is_draft_worker, kv_cache_dtype=dtype
         ):
             num_indexer_layers = num_layers
         else:
@@ -1348,7 +1361,7 @@ def compute_swa_request_cap(
         # and its second decode step still holds up to two chunks; the in-flight
         # term below covers one batch of them, the others borrow these rows.
         draft_tokens = get_spec().speculative_num_draft_tokens or 1
-        retention = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get()) * draft_tokens
+        retention = window_retire_interval() * draft_tokens
         headroom = 0
 
     # __________[padding][retention][window]
@@ -1476,11 +1489,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     # object.__new__ stubs (SWA floor tests) skip __init__
     _dspark_draft_on_bf16 = False
-    _npu_low_ratio_bf16 = False
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
-    _npu_dspark_draft_layers = 0
 
     def __init__(
         self, kvc: KVCacheConfigurator, *, row_bytes: tuple[int, int] | None = None
@@ -1491,12 +1502,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self.qk_rope_head_dim = cfg.qk_rope_head_dim
         self.indexer_head_dim = cfg.index_head_dim
         self.attn_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        if _is_npu:
-            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-            self._npu_low_ratio_bf16 = not is_npu_arch35() and any(
-                ratio in (1, 2) for ratio in cfg.compress_ratios
-            )
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_fp8,
             is_unified_kv_triton,
@@ -1584,12 +1589,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         }
 
         self.num_layers_total = len(self.stage_compress_ratios)
-        # Low-ratio pools use BF16 rows on A3 and packed FP4 rows elsewhere.
-        self.low_ratio_index_bytes = get_dsv4_indexer_bytes_per_token(
-            self.indexer_head_dim,
-            use_fp4_indexer=not self._npu_low_ratio_bf16,
-            use_bf16_indexer=self._npu_low_ratio_bf16,
-        )
 
         if row_bytes is not None:
             self.kv_bytes, self.indexer_bytes_per_token = row_bytes
@@ -1703,21 +1702,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             if self.encoder_replay and not self.paged_draft_layers
             else self._resolve_swa_cap_tokens()
         )
-        if (
-            self._npu_low_ratio_bf16
-            and kvc.spec_algorithm.is_dspark()
-            and not self.encoder_replay
-        ):
-            # A3 DSpark allocates a BF16 paged SWA pool for every draft stage,
-            # but no compressed KV/indexer pools. Reserve that exact footprint.
-            aux = kvc.spec_aux_config
-            self._npu_dspark_draft_layers = int(
-                aux.dspark_num_stages or aux.dflash_draft_num_layers or 0
-            )
-            assert self._npu_dspark_draft_layers > 0, (
-                "DSpark draft layer count is required"
-            )
-            self._draft_kv_priced_exactly = True
         self.bytes_per_swa_token = self._get_bytes_per_swa_token()
         self.bytes_per_full_token = self._get_bytes_per_full_token()
         if (
@@ -1847,6 +1831,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         return layout.page_bytes(page_size) / page_size
 
     @property
+    def low_ratio_index_bytes(self) -> int:
+        return get_dsv4_indexer_bytes_per_token(
+            self.indexer_head_dim, use_fp4_indexer=True
+        )
+
+    @property
     def num_swa_layers(self) -> int:
         return self.num_layers_total
 
@@ -1862,9 +1852,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         c4_indexer_state_bytes = 2 * 2 * self.indexer_head_dim * c4_state_dtype_size
 
         c4_state_ratio = self.ring_sizes.get(4, 0) / self.page_size
-        return self._get_paged_kv_bytes_per_token() * (
-            self.num_swa_layers + self._npu_dspark_draft_layers
-        ) + (
+        return self._get_paged_kv_bytes_per_token() * self.num_swa_layers + (
             c4_state_ratio
             * (c4_state_bytes + c4_indexer_state_bytes)
             * self.num_layers(4)
@@ -2010,6 +1998,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
         return state_rows * state_last_dim * c128_state_dtype_size * num_layers
 
+    def _c2_state_bank_layout(
+        self, num_req_slots: int, ring_size: int
+    ) -> tuple[int, int]:
+        """Physical bank count and row alignment of the pending-pair state pool."""
+        return num_req_slots, 2
+
     def _get_c2_state_fixed_bytes(self, max_running_requests: int) -> int:
         """Ratio-2 pending-pair state, one fp32 (kv, score) ring per request slot
         on each ratio-2 kv_source layer; mirrors _make_pair_state_pool."""
@@ -2019,15 +2013,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
         num_req_slots = self._get_num_req_slots(max_running_requests)
         ring_size = self.ring_sizes[2]
-        row_alignment = 2
-        if self._npu_low_ratio_bf16:
-            from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
-                get_a3_c2_state_bank_count,
-            )
-
-            num_req_slots = get_a3_c2_state_bank_count(num_req_slots)
-            # A3 requests a 3-D view with state_cache_page_size=ring_size.
-            row_alignment = ring_size
+        num_req_slots, row_alignment = self._c2_state_bank_layout(
+            num_req_slots, ring_size
+        )
         state_rows = num_req_slots * ring_size + ring_size + 1
         state_rows = ceil_align(state_rows, row_alignment)
         state_last_dim = 2 * self.attn_head_dim

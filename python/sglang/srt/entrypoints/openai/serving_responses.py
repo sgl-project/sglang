@@ -100,6 +100,7 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
     ResponseToolChoiceError,
 )
 from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
+from sglang.srt.entrypoints.openai.serving_base import request_chat_template_error
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
@@ -466,6 +467,13 @@ class OpenAIServingResponses(OpenAIServingChat):
         # Validate model
         if not self.tokenizer_manager:
             return self.create_error_response("Model not loaded")
+        template_error = request_chat_template_error(
+            request.chat_template_kwargs, self.default_chat_template_kwargs
+        )
+        if template_error is not None:
+            return self.create_error_response(
+                template_error, param="chat_template_kwargs"
+            )
         if not self.enable_response_store and request.previous_response_id is not None:
             return self._response_store_disabled_error("previous_response_id")
 
