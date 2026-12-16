@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     DeepSeekV4UniformFP8KVPool,
     _num_dsv4_physical_kv_pages,
+    collect_sources_by_ratio,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -42,6 +43,36 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestDSV4CompressedPools(CustomTestCase):
+    def test_pp_consumer_mirrors_a_source_without_registering_it_for_pd(self):
+        ratios = [0, 1, 0, 1, 2, 2]
+        sources = collect_sources_by_ratio(ratios, [1, 4], range(2, 6))
+        self.assertEqual(sources, {1: [1], 2: [4]})
+
+        pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
+        pool._unified_kv = False
+        pool._unified_kv_fp8 = False
+        pool._stage_start, pool._stage_end = 2, 6
+        pool.stage_layer_ids = (2, 3, 4, 5)
+        pool.compression_ratios = ratios
+        pool.sources_by_ratio = sources
+        pool.index_pools = {}
+        mirror = torch.empty((2, 4), dtype=torch.uint8)
+        owned = torch.empty_like(mirror)
+        pool.kv_pools = {
+            1: SimpleNamespace(kv_buffer=[mirror]),
+            2: SimpleNamespace(kv_buffer=[owned]),
+        }
+        pool.get_device_pool_infos = lambda: [
+            SimpleNamespace(
+                indices_from_pool=PoolName.KV,
+                layer_ids=(layer,),
+                buffer_info=SimpleNamespace(buffers=[buffer]),
+            )
+            for layer, buffer in ((1, mirror), (4, owned))
+        ]
+        self.assertEqual(pool.get_contiguous_buf_infos()[0], [owned.data_ptr()])
+        self.assertEqual(pool.get_kv_layer_ids(), [4])
+
     def test_checkpoint_pages_alias_complete_rings_and_exclude_trailing_rows(self):
         for dtype in (torch.float16, torch.bfloat16, torch.float32):
             with self.subTest(dtype=dtype):
@@ -398,6 +429,26 @@ class TestV41KVPoolLayouts(CustomTestCase):
                         native.page_bytes * pages_per_full,
                     ),
                 )
+
+    def test_hicache_restores_pp_shared_sources_before_their_readers(self):
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+
+        pool = self.make_pool(
+            [1, 2, 0, 1, 2, 1, 2],
+            [0, 1, 5, 6],
+            KVLayout.V41,
+            start_layer=2,
+            end_layer=7,
+        )
+        infos = assembler._dsv4_pool_infos(pool)
+        regions = assembler._dsv4_low_ratio_regions(pool, infos, PAGE_SIZE)
+        expected = {
+            PoolName.DEEPSEEK_V4_C1: {0: 0, 3: 1},
+            PoolName.DEEPSEEK_V4_C1_INDEXER: {0: 0, 3: 1},
+            PoolName.DEEPSEEK_V4_C2: {0: 0, 4: 1},
+            PoolName.DEEPSEEK_V4_C2_INDEXER: {0: 0, 4: 1},
+        }
+        self.assertEqual({name: mapping for name, _, _, mapping in regions}, expected)
 
     def test_host_swa_appends_all_draft_layers_after_pp_target(self):
         from sglang.srt.mem_cache.hicache_storage import PoolName

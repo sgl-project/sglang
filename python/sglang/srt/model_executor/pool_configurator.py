@@ -1363,6 +1363,7 @@ def compute_swa_request_cap(
     window: int,
     attn_dp_size: int,
     max_running_requests: int | None = None,
+    min_chunks_in_flight: int = 1,
 ) -> int:
     """Worst-case SWA slots the scheduler holds live at max_running_requests."""
     decode_node = get_disagg().disaggregation_mode == "decode"
@@ -1395,7 +1396,9 @@ def compute_swa_request_cap(
             + (window + page_size) * get_disagg().disaggregation_decode_extra_slots
         )
     else:
-        chunks_in_flight = 1 if get_schedule().disable_overlap_schedule else 2
+        chunks_in_flight = max(
+            min_chunks_in_flight, 1 if get_schedule().disable_overlap_schedule else 2
+        )
         return (
             per_request * num_reqs
             + chunks_in_flight * get_schedule().chunked_prefill_size
@@ -1557,6 +1560,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # PP-local slice; matches DeepSeekV4TokenToKVPool's stage_ratios.
         stage = range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
         self.stage_compress_ratios = cfg.compress_ratios[stage.start : stage.stop]
+        self.has_low_ratio_layers = any(
+            ratio in (1, 2) for ratio in cfg.compress_ratios
+        )
         if kvc.pp_size > 1:
             logger.info(
                 f"DSV4 pool PP slice: rank={kvc.pp_group.rank_in_group} "
@@ -1824,6 +1830,14 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             page_size=self.page_size,
             window=self.sliding_window_size,
             attn_dp_size=self.attn_dp_size,
+            # The scheduler retains SWA until the last stage's result returns.
+            min_chunks_in_flight=(
+                get_parallel().pp_size + get_parallel().pp_async_batch_depth
+                if self.disaggregation_mode == "prefill"
+                and get_parallel().pp_size > 1
+                and self.has_low_ratio_layers
+                else 1
+            ),
         )
         headroom = self.swa_prefix_tails * (self.sliding_window_size + self.page_size)
         return ceil_align(cap + headroom, self.page_size)

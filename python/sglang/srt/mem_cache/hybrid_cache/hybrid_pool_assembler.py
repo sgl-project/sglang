@@ -921,7 +921,14 @@ def _dsv4_low_ratio_regions(
         slots_per_page = page_size // ratio
         assert slots_per_page % key.page_slots == 0
         index_pages_per_full_page = slots_per_page // key.page_slots
-        layer_mapping = _dsv4_transfer_layer_mapping(kv.layer_ids, kvcache.start_layer)
+        # A PP stage can read the preceding source for this ratio, in addition
+        # to sources it owns. Schedule that mirror with the first local layer.
+        # It cannot coexist with a same-ratio source at the stage's first layer:
+        # such a source replaces it for every local reader.
+        layer_mapping = {
+            max(layer - kvcache.start_layer, 0): index
+            for index, layer in enumerate(kv.layer_ids)
+        }
         regions.append(
             (
                 names[0],
