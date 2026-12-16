@@ -54,12 +54,10 @@ struct EpochCounter {
   SGL_DEVICE uint32_t load() const {
     return m_half[1] & 1u;
   }
-  /// The current phase before the PDL wait: a gpu-scope relaxed load of the high half,
+  /// The current phase before the PDL wait: a relaxed load of the high half,
   /// for a grid whose predecessor triggers only after its own wait.
   SGL_DEVICE uint32_t load_relaxed() const {
-    uint32_t hi;
-    asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(hi) : "l"(&m_half[1]) : "memory");
-    return hi & 1u;
+    return ptx::load_relaxed_sys(&m_half[1]) & 1u;
   }
   /// Grids completed on the plane, mod 2^32: the same in every block of a
   /// grid and different from the previous grid's. Read after the PDL wait.

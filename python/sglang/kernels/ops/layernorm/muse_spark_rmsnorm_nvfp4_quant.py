@@ -29,8 +29,6 @@ _MAX_THREADS = 1024
 #: ``csrc`` directory; self-contained, so other kernels can include it.
 NORM_FP4_QUANT_DEVICE_HEADER = "muse_spark/norm_fp4_quant_device.cuh"
 
-#: Ready words of a gate_mode 2 launch: word 0, then 4 per 8-row block.
-
 
 def _num_threads(hidden_size: int) -> int:
     blocks = hidden_size // _BLOCK

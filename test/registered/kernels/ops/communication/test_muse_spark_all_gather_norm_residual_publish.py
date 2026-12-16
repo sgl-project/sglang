@@ -24,12 +24,14 @@ from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
     all_gather_norm_residual,
     all_gather_norm_residual_published,
+    prepare_all_gather_norm_residual_published,
     publish_plane,
 )
 from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
     TgvPublish,
     cutedsl_bf16_gemm,
     cutedsl_bf16_gemm_publish,
+    prepare_cutedsl_bf16_gemm_publish,
 )
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     WorkspaceRequest,
@@ -68,18 +70,6 @@ def _lease():
     if lease is None or not lease.has_multicast:
         pytest.skip("needs a multicast symmetric workspace")
     return lease
-
-
-def _norm(lease, local, stream, weights, early=None):
-    post_weight, pre_weight = weights
-    kwargs = dict(post_weight=post_weight, pre_weight=pre_weight)
-    if early is None:
-        return all_gather_norm_residual(
-            lease, local, stream.clone(), EPS, EPS, **kwargs
-        )
-    return all_gather_norm_residual_published(
-        lease, local, stream.clone(), EPS, EPS, early=early, **kwargs
-    )
 
 
 @pytest.mark.skipif(
@@ -122,24 +112,44 @@ def test_published_gemm_matches_gemm_then_push(hidden, rows, early):
         trigger_after_wait=early,
     )
 
+    post_weight, pre_weight = weights
+    norm_kwargs = dict(post_weight=post_weight, pre_weight=pre_weight)
+    shape = torch.empty(rows, hidden // world, device=device, dtype=torch.bfloat16)
+    prepare_cutedsl_bf16_gemm_publish(x, weight, shape, publish=publish)
+    prepare_all_gather_norm_residual_published(
+        lease, rows, hidden, early=early, has_post_weight=True
+    )
+
     def pushed():
-        return _norm(lease, cutedsl_bf16_gemm(x, weight), stream, weights)
+        local = cutedsl_bf16_gemm(x, weight)
+        return all_gather_norm_residual(
+            lease, local, stream.clone(), EPS, EPS, **norm_kwargs
+        )
 
     def published():
-        shape = torch.empty(rows, hidden // world, device=device, dtype=torch.bfloat16)
+        residual = stream.clone()
+        # Queue the GEMM behind a delay so the host launches the norm before the GEMM
+        # starts; an early norm then runs its pre-wait polling while the GEMM runs.
+        torch.cuda._sleep(2_000_000)
         cutedsl_bf16_gemm_publish(x, weight, shape, publish=publish)
-        return _norm(lease, shape, stream, weights, early)
+        return all_gather_norm_residual_published(
+            lease, shape, residual, EPS, EPS, early=early, **norm_kwargs
+        )
 
     # Every norm flips the push-plane phase; publishing after, then before, the
-    # pushing norm publishes into both phases.
-    for publish_first in (False, True):
+    # pushing norm publishes into both phases. The repeated first round warms the
+    # caching allocator, so later rounds reach no cudaMalloc between the launches.
+    for publish_first in (False, False, True):
         if publish_first:
             got, want = published(), pushed()
         else:
             want, got = pushed(), published()
         torch.cuda.synchronize()
-        for g, w in zip(got, want):
-            assert torch.equal(g.view(torch.uint8), w.view(torch.uint8))
+        assert all(
+            torch.equal(g.view(torch.uint8), w.view(torch.uint8))
+            for g, w in zip(got, want)
+        )
+        del got, want
 
 
 if __name__ == "__main__":
