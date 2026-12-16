@@ -11,7 +11,10 @@ from typing import Optional, Tuple
 import torch
 from torch import nn
 
-from sglang.kernels.ops.attention.dsv4.index_score_reduce import reduce_head_scores
+from sglang.kernels.ops.attention.dsv4.index_score_reduce import (
+    fused_head_scores,
+    reduce_head_scores,
+)
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.gemm.router_gemv_hip import rocm_gemv_split_k_max_tokens
 from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
@@ -23,6 +26,7 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils import is_gfx95_supported
 
@@ -222,8 +226,14 @@ class DeepseekV41Indexer(nn.Module):
         self.rope_head_dim = config.qk_rope_head_dim
         self.index_topk = config.index_topk
         self.owns_k = layer_id in config.kv_source_layer_ids
-        self.is_candidate_source = layer_id == config.candidate_source_layer_id
-        self.uses_candidates = 0 <= config.candidate_source_layer_id < layer_id
+        # No candidate blocks means no candidate scheme (make_candidate_indexer):
+        # a source would publish nothing and its consumers would select nothing,
+        # so every index layer takes the full top-k.
+        source = config.candidate_source_layer_id
+        if config.candidate_topk_blocks <= 0:
+            source = -1
+        self.is_candidate_source = layer_id == source
+        self.uses_candidates = 0 <= source < layer_id
         self.candidate_topk_blocks = config.candidate_topk_blocks
         self.candidate_block_size = config.candidate_block_size
         self.softmax_scale = self.index_head_dim**-0.5
@@ -298,5 +308,9 @@ class DeepseekV41Indexer(nn.Module):
         self, q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor
     ) -> torch.Tensor:
         """q [t, H, d], k [n, d], weights [t, H] -> [t, n], summed over all heads."""
+        if get_platform().device_sm == 80:
+            # Same bits, without the [t, H, n] BF16 scores (SM80 prefill has no
+            # DeepGEMM path, so every chunk comes here).
+            return fused_head_scores(q, k, weights)
         s = torch.einsum("bhd,nd->bhn", q, k)
         return reduce_head_scores(s, weights)
