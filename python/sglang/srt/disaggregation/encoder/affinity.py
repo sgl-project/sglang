@@ -43,6 +43,22 @@ QUEUE_WAIT_SERVICE_FACTOR = 1.5
 SERVICE_TIME_EMA_ALPHA = 0.2
 
 
+def needs_inline_image_hash(item: Mapping) -> bool:
+    """Return True if computing the affinity key requires base64 decoding + hashing."""
+    content_hash = item.get("content_hash")
+    if isinstance(content_hash, str) and content_hash:
+        return False
+    source = item.get("url")
+    if not isinstance(source, str) or source.startswith(
+        ("http://", "https://", "file://")
+    ):
+        return False
+    if source.startswith("data:"):
+        prefix, separator, _ = source.partition(",")
+        return bool(separator and prefix.lower().endswith(";base64"))
+    return bool(source)
+
+
 def image_affinity_key(item: Mapping) -> Optional[str]:
     """Hash content and every preprocessing option; never fetch external URLs."""
     content_hash = item.get("content_hash")

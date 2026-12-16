@@ -22,6 +22,7 @@ import torch
 from sglang.srt.disaggregation.encoder.affinity import (
     EncoderAffinityRouter,
     image_affinity_key,
+    needs_inline_image_hash,
     rendezvous_order,
 )
 from sglang.srt.disaggregation.encoder.receiver import (
@@ -1980,6 +1981,250 @@ class TestEncoderAffinity(CustomTestCase):
                 recovered, self.first, "encode", {}
             )
             self.assertEqual(self.select(), self.first)
+
+        asyncio.run(run())
+
+    def test_async_encode_offloads_inline_hashing_without_blocking_event_loop(self):
+        encoded = base64.b64encode(b"inline-image-payload").decode()
+        inline_item = {
+            "url": f"data:image/png;base64,{encoded}",
+            "modality": Modality.IMAGE,
+            "detail": "auto",
+            "content_hash": None,
+        }
+        expected_key = image_affinity_key(inline_item)
+        expected_url = rendezvous_order(expected_key, self.urls)[0]
+
+        async def run():
+            receiver = self.receiver()
+            loop_thread = threading.get_ident()
+            entered = threading.Event()
+            release = threading.Event()
+            seen_threads = []
+            dispatched = []
+
+            def blocking_key(item):
+                seen_threads.append(threading.get_ident())
+                entered.set()
+                release.wait(timeout=2.0)
+                return image_affinity_key(item)
+
+            async def fake_dispatch_http(
+                req_id,
+                mm_data,
+                embedding_port,
+                endpoint_encode,
+                num_items_assigned,
+                effective_urls,
+                *args,
+            ):
+                dispatched.append((effective_urls, num_items_assigned))
+                return "ok"
+
+            receiver._dispatch_http = fake_dispatch_http
+            mm_data = [dict(inline_item), dict(inline_item)]
+            to_thread_calls = 0
+            real_to_thread = asyncio.to_thread
+
+            async def counting_to_thread(func, *args, **kwargs):
+                nonlocal to_thread_calls
+                to_thread_calls += 1
+                return await real_to_thread(func, *args, **kwargs)
+
+            with (
+                patch(
+                    "sglang.srt.disaggregation.encoder.receiver.image_affinity_key",
+                    side_effect=blocking_key,
+                ),
+                patch(
+                    "sglang.srt.disaggregation.encoder.receiver.asyncio.to_thread",
+                    side_effect=counting_to_thread,
+                ),
+            ):
+                encode_task = asyncio.create_task(
+                    receiver.encode("req-async-1", mm_data, 9000, "encode")
+                )
+                ticks = 0
+                while not entered.is_set() and ticks < 50:
+                    await asyncio.sleep(0.01)
+                    ticks += 1
+                self.assertTrue(entered.is_set())
+
+                # Event loop must stay responsive while hashing is blocked in worker thread.
+                heartbeat_ran = False
+
+                async def heartbeat():
+                    nonlocal heartbeat_ran
+                    await asyncio.sleep(0)
+                    heartbeat_ran = True
+
+                await asyncio.wait_for(heartbeat(), timeout=1.0)
+                self.assertTrue(heartbeat_ran)
+
+                release.set()
+                result = await asyncio.wait_for(encode_task, timeout=2.0)
+
+            self.assertEqual(result, "ok")
+            self.assertEqual(to_thread_calls, 1)
+            self.assertEqual(len(seen_threads), 2)
+            self.assertTrue(all(tid != loop_thread for tid in seen_threads))
+            self.assertEqual(dispatched, [([expected_url], {Modality.IMAGE: [2]})])
+            self.assertFalse(self.router._in_flight)
+            self.assertFalse(self.router._reserved)
+
+        asyncio.run(run())
+
+    def test_send_encode_request_async_offloads_hashing_and_cancel_leaks_no_reservation(
+        self,
+    ):
+        encoded = base64.b64encode(b"scheduler-inline-payload").decode()
+        inline_url = f"data:image/png;base64,{encoded}"
+        expected_key = image_affinity_key({"url": inline_url})
+        expected_url = rendezvous_order(expected_key, self.urls)[0]
+
+        async def run():
+            receiver = self.receiver()
+            loop_thread = threading.get_ident()
+            entered = threading.Event()
+            release = threading.Event()
+            seen_threads = []
+            started = []
+
+            def blocking_key(item):
+                seen_threads.append(threading.get_ident())
+                entered.set()
+                release.wait(timeout=2.0)
+                return image_affinity_key(item)
+
+            def fake_run_encode_in_thread(
+                rid,
+                mm_data,
+                endpoint,
+                num_items_assigned,
+                encode_urls,
+                time_stats_json,
+                ready_event,
+                on_error,
+                reservation,
+            ):
+                started.append((rid, encode_urls, num_items_assigned))
+                self.router.release_reservation(reservation)
+                ready_event.set()
+
+            receiver._run_encode_in_thread = fake_run_encode_in_thread
+
+            # 1) Normal scheduler-path async dispatch offloads hashing and routes by affinity.
+            req_ok = SimpleNamespace(
+                rid="req-sched-ok",
+                image_data=[inline_url, inline_url],
+                video_data=None,
+                audio_data=None,
+                mm_content_hashes=None,
+            )
+            with patch(
+                "sglang.srt.disaggregation.encoder.receiver.image_affinity_key",
+                side_effect=blocking_key,
+            ):
+                task = asyncio.create_task(receiver.send_encode_request_async(req_ok))
+                while not entered.is_set():
+                    await asyncio.sleep(0.01)
+                release.set()
+                ready_event = await asyncio.wait_for(task, timeout=2.0)
+
+            self.assertIsNotNone(ready_event)
+            self.assertTrue(ready_event.wait(timeout=2.0))
+            self.assertTrue(all(tid != loop_thread for tid in seen_threads))
+            self.assertEqual(req_ok.encoder_urls, [expected_url])
+            self.assertEqual(req_ok.num_items_assigned, {Modality.IMAGE: [2]})
+            self.assertEqual(len(started), 1)
+            self.assertFalse(self.router._in_flight)
+            self.assertFalse(self.router._reserved)
+
+            # 2) Cancelling during background hashing must not create reservations or threads.
+            entered.clear()
+            release.clear()
+            req_cancel = SimpleNamespace(
+                rid="req-sched-cancel",
+                image_data=[inline_url],
+                video_data=None,
+                audio_data=None,
+                mm_content_hashes=None,
+            )
+            with patch(
+                "sglang.srt.disaggregation.encoder.receiver.image_affinity_key",
+                side_effect=blocking_key,
+            ):
+                cancel_task = asyncio.create_task(
+                    receiver.send_encode_request_async(req_cancel)
+                )
+                while not entered.is_set():
+                    await asyncio.sleep(0.01)
+                cancel_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await cancel_task
+                release.set()
+                await asyncio.sleep(0.05)
+
+            self.assertEqual(len(started), 1)
+            self.assertFalse(self.router._in_flight)
+            self.assertFalse(self.router._reserved)
+
+        asyncio.run(run())
+
+    def test_async_key_prep_reuses_content_hash_and_skips_thread_for_fast_paths(self):
+        encoded = base64.b64encode(b"fast-path-check").decode()
+        self.assertFalse(needs_inline_image_hash({"content_hash": "sha256:abc"}))
+        self.assertFalse(needs_inline_image_hash({"url": "https://example.com/a.png"}))
+        self.assertFalse(needs_inline_image_hash({"url": "http://example.com/a.png"}))
+        self.assertFalse(needs_inline_image_hash({"url": "file:///tmp/a.png"}))
+        self.assertFalse(needs_inline_image_hash({"url": "data:text/plain,hello"}))
+        self.assertTrue(
+            needs_inline_image_hash({"url": f"data:image/png;base64,{encoded}"})
+        )
+        self.assertTrue(needs_inline_image_hash({"url": encoded}))
+
+        async def run():
+            receiver = self.receiver()
+            with patch(
+                "sglang.srt.disaggregation.encoder.receiver.asyncio.to_thread",
+                new_callable=AsyncMock,
+            ) as mock_to_thread:
+                # 1) Existing content_hash stays on fast synchronous path.
+                hashed_mm = [
+                    {
+                        "url": f"data:image/png;base64,{encoded}",
+                        "modality": Modality.IMAGE,
+                        "content_hash": "image",
+                    }
+                ]
+                keys = await receiver._prepare_image_affinity_keys(hashed_mm, self.urls)
+                self.assertEqual(keys, [self.key])
+
+                # 2) External URLs stay on fast synchronous path.
+                ext_mm = [
+                    {
+                        "url": "https://example.com/a.png",
+                        "modality": Modality.IMAGE,
+                        "content_hash": None,
+                    }
+                ]
+                keys = await receiver._prepare_image_affinity_keys(ext_mm, self.urls)
+                self.assertEqual(keys, [None])
+
+                # 3) Single encoder skips hashing altogether.
+                inline_mm = [
+                    {
+                        "url": f"data:image/png;base64,{encoded}",
+                        "modality": Modality.IMAGE,
+                        "content_hash": None,
+                    }
+                ]
+                keys = await receiver._prepare_image_affinity_keys(
+                    inline_mm, [self.first]
+                )
+                self.assertIsNone(keys)
+
+                mock_to_thread.assert_not_called()
 
         asyncio.run(run())
 

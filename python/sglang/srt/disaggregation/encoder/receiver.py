@@ -28,6 +28,7 @@ from transformers import PretrainedConfig
 from sglang.srt.disaggregation.encoder.affinity import (
     EncoderAffinityRouter,
     image_affinity_key,
+    needs_inline_image_hash,
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
@@ -2392,7 +2393,44 @@ class MMReceiverBase(ABC):
         # server (and pre-populated with --encoder-urls); take a snapshot for
         # the duration of this dispatch.
         encode_urls = list(self.encode_urls)
+        return self._dispatch_encode_request(
+            obj,
+            mm_data,
+            encode_urls,
+            time_stats_json=time_stats_json,
+            on_dispatch_error=on_dispatch_error,
+        )
 
+    async def send_encode_request_async(
+        self, obj, time_stats_json=None, on_dispatch_error=None
+    ) -> Optional[threading.Event]:
+        mm_data = self._extract_url_data(obj)
+        if obj.rid is None:
+            obj.rid = uuid.uuid4().hex
+
+        encode_urls = list(self.encode_urls)
+        keys = None
+        if mm_data and encode_urls:
+            keys = await self._prepare_image_affinity_keys(mm_data, encode_urls)
+            encode_urls = list(self.encode_urls)
+        return self._dispatch_encode_request(
+            obj,
+            mm_data,
+            encode_urls,
+            time_stats_json=time_stats_json,
+            on_dispatch_error=on_dispatch_error,
+            keys=keys,
+        )
+
+    def _dispatch_encode_request(
+        self,
+        obj,
+        mm_data,
+        encode_urls,
+        time_stats_json=None,
+        on_dispatch_error=None,
+        keys=None,
+    ) -> Optional[threading.Event]:
         if mm_data and encode_urls:
             logger.info(
                 f"Dispatching {len(mm_data)} mm items to {len(encode_urls)} "
@@ -2406,7 +2444,7 @@ class MMReceiverBase(ABC):
             )
             try:
                 encode_urls, num_items_assigned = self._plan_encoder_dispatch(
-                    mm_data, encode_urls, reservation
+                    mm_data, encode_urls, reservation, keys=keys
                 )
                 # Only the frozen plan crosses the scheduler process boundary.
                 obj.num_items_assigned = num_items_assigned
@@ -2838,7 +2876,32 @@ class MMReceiverBase(ABC):
 
         return num_items_assigned
 
-    def _plan_encoder_dispatch(self, mm_data, encode_urls, reservation=None):
+    def _compute_image_affinity_keys(self, mm_data, encode_urls):
+        router = getattr(self, "affinity_router", None)
+        if router is None or len(encode_urls) <= 1:
+            return []
+        return [
+            image_affinity_key(item)
+            for item in mm_data
+            if item.get("modality") == Modality.IMAGE
+        ]
+
+    async def _prepare_image_affinity_keys(self, mm_data, encode_urls):
+        router = getattr(self, "affinity_router", None)
+        if router is None or len(encode_urls) <= 1:
+            return None
+        images = [item for item in mm_data if item.get("modality") == Modality.IMAGE]
+        if not images:
+            return []
+
+        def compute_keys():
+            return [image_affinity_key(item) for item in images]
+
+        if not any(needs_inline_image_hash(item) for item in images):
+            return compute_keys()
+        return await asyncio.to_thread(compute_keys)
+
+    def _plan_encoder_dispatch(self, mm_data, encode_urls, reservation=None, keys=None):
         router = getattr(self, "affinity_router", None)
         if router is None:
             return encode_urls, self._assign_items_by_modality(
@@ -2846,11 +2909,8 @@ class MMReceiverBase(ABC):
             )
 
         # Decoding and hashing image payloads must not hold the router lock.
-        keys = [
-            image_affinity_key(item)
-            for item in mm_data
-            if len(encode_urls) > 1 and item.get("modality") == Modality.IMAGE
-        ]
+        if keys is None:
+            keys = self._compute_image_affinity_keys(mm_data, encode_urls)
 
         def plan():
             return self._build_encoder_plan(mm_data, encode_urls, keys)
@@ -3069,8 +3129,12 @@ class MMReceiverHTTP(MMReceiverBase):
             reservation = Counter()
         try:
             if num_items_assigned is None:
+                url_snapshot = list(effective_urls)
+                keys = await self._prepare_image_affinity_keys(mm_data, url_snapshot)
+                if encode_urls is None:
+                    url_snapshot = list(self.encode_urls)
                 effective_urls, num_items_assigned = self._plan_encoder_dispatch(
-                    mm_data, list(effective_urls), reservation
+                    mm_data, url_snapshot, reservation, keys=keys
                 )
             return await self._dispatch_http(
                 req_id,
