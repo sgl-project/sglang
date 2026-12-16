@@ -391,8 +391,8 @@ class TestQwen4ShortConv(CustomTestCase):
             )
         for hip in (False, True):
             with (
-                patch.object(qwen4_exp, "is_cuda", return_value=False, create=True),
-                patch.object(qwen4_exp, "is_hip", return_value=hip, create=True),
+                patch.object(qwen4_exp, "is_cuda", return_value=False),
+                patch.object(qwen4_exp, "is_hip", return_value=hip),
             ):
                 self.assertEqual(
                     _use_qwen4_varlen_prefill(

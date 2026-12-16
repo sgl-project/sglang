@@ -126,6 +126,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
+    is_hip,
     is_npu,
     logger,
 )
