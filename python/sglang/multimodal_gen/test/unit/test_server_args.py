@@ -280,6 +280,20 @@ class TestSchedulerEndpoints(unittest.TestCase):
             with self.subTest(name=name), patch.object(args, name, value):
                 self.assertFalse(args._scheduler_port_is_ephemeral())
 
+    def test_stage_worker_scheduler_port_is_left_to_the_os(self):
+        """Only the coordinator of a stage deployment is dialed at its scheduler
+        port. Workers started together on a host would otherwise probe the same
+        range and can draw the same port."""
+        args = _from_dict_without_model_resolution({"model_path": "test/model"})
+        with patch.object(args, "stage_deployment", "deployment.json"):
+            self.assertFalse(args._scheduler_port_is_ephemeral())
+            for selector in ("stage_role", "stage_node"):
+                with (
+                    self.subTest(selector=selector),
+                    patch.object(args, selector, "text"),
+                ):
+                    self.assertTrue(args._scheduler_port_is_ephemeral())
+
 
 class TestServerArgsPathExpansion(_CudaPlatformTestCase):
     def _from_dict_without_model_resolution(self, kwargs):
