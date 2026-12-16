@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.pdl_small import EARLY as _PDL_EARLY
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
 
 
@@ -14,12 +15,15 @@ def _mtp_capture_metadata(
     TOPK_STRIDE: tl.constexpr, SEED_STRIDE: tl.constexpr,
     FRONT: tl.constexpr, TRASH: tl.constexpr, BLOCK: tl.constexpr,
     PDL_SMALL: tl.constexpr = False,
+    EARLY: tl.constexpr = False,
 ):
     # BS1 native anchor: cumsum(extend)-1-(extend-front-accept).
     # Keep int64 arithmetic and clamp exactly as the original tensor expression.
     # Protect dynamic reads and reused-buffer writes before relaxing this edge.
     if PDL_SMALL:
         tl.extra.cuda.gdc_wait()
+        if EARLY:
+            tl.extra.cuda.gdc_launch_dependents()
     extend = tl.load(EXTEND).to(tl.int64)
     accept = tl.load(ACCEPT).to(tl.int64)
     anchor = tl.minimum(tl.maximum(FRONT + accept - 1, 0), ROWS - 1)
@@ -52,7 +56,7 @@ def try_capture_metadata(topk, extend, accept, req, lengths, seed, captured, fro
         ROWS=topk.shape[0], COLS=topk.shape[1], TOPK_STRIDE=topk.stride(0),
         SEED_STRIDE=seed.stride(0), FRONT=int(front), TRASH=int(trash),
         BLOCK=256, num_warps=4, launch_pdl=_PDL_SMALL,
-        PDL_SMALL=_PDL_SMALL,
+        PDL_SMALL=_PDL_SMALL, EARLY=_PDL_SMALL and _PDL_EARLY,
     )
     return True
 
@@ -64,7 +68,13 @@ def _mtp_capture_metadata_batched(
     TOPK_STRIDE: tl.constexpr, SEED_STRIDE: tl.constexpr,
     FRONT: tl.constexpr, TRASH: tl.constexpr, HAS_ACCEPT: tl.constexpr,
     BLOCK: tl.constexpr,
+    PDL_SMALL: tl.constexpr = False,
+    EARLY: tl.constexpr = False,
 ):
+    if PDL_SMALL:
+        tl.extra.cuda.gdc_wait()
+        if EARLY:
+            tl.extra.cuda.gdc_launch_dependents()
     # One program per (request, column block). Integer-only, the torch expression of
     # _capture_mtp_sparse_indices_from_extend_lens: block_end = cumsum(extend) - 1 (int64),
     # anchor = block_end - (extend - front - accept) when accept counts exist, clamped to
@@ -128,5 +138,6 @@ def try_capture_metadata_batched(
         BS_P2=triton.next_power_of_2(bs), COLS=topk.shape[1],
         TOPK_STRIDE=topk.stride(0), SEED_STRIDE=seed.stride(0), FRONT=int(front),
         TRASH=int(trash), HAS_ACCEPT=accept is not None, BLOCK=block, num_warps=4,
+        launch_pdl=_PDL_SMALL, PDL_SMALL=_PDL_SMALL, EARLY=_PDL_SMALL and _PDL_EARLY,
     )
     return True

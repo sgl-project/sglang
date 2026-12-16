@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.pdl_small import EARLY as _PDL_EARLY
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
 
 _DRAFT_TOPK1_BLOCK = 8192
@@ -19,11 +20,14 @@ def _draft_topk1_partial_argmax_kernel(
     num_splits: tl.constexpr,
     BLOCK: tl.constexpr,
     PDL_SMALL: tl.constexpr = False,
+    EARLY: tl.constexpr = False,
 ):
     # int64 row base: row * stride overflows int32 once bs * vocab reaches 2^31.
     # Protect dynamic reads and reused-buffer writes before relaxing this edge.
     if PDL_SMALL:
         tl.extra.cuda.gdc_wait()
+        if EARLY:
+            tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
     offsets = split * BLOCK + tl.arange(0, BLOCK)
@@ -63,10 +67,13 @@ def _draft_topk1_finalize_kernel(
     WRITE_MROPE: tl.constexpr,
     BLOCK: tl.constexpr,
     PDL_SMALL: tl.constexpr = False,
+    EARLY: tl.constexpr = False,
 ):
     # Protect dynamic reads and reused-buffer writes before relaxing this edge.
     if PDL_SMALL:
         tl.extra.cuda.gdc_wait()
+        if EARLY:
+            tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0)
     offsets = tl.arange(0, BLOCK)
     mask = offsets < num_splits
@@ -154,6 +161,7 @@ def draft_topk1_postprocess(
         num_warps=8,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
+        EARLY=_PDL_SMALL and _PDL_EARLY,
     )
     # Dummy operand for the disabled draft-token slot: the pointer must be
     # valid even though the kernel never dereferences it (gated off by
@@ -177,6 +185,7 @@ def draft_topk1_postprocess(
         num_warps=1,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
+        EARLY=_PDL_SMALL and _PDL_EARLY,
     )
     return topk_p, topk_index
 
@@ -218,6 +227,7 @@ def draft_topk1_from_ids(
         num_warps=1,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
+        EARLY=_PDL_SMALL and _PDL_EARLY,
     )
     return topk_p, topk_index
 

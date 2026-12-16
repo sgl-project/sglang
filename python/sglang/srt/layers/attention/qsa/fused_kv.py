@@ -1,6 +1,8 @@
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.pdl_small import EARLY as _PDL_EARLY
+from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
 from sglang.srt.layers.attention.qsa.mtp_lookup import DeferredMtpSparseIndices
 
 
@@ -56,7 +58,13 @@ def _qsa_fused_kv_prepare(
     LOOKUP: tl.constexpr,
     TAIL: tl.constexpr,
     MIXED: tl.constexpr = False,
+    PDL_SMALL: tl.constexpr = False,
+    EARLY: tl.constexpr = False,
 ):
+    if PDL_SMALL:
+        tl.extra.cuda.gdc_wait()
+        if EARLY:
+            tl.extra.cuda.gdc_launch_dependents()
     tiles = tl.cdiv(S, B) + 2
     pid = tl.program_id(0)
     row = (pid // (G * tiles * H)) * G + pid % G
@@ -242,4 +250,7 @@ def fused_kv_prepare(
         indices.tail_width if lookup else 0,
         **({"MIXED": True} if k.dtype != k_cache.dtype else {}),
         num_warps=4,
+        launch_pdl=_PDL_SMALL,
+        PDL_SMALL=_PDL_SMALL,
+        EARLY=_PDL_SMALL and _PDL_EARLY,
     )

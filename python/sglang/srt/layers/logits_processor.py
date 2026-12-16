@@ -459,6 +459,8 @@ class LogitsMetadata:
     # The FN native top-1 consumer widens BF16 logits to FP32 at each load.
     # Keeping the head's unchanged BF16 output avoids a separate full-vocab copy.
     q38c_native_top1: bool = False
+    # LLK3 I1b mode 2: the draft-extend full-input tail reads the head's BF16 logits directly.
+    q38_extend_bf16: bool = False
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -502,6 +504,7 @@ class LogitsMetadata:
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             next_token_logits_buffer=forward_batch.next_token_logits_buffer,
             q38c_native_top1=getattr(forward_batch, "_q38c_native_top1", False),
+            q38_extend_bf16=getattr(forward_batch, "_q38_extend_bf16", False),
             extend_return_logprob=extend_return_logprob,
             extend_return_top_logprob=extend_return_top_logprob,
             extend_token_ids_logprob=extend_token_ids_logprob,
@@ -1694,6 +1697,8 @@ class LogitsProcessor(nn.Module):
                     logits_metadata.forward_mode, logits.shape[0], logits.shape[-1],
                 )
                 self._q38c_native_top1_logged = True
+            return logits
+        if logits_metadata.q38_extend_bf16 and logits.dtype == torch.bfloat16 and softcap is None:
             return logits
         if softcap is not None:
             if logits_buffer is None or tuple(logits_buffer.shape) != tuple(

@@ -59,6 +59,14 @@ def _fold_rows(v):
     return tuple(int(x) for x in ("17:96" if v is None else v).split(":"))
 
 
+_K, _A = "sglang.kernels.ops.", "sglang.srt.layers.attention.qsa."
+_PDL_EARLY_MODS = [_K + "speculative.topk1", _K + "speculative.mtp_capture_metadata", _A + "kernel", _A + "sparse_attn",
+                   _A + "fused_kv"]
+_PDL_MODS = _PDL_EARLY_MODS + [
+    _K + m for m in ("mamba.qwen4_short_conv", "attention.q38c_attn_core_tp4", "elementwise.elementwise",
+                     "embeddings.qwen4_ngram", "attention.fused_qk_rmsnorm_rope_gate", "elementwise.qwen4_gate",
+                     "speculative.q38_mk_mtp.metadata", "activation.softcap")] + ["sglang.srt.models.qwen4_exp"]
+
 KEYS = {
     _EPI: [(_PX, "GDN_VERIFY_CONV_EPILOGUE", _b()), ("sglang.srt.models.qwen3_5", "_GDN_VERIFY_CONV_EPILOGUE", _b()),
            ("sglang.srt.layers.attention.hybrid_linear_attn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b()),
@@ -130,6 +138,15 @@ KEYS = {
     "SGLANG_Q38_FP8DD": [(_FD, "DD", _b())],
     "SGLANG_Q38_FP8DD_OPS": [(_FD, "DD_OPS", lambda v: frozenset(("gdn_in,qsa_in" if v is None else v).split(",")))],
     "Q38_GDN_INPROJ_CONV": [],
+    # LLK3 I1a fused MTP input kernel: _fuse_residual_linear_shared reads _I1A per call
+    "SGLANG_Q38_MTP_I1A": [("sglang.srt.models.qwen4_exp_mtp", "_I1A", _b())],
+    # LLK3 I1b extend-boundary fold: run_once reads _EXTEND_FOLD at each capture (0 native argmax, 1 fold, 2 + BF16 logits)
+    "SGLANG_Q38_EXTEND_FOLD": [("sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner", "_EXTEND_FOLD",
+                                lambda v: int(v or 0))],
+    # LLK3 PDL glue: every module that copies pdl_small.ENABLED / EARLY at import reads it again per launch
+    "SGLANG_Q38C_PDL_SMALL": [(m, "_PDL_SMALL", _b()) for m in _PDL_MODS],
+    "SGLANG_LLK3_PDL_EARLY": [(m, "_PDL_EARLY", _b()) for m in _PDL_EARLY_MODS],
+    "SGLANG_Q38_GATE_EARLY_PDL": [("sglang.kernels.ops.elementwise.elementwise", "_GATE_EARLY_PDL", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
