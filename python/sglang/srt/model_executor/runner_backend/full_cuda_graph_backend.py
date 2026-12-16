@@ -38,7 +38,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_replay_scope,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import get_bool_env_var
+from sglang.srt.utils import get_bool_env_var, host_trace
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _MOE_LOWM_FC2 = get_bool_env_var("SGLANG_Q38_MOE_LOWM_FC2")
@@ -257,8 +257,12 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         **kwargs,
     ) -> Any:
         shape_key = q38_ab.replay_key(shape_key, self._graphs)
+        if host_trace.ENABLED:
+            host_trace.gpu_mark(host_trace.GB)
         with graph_pool_replay_scope():
             self._graphs[shape_key].replay()
+        if host_trace.ENABLED:
+            host_trace.gpu_mark(host_trace.GE)
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:

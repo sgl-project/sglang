@@ -548,7 +548,11 @@ class _PostVerifyGraphs:
                 "track_indices" in slot.staged, slot.load_plan is not None,
             )
             slot.replay_attested = True
+        if host_trace.ENABLED:
+            host_trace.gpu_mark(host_trace.PB)
         slot.graph.replay()
+        if host_trace.ENABLED:
+            host_trace.gpu_mark(host_trace.PE)
         self._main_done.record()
         self._side_stream.wait_event(self._main_done)
         with torch.cuda.stream(self._side_stream):

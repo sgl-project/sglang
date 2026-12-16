@@ -78,6 +78,9 @@ GC0, GC1, RUSAGE = 40, 41, 42
     EXA, EXB,
 ) = range(43, 72)  # fmt: skip
 GPU_MARKS = (DRAFT0, DRAFTG, DRAFT1, VERIFY0, VERIFY1, EXT1)
+# GLUE2 probe: GPU events right before / after each decode graph replay (FullCudaGraphBackend) and the post-verify
+# main graph, so the eager GPU time between graphs is read with the profiler off.
+GB, GE, PB, PE = 72, 73, 74, 75
 
 _buf = array("q")
 _pass_start = 0
