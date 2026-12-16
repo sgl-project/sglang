@@ -18,6 +18,7 @@ namespace sglang {
 constexpr int32_t kE2MaxCopy = 20;
 constexpr int32_t kE2MaxQsa = 4;
 constexpr int32_t kE2Block = 128;
+constexpr int32_t kE2PagesPerThread = 4;
 constexpr int64_t kE2CopyEntries = 7;
 constexpr int64_t kE2ViewEntries = 5;
 constexpr int64_t kE2QsaEntries = 3 * kE2ViewEntries + 9 + 3 + 10;
@@ -242,12 +243,23 @@ SGL_DEVICE void e2_qsa(const E2Qsa& q, int32_t local) {
   }
   const int32_t row_width_pages = static_cast<int32_t>(q.r2t_stride / q.full_page);
   const int32_t limit = q.max_pages < row_width_pages ? q.max_pages : row_width_pages;
-  const int32_t idx = pb * kE2Block + static_cast<int32_t>(threadIdx.x);
-  if (idx < limit) {
-    const int32_t loc = static_cast<int32_t>(
-        e2_ld(q.r2t, token_row + static_cast<int64_t>(idx * q.full_page), static_cast<int32_t>(q.r2t_is64)));
-    const int32_t page = loc / q.full_page;
-    q.page_table[static_cast<int64_t>(row) * q.max_pages + idx] = page > 0 ? page : 0;
+  // kE2PagesPerThread independent loads in flight per thread (fewer CTAs per row, same entries)
+  int32_t loc[kE2PagesPerThread];
+#pragma unroll
+  for (int32_t k = 0; k < kE2PagesPerThread; ++k) {
+    const int32_t idx = (pb * kE2PagesPerThread + k) * kE2Block + static_cast<int32_t>(threadIdx.x);
+    loc[k] = idx < limit ? static_cast<int32_t>(e2_ld(
+                               q.r2t, token_row + static_cast<int64_t>(idx * q.full_page),
+                               static_cast<int32_t>(q.r2t_is64)))
+                         : 0;
+  }
+#pragma unroll
+  for (int32_t k = 0; k < kE2PagesPerThread; ++k) {
+    const int32_t idx = (pb * kE2PagesPerThread + k) * kE2Block + static_cast<int32_t>(threadIdx.x);
+    if (idx < limit) {
+      const int32_t page = loc[k] / q.full_page;
+      q.page_table[static_cast<int64_t>(row) * q.max_pages + idx] = page > 0 ? page : 0;
+    }
   }
 }
 
@@ -399,7 +411,7 @@ struct Eager2Prep {
           << "bad qsa job";
       CHECK_HOST(j.mode != 1 || j.extend_len > 0) << "mode 1 needs extend_len";
       if (j.rows <= 0) continue;
-      j.n_pb = static_cast<int32_t>(div_ceil(int64_t{j.max_pages}, int64_t{kE2Block}));
+      j.n_pb = static_cast<int32_t>(div_ceil(int64_t{j.max_pages}, int64_t{kE2Block} * kE2PagesPerThread));
       j.block_start = next;
       next += j.rows * j.n_pb;
       ++nq;
