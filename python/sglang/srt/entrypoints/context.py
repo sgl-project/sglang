@@ -265,6 +265,9 @@ class StreamingHarmonyContext(HarmonyContext):
 
         self.parser = get_streamable_parser_for_assistant()
         self.encoding = get_encoding()
+        # Reading the parser's messages rebuilds the whole list, so only look
+        # when a token that ends a message landed in the chunk.
+        self._message_end_tokens = frozenset(self.encoding.stop_tokens())
         self.last_tok = None
         self.num_processed_tokens = 0
         # Output tokens of the generation turns before the current one.
@@ -316,6 +319,9 @@ class StreamingHarmonyContext(HarmonyContext):
             for token_id in new_token_ids:
                 self.parser.process(token_id)
 
+            if any(token in self._message_end_tokens for token in new_token_ids):
+                self._record_unexecutable_tool_call()
+
         else:
             # Handle the case of tool output in direct message format
             assert len(output) == 1, "Tool output should be a single message"
@@ -331,8 +337,6 @@ class StreamingHarmonyContext(HarmonyContext):
             for tok in toks:
                 self.parser.process(tok)
             self.last_tok = toks[-1]
-
-        self._record_unexecutable_tool_call()
 
     def render_for_completion(self) -> list[int]:
         # now this list of tokens as next turn's starting tokens

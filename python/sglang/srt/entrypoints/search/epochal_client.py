@@ -97,9 +97,17 @@ def _extract_error_message(response_text: str) -> str:
 
 
 def _log_origin(url: str) -> str:
-    """Scheme and host only: a page URL can carry signed query parameters."""
-    parts = urlsplit(url)
-    return f"{parts.scheme}://{parts.netloc}" if parts.netloc else "<unknown host>"
+    """Scheme and host only: a page URL can carry credentials and a signed query.
+
+    ``netloc`` would keep the userinfo, and a malformed URL makes ``urlsplit``
+    (or ``hostname``) raise, which would abort the whole batch from a log line.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return "<invalid-url>"
+    return f"{parts.scheme}://{host}" if host else "<unknown-host>"
 
 
 def _page_error_message(page_error: Any) -> str:
