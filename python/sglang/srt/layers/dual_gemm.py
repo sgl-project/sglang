@@ -97,7 +97,6 @@ class DualGemm:
         (ModelSlim mixed precision); every path is then off."""
         assert prefill_only or activation == "swiglu", activation
         self.down_proj = down_proj
-        self.tp_size = get_parallel().tp_size
         self.max_tokens = 0
         self.activation = activation
         # None turns the small-batch dual GEMM off.
@@ -119,6 +118,9 @@ class DualGemm:
         self.enabled = (
             self.mode is not None or self.quack_prefill_min_tokens is not None
         )
+        # Only _select() reads it, and only when a path is on. CPU-only callers build
+        # MLPs before the parallel config is published.
+        self.tp_size = get_parallel().tp_size if self.enabled else 1
 
     def disable(self) -> None:
         """Turn every path off, for MLPs whose gate_up layout or activation differs."""
