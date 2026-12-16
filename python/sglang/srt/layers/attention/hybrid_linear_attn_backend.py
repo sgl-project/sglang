@@ -570,6 +570,10 @@ class MambaAttnBackendBase(AttentionBackend):
                     (req_slots,), dtype=torch.int64, device=self.device
                 )
                 m.mamba_track_mask_indices = torch.arange(req_slots, device=self.device)
+                # Alias to the static track buffer refilled before every replay;
+                # leaving this None would let track_conv_states_extend cache a
+                # detached fancy-indexed copy frozen at capture time.
+                m.conv_states_mask_indices = m.mamba_track_indices
                 m.track_conv_indices = torch.zeros(
                     (req_slots, self.conv_states_shape[-1]),
                     dtype=torch.int64,
@@ -605,6 +609,14 @@ class MambaAttnBackendBase(AttentionBackend):
         conv window to the padding slot 0 and checkpoint no state (their
         mamba_track_mask rows are False)."""
         track_mask = forward_batch.mamba_track_mask
+        if (
+            track_mask is None
+            or forward_batch.mamba_track_indices is None
+            or forward_batch.mamba_track_seqlens is None
+        ):
+            m.mamba_track_indices.zero_()
+            m.track_conv_indices.zero_()
+            return
         # At replay the batch's track tensors cover only its live requests. Zero the
         # rest: a stale conv index may lie past a smaller bucket's tokens.
         live = track_mask.shape[0]
@@ -631,7 +643,7 @@ class MambaAttnBackendBase(AttentionBackend):
             window_len, device=self.device
         )
         m.track_conv_indices[:live] = torch.minimum(
-            window.clamp(min=0), m.query_start_loc[-1] - 1
+            window.clamp(min=0), (m.query_start_loc[-1] - 1).clamp(min=0)
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
