@@ -293,9 +293,10 @@ class TestCosmos3AsyncTP(CustomTestCase):
         row.weight.copy_(torch.eye(4))
         column.weight.fill_(0.5)
         plan = cosmos3_async_tp._band_plan(len(hidden))
+        chunks = plan.producer_slices(len(hidden))
         activation, write = cosmos3_async_tp._prepare_projection(row, hidden, "bf16")
         output = torch.empty_like(hidden)
-        for chunk in plan.producer_slices(len(hidden)):
+        for chunk in chunks:
             write(activation[chunk], output[chunk])
         torch.testing.assert_close(
             output, row.apply_quant_method(hidden)[0], rtol=0, atol=0
@@ -303,8 +304,8 @@ class TestCosmos3AsyncTP(CustomTestCase):
 
         expected, _ = column(hidden)
         output = torch.empty_like(expected)
-        for band in (slice(0, 2), slice(2, 4), slice(4, 7)):
-            cosmos3_async_tp._write_column_rows(column, hidden[band], output[band])
+        for chunk in chunks:
+            cosmos3_async_tp._write_column_rows(column, hidden[chunk], output[chunk])
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
         attn.to_out = torch.nn.Sequential(row)
         self.assertIsNone(model.async_tp_mode)
@@ -369,6 +370,14 @@ class TestCosmos3AsyncTP(CustomTestCase):
             out=output,
         )
 
+    def test_publishes_each_actual_chunk(self):
+        # Five rows split into 2 + 2 + 1, so chunk 3 is already the final one.
+        for rows, expected in ((1, ()), (2, (1,)), (5, (1, 2)), (10560, (1, 2, 3))):
+            with self.subTest(rows=rows):
+                self.assertEqual(
+                    cosmos3_async_tp._band_plan(rows).publish_after, expected
+                )
+
     @torch.no_grad()
     def test_async_tp_plans_for_request_quality_and_step_precision(self):
         from sglang.multimodal_gen.runtime.models.dits import cosmos3video
@@ -414,10 +423,11 @@ class TestCosmos3AsyncTP(CustomTestCase):
             args.enable_async_tp = True
 
             plans = plan("lossless")
+            split = AsyncTpPlan(4, (1, 2, 3))
             self.assertEqual(plans[0].attention.precision, "bf16")
-            self.assertTrue(plans[0].attention.schedule.publish_after)
-            self.assertTrue(plans[0].down.schedule.publish_after)
-            self.assertFalse(plans[-1].down.schedule.publish_after)
+            self.assertEqual(plans[0].attention.schedule, split)
+            self.assertEqual(plans[0].down.schedule, split)
+            self.assertEqual(plans[-1].down.schedule, AsyncTpPlan(4))
             args.allow_bf16_reduced_precision_reduction = True
             vote.reset_mock()
             self.assertIsNone(plan("lossless"))
@@ -434,6 +444,13 @@ class TestCosmos3AsyncTP(CustomTestCase):
                     for layer_plan in plans:
                         self.assertEqual(layer_plan.attention.precision, precision)
                         self.assertEqual(layer_plan.down.precision, precision)
+                    if precision == "w8a8":
+                        self.assertEqual(plans[0].attention.schedule, split)
+                        self.assertEqual(plans[0].down.schedule, split)
+                    else:
+                        self.assertEqual(plans[0].attention.schedule, AsyncTpPlan(5))
+                        self.assertEqual(plans[0].down.schedule, AsyncTpPlan(4))
+                    self.assertEqual(plans[-1].down.schedule, AsyncTpPlan(4))
                     args.allow_bf16_reduced_precision_reduction = True
                     self.assertEqual(plan("high", controller), plans)
                     self.assertEqual(
@@ -450,7 +467,9 @@ class TestCosmos3AsyncTP(CustomTestCase):
         layer.register_forward_hook(lambda _, args, result: (result[0] * 2, None))
         hidden = torch.ones(2, 3, dtype=torch.bfloat16)
         expected = torch.full_like(hidden, 4)
-        output_plan = cosmos3_async_tp.ProjectionPlan("bf16", AsyncTpPlan(4, (1, 2)))
+        output_plan = cosmos3_async_tp.ProjectionPlan(
+            "bf16", cosmos3_async_tp._band_plan(len(hidden))
+        )
         for plan in (None, output_plan):
             with self.subTest(plan=plan):
                 actual = cosmos3_async_tp.cosmos3_row_parallel(
@@ -483,7 +502,8 @@ class TestCosmos3AsyncTP(CustomTestCase):
         projected = []
 
         def consume(callback):
-            for region in (slice(0, 2), slice(2, 4), slice(4, 8)):
+            for start in range(0, 8, 2):
+                region = slice(start, start + 2)
                 callback(
                     region,
                     PartialSum(partial[region] - 1, torch.ones_like(partial[region])),
@@ -507,7 +527,7 @@ class TestCosmos3AsyncTP(CustomTestCase):
         bands = SimpleNamespace(consume=consume)
         with mock.patch.object(cosmos3_async_tp, "_write_column_rows", write_rows):
             output = cosmos3_async_tp.project_ready_rows(bands, norm, column, residual)
-        self.assertEqual(projected, [2, 2, 4])
+        self.assertEqual(projected, [2, 2, 2, 2])
         torch.testing.assert_close(output, expected[..., :2] * 2, rtol=0, atol=0)
 
 

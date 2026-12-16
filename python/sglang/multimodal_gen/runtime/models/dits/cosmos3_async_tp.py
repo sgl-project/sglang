@@ -50,8 +50,10 @@ class Tp2Plan(NamedTuple):
 
 
 def _band_plan(rows: int) -> AsyncTpPlan:
-    # The final chunk is always published, including for one or two rows.
-    return AsyncTpPlan(4, tuple(i for i in (1, 2) if i < rows))
+    plan = AsyncTpPlan(4)
+    # Publish every actual chunk. The final publication is implicit.
+    num_chunks = len(plan.producer_slices(rows))
+    return AsyncTpPlan(plan.chunks, tuple(range(1, num_chunks)))
 
 
 def _has_hooks(module):
