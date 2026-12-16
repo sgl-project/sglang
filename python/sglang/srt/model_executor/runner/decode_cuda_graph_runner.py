@@ -270,6 +270,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     ``_init_capture_attn_metadata``, ``_run_in_graph_metadata_prep``,
     ``_run_capture_tail_hooks``, ``_glue_key``, ``_take_staged_inputs``,
     ``_init_replay_attn_metadata`` and ``_process_output_after_replay``.
+    Target runners can override ``_keeps_verify_input_ids_private`` to opt in to
+    in-place verify IDs independently of their staged metadata slots.
     """
 
     _restage_skip = False
@@ -587,16 +589,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else None
         )
         private_slots = self._private_input_slots()
-        # The DSpark target runner supplies its early-staged metadata slots.
-        # Keep the draft graph output private alongside those slots.
         if (
-            {"positions", "out_cache_loc", "seq_lens", "req_pool_indices"}
-            <= private_slots
-            and envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get()
+            envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get()
             and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
             and not self.model_runner.is_draft_worker
             and self.model_runner.spec_algorithm.is_dspark()
             and not self.ragged_verify_mode
+            and self._keeps_verify_input_ids_private(private_slots)
         ):
             private_slots = private_slots | {"input_ids"}
         self.private_input_ids = "input_ids" in private_slots
@@ -684,6 +683,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _private_input_slots(self) -> frozenset:
         """Input slots kept out of the process-wide shared buffer pool."""
         return frozenset()
+
+    def _keeps_verify_input_ids_private(self, private_slots: frozenset) -> bool:
+        """Whether the target runner supports writing verify IDs in place."""
+        # Keep existing DSpark plugins working until they override this hook.
+        return {"positions", "out_cache_loc", "seq_lens", "req_pool_indices"} <= (
+            private_slots
+        )
 
     def _next_token_logits_buffer_capacity_rows(self, max_num_tokens: int) -> int:
         """Rows reserved for the largest shared logits output."""
