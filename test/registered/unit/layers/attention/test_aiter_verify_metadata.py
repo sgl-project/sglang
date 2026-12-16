@@ -1,4 +1,5 @@
-"""AITER backend on CPU: decode workspace, unified-verify metadata, DCP verify shard."""
+"""AITER backend on CPU: decode workspace, unified-verify metadata, DCP verify shard,
+the deterministic MLA decode startup check."""
 
 import unittest
 from types import SimpleNamespace
@@ -11,9 +12,10 @@ from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp import planner as dcp_planner
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.kernels.aiter_mla_prefill import init_mla_prefill_backend
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _BATCH_SIZE = 2
 
@@ -77,7 +79,7 @@ def _dcp_verify_backend(asm_cprr):
 class TestAiterPrefixChunkKvPacking(CustomTestCase):
     def test_fp8_packing_needs_ps_metadata_on_every_chunk(self):
         """A chunk without PS metadata runs on bf16 varlen, so one such chunk keeps every chunk's K/V bf16."""
-        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
+        backend = init_mla_prefill_backend()
         k_nope = torch.randn(5, 2, 4, dtype=torch.bfloat16)
         # forward_mha passes one shared rope key per token for the hook to broadcast.
         k_pe = torch.randn(5, 1, 3, dtype=torch.bfloat16)
@@ -138,7 +140,7 @@ class TestAiterExtendedMlaFp8PrefillHeads(CustomTestCase):
     def test_head_count_follows_the_aiter_probe_on_the_extended_paths(self):
         """12 heads run natively only when AITER reports the instance and the paths are extended;
         otherwise they pad up to the static table's 16."""
-        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
+        backend = init_mla_prefill_backend()
         for supported, extended, expected in (
             (True, True, 12),
             (False, True, 16),
@@ -179,10 +181,7 @@ class TestAiterExtendedMlaFp8PrefillHeads(CustomTestCase):
 class TestAiterKeylessPrefixChunkMetadata(CustomTestCase):
     def _chunk_metadatas(self, *, chunk_lens, extended):
         extend_lens = [3, 2, 4]
-        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
-        backend.device = torch.device("cpu")
-        backend.use_fp8_prefill_attn = True
-        backend.mla_fp8_prefill_extended = extended
+        backend = init_mla_prefill_backend(extended=extended)
         backend.forward_metadata = SimpleNamespace(
             qo_indptr=torch.tensor([0, 3, 5, 9], dtype=torch.int32),
             max_q_len=max(extend_lens),
@@ -293,6 +292,43 @@ class TestAiterDcpVerifyGraphReplay(CustomTestCase):
         self.assertEqual(
             self._replay_shard_lens(asm_cprr=False), _rank0_shard_lens(_DCP_SEQ_LENS)
         )
+
+
+class TestDeterministicMlaDecodeCheck(CustomTestCase):
+    """Deterministic inference runs aiter MLA decode with a fixed split count only
+    where it was measured batch-invariant: 16 heads per GPU after padding, bf16
+    activations and a bf16 KV cache."""
+
+    @staticmethod
+    def _check(heads=16, input_dtype=torch.bfloat16, kv_dtype=torch.bfloat16):
+        aiter_backend._check_deterministic_mla_decode(
+            num_head=heads,
+            kernel_num_head_padded=heads,
+            input_dtype=input_dtype,
+            kv_cache_dtype=kv_dtype,
+        )
+
+    def test_sixteen_heads_bf16_pass(self):
+        self._check()
+
+    def test_other_head_counts_are_refused(self):
+        for heads in (32, 64, 128):
+            with self.subTest(heads=heads):
+                with self.assertRaisesRegex(ValueError, "only with 16 attention heads"):
+                    self._check(heads=heads)
+
+    def test_non_bf16_dtypes_are_refused(self):
+        # --dtype float16 with --kv-cache-dtype auto or bf16, and an fp8 KV cache.
+        for input_dtype, kv_dtype in (
+            (torch.float16, torch.float16),
+            (torch.float16, torch.bfloat16),
+            (torch.bfloat16, torch.float16),
+            (torch.bfloat16, torch.float8_e4m3fn),
+            (torch.bfloat16, torch.float8_e4m3fnuz),
+        ):
+            with self.subTest(input_dtype=input_dtype, kv_dtype=kv_dtype):
+                with self.assertRaisesRegex(ValueError, "bf16 activations"):
+                    self._check(input_dtype=input_dtype, kv_dtype=kv_dtype)
 
 
 if __name__ == "__main__":

@@ -16,12 +16,12 @@ _RUNNABLE = is_hip() and torch.cuda.is_available()
 if _RUNNABLE:
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
     from sglang.srt.layers.attention.aiter_backend import (
-        AiterAttnBackend,
         ForwardMetadata,
         _aiter_has_mla_reduce_v1_instance,
     )
     from sglang.srt.layers.attention.merge_state import merge_state
     from sglang.srt.utils import is_gfx95_supported
+    from sglang.test.kernels.aiter_mla_prefill import init_mla_prefill_backend
 
     _RUNNABLE = is_gfx95_supported()
 
@@ -32,16 +32,9 @@ KIMI_K3_TP8_HEADS = 12
 
 
 def _backend(num_heads, q_lens, extended=True):
-    backend = object.__new__(AiterAttnBackend)
-    backend.device = torch.device("cuda")
-    backend.input_dtype = torch.bfloat16
-    backend._arange_buf = None
-    backend.use_fp8_prefill_attn = True
-    backend.mla_fp8_prefill_extended = extended
-    backend.fp8_prefill_num_head = backend.check_fp8_prefill_num_head(
-        num_head=num_heads, num_kv_head=num_heads, v_head_dim=V_HEAD, ask_aiter=extended
+    backend = init_mla_prefill_backend(
+        device="cuda", num_heads=num_heads, extended=extended
     )
-    backend.fp8_prefill_num_kv_head = backend.fp8_prefill_num_head
     qo_indptr = torch.zeros(len(q_lens) + 1, dtype=torch.int32)
     qo_indptr[1:] = torch.tensor(q_lens).cumsum(0)
     backend.forward_metadata = ForwardMetadata(
