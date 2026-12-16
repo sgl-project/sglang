@@ -537,15 +537,13 @@ def get_lm_head_pruned_lens(
     or None if lm_head pruning is not applicable for this batch.
 
     Pruning rules:
+    - Prefill-only position readouts: one row per selected position
     - Extend without logprobs: 1 token per sequence
     - Extend with logprobs: max(extend_len - logprob_start_len, 1) per sequence
     - Decode / target_verify / draft_extend_v2: no pruning
 
-    IMPORTANT: This must stay in sync with LogitsProcessor._get_pruned_states()
-    in sglang/srt/layers/logits_processor.py, which determines how many tokens
-    per sequence are passed to lm_head. If the pruning conditions or lengths
-    there change, this function must be updated to match, otherwise the
-    lm_head LoRA will operate on incorrectly shaped inputs.
+    Match the per-sequence rows sent to lm_head by LogitsProcessor.forward()
+    and its pruning paths.
     """
     lm_head_pruning = (
         forward_batch.forward_mode.is_extend()
@@ -555,6 +553,14 @@ def get_lm_head_pruned_lens(
 
     if not lm_head_pruning:
         return None
+
+    if forward_batch.is_prefill_only:
+        if forward_batch.token_indices_to_pool is not None:
+            return [len(indices) for indices in forward_batch.token_indices_to_pool]
+        if forward_batch.multi_item_delimiter_indices is not None:
+            return [
+                len(indices) for indices in forward_batch.multi_item_delimiter_indices
+            ]
 
     if forward_batch.return_logprob:
         pruned_lens = []

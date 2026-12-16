@@ -92,6 +92,41 @@ class TestLSECombineTritonVsCPU(CustomTestCase):
     def test_n4_large_head_dim(self):
         self._run_combine_test(N=4, B=8, H_local=8, D=512, is_base_e=True)
 
+    def test_non_contiguous_recv_lse_return_lse(self):
+        """out_lse uses its own strides rather than non-contiguous recv_lse strides."""
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+        from sglang.test.kernels.dcp import lse_weighted_combine_cpu
+
+        torch.manual_seed(42)
+        N, B, H_local, D = 2, 4, 8, 64
+        partial_outputs = torch.randn(
+            N, B, H_local, D, device=self.device, dtype=torch.bfloat16
+        )
+        # Transposed/non-contiguous recv_lse so recv_lse.stride(1) != out_lse.stride(0).
+        raw_lse = torch.randn(N, H_local, B, device=self.device, dtype=torch.float32)
+        recv_lse = raw_lse.transpose(1, 2)
+        assert not recv_lse.is_contiguous()
+
+        cpu_out = lse_weighted_combine_cpu(
+            partial_outputs.cpu(),
+            recv_lse.cpu(),
+            is_lse_base_on_e=True,
+        )
+        cpu_lse = torch.logsumexp(recv_lse.cpu().float(), dim=0)
+        triton_out, triton_lse = dcp_lse_combine_triton(
+            partial_outputs,
+            recv_lse,
+            is_lse_base_on_e=True,
+            return_lse=True,
+        )
+
+        torch.testing.assert_close(
+            triton_out.float().cpu(), cpu_out.float(), atol=1e-2, rtol=1e-2
+        )
+        torch.testing.assert_close(
+            triton_lse.float().cpu(), cpu_lse.float(), atol=1e-5, rtol=1e-4
+        )
+
     def test_flashmla_natural_log_lse_correction(self):
         """Natural-log LSEs log(2), log(8) give an 8/10 local weight."""
         from sglang.kernels.ops.attention.dcp_kernels import correct_attn_out
@@ -254,6 +289,7 @@ class TestLSEBaseByBackend(CustomTestCase):
 
         self.assertTrue(is_mla_dcp_lse_base_on_e("flashmla"))
         self.assertTrue(is_mla_dcp_lse_base_on_e("cutedsl_mla"))
+        self.assertTrue(is_mla_dcp_lse_base_on_e("fa3"))
         self.assertFalse(is_mla_dcp_lse_base_on_e("flashinfer_mla"))
         self.assertFalse(is_mla_dcp_lse_base_on_e("trtllm_mla"))
         self.assertFalse(is_mla_dcp_lse_base_on_e(None))

@@ -330,7 +330,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self.cfg_cpu_group = self.cfg_group.cpu_group
         self.pp_group = get_pp_group()
         self.pp_cpu_group = self.pp_group.cpu_group
-        self._realtime_sessions = RealtimeSessionCache(max_sessions=1)
+        # keep video streams single-session; action policies share the Praxis LRU limit
+        budget = server_args.action_session_gpu_budget_mib
+        self._realtime_sessions = RealtimeSessionCache(
+            max_sessions=32
+            if server_args.pipeline_config.task_type.is_action_gen()
+            else 1,
+            max_bytes=budget * 1024**2 if budget is not None else None,
+        )
         self.memory_occupation: MemoryOccupationController | None = None
         self._async_output_save = (
             server_args.async_output_save
@@ -515,12 +522,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # apply layerwise offload after lora is applied while building LoRAPipeline
         # otherwise empty offloaded weights could fail lora converting
         if self.server_args.has_layerwise_offload_components():
+            residency_manager = get_global_component_residency_manager(
+                self.pipeline, self.server_args
+            )
             configure_layerwise_offload_modules(
                 self.pipeline.modules,
                 self.server_args,
-                pin_budget=get_global_component_residency_manager(
-                    self.pipeline, self.server_args
-                ).host_pin_budget,
+                pin_budget=residency_manager.host_pin_budget,
+                use_dtypes=residency_manager.declared_use_dtypes(),
                 component_names=(
                     None
                     if self.server_args.component_residency is not None
@@ -911,7 +920,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             for metrics in output_metrics:
                 metrics.total_duration_ms = duration_ms
 
-            if defer_finalize and self._can_defer_finalize(req):
+            if (
+                defer_finalize
+                and not req.extra.get("action_session")
+                and self._can_defer_finalize(req)
+            ):
                 done_event = torch.get_device_module().Event()
                 done_event.record()
                 self._deferred_finalize = partial(
@@ -930,6 +943,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     output_metrics=output_metrics,
                     deferred=False,
                 )
+                if req.extra.get("action_session") and not output_batch.error:
+                    self._realtime_sessions.commit_actions(log_reqs)
         except RequestCancelledError as e:
             if propagate_forward_errors and forward_failed:
                 raise
