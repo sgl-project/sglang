@@ -10,12 +10,18 @@ from typing import Literal
 
 import msgspec
 import torch
+from sglang_activation_monitor_core.checkpoint import (
+    covariance_tensor_shapes,
+)
 from sglang_activation_monitor_core.checkpoint import load_checkpoint as load_artifact
 from sglang_activation_monitor_core.checkpoint import (
     mlp_tensor_shapes,
     validate_tensors,
 )
 from sglang_activation_monitor_core.linear import LinearProjection
+from sglang_activation_monitor_core.schemas import (
+    CovarianceCheckpoint as BaseCovarianceCheckpoint,
+)
 from sglang_activation_monitor_core.schemas import (
     LinearCheckpoint,
 )
@@ -32,12 +38,9 @@ class OutputSpec(BaseOutputSpec, forbid_unknown_fields=True):
     pass
 
 
-def _validate_specs(config):
-    if len(config.tap_ids) != 1 or not config.tap_ids[0]:
+def _validate_tap(tap_ids):
+    if len(tap_ids) != 1 or not tap_ids[0]:
         raise ValueError("Sidecar probes require one nonempty activation tap")
-    validate_monitor_specs(config.tap_ids, config.outputs)
-    if Path(config.weights).is_absolute():
-        raise ValueError("Probe weights must be relative to the checkpoint")
 
 
 class MLPCheckpoint(BaseMLPCheckpoint):
@@ -46,11 +49,24 @@ class MLPCheckpoint(BaseMLPCheckpoint):
     outputs: tuple[OutputSpec, ...]
 
     def __post_init__(self):
-        _validate_specs(self)
+        _validate_tap(self.tap_ids)
         super().__post_init__()
 
     def tensor_shapes(self):
         return mlp_tensor_shapes(self)
+
+
+class CovarianceCheckpoint(BaseCovarianceCheckpoint):
+    """Keep the sidecar's strict output metadata and single nonempty tap."""
+
+    outputs: tuple[OutputSpec, ...]
+
+    def __post_init__(self):
+        _validate_tap(self.tap_ids)
+        super().__post_init__()
+
+    def tensor_shapes(self):
+        return covariance_tensor_shapes(self)
 
 
 class ProbeCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
@@ -76,7 +92,10 @@ class ProbeCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
     query_scale_exponent: float = 0.1
 
     def __post_init__(self):
-        _validate_specs(self)
+        _validate_tap(self.tap_ids)
+        validate_monitor_specs(self.tap_ids, self.outputs)
+        if Path(self.weights).is_absolute():
+            raise ValueError("Probe weights must be relative to the checkpoint")
         if min(self.hidden_size, self.feature_size, self.memory_size) <= 0:
             raise ValueError("Probe dimensions must be positive")
         if not math.isfinite(self.rms_epsilon) or self.rms_epsilon <= 0:
@@ -132,7 +151,7 @@ class ProbeCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
 
 @dataclass(frozen=True)
 class LoadedCheckpoint:
-    config: ProbeCheckpoint | MLPCheckpoint | LinearCheckpoint
+    config: ProbeCheckpoint | MLPCheckpoint | LinearCheckpoint | CovarianceCheckpoint
     weights: dict[str, torch.Tensor]
     config_digest: str
     weights_digest: str
@@ -149,9 +168,11 @@ def load_checkpoint(path: str | Path) -> LoadedCheckpoint:
     path = Path(path)
     raw = (path / "config.json").read_bytes()
     metadata = msgspec.json.decode(raw, type=dict)
-    schema = {"linear": LinearCheckpoint, "mlp": MLPCheckpoint}.get(
-        metadata.get("architecture"), ProbeCheckpoint
-    )
+    schema = {
+        "linear": LinearCheckpoint,
+        "mlp": MLPCheckpoint,
+        "covariance": CovarianceCheckpoint,
+    }.get(metadata.get("architecture"), ProbeCheckpoint)
     config, weights, config_digest, digest = load_artifact(
         path, schema, raw=raw, description="Probe"
     )
