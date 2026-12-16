@@ -1734,11 +1734,19 @@ class _FakeToolServer:
         yield self.browser
 
 
-def _browsing_serving(browser):
+def _browsing_serving(browser, *turns, stream=False):
+    """A gpt-oss stack that renders one Harmony turn per generation request."""
     serving = make_serving(model_type="gpt_oss")
     serving.use_harmony = True
     serving.supports_browsing = True
     serving.tool_server = _FakeToolServer(browser)
+    remaining = list(turns)
+
+    async def generate_request(adapted_request, raw_request=None):
+        for chunk in _harmony_turn_chunks(remaining.pop(0), stream=stream):
+            yield chunk
+
+    serving.tokenizer_manager.generate_request = generate_request
     return serving
 
 
@@ -1752,24 +1760,6 @@ def _browser_call_ids(recipient, arguments):
     )
 
 
-def _final_answer_ids(text="Here is the answer."):
-    return _harmony_turn_ids(
-        Message.from_role_and_content(Role.ASSISTANT, text).with_channel("final")
-    )
-
-
-def _replay_turns(serving, turns, *, stream):
-    """Render one Harmony turn per generation request, as the engine would."""
-    remaining = list(turns)
-
-    async def generate_request(adapted_request, raw_request=None):
-        output_ids = remaining.pop(0)
-        for chunk in _harmony_turn_chunks(output_ids, stream=stream):
-            yield chunk
-
-    serving.tokenizer_manager.generate_request = generate_request
-
-
 def _browse_request(**fields):
     fields.setdefault("tools", [{"type": "web_search"}])
     return ResponsesRequest(model="x", input="what is sglang?", store=False, **fields)
@@ -1777,38 +1767,38 @@ def _browse_request(**fields):
 
 def test_a_tool_call_replayed_from_history_is_not_dispatched():
     """A follow-up replays a previous response that can itself end in a refused
-    browser.search; only a call this request generated may be dispatched."""
+    browser.search; only a call this request generated may be dispatched, and a
+    replayed one is not charged to this request's max_tool_calls either."""
     history = [
         Message.from_role_and_content(Role.USER, "what is sglang?"),
         Message.from_role_and_content(Role.ASSISTANT, '{"query": "sglang"}')
         .with_channel("analysis")
         .with_recipient("browser.search"),
     ]
-
-    context = HarmonyContext(list(history), {"browser": Mock()})
+    context = HarmonyContext(history, {"browser": Mock()}, max_tool_calls=0)
     assert not context.need_builtin_tool_call()
+
     # A turn that hits its token cap before completing a message changes nothing.
     context.append_output(
         {"output_ids": [], "meta_info": {"finish_reason": {"type": "length"}}}
     )
     assert not context.need_builtin_tool_call()
-
-    # Nor is the replayed call counted against this request's budget.
-    budgeted = HarmonyContext(list(history), {"browser": Mock()}, max_tool_calls=0)
-    budgeted.append_output({"output_ids": [], "meta_info": {}})
-    assert budgeted.unexecuted_tool_calls == set()
-    assert not budgeted.ends_with_unexecuted_tool_call()
+    assert context.unexecuted_tool_calls == set()
+    assert not context.ends_with_unexecuted_tool_call()
 
 
 def test_harmony_browser_result_continues_a_non_streaming_response():
     """The parser cannot resume past the <|call|> that ended a tool-call turn,
     so the turn after a tool result has to start on a fresh one."""
     browser = _FakeBrowserTool()
-    serving = _browsing_serving(browser)
-    _replay_turns(
-        serving,
-        [_browser_call_ids("browser.search", {"query": "sglang"}), _final_answer_ids()],
-        stream=False,
+    serving = _browsing_serving(
+        browser,
+        _browser_call_ids("browser.search", {"query": "sglang"}),
+        _harmony_turn_ids(
+            Message.from_role_and_content(
+                Role.ASSISTANT, "Here is the answer."
+            ).with_channel("final")
+        ),
     )
 
     response = asyncio.run(serving.create_responses(_browse_request()))
@@ -1828,11 +1818,8 @@ def test_an_undispatched_tool_call_is_not_reported_as_completed():
     with no answer behind it."""
     for fields in ({"tools": []}, {"max_tool_calls": 0}):
         browser = _FakeBrowserTool()
-        serving = _browsing_serving(browser)
-        _replay_turns(
-            serving,
-            [_browser_call_ids("browser.search", {"query": "sglang"})],
-            stream=False,
+        serving = _browsing_serving(
+            browser, _browser_call_ids("browser.search", {"query": "sglang"})
         )
 
         response = asyncio.run(serving.create_responses(_browse_request(**fields)))
@@ -1851,13 +1838,10 @@ def test_streaming_stops_at_max_tool_calls_without_claiming_completion():
     """max_tool_calls=1 against a model that searches and then opens a page:
     the second call never runs, so the stream must not report it completed."""
     browser = _FakeBrowserTool()
-    serving = _browsing_serving(browser)
-    _replay_turns(
-        serving,
-        [
-            _browser_call_ids("browser.search", {"query": "sglang"}),
-            _browser_call_ids("browser.open", {"cursor": 1}),
-        ],
+    serving = _browsing_serving(
+        browser,
+        _browser_call_ids("browser.search", {"query": "sglang"}),
+        _browser_call_ids("browser.open", {"cursor": 1}),
         stream=True,
     )
     request = _browse_request(stream=True, max_tool_calls=1)
@@ -1883,17 +1867,13 @@ def test_streaming_stops_at_max_tool_calls_without_claiming_completion():
 def test_web_search_filters_are_rejected_instead_of_dropped():
     """The built-in browser cannot honor filters.allowed_domains, so a request
     carrying one must fail instead of searching the whole web."""
-    serving = make_serving()
-    serving.use_harmony = True
-    serving.supports_browsing = True
-    request = ResponsesRequest(
-        model="x",
-        input="Weather?",
-        store=False,
-        tools=[{"type": "web_search", "filters": {"allowed_domains": ["sglang.io"]}}],
+    serving = _browsing_serving(_FakeBrowserTool())
+    request = _browse_request(
+        tools=[{"type": "web_search", "filters": {"allowed_domains": ["sglang.io"]}}]
     )
 
     response = asyncio.run(serving.create_responses(request))
+
     assert isinstance(response, ORJSONResponse)
     assert response.status_code == 400
     error = meteorjson.loads(response.body)["error"]
