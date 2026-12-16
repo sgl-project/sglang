@@ -17,6 +17,8 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     CustomTestCase,
@@ -28,10 +30,26 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod  # noqa: E402
+from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
+from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
+    PauseState,
+)
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def _cpu_stage(rank):
+    stage = SchedulerPPMixin()
+    stage.device = "cpu"
+    stage.device_module = torch.cpu
+    stage.schedule_stream = stage.copy_stream = torch.cpu.current_stream()
+    stage.copy_stream_ctx = nullcontext()
+    stage.pp_group = SimpleNamespace(is_first_rank=rank == 0, is_last_rank=rank == 1)
+    stage._pp_prep_batch_result = lambda *args: pp_mod.GenerationBatchResult()
+    return stage
 
 
 def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
@@ -40,23 +58,16 @@ def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
     Fences on this rank's own forward show up as ("wait", "own-forward").
     """
     ops = []
-    scheduler = SchedulerPPMixin()
+    scheduler = _cpu_stage(pp_rank)
     scheduler._pp_spec_relay = spec_relay
-    scheduler.pp_group = SimpleNamespace(is_first_rank=pp_rank == 0)
     scheduler.launch_event = "own-forward"
     scheduler.pp_comm_stream_ctx = nullcontext()
-    scheduler.schedule_stream = None
-    scheduler.copy_stream = SimpleNamespace(
-        wait_stream=lambda stream: None, wait_event=lambda event: None
-    )
-    scheduler.copy_stream_ctx = nullcontext()
     scheduler.device_module = SimpleNamespace(
         Event=lambda: SimpleNamespace(record=lambda stream: None),
         current_stream=lambda: SimpleNamespace(
             wait_event=lambda event: ops.append(("wait", event))
         ),
     )
-    scheduler._pp_prep_batch_result = lambda *args: SimpleNamespace(logits_output=None)
 
     def send(*args):
         ops.append(("send", send_msg))
@@ -130,111 +141,100 @@ class TestPPOutputExchangeOrder(CustomTestCase):
                     self.assertNotIn(("wait", "own-forward"), ops)
 
 
+def _middle_chunk():
+    return ScheduleBatch(
+        reqs=[object()],
+        forward_mode=ForwardMode.EXTEND,
+        contains_last_prefill_chunk=False,
+    )
+
+
 class TestLMCachePPOutputOrder(CustomTestCase):
-    def test_stages_retire_the_same_output_before_cache_sync(self):
-        # A ring send can wait for a recv in the next iteration. LMCache's
-        # readiness and STORE reductions prevent either stage getting there.
+    def test_output_exchange_does_not_cross_cache_sync(self):
+        # A mismatched rendezvous means one stage needs its peer to advance
+        # past a cache collective or a proxy receive before it can proceed.
         for depth in (0, 1):
-            for rank in (0, 1):
-                with (
-                    self.subTest(depth=depth, rank=rank),
-                    published_topology(
-                        role="scheduler",
-                        ranks={"world_rank": rank},
-                        pp_size=2,
-                        pp_async_batch_depth=depth,
-                        enable_lmcache=True,
-                    ),
-                ):
-                    self._run_stage(rank, depth)
+            with self.subTest(depth=depth):
+                self.assertEqual(self._trace(0, depth), self._trace(1, depth))
 
-    def _run_stage(self, rank, depth):
-        stage = SchedulerPPMixin()
-        stage.device = "cpu"
+    def _trace(self, rank, depth):
+        ops = []
+        stage = _cpu_stage(rank)
+        stage.pause_state = PauseState()
+        stage.spec_algorithm = SpeculativeAlgorithm.NONE
         stage.token_to_kv_pool_allocator = None
-        stage.spec_algorithm = mock.Mock()
-        stage.spec_algorithm.is_none.return_value = True
-        stage.pp_group = mock.Mock(is_first_rank=rank == 0, is_last_rank=rank == 1)
-        stage.device_module = mock.Mock()
-        stage.schedule_stream = mock.Mock()
-        stage.copy_stream = mock.Mock()
-        stage.copy_stream_ctx = nullcontext()
-        stage.pause_state = mock.Mock()
         stage.invariant_checker = mock.Mock()
-        stage._pp_ingest_requests = mock.Mock(return_value=[])
-        stage._pp_send_reqs_to_next_stage = mock.Mock(return_value=[])
-        stage._pp_recv_proxy_tensors = mock.Mock()
-        stage._pp_apply_war_barrier = mock.Mock()
-        stage._pp_send_dict_to_next_stage = mock.Mock(
-            side_effect=AssertionError("ring send")
-        )
-        stage._pp_recv_dict_from_prev_stage = mock.Mock(
-            side_effect=AssertionError("ring recv")
-        )
-        events = []
-        target = SimpleNamespace(forward_mode=ForwardMode.DECODE)
-        # The second launch overlaps the first retirement. A pure prefill
-        # chunk skips communication but must still drain its queued result.
-        chunk = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            reqs=[object()],
-            pp_linker_load=False,
-            contains_last_prefill_chunk=False,
-            return_logprob=False,
-        )
-        batches = [target] + [None] * depth + [chunk] + [None] * (depth + 1)
-        stage.increment_scheduler_iterations = mock.Mock(
-            side_effect=[None] * len(batches) + [StopIteration]
-        )
-        stage.get_next_batch_to_run = mock.Mock(
-            side_effect=[
-                SimpleNamespace(running_batch=None, batch_to_run=batch)
-                for batch in batches
-            ]
+        stage.increment_scheduler_iterations = lambda: None
+        stage._pp_ingest_requests = list
+        stage._pp_send_reqs_to_next_stage = lambda reqs: []
+        stage._pp_apply_war_barrier = lambda: None
+
+        # Slot 0 skips output. Slot 1 retires while a new chunk needs a proxy.
+        chunk = _middle_chunk()
+        decode = ScheduleBatch(reqs=[object()], forward_mode=ForwardMode.DECODE)
+        batches = iter(
+            [chunk, decode] + [None] * depth + [chunk] + [None] * (depth + 1)
         )
 
-        def launch(mb_id, batch, proxy, metadata, queue):
-            events.append("forward")
+        def schedule(**kwargs):
+            batch = next(batches)
+            ops.append("ready")
+            return SimpleNamespace(running_batch=None, batch_to_run=batch)
+
+        def launch(slot, batch, proxy, metadata, queue):
+            tensors = pp_mod.PPProxyTensors({"slot": slot})
             if rank == 1:
-                queue.append((mock.Mock(), SimpleNamespace(tensors={"slot": mb_id})))
-            return mock.Mock(), mock.Mock()
+                queue.append((torch.cpu.Event(), tensors))
+            result = pp_mod.GenerationBatchResult(
+                pp_hidden_states_proxy_tensors=tensors
+            )
+            return result, None
 
         def broadcast(payload, src):
-            self.assertEqual(src, 1)
-            self.assertEqual(payload, {"slot": 0} if rank == 1 else None)
-            events.append("broadcast")
-            return {"slot": 0}
+            ops.append(("output", src))
+            self.assertEqual(payload, {"slot": 1} if rank == src else None)
+            return {"slot": 1}
 
+        def send(tensors, msg_type, **kwargs):
+            ops.append((msg_type, rank))
+            return []
+
+        def recv(expected_kind, **kwargs):
+            ops.append((expected_kind, 1 - rank))
+            return {"slot": 1}, None
+
+        stage.get_next_batch_to_run = schedule
         stage._pp_launch_batch = launch
-        stage._pp_send_proxy_to_next_stage = lambda result: events.append("proxy")
+        stage.attn_tp_group = None
         stage.pp_group.broadcast_tensor_dict = broadcast
-        stage._pp_prep_batch_result = lambda *args: SimpleNamespace(logits_output=None)
-        stage._pp_process_batch_result = lambda *args: events.append("retire")
-        stage._pp_make_skip_output_result = mock.Mock(
-            return_value=(None, None, mock.Mock())
+        stage._pp_send_dict_to_next_stage = send
+        stage._pp_recv_typed_dict = recv
+        stage.process_batch_result = lambda batch, result: ops.append(
+            ("store", batch.forward_mode)
         )
         with (
+            published_topology(
+                role="scheduler",
+                ranks={"world_rank": rank},
+                pp_size=2,
+                pp_async_batch_depth=depth,
+                enable_lmcache=True,
+            ),
             envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.override(True),
             self.assertRaises(StopIteration),
         ):
-            SchedulerPPMixin.event_loop_pp.__wrapped__(stage)
-        forward = ["forward", "proxy"] if rank == 0 else ["forward"]
-        self.assertEqual(events, forward * 2 + ["broadcast", "retire", "retire"])
-        stage._pp_make_skip_output_result.assert_called_once_with(chunk, None)
+            stage.event_loop_pp.__wrapped__(stage)
+        self.assertEqual(ops.count(("store", ForwardMode.DECODE)), 1)
+        self.assertEqual(ops.count(("output", 1)), 1)
         self.assertFalse(stage.last_rank_comm_queue)
+        return ops
 
 
 class TestPPOutputSkipWhileCapturingRoutedExperts(CustomTestCase):
     def test_middle_prefill_chunks_keep_their_output_message(self):
         """The output message carries a chunk's routed experts to the first
         stage; skipping it returns zeros for that chunk's tokens."""
-        middle_chunk = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            reqs=[object()],
-            pp_linker_load=False,
-            contains_last_prefill_chunk=False,
-            return_logprob=False,
-        )
+        middle_chunk = _middle_chunk()
         with envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.override(True):
             for capturing in (False, True):
                 features = SimpleNamespace(enable_return_routed_experts=capturing)
