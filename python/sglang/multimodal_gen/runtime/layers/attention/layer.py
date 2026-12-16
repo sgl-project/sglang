@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import functools
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from typing import Literal, Type
 
@@ -2401,6 +2401,48 @@ class USPAttention(nn.Module):
                 is_causal=False,
                 scale=self.softmax_scale,
             ).transpose(1, 2)
+
+    def forward_ulysses_kv_prefix(
+        self,
+        q: torch.Tensor,
+        k_prefix: torch.Tensor,
+        v_prefix: torch.Tensor,
+        project_k: Callable[[], torch.Tensor],
+        project_v: Callable[[], torch.Tensor],
+        ctx_attn_metadata,
+    ) -> torch.Tensor:
+        """Overlap target projections and Ulysses exchanges for one cached sample."""
+        group = get_sp_group().ulysses_group
+        size = get_ulysses_parallel_world_size()
+        _, seq, heads, dim = q.shape
+        local_heads = heads // size
+        pending = []
+
+        def exchange(x, offset=0):
+            send = x.view(seq, size, local_heads, dim).transpose(0, 1).contiguous()
+            # For batch one, source rank order is already global sequence order.
+            # Receive the target rows directly after the replicated prefix.
+            out = x.new_empty((1, offset + size * seq, local_heads, dim))
+            work = torch.distributed.all_to_all_single(
+                out[:, offset:].view_as(send), send, group=group, async_op=True
+            )
+            # Keep each packed input live until the consumer stream has joined.
+            pending.append((work, send))
+            return out
+
+        prefix = k_prefix.shape[1]
+        q = exchange(q)
+        k = exchange(project_k(), prefix)
+        v = exchange(project_v(), prefix)
+
+        # Only write the disjoint prefix rows while the exchanges are in flight.
+        start = get_ulysses_parallel_rank() * local_heads
+        k[:, :prefix].copy_(k_prefix.narrow(2, start, local_heads))
+        v[:, :prefix].copy_(v_prefix.narrow(2, start, local_heads))
+        for work, _ in pending:
+            work.wait()
+        out = self.attn_impl.forward(q, k, v, ctx_attn_metadata)
+        return _usp_output_all_to_all(out, head_dim=2)
 
     def forward_with_replicated_kv_prefix(
         self,

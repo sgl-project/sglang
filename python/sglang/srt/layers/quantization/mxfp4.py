@@ -206,6 +206,9 @@ def _get_flashinfer_mxfp4_device_permute_indices(
 
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+        FlashInferTrtllmGenMxfp4MoeQuantInfo,
+    )
     from sglang.srt.layers.moe.token_dispatcher import (
         CombineInput,
         StandardDispatchOutput,
@@ -1184,6 +1187,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             if getattr(layer, "w2_weight_bias", None) is not None:
                 layer.w2_weight_bias.data = layer.w2_weight_bias.data.to(torch.float32)
 
+            if not getattr(layer.moe_runner_config, "is_gated", True):
+                self._shuffle_aiter_non_gated_weights(layer)
+                return
+
             e, n, k = layer.w13_weight.shape
             gate_up_interleaved = getattr(
                 layer.moe_runner_config, "gate_up_interleaved", True
@@ -1735,10 +1742,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         if moe_runner_backend.is_aiter():
             # MXFP4 hard-codes Swiglu in the AITER kernel path, so the
-            # checkpoint's "silu" has to be translated. K3's SiTU is the one
-            # activation the kernel selects on its own -- leave it alone.
+            # checkpoint's "silu" has to be translated. K3's SiTU and Ergo's
+            # non-gated ReLU² are the activations the kernel selects on its
+            # own -- leave them alone.
             aiter_config = moe_runner_config
-            if aiter_config.activation != "situ":
+            if aiter_config.activation not in ("situ", "relu2"):
                 aiter_config = replace(aiter_config, activation="swiglu")
             self.runner = MoeRunner(moe_runner_backend, aiter_config)
         elif (
@@ -1845,11 +1853,30 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return self.runner.run(dispatch_output, quant_info)
 
     def _apply_sm100_trtllm_gen(self, layer, dispatch_output):
+        quant_info = self.trtllm_gen_quant_info(layer)
+        return self.runner.run(dispatch_output, quant_info)
+
+    def uses_trtllm_situ_routed(self) -> bool:
+        return (
+            self.use_flashinfer
+            and not self.use_marlin
+            and self._fi_kernel == "trtllm_sm100"
+            and self.flashinfer_mxfp4_moe_precision == "default"
+            and self.moe_runner_config.activation == "situ"
+        )
+
+    def runs_trtllm_situ_routed(self) -> bool:
+        # MegaMoE keeps DeepGEMM-layout weights and never runs the trtllm-gen op.
+        return self.uses_trtllm_situ_routed() and not self.use_mega_moe
+
+    def trtllm_gen_quant_info(
+        self, layer: torch.nn.Module
+    ) -> FlashInferTrtllmGenMxfp4MoeQuantInfo:
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmGenMxfp4MoeQuantInfo,
         )
 
-        quant_info = FlashInferTrtllmGenMxfp4MoeQuantInfo(
+        return FlashInferTrtllmGenMxfp4MoeQuantInfo(
             w13_weight=layer.w13_weight,
             w2_weight=layer.w2_weight,
             w13_weight_scale=layer.w13_weight_scale,
@@ -1867,7 +1894,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             flashinfer_mxfp4_moe_precision=self.flashinfer_mxfp4_moe_precision,
             use_cuda_mxfp4_decode_moe=layer.use_cuda_mxfp4_decode_moe,
         )
-        return self.runner.run(dispatch_output, quant_info)
 
     def apply(
         self,
@@ -2028,6 +2054,31 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             b2=getattr(layer, "w2_weight_bias", None),
         )
         return self.runner.run(dispatch_output, quant_info)
+
+    @staticmethod
+    def _shuffle_aiter_non_gated_weights(layer: torch.nn.Module) -> None:
+        """Preshuffle non-gated MXFP4 experts (Ergo's ReLU²) for AITER's A16W4 stages.
+
+        w13 holds the single up projection, so none of the gate/up row permutations of
+        the gated path apply: both projections take the ``gate_up=False`` preshuffle.
+        """
+        num_local_experts = layer.w13_weight.shape[0]
+        layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, False)
+        layer.w2_weight.data = shuffle_weight_a16w4(layer.w2_weight, 16, False)
+        w13_scale = shuffle_scale_a16w4(
+            layer.w13_weight_scale.view(-1, layer.w13_weight_scale.shape[-1]),
+            num_local_experts,
+            False,
+        )
+        w2_scale = shuffle_scale_a16w4(
+            layer.w2_weight_scale.view(-1, layer.w2_weight_scale.shape[-1]),
+            num_local_experts,
+            False,
+        )
+        layer.w13_weight.is_shuffled = True
+        layer.w2_weight.is_shuffled = True
+        layer.w13_weight_scale = torch.nn.Parameter(w13_scale, requires_grad=False)
+        layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
 
     def _apply_aiter(self, layer, dispatch_output) -> CombineInput:
         """MXFP4 MoE via the AITER runner.
