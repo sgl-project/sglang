@@ -4,6 +4,7 @@ import functools
 import logging
 import math
 from contextlib import contextmanager
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
@@ -45,8 +46,10 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
+from sglang.srt.utils.log_utils import print_info_once
 
 if TYPE_CHECKING:
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -1332,6 +1335,20 @@ class C4IndexerAscendBackendMixin:
         return local if local is not None else forward_batch.positions
 
 
+# Match the minimum eager prefill size in DeepseekV4AttnBackend.
+_INDEXER_TP_SHARD_MIN_ROWS = 512
+
+
+@dataclass(frozen=True)
+class _DSV41IndexerShard:
+    rows: slice
+    group: GroupCoordinator
+    kwargs_by_ratio: dict[int, dict]
+
+    def gather(self, indices: torch.Tensor) -> torch.Tensor:
+        return self.group.all_gather(indices.contiguous(), dim=0)
+
+
 class LowRatioCompressAscendBackendMixin:
     """NPU implementation of the DeepSeek-V4.1 low-ratio (1 / 2) source path.
 
@@ -1619,6 +1636,10 @@ class LowRatioCompressAscendBackendMixin:
         With ``candidate`` the same operator call also emits the level-one
         block candidates in its third and fourth returns.
         """
+        if not is_npu_arch35():
+            return self._dsv41_a3_index_topk(
+                layer, x, q_lora, pos, forward_batch, publish_candidates=candidate
+            )
         indexer = layer.indexer
         ratio = layer.compress_ratio
         fm = self.forward_metadata
@@ -1628,25 +1649,6 @@ class LowRatioCompressAscendBackendMixin:
         q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
 
         k = pool.get_index_k(layer.layer_id)
-        if not is_npu_arch35():
-            kwargs = self._dsv41_a3_index_kwargs(forward_batch, ratio)
-            if candidate:
-                indices, _, blocks, lengths = _dsv41_a3_ops().indexer(
-                    q_packed,
-                    k,
-                    w,
-                    self._dsv4_index_topk,
-                    candidate_topk_blocks=indexer.candidate_topk_blocks,
-                    candidate_block_size=indexer.candidate_block_size,
-                    **kwargs,
-                )
-                # A3 V3 reserves candidate lengths (empty tensor); consumers
-                # use -1 padded block IDs, not the A5 length array.
-                return indices.view(t, -1), (blocks, lengths)
-            indices, _ = _dsv41_a3_ops().indexer(
-                q_packed, k, w, self._dsv4_index_topk, **kwargs
-            )
-            return indices.view(t, -1), None
         k_scale = pool.get_index_scale(layer.layer_id)
         # PA_ND rows are [pages, page_rows, 1, dim]; both views are pure
         # reshapes of the buffers the prologue wrote.
@@ -1711,10 +1713,120 @@ class LowRatioCompressAscendBackendMixin:
             return scored, None
         return scored, (candidate_indices, candidate_lengths)
 
-    def _dsv41_a3_index_kwargs(self, forward_batch, ratio):
+    def _dsv41_a3_index_shard(
+        self, forward_batch: ForwardBatch, ratios: list[int]
+    ) -> _DSV41IndexerShard | None:
+        fm = self.forward_metadata
+        if (
+            forward_batch.forward_mode != ForwardMode.EXTEND
+            or not envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.get()
+            or is_npu_arch35()
+            or forward_batch.batch_size != 1
+            or forward_batch.seq_lens.numel() != 1
+            or fm.actual_seq_lengths_q_pa.numel() != 2
+            or getattr(fm, "dsv4_prefill_graph_state", None) is not None
+        ):
+            return None
+        parallel = get_parallel()
+        if (
+            parallel.attn_tp_size != 2
+            or parallel.attn_cp_size != 1
+            or parallel.attn_dcp_size != 1
+        ):
+            return None
+        total = self._dsv41_a3_query_tokens(forward_batch)
+        if total is None or total < _INDEXER_TP_SHARD_MIN_ROWS or total % 2:
+            return None
+
+        half = total // 2
+        start = parallel.attn_tp_rank * half
+        rows = slice(start, start + half)
+        # Right-aligned mask: local L - local T = L - T + start.
+        # Trim in token units before computing C2's unfinished pair.
         seq_lens = self._dsv41_a3_kv_lengths(forward_batch)
+        if rows.stop < total:
+            seq_lens = seq_lens - (total - rows.stop)
+        cu_q = fm.actual_seq_lengths_q_pa // 2
+        return _DSV41IndexerShard(
+            rows=rows,
+            group=parallel.attn_tp_group,
+            kwargs_by_ratio={
+                r: self._dsv41_a3_index_kwargs(forward_batch, r, local=(cu_q, seq_lens))
+                for r in ratios
+            },
+        )
+
+    def _dsv41_a3_index_topk(
+        self,
+        layer,
+        x,
+        q_lora,
+        pos,
+        forward_batch,
+        *,
+        publish_candidates=False,
+        candidate_indices=None,
+    ):
+        # A2/A3 share the BF16 indexer. Publish all candidate rows locally,
+        # then slice them along with Q before the consumer's projections.
+        ratio = layer.compress_ratio
+        shard = (
+            None
+            if publish_candidates
+            else getattr(self.forward_metadata, "dsv41_index_shard", None)
+        )
+        if shard is None:
+            kwargs = self._dsv41_a3_index_kwargs(forward_batch, ratio)
+        else:
+            rows = shard.rows
+            x, q_lora, pos = x[rows], q_lora[rows], pos[rows]
+            if candidate_indices is not None:
+                candidate_indices = candidate_indices[rows]
+            kwargs = shard.kwargs_by_ratio[ratio]
+
+        q, _, w = self._dsv41_index_q(layer, x, q_lora, pos)
+        k = self.token_to_kv_pool.get_index_k(layer.layer_id)
+        indexer = layer.indexer
+        if publish_candidates:
+            indices, _, blocks, lengths = _dsv41_a3_ops().indexer(
+                q,
+                k,
+                w,
+                self._dsv4_index_topk,
+                candidate_topk_blocks=indexer.candidate_topk_blocks,
+                candidate_block_size=indexer.candidate_block_size,
+                **kwargs,
+            )
+            # V3 reserves lengths (empty tensor). Consumers use -1 padded IDs.
+            return indices.view(q.shape[0], -1), (blocks, lengths)
+        if candidate_indices is None:
+            indices, _ = _dsv41_a3_ops().indexer(
+                q, k, w, self._dsv4_index_topk, **kwargs
+            )
+        else:
+            indices, _ = _dsv41_a3_ops().sparse_indexer(
+                q,
+                k,
+                w,
+                self._dsv4_index_topk,
+                candidate_indices,
+                candidate_block_size=indexer.candidate_block_size,
+                **kwargs,
+            )
+        indices = indices.view(q.shape[0], -1)
+        if shard is not None:
+            indices = shard.gather(indices)
+            print_info_once("DSV4.1 indexer gathered prefill TopK across attention TP")
+        return indices, None
+
+    def _dsv41_a3_index_kwargs(self, forward_batch, ratio, *, local=None):
+        if local is None:
+            seq_lens = self._dsv41_a3_kv_lengths(forward_batch)
+            cu_q = self.forward_metadata.actual_seq_lengths_q_pa
+        else:
+            cu_q, seq_lens = local
         return dict(
-            cu_seqlens_q=self.forward_metadata.actual_seq_lengths_q_pa,
+            cu_seqlens_q=cu_q,
             seqused_k=seq_lens // ratio,
             cmp_residual_k=seq_lens % ratio if ratio > 1 else None,
             block_table=getattr(self.forward_metadata, f"c{ratio}_index_page_table").to(
@@ -1750,18 +1862,17 @@ class LowRatioCompressAscendBackendMixin:
                 "DeepSeek-V4.1 QSLI candidate blocks are stale: "
                 f"{candidate_indices.shape[0]} rows published, {t} needed."
             )
-        q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
         if not is_npu_arch35():
-            indices, _ = _dsv41_a3_ops().sparse_indexer(
-                q_packed,
-                self.token_to_kv_pool.get_index_k(layer.layer_id),
-                w,
-                self._dsv4_index_topk,
-                candidate_indices,
-                candidate_block_size=indexer.candidate_block_size,
-                **self._dsv41_a3_index_kwargs(forward_batch, ratio),
+            indices, _ = self._dsv41_a3_index_topk(
+                layer,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                candidate_indices=candidate_indices,
             )
-            return indices.view(t, -1)
+            return indices
+        q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
         page_table = getattr(fm, f"c{ratio}_index_page_table", None)
         if page_table is None:
             raise RuntimeError(
@@ -2397,6 +2508,9 @@ class LowRatioCompressAscendBackendMixin:
         ):
             for ratio in ratios:
                 self._build_dsv41_ratio_metadata(forward_batch, ratio)
+        self.forward_metadata.dsv41_index_shard = self._dsv41_a3_index_shard(
+            forward_batch, ratios
+        )
 
     @staticmethod
     def _dsv41_ratio_row_values(
