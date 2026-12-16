@@ -23,6 +23,9 @@ from sglang.srt.runtime_context import get_parallel
 logger = logging.getLogger(__name__)
 
 # FlashInfer op (the caller of the gate) -> mode token.
+# Also open the gate when the MoE runs whole experts per rank (MoE TP 1: TEP / DEP). Read per call (q38_ab toggles it).
+_EP = envs.SGLANG_TRTLLM_MOE_SM107_PDL_EP.get()
+
 _GATE_CALLERS = {
     "trtllm_fp4_block_scale_moe_op": "fp4",
     "trtllm_fp8_block_scale_moe_op": "fp8_block",
@@ -61,7 +64,8 @@ def apply_trtllm_moe_sm107_pdl() -> None:
     def _device_support_moe_pdl(device) -> bool:
         if stock_gate(device):
             return True
-        if get_parallel().tp_size != 1:
+        par = get_parallel()
+        if par.tp_size != 1 and not (_EP and par.moe_tp_size == 1):
             return False
         if core.get_compute_capability(device) != (10, 7):
             return False

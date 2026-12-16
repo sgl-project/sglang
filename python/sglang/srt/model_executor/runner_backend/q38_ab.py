@@ -160,6 +160,8 @@ KEYS = {
     "SGLANG_Q38C_PDL_SMALL": [(m, "_PDL_SMALL", _b()) for m in _PDL_MODS],
     "SGLANG_LLK3_PDL_EARLY": [(m, "_PDL_EARLY", _b()) for m in _PDL_EARLY_MODS],
     "SGLANG_Q38_GATE_EARLY_PDL": [("sglang.kernels.ops.elementwise.elementwise", "_GATE_EARLY_PDL", _b())],
+    # MOEC1: trtllm-gen FC1 / FC2 PDL at MoE TP 1 (TEP4); the SM107 gate reads _EP at each capture
+    "SGLANG_TRTLLM_MOE_SM107_PDL_EP": [("sglang.srt.layers.moe.moe_runner.flashinfer_trtllm_pdl", "_EP", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
