@@ -297,11 +297,5 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         target=f"sglang.kernels.ops.moe.vidu_s3_moe:{_name}",
     )
 del _name
-register_kernel(
-    KernelSpec(
-        op="moe.routed_bf16_sm120",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.moe.routed_bf16_sm120:routed_bf16_sm120",
-        capabilities=_SM120,
-    )
-)
+
+register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
