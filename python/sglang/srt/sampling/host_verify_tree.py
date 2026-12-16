@@ -16,10 +16,10 @@ def _get_linear_chain_links(bs: int, width: int) -> Tuple[torch.Tensor, torch.Te
     cached = _LINEAR_CHAIN_LINKS_CACHE.get(width)
     if cached is None or cached[0].shape[0] < bs:
         cap = max(bs, 64 if cached is None else int(cached[0].shape[0]) * 2)
-        next_token = torch.full((cap, width), -1, dtype=torch.int64)
+        next_token = torch.full((cap, width), -1, dtype=torch.int64, device="cpu")
         if width > 1:
-            next_token[:, :-1] = torch.arange(1, width, dtype=torch.int64)
-        next_sibling = torch.full((cap, width), -1, dtype=torch.int64)
+            next_token[:, :-1] = torch.arange(1, width, dtype=torch.int64, device="cpu")
+        next_sibling = torch.full((cap, width), -1, dtype=torch.int64, device="cpu")
         cached = (next_token, next_sibling)
         _LINEAR_CHAIN_LINKS_CACHE[width] = cached
     return cached[0][:bs], cached[1][:bs]

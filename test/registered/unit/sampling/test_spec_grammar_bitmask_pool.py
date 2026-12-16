@@ -136,6 +136,17 @@ class TestSpecGrammarBitmaskPool(CustomTestCase):
         self.assertTrue(torch.all(ns3 == -1))
         self.assertTrue(torch.equal(nt3[119], torch.tensor([1, 2, 3, 4, 5, -1])))
 
+    def test_from_block_keeps_links_on_cpu_under_non_cpu_default_device(self) -> None:
+        ids_cpu = torch.arange(20, dtype=torch.int64, device="cpu").reshape(4, 5)
+        with torch.device("meta"):
+            tree = HostVerifyTree.from_block(ids_cpu)
+        nt, ns, host_ids = tree.resolve()
+        self.assertEqual(nt.device.type, "cpu")
+        self.assertEqual(ns.device.type, "cpu")
+        self.assertEqual(host_ids.device.type, "cpu")
+        self.assertEqual(nt[0].tolist(), [1, 2, 3, 4, -1])
+        self.assertEqual(ns[0].tolist(), [-1, -1, -1, -1, -1])
+
     def test_build_verify_grammar_mask_reuses_pool_and_resets_dirty_rows(self) -> None:
         vocab_size = 256
         chain_len = 6
