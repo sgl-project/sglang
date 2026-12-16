@@ -559,6 +559,42 @@ mod tests {
         assert_eq!(budget.remaining(), 500);
     }
 
+    /// A payload cut off inside a group of 4 characters usually leaves unused
+    /// bits set in its last character. The decoder rejects it, and Python's
+    /// `_has_set_leftover_bits` does the same, so neither loads the part that arrived.
+    #[test]
+    fn cut_off_payloads_stay_invalid() {
+        let mut raw: Vec<u8> = (0..=255u8).cycle().take(999).collect();
+        raw.extend([0xff; 3]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        assert!(encoded.ends_with("////"));
+        let mut cuts = vec![
+            encoded[..encoded.len() - 2].to_string(),
+            encoded[..encoded.len() - 1].to_string(),
+            "QU=".to_string(),
+        ];
+        let wrapped: Vec<String> = (cuts.iter())
+            .map(|cut| {
+                (cut.as_bytes().chunks(76))
+                    .map(|line| std::str::from_utf8(line).unwrap().to_owned() + "\n")
+                    .collect()
+            })
+            .collect();
+        cuts.extend(wrapped);
+        for cut in &cuts {
+            for src in [format!("data:audio/wav;base64,{cut}"), cut.clone()] {
+                let budget = ByteBudget::new(4096);
+                let err = fetch_bytes_budgeted(&src, &budget).err().unwrap();
+                assert!(err.starts_with("media fetch: base64 decode: "), "{err}");
+                assert_eq!(budget.remaining(), 4096);
+            }
+        }
+        // Complete unpadded payloads of both lengths have no bits set and decode.
+        for (payload, raw) in [("QQ", &b"A"[..]), ("QUI", b"AB"), ("QQ\n", b"A")] {
+            assert_eq!(fetch_bytes(payload).unwrap(), raw, "{payload:?}");
+        }
+    }
+
     #[test]
     fn missing_file_fails() {
         assert!(fetch_bytes("file:///definitely/not/here.jpg").is_err());

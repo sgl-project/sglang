@@ -23,6 +23,7 @@ import math
 import os
 import socket
 import stat
+import string
 import threading
 import time
 import zlib
@@ -724,10 +725,28 @@ def is_local_media_path(value: str) -> bool:
 
 _ASCII_WHITESPACE = "\t\n\f\r "
 _DELETE_ASCII_WHITESPACE = str.maketrans("", "", _ASCII_WHITESPACE)
+_BASE64_VALUES = {
+    c: i
+    for i, c in enumerate(
+        string.ascii_uppercase + string.ascii_lowercase + string.digits + "+/"
+    )
+}
+
+
+def _has_set_leftover_bits(value: str) -> bool:
+    """Whether the last character of a 2- or 3-character final group has bits
+    set that the decoded bytes don't use (4 or 2 bits)."""
+    data_len = len(value) - (2 if value.endswith("==") else value.endswith("="))
+    unused_bits = (0, 0, 0b1111, 0b11)[data_len % 4]
+    if not unused_bits:
+        return False
+    # A character outside the alphabet is left for the decode to reject.
+    return bool(unused_bits & _BASE64_VALUES.get(value[data_len - 1], 0))
 
 
 # WHATWG forgiving-base64 (https://infra.spec.whatwg.org/#forgiving-base64-decode),
-# which browsers use for data: URLs; unlike the spec, partial padding ("QQ=") decodes.
+# which browsers use for data: URLs. Unlike the spec, partial padding ("QQ=") decodes
+# and set leftover bits are rejected, as in the Rust fetch path.
 def _decode_forgiving_base64(value: str) -> Optional[bytes]:
     if any(c in value for c in _ASCII_WHITESPACE):
         value = value.translate(_DELETE_ASCII_WHITESPACE)
@@ -737,8 +756,11 @@ def _decode_forgiving_base64(value: str) -> Optional[bytes]:
     if len(value) % 4 == 1:
         # No padding makes this valid, so skip padding and decoding.
         return None
-    # Optional padding also lets truncated payloads through: image decoders reject them,
-    # but an audio decoder may load the part that arrived.
+    if _has_set_leftover_bits(value):
+        # Encoders leave these bits zero, so the payload was most likely cut off.
+        # A cut between groups of 4 characters still decodes; only the media
+        # decoder can catch that.
+        return None
     value += "=" * (-len(value) % 4)
     try:
         return pybase64.b64decode(value, validate=True)

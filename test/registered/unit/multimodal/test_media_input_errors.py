@@ -296,6 +296,34 @@ class TestInlineBase64Media(CustomTestCase):
                 ):
                     get_image_bytes(prefix + payload)
 
+    def test_cut_off_payloads_stay_invalid(self):
+        """A payload cut off inside a group of 4 characters usually leaves unused
+        bits set in its last character, which encoders leave zero. Like on the Rust
+        fetch path, it must stay invalid instead of decoding the part that arrived,
+        which an audio decoder would load."""
+        data = self.raw + b"\0" * (-len(self.raw) % 3) + b"\xff" * 3
+        encoded = pybase64.b64encode(data).decode()
+        self.assertTrue(encoded.endswith("////"))
+        cuts = {"2 mod 4": encoded[:-2], "3 mod 4": encoded[:-1], "partial pad": "QU="}
+        for name, cut in list(cuts.items()):
+            lines = (cut[i : i + 76] + "\n" for i in range(0, len(cut), 76))
+            cuts[name + ", lf"] = "".join(lines)
+        for name, payload in cuts.items():
+            for fn, prefix in (
+                (get_image_bytes, "data:image/webp;base64,"),
+                (get_image_bytes, ""),
+                (load_audio, "data:audio/wav;base64,"),
+            ):
+                with (
+                    self.subTest(cut=name, fn=fn, prefix=prefix),
+                    self.assertRaises(binascii.Error),
+                ):
+                    fn(prefix + payload)
+        # Complete unpadded payloads of both lengths have no bits set and decode.
+        for payload, raw in (("QQ", b"A"), ("QUI", b"AB"), ("QQ\n", b"A")):
+            with self.subTest(payload=payload):
+                self.assertEqual(get_image_bytes(payload), raw)
+
 
 if __name__ == "__main__":
     unittest.main()
