@@ -240,11 +240,17 @@ def _added_spans(text, pattern, npattern):
     return spans
 
 
-def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
-    """Split text into at most ~max_chunks pieces at added-token ends and, if
-    intra is given, at its matches strictly inside the gaps between them."""
+def split_prompt(
+    text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS, *, stable=False
+):
+    """Cut at added-token ends and optionally at intra matches inside gaps.
+
+    Aim for max_chunks pieces unless stable boundaries are requested.
+    """
     n = len(text)
-    target = max(_MIN_CHUNK_CHARS, -(-n // max_chunks))
+    # For cache lookups the boundaries of previous turns must not shift as
+    # the conversation grows. Group short pieces up to a fixed minimum.
+    target = _MIN_CHUNK_CHARS if stable else max(_MIN_CHUNK_CHARS, -(-n // max_chunks))
     chunks, start, pos = [], 0, 0
     for s, e in _added_spans(text, pattern, npattern) + [(n, n)]:
         # Gap [pos, s): both characters around an intra cut must lie in it.
@@ -270,8 +276,9 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         _parallel_pid = pid
         _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
+    cache_budget = envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.get()
     if (
-        _parallel_ok is False
+        (_parallel_ok is False and cache_budget <= 0)
         or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
@@ -289,6 +296,17 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.padding is not None
         or backend.encode_special_tokens
     ):
+        return tokenizer.encode(text, **encode_kwargs)
+    if cache_budget > 0 and pattern is not None:
+        # Match raw added tokens on the whole prompt before cutting. These
+        # boundaries are independent even with NFC and overlapping specials.
+        # The segment encoder can split a long miss further for encode_batch.
+        encoder = _segment_encoder_for(tokenizer)
+        if encoder is not None and not getattr(backend.model, "dropout", None):
+            chunks = split_prompt(text, pattern, None, stable=True)
+            if len(chunks) > 1:
+                return encoder.encode_layout(chunks, cache_budget)
+    if _parallel_ok is False:
         return tokenizer.encode(text, **encode_kwargs)
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
@@ -368,6 +386,10 @@ class _SegmentEncoder:
         if run:
             layout.append("".join(run))
 
+        return self.encode_layout(layout, _SEGMENT_CACHE_MAX_TOKENS)
+
+    def encode_layout(self, layout, budget):
+        """Join cached text chunks and any literal token IDs in prompt order."""
         texts = [item for item in layout if isinstance(item, str)]
         known = {}
         with self.lock:
@@ -378,7 +400,7 @@ class _SegmentEncoder:
                     known[text] = ids
         missing = list(dict.fromkeys(text for text in texts if text not in known))
         if missing:
-            known.update(self._encode(missing))
+            known.update(self._encode(missing, budget))
 
         ids = []
         for item in layout:
@@ -388,7 +410,7 @@ class _SegmentEncoder:
                 ids.append(item)
         return ids
 
-    def _encode(self, texts):
+    def _encode(self, texts, budget):
         min_chars = envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         chunks, counts = [], []
         for text in texts:
@@ -411,11 +433,13 @@ class _SegmentEncoder:
             for text, ids in encoded.items():
                 if (
                     text not in self.cache
-                    and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
+                    and 0 < len(ids) <= min(budget, _SEGMENT_CACHE_MAX_ENTRY_TOKENS)
+                    # A normalizer may discard arbitrary amounts of input.
+                    and len(text) <= 32 * len(ids)
                 ):
                     self.cache[text] = ids
                     self.cached_tokens += len(ids)
-            while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
+            while self.cached_tokens > budget:
                 self.cached_tokens -= len(self.cache.popitem(last=False)[1])
         return encoded
 

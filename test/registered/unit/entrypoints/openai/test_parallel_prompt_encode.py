@@ -438,6 +438,68 @@ class TestPromptSegments(_EncodeCase):
         fallback.assert_called_once()
         self.assertEqual(ids, tokenizer.encode("".join(segments), **encode_kwargs))
 
+    def test_rendered_history_reuses_stable_chunks_even_without_rayon(self):
+        from tokenizers import normalizers
+
+        def configure(backend):
+            backend.normalizer = normalizers.NFC()
+            backend.add_tokens([AddedToken("<|user|>+", normalized=False)])
+
+        tokenizer = _tokenizer(configure)
+        history = "<|user|>" + "e\u0301 回答\n" * 650 + "<|assistant|>"
+        reply = "answer <think>hello world</think> " * 130 + "<|user|>+"
+        self._no_min_chars()
+        encoder = ppe._segment_encoder_for(tokenizer)
+        with (
+            envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.override(1 << 20),
+            unittest.mock.patch.object(ppe, "_parallel_ok", False),
+            unittest.mock.patch.object(
+                encoder, "_encode", wraps=encoder._encode
+            ) as enc,
+        ):
+            first = history + reply
+            second = first + "follow-up" * 2000
+            self._assert_matches_encode(tokenizer, first)
+            self.assertEqual(enc.call_count, 1)
+            self._assert_matches_encode(tokenizer, second)
+            self.assertEqual(enc.call_count, 2)
+            misses = enc.call_args.args[0]
+            self.assertFalse(any("回答" in chunk for chunk in misses))
+            self._assert_matches_encode(tokenizer, history + "changed" + reply)
+            self.assertGreater(enc.call_count, 2)
+
+    def test_rendered_cache_respects_truncation_and_mutable_outputs(self):
+        self._no_min_chars()
+        text = ("<|user|>" + "hello world! " * 320 + "<|assistant|>") * 2
+        with envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.override(1 << 20):
+            expected = self.tokenizer.encode(text)
+            ppe.parallel_prompt_encode(self.tokenizer, text).clear()
+            self.assertEqual(ppe.parallel_prompt_encode(self.tokenizer, text), expected)
+            self.tokenizer._tokenizer.enable_truncation(max_length=10)
+            with unittest.mock.patch.object(
+                self.tokenizer, "encode", return_value=[42]
+            ) as encode:
+                self.assertEqual(ppe.parallel_prompt_encode(self.tokenizer, text), [42])
+                encode.assert_called_once_with(text)
+
+    def test_rendered_cache_is_opt_in_and_bounded(self):
+        self._no_min_chars()
+        tokenizer = self.tokenizer
+        text = ("<|user|>" + "hello world " * 300 + "<|assistant|>") * 3
+        encoder = ppe._segment_encoder_for(tokenizer)
+        with envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.override(0):
+            self._assert_matches_encode(tokenizer, text)
+            self.assertFalse(encoder.cache)
+        with envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.override(2000):
+            for i in range(6):
+                prompt = text.replace("hello", f"word{i}")
+                self._assert_matches_encode(tokenizer, prompt)
+            self.assertGreater(encoder.cached_tokens, 0)
+            self.assertLessEqual(encoder.cached_tokens, 2000)
+            self.assertEqual(
+                encoder.cached_tokens, sum(map(len, encoder.cache.values()))
+            )
+
     def test_the_cache_keeps_to_its_token_budget(self):
         with (
             unittest.mock.patch.object(ppe, "_SEGMENT_CACHE_MAX_TOKENS", 40),
