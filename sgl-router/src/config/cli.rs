@@ -15,11 +15,12 @@ use crate::config::{
     default_proxy_request_timeout_secs, default_shutdown_drain_secs,
     default_stale_request_timeout_secs, resolve_mode, AffinityConfig, AffinityMode, BalancedBy,
     CacheAwareConfig, CachePrefixProvider, ChatRoutingKind, CircuitBreakerConfig, Config,
-    DecodePolicyKind, DiscoveryBackend, DpRankPolicy, EligibilityConfig, FilterKind, FusedTerm,
-    InflightLoadConfig, K8sDiscoveryConfig, K8sDiscoveryMode, KvIndexerEndpointConfig, LogFormat,
-    ModelConfig, ObservabilityConfig, PolicyKind, ProxyConfig, ServerConfig, SessionAffinityMode,
-    StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind, TokenizerBackend, TokenizerConfig,
-    DEFAULT_FUSE, DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS, DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
+    DecodePolicyKind, DiscoveryBackend, DnsDiscoveryConfig, DpRankPolicy, EligibilityConfig,
+    FilterKind, FusedTerm, InflightLoadConfig, K8sDiscoveryConfig, K8sDiscoveryMode,
+    KvIndexerEndpointConfig, LogFormat, ModelConfig, ObservabilityConfig, PolicyKind, ProxyConfig,
+    ServerConfig, SessionAffinityMode, StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind,
+    TokenizerBackend, TokenizerConfig, DEFAULT_FUSE, DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS,
+    DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
 };
 use crate::policies_reorg::admission::AdmissionLimits;
 use crate::policies_reorg::factory::AffinitySpec;
@@ -41,7 +42,7 @@ pub struct Cli {
     pub server: ServerArgs,
     #[command(
         flatten,
-        next_help_heading = "Worker discovery (static URLs or Kubernetes)"
+        next_help_heading = "Worker discovery (static URLs, DNS or Kubernetes)"
     )]
     pub discovery: DiscoveryArgs,
     #[command(
@@ -218,9 +219,21 @@ pub struct ServerArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct DiscoveryArgs {
-    /// Static worker URLs, space-separated or repeated. Conflicts with --service-discovery.
+    /// Static worker URLs, space-separated or repeated.
     #[arg(long, num_args = 1..)]
     pub worker_urls: Vec<String>,
+
+    /// Discover HTTP workers from the A/AAAA records of this hostname.
+    #[arg(long)]
+    pub dns_discovery_host: Option<String>,
+
+    /// Worker HTTP port for every discovered address. Required with --dns-discovery-host.
+    #[arg(long)]
+    pub dns_discovery_port: Option<u16>,
+
+    /// Seconds between DNS lookups (default: 5). Requires --dns-discovery-host.
+    #[arg(long)]
+    pub dns_refresh_interval_secs: Option<u64>,
 
     /// Enable Kubernetes EndpointSlice discovery.
     #[arg(long)]
@@ -773,19 +786,24 @@ impl Cli {
 impl DiscoveryArgs {
     fn into_config(self) -> Result<DiscoveryBackend> {
         let has_static = !self.worker_urls.is_empty();
-        let backend = match (has_static, self.service_discovery) {
-            (true, true) => {
+        ensure!(
+            self.dns_discovery_host.is_some()
+                || (self.dns_discovery_port.is_none() && self.dns_refresh_interval_secs.is_none()),
+            "--dns-discovery-port and --dns-refresh-interval-secs require --dns-discovery-host"
+        );
+        let backend = match (has_static, self.service_discovery, self.dns_discovery_host) {
+            (true, true, _) | (true, _, Some(_)) | (_, true, Some(_)) => {
                 return Err(anyhow!(
-                    "--worker-urls and --service-discovery are mutually exclusive; pass exactly one"
+                    "--worker-urls, --dns-discovery-host and --service-discovery are mutually exclusive; pass exactly one"
                 ));
             }
-            (false, false) => {
+            (false, false, None) => {
                 return Err(anyhow!(
                     "no discovery backend selected; pass --worker-urls <URL...> (static) \
-                     or --service-discovery (kubernetes)"
+                     or --dns-discovery-host <HOST> (DNS) or --service-discovery (Kubernetes)"
                 ));
             }
-            (true, false) => {
+            (_, false, host) => {
                 ensure!(
                     self.service_discovery_namespace.is_none()
                         && self.selector.is_empty()
@@ -803,11 +821,20 @@ impl DiscoveryArgs {
                     "--kv-peer-selector requires --service-discovery (peer replicas are \
                      found via Kubernetes EndpointSlices)"
                 );
-                DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
-                    urls: self.worker_urls,
-                })
+                match host {
+                    Some(host) => DiscoveryBackend::Dns(DnsDiscoveryConfig {
+                        host,
+                        port: self.dns_discovery_port.ok_or_else(|| {
+                            anyhow!("--dns-discovery-host requires --dns-discovery-port")
+                        })?,
+                        refresh_interval_secs: self.dns_refresh_interval_secs.unwrap_or(5),
+                    }),
+                    None => DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
+                        urls: self.worker_urls,
+                    }),
+                }
             }
-            (false, true) => {
+            (false, true, None) => {
                 let mode = resolve_mode(
                     join_selector(&self.selector).as_deref(),
                     join_selector(&self.prefill_selector).as_deref(),
@@ -1727,6 +1754,45 @@ mod tests {
                 ]
             ),
             _ => panic!("expected static_urls backend"),
+        }
+    }
+
+    #[test]
+    fn dns_discovery_backend() {
+        for (extra, expected) in [(vec![], 5), (vec!["--dns-refresh-interval-secs", "12"], 12)] {
+            let mut args = vec![
+                "--dns-discovery-host",
+                "workers.svc.",
+                "--dns-discovery-port",
+                "8000",
+            ];
+            args.extend(extra);
+            let config = into_config_owned(with_model(&args)).unwrap();
+            let DiscoveryBackend::Dns(dns) = config.discovery else {
+                panic!("expected DNS discovery")
+            };
+            assert_eq!(dns.host, "workers.svc.");
+            assert_eq!(dns.port, 8000);
+            assert_eq!(dns.refresh_interval_secs, expected);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_dns_discovery_settings() {
+        for (args, expected) in [
+            ("--dns-discovery-host workers", "requires --dns-discovery-port"),
+            ("--worker-urls http://worker --dns-discovery-port 8000", "require --dns-discovery-host"),
+            ("--service-discovery --selector app=worker --dns-refresh-interval-secs 1", "require --dns-discovery-host"),
+            ("--dns-discovery-host workers --dns-discovery-port 8000 --service-discovery", "mutually exclusive"),
+            ("--dns-discovery-host workers --dns-discovery-port 8000 --worker-urls http://worker", "mutually exclusive"),
+            ("--dns-discovery-host workers --dns-discovery-port 8000 --selector app=worker", "require --service-discovery"),
+            ("--dns-discovery-host http://workers --dns-discovery-port 8000", "DNS hostname"),
+            ("--dns-discovery-host workers --dns-discovery-port 0", "port must be greater than zero"),
+            ("--dns-discovery-host workers --dns-discovery-port 8000 --dns-refresh-interval-secs 0", "interval-secs must be greater than zero"),
+        ] {
+            let args: Vec<_> = args.split_ascii_whitespace().collect();
+            let err = into_config_owned(with_model(&args)).unwrap_err().to_string();
+            assert!(err.contains(expected), "{args:?}: {err}");
         }
     }
 

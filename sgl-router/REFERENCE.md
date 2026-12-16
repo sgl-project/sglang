@@ -18,6 +18,32 @@ design, policies and bucket configuration are in [ARCHITECTURE.md](ARCHITECTURE.
 
 ## Discovery and KV signals
 
+### DNS worker discovery
+
+Use a headless Service name to track each engine by its IP address when the
+router can reach the pods but cannot watch Kubernetes EndpointSlices:
+
+```bash
+sgl-router --model-id qwen3 \
+  --dns-discovery-host engines.prod.svc.cluster.local --dns-discovery-port 30000
+```
+
+The router queries the system resolver at startup and every five seconds
+(configurable with `--dns-refresh-interval-secs`). Each IPv4 or IPv6 address
+becomes a separate HTTP worker at the specified port. The worker manager
+discovers roles and models through the usual introspection path. An address
+present in successive answers keeps its worker identity and routing state.
+Use a headless Service that publishes ready endpoints; a regular Service
+resolves to its virtual IP.
+
+A successful empty answer removes all discovered workers. After the first lookup
+error, the router retains known workers for up to 30 seconds. A successful
+lookup during that window cancels expiry and applies the new answer. If the
+window expires, the router removes those workers and continues discovery.
+This also applies when a headless Service scales to zero and the resolver
+reports a nonexistent name. A prolonged DNS outage can therefore remove
+healthy workers until resolution recovers. Resolver caching can delay changes.
+
 ### PD version groups
 
 To run two engine versions side by side in PD mode (e.g. during a rollout),

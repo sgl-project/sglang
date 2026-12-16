@@ -136,6 +136,7 @@ async fn main() -> Result<()> {
         spawn_discovery(&config).await.context("spawn discovery")?;
     let external_source = match &config.discovery {
         DiscoveryBackend::K8s(_) => ExternalWorkerSource::Kubernetes,
+        DiscoveryBackend::Dns(_) => ExternalWorkerSource::Dns,
         DiscoveryBackend::StaticUrls(_) => ExternalWorkerSource::Static,
     };
     let (worker_control, control_rx) =
