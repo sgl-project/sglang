@@ -316,10 +316,11 @@ class StreamingHarmonyContext(HarmonyContext):
                 )
             self._record_finish_reason(meta_info)
 
+            ended_a_message = False
             for token_id in new_token_ids:
                 self.parser.process(token_id)
-
-            if any(token in self._message_end_tokens for token in new_token_ids):
+                ended_a_message |= token_id in self._message_end_tokens
+            if ended_a_message:
                 self._record_unexecutable_tool_call()
 
         else:
