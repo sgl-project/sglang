@@ -814,9 +814,71 @@ def test_shared_pool_move_frees_host_tensors_as_they_go_and_marks_a_partial_move
     assert freed_before_failure == [True, True, True]
     assert residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
     assert not residency_strategies._module_ready_on_local_device(module)
+
+
+def _fail_a_shared_pool_move(monkeypatch, device):
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: True)
+    module = _partially_movable_module()
+    use = ComponentUse("TextEncodingStage", "text_encoder")
+    strategy = ComponentOffloadStrategy()
+    with pytest.raises(torch.OutOfMemoryError):
+        strategy.prepare_for_use(module, use, ResidencyState())
+    assert residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
+    return module, strategy, use
+
+
+def _record_moves_to(monkeypatch, module, device) -> list:
+    moves = []
+    to = module.to
+
+    def record(*args, **kwargs):
+        if torch.device(args[0]) == device:
+            moves.append(args)
+        return to(*args, **kwargs)
+
+    monkeypatch.setattr(module, "to", record)
+    return moves
+
+
+def test_first_whole_move_clears_the_partial_move_mark(monkeypatch):
+    """Once a whole move succeeds, the one-tensor fast path must apply again;
+    a mark left behind would move the whole module again on every later use."""
+    device = torch.device("meta")
+    module, strategy, use = _fail_a_shared_pool_move(monkeypatch, device)
+    moves = _record_moves_to(monkeypatch, module, device)
+
     strategy.prepare_for_use(module, use, ResidencyState())
-    _assert_whole_module_on(module, device)
     assert residency_strategies._PARTIAL_MOVE_ATTR not in module.__dict__
+    assert residency_strategies._module_ready_on_local_device(module)
+    strategy.prepare_for_use(module, use, ResidencyState())
+
+    assert len(moves) == 1
+    _assert_whole_module_on(module, device)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() or torch.backends.mps.is_available()),
+    reason="requires an accelerator",
+)
+def test_finish_use_after_a_partial_move_clears_the_mark(monkeypatch):
+    """When warmup finds a partly moved module does not fit and offloads it, the mark must
+    go with it; the next use then loads the module once and later uses take the fast path."""
+    device = _test_device("cuda" if torch.cuda.is_available() else "mps")
+    module, strategy, use = _fail_a_shared_pool_move(monkeypatch, device)
+    monkeypatch.setattr(residency_strategies, "_device_free_bytes", lambda: 0)
+    moves = _record_moves_to(monkeypatch, module, device)
+
+    strategy.finish_request(
+        module, use, ResidencyState(batch_is_warmup=True), preferred=True
+    )
+    _assert_whole_module_on(module, torch.device("cpu"))
+    assert residency_strategies._PARTIAL_MOVE_ATTR not in module.__dict__
+    strategy.prepare_for_use(module, use, ResidencyState())
+    strategy.prepare_for_use(module, use, ResidencyState())
+
+    assert len(moves) == 1
+    _assert_whole_module_on(module, device)
 
 
 def test_failed_on_device_cast_is_not_taken_for_ready(monkeypatch):
