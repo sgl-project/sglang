@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import copy
+from decimal import Decimal, InvalidOperation
 import json
 from typing import Any
 
@@ -79,10 +80,13 @@ def _coerce(raw: str, types: tuple[str, ...]) -> Any:
                     return int(raw)
                 except ValueError:
                     # JSON Schema integers include whole numbers written as floats, e.g. "3.0"
-                    number = float(raw)
-                    if not number.is_integer():
+                    try:
+                        dec = Decimal(raw.strip())
+                    except InvalidOperation:
                         continue
-                    return int(number)
+                    if not dec.is_finite() or dec != int(dec):
+                        continue
+                    return int(dec)
             if type_name == "number":
                 try:
                     return int(raw)  # exact, where float() rounds integers beyond 2**53
