@@ -165,23 +165,45 @@ A manager that defines no collective method at all is `not opened`, see the stat
 A backend that declines a message size (for example one below its minimum) is not timed at that size and has no rows there, so the other backends decide that size.
 
 
-### Past the size cap
+### Which sizes to tune
 
-The sizes example:
+`--sizes` is required because the sizes that matter are the ones the server will really produce, and they follow from the model and from the server arguments, so they differ per model. One all-reduce of a tensor-parallel group carries the activations of the tokens in the forward pass:
+
+```text
+bytes_per_token = hidden_size * dtype_bytes
+
+prefill: tokens_per_forward = min(ISL, chunked_prefill_size)
+         chunks_per_request = ceil(ISL / chunked_prefill_size)
+         message            = tokens_per_forward * bytes_per_token
+decode:  tokens_per_forward = min(concurrency, max_running_requests)
+         message            = tokens_per_forward * bytes_per_token
+calls:   layers * 2 per forward (attention output, MoE or MLP output)
+```
+
+`tokens_per_forward` for prefill is the chunk one request fills alone; when enough requests are waiting the scheduler packs several of them into one chunk, so the largest prefill message is `chunked_prefill_size * bytes_per_token` whatever the input length is.
+
+Qwen3.8-2.4T-A95B (hidden 8192, bf16 activations, 92 layers) at `--chunked-prefill-size 16384` puts one token at 16 KiB, so a decode step of 4 to 256 running requests sends 64 KiB to 4 MiB, a full prefill chunk sends 256 MiB, and one forward pass makes 184 calls. A model with hidden 4096 halves all of that, and a shorter `--chunked-prefill-size` moves the top of the range down: recompute the list rather than reusing this one.
+
+The sizes example below is that range widened at both ends. A tuned table is read with a floor lookup, so a message smaller than the first row inherits the first row's champion: start the list below the smallest decode step the server can take, or that champion is an extrapolation.
 
 | bytes | | bytes | | bytes | |
 | --- | --- | --- | --- | --- | --- |
-| 16384 | 16 KiB | 1572864 | 1.5 MiB | 25165824 | 24 MiB |
-| 40960 | 40 KiB | 2097152 | 2 MiB | 33554432 | 32 MiB |
-| 65536 | 64 KiB | 3145728 | 3 MiB | 50331648 | 48 MiB |
-| 98304 | 96 KiB | 4194304 | 4 MiB | 67108864 | 64 MiB |
-| 131072 | 128 KiB | 6291456 | 6 MiB | 100663296 | 96 MiB |
-| 196608 | 192 KiB | 8388608 | 8 MiB | 134217728 | 128 MiB |
-| 262144 | 256 KiB | 12582912 | 12 MiB | 201326592 | 192 MiB |
-| 393216 | 384 KiB | 16777216 | 16 MiB | 268435456 | 256 MiB |
-| 524288 | 512 KiB | | | | |
-| 786432 | 768 KiB | | | | |
-| 1048576 | 1 MiB | | | | |
+| 2048 | 2 KiB | 393216 | 384 KiB | 12582912 | 12 MiB |
+| 4096 | 4 KiB | 524288 | 512 KiB | 16777216 | 16 MiB |
+| 8192 | 8 KiB | 786432 | 768 KiB | 25165824 | 24 MiB |
+| 12288 | 12 KiB | 1048576 | 1 MiB | 33554432 | 32 MiB |
+| 16384 | 16 KiB | 1572864 | 1.5 MiB | 50331648 | 48 MiB |
+| 24576 | 24 KiB | 2097152 | 2 MiB | 67108864 | 64 MiB |
+| 32768 | 32 KiB | 3145728 | 3 MiB | 100663296 | 96 MiB |
+| 40960 | 40 KiB | 4194304 | 4 MiB | 134217728 | 128 MiB |
+| 49152 | 48 KiB | 6291456 | 6 MiB | 201326592 | 192 MiB |
+| 65536 | 64 KiB | 8388608 | 8 MiB | 268435456 | 256 MiB |
+| 98304 | 96 KiB | | | | |
+| 131072 | 128 KiB | | | | |
+| 196608 | 192 KiB | | | | |
+| 262144 | 256 KiB | | | | |
+
+### Past the size cap
 
 A custom all-reduce declines a message above its cap, and the cap is a configuration value, not a hardware limit: SGLang's `_MAX_CAR_SIZE` is 8 MiB, 16 MiB or 128 MiB depending on the architecture, and AITER reads `AITER_CUSTOM_AR_MAX_SIZE`. Above it `should_custom_ar` returns False and the server falls back to NCCL. Most of the sizes in the table above are past the 8 MiB cap.
 
@@ -197,14 +219,16 @@ A champion that won past the cap is only usable if the server's cap is raised to
 
 ### The tuner: `all_reduce_tuner.py` and one round: `round.py`
 
-Run it inside the container, on the GPUs of a node where no server is running. Three rounds of the 27 sizes above in eager mode, then the summary:
+Run it inside the container, on the GPUs of a node where no server is running. Three rounds of the 34 sizes above in graph mode, then the summary:
 
 ```bash
 cd /workspace/sglang/python
 python3 -m sglang.auto_tune.all_reduce_tuner \
   --devices 0,1,2,3,4,5,6,7 \
   --qr-quant INT4 \
-  --sizes 16384 40960 65536 98304 131072 196608 262144 393216 524288 786432 1048576 1572864 2097152 3145728 4194304 6291456 8388608 12582912 16777216 25165824 33554432 50331648 67108864 100663296 134217728 201326592 268435456 \
+  --sizes 2048 4096 8192 12288 16384 24576 32768 40960 49152 65536 98304 131072 196608 262144 393216 524288 786432 1048576 1572864 2097152 3145728 4194304 6291456 8388608 12582912 16777216 25165824 33554432 50331648 67108864 100663296 134217728 201326592 268435456 \
+  --skip aiter.dist.device_communicators.communicator_cuda.CudaCommunicator \
+  --skip aiter.dist.device_communicators.base_device_communicator.DeviceCommunicatorBase \
   --aiter-dir /sgl-workspace/aiter \
   --sglang-dir /sgl-workspace/sglang/python \
   --modes graph \
@@ -214,13 +238,15 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --output-dir /workspace/tune_tp8_graph
 ```
 
+**Why the two AITER wrappers are skipped here.** Neither is a kernel. `CudaCommunicator` is the dispatcher that owns the others: its `all_reduce` takes the first of Gluon, quick reduce, custom all-reduce, symmetric memory and pynccl whose gate accepts the tensor. `DeviceCommunicatorBase` is its base class, whose `all_reduce` is plain `torch.distributed.all_reduce` on the device group, so it times the same RCCL transport the two `PyNcclCommunicator` entries already cover, through one more layer of PyTorch. Left in, the dispatcher wins the sizes where the stock order is already the best choice, and the table then names "whatever the order picks" instead of a kernel: a champion the server cannot improve on, and a row that hides which kernel actually ran. Skipping both makes every row a named kernel, which is what a table meant for the server should hold. Leave `CudaCommunicator` in when the question is the opposite one, whether any single kernel beats the stock order at a size.
+
 
 ```bash
 cd /workspace/sglang/python
 python3 -m sglang.auto_tune.all_reduce_tuner \
   --devices 0,1,2,3,4,5,6,7 \
   --qr-quant INT4 \
-  --sizes 16384 268435456 \
+  --sizes 2048 268435456 \
   --aiter-dir /sgl-workspace/aiter \
   --sglang-dir /sgl-workspace/sglang/python \
   --modes graph \
