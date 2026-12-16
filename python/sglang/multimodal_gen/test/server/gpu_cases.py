@@ -605,6 +605,8 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
             modality="video",
             num_gpus=1,
             text_encoder_cpu_offload=True,
+            # Iris has a fixed four-step schedule. AMD CI defaults to five steps.
+            env_vars={"SGLANG_TEST_NUM_INFERENCE_STEPS": "4"},
         ),
         DiffusionSamplingParams(
             prompt="The hiker moves forward along the path, then steps to the right.",
