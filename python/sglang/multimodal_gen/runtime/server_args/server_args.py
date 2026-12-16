@@ -1643,8 +1643,17 @@ class ServerArgs(DisaggServerArgsMixin):
             not self.is_arg_explicitly_set("scheduler_port")
             and self.disagg_role == RoleType.MONOLITHIC
             and not self.disagg_mode
-            and self.stage_deployment is None
+            and not self._is_stage_coordinator()
             and self.nnodes == 1
+        )
+
+    def _is_stage_coordinator(self) -> bool:
+        # The coordinator's ingress is dialed by its HTTP process and by EncodingClient;
+        # a stage worker is dialed at --stage-endpoint, never at its scheduler port.
+        return (
+            self.stage_deployment is not None
+            and self.stage_role is None
+            and self.stage_node is None
         )
 
     def _adjust_network_ports(self):
