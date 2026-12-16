@@ -289,6 +289,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "enable_flashmla_prefill_token_packing",
                     "hicache_host_memory_mode",
                     "hicache_size",
+                    "shared_experts_tp_size",
                 }
             ),
         )
@@ -489,6 +490,68 @@ class TestPublishInstallsSlot(_IsolatedPublish):
                 )
 
 
+class TestInkling2DataParallelism(_IsolatedPublish):
+    def _build(self, **parallel):
+        from torch import nn
+
+        from sglang.srt.models.inkling2 import Inkling2ForConditionalGeneration
+        from sglang.srt.runtime_context import get_parallel
+        from sglang.test.test_utils import published_topology
+
+        config = SimpleNamespace(
+            text_config=SimpleNamespace(hidden_size=64, num_layer_visits=1),
+            vision_config=SimpleNamespace(),
+        )
+        with (
+            published_topology(device="cpu", tp_size=4, ep_size=4, **parallel),
+            get_parallel().override(pp_group=SimpleNamespace(world_size=1)),
+            patch("sglang.srt.models.inkling2.Inkling2CausalLLM", nn.Identity),
+            patch(
+                "sglang.srt.models.inkling2_vision.Inkling2VisionEncoder", nn.Identity
+            ),
+        ):
+            return Inkling2ForConditionalGeneration(config)
+
+    def test_plain_dp_replicas_build_the_llm(self):
+        """Independent replicas used to trigger the attention-DP restriction."""
+        self.assertIsNotNone(self._build(dp_size=2).llm)
+
+    def test_attention_dp_rejected_at_model_construction(self):
+        with self.assertRaisesRegex(ValueError, "attention data parallelism"):
+            self._build(attn_dp_size=2)
+
+    def test_attention_dp_encoder_builds_only_vision(self):
+        model = self._build(attn_dp_size=2, encoder_only=True)
+        self.assertIsNone(model.llm)
+        self.assertIsNotNone(model.visual)
+
+    def test_attention_dp_at_argument_resolution(self):
+        """Reject attention DP before worker startup, even for width-one joiners."""
+        from sglang.srt.arg_groups.model_overrides.inkling import _inkling_overrides
+
+        def resolve(arch="Inkling2ForConditionalGeneration", **fields):
+            args = ServerArgs(model_path="dummy", device="cpu", tp_size=4, **fields)
+            with override_platform(is_cuda=False, is_hip=False, is_sm120=False):
+                _inkling_overrides(args, SimpleNamespace(architectures=[arch]))
+
+        for fields in (
+            dict(attn_dp_size=2),
+            dict(arch="Inkling2LoopForConditionalGeneration", attn_dp_size=2),
+            dict(ep_join_mode="scale", ep_join_rank_offset=4),
+            dict(ep_join_mode="recover", ep_join_rank_offset=4),
+        ):
+            with (
+                self.subTest(**fields),
+                self.assertRaisesRegex(ValueError, "attention data parallelism"),
+            ):
+                resolve(**fields)
+
+        resolve(dp_size=2)
+        resolve(attn_dp_size=2, encoder_only=True)
+        resolve(ep_join_mode="recover", ep_join_rank_offset=4, encoder_only=True)
+        resolve(arch="InklingForConditionalGeneration", attn_dp_size=2)
+
+
 class TestGoldenModelOverrides(_IsolatedPublish):
     """Per-arch golden diff for migrated families: the declarative path must
     reproduce the legacy imperative writes byte-identically in the resolution
@@ -663,27 +726,20 @@ class TestGoldenModelOverrides(_IsolatedPublish):
 
         def page_size(sm=90, kv_cache_dtype="mxfp8", page_size=None, spec=None):
             hf = SimpleNamespace(architectures=["Inkling2ForConditionalGeneration"])
-            args = SimpleNamespace(
-                tool_call_parser="inkling2",
-                reasoning_parser="inkling",
-                tp_size=1,
-                moe_dp_size=1,
-                ep_size=1,
-                attn_dp_size=1,
-                moe_a2a_backend="none",
+            args = ServerArgs(
+                model_path="dummy",
+                device="cuda",
                 kv_cache_dtype=kv_cache_dtype,
                 page_size=page_size,
                 speculative_algorithm=spec,
-                swa_full_tokens_ratio=0.1,
-                mamba_full_memory_ratio=0.1,
-                mamba_radix_cache_strategy="extra_buffer",
-                disable_radix_cache=False,
                 attention_backend="fa4",
-                prefill_attention_backend=None,
-                decode_attention_backend=None,
             )
             with override_platform(
-                is_cuda=True, device_sm=sm, is_sm90=sm == 90, is_sm120=False
+                is_cuda=True,
+                is_hip=False,
+                device_sm=sm,
+                is_sm90=sm == 90,
+                is_sm120=False,
             ):
                 return _inkling_overrides(args, hf).get("page_size", page_size)
 
@@ -1594,6 +1650,122 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )["mamba_radix_cache_strategy"],
                 "extra_buffer",
             )
+
+    def test_qwen4_defaults_fp4_kv_cache_on_blackwell(self):
+        from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
+            _qwen4_exp_overrides,
+        )
+
+        def kv_overrides(
+            source_model_type="qwen4_moe",
+            blackwell=True,
+            profile=object(),
+            quantization_config=None,
+            **kw,
+        ):
+            fields = dict(
+                disaggregation_mode="null",
+                disaggregation_transfer_backend="mooncake",
+                pp_size=1,
+                enable_unified_memory=False,
+                ple_offload_embedding=False,
+                enable_layernorm_sp=False,
+                moe_dense_tp_size=None,
+                attention_backend="triton",
+                qsa_indexer_dtype=None,
+                kv_cache_dtype="auto",
+                attn_cp_size=1,
+                enable_nvidia_megakernel=False,
+                enable_hierarchical_cache=False,
+                enable_lmcache=False,
+                prefill_only_disable_kv_cache=False,
+                dcp_size=1,
+                speculative_algorithm=None,
+                speculative_draft_kv_cache_dtype=None,
+                speculative_draft_model_path=None,
+            )
+            fields.update(kw)
+            hf_config = SimpleNamespace(
+                quantization_config=quantization_config,
+                text_config=SimpleNamespace(
+                    source_model_type=source_model_type, num_experts=None
+                ),
+            )
+            with (
+                override_platform(is_cuda=True, is_blackwell=blackwell, is_sm100=False),
+                patch(
+                    "sglang.srt.layers.attention.qsa.config.parse_qsa_profile",
+                    return_value=profile,
+                ),
+            ):
+                return _qwen4_exp_overrides(SimpleNamespace(**fields), hf_config)
+
+        def kv_dtype(*args, **kw):
+            return kv_overrides(*args, **kw).get("kv_cache_dtype")
+
+        self.assertEqual(kv_dtype(), "fp4_e4m3_block16")
+        self.assertEqual(kv_dtype("qwen4"), "fp4_e4m3_block16")
+        self.assertIsNone(kv_dtype(None))
+        self.assertIsNone(kv_dtype(blackwell=False))
+        self.assertIsNone(kv_dtype(kv_cache_dtype="bfloat16"))
+        self.assertEqual(kv_dtype(speculative_algorithm="NEXTN"), "fp4_e4m3_block16")
+        self.assertEqual(
+            kv_dtype(speculative_draft_kv_cache_dtype="auto"), "fp4_e4m3_block16"
+        )
+        self.assertEqual(
+            kv_dtype(speculative_draft_kv_cache_dtype="fp4_e4m3_block16"),
+            "fp4_e4m3_block16",
+        )
+        self.assertIsNone(kv_dtype(profile=None))
+        self.assertIsNone(kv_dtype(quantization_config={"kv_cache_quant_algo": "FP8"}))
+        self.assertIsNone(
+            kv_dtype(
+                quantization_config={"quantization": {"kv_cache_quant_algo": "FP8"}}
+            )
+        )
+        self.assertIsNone(kv_dtype(speculative_draft_kv_cache_dtype="bfloat16"))
+
+        def dflash_overrides(dmtp, **kw):
+            draft = SimpleNamespace(dflash_config={"mtp_t1_residual": dmtp})
+            with patch(
+                "sglang.srt.arg_groups.speculative_hook._load_draft_hf_config",
+                return_value=draft,
+            ):
+                return kv_overrides(
+                    speculative_algorithm="DFLASH",
+                    speculative_draft_model_path="draft",
+                    **kw,
+                )
+
+        for draft_kv in (None, "auto", "bf16"):
+            with self.subTest(draft_kv=draft_kv):
+                out = dflash_overrides(False, speculative_draft_kv_cache_dtype=draft_kv)
+                self.assertEqual(out.get("kv_cache_dtype"), "fp4_e4m3_block16")
+                self.assertEqual(
+                    out.get("speculative_draft_kv_cache_dtype"),
+                    None if draft_kv == "bf16" else "bf16",
+                )
+        out = dflash_overrides(False, kv_cache_dtype="bfloat16")
+        self.assertNotIn("speculative_draft_kv_cache_dtype", out)
+        with self.assertRaisesRegex(ValueError, "DFLASH drafts do not support"):
+            dflash_overrides(False, speculative_draft_kv_cache_dtype="fp4_e4m3_block16")
+        self.assertIsNone(dflash_overrides(True).get("kv_cache_dtype"))
+        with self.assertRaisesRegex(ValueError, "does not support DMTP"):
+            dflash_overrides(True, kv_cache_dtype="fp4_e4m3_block16")
+
+        for feature in (
+            dict(attn_cp_size=2),
+            dict(enable_nvidia_megakernel=True),
+            dict(disaggregation_mode="prefill"),
+            dict(enable_hierarchical_cache=True),
+            dict(enable_lmcache=True),
+            dict(prefill_only_disable_kv_cache=True),
+            dict(dcp_size=2),
+        ):
+            with self.subTest(**feature):
+                self.assertIsNone(kv_dtype(**feature))
+        with self.assertRaisesRegex(ValueError, "requires a Blackwell GPU"):
+            kv_dtype(blackwell=False, kv_cache_dtype="fp4_e4m3_block16")
 
     def test_dsa_family_detection_and_backend_guards(self):
         mistral = SimpleNamespace(
@@ -2552,6 +2724,46 @@ class TestErgoServingBundle(CustomTestCase):
                 vals = ["ergo", "ergo", {"thinking": True}, gb or "xgrammar"]
                 vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
+
+
+class TestErgoRocmGuards(CustomTestCase):
+    """Unsupported Ergo configs on ROCm must fail while the arguments resolve, before any weight loads."""
+
+    @staticmethod
+    def _declare(ckpt_quant="mxfp4", ckpt_dtype="bfloat16", gfx95=True, **server_args):
+        hf_config = SimpleNamespace(
+            quantization_config={"quant_method": ckpt_quant}, torch_dtype=ckpt_dtype
+        )
+        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
+        with patch(target, return_value=SimpleNamespace(control_protocol=None)):
+            sa = ServerArgs(model_path="dummy", **server_args)
+            sa.resolve_once()
+            with override_platform(is_hip=True, is_gfx95=gfx95):
+                decls = collect_model_override_declarations(
+                    "ErgoForCausalLM", sa, hf_config
+                )
+        sa._resolved_overrides.extend(decls)
+        return sa
+
+    def test_bfloat16_mxfp4_runs_on_aiter(self):
+        for dtype in ("auto", "bfloat16"):
+            with self.subTest(dtype=dtype):
+                sa = self._declare(dtype=dtype)
+                self.assertEqual(resolution_result(sa, "moe_runner_backend"), "aiter")
+
+    def test_other_dtypes_are_rejected(self):
+        # --dtype float16, and --dtype auto on a float16 checkpoint.
+        for kw in ({"dtype": "float16"}, {"ckpt_dtype": "float16"}):
+            with self.subTest(**kw), self.assertRaisesRegex(ValueError, "bfloat16"):
+                self._declare(**kw)
+
+    def test_only_the_mxfp4_checkpoint_on_gfx950(self):
+        cases = [{"ckpt_quant": "fp8"}, {"ckpt_quant": "fp8", "quantization": "mxfp4"}]
+        for kw in cases:
+            with self.subTest(**kw), self.assertRaisesRegex(ValueError, "MXFP4"):
+                self._declare(**kw)
+        with self.assertRaisesRegex(ValueError, "gfx950"):
+            self._declare(gfx95=False)
 
 
 if __name__ == "__main__":

@@ -37,9 +37,12 @@ from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     is_health_check_req,
     page_indices_for_request,
-    state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager, KVTransferError
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVSender,
+    KVTransferError,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -151,6 +154,9 @@ logger = logging.getLogger(__name__)
 # threads reliably win the GIL even when the input socket is empty, and far
 # below the duration of any prefill forward, so it adds no visible latency.
 PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
+# A failed or aborted request's release that waits this long for its KV
+# transfer to drain is logged.
+PREFILL_SEND_DRAIN_REPORT_S = 1.0
 
 _is_npu = is_npu()
 
@@ -527,13 +533,6 @@ class PrefillBootstrapQueue:
             kv_item_lens += draft_kv_item_lens
             num_draft_entries = len(draft_kv_data_ptrs)
 
-        dcp_remote_decode_layout = []
-        if self.transfer_backend == TransferBackend.ASCEND:
-            for pool in (self.token_to_kv_pool, draft_kv_pool):
-                get_layout = getattr(pool, "get_dcp_remote_decode_layout", None)
-                if get_layout is not None:
-                    dcp_remote_decode_layout.extend(get_layout())
-
         kv_args.kv_data_ptrs = kv_data_ptrs
         kv_args.kv_data_lens = kv_data_lens
         kv_args.kv_item_lens = kv_item_lens
@@ -590,17 +589,11 @@ class PrefillBootstrapQueue:
         )
 
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
-        kv_manager_kwargs = (
-            {"dcp_remote_decode_layout": dcp_remote_decode_layout}
-            if self.transfer_backend == TransferBackend.ASCEND
-            else {}
-        )
         kv_manager = kv_manager_class(
             kv_args,
             DisaggregationMode.PREFILL,
             self.scheduler.server_args,
             self.is_mla_backend,
-            **kv_manager_kwargs,
         )
         # main_kv_page_row implies the Mooncake manager, the only one that packs.
         if kv_args.main_kv_page_row and kv_args.draft_kv_head_num:
@@ -874,11 +867,17 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_on: bool = False
     # Counters are created only when the PP prefill loop enables early send.
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
+    # Set when --disaggregation-enable-kv-checksum is on.
+    kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
     # Event of the newest forward launched before the current iteration of the PP
     # prefill loop, which sets it.
     disagg_prefill_result_wait_event: Optional[object] = None
+    # Seconds the release waits (_wait_sends_drained) took since the last poll of
+    # the transfer queue; they share one timeout, so transfers that never drain
+    # stall a pass once.
+    disagg_prefill_release_waited: float = 0.0
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -930,8 +929,47 @@ class SchedulerDisaggregationPrefillMixin:
                 req.disagg_kv_sender.clear()
             except Exception:
                 logger.exception("Failed to clear KV sender for %s", req.rid)
+        if req.disagg_kv_sender is not None:
+            # The caller frees the KV next, and a last chunk reads the metadata row.
+            self._wait_sends_drained(req.disagg_kv_sender)
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
         req.pending_bootstrap = False
+
+    def _wait_sends_drained(self: Scheduler, sender) -> None:
+        """Before freeing failed or aborted rows, wait for this rank's transfer
+        worker to drop the room's chunks, within the pass's shared timeout.
+        A send the backend could not settle is not waited for."""
+        # A fake sender queues nothing, also when it is paired with a real manager.
+        if not isinstance(sender, CommonKVSender):
+            return
+        manager, room = sender.kv_mgr, sender.bootstrap_room
+        if not manager.awaits_dequeued_chunk(room):
+            return
+        start = time.monotonic()
+        deadline = start + (
+            envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.get()
+            - self.disagg_prefill_release_waited
+        )
+        drained = True
+        while manager.awaits_dequeued_chunk(room):
+            if time.monotonic() >= deadline:
+                drained = False
+                break
+            self.feed_watchdog()
+            time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
+        waited = time.monotonic() - start
+        self.disagg_prefill_release_waited += waited
+        if not drained or waited >= PREFILL_SEND_DRAIN_REPORT_S:
+            logger.warning(
+                "The KV release of room %s waited %.3f s for its transfer%s.",
+                room,
+                waited,
+                "" if drained else "; freeing its rows with a chunk still in flight",
+            )
+        if self.metrics_reporter.enable_metrics:
+            self.metrics_collector.observe_prefill_release_drain(
+                waited, "drained" if drained else "timeout"
+            )
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def resolve_waiting_queue_bootstrap(self: Scheduler) -> None:
@@ -1643,6 +1681,8 @@ class SchedulerDisaggregationPrefillMixin:
         """
         Poll the requests in the middle of transfer. If done, return the request.
         """
+        # A new pass for the release waits' shared timeout.
+        self.disagg_prefill_release_waited = 0.0
         if len(self.disagg_prefill_transfer_queue) == 0:
             return []
 
@@ -1761,13 +1801,10 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
-                self._apply_deferred_frees(req)
                 self.handle_inflight_transfer_failure(
                     req, requested_abort=i in requested_aborts
                 )
-                release_ops.append(
-                    partial(self.request_retirer.release, req, checkpoint=False)
-                )
+                release_ops.append(partial(self._release_failed_transfer_req, req))
                 done_reqs.append(req)
             else:
                 raise RuntimeError(
@@ -1820,6 +1857,13 @@ class SchedulerDisaggregationPrefillMixin:
         self.request_retirer.release(req, checkpoint=True)
         # FIXME: clean up req's data in transfer engine
         req.disagg_kv_sender.clear()
+
+    def _release_failed_transfer_req(self: Scheduler, req: Req) -> None:
+        # Recording the failure cleared the room. Hold deferred frees until the
+        # early-sent last chunk no longer reads those pages, or the wait expires.
+        self._wait_sends_drained(req.disagg_kv_sender)
+        self._apply_deferred_frees(req)
+        self.request_retirer.release(req, checkpoint=False)
 
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req, requested_abort: bool = False
@@ -2050,8 +2094,8 @@ class SchedulerDisaggregationPrefillMixin:
         if (req := self.chunked_req) is not None:
             reqs_to_exclude.add(req)
             if not hold_chunk:
-                # A parked chunk (add_chunked_req found no budget) leaves extend_end
-                # at prefix_len: it computed no new KV to checkpoint or send.
+                # A chunk that waited or was skipped leaves extend_end at
+                # prefix_len: it computed no new KV to checkpoint or send.
                 computed = req.extend_end > req.prefix_len
                 if computed:
                     self.checkpoint_disagg_prefill(req)
@@ -2176,23 +2220,6 @@ class SchedulerDisaggregationPrefillMixin:
             req
         ):
             return  # Sent when this stage's forward of it ended.
-        computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
-        if computer is not None and end_idx == len(req.origin_input_ids):
-            if is_health_check_req(req):
-                digest = signature = 0
-            else:
-                # Only the pages this prefill sends; decode digests the same
-                # range of its row, past the prefix it promised at bootstrap.
-                start_idx = req.disagg_decode_prefix_len
-                page_indices_gpu = page_indices_for_request(
-                    self, req, end_idx, start_idx=start_idx
-                )
-                state_indices = state_indices_for_request(
-                    self, req, end_idx, start_idx=start_idx
-                )
-                digest = computer.compute(page_indices_gpu, state_indices)
-                signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
-            self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
         self._send_kv(req, end_idx)
 
     def _send_kv(
@@ -2458,6 +2485,22 @@ class SchedulerDisaggregationPrefillMixin:
             # ids instead.
             ledger_state_indices = [_rows_on_device(p) for p in state_indices]
             state_indices = [_rows_on_host(p) for p in state_indices]
+            computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
+            if computer is not None:
+                if is_health_check_req(req):
+                    digest = signature = 0
+                else:
+                    # The pages past the prefix decode promised at bootstrap, and
+                    # the state rows this send ships; decode digests its own.
+                    page_indices_gpu = page_indices_for_request(
+                        self, req, end_idx, start_idx=req.disagg_decode_prefix_len
+                    )
+                    digest = computer.compute(page_indices_gpu, ledger_state_indices)
+                    signature = (
+                        self.disagg_prefill_bootstrap_queue.kv_checksum_signature
+                    )
+                # The last segment's send below carries the metadata row.
+                self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
 
         if self.enable_staging:
             # One sender.send per grid slot; the sender's cumulative page
