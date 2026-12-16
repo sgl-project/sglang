@@ -42,6 +42,7 @@ from sglang.multimodal_gen.test.test_utils import (
     find_free_port,
     wait_for_server_health,
 )
+from sglang.srt.utils import get_device_count
 from sglang.srt.utils.network import get_free_port_below_ephemeral, is_port_available
 from sglang.test.test_utils import CustomTestCase, terminate_and_kill_process_tree
 
@@ -389,7 +390,7 @@ def _generate_image(api_port: int, model: str, **overrides) -> bytes:
 
 
 def _require_gpus(n: int) -> None:
-    available = torch.get_device_module().device_count()
+    available = get_device_count()
     if available < n:
         raise unittest.SkipTest(f"need {n} GPUs, have {available}")
 
