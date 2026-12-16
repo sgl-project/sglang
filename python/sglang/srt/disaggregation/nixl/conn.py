@@ -155,6 +155,7 @@ _PREPARED_STATE_TYPES = frozenset(
         StateType.BLOCK_SCALE_SWA,
         StateType.MINIMAX_INDEX_K,
         StateType.MINIMAX_DENSE_KV,
+        StateType.CACHE_ORIGIN,
         *KV_CANARY_STATE_TYPES,
     )
 )
@@ -168,6 +169,7 @@ _GENERIC_STATE_TYPES = frozenset(
         StateType.QSA_COMPRESSED,
         StateType.SWA_RING,
         StateType.DSV4_REQUEST_STATE,
+        StateType.CACHE_ORIGIN,
         *KV_CANARY_STATE_TYPES,
     )
 )
@@ -180,6 +182,7 @@ _FLAT_STATE_TYPES = frozenset(
         StateType.QSA_COMPRESSED,
         StateType.MINIMAX_INDEX_K,
         StateType.MINIMAX_DENSE_KV,
+        StateType.CACHE_ORIGIN,
         *KV_CANARY_STATE_TYPES,
     )
 )
