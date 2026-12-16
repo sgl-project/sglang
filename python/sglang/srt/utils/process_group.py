@@ -71,6 +71,7 @@ def broadcast_pyobj(
     dist_group: Optional[torch.distributed.ProcessGroup] = None,
     src: int = 0,
     force_cpu_device: bool = True,
+    codec=pickle,
 ):
     """Broadcast inputs from src rank to all other ranks with torch.dist backend.
     The `rank` here refer to the source rank on global process group (regardless
@@ -90,7 +91,7 @@ def broadcast_pyobj(
             tensor_size = torch.tensor([size_code], dtype=torch.long, device=device)
             dist.broadcast(tensor_size, src=src, group=dist_group)
         else:
-            serialized_data = pickle.dumps(data)
+            serialized_data = codec.dumps(data)
             size = len(serialized_data)
 
             tensor_data = torch.ByteTensor(
@@ -113,7 +114,7 @@ def broadcast_pyobj(
         dist.broadcast(tensor_data, src=src, group=dist_group)
 
         serialized_data = bytes(tensor_data.cpu().numpy())
-        data = pickle.loads(serialized_data)
+        data = codec.loads(serialized_data)
         return data
 
 
@@ -125,6 +126,7 @@ def point_to_point_pyobj(
     dst: int = 1,
     async_send: bool = False,
     tag: int = 0,
+    codec=pickle,
 ):
     """Send data from src to dst in group."""
     from sglang.srt.distributed.parallel_state import P2PWork, isend_outside_profiler
@@ -145,7 +147,7 @@ def point_to_point_pyobj(
             if async_send:
                 p2p_works.append(P2PWork(work, tensor_size))
         else:
-            serialized_data = pickle.dumps(data)
+            serialized_data = codec.dumps(data)
             size = len(serialized_data)
             tensor_data = torch.ByteTensor(
                 np.frombuffer(serialized_data, dtype=np.uint8)
@@ -180,7 +182,7 @@ def point_to_point_pyobj(
         work.wait()
 
         serialized_data = bytes(tensor_data.cpu().numpy())
-        data = pickle.loads(serialized_data)
+        data = codec.loads(serialized_data)
         return data
 
     # Other ranks in pp_group do nothing

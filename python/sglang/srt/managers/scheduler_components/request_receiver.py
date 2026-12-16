@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import pickle
 import secrets
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -33,6 +32,7 @@ from sglang.srt.managers.io_struct import (
     num_input_tokens,
     sock_recv,
     tokenized_requests,
+    request_batch_wire,
 )
 from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.mm_utils import (
@@ -53,6 +53,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 )
 from sglang.srt.runtime_context import (
     get_disagg,
+    uses_multimodal_ipc,
     get_parallel,
     is_control_broadcast_local,
 )
@@ -164,7 +165,7 @@ class SchedulerRequestReceiver:
 
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
 
-        if get_parallel().pp_rank == 0:
+        if get_parallel().pp_rank == 0 or uses_multimodal_ipc():
             self.unwrap_pickle_wrapper(recv_reqs)
 
         return self._apply_mm_receiver(recv_reqs)
@@ -206,6 +207,7 @@ class SchedulerRequestReceiver:
                     get_parallel().world_group.cpu_group,
                     (get_parallel().pp_rank - 1) * get_parallel().tp_size + dp_offset,
                     get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
+                    codec=request_batch_wire(),
                 )
             else:
                 recv_reqs = None
@@ -238,7 +240,7 @@ class SchedulerRequestReceiver:
                 work_reqs = None
                 control_reqs = None
 
-            work_reqs = attn_cp_tp_broadcast_pyobj(work_reqs)
+            work_reqs = attn_cp_tp_broadcast_pyobj(work_reqs,codec=request_batch_wire())
 
             # When dp_attention_local_control_broadcast is enabled, each DP
             # group leader already receives control messages from the DP
@@ -276,6 +278,7 @@ class SchedulerRequestReceiver:
                         tp_group.rank,
                         tp_group.cpu_group,
                         src=tp_group.ranks[0],
+                        codec=request_batch_wire(),
                     )
         return recv_reqs
 
@@ -419,7 +422,7 @@ def _broadcast_via_exchange(
     """Same result as broadcast_pyobj for a request list; the size travels through
     shared memory and only a non-empty payload goes over the cpu group."""
     is_src = tp_group.rank == tp_group.ranks[0]
-    payload = pickle.dumps(recv_reqs) if is_src and recv_reqs else b""
+    payload = request_batch_wire().dumps(recv_reqs) if is_src and recv_reqs else b""
     size = exchange.allgather([len(payload)])[0][0]
     if size == 0:
         return recv_reqs if is_src else []
@@ -431,7 +434,7 @@ def _broadcast_via_exchange(
         return recv_reqs
     data = torch.empty(size, dtype=torch.uint8)
     torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
-    return pickle.loads(data.numpy().tobytes())
+    return request_batch_wire().loads(data.numpy().tobytes())
 
 
 def _drop_tokenized_input_text(recv_reqs: List) -> None:

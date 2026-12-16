@@ -1342,6 +1342,15 @@ def get_parallel() -> ParallelContext:
     return _PARALLEL
 
 
+def uses_multimodal_ipc() -> bool:
+    """Select the same request protocol on every process in an MM deployment."""
+    args=_CONTEXT._server_args
+    if args is None:
+        return False
+    config=vars(args).get("_model_config")
+    return config is not None and bool(config.is_multimodal)
+
+
 def get_server_args() -> ServerArgs:
     return _CONTEXT.server_args
 
