@@ -1,6 +1,5 @@
 import asyncio
 import concurrent.futures
-import pickle
 import threading
 import unittest
 from types import SimpleNamespace
@@ -35,10 +34,8 @@ from sglang.srt.disaggregation.encoder.server import (
 from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
     MooncakeTransferEngine,
 )
-from sglang.srt.managers.io_struct import unwrap_from_pickle
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.utils.serialization import safe_pickle_loads
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -67,7 +64,7 @@ class TestEncoderDPErrorHandling(CustomTestCase):
                 request,
                 "register_destinations",
             )
-        return unwrap_from_pickle(send.await_args.args[1])
+        return send.await_args.args[1]
 
     def test_worker_reports_third_party_exception_with_callable_code(self):
         class RpcLikeError(Exception):
@@ -411,9 +408,7 @@ class TestEncoderPreprocessorKimiGrid(CustomTestCase):
             embedding=torch.zeros((600, 4)),
         )
 
-        restored = safe_pickle_loads(
-            pickle.dumps(embedding_data.copy_without_embedding())
-        )
+        restored = EmbeddingData.decode_metadata(embedding_data.encode_metadata())
 
         torch.testing.assert_close(restored.grid_dim, torch.tensor([[40, 60]]))
 
@@ -436,7 +431,7 @@ class TestEncoderDPAbandonedRequest(CustomTestCase):
             release_sent = asyncio.Event()
 
             async def send(socket, payload):
-                message = unwrap_from_pickle(payload)
+                message = payload
                 sent.append((socket, message))
                 if message.get("_dp_type") == _DP_RELEASE_AFTER_ENCODE:
                     release_sent.set()
@@ -478,7 +473,7 @@ class TestEncoderDPAbandonedRequest(CustomTestCase):
             release_sent = asyncio.Event()
 
             async def send(_socket, payload):
-                message = unwrap_from_pickle(payload)
+                message = payload
                 if message.get("_dp_type") == _DP_RELEASE_AFTER_ENCODE:
                     release_sent.set()
                 else:
