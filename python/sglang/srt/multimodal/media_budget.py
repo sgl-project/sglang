@@ -130,6 +130,11 @@ class MediaThreadPool(ThreadPoolExecutor):
                 if not running.cancelled():
                     running.exception()
             raise
+        finally:
+            # an error's traceback holds this frame, so the frame must not hold the
+            # job: the job holds the error, and the cycle would keep the worker's
+            # frames, decoded media included, until a cyclic collection
+            job = running = None
 
 
 def _run_task(prepare, fn, /, *args, **kwargs):

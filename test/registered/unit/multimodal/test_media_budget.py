@@ -2,9 +2,11 @@
 
 import asyncio
 import base64
+import gc
 import io
 import logging
 import threading
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import pytest
@@ -208,6 +210,34 @@ def test_run_to_completion_resumes_a_cancelled_caller_after_the_running_job():
 
     asyncio.run(cancel_while_running())
     assert events == ["caller waiting", "job returned"]
+
+
+def test_run_to_completion_frees_a_failed_jobs_frames_without_the_cycle_collector():
+    """A worker error must not keep the failed job's locals, such as decoded
+    frames, alive until a cyclic collection: the caller's slot is free by then."""
+    refs = []
+
+    class Frames:
+        pass
+
+    def decode_then_fail():
+        frames = Frames()
+        refs.append(weakref.ref(frames))
+        raise ValueError("unsupported aspect ratio")
+
+    async def run():
+        with MediaThreadPool(1) as pool:
+            try:
+                await pool.run_to_completion(decode_then_fail)
+            except ValueError:
+                pass
+
+    gc.disable()
+    try:
+        asyncio.run(run())
+        assert refs[0]() is None
+    finally:
+        gc.enable()
 
 
 def test_run_to_completion_drops_a_queued_job_when_cancelled():
