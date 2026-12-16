@@ -304,9 +304,7 @@ def _chain(
     def median(xs):
         if not xs:
             return None
-        return Step(
-            *(statistics.median(getattr(x, f) for x in xs) for f in Step._fields)
-        )
+        return Step(*(statistics.median(col) for col in zip(*xs)))
 
     return median(loads), median(writes)
 
@@ -316,6 +314,9 @@ def _environment(pools: Pools) -> dict:
     driver = ctypes.c_int()
     ctypes.CDLL("libcuda.so.1").cuDriverGetVersion(ctypes.byref(driver))
     props = torch.cuda.get_device_properties(0)
+    libc = ctypes.CDLL(None)
+    libc.dlsym.restype = ctypes.c_void_p
+    libc.dlsym.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     return {
         "gpu": props.name,
         "sms": props.multi_processor_count,
@@ -323,8 +324,8 @@ def _environment(pools: Pools) -> dict:
         "torch_cuda": torch.version.cuda,
         "driver": driver.value,
         # The `direct` arm batches only when dlsym(RTLD_DEFAULT) finds this (transfer.cu).
-        "cudaMemcpyBatchAsync_symbol": hasattr(
-            ctypes.CDLL(None), "cudaMemcpyBatchAsync"
+        "cudaMemcpyBatchAsync_symbol": (
+            libc.dlsym(None, b"cudaMemcpyBatchAsync") is not None
         ),
         "host_link_coherent": cuda_rt.cudaDeviceGetAttribute(
             cuda_rt.cudaDeviceAttr.cudaDevAttrPageableMemoryAccessUsesHostPageTables,
