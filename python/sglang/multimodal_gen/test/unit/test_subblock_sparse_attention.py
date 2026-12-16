@@ -382,6 +382,34 @@ class TestSubBlockGating(unittest.TestCase):
                 self.assertEqual(impl.router.block_size_k // impl.router.n_k, 16)
                 self.assertEqual(impl.router.budget_granularity, 1)
 
+    def test_dense_impl_prefers_dynamic_cudnn_only_on_sm120_rtx_pro(self):
+        from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+
+        impl = self._impl("blocks.9.attn")
+        for prefers_cudnn, causal, expected in (
+            (True, False, AttentionBackendEnum.DYNAMIC_CUDNN_SDPA),
+            (True, True, AttentionBackendEnum.FA),
+            (False, False, AttentionBackendEnum.FA),
+        ):
+            platform = Mock(prefers_sm120_cudnn_sdpa=Mock(return_value=prefers_cudnn))
+            backend = Mock(get_impl_cls=Mock(return_value=Mock()))
+            with (
+                self.subTest(prefers_cudnn=prefers_cudnn, causal=causal),
+                patch(
+                    "sglang.multimodal_gen.runtime.platforms.current_platform",
+                    platform,
+                ),
+                patch(
+                    "sglang.multimodal_gen.runtime.layers.attention.selector.get_attn_backend",
+                    return_value=backend,
+                ) as get_backend,
+            ):
+                impl._build_dense_impl(causal=causal)
+            self.assertEqual(
+                get_backend.call_args.kwargs["selected_attention_backend"],
+                expected,
+            )
+
 
 @requires_subblock_kernel
 class TestSubBlockNumerics(unittest.TestCase):
