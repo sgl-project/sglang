@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 def record_exit(req: Req, via: str) -> None:

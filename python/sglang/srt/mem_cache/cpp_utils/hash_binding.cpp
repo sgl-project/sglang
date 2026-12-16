@@ -4,6 +4,7 @@
 #endif
 #include <openssl/sha.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
 #include <algorithm>
 #include <array>
@@ -399,9 +400,85 @@ py::object get_hash(const py::buffer &raw_tokens, std::size_t logical_len,
                       prior_digest_obj);
 }
 
+py::object get_media_hash(
+    const py::buffer &raw_tokens, std::size_t logical_len, bool is_bigram,
+    const std::vector<std::pair<std::size_t, std::string>> &boundaries,
+    py::object prior_digest_obj, py::object page_size_obj) {
+  auto buffer = get_raw_token_buffer(raw_tokens, logical_len, 1, is_bigram);
+  const auto raw_len = logical_len + (is_bigram && logical_len > 0);
+  std::size_t previous = 0;
+  for (std::size_t i = 0; i < boundaries.size(); ++i) {
+    const auto &[offset, digest] = boundaries[i];
+    if (offset >= raw_len || (i && offset <= previous) ||
+        digest.size() != kDigestLen)
+      throw std::invalid_argument("invalid media identity boundary");
+    previous = offset;
+  }
+  const bool single = page_size_obj.is_none();
+  const auto page_size = single ? std::max<std::size_t>(1, logical_len)
+                                : page_size_obj.cast<std::size_t>();
+  if (!page_size)
+    throw std::invalid_argument("page_size must be positive");
+  bool has_prior = false;
+  auto prior = parse_prior_digest(prior_digest_obj, &has_prior);
+  const auto pages = single ? 1 : (logical_len + page_size - 1) / page_size;
+  std::string hex_blob(pages * kHexLen, '\0');
+  {
+    py::gil_scoped_release release;
+    std::vector<const std::string *> identities(raw_len, nullptr);
+    std::size_t boundary = 0;
+    const std::string *active = nullptr;
+    for (std::size_t i = 0; i < raw_len; ++i) {
+      if (boundary < boundaries.size() && boundaries[boundary].first == i)
+        active = &boundaries[boundary++].second;
+      identities[i] = active;
+    }
+    std::vector<std::uint64_t> words;
+    for (std::size_t page = 0; page < pages; ++page) {
+      words.clear();
+      const auto start = page * page_size;
+      const auto end = std::min(logical_len, start + page_size);
+      bool wide = false;
+      for (auto i = start; i < end; ++i) {
+        for (std::size_t j = i; j <= i + is_bigram; ++j) {
+          const auto token =
+              buffer.info.itemsize == 4
+                  ? static_cast<const std::uint32_t *>(buffer.info.ptr)[j]
+                  : static_cast<const std::uint64_t *>(buffer.info.ptr)[j];
+          if (token > INT64_MAX)
+            throw std::out_of_range("token id must be a non-negative int64");
+          words.push_back(token);
+          wide |= token > UINT32_MAX;
+          if (identities[j]) {
+            wide = true;
+            // the marker is outside the non-negative int64 token domain
+            words.push_back(UINT64_MAX);
+            std::array<std::uint64_t, 4> digest;
+            std::memcpy(digest.data(), identities[j]->data(), kDigestLen);
+            words.insert(words.end(), digest.begin(), digest.end());
+          }
+        }
+      }
+      if (wide) {
+        hash_page(reinterpret_cast<const unsigned char *>(words.data()),
+                  words.size() * 8, has_prior, prior, true);
+      } else {
+        std::vector<std::uint32_t> narrow(words.begin(), words.end());
+        hash_page(reinterpret_cast<const unsigned char *>(narrow.data()),
+                  narrow.size() * 4, has_prior, prior);
+      }
+      digest_to_hex_chars(prior.data(), hex_blob.data() + page * kHexLen);
+    }
+  }
+  return single ? py::cast(hex_blob) : hex_blob_to_pylist(hex_blob);
+}
+
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("get_media_hash", &get_media_hash, py::arg("raw_tokens"),
+        py::arg("logical_len"), py::arg("is_bigram"), py::arg("boundaries"),
+        py::arg("prior_digest"), py::arg("page_size"));
   m.def("get_hash", &get_hash, py::arg("raw_tokens"), py::arg("logical_len"),
         py::arg("unit_width"), py::arg("is_bigram"), py::arg("prior_digest"),
         py::arg("page_size") = py::none());
