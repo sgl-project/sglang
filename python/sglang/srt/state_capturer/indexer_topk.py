@@ -11,7 +11,11 @@ import numpy as np
 import pybase64
 import torch
 
-from sglang.srt.configs.model_config import ModelConfig, get_num_indexer_layers
+from sglang.srt.configs.model_config import (
+    ModelConfig,
+    get_num_indexer_layers,
+    is_deepseek_v4,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_resources,
@@ -20,7 +24,7 @@ from sglang.srt.runtime_context import (
     is_scheduler_io_rank,
     max_prefill_buffer_tokens,
 )
-from sglang.srt.state_capturer.base import BaseHostCache, BaseTopkCapturer, _GB
+from sglang.srt.state_capturer.base import _GB, BaseHostCache, BaseTopkCapturer
 from sglang.srt.state_capturer.indexer_topk_codec import (
     ZSTD,
     decode_indexer_topk,
@@ -209,6 +213,49 @@ class NvmeMmapHostCache(BaseHostCache):
             self._fd = -1
 
 
+class _EliasFanoHostCache(NvmeMmapHostCache):
+    """Keep only the D2H payload and mmap packed. SGIT still receives sorted int32 rows."""
+
+    # A fixed 512-byte low plane and 192-byte select bitmap, addressed in
+    # int32 words to keep the same scatter/gather width as the plain cache.
+    WORDS = (512 + 192) // 4
+
+    def __init__(self, num_tokens: int, num_layers: int):
+        from sglang.kernels.jit.utils import load_jit
+
+        self._codec = load_jit(
+            "indexer_ef",
+            cuda_files=["deepseek_v4/indexer_ef.cuh"],
+            cuda_wrappers=[("pack", "pack_indexer_ef")],
+            cpp_files=["deepseek_v4/indexer_ef.h"],
+            cpp_wrappers=[("unpack", "indexer_ef::unpack")],
+        )
+        super().__init__(num_tokens, num_layers, self.WORDS, "indexer_topk_ef")
+
+    def pack_rows(self, rows: torch.Tensor) -> torch.Tensor:
+        # Unsigned sort puts negative padding last without reserving a valid
+        # int32 key. The kernel undoes the sign flip and normalizes padding.
+        keys = (rows ^ torch.iinfo(torch.int32).min).sort(dim=-1).values
+        packed = rows.new_empty((*rows.shape[:-1], self.WORDS))
+        if rows.numel():
+            self._codec.pack(keys.view(-1, 512), packed.view(-1, self.WORDS))
+        return packed
+
+    def read_rows(self, cache_pool_idx: torch.Tensor) -> torch.Tensor:
+        assert self.buffer is not None, "NvmeMmapHostCache has been destroyed"
+        # A full 256K response already needs 4 GiB for the int32 result.
+        # Gather at most 44 MiB of packed rows at a time for eight layers.
+        count = cache_pool_idx.numel()
+        rows = self.buffer.new_empty((count, self.num_layers, 512))
+        chunk = 8192
+        for start in range(0, count, chunk):
+            span = slice(start, start + chunk)
+            packed = self.buffer.index_select(0, cache_pool_idx[span])
+            self._codec.unpack(packed.view(-1, self.WORDS), rows[span].view(-1, 512))
+            del packed
+        return rows
+
+
 class IndexerTopkCapturer(BaseTopkCapturer):
     def __init__(
         self,
@@ -217,6 +264,7 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         index_topk: int,
         max_running_requests: int,
         device: str,
+        use_ef: bool = False,
     ):
         self.num_indexer_layers = num_indexer_layers
         self.index_topk = index_topk
@@ -237,16 +285,14 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         # scoring a replicated indexer identically; only the scheduler I/O rank's
         # rows reach the client, so only it keeps device/host capture buffers.
         keeps_rows = is_scheduler_io_rank()
-        nvme_host_cache = (
-            NvmeMmapHostCache(
-                num_tokens=num_tokens,
-                num_layers=self.num_indexer_layers,
-                topk_size=self.index_topk,
-                name="indexer_topk",
-            )
-            if keeps_rows
-            else None
-        )
+        nvme_host_cache = None
+        if keeps_rows:
+            if use_ef and self.sort_rows:
+                nvme_host_cache = _EliasFanoHostCache(num_tokens, num_indexer_layers)
+            else:
+                nvme_host_cache = NvmeMmapHostCache(
+                    num_tokens, num_indexer_layers, index_topk, "indexer_topk"
+                )
         super().__init__(
             num_tokens=num_tokens,
             max_batch_size=max_batch_size,
@@ -265,6 +311,8 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         super().capture(layer_id, topk_indices)
 
     def _canonicalize_rows(self, slice_gpu: torch.Tensor) -> torch.Tensor:
+        if isinstance(self.host_cache, _EliasFanoHostCache):
+            return self.host_cache.pack_rows(slice_gpu)
         if not self.sort_rows or slice_gpu.numel() == 0:
             return slice_gpu
         pad = torch.iinfo(torch.int32).max
@@ -327,6 +375,16 @@ def create_indexer_capturer(
     hf_text_config = model_config.hf_text_config
     num_indexer_layers = get_num_indexer_layers(hf_text_config)
     index_topk = getattr(hf_text_config, "index_topk", 0)
+    # DSV4 captures request-local indices, not physical KV pool addresses.
+    # The pool can have many more than 256K slots.
+    use_ef = (
+        enable
+        and device == "cuda"
+        and torch.version.cuda is not None
+        and is_deepseek_v4(hf_text_config)
+        and index_topk == 512
+        and 0 < model_config.context_len <= 262144
+    )
     return _create_indexer_capturer_raw(
         enable=enable,
         num_indexer_layers=num_indexer_layers,
@@ -334,6 +392,7 @@ def create_indexer_capturer(
         num_tokens=num_tokens,
         max_running_requests=max_running_requests,
         device=device,
+        use_ef=use_ef,
     )
 
 
@@ -344,6 +403,7 @@ def _create_indexer_capturer_raw(
     num_tokens: int,
     max_running_requests: int,
     device: str,
+    use_ef: bool = False,
 ) -> Optional[IndexerTopkCapturer]:
     if not enable:
         return None
@@ -361,4 +421,5 @@ def _create_indexer_capturer_raw(
         index_topk=index_topk,
         max_running_requests=max_running_requests,
         device=device,
+        use_ef=use_ef,
     )
