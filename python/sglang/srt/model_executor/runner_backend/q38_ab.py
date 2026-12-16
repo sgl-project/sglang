@@ -114,6 +114,8 @@ KEYS = {
     # LLK2 TP1 small-M route pack (fork a179ecd41a6): route_for reads TP1_SERVE per call, _mtp_fc reads _MTP_FC_ROUTE
     "SGLANG_Q38_TP1_LOWM_ROUTES": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "TP1_SERVE", _b())],
     "SGLANG_Q38_MTP_FC_ROUTE": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_FC_ROUTE", _b())],
+    # LLQSA1 QK1: route_for reads _QKV_T32 per call (TP1 attn_qkv warp route, output tile 16 -> 32, same bits)
+    "SGLANG_Q38_QKV_T32": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "_QKV_T32", _b())],
     # LLHC1 HC island (q38fn-rubin-llhc1-mk): the combine sites test _LLHC1_ISLAND per call
     "SGLANG_LLHC1_ISLAND": [("sglang.srt.layers.hyperconnection", "_LLHC1_ISLAND", _b())],
     # TP1 b>=2 GDN verify: qwen3_5._fused_verify_glue_eligible reads os.environ per call; "0" hands rows 8/12 to the

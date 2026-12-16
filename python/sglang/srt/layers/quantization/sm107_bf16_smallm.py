@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from typing import Callable, Optional
 
 import torch
@@ -111,6 +112,25 @@ SM103_NONBITWISE_LOWM_ROUTES = {
     **{(m, *_ATTN_QKV): ("warp", (16, 8, 128, 4, 1)) for m in range(1, 9)},
     **{(m, *_GDN_IN_PROJ): ("warp", (16, 8, 128, 4, 1)) for m in range(1, 8)},
 }
+# SGLANG_Q38_TP1_LOWM_ROUTES=1 (SM107, with the LOWM routes on) installs TP1 B1-B2 keys (verify M 4-8, draft M 1-4) in
+# their own table, checked at load like NONBITWISE_ROUTES and served first while TP1_SERVE (per call; q38_ab arms) is on.
+# Stock runs attn_qkv as cuBLAS split-K plus a reduce, gdn_in_proj as TGV on 258 CTAs (1.2 waves on 212 SMs), out_proj
+# at M 1-3 as TGV and at M 4 as cluster split-K on 160 CTAs. Per call, cold weights, graph (llk2 gemm1/gemm2): qkv 8.7
+# -> 6.2-6.3 us, in_proj TGV 10.2 -> 9.1, out_proj 5.8 (M1) / 4.3 (M4) -> 3.5, MTP fc 2560x2560 4.4 -> 2.5.
+_TP1_LOWM = os.environ.get("SGLANG_Q38_TP1_LOWM_ROUTES", "0") == "1"
+TP1_SERVE = _TP1_LOWM
+# SGLANG_Q38_QKV_T32=1 (LLQSA1 QK1, read per call): serve the TP1 attn_qkv warp route with output tile 32 (416 CTAs
+# instead of 832) and the same 128 K tile, so the same bits. The QSA index path co-runs with this GEMM; half the CTAs
+# leave SMs for it (chain microbench -1.5 us per QSA layer at M4).
+_QKV_T32 = os.environ.get("SGLANG_Q38_QKV_T32", "0") == "1"
+_QKV_T32_FROM = ("warp", (16, 8, 128, 8, 1))
+_QKV_T32_TO = ("warp", (32, 8, 128, 4, 1))
+TP1_LOWM_ROUTES = {
+    **{(m, *_ATTN_QKV): ("warp", (16, 8, 128, 8, 1)) for m in range(1, 9)},
+    **{(m, *_GDN_IN_PROJ): ("warp", (32, 8, 128, 4, 1)) for m in range(1, 9)},
+    **{(m, *_OUT_PROJ): ("warp", (16, 8, 256, 16, 2)) for m in range(1, 5)},
+    **{(m, 2560, 2560): ("warp", (32, 8, 256, 8, 2)) for m in range(1, 9)},
+}
 _TABLES = {
     107: (ROUTES, NONBITWISE_ROUTES, NONBITWISE_LOWM_ROUTES),
     103: (SM103_ROUTES, SM103_NONBITWISE_ROUTES, SM103_NONBITWISE_LOWM_ROUTES),
@@ -131,6 +151,7 @@ _checked = False  # set by precompile's check; routes serve only after it
 _fused_act = None  # sm107_shared_expert_act when SGLANG_ENABLE_SM107_SHARED_EXPERT_FUSED_ACT is on
 _nonbitwise: frozenset = frozenset()  # the NONBITWISE_ROUTES keys in _routes
 _lowm: dict = {}  # this device's NONBITWISE_LOWM_ROUTES
+_tp1: dict = {}  # TP1_LOWM_ROUTES once installed and checked
 _precompiling = False
 
 
@@ -194,8 +215,9 @@ def _install_fused_act(routes_on: bool) -> None:
 def _install_routes(
     device_sm: int, splitk_enabled: bool, cutedsl_available: bool
 ) -> bool:
-    global _routes, _fi, _checked, _nonbitwise, _lowm
+    global _routes, _fi, _checked, _nonbitwise, _lowm, _tp1
     _routes = None
+    _tp1 = {}
     _checked = False
     _nonbitwise = frozenset()
     if not (splitk_enabled and cutedsl_available and device_sm in _TABLES):
@@ -251,6 +273,8 @@ def _install_routes(
         _install_nonbitwise(nonbitwise, fi_splitk._SMEM_CAPACITY_BYTES)
     if envs.SGLANG_ENABLE_SM107_BF16_SMALLM_NONBITWISE_LOWM_ROUTES.get():
         _install_nonbitwise_lowm(lowm, fi_splitk._SMEM_CAPACITY_BYTES)
+        if _TP1_LOWM and device_sm == 107:
+            _tp1 = dict(TP1_LOWM_ROUTES)
     return True
 
 
@@ -406,7 +430,12 @@ def route_for(x: torch.Tensor, weight: torch.Tensor) -> Optional[tuple]:
         return None
     k = x.shape[-1]
     m = x.numel() // k
-    route = _routes.get((m, weight.shape[0], weight.shape[1]))
+    key = (m, weight.shape[0], weight.shape[1])
+    route = _tp1.get(key) if TP1_SERVE and _tp1 else None
+    if _QKV_T32 and route == _QKV_T32_FROM and key[1:] == _ATTN_QKV:
+        route = _QKV_T32_TO
+    if route is None:
+        route = _routes.get(key)
     if route is None or not (x.is_contiguous() and weight.is_contiguous()):
         return None
     if not (
@@ -440,6 +469,9 @@ def gemm(x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
             k,
             tactic,
         )
+    if TP1_SERVE and (m, *weight.shape) in _tp1 and ("tp1", m, tuple(weight.shape)) not in _logged:
+        _logged.add(("tp1", m, tuple(weight.shape)))
+        logger.info("Q38_TP1_LOWM_ROUTE_ENGAGED m=%d n=%d k=%d %s %s", m, weight.shape[0], k, kind, tactic)
     if _nonbitwise and not _precompiling and "nonbitwise" not in _logged:
         if (m, *weight.shape) in _nonbitwise:
             _logged.add("nonbitwise")
@@ -510,6 +542,8 @@ def precompile(
             return False
     if _nonbitwise:
         _check_nonbitwise(stock_gemm=stock_gemm, device=device)
+    if _tp1:
+        _check_tp1(stock_gemm=stock_gemm, device=device)
     if _fused_act is not None and not _fused_act.precompile(
         stock_gemm=stock_gemm, device=device
     ):
@@ -577,3 +611,38 @@ def _check_nonbitwise(
             max(errors[key] for key in _nonbitwise),
             _NONBITWISE_REL_L2_MAX,
         )
+
+
+def _check_tp1(
+    *,
+    stock_gemm: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    device,
+) -> None:
+    """Compile every TP1_LOWM_ROUTES key and drop each one farther than _NONBITWISE_REL_L2_MAX from ``stock_gemm``
+    (the dispatch with every route off)."""
+    global _tp1
+    gen = torch.Generator(device=device).manual_seed(2)
+    weights, errors = {}, {}
+    for (m, n, k), (kind, tactic) in sorted(_tp1.items()):
+        if (n, k) not in weights:
+            weights[(n, k)] = (torch.randn(n, k, generator=gen, device=device) * 0.02).to(torch.bfloat16)
+        x = torch.randn(m, k, generator=gen, device=device).to(torch.bfloat16)
+        out = torch.empty((m, n), dtype=x.dtype, device=device)
+        _RUNNERS[kind](x, weights[(n, k)], out, tactic)
+        errors[(m, n, k)] = _rel_l2(out, stock_gemm(x, weights[(n, k)]))
+        if _QKV_T32 and (kind, tactic) == _QKV_T32_FROM and (n, k) == _ATTN_QKV:
+            # QK1: compile the tile-32 tactic at load and require the same bits as the route it replaces
+            out32 = torch.empty_like(out)
+            _RUNNERS[_QKV_T32_TO[0]](x, weights[(n, k)], out32, _QKV_T32_TO[1])
+            if not torch.equal(out32.view(torch.int16), out.view(torch.int16)):
+                raise RuntimeError(f"SGLANG_Q38_QKV_T32: tile-32 qkv route differs from {tactic} at m={m}")
+            if m == 4:
+                logger.info("Q38_QKV_T32 compiled and bitwise-checked against %s (m 1-8)", tactic)
+    failed = {key for key, err in errors.items() if not err <= _NONBITWISE_REL_L2_MAX}
+    for key in sorted(failed):
+        logger.warning("SGLANG_Q38_TP1_LOWM_ROUTES: route %s at %s is %.2e from the stock dispatch; dropped",
+                       _tp1[key], key, errors[key])
+    _tp1 = {key: route for key, route in _tp1.items() if key not in failed}
+    if _tp1:
+        logger.info("Q38_TP1_LOWM_ROUTES on: %d of %d keys, relative L2 to stock at most %.2e, served while TP1_SERVE "
+                    "(now %s)", len(_tp1), len(errors), max(errors[key] for key in _tp1), TP1_SERVE)
