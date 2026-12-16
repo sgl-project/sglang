@@ -113,7 +113,9 @@ def _generate(base_url: str, prompt, max_new_tokens: int = 64) -> dict:
 
 
 def _flush_cache(base_url: str) -> None:
-    resp = requests.post(base_url + "/flush_cache", timeout=30)
+    resp = requests.post(
+        base_url + "/flush_cache", params={"timeout": 5.0}, timeout=30
+    )
     if resp.status_code != 200:
         raise AssertionError(f"/flush_cache failed ({resp.status_code}): {resp.text}")
 

@@ -299,7 +299,17 @@ class TritonAttnBackend(AttentionBackend):
         # verify_splitkv.py); else fall back to extend_attention_fwd. On CUDA that
         # fallback loops the whole prefix serially per (seq, head), so long-context
         # verify degrades linearly with prefix length.
-        self.use_verify_splitkv = (_is_cuda or is_gfx95_supported()) and self.topk == 1
+        # NGRAM verify trees are not pure-causal even at max_bfs_breadth == 1
+        # because result.cpp pads unused draft slots with prevs=0 (a star rooted
+        # at node 0), so NGRAM must always honor custom_mask via extend_attention_fwd.
+        self.use_verify_splitkv = (
+            (_is_cuda or is_gfx95_supported())
+            and self.topk == 1
+            and not (
+                model_runner.spec_algorithm is not None
+                and model_runner.spec_algorithm.is_ngram()
+            )
+        )
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         # The grouped-head verify kernel is tuned for Kimi-K3 MLA and Qwen3.5
         # GQA with exactly one TP-local KV head.

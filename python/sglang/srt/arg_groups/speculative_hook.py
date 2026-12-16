@@ -1801,13 +1801,11 @@ def _handle_ngram(server_args: ServerArgs) -> None:
     )
 
     view = resolved_view(server_args)
-    if (
-        "trtllm_mha" in attention_backends_of(view)
-        and cfg.speculative_eagle_topk > 1
-    ):
+    if "trtllm_mha" in attention_backends_of(view):
         raise ValueError(
-            "trtllm_mha backend only supports linear target verification "
-            "(set --speculative-ngram-max-bfs-breadth 1 for NGRAM)."
+            "trtllm_mha backend does not support NGRAM speculative decoding: "
+            "NGRAM verify trees require custom_mask even at max_bfs_breadth=1 "
+            "due to root-padded draft slots."
         )
     if (
         cfg.speculative_eagle_topk > 1

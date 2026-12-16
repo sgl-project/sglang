@@ -646,21 +646,16 @@ class TestAdaptiveSupportAndNgramArgs(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "--speculative-adaptive"):
                 lora_hook.check_lora_speculative_compatibility(sa)
 
-    def test_ngram_trtllm_mha_requires_breadth_1(self):
-        with self.assertRaisesRegex(ValueError, "trtllm_mha"):
-            self._run_ngram_resolution(
-                self._fake_server_args(
-                    attention_backend="trtllm_mha",
-                    speculative_ngram_max_bfs_breadth=10,
-                )
-            )
-        sa_ok = self._run_ngram_resolution(
-            self._fake_server_args(
-                attention_backend="trtllm_mha",
-                speculative_ngram_max_bfs_breadth=1,
-            )
-        )
-        self.assertEqual(sa_ok.speculative_eagle_topk, 1)
+    def test_ngram_rejects_trtllm_mha_at_all_breadths(self):
+        for breadth in (10, 1):
+            with self.subTest(breadth=breadth):
+                with self.assertRaisesRegex(ValueError, "trtllm_mha"):
+                    self._run_ngram_resolution(
+                        self._fake_server_args(
+                            attention_backend="trtllm_mha",
+                            speculative_ngram_max_bfs_breadth=breadth,
+                        )
+                    )
 
     def test_ngram_decode_ahead_is_invariant_across_adaptive_steps(self):
         from sglang.srt.mem_cache import allocation_sizing
