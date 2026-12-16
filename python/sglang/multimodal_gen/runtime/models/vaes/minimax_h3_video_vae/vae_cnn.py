@@ -71,6 +71,26 @@ class Downsample3D(nn.Module):
 
     def forward(self, x):
         if self.space_stride == 2:
+            if (
+                x.ndim == 5
+                # The last two single-frame stages are cheaper with native padding.
+                and (x.shape[2] > 1 or x.numel() > 2**20)
+                and self.causal
+                and self.pad_mode == "reflect"
+                and self.conv.pad_mode_t == "constant"
+                and x.is_cuda
+                and torch.version.hip is None
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and x.is_contiguous()
+                and x.numel() > 0
+                and min(x.shape[-2:]) > 1
+                and (x.shape[-2] + 1) * (x.shape[-1] + 1) < 2**31
+            ):
+                from sglang.kernels.ops.diffusion import h3_downsample_pad
+
+                return self.conv(h3_downsample_pad(x), pre_padded=True)
             pad = (0, 1, 0, 1, 0, 0)
             x = F.pad(x, pad, mode=self.pad_mode)
         return self.conv(x)

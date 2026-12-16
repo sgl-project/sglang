@@ -6,8 +6,8 @@ replaces.  That makes ``torch.equal`` -- not ``assert_close`` -- the right
 assertion throughout this file; a tolerance here would hide a real bug.
 
 Covered: USP output head merge, Ulysses destination-major QKV pack, varlen
-pack/scatter, causal Conv3d cat+pad (CUDA and Triton), and the Wan causal-VAE
-cache kernels.
+pack/scatter, causal Conv3d cat+pad (CUDA and Triton), H3 downsample padding,
+and the Wan causal-VAE cache kernels.
 """
 
 import sys
@@ -35,6 +35,7 @@ from sglang.kernels.ops.diffusion import (
     fused_pack_qkv,
     fused_pack_segmented_qkv,
     fused_scatter_to_padded,
+    h3_downsample_pad,
     nearest_upsample_nhwc,
     pack_qkv_destination_major,
     usp_merge_heads,
@@ -543,6 +544,18 @@ def test_varlen_path_zeros_masked_rows(dtype, shape):
     invalid = ~mask
     if invalid.any():
         assert (out_varlen[invalid] == 0).all(), "masked rows must be zero-filled"
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA only")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "shape", [(1, 2, 1, 2, 2), (2, 5, 3, 7, 11), (1, 4, 5, 32, 32)]
+)
+def test_h3_downsample_pad_matches_reflected_corners_and_zero_frames(dtype, shape):
+    x = torch.randn(shape, device="cuda", dtype=dtype)
+    spatial = F.pad(x, (0, 1, 0, 1, 0, 0), mode="reflect")
+    expected = F.pad(spatial, (0, 0, 0, 0, 2, 0))
+    assert torch.equal(h3_downsample_pad(x), expected)
 
 
 # ---------------------------------------------------------------------------
