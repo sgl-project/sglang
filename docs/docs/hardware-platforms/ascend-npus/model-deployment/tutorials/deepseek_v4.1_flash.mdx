@@ -996,6 +996,22 @@ DeepSeek-V4.1-Flash Engram tables can require approximately 184 GiB of host memo
 Actual usage depends on the checkpoint and pool configuration. Allow additional memory
 for model loading. MXFP4 Engram tables do not support host offload.
 
+`memfabric-hybrid` version `1.5.0.dev20261113` has been validated. To check an installed
+build for the required Python APIs before launching, run
+
+```bash
+python3 - <<'PY'
+from memfabric_hybrid import offload
+
+for name in ("join", "synchronize"):
+    if not callable(getattr(offload.Offload, name, None)):
+        raise SystemExit(f"Missing Offload.{name}; install a compatible memfabric-hybrid build")
+print("Offload.join and Offload.synchronize are available")
+PY
+```
+
+The API check does not verify kernel compatibility. Use matching device kernels as described above.
+
 #### Enable host offload
 
 For a single-node deployment, make sure the default MemFabric store port (`8500`) is available.
@@ -1038,6 +1054,16 @@ Set `--attn-dp-size` to a divisor of `--tp-size` smaller than the TP size to get
 For example, on a single A3 node, set `DP_SIZE=8` in the unified A3 script with `TP_SIZE=16`
 to obtain CP=2. The script defaults to `DP_SIZE=TP_SIZE`, which gives CP=1. Check
 `attn_cp_size` in the startup log to confirm the resolved value.
+
+On a single A5 node, set `DP_SIZE=4` in the unified A5 script with `TP_SIZE=8` to get CP=2.
+Add `--enable-prefill-cp --cp-strategy interleave` and `--cuda-graph-backend-prefill disabled`
+to the launch command. The breakable prefill graph is incompatible with CP on A5; decode graphs
+can remain enabled.
+
+For Mooncake PD disaggregation, apply the CP options and disable the prefill graph on the
+**Prefill** worker only. In the A5 example, use `--tp-size 8 --attn-dp-size 4` on Prefill and
+keep `--tp-size 8 --attn-dp-size 8` on **Decode** (CP=1). When using DSpark with PD, set
+`SGLANG_RAGGED_VERIFY_MODE=static` and keep `--dcp-size 1` on both workers.
 
 ## Functional verification
 
