@@ -101,6 +101,27 @@ class TestXpuMonokernel(CustomTestCase):
         self.addCleanup(reset_context)
         self.assertEqual(binding._backend(), BACKEND)
 
+    def test_the_xpu_branches_need_the_flag_and_an_intel_gpu(self):
+        # CUDA, ROCm and an XPU host without the flag all stay on torch.cuda
+        for flag, cuda, xpu, want in (
+            (True, False, True, True),  # the flag on an Intel GPU host
+            (False, False, True, False),  # an Intel GPU host without the flag
+            (True, True, True, False),  # a CUDA / ROCm host (even with the flag)
+            (True, False, False, False),  # no GPU at all
+            (False, True, False, False),  # a CUDA / ROCm host, the usual case
+        ):
+            with self.subTest(flag=flag, cuda=cuda, xpu=xpu):
+                publish(server_args(enable_xpu_monokernel=flag), role="test")
+                self.addCleanup(reset_context)
+                with (
+                    patch.object(torch.cuda, "is_available", return_value=cuda),
+                    patch.object(torch.xpu, "is_available", return_value=xpu),
+                ):
+                    self.assertIs(binding._xpu_monokernel_on(), want)
+                    self.assertIs(
+                        binding._device_module(), torch.xpu if want else torch.cuda
+                    )
+
     def test_the_isa_of_an_intel_gpu(self):
         for arch, isa in (
             (0x500800000, "xe2"),
@@ -109,17 +130,23 @@ class TestXpuMonokernel(CustomTestCase):
         ):
             with self.subTest(arch=hex(arch)):
                 with (
-                    patch.object(binding, "_device_module", return_value=torch.xpu),
+                    patch.object(binding, "_xpu_monokernel_on", return_value=True),
                     patch.object(torch.xpu, "current_device", return_value=0),
                     patch.object(
                         torch.xpu, "get_device_properties", return_value=xpu_props(arch)
                     ),
                 ):
                     self.assertEqual(binding.device_isa(), isa)
-        self.assertEqual(binding._compute_units(xpu_props(0x500800000, 20)), 20)
-        self.assertEqual(
-            binding._compute_units(SimpleNamespace(multi_processor_count=132)), 132
-        )
+        with patch.object(binding, "_xpu_monokernel_on", return_value=True):
+            self.assertEqual(binding._compute_units(xpu_props(0x500800000, 20)), 20)
+        # CUDA and ROCm GPUs: the SM / CU count, whatever an XPU would say
+        with patch.object(binding, "_xpu_monokernel_on", return_value=False):
+            self.assertEqual(
+                binding._compute_units(
+                    SimpleNamespace(multi_processor_count=132, gpu_subslice_count=20)
+                ),
+                132,
+            )
 
     def test_a_supported_setup_has_no_reasons(self):
         spec, reasons = reasons_for(server_args())

@@ -139,9 +139,12 @@ def install(
     if is_load_observed:
         lm._mono_copies = {}  # what monokernel_weights_iterator leaves on the model
     gather = {"return_value": lookups} if lookups else {"side_effect": lambda x: [x]}
-    gpu = SimpleNamespace(multi_processor_count=256)
+    gpu = SimpleNamespace(multi_processor_count=256, gpu_subslice_count=256)
     with (
         patch.object(binding, "_backend", return_value=backend),
+        # only the XPU backend takes the XPU branches of the binding
+        patch.object(binding, "_xpu_monokernel_on", return_value=backend == "xpu"),
+        patch.object(binding, "_device_module", return_value=torch.cuda),
         patch.object(binding, "device_isa", return_value="gfx950"),
         patch.object(binding, "_gather_tp", **gather),
         patch.object(torch.cuda, "current_device", return_value=0),
@@ -390,11 +393,9 @@ class TestMonokernelFramework(CustomTestCase):
         lm = install(archs=["Unchecked"], is_load_observed=True, model_type="other")
         self.assertNotIn("forward", vars(lm))
 
-    def test_an_eagle_chain_draft_runs_decode_steps(self):
-        # an EAGLE / NEXTN drafter's loop runs decode steps of one token a request
-        registry.register(
-            backend=BACKEND, architecture="Draft", path=f"{__name__}:ONE_TOKEN_DRAFT"
-        )
+    def test_an_eagle_chain_draft_runs_decode_steps_on_xpu_only(self):
+        # an EAGLE / NEXTN drafter's loop runs decode steps of one token a request: the
+        # XPU plugin serves them; the other backends keep the verify keys, as before
         publish(
             ServerArgs(
                 model_path="dummy",
@@ -408,11 +409,28 @@ class TestMonokernelFramework(CustomTestCase):
             role="test",
         )
         self.addCleanup(reset_context)
-        lm = install(archs=["Draft"], is_load_observed=True)
-        self.assertEqual(lm(torch.zeros(1), None, batch("decode", 2, 2)), "mono")
-        self.assertEqual(
-            lm(torch.zeros(1), None, batch("target_verify", 2, 2)), "normal"
-        )
+        for backend, decode, verify in (
+            (BACKEND, "normal", "mono"),
+            ("xpu", "mono", "normal"),
+        ):
+            with (
+                self.subTest(backend=backend),
+                patch.object(
+                    binding, "_xpu_monokernel_on", return_value=backend == "xpu"
+                ),
+            ):
+                registry.register(
+                    backend=backend,
+                    architecture="Draft",
+                    path=f"{__name__}:ONE_TOKEN_DRAFT",
+                )
+                lm = install(archs=["Draft"], is_load_observed=True, backend=backend)
+                self.assertEqual(
+                    lm(torch.zeros(1), None, batch("decode", 2, 2)), decode
+                )
+                self.assertEqual(
+                    lm(torch.zeros(1), None, batch("target_verify", 2, 2)), verify
+                )
 
     def test_a_chain_draft_serves_draft_extend_steps_on_xpu_only(self):
         # the draft extend step (the verified positions, draft-width rows a request)
@@ -432,7 +450,12 @@ class TestMonokernelFramework(CustomTestCase):
         )
         self.addCleanup(reset_context)
         for backend, want in ((BACKEND, "normal"), ("xpu", "mono")):
-            with self.subTest(backend=backend):
+            with (
+                self.subTest(backend=backend),
+                patch.object(
+                    binding, "_xpu_monokernel_on", return_value=backend == "xpu"
+                ),
+            ):
                 registry.register(
                     backend=backend,
                     architecture="Draft",
@@ -443,9 +466,7 @@ class TestMonokernelFramework(CustomTestCase):
                 for bs, rows, route in ((1, 4, want), (3, 12, want), (2, 8, "normal")):
                     step = batch("draft_extend_v2", bs, rows)
                     self.assertEqual(lm(torch.zeros(1), None, step), route, (bs, rows))
-                self.assertEqual(
-                    lm(torch.zeros(1), None, batch("decode", 2, 2)), "mono"
-                )
+                self.assertEqual(lm(torch.zeros(1), None, batch("decode", 2, 2)), want)
         # the draft's keys: a verify width other than the extend's is no key
         keys = binding._draft_extend_keys(backend="xpu", widths=WIDTHS, sizes={1, 2})
         self.assertEqual(

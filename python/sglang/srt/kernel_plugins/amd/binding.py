@@ -83,12 +83,6 @@ def selected_monokernel(cfg: Any) -> Optional[tuple[str, str]]:
     return None
 
 
-# What a backend's plugin does when an in-kernel wait for a peer fails.
-_FAILED_WAIT = {
-    BACKEND: "a failed wait stops every rank with a GPU fault at address 0x0",
-    XPU_BACKEND: "a failed wait makes the step's outputs NaN and the plugin stops the server",
-}
-
 # Leave time for peers to abort before the process watchdog fires.
 MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
 
@@ -100,27 +94,33 @@ def deadline_s(watchdog_timeout: Optional[float]) -> float:
     return min(MAX_DEADLINE_S, 0.5 * float(watchdog_timeout))
 
 
-def _device_module():
-    """The torch module of this server's accelerator: torch.xpu on Intel GPUs,
-    else torch.cuda (CUDA and ROCm)."""
-    if (
-        not torch.cuda.is_available()
+def _xpu_monokernel_on() -> bool:
+    """Whether this server runs the Intel XPU monokernels: --enable-xpu-monokernel is
+    set and the accelerator is an Intel GPU. False everywhere else, so the AMD and
+    NVIDIA paths below never take an XPU branch."""
+    return (
+        bool(getattr(get_exec().kernel, "enable_xpu_monokernel", False))
+        and not torch.cuda.is_available()
         and hasattr(torch, "xpu")
         and torch.xpu.is_available()
-    ):
-        return torch.xpu
-    return torch.cuda
+    )
+
+
+def _device_module():
+    """torch.xpu with the XPU monokernels, else torch.cuda (CUDA and ROCm)."""
+    return torch.xpu if _xpu_monokernel_on() else torch.cuda
 
 
 def _compute_units(props: Any) -> int:
-    """SMs / CUs of a CUDA or ROCm GPU, Xe cores of an Intel GPU."""
-    count = getattr(props, "multi_processor_count", None)
-    return count if count is not None else props.gpu_subslice_count
+    """SMs / CUs of a CUDA or ROCm GPU; Xe cores with the XPU monokernels."""
+    if _xpu_monokernel_on():
+        return props.gpu_subslice_count
+    return props.multi_processor_count
 
 
 def device_isa() -> Optional[str]:
     """Return the GPU ISA without feature suffixes, or None without a GPU."""
-    if _device_module() is torch.xpu:
+    if _xpu_monokernel_on():
         # SYCL architecture: IP version major in bits 30.., e.g. 20 (Xe2)
         arch = torch.xpu.get_device_properties(torch.xpu.current_device()).architecture
         return f"xe{(arch >> 30) // 10}"
@@ -382,7 +382,7 @@ def shape_key(forward_batch: ForwardBatch) -> Optional[ShapeKey]:
         name = "decode"
     elif mode.is_target_verify():
         name = "target_verify"
-    elif mode.is_draft_extend_v2():
+    elif mode.is_draft_extend_v2() and _xpu_monokernel_on():
         name = "draft_extend"
     else:
         return None
@@ -490,7 +490,7 @@ def install_monokernel_forward(
     mode, tokens = _server_step()
     if spec.tokens_per_request is not None:
         tokens = spec.tokens_per_request(model)
-        if tokens == 1 and _chain_draft():
+        if backend in _DRAFT_EXTEND_BACKENDS and tokens == 1 and _chain_draft():
             # an EAGLE / NEXTN draft's loop runs decode steps of one token
             mode = "decode"
     capture_keys = _capture_keys(mode=mode, tokens=tokens)
@@ -502,7 +502,12 @@ def install_monokernel_forward(
         if w % tokens == 0 and (not capture_keys or w in capture_rows)
     )
     served = _served_keys(mode=mode, widths=widths, tokens=tokens)
-    if mode == "decode" and tokens == 1 and _chain_draft():
+    if (
+        backend in _DRAFT_EXTEND_BACKENDS
+        and mode == "decode"
+        and tokens == 1
+        and _chain_draft()
+    ):
         served |= _draft_extend_keys(
             backend=backend,
             widths=spec.widths(isa),
@@ -531,14 +536,18 @@ def install_monokernel_forward(
     )
     logger.info(
         "monokernel %s on %s: widths %s built in %.1f s, %.1f MiB; wait deadline "
-        "at most %.0f s (%s); weight copies: %s",
+        "%.0f s (%s); weight copies: %s",
         spec.name,
         isa,
         list(widths),
         time.perf_counter() - build_start,
         (device.memory_allocated() - memory_before) / 2**20,
         build_context.deadline_s,
-        _FAILED_WAIT.get(backend, "a failed wait stops every rank"),
+        (
+            "a failed wait makes the step's outputs NaN and the plugin stops the server"
+            if backend == XPU_BACKEND
+            else "a failed wait stops every rank with a GPU fault at address 0x0"
+        ),
         _format_weight_copies(copies),
     )
     if capture_keys:
