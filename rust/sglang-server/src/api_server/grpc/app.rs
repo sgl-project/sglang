@@ -5,10 +5,12 @@
 //! mounts the `api.v1` adapter on the transport-neutral
 //! [`crate::api_server::handlers::CoreHandle`] contract.
 
+use sglang_api_types::api::v1::kv_events_server::KvEventsServer;
 use sglang_api_types::api::v1::sglang_service_server::SglangServiceServer;
 use tokio_stream::wrappers::TcpListenerStream;
 
 use super::health;
+use super::kv_events::{KvEventRelay, KvEventsService};
 use super::service::GrpcService;
 use crate::api_server::core::fanout::RankId;
 use crate::api_server::handlers::{CoreHandle, health_check_timeout};
@@ -57,6 +59,7 @@ pub(crate) async fn serve(
     // The node's other DP ranks, set on the node's first listener, which then
     // serves `grpc.health.v1`.
     node_peer_ranks: Option<Vec<RankId>>,
+    kv_event_relay: Option<KvEventRelay>,
     core: CoreHandle,
     shutdown: flume::Receiver<()>,
 ) {
@@ -85,13 +88,20 @@ pub(crate) async fn serve(
     let service = SglangServiceServer::new(service)
         .max_decoding_message_size(max_message_size)
         .max_encoding_message_size(max_message_size);
+    let (stop_kv_events, kv_events_stopped) = tokio::sync::watch::channel(false);
+    let kv_events = KvEventsServer::new(KvEventsService::new(kv_event_relay, kv_events_stopped))
+        .max_decoding_message_size(max_message_size)
+        .max_encoding_message_size(max_message_size);
     let serve = tonic::transport::Server::builder()
         .add_service(service)
+        .add_service(kv_events)
         .add_optional_service(health)
         .serve_with_incoming_shutdown(incoming, {
             let core = core.clone();
             async move {
                 core.drain_ended().await;
+                // KV event streams never end by themselves.
+                let _ = stop_kv_events.send(true);
             }
         });
 
