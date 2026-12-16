@@ -115,7 +115,7 @@ class TestIsolatedMediaArgs(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
 
-    def _manager(self, base, video_device=None):
+    def _manager(self, base, video_device=None, **kwargs):
         from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
         manager = TokenizerManager.__new__(TokenizerManager)
@@ -123,6 +123,7 @@ class TestIsolatedMediaArgs(CustomTestCase):
             model_path="dummy",
             base_gpu_id=base,
             mm_process_config={"video_preprocessing_device": video_device},
+            **kwargs,
         )
         publish(manager.server_args, role="tokenizer")
         return manager
@@ -169,6 +170,28 @@ class TestIsolatedMediaArgs(CustomTestCase):
         )
         self.assertEqual(build_server_info(manager.server_args, {})["base_gpu_id"], 3)
         self.assertEqual(manager._server_args_for_dump()["base_gpu_id"], 3)
+
+    @patch("sglang.srt.disaggregation.encoder.receiver.EncoderBootstrapServer")
+    @patch("sglang.srt.managers.tokenizer_manager.create_mm_receiver")
+    def test_encoder_receiver_uses_media_worker_device(self, receiver, _bootstrap):
+        from sglang.srt.runtime_context import get_device
+
+        manager = self._manager(1, language_only=True)
+        manager.model_config = SimpleNamespace(
+            dtype=torch.float16,
+            hf_config=SimpleNamespace(
+                architectures=["Qwen2VLForConditionalGeneration"]
+            ),
+        )
+        for assignment, expected in ((None, 1), ((3, "GPU-test"), 0)):
+            with self.subTest(assignment=assignment):
+                manager.isolated_media_gpu = assignment
+                manager._media_server_args = manager._get_media_server_args()
+                manager.init_disaggregation(start_pd_bootstrap_service=False)
+                receiver.assert_called_once()
+                self.assertEqual(receiver.call_args.args[0].base_gpu_id, expected)
+                self.assertEqual(get_device().base_gpu_id, 1)
+                receiver.reset_mock()
 
     def test_single_visible_device(self):
         for device in (None, "cpu", "cuda", "cuda:0"):

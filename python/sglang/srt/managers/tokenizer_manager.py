@@ -1251,7 +1251,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 urls=self.encoder_urls,
             )
             self.mm_receiver = create_mm_receiver(
-                self.server_args,
+                self._media_server_args,
                 dtype=self.model_config.dtype,
                 hf_config=self.model_config.hf_config,
                 encode_urls=self.encoder_urls,
