@@ -333,7 +333,7 @@ def build_indexer_and_attention_metadata(
           pages (page table)  [2, 3]            [2, 3]          [8, 3]
           visible             [8]               [2]             [8]
           cu_q (GBSA)         -                 [3]             [9]
-        Grouped prefill on CPU
+        Per-request prefill inputs on CPU
           sizes, lengths_cpu  [2] each          -               -
           cu_q_cpu            [3]               -               -
 
@@ -386,19 +386,9 @@ def build_indexer_and_attention_metadata(
         indexer_metadata.decode_logical_positions is not None
         or indexer_metadata.is_cuda_graph
     )
-    use_per_query_page_table = (
-        page_table_already_per_query
-        # Grouped prefill needs both the new and total lengths per request.
-        or batch.extend_seq_lens_cpu is None
-        or indexer_metadata.prefill_sequence_lengths_cpu is None
-        # DP padding can present a decode batch as extend.
-        or (
-            batch._original_forward_mode is not None
-            and batch._original_forward_mode.is_decode()
-        )
-    )
     if page_table_already_per_query:
         visible = indexer_metadata.sequence_lengths
+        use_per_request_prefill = False
     else:
         logical_positions = (
             batch.positions[0] if batch.positions.ndim == 2 else batch.positions
@@ -406,41 +396,23 @@ def build_indexer_and_attention_metadata(
         visible = (
             logical_positions[: indexer_metadata.token_to_batch_idx.numel()].int() + 1
         )
-    if use_per_query_page_table and not page_table_already_per_query:
-        pages = pages.index_select(0, indexer_metadata.token_to_batch_idx.long())
-        visible = torch.minimum(visible, indexer_metadata.get_seqlens_expanded())
+        use_per_request_prefill = (
+            # We need each request's new token count and total length on CPU.
+            batch.extend_seq_lens_cpu is not None
+            and indexer_metadata.prefill_sequence_lengths_cpu is not None
+            # DP padding can present a decode batch as extend.
+            and (
+                batch._original_forward_mode is None
+                or not batch._original_forward_mode.is_decode()
+            )
+        )
+        if not use_per_request_prefill:
+            pages = pages.index_select(0, indexer_metadata.token_to_batch_idx.long())
+            visible = torch.minimum(visible, indexer_metadata.get_seqlens_expanded())
+
     npu_qsa = NPUQSAIndexerMetadata(indexer_metadata.is_cuda_graph, mode, spec_info)
     npu_attention = NPUQSAAttentionMetadata(page_size, visible)
-    if use_per_query_page_table:
-        cu_q = torch.arange(
-            visible.numel() + 1, device=visible.device, dtype=torch.int64
-        )
-        npu_attention.per_query_gbsa_metadata = GBSAMetadata(
-            pages,
-            cu_q,
-            visible.clamp_min(_GBSA_MIN_KV_LENGTH),
-            visible,
-            heads,
-            max_query=1,
-            profile=profile,
-            page_size=page_size,
-        )
-        if not (mode.is_decode() and backend._mtp_shared_sparse_indices is not None):
-            # In a verify graph, the indexer uses the last row of each request.
-            # With 4 queries each, take rows 3 and 7 and use cu_q = [0, 4, 8].
-            if indexer_metadata.is_cuda_graph and mode.is_target_verify():
-                npu_qsa.queries_per_row = int(spec_info.draft_token_num)
-            last_query_rows = slice(
-                npu_qsa.queries_per_row - 1, None, npu_qsa.queries_per_row
-            )
-            npu_qsa.indexer = LightningIndexerMetadata(
-                pages[last_query_rows],
-                visible[last_query_rows],
-                visible,
-                cu_q[:: npu_qsa.queries_per_row].int(),
-                profile,
-            )
-    else:
+    if use_per_request_prefill:
         sizes = batch.extend_seq_lens_cpu
         cu_q_cpu = list(accumulate(sizes, initial=0))
         npu_qsa.prepare_prefill(
@@ -449,6 +421,14 @@ def build_indexer_and_attention_metadata(
         npu_attention.prepare_prefill(
             indexer_metadata, sizes, cu_q_cpu, pages, heads, profile
         )
+    else:
+        cu_q = torch.arange(
+            visible.numel() + 1, device=visible.device, dtype=torch.int64
+        )
+        npu_attention.prepare_per_query(cu_q, pages, heads, profile)
+        # Draft decode can reuse the selected blocks and skip the indexer.
+        if not (mode.is_decode() and backend._mtp_shared_sparse_indices is not None):
+            npu_qsa.prepare_per_query(cu_q, pages, visible, profile)
     return npu_qsa, npu_attention
 
 
@@ -467,7 +447,11 @@ class NPUQSAIndexerMetadata:
         )
         self.indexer = None
         self.short_blocks = None
-        self.queries_per_row = 1
+        self.queries_per_row = (
+            int(spec_info.draft_token_num)
+            if is_graph and mode.is_target_verify()
+            else 1
+        )
 
     def prepare_prefill(
         self, indexer_metadata, sizes, cu_q_cpu, pages, visible, profile
@@ -525,6 +509,19 @@ class NPUQSAIndexerMetadata:
                 query_rows=query_rows,
                 short_blocks=self.short_blocks,
             )
+
+    def prepare_per_query(self, cu_q, pages, visible, profile):
+        """Share the page table across each request's queries in a verify graph."""
+        # In a verify graph, the indexer uses the last row of each request.
+        # With 4 queries each, take rows 3 and 7 and use cu_q = [0, 4, 8].
+        last_query_rows = slice(self.queries_per_row - 1, None, self.queries_per_row)
+        self.indexer = LightningIndexerMetadata(
+            pages[last_query_rows],
+            visible[last_query_rows],
+            visible,
+            cu_q[:: self.queries_per_row].int(),
+            profile,
+        )
 
     def refresh_graph(self, indexer_metadata):
         """Refresh the indexer unless this draft step reuses its block IDs."""
@@ -618,6 +615,19 @@ class NPUQSAAttentionMetadata:
                             None,
                         )
                     )
+
+    def prepare_per_query(self, cu_q, pages, heads, profile):
+        """Give GBSA one page table row per query, including every verify token."""
+        self.per_query_gbsa_metadata = GBSAMetadata(
+            pages,
+            cu_q,
+            self.visible.clamp_min(_GBSA_MIN_KV_LENGTH),
+            self.visible,
+            heads,
+            max_query=1,
+            profile=profile,
+            page_size=self.page_size,
+        )
 
 
 def forward_npu_qsa_block_path(
